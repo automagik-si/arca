@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 
 use arca_api::Scope;
 use arca_incus::migrate::{OpState, progress_of};
-use arca_incus::{IncusError, MoveWriter, PushTarget, Receive};
+use arca_incus::{IncusError, MOVE_SNAPSHOT_PREFIX, MoveWriter, PushTarget, Receive, Snapshot};
 use arca_kernel::canon::{Digest, canonical_json};
 use arca_mcp::{CallError, Caller, ToolHandler};
 use serde_json::{Map, Value, json};
@@ -86,6 +86,9 @@ const ASSUMED_RATE: u64 = 50 * 1024 * 1024;
 const ASSUMED_DELTA_PERCENT: u64 = 1;
 /// The seconds a card's estimate gives the stop, the start and the checks.
 const ASSUMED_STOP_START_SECONDS: u64 = 30;
+/// The move's snapshot policy: each round takes the next move snapshot on the source and refreshes from the last one
+/// both sides share; only that one is kept on both sides, and the finish or a rollback deletes the rest.
+pub const SNAPSHOT_POLICY: &str = "keep-last-shared";
 
 fn refused(code: &str, message: impl Into<String>) -> CallError {
     CallError::Refused {
@@ -541,6 +544,211 @@ fn instance_path(project: &str, name: &str) -> String {
     format!("/1.0/instances/{}?project={}", seg(name), seg(project))
 }
 
+/// The move snapshots of a plan, one per round, the final one last: `arca-move-<the move id's 12 hex>-<round>`. They
+/// are a function of the digest, so the digest binds them, and no two plans share them.
+fn snapshot_names(digest: &str, rounds_total: u64) -> Vec<String> {
+    (1..=rounds_total)
+        .map(|round| format!("{MOVE_SNAPSHOT_PREFIX}{}-{round}", &digest[..12.min(digest.len())]))
+        .collect()
+}
+
+/// Whether a refresh between these two drivers can send only the difference from a snapshot both sides share, and why
+/// not when it cannot. Verified on Incus 7.6 for btrfs on both sides; no other pair is taken as one until it is.
+fn delta_driver(source: Option<&str>, target: Option<&str>) -> Result<(), String> {
+    match (source, target) {
+        (Some("btrfs"), Some("btrfs")) => Ok(()),
+        (Some(source), Some(target)) if source == target => Err(format!(
+            "the pools are {source} on both hosts: this build takes move snapshots only for btrfs on both, the pair verified to refresh from a shared snapshot; each refresh is Incus's own, and may resend everything"
+        )),
+        (Some(source), Some(target)) => Err(format!(
+            "the pool is {source} here and {target} on the target: Incus refreshes between two drivers by rsync, with no shared snapshot, so no move snapshot is taken"
+        )),
+        _ => Err("a pool's driver could not be read, so no move snapshot is taken".to_string()),
+    }
+}
+
+/// The driver a pool's own document names.
+fn pool_driver(writer: &MoveWriter, pool: &str) -> Option<String> {
+    writer
+        .get(&format!("/1.0/storage-pools/{}", seg(pool)))
+        .ok()
+        .and_then(|doc| text(&doc, "driver").map(str::to_string))
+}
+
+/// One object a round copies: the container, or one of its custom volumes, with where it is kept on each side.
+#[derive(Debug, Clone)]
+struct Object {
+    /// `None` for the container; the pool for a custom volume.
+    pool: Option<String>,
+    name: String,
+    here: String,
+    there: String,
+    /// Whether its refresh sends the difference from a shared move snapshot (btrfs on both sides).
+    delta: bool,
+}
+
+impl Object {
+    fn of(one: &Value) -> Vec<Object> {
+        let project = one["project"].as_str().unwrap_or_default();
+        let mut out: Vec<Object> = one["volumes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|volume| {
+                let here = volume["project"].as_str().unwrap_or("default").to_string();
+                Object {
+                    pool: Some(volume["pool"].as_str().unwrap_or_default().to_string()),
+                    name: volume["name"].as_str().unwrap_or_default().to_string(),
+                    there: volume["targetProject"]
+                        .as_str()
+                        .map_or_else(|| here.clone(), str::to_string),
+                    here,
+                    delta: volume["snapshots"] == "delta",
+                }
+            })
+            .collect();
+        out.push(Object {
+            pool: None,
+            name: one["name"].as_str().unwrap_or_default().to_string(),
+            here: project.to_string(),
+            there: project.to_string(),
+            delta: one["snapshots"]["mode"] == "delta",
+        });
+        out
+    }
+
+    /// The object as the journal names it.
+    fn json(&self, snapshot: &str) -> Value {
+        match &self.pool {
+            None => json!({ "kind": "instance", "project": self.here, "name": self.name, "snapshot": snapshot }),
+            Some(pool) => json!({
+                "kind": "volume", "pool": pool, "name": self.name, "project": self.here,
+                "targetProject": self.there, "snapshot": snapshot,
+            }),
+        }
+    }
+
+    /// The object a journal entry names, and its snapshot.
+    fn from_json(entry: &Value) -> Option<(Object, String)> {
+        let snapshot = entry["snapshot"].as_str()?.to_string();
+        let here = entry["project"].as_str()?.to_string();
+        let object = Object {
+            pool: (entry["kind"] == "volume").then(|| entry["pool"].as_str().unwrap_or_default().to_string()),
+            name: entry["name"].as_str()?.to_string(),
+            there: entry["targetProject"].as_str().map_or_else(|| here.clone(), str::to_string),
+            here,
+            delta: true,
+        };
+        Some((object, snapshot))
+    }
+
+    fn label(&self) -> String {
+        match &self.pool {
+            None => format!("{}/{}", self.here, self.name),
+            Some(pool) => format!("volume {pool}/{}", self.name),
+        }
+    }
+
+    fn what(&self) -> String {
+        match &self.pool {
+            None => format!("the container {}/{}", self.here, self.name),
+            Some(pool) => format!("the custom volume {pool}/{}", self.name),
+        }
+    }
+
+    fn snapshots(&self, writer: &MoveWriter, target: bool) -> Result<Vec<Snapshot>, IncusError> {
+        let project = if target { &self.there } else { &self.here };
+        match &self.pool {
+            None => writer.snapshots(project, &self.name),
+            Some(pool) => writer.volume_snapshots(project, pool, &self.name),
+        }
+    }
+
+    fn take(&self, source: &MoveWriter, snapshot: &str) -> Result<(), IncusError> {
+        match &self.pool {
+            None => source.create_snapshot(&self.here, &self.name, snapshot),
+            Some(pool) => source.create_volume_snapshot(&self.here, pool, &self.name, snapshot),
+        }
+    }
+
+    /// Deletes the move snapshot on one side: `Ok(true)` when it was deleted, `Ok(false)` when it was not there.
+    fn drop_snapshot(
+        &self,
+        writer: &MoveWriter,
+        target: bool,
+        snapshot: &str,
+    ) -> Result<bool, IncusError> {
+        let project = if target { &self.there } else { &self.here };
+        let outcome = delete_patiently(|| match &self.pool {
+            None => writer.delete_snapshot(project, &self.name, snapshot),
+            Some(pool) => writer.delete_volume_snapshot(project, pool, &self.name, snapshot),
+        });
+        match outcome {
+            Ok(()) => Ok(true),
+            Err(IncusError::Status { code: 404, .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Whether two sides hold the same snapshot: the same name and, when both give it, the same creation time (as Incus's
+/// refresh compares them).
+fn same_snapshot(here: &Snapshot, there: &Snapshot) -> bool {
+    here.name == there.name
+        && match (&here.created_at, &there.created_at) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+}
+
+/// What deleting move snapshots did: the ones deleted (or found gone) on every side asked, as journal entries, and the
+/// ones left, in words.
+#[derive(Debug, Default)]
+struct SnapshotCleanup {
+    deleted: Vec<Value>,
+    labels: Vec<String>,
+    left: Vec<String>,
+}
+
+/// Deletes each move snapshot in `entries` on the target (when `target` is given) and then on the source (when `source`
+/// is given). Only names this move took are ever passed here, and the writer refuses any other.
+fn drop_snapshots(
+    entries: &[Value],
+    source: Option<&MoveWriter>,
+    target: Option<(&MoveWriter, &str)>,
+) -> SnapshotCleanup {
+    let mut out = SnapshotCleanup::default();
+    for entry in entries {
+        let Some((object, snapshot)) = Object::from_json(entry) else {
+            continue;
+        };
+        let mut all = true;
+        let sides = target
+            .map(|(writer, name)| (writer, true, name.to_string()))
+            .into_iter()
+            .chain(source.map(|writer| (writer, false, "this host".to_string())));
+        for (writer, on_target, side) in sides {
+            match object.drop_snapshot(writer, on_target, &snapshot) {
+                Ok(true) => out
+                    .labels
+                    .push(format!("{}@{snapshot} on {side}", object.label())),
+                Ok(false) => {}
+                Err(error) => {
+                    all = false;
+                    out.left.push(format!(
+                        "the move snapshot {}@{snapshot} on {side} could not be deleted: {error}",
+                        object.label()
+                    ));
+                }
+            }
+        }
+        if all {
+            out.deleted.push(entry.clone());
+        }
+    }
+    out
+}
+
 /// The words of a row's failing checks, for a blocked plan: `size: <detail>`. A `devices` finding about a custom volume
 /// the target lacks does not count when that volume is one of `moved` (the devices whose volumes the move takes along).
 fn no_go_reasons(row: &Value, moved: &[String]) -> Vec<String> {
@@ -583,11 +791,16 @@ fn no_go_reasons(row: &Value, moved: &[String]) -> Vec<String> {
     reasons
 }
 
-/// The downtime a card estimates, in seconds: the stop, the start and the checks, and a last delta of 1% of the data at
-/// 50 MiB/s. The move measures the real one.
-fn estimated_downtime(bytes: u64) -> u64 {
-    let delta = bytes.saturating_mul(ASSUMED_DELTA_PERCENT) / 100;
-    ASSUMED_STOP_START_SECONDS + delta.div_ceil(ASSUMED_RATE)
+/// The downtime a card estimates, in seconds: the stop, the start and the checks, and the last round at 50 MiB/s: a delta
+/// of 1% of the data when the move refreshes from a shared snapshot, else the whole data (a refresh with no shared
+/// snapshot may resend everything). The move measures the real one.
+fn estimated_downtime(bytes: u64, delta: bool) -> u64 {
+    let last = if delta {
+        bytes.saturating_mul(ASSUMED_DELTA_PERCENT) / 100
+    } else {
+        bytes
+    };
+    ASSUMED_STOP_START_SECONDS + last.div_ceil(ASSUMED_RATE)
 }
 
 /// The TCP port of a proxy that listens on every address of its host (`0.0.0.0` or `::`).
@@ -683,6 +896,8 @@ struct Progress {
     /// The bytes Incus says it moved of the stream it sends now, and its rate.
     processed: Option<u64>,
     speed: Option<u64>,
+    /// Whether the object it sends now goes whole (the first round, or a refresh without a shared snapshot).
+    full: bool,
 }
 
 /// What one instance's run made and did, for its rollback: the uuid of the copy it made on the target, the custom
@@ -692,6 +907,10 @@ struct Made {
     target_uuid: Option<String>,
     volumes: Vec<Value>,
     stopped_source: bool,
+    /// The move snapshots this run took and has not yet deleted on both sides, as the journal names them.
+    snapshots: Vec<Value>,
+    /// The last round's bytes and mode.
+    last_round: Option<(u64, String)>,
 }
 
 /// What the source looked like just before the stop: its file for the spot-check, and the TCP ports of its wildcard
@@ -903,6 +1122,77 @@ impl Moves {
                 .cloned()
                 .unwrap_or(Value::Null);
             let measured = size["measuredBytes"].as_u64().unwrap_or(0);
+            // The snapshot policy: the container's root and each custom volume refresh from a shared move snapshot only
+            // when btrfs holds them on both sides.
+            let root = delta_driver(
+                driver["sourceDriver"].as_str(),
+                driver["targetDriver"].as_str(),
+            );
+            let mut volumes = volumes;
+            for volume in &mut volumes {
+                let pool = volume["pool"].as_str().unwrap_or_default().to_string();
+                let delta = delta_driver(
+                    pool_driver(&source, &pool).as_deref(),
+                    target_writer
+                        .as_ref()
+                        .and_then(|writer| pool_driver(writer, &pool))
+                        .as_deref(),
+                );
+                volume["snapshots"] = json!(if delta.is_ok() { "delta" } else { "none" });
+            }
+            let delta = root.is_ok();
+            let total = rounds + 1;
+            let expected: Vec<u64> = (1..=total)
+                .map(|round| {
+                    if round == 1 || !delta {
+                        measured
+                    } else {
+                        measured.saturating_mul(ASSUMED_DELTA_PERCENT) / 100
+                    }
+                })
+                .collect();
+            let order: Vec<String> = (1..=rounds)
+                .map(|round| match (round, delta) {
+                    (1, true) => "take move snapshot 1, then a full copy while it runs, not frozen, with move snapshot 1, its own snapshots and custom volumes".to_string(),
+                    (1, false) => "a full copy while it runs, not frozen, with its snapshots and custom volumes".to_string(),
+                    (_, true) => format!(
+                        "take move snapshot {round}, then refresh from move snapshot {} while it runs, not frozen: only what changed since it (about {} expected), then delete move snapshot {} on both hosts",
+                        round - 1,
+                        human(expected[(round - 1) as usize]),
+                        round - 1
+                    ),
+                    (_, false) => format!(
+                        "refresh {} while it runs, not frozen: Incus's own refresh, with no shared snapshot; it may resend everything",
+                        round - 1
+                    ),
+                })
+                .collect();
+            let cutover: Vec<String> = if delta {
+                vec![
+                    "stop the source".to_string(),
+                    format!("take move snapshot {total}, the source stopped"),
+                    format!(
+                        "send the last delta from move snapshot {rounds}, consistent (about {} expected)",
+                        human(expected[rounds as usize])
+                    ),
+                    "start the copy on the target".to_string(),
+                ]
+            } else {
+                vec![
+                    "stop the source".to_string(),
+                    "send the last refresh, consistent (no shared snapshot: it may resend everything)".to_string(),
+                    "start the copy on the target".to_string(),
+                ]
+            };
+            let snapshots = json!({
+                "policy": SNAPSHOT_POLICY,
+                "mode": if delta { "delta" } else { "none" },
+                "why": match &root {
+                    Ok(()) => "btrfs on both hosts: each round after the first refreshes from the last move snapshot both hosts share, so it sends only what changed since".to_string(),
+                    Err(why) => why.clone(),
+                },
+                "prefix": MOVE_SNAPSHOT_PREFIX,
+            });
             let expanded = doc
                 .get("expanded_devices")
                 .cloned()
@@ -938,15 +1228,11 @@ impl Moves {
                 "volumes": volumes,
                 "rounds": {
                     "preCopy": rounds,
-                    "order": (1..=rounds)
-                        .map(|round| if round == 1 {
-                            "a full copy while it runs, not frozen, with its snapshots and custom volumes".to_string()
-                        } else {
-                            format!("refresh {} while it runs, not frozen: only what changed", round - 1)
-                        })
-                        .collect::<Vec<_>>(),
+                    "order": order,
+                    "expectedBytes": expected,
                 },
-                "cutover": ["stop the source", "send the last delta, consistent", "start the copy on the target"],
+                "snapshots": snapshots,
+                "cutover": cutover,
                 "verify": [
                     "the copy runs, and still runs after the checks",
                     "each network card that had an address has one",
@@ -956,7 +1242,7 @@ impl Moves {
                 ],
                 "spotCheck": one.spot_check,
                 "spotCheckOnVolume": on_volume,
-                "estimatedDowntimeSeconds": estimated_downtime(measured),
+                "estimatedDowntimeSeconds": estimated_downtime(measured, delta),
             }));
         }
         let transport = match (addresses.first(), &certificate) {
@@ -1016,6 +1302,8 @@ impl Moves {
             "rollback": ROLLBACK_PROMISE,
         });
         let digest = digest_of(&plan);
+        // The names come from the digest, so they are recorded beside what it covers: the digest binds them through it.
+        Self::name_snapshots(&mut plan, &digest);
         let now = self.now();
         plan["digest"] = json!(digest);
         plan["createdAt"] = json!(now);
@@ -1037,6 +1325,16 @@ impl Moves {
             let needed = instance["bytes"]["needed"].as_u64().unwrap_or(0);
             let rounds = instance["rounds"]["preCopy"].as_u64().unwrap_or(0);
             let volumes = instance["volumes"].as_array().map_or(0, Vec::len);
+            let delta = instance["snapshots"]["mode"] == "delta";
+            let rounds_text = if delta {
+                format!(
+                    "{rounds} copy round(s) while it runs, not frozen, each after the first a delta from the last snapshot both hosts share, then the stop, a last delta and the start"
+                )
+            } else {
+                format!(
+                    "{rounds} copy round(s) while it runs, not frozen, then the stop, a last refresh with no shared snapshot (it may resend everything) and the start"
+                )
+            };
             rows.push((
                 format!(
                     "Move {}/{}",
@@ -1044,7 +1342,7 @@ impl Moves {
                     instance["name"].as_str().unwrap_or("?")
                 ),
                 format!(
-                    "needs {} on {target}'s pool {}{}; {rounds} copy round(s) while it runs, not frozen, then the stop, the last delta and the start; downtime about {} s (an estimate: the move measures the real one)",
+                    "needs {} on {target}'s pool {}{}; {rounds_text}; downtime about {} s (an estimate: the move measures the real one)",
                     human(needed),
                     instance["targetPool"].as_str().unwrap_or("?"),
                     if volumes == 0 {
@@ -1053,6 +1351,30 @@ impl Moves {
                         format!(", with {volumes} custom volume(s)")
                     },
                     instance["estimatedDowntimeSeconds"].as_u64().unwrap_or(0)
+                ),
+            ));
+        }
+        let names: Vec<String> = plan["instances"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|one| {
+                let names = one["snapshots"]["names"].as_array()?;
+                let first = names.first()?.as_str()?;
+                let last = names.last()?.as_str()?;
+                Some(format!(
+                    "{}/{}: {first} to {last}",
+                    one["project"].as_str().unwrap_or("?"),
+                    one["name"].as_str().unwrap_or("?")
+                ))
+            })
+            .collect();
+        if !names.is_empty() {
+            rows.push((
+                "Snapshots".to_string(),
+                format!(
+                    "Arca takes its own snapshots ({}), keeps only the last one both hosts share, and deletes them when you finish the move or on a rollback; your own snapshots are never touched",
+                    names.join("; ")
                 ),
             ));
         }
@@ -1083,6 +1405,27 @@ impl Moves {
             "kept, stopped, with boot.autostart off, on this host after a verified move: it is deleted only when you finish the move".to_string(),
         ));
         rows
+    }
+
+    /// Records the move snapshots' names in each instance of `plan`: one per round when any of its objects refreshes
+    /// from a shared snapshot, none otherwise.
+    fn name_snapshots(plan: &mut Value, digest: &str) {
+        let total = plan["rounds"].as_u64().unwrap_or(DEFAULT_ROUNDS) + 1;
+        for one in plan["instances"].as_array_mut().into_iter().flatten() {
+            let any = Object::of(one).iter().any(|object| object.delta);
+            one["snapshots"]["names"] = json!(if any {
+                snapshot_names(digest, total)
+            } else {
+                Vec::new()
+            });
+        }
+    }
+
+    /// Whether the plan's snapshot names are the ones its digest gives: a plan file altered on disk is not run.
+    fn names_hold(plan: &Value) -> bool {
+        let mut expected = plan.clone();
+        Self::name_snapshots(&mut expected, plan["digest"].as_str().unwrap_or_default());
+        expected["instances"] == plan["instances"]
     }
 
     fn refs_of(plan: &Value) -> Vec<Value> {
@@ -1132,6 +1475,16 @@ impl Moves {
                 if a[key] != b[key] {
                     out.push(format!("{label}: {words}"));
                 }
+            }
+            let policy = |one: &Value| {
+                let mut policy = one["snapshots"].clone();
+                if let Some(policy) = policy.as_object_mut() {
+                    policy.remove("names");
+                }
+                policy
+            };
+            if policy(a) != policy(b) {
+                out.push(format!("{label}: its snapshot policy"));
             }
             let needed = a["bytes"]["needed"].as_u64().unwrap_or(0);
             let measured = b["bytes"]["measured"].as_u64().unwrap_or(u64::MAX);
@@ -1200,6 +1553,12 @@ impl Moves {
                     .to_string(),
             })
             .collect();
+        if !Self::names_hold(&plan) {
+            return Err(refused(
+                "PlanChanged",
+                "the plan's move snapshot names are not the ones its digest gives, so nothing moved. Plan it again for a new card",
+            ));
+        }
         let rounds = plan["rounds"].as_u64().unwrap_or(DEFAULT_ROUNDS);
         let fresh = self.compute(&wanted, &target_name, rounds)?;
         if !fresh.go {
@@ -1399,10 +1758,12 @@ impl Moves {
             Ok(downtime) => {
                 // A kept source must not come back by itself on a reboot of this host, next to its copy.
                 let autostart_off = source.disable_autostart(&project, &name).is_ok();
+                let (final_bytes, final_mode) = made.last_round.clone().unzip();
                 self.note(json!({
                     "event": "result", "at": self.now(), "move": id, "project": project, "name": name,
                     "result": "moved", "downtimeMs": downtime, "reason": null,
                     "targetUuid": made.target_uuid, "autostartOff": autostart_off,
+                    "finalRoundBytes": final_bytes, "finalRoundMode": final_mode,
                 }));
                 "moved"
             }
@@ -1416,7 +1777,7 @@ impl Moves {
                     "event": "rollback", "at": self.now(), "move": id, "project": project, "name": name,
                     "reason": reason, "sourceIntact": rolled.source_intact,
                     "targetRemoved": rolled.target_removed, "sourceRunning": rolled.source_running,
-                    "detail": rolled.detail,
+                    "detail": rolled.detail, "snapshots": rolled.snapshots,
                 }));
                 let (result, reason) = if rolled.clean {
                     ("rolled_back", reason)
@@ -1479,7 +1840,7 @@ impl Moves {
         // The rounds while it runs, not frozen.
         for round in 1..=pre {
             self.check_room(dest, pool, round_room(round), target_name)?;
-            self.copy_round(
+            let stale = self.copy_round(
                 id,
                 one,
                 (source, dest),
@@ -1488,6 +1849,7 @@ impl Moves {
                 (round, total_rounds),
                 made,
             )?;
+            self.drop_stale(id, one, (source, dest), target_name, made, &stale);
         }
         // The cutover. Whether the source runs is read now, not at the begin: it may have been started or stopped
         // during the rounds.
@@ -1516,7 +1878,9 @@ impl Moves {
             );
         }
         self.check_room(dest, pool, round_room(round), target_name)?;
-        self.copy_round(
+        // The final round: this round's move snapshot is taken of the stopped source, and the last delta is sent from
+        // the snapshot both sides share. Its stale snapshots are deleted only after the checks, outside the downtime.
+        let stale = self.copy_round(
             id,
             one,
             (source, dest),
@@ -1584,6 +1948,7 @@ impl Moves {
         if !verified {
             return Err("the move journal could not record the passed checks".to_string());
         }
+        self.drop_stale(id, one, (source, dest), target_name, made, &stale);
         Ok(downtime)
     }
 
@@ -1694,8 +2059,11 @@ impl Moves {
     }
 
     /// One round: each custom volume, then the instance, pushed by the source's Incus to the target's. The rounds while
-    /// it runs do not freeze it; the last one, after the stop, is consistent. Journals the round with what it moved, its
-    /// rate, how long it took and the time left.
+    /// it runs do not freeze it; the last one, after the stop, is consistent. Before anything is sent, each object that
+    /// refreshes from a shared snapshot gets this round's move snapshot on the source; a refresh is a delta only when
+    /// the target is read holding the last move snapshot this host holds (same name, same creation time), and a full
+    /// copy otherwise, said so in the journal. Journals the round with what it moved per object, its mode, rate and time.
+    /// Answers the older move snapshots the round made stale: the caller deletes them.
     #[allow(clippy::too_many_arguments)]
     fn copy_round(
         &self,
@@ -1706,88 +2074,239 @@ impl Moves {
         certificate: &str,
         (round, of): (u64, u64),
         made: &mut Made,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<Value>, String> {
         let project = one["project"].as_str().unwrap_or_default();
         let name = one["name"].as_str().unwrap_or_default();
         let refresh = round > 1;
         let last = round == of;
         let started = Instant::now();
+        let objects = Object::of(one);
+        let names: Vec<String> = one["snapshots"]["names"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let snapshot = names.get((round - 1) as usize).cloned();
         self.set_live(id, project, name, |progress| {
             progress.round = round;
             progress.done = 0;
             progress.processed = None;
             progress.speed = None;
+            progress.full = !refresh;
             if progress.phase != "cutover" {
                 progress.phase = "copying".to_string();
             }
         });
+        // This round's move snapshots, all taken before anything is sent, as near one moment as can be.
+        let mut taken: Vec<Option<String>> = vec![None; objects.len()];
+        let mut notes: Vec<Vec<String>> = vec![Vec::new(); objects.len()];
+        if let Some(snapshot) = &snapshot {
+            for (index, object) in objects.iter().enumerate() {
+                if !object.delta {
+                    continue;
+                }
+                match object.take(source, snapshot) {
+                    Ok(()) => {
+                        let entry = object.json(snapshot);
+                        made.snapshots.push(entry.clone());
+                        // A rollback, now or after a stop of the kernel, deletes only the snapshots these lines name.
+                        if !self.note(json!({
+                            "event": "snapshot", "at": self.now(), "move": id, "project": project, "name": name,
+                            "step": "taken", "round": round, "snapshot": entry,
+                        })) {
+                            return Err("the move journal could not record the move snapshot it took, so the move stops here".to_string());
+                        }
+                        taken[index] = Some(snapshot.clone());
+                    }
+                    Err(error) => notes[index].push(format!(
+                        "move snapshot {snapshot} could not be taken of {} ({error}), so the next round has no new snapshot to refresh from",
+                        object.what()
+                    )),
+                }
+            }
+        }
         let mut moved = 0u64;
-        for volume in one["volumes"].as_array().into_iter().flatten() {
-            let pool = volume["pool"].as_str().unwrap_or_default();
-            let volume_name = volume["name"].as_str().unwrap_or_default();
-            let here = volume["project"].as_str().unwrap_or("default");
-            let there = volume["targetProject"].as_str().unwrap_or(here);
-            let what = format!("the custom volume {pool}/{volume_name}");
-            let doc = source
-                .get(&volume_path(pool, volume_name, here))
-                .map_err(|error| format!("{what} could not be read here: {error}"))?;
-            let receive = dest
-                .receive_volume(there, pool, volume_name, &doc, refresh)
-                .map_err(|error| format!("the target did not take {what}: {error}"))?;
-            let push = |to: &PushTarget| source.push_volume(here, pool, volume_name, to);
-            let landed =
-                |dest: &MoveWriter| dest.get(&volume_path(pool, volume_name, there)).is_ok();
-            moved += self.push_to(
-                (id, project, name),
-                source,
-                dest,
+        let mut details = Vec::new();
+        let mut stale = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            let earlier = &names[..names.len().min((round - 1) as usize)];
+            let (mode, base) = if !refresh {
+                ("full", None)
+            } else if !object.delta {
+                notes[index].push(
+                    "no move snapshot is shared on this pool: Incus's own refresh".to_string(),
+                );
+                ("refresh", None)
+            } else {
+                match shared_base(source, dest, object, earlier) {
+                    Ok(base) => ("delta", Some(base)),
+                    Err(why) => {
+                        notes[index].push(why);
+                        ("full", None)
+                    }
+                }
+            };
+            self.set_live(id, project, name, |progress| progress.full = mode == "full");
+            let bytes = self.push_object(
+                (id, one),
+                object,
+                (source, dest),
                 addresses,
                 certificate,
-                &receive,
-                &what,
-                push,
-                landed,
+                (refresh, last),
+                made,
             )?;
-            if !refresh {
-                self.record(id, one, dest, made, Some(volume))?;
+            moved += bytes;
+            // Once the target holds this round's snapshot as this host does, it is the shared one, and the older move
+            // snapshots of the object are stale on both sides. Otherwise they are kept, so the next round can still
+            // refresh from one.
+            if let Some(new) = &taken[index] {
+                if shares(source, dest, object, new) {
+                    stale.extend(
+                        made.snapshots
+                            .iter()
+                            .filter(|entry| {
+                                Object::from_json(entry).is_some_and(|(other, snapshot)| {
+                                    other.pool == object.pool
+                                        && other.name == object.name
+                                        && snapshot != *new
+                                })
+                            })
+                            .cloned(),
+                    );
+                } else {
+                    notes[index].push(format!(
+                        "the target was not read holding {new} after the round, so the older move snapshots are kept"
+                    ));
+                }
             }
+            details.push(json!({
+                "object": object.label(), "mode": mode, "base": base, "snapshot": taken[index],
+                "bytes": bytes, "why": if notes[index].is_empty() { Value::Null } else { json!(notes[index].join("; ")) },
+            }));
             self.set_live(id, project, name, |progress| {
                 progress.done = moved;
                 progress.processed = None;
             });
         }
-        let what = format!("the container {project}/{name}");
-        let doc = source
-            .get(&instance_path(project, name))
-            .map_err(|error| format!("{what} could not be read here: {error}"))?;
-        let receive = dest
-            .receive_instance(project, name, &doc, refresh)
-            .map_err(|error| format!("the target did not take {what}: {error}"))?;
-        let push = |to: &PushTarget| source.push_instance(project, name, to, last);
-        let landed = |dest: &MoveWriter| dest.get(&instance_path(project, name)).is_ok();
-        moved += self.push_to(
-            (id, project, name),
-            source,
-            dest,
-            addresses,
-            certificate,
-            &receive,
-            &what,
-            push,
-            landed,
-        )?;
-        if !refresh {
-            self.record(id, one, dest, made, None)?;
-        }
+        let modes: Vec<&str> = details
+            .iter()
+            .filter_map(|detail| detail["mode"].as_str())
+            .collect();
+        let mode = if modes.iter().all(|mode| *mode == modes[0]) {
+            modes[0]
+        } else {
+            "mixed"
+        };
         let elapsed = started.elapsed().as_millis() as u64;
         let rate = (elapsed > 0).then(|| moved.saturating_mul(1000) / elapsed.max(1));
         self.note(json!({
             "event": "round", "at": self.now(), "move": id, "project": project, "name": name,
-            "round": round, "of": of, "refresh": refresh, "final": last,
+            "round": round, "of": of, "refresh": refresh, "final": last, "mode": mode,
+            "base": details.last().map_or(Value::Null, |detail| detail["base"].clone()),
+            "snapshot": snapshot.filter(|_| taken.iter().any(Option::is_some)),
+            "objects": details,
             "bytes": moved, "elapsedMs": elapsed, "rateBytesPerSecond": rate,
             "timeLeftMs": if last { json!(0) } else { Value::Null },
         }));
-        Ok(())
+        made.last_round = Some((moved, mode.to_string()));
+        Ok(stale)
+    }
+
+    /// Deletes the move snapshots a round made stale, on the target and then on this host, and journals it. A snapshot
+    /// that could not be deleted is said in the journal; the finish or a rollback tries it again.
+    fn drop_stale(
+        &self,
+        id: &str,
+        one: &Value,
+        (source, dest): (&MoveWriter, &MoveWriter),
+        target_name: &str,
+        made: &mut Made,
+        stale: &[Value],
+    ) {
+        if stale.is_empty() {
+            return;
+        }
+        let done = drop_snapshots(stale, Some(source), Some((dest, target_name)));
+        made.snapshots.retain(|entry| !done.deleted.contains(entry));
+        self.note(json!({
+            "event": "snapshot", "at": self.now(), "move": id,
+            "project": one["project"], "name": one["name"], "step": "deleted",
+            "deleted": done.deleted, "labels": done.labels, "left": done.left,
+        }));
+    }
+
+    /// Pushes one object of a round (a custom volume or the container) and, in the first round, records what landed.
+    /// Answers the bytes Incus said it moved.
+    #[allow(clippy::too_many_arguments)]
+    fn push_object(
+        &self,
+        (id, one): (&str, &Value),
+        object: &Object,
+        (source, dest): (&MoveWriter, &MoveWriter),
+        addresses: &mut Vec<String>,
+        certificate: &str,
+        (refresh, last): (bool, bool),
+        made: &mut Made,
+    ) -> Result<u64, String> {
+        let project = one["project"].as_str().unwrap_or_default();
+        let name = one["name"].as_str().unwrap_or_default();
+        let what = object.what();
+        let bytes = match &object.pool {
+            Some(pool) => {
+                let (here, there, volume_name) = (&object.here, &object.there, &object.name);
+                let doc = source
+                    .get(&volume_path(pool, volume_name, here))
+                    .map_err(|error| format!("{what} could not be read here: {error}"))?;
+                let receive = dest
+                    .receive_volume(there, pool, volume_name, &doc, refresh)
+                    .map_err(|error| format!("the target did not take {what}: {error}"))?;
+                let push = |to: &PushTarget| source.push_volume(here, pool, volume_name, to);
+                let landed =
+                    |dest: &MoveWriter| dest.get(&volume_path(pool, volume_name, there)).is_ok();
+                self.push_to(
+                    (id, project, name),
+                    source,
+                    dest,
+                    addresses,
+                    certificate,
+                    &receive,
+                    &what,
+                    push,
+                    landed,
+                )?
+            }
+            None => {
+                let doc = source
+                    .get(&instance_path(project, name))
+                    .map_err(|error| format!("{what} could not be read here: {error}"))?;
+                let receive = dest
+                    .receive_instance(project, name, &doc, refresh)
+                    .map_err(|error| format!("the target did not take {what}: {error}"))?;
+                let push = |to: &PushTarget| source.push_instance(project, name, to, last);
+                let landed = |dest: &MoveWriter| dest.get(&instance_path(project, name)).is_ok();
+                self.push_to(
+                    (id, project, name),
+                    source,
+                    dest,
+                    addresses,
+                    certificate,
+                    &receive,
+                    &what,
+                    push,
+                    landed,
+                )?
+            }
+        };
+        if !refresh {
+            let volume = object.pool.as_ref().map(|pool| {
+                json!({ "pool": pool, "name": object.name, "targetProject": object.there })
+            });
+            self.record(id, one, dest, made, volume.as_ref())?;
+        }
+        Ok(bytes)
     }
 
     /// Pushes one object to its receiving operation, trying each of the target's addresses in order, as Incus's own
@@ -2187,6 +2706,8 @@ impl Moves {
                 target_uuid: instance.target_uuid.clone(),
                 volumes: instance.created_volumes.clone(),
                 stopped_source: instance.stopped_source,
+                snapshots: instance.snapshots.clone(),
+                last_round: None,
             };
             let rolled = match &target {
                 Ok(target) => rollback(
@@ -2204,6 +2725,7 @@ impl Moves {
                     detail: vec![format!(
                         "the target was not reached ({why}), so nothing was deleted or started"
                     )],
+                    snapshots: json!({ "deleted": [], "left": [] }),
                 },
             };
             let reason = format!("{stopped}; the next start rolled it back");
@@ -2211,7 +2733,7 @@ impl Moves {
                 "event": "rollback", "at": self.now(), "move": record.id, "project": instance.project,
                 "name": instance.name, "reason": reason, "sourceIntact": rolled.source_intact,
                 "targetRemoved": rolled.target_removed, "sourceRunning": rolled.source_running,
-                "detail": rolled.detail, "interrupted": true,
+                "detail": rolled.detail, "snapshots": rolled.snapshots, "interrupted": true,
             }));
             let (result, reason) = if rolled.clean {
                 ("rolled_back", reason)
@@ -2280,6 +2802,59 @@ fn pool_free(writer: &MoveWriter, pool: &str) -> Option<u64> {
     let total = space.pointer("/space/total")?.as_u64()?;
     let used = space.pointer("/space/used")?.as_u64()?;
     Some(total.saturating_sub(used))
+}
+
+/// The newest of this move's `earlier` snapshots that both sides hold as the same snapshot: what a refresh of `object`
+/// sends its difference from. Why not, when there is none: the round is then a full copy.
+fn shared_base(
+    source: &MoveWriter,
+    dest: &MoveWriter,
+    object: &Object,
+    earlier: &[String],
+) -> Result<String, String> {
+    let mine = object.snapshots(source, false).map_err(|error| {
+        format!(
+            "the snapshots of {} could not be read here ({error}), so this round is a full copy",
+            object.what()
+        )
+    })?;
+    let theirs = object.snapshots(dest, true).map_err(|error| {
+        format!(
+            "the snapshots of {} could not be read on the target ({error}), so this round is a full copy",
+            object.what()
+        )
+    })?;
+    for name in earlier.iter().rev() {
+        let Some(here) = mine.iter().find(|snapshot| snapshot.name == *name) else {
+            continue;
+        };
+        if theirs.iter().any(|there| same_snapshot(here, there)) {
+            return Ok(name.clone());
+        }
+    }
+    let wanted = earlier
+        .iter()
+        .rev()
+        .find(|name| mine.iter().any(|snapshot| snapshot.name == **name))
+        .or(earlier.last())
+        .map_or("an earlier move snapshot", String::as_str);
+    Err(format!(
+        "the target does not hold {wanted} as this host does, so this round is a full copy of {}",
+        object.what()
+    ))
+}
+
+/// Whether both sides hold the move snapshot `name` of `object` as the same snapshot.
+fn shares(source: &MoveWriter, dest: &MoveWriter, object: &Object, name: &str) -> bool {
+    let here = object
+        .snapshots(source, false)
+        .ok()
+        .and_then(|list| list.into_iter().find(|snapshot| snapshot.name == name));
+    let there = object.snapshots(dest, true).ok();
+    match (here, there) {
+        (Some(here), Some(there)) => there.iter().any(|snapshot| same_snapshot(&here, snapshot)),
+        _ => false,
+    }
 }
 
 /// The network cards of a running instance that hold a global address now.
@@ -2352,6 +2927,77 @@ struct RolledBack {
     source_running: bool,
     clean: bool,
     detail: Vec<String>,
+    /// The move snapshots deleted and left: `{deleted, left}`.
+    snapshots: Value,
+}
+
+/// Deletes the move snapshots a rollback may delete: on the source only while it is read back as the plan's instance
+/// (and a volume's only while that volume is read back here), on the target only on a copy whose uuid this move
+/// recorded and that the rollback keeps (a copy it deletes takes its snapshots with it). Answers what was deleted and
+/// what was left.
+fn rollback_snapshots(
+    source: &MoveWriter,
+    dest: &MoveWriter,
+    made: &Made,
+    source_intact: bool,
+    target_name: &str,
+) -> SnapshotCleanup {
+    let mut out = SnapshotCleanup::default();
+    for entry in &made.snapshots {
+        let Some((object, snapshot)) = Object::from_json(entry) else {
+            continue;
+        };
+        // On the target only a copy this move recorded, and only when the rollback keeps it: a copy it deletes takes
+        // its snapshots with it.
+        let (source_ours, target_ours) = match &object.pool {
+            None => (
+                source_intact,
+                !source_intact
+                    && made.target_uuid.is_some()
+                    && dest
+                        .get(&instance_path(&object.there, &object.name))
+                        .ok()
+                        .as_ref()
+                        .and_then(uuid_of)
+                        == made.target_uuid,
+            ),
+            Some(pool) => {
+                let source_ours = source_intact
+                    && source
+                        .get(&volume_path(pool, &object.name, &object.here))
+                        .is_ok();
+                (
+                source_ours,
+                !source_ours && made.volumes.iter().any(|volume| {
+                    volume["pool"] == pool.as_str()
+                        && volume["name"] == object.name.as_str()
+                        && dest
+                            .get(&volume_path(pool, &object.name, &object.there))
+                            .ok()
+                            .is_some_and(|doc| {
+                                !volume["uuid"].is_string()
+                                    || uuid_of(&doc).as_deref() == volume["uuid"].as_str()
+                            })
+                }),
+                )
+            }
+        };
+        let done = drop_snapshots(
+            std::slice::from_ref(entry),
+            source_ours.then_some(source),
+            target_ours.then_some((dest, target_name)),
+        );
+        out.labels.extend(done.labels);
+        out.left.extend(done.left);
+        if !source_ours {
+            // The source is not read back as the plan's: what it holds is not this move's to delete.
+            out.left.push(format!(
+                "the move snapshot {}@{snapshot} on this host was not deleted: the source, or that volume, was not read back here as the plan's",
+                object.label()
+            ));
+        }
+    }
+    out
 }
 
 /// Rolls one instance back, under the rule: no copy is deleted unless the source is read back as the plan's instance,
@@ -2379,6 +3025,9 @@ fn rollback(
             "the source {project}/{name} was not read back here as the plan's instance, so any copy on {target_name} was kept: it may be the only one"
         ));
     }
+    // The move's own snapshots first, on whichever side still holds them.
+    let snapshots = rollback_snapshots(source, dest, made, source_intact, target_name);
+    detail.extend(snapshots.left.iter().cloned());
     // The copy on the target: only the one this move made, and only while the source is intact.
     let (target_removed, copy_quiet) = match dest.get(&path) {
         Err(IncusError::Status { code: 404, .. }) => {
@@ -2490,6 +3139,7 @@ fn rollback(
     let clean = source_intact
         && target_removed
         && volumes_clean
+        && snapshots.left.is_empty()
         && (source_running || !made.stopped_source);
     RolledBack {
         source_intact,
@@ -2497,6 +3147,7 @@ fn rollback(
         source_running,
         clean,
         detail,
+        snapshots: json!({ "deleted": snapshots.labels, "left": snapshots.left }),
     }
 }
 
@@ -2539,6 +3190,10 @@ struct InstanceRecord {
     reason: Option<String>,
     checks: Vec<Value>,
     ended_at: Option<u64>,
+    /// The move snapshots taken and not yet deleted on both sides, as the journal names them.
+    snapshots: Vec<Value>,
+    /// Each round: its number, mode (`full`, `delta`, `refresh` or `mixed`), base, bytes, time and rate.
+    rounds: Vec<Value>,
 }
 
 /// Folds the journal into its moves, by id.
@@ -2604,7 +3259,23 @@ fn fold(lines: &[Value]) -> BTreeMap<String, MoveRecord> {
                 instance.bytes_moved += line["bytes"].as_u64().unwrap_or(0);
                 instance.last_rate = line["rateBytesPerSecond"].as_u64().or(instance.last_rate);
                 instance.phase = "copying".to_string();
+                instance.rounds.push(json!({
+                    "round": line["round"], "mode": line["mode"].as_str().unwrap_or("full"),
+                    "base": line["base"], "bytes": line["bytes"].as_u64().unwrap_or(0),
+                    "elapsedMs": line["elapsedMs"], "rateBytesPerSecond": line["rateBytesPerSecond"],
+                    "final": line["final"] == true,
+                }));
             }
+            Some("snapshot") => match line["step"].as_str() {
+                Some("taken") if line["snapshot"].is_object() => {
+                    instance.snapshots.push(line["snapshot"].clone());
+                }
+                Some("deleted") => {
+                    let gone = line["deleted"].as_array().cloned().unwrap_or_default();
+                    instance.snapshots.retain(|entry| !gone.contains(entry));
+                }
+                _ => {}
+            },
             Some("created") => {
                 if let Some(uuid) = line["targetUuid"].as_str() {
                     instance.target_uuid = Some(uuid.to_string());
@@ -2675,6 +3346,15 @@ impl MoveRecord {
         }
         let mut deletes = Vec::new();
         for one in &moved {
+            for entry in &one.snapshots {
+                if let Some((object, snapshot)) = Object::from_json(entry) {
+                    deletes.push(format!(
+                        "the move's snapshot {snapshot} of {} on {}'s copy",
+                        object.label(),
+                        self.target
+                    ));
+                }
+            }
             deletes.push(format!(
                 "the source instance {}/{} on this host",
                 one.project, one.name
@@ -2743,7 +3423,7 @@ impl MoveRecord {
                     Some(0)
                 } else {
                     match (progress, rate, one.bytes_total) {
-                        (Some(p), Some(rate), Some(total)) if p.round == 1 && rate > 0 => Some(
+                        (Some(p), Some(rate), Some(total)) if p.full && rate > 0 => Some(
                             total
                                 .saturating_sub(current.unwrap_or(0))
                                 .saturating_mul(1000)
@@ -2781,6 +3461,8 @@ impl MoveRecord {
                     "downtimeMs": one.downtime,
                     "reason": one.reason,
                     "checks": one.checks,
+                    "rounds": one.rounds,
+                    "finalRoundBytes": one.rounds.iter().find(|round| round["final"] == true).map(|round| round["bytes"].clone()),
                 })
             })
             .collect();
@@ -3089,7 +3771,7 @@ impl ToolHandler for MoveFinishHandler {
         let dest = linked_target(&self.moves.cfg, &record.target)
             .ok()
             .map(|target| MoveWriter::new(target.socket));
-        let (mut deleted, mut kept) = (Vec::new(), Vec::new());
+        let (mut deleted, mut kept, mut snapshots_deleted) = (Vec::new(), Vec::new(), Vec::new());
         for one in record
             .instances
             .iter()
@@ -3109,6 +3791,33 @@ impl ToolHandler for MoveFinishHandler {
                 ));
                 continue;
             }
+            // The move's snapshots on the copy go first, now that the copy is read back as this move's: the instance's,
+            // and each custom volume's that is read back there.
+            if let Some(dest) = dest.as_ref() {
+                let on_copy: Vec<Value> = one
+                    .snapshots
+                    .iter()
+                    .filter(|entry| {
+                        Object::from_json(entry).is_some_and(|(object, _)| match &object.pool {
+                            None => true,
+                            Some(pool) => dest
+                                .get(&volume_path(pool, &object.name, &object.there))
+                                .is_ok(),
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                let done = drop_snapshots(&on_copy, None, Some((dest, &record.target)));
+                snapshots_deleted.extend(done.labels);
+                kept.extend(done.left.into_iter().map(|left| format!("{label}: {left}")));
+            }
+            let source_side = |kind: &str| -> Vec<Value> {
+                one.snapshots
+                    .iter()
+                    .filter(|entry| entry["kind"] == kind)
+                    .cloned()
+                    .collect()
+            };
             match source.get(&path) {
                 Ok(doc) if uuid_of(&doc) != one.uuid => {
                     kept.push(format!(
@@ -3120,6 +3829,10 @@ impl ToolHandler for MoveFinishHandler {
                     kept.push(format!(
                         "{label}: it runs again on this host, so it was kept"
                     ));
+                    // Kept, it is still the moved instance: the move's snapshots of it go.
+                    let done = drop_snapshots(&source_side("instance"), Some(&source), None);
+                    snapshots_deleted.extend(done.labels);
+                    kept.extend(done.left.into_iter().map(|left| format!("{label}: {left}")));
                     continue;
                 }
                 Ok(_) => match source.delete_instance(&one.project, &one.name) {
@@ -3169,6 +3882,17 @@ impl ToolHandler for MoveFinishHandler {
                     kept.push(format!(
                         "{volume_label}: another instance uses it, so it was kept"
                     ));
+                    let own: Vec<Value> = source_side("volume")
+                        .into_iter()
+                        .filter(|entry| entry["pool"] == pool && entry["name"] == name)
+                        .collect();
+                    let done = drop_snapshots(&own, Some(&source), None);
+                    snapshots_deleted.extend(done.labels);
+                    kept.extend(
+                        done.left
+                            .into_iter()
+                            .map(|left| format!("{volume_label}: {left}")),
+                    );
                     continue;
                 }
                 match source.delete_volume(here, pool, name) {
@@ -3183,6 +3907,7 @@ impl ToolHandler for MoveFinishHandler {
         }
         self.moves.note(json!({
             "event": "finish", "at": self.moves.now(), "move": id, "deleted": deleted, "kept": kept,
+            "snapshotsDeleted": snapshots_deleted,
         }));
         let message = if kept.is_empty() {
             format!("move {id} finished: {} deleted on this host", deleted.len())
@@ -3193,7 +3918,10 @@ impl ToolHandler for MoveFinishHandler {
                 kept.len()
             )
         };
-        Ok(json!({ "move": id, "deleted": deleted, "kept": kept, "message": message }))
+        Ok(json!({
+            "move": id, "deleted": deleted, "kept": kept, "snapshotsDeleted": snapshots_deleted,
+            "message": message,
+        }))
     }
 }
 
@@ -3354,9 +4082,27 @@ mod tests {
     }
 
     #[test]
-    fn the_estimate_is_the_stop_and_start_and_a_one_percent_delta() {
-        assert_eq!(estimated_downtime(0), 30);
-        assert_eq!(estimated_downtime(100 * ASSUMED_RATE), 31);
+    fn the_estimate_is_the_stop_and_start_and_a_one_percent_delta_or_the_whole_data() {
+        assert_eq!(estimated_downtime(0, true), 30);
+        assert_eq!(estimated_downtime(100 * ASSUMED_RATE, true), 31);
+        assert_eq!(estimated_downtime(100 * ASSUMED_RATE, false), 130);
+    }
+
+    #[test]
+    fn the_snapshot_names_are_the_moves_own_one_per_round() {
+        let digest = "0123456789ab".repeat(5) + "cdef";
+        assert_eq!(
+            snapshot_names(&digest, 3),
+            [
+                "arca-move-0123456789ab-1",
+                "arca-move-0123456789ab-2",
+                "arca-move-0123456789ab-3"
+            ]
+        );
+        assert!(delta_driver(Some("btrfs"), Some("btrfs")).is_ok());
+        assert!(delta_driver(Some("zfs"), Some("zfs")).is_err());
+        assert!(delta_driver(Some("btrfs"), Some("dir")).unwrap_err().contains("rsync"));
+        assert!(delta_driver(None, Some("btrfs")).is_err());
     }
 
     #[test]

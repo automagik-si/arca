@@ -8,7 +8,9 @@
 //!
 //! Besides the copy the writer starts and stops an instance, reads a file inside one (the spot-check), turns a kept
 //! source's `boot.autostart` off, and deletes an instance or a custom volume: a target copy when a move is rolled back,
-//! and a source when the owner finishes a move.
+//! and a source when the owner finishes a move. It takes and deletes the move's own snapshots of an instance or a custom
+//! volume, the ones a refresh sends its difference from, and only those: a snapshot name without the
+//! [`MOVE_SNAPSHOT_PREFIX`] is refused, so an owner's snapshot is never created or deleted here.
 //! Every write is one of the closed shapes [`write_allowed`] lists, with plain names and a `project` query, and every
 //! body is built here: no caller sends a body of its own. The websocket secrets are never logged or returned in a
 //! `Debug` form.
@@ -29,6 +31,58 @@ const REQUEST: Duration = Duration::from_secs(30);
 const WAIT_STEP: Duration = Duration::from_secs(2);
 /// The largest file the spot-check reads.
 const MAX_FILE: usize = 4 * 1024 * 1024;
+/// How long a snapshot's create or delete may take.
+const SNAPSHOT_DEADLINE: Duration = Duration::from_secs(120);
+
+/// The prefix of every snapshot a move takes. The writer creates and deletes no snapshot without it.
+pub const MOVE_SNAPSHOT_PREFIX: &str = "arca-move-";
+
+/// One snapshot of an instance or a custom volume: its name and, when Incus gives it, its creation time. Incus's refresh
+/// takes a snapshot as shared when both sides hold one with the same name and creation time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub name: String,
+    pub created_at: Option<String>,
+}
+
+fn move_snapshot_ok(name: &str) -> Result<(), IncusError> {
+    if name.starts_with(MOVE_SNAPSHOT_PREFIX) && plain_name(name) {
+        Ok(())
+    } else {
+        Err(refused(
+            "only a move's own snapshot (arca-move-…) is taken or deleted",
+        ))
+    }
+}
+
+/// The snapshots a `recursion=1` listing names, oldest first as Incus lists them: objects with `name` and
+/// `created_at`, or, from a listing without recursion, the URLs alone.
+fn snapshots_listed(listing: &Value) -> Vec<Snapshot> {
+    listing
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let (name, created_at) = match item {
+                Value::String(url) => (url.split('?').next()?.rsplit('/').next()?, None),
+                Value::Object(_) => (
+                    item.get("name").and_then(Value::as_str)?,
+                    item.get("created_at")
+                        .and_then(Value::as_str)
+                        .filter(|at| !at.is_empty())
+                        .map(str::to_string),
+                ),
+                _ => return None,
+            };
+            // A volume snapshot may be named `<volume>/<snapshot>`.
+            let name = name.rsplit('/').next().unwrap_or(name);
+            (!name.is_empty()).then(|| Snapshot {
+                name: name.to_string(),
+                created_at,
+            })
+        })
+        .collect()
+}
 
 /// Where the receiving side of a push waits: its operation, and the secrets of its websockets. The secrets are shown to
 /// the sending side only, and never in a `Debug` form.
@@ -95,6 +149,8 @@ pub struct MoveWriter {
 /// - `POST /1.0/storage-pools/<pool>/volumes/custom` (a custom volume received by a migration push)
 /// - `POST /1.0/storage-pools/<pool>/volumes/custom/<name>` (a custom volume pushed)
 /// - `DELETE /1.0/storage-pools/<pool>/volumes/custom/<name>`
+/// - `POST /1.0/instances/<name>/snapshots` and `DELETE /1.0/instances/<name>/snapshots/<snapshot>` (a move snapshot)
+/// - `POST /1.0/storage-pools/<pool>/volumes/custom/<name>/snapshots` and `DELETE …/snapshots/<snapshot>`
 pub fn write_allowed(method: &str, target: &str) -> bool {
     if method == "GET" {
         return true;
@@ -124,6 +180,10 @@ pub fn write_allowed(method: &str, target: &str) -> bool {
             | ("POST", ["storage-pools", _, "volumes", "custom"])
             | ("POST", ["storage-pools", _, "volumes", "custom", _])
             | ("DELETE", ["storage-pools", _, "volumes", "custom", _])
+            | ("POST", ["instances", _, "snapshots"])
+            | ("DELETE", ["instances", _, "snapshots", _])
+            | ("POST", ["storage-pools", _, "volumes", "custom", _, "snapshots"])
+            | ("DELETE", ["storage-pools", _, "volumes", "custom", _, "snapshots", _])
     )
 }
 
@@ -431,6 +491,105 @@ impl MoveWriter {
         self.finish(&envelope, Duration::from_secs(120))
     }
 
+    /// The snapshots of the instance `name` of `project`, oldest first.
+    pub fn snapshots(&self, project: &str, name: &str) -> Result<Vec<Snapshot>, IncusError> {
+        names_ok(&[project, name])?;
+        let listing = self.get(&format!(
+            "/1.0/instances/{name}/snapshots?project={project}&recursion=1"
+        ))?;
+        Ok(snapshots_listed(&listing))
+    }
+
+    /// The snapshots of the custom volume `name` on `pool` of `project`, oldest first.
+    pub fn volume_snapshots(
+        &self,
+        project: &str,
+        pool: &str,
+        name: &str,
+    ) -> Result<Vec<Snapshot>, IncusError> {
+        names_ok(&[project, pool, name])?;
+        let listing = self.get(&format!(
+            "/1.0/storage-pools/{pool}/volumes/custom/{name}/snapshots?project={project}&recursion=1"
+        ))?;
+        Ok(snapshots_listed(&listing))
+    }
+
+    /// Takes the move snapshot `snapshot` of the instance `name` of `project` (not stateful). Refused for a name without
+    /// the move's prefix.
+    pub fn create_snapshot(
+        &self,
+        project: &str,
+        name: &str,
+        snapshot: &str,
+    ) -> Result<(), IncusError> {
+        names_ok(&[project, name])?;
+        move_snapshot_ok(snapshot)?;
+        let body = json!({ "name": snapshot, "stateful": false });
+        let envelope = self.send(
+            "POST",
+            &format!("/1.0/instances/{name}/snapshots?project={project}"),
+            Some(&body),
+        )?;
+        self.finish(&envelope, SNAPSHOT_DEADLINE)
+    }
+
+    /// Deletes the move snapshot `snapshot` of the instance `name` of `project`. Refused for a name without the move's
+    /// prefix: an owner's snapshot is never deleted here.
+    pub fn delete_snapshot(
+        &self,
+        project: &str,
+        name: &str,
+        snapshot: &str,
+    ) -> Result<(), IncusError> {
+        names_ok(&[project, name])?;
+        move_snapshot_ok(snapshot)?;
+        let envelope = self.send(
+            "DELETE",
+            &format!("/1.0/instances/{name}/snapshots/{snapshot}?project={project}"),
+            None,
+        )?;
+        self.finish(&envelope, SNAPSHOT_DEADLINE)
+    }
+
+    /// Takes the move snapshot `snapshot` of the custom volume `name` on `pool` of `project`.
+    pub fn create_volume_snapshot(
+        &self,
+        project: &str,
+        pool: &str,
+        name: &str,
+        snapshot: &str,
+    ) -> Result<(), IncusError> {
+        names_ok(&[project, pool, name])?;
+        move_snapshot_ok(snapshot)?;
+        let body = json!({ "name": snapshot });
+        let envelope = self.send(
+            "POST",
+            &format!("/1.0/storage-pools/{pool}/volumes/custom/{name}/snapshots?project={project}"),
+            Some(&body),
+        )?;
+        self.finish(&envelope, SNAPSHOT_DEADLINE)
+    }
+
+    /// Deletes the move snapshot `snapshot` of the custom volume `name` on `pool` of `project`.
+    pub fn delete_volume_snapshot(
+        &self,
+        project: &str,
+        pool: &str,
+        name: &str,
+        snapshot: &str,
+    ) -> Result<(), IncusError> {
+        names_ok(&[project, pool, name])?;
+        move_snapshot_ok(snapshot)?;
+        let envelope = self.send(
+            "DELETE",
+            &format!(
+                "/1.0/storage-pools/{pool}/volumes/custom/{name}/snapshots/{snapshot}?project={project}"
+            ),
+            None,
+        )?;
+        self.finish(&envelope, SNAPSHOT_DEADLINE)
+    }
+
     /// Waits for an answer's operation, when it has one, at most `deadline`.
     fn finish(&self, envelope: &Value, deadline: Duration) -> Result<(), IncusError> {
         if envelope.get("type").and_then(Value::as_str) != Some("async") {
@@ -577,6 +736,20 @@ mod tests {
             assert!(write_allowed(method, target), "{method} {target}");
         }
         for (method, target) in [
+            ("POST", "/1.0/instances/web/snapshots?project=shop"),
+            ("DELETE", "/1.0/instances/web/snapshots/arca-move-0123456789ab-1?project=shop"),
+            (
+                "POST",
+                "/1.0/storage-pools/default/volumes/custom/data/snapshots?project=default",
+            ),
+            (
+                "DELETE",
+                "/1.0/storage-pools/default/volumes/custom/data/snapshots/arca-move-0123456789ab-1?project=default",
+            ),
+        ] {
+            assert!(write_allowed(method, target), "{method} {target}");
+        }
+        for (method, target) in [
             ("POST", "/1.0/instances"),
             ("PUT", "/1.0/instances/web?project=shop"),
             ("DELETE", "/1.0/projects/shop?project=shop"),
@@ -639,6 +812,47 @@ mod tests {
         assert_eq!(
             body["operation"],
             "https://203.0.113.20:8443/1.0/operations/op1"
+        );
+    }
+
+    #[test]
+    fn only_a_moves_own_snapshot_is_taken_or_deleted() {
+        // No request is sent for a refused name: the socket does not exist.
+        let writer = MoveWriter::new(PathBuf::from("/nonexistent/arca-test.sock"));
+        for name in ["snap0", "before-upgrade", "arca-move-", "arca-move-../x", "xarca-move-1"] {
+            assert!(
+                matches!(writer.delete_snapshot("shop", "web", name), Err(IncusError::Refused(_))),
+                "{name}"
+            );
+            assert!(matches!(
+                writer.delete_volume_snapshot("default", "default", "data", name),
+                Err(IncusError::Refused(_))
+            ));
+            assert!(matches!(
+                writer.create_snapshot("shop", "web", name),
+                Err(IncusError::Refused(_))
+            ));
+        }
+        assert!(!matches!(
+            writer.delete_snapshot("shop", "web", "arca-move-0123456789ab-1"),
+            Err(IncusError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn snapshots_are_read_from_either_listing_form() {
+        let listing = json!([
+            { "name": "snap0", "created_at": "2026-11-14T10:00:00Z" },
+            { "name": "data/arca-move-0123456789ab-1", "created_at": "" },
+            "/1.0/instances/web/snapshots/arca-move-0123456789ab-2?project=shop",
+        ]);
+        assert_eq!(
+            snapshots_listed(&listing),
+            [
+                Snapshot { name: "snap0".into(), created_at: Some("2026-11-14T10:00:00Z".into()) },
+                Snapshot { name: "arca-move-0123456789ab-1".into(), created_at: None },
+                Snapshot { name: "arca-move-0123456789ab-2".into(), created_at: None },
+            ]
         );
     }
 

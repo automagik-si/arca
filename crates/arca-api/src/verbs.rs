@@ -1062,7 +1062,7 @@ static VERBS: [Verb; 73] = [
     },
     Verb {
         name: "instance_move_plan",
-        summary: "Freeze the plan of a move of containers to a linked host, for the owner's one card. It runs instance_move_preflight again: any no-go blocks the plan with its reasons, and a virtual machine is not movable yet. An ephemeral container or an unreadable spot-check file blocks it too. When all pass it keeps the plan and answers its digest: source, target and credential, each instance's uuid and measured bytes, the copy rounds and cutover, the checks, the transport (Incus pushes from this host) and the rollback promise. The plan expires an hour after it is first made, never renewed; a changed source gives another digest. Nothing is stopped, copied or created.",
+        summary: "Freeze the plan of a move of containers to a linked host, for the owner's one card. It runs instance_move_preflight again: any no-go, a virtual machine, an ephemeral container or an unreadable spot-check file blocks it. When all pass it keeps the plan and answers its digest: source, target and credential, each instance's uuid and bytes, the rounds with their move snapshots (btrfs on both hosts: each later round is a delta from the last shared one) and expected bytes, the cutover, the checks, the transport and the rollback promise. The plan expires an hour after it is first made, never renewed; a changed source gives another digest. Nothing is stopped, copied or created.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -1076,7 +1076,7 @@ static VERBS: [Verb; 73] = [
     },
     Verb {
         name: "instance_move",
-        summary: "Move the containers of a frozen plan to its linked host, only from the owner's approved card, once. It refuses a plan that expired, ran, is not the approved one, or whose instances changed or another move holds. Per instance, Incus pushes the container and its volumes in rounds while it runs, stops it, sends the last delta, starts the copy and checks it; the downtime is measured from the stop to the passed checks. A failure rolls that instance back without ever deleting the only copy or leaving both running: only the copy it recorded is removed, once the source is read back. The source is kept, stopped; instance_move_finish deletes it. Follow the run with instance_move_status.",
+        summary: "Move the containers of a frozen plan to its linked host, only from the owner's approved card, once. It refuses a plan that expired, ran, is not the approved one, or whose instances changed or another move holds. Per instance, Incus pushes the container and its volumes in rounds while it runs (each later round a delta from the last shared snapshot), stops it, sends the last delta, starts the copy and checks it; the downtime runs from the stop to the passed checks. A failure rolls that instance back: only the copy it recorded is removed, once the source is read back, so it never deletes the only copy or leaves both running. The source is kept, stopped; instance_move_finish deletes it.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1090,7 +1090,7 @@ static VERBS: [Verb; 73] = [
     },
     Verb {
         name: "instance_move_status",
-        summary: "How a move stands, read-only: its phase, and per instance the rounds done of the total, the bytes moved of the measured bytes, the rate, the time it has taken and the time left, the measured downtime and the checks once it ends, and whether it can be finished. A figure Incus has not given yet is null. Without a move id, the recent moves.",
+        summary: "How a move stands, read-only: its phase, and per instance the rounds done of the total, each round's bytes, rate, time and whether it was a delta or a full copy, the final round's bytes apart, the bytes moved of the measured bytes, the rate, the time it has taken and the time left, the measured downtime and the checks once it ends, and whether it can be finished. A figure Incus has not given yet is null. Without a move id, the recent moves.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -1104,7 +1104,7 @@ static VERBS: [Verb; 73] = [
     },
     Verb {
         name: "instance_move_finish",
-        summary: "Finish a verified move, once the owner has approved it as an action proposal: delete each moved source instance on this host and the custom volumes it took with it, each only once its copy is read back on the target. It is offered only after the move's checks passed, never on a timer and never by itself; a source that runs again, or a volume another instance uses, is kept and named. instance_move_status shows what it would delete.",
+        summary: "Finish a verified move, once the owner has approved it as an action proposal: delete the move's snapshots on each copy, then each moved source instance on this host and the custom volumes it took with it, each only once its copy is read back on the target. It is offered only after the move's checks passed, never on a timer and never by itself; a source that runs again, or a volume another instance uses, is kept and named. instance_move_status shows what it would delete.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1295,6 +1295,24 @@ fn instance_move_status_result() -> Value {
         ("downtimeMs", true, nullable(int())),
         ("reason", true, nullable(string())),
         ("checks", true, array(json!({ "type": "object" }))),
+        (
+            "rounds",
+            true,
+            array(result(vec![
+                ("round", true, at_least(1)),
+                (
+                    "mode",
+                    true,
+                    json!({ "type": "string", "enum": ["full", "delta", "refresh", "mixed"] }),
+                ),
+                ("base", true, nullable(string())),
+                ("bytes", true, at_least(0)),
+                ("elapsedMs", true, nullable(int())),
+                ("rateBytesPerSecond", true, nullable(int())),
+                ("final", true, boolean()),
+            ])),
+        ),
+        ("finalRoundBytes", true, nullable(int())),
     ]);
     let one = result(vec![
         ("move", true, string()),
@@ -1345,6 +1363,7 @@ fn instance_move_finish_result() -> Value {
         ("move", true, string()),
         ("deleted", true, array(string())),
         ("kept", true, array(string())),
+        ("snapshotsDeleted", true, array(string())),
         ("message", true, string()),
     ])
 }

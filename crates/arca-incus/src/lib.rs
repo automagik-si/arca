@@ -57,7 +57,7 @@ pub use lifecycle::{
     CALL_BUDGET, FetchedImage, GRACE_SECONDS, InstanceState, StateAction, StateChanger,
 };
 #[cfg(feature = "write")]
-pub use migrate::{MoveWriter, OpState, PushTarget, Receive};
+pub use migrate::{MOVE_SNAPSHOT_PREFIX, MoveWriter, OpState, PushTarget, Receive, Snapshot};
 pub use read::{IncusError, IncusRead, Target, Unconfirmed, UnixIncus};
 pub use read::{
     OPERATIONS_PATH, RunningOp, SESSION_DESCRIPTIONS, TOKEN_CLASS, operation_names, running_on,
