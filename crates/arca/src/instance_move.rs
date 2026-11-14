@@ -701,14 +701,29 @@ impl Object {
     }
 }
 
-/// Whether two sides hold the same snapshot: the same name and, when both give it, the same creation time (as Incus's
-/// refresh compares them).
+/// Whether two sides hold the same snapshot: the same name and, when both give it, the same creation time to the whole
+/// second, as Incus's refresh compares them. Incus's migration carries the time in whole seconds, so the copy of a
+/// snapshot taken at `…:14.98582141Z` is listed on the receiving side as taken at `…:14Z`. Two zones for one instant
+/// read as different, which only costs a full round.
 fn same_snapshot(here: &Snapshot, there: &Snapshot) -> bool {
     here.name == there.name
         && match (&here.created_at, &there.created_at) {
-            (Some(a), Some(b)) => a == b,
+            (Some(a), Some(b)) => whole_second(a) == whole_second(b),
             _ => true,
         }
+}
+
+/// An RFC 3339 time without its fraction of a second: `2026-11-14T15:12:14.98582141Z` is `2026-11-14T15:12:14Z`.
+fn whole_second(time: &str) -> String {
+    match time.split_once('.') {
+        Some((second, rest)) => {
+            format!(
+                "{second}{}",
+                rest.trim_start_matches(|c: char| c.is_ascii_digit())
+            )
+        }
+        None => time.to_string(),
+    }
 }
 
 /// What deleting move snapshots did: the ones deleted (or found gone) on every side asked, as journal entries, and the
@@ -4097,6 +4112,31 @@ mod tests {
         assert_eq!(estimated_downtime(0, true), 30);
         assert_eq!(estimated_downtime(100 * ASSUMED_RATE, true), 31);
         assert_eq!(estimated_downtime(100 * ASSUMED_RATE, false), 130);
+    }
+
+    #[test]
+    fn a_snapshot_is_the_same_on_both_sides_to_the_whole_second() {
+        let snapshot = |name: &str, created: &str| Snapshot {
+            name: name.into(),
+            created_at: Some(created.into()),
+        };
+        // As two Incus 7.6 daemons listed one move snapshot after a push.
+        let here = snapshot("arca-move-b12e390a5387-1", "2026-11-14T15:12:14.98582141Z");
+        let there = snapshot("arca-move-b12e390a5387-1", "2026-11-14T15:12:14Z");
+        assert!(same_snapshot(&here, &there));
+        assert!(same_snapshot(&there, &here));
+        assert!(!same_snapshot(
+            &here,
+            &snapshot("arca-move-b12e390a5387-1", "2026-11-14T15:12:15Z")
+        ));
+        assert!(!same_snapshot(
+            &here,
+            &snapshot("arca-move-b12e390a5387-2", "2026-11-14T15:12:14Z")
+        ));
+        assert_eq!(
+            whole_second("2026-11-14T15:12:14.5+00:00"),
+            "2026-11-14T15:12:14+00:00"
+        );
     }
 
     #[test]
