@@ -186,8 +186,14 @@ pub fn write_allowed(method: &str, target: &str) -> bool {
             | ("DELETE", ["storage-pools", _, "volumes", "custom", _])
             | ("POST", ["instances", _, "snapshots"])
             | ("DELETE", ["instances", _, "snapshots", _])
-            | ("POST", ["storage-pools", _, "volumes", "custom", _, "snapshots"])
-            | ("DELETE", ["storage-pools", _, "volumes", "custom", _, "snapshots", _])
+            | (
+                "POST",
+                ["storage-pools", _, "volumes", "custom", _, "snapshots"]
+            )
+            | (
+                "DELETE",
+                ["storage-pools", _, "volumes", "custom", _, "snapshots", _]
+            )
     )
 }
 
@@ -741,7 +747,10 @@ mod tests {
         }
         for (method, target) in [
             ("POST", "/1.0/instances/web/snapshots?project=shop"),
-            ("DELETE", "/1.0/instances/web/snapshots/arca-move-0123456789ab-1?project=shop"),
+            (
+                "DELETE",
+                "/1.0/instances/web/snapshots/arca-move-0123456789ab-1?project=shop",
+            ),
             (
                 "POST",
                 "/1.0/storage-pools/default/volumes/custom/data/snapshots?project=default",
@@ -823,9 +832,18 @@ mod tests {
     fn only_a_moves_own_snapshot_is_taken_or_deleted() {
         // No request is sent for a refused name: the socket does not exist.
         let writer = MoveWriter::new(PathBuf::from("/nonexistent/arca-test.sock"));
-        for name in ["snap0", "before-upgrade", "arca-move-", "arca-move-../x", "xarca-move-1"] {
+        for name in [
+            "snap0",
+            "before-upgrade",
+            "arca-move-",
+            "arca-move-../x",
+            "xarca-move-1",
+        ] {
             assert!(
-                matches!(writer.delete_snapshot("shop", "web", name), Err(IncusError::Refused(_))),
+                matches!(
+                    writer.delete_snapshot("shop", "web", name),
+                    Err(IncusError::Refused(_))
+                ),
                 "{name}"
             );
             assert!(matches!(
@@ -853,9 +871,18 @@ mod tests {
         assert_eq!(
             snapshots_listed(&listing),
             [
-                Snapshot { name: "snap0".into(), created_at: Some("2026-11-14T10:00:00Z".into()) },
-                Snapshot { name: "arca-move-0123456789ab-1".into(), created_at: None },
-                Snapshot { name: "arca-move-0123456789ab-2".into(), created_at: None },
+                Snapshot {
+                    name: "snap0".into(),
+                    created_at: Some("2026-11-14T10:00:00Z".into())
+                },
+                Snapshot {
+                    name: "arca-move-0123456789ab-1".into(),
+                    created_at: None
+                },
+                Snapshot {
+                    name: "arca-move-0123456789ab-2".into(),
+                    created_at: None
+                },
             ]
         );
     }
