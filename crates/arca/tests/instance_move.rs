@@ -2380,3 +2380,41 @@ fn a_target_that_is_not_btrfs_takes_no_move_snapshot_and_claims_no_delta() {
     assert_eq!(modes, ["full", "refresh", "refresh"]);
     assert!(rig.source.snapshot_names("shop", "web").is_empty());
 }
+
+/// A push of a small difference can end before Incus reports any progress, as two live daemons showed: a round whose
+/// bytes Incus did not report says so (`null`), never 0, in the journal, the status and the result.
+#[test]
+fn a_round_whose_bytes_incus_did_not_report_says_so_and_never_zero() {
+    let rig = Rig::new(vec![web()], 100);
+    rig.source.push_without_progress(3);
+    let plan = rig.plan(&["web"]);
+    assert_eq!(plan["go"], true, "{plan}");
+    let proposal = rig.propose_move(&plan).expect("proposed");
+    let id = rig.approve(&proposal).expect("started")["move"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let status = rig.wait(&id);
+    let one = &status["instances"][0];
+    assert_eq!(one["result"], "moved", "{one}");
+    let rounds = rounds_of(&rig, "web");
+    assert_eq!(rounds.len(), 3);
+    for round in &rounds {
+        assert_eq!(round["bytes"], Value::Null, "{round}");
+        assert_eq!(round["rateBytesPerSecond"], Value::Null, "{round}");
+        assert_eq!(round["objects"][0]["bytes"], Value::Null, "{round}");
+        assert!(
+            round["objects"][0]["why"]
+                .as_str()
+                .is_some_and(|why| why.contains("did not report")),
+            "{round}"
+        );
+    }
+    for round in one["rounds"].as_array().expect("rounds") {
+        assert_eq!(round["bytes"], Value::Null, "{round}");
+    }
+    assert_eq!(one["finalRoundBytes"], Value::Null, "{one}");
+    let result = result_line(&rig, "web");
+    assert_eq!(result["finalRoundBytes"], Value::Null, "{result}");
+    assert_eq!(result["finalRoundMode"], "delta", "{result}");
+}

@@ -4612,6 +4612,8 @@ struct MigrationFake {
     streams: Vec<Value>,
     /// How many of the next objects this fake receives land without their snapshots.
     drop_snapshots: u32,
+    /// How many of the next pushes this fake sends report no progress.
+    silent_pushes: u32,
 }
 
 /// A receiving operation: the object it lands, and its two secrets.
@@ -4788,6 +4790,12 @@ impl FakeIncus {
     /// The next `count` objects this fake receives land without their snapshots, as a target that cannot keep them.
     pub fn receive_without_snapshots(&self, count: u32) {
         lock(&self.shared.migration).drop_snapshots = count;
+    }
+
+    /// The next `count` pushes this fake sends report no `fs_progress`, as Incus's push of a small difference that ends
+    /// before its first progress report.
+    pub fn push_without_progress(&self, count: u32) {
+        lock(&self.shared.migration).silent_pushes = count;
     }
 
     /// Loses the instance's snapshot `snapshot` without an API call, as a target that no longer holds it.
@@ -5039,7 +5047,16 @@ fn push(
     operation["description"] = json!("Migrating");
     // Incus 7.6 writes the progress of a stream as one text, `fs_progress`: "<volume>: 1.20GB (3.00MB/s)".
     let stream = object.name.clone();
+    let silent = {
+        let mut migration = lock(&shared.migration);
+        let silent = migration.silent_pushes > 0;
+        migration.silent_pushes = migration.silent_pushes.saturating_sub(1);
+        silent
+    };
     let progress = move |processed: u64, speed: u64| -> Value {
+        if silent {
+            return json!({});
+        }
         json!({ "fs_progress": format!("{stream}: {} ({}/s)", incus_bytes(processed), incus_bytes(speed)) })
     };
     let held_progress = progress.clone();
