@@ -12,7 +12,8 @@
 //! ```
 //!
 //! `ARCA_MOVE_TARGET_SOCKET` is the target's Incus socket as this host reaches it (the linked host's `incusSocket`).
-//! Optional: `ARCA_MOVE_ROUNDS` (1 to 5), `ARCA_MOVE_SPOT_CHECK` (a file path in the container) and `ARCA_MOVE_EXPECT`
+//! Optional: `ARCA_MOVE_ROUNDS` (1 to 5), `ARCA_MOVE_SPOT_CHECK` (a file path in the container), `ARCA_MOVE_FINISH=1`
+//! (after a move, propose and approve its finish and print the result) and `ARCA_MOVE_EXPECT`
 //! (`moved`, the default, or `rolled_back`). It prints the plan, the progress each second, the final status and the
 //! move's journal lines, and asserts the instance's result is the expected one.
 
@@ -240,6 +241,43 @@ fn a_move_between_two_live_incus_daemons() {
         expect.as_str(),
         "{status}"
     );
+    if std::env::var("ARCA_MOVE_FINISH").is_ok_and(|on| on == "1") {
+        let proposal = call(
+            "action_propose",
+            json!({ "action": "instance_move_finish", "args": { "move": id } }),
+        )
+        .expect("finish proposed");
+        println!(
+            "FINISH CARD {}",
+            serde_json::to_string_pretty(&proposal["details"]).unwrap()
+        );
+        let plan = proposal["id"].as_str().expect("an id").to_string();
+        let statement = arca::handlers::action_statement(
+            HOST,
+            &plan,
+            "instance_move_finish",
+            proposal["argsDigest"].as_str().expect("a digest"),
+            NOW,
+            &Digest::of(plan.as_bytes()).to_hex()[..32],
+        )
+        .expect("the statement");
+        let finished = arca::handlers::run_approved_action(
+            &kernel,
+            &executor,
+            &json!({ "plan": plan, "approval": approve_statement(&key, &statement) }),
+            NOW,
+        )
+        .expect("approved and finished");
+        println!(
+            "FINISHED {}",
+            serde_json::to_string_pretty(&finished["result"]).unwrap()
+        );
+        for line in moves.journal().lines() {
+            if line["move"] == id && line["event"] == "finish" {
+                println!("JOURNAL {line}");
+            }
+        }
+    }
     drop(kernel_fake);
     let _ = fs::remove_dir_all(&dir);
 }
