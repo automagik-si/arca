@@ -935,7 +935,7 @@ struct Made {
     /// The move snapshots this run took and has not yet deleted on both sides, as the journal names them.
     snapshots: Vec<Value>,
     /// The last round's bytes and mode.
-    last_round: Option<(u64, String)>,
+    last_round: Option<(Option<u64>, String)>,
 }
 
 /// What the source looked like just before the stop: its file for the spot-check, and the TCP ports of its wildcard
@@ -1784,6 +1784,7 @@ impl Moves {
                 // A kept source must not come back by itself on a reboot of this host, next to its copy.
                 let autostart_off = source.disable_autostart(&project, &name).is_ok();
                 let (final_bytes, final_mode) = made.last_round.clone().unzip();
+                let final_bytes = final_bytes.flatten();
                 self.note(json!({
                     "event": "result", "at": self.now(), "move": id, "project": project, "name": name,
                     "result": "moved", "downtimeMs": downtime, "reason": null,
@@ -2153,6 +2154,7 @@ impl Moves {
             }
         }
         let mut moved = 0u64;
+        let mut unreported = false;
         let mut details = Vec::new();
         let mut stale = Vec::new();
         for (index, object) in objects.iter().enumerate() {
@@ -2183,7 +2185,16 @@ impl Moves {
                 (refresh, last),
                 made,
             )?;
-            moved += bytes;
+            match bytes {
+                Some(bytes) => moved += bytes,
+                None => {
+                    unreported = true;
+                    notes[index].push(format!(
+                        "Incus did not report how many bytes it sent of {}",
+                        object.what()
+                    ));
+                }
+            }
             // Once the target holds this round's snapshot as this host does, it is the shared one, and the older move
             // snapshots of the object are stale on both sides. Otherwise they are kept, so the next round can still
             // refresh from one.
@@ -2226,17 +2237,21 @@ impl Moves {
             "mixed"
         };
         let elapsed = started.elapsed().as_millis() as u64;
-        let rate = (elapsed > 0).then(|| moved.saturating_mul(1000) / elapsed.max(1));
+        // A round with an object whose bytes Incus did not report has no byte count and no rate: never a 0 it did not say.
+        let round_bytes = (!unreported).then_some(moved);
+        let rate = round_bytes
+            .filter(|_| elapsed > 0)
+            .map(|bytes| bytes.saturating_mul(1000) / elapsed.max(1));
         self.note(json!({
             "event": "round", "at": self.now(), "move": id, "project": project, "name": name,
             "round": round, "of": of, "refresh": refresh, "final": last, "mode": mode,
             "base": details.last().map_or(Value::Null, |detail| detail["base"].clone()),
             "snapshot": snapshot.filter(|_| taken.iter().any(Option::is_some)),
             "objects": details,
-            "bytes": moved, "elapsedMs": elapsed, "rateBytesPerSecond": rate,
+            "bytes": round_bytes, "elapsedMs": elapsed, "rateBytesPerSecond": rate,
             "timeLeftMs": if last { json!(0) } else { Value::Null },
         }));
-        made.last_round = Some((moved, mode.to_string()));
+        made.last_round = Some((round_bytes, mode.to_string()));
         Ok(stale)
     }
 
@@ -2264,7 +2279,7 @@ impl Moves {
     }
 
     /// Pushes one object of a round (a custom volume or the container) and, in the first round, records what landed.
-    /// Answers the bytes Incus said it moved.
+    /// Answers the bytes Incus said it moved, if it said.
     #[allow(clippy::too_many_arguments)]
     fn push_object(
         &self,
@@ -2275,7 +2290,7 @@ impl Moves {
         certificate: &str,
         (refresh, last): (bool, bool),
         made: &mut Made,
-    ) -> Result<u64, String> {
+    ) -> Result<Option<u64>, String> {
         let project = one["project"].as_str().unwrap_or_default();
         let name = one["name"].as_str().unwrap_or_default();
         let what = object.what();
@@ -2336,7 +2351,8 @@ impl Moves {
 
     /// Pushes one object to its receiving operation, trying each of the target's addresses in order, as Incus's own
     /// client does: an address that does not connect leaves the receiving operation waiting, and the next one is tried.
-    /// The address that worked goes first for the next objects. Answers the bytes Incus said it moved. On a failure it
+    /// The address that worked goes first for the next objects. Answers the bytes Incus said it moved, if it said. On a
+    /// failure it
     /// waits for the receiving operation to end before answering, so a rollback never deletes what an operation still
     /// holds.
     #[allow(clippy::too_many_arguments)]
@@ -2351,7 +2367,7 @@ impl Moves {
         what: &str,
         push: impl Fn(&PushTarget) -> Result<String, IncusError>,
         landed: impl Fn(&MoveWriter) -> bool,
-    ) -> Result<u64, String> {
+    ) -> Result<Option<u64>, String> {
         let mut failures = Vec::new();
         for (index, address) in addresses.clone().iter().enumerate() {
             let to = PushTarget {
@@ -2405,8 +2421,8 @@ impl Moves {
         }
     }
 
-    /// Follows the source's push to its end, keeping its progress readable. Answers the bytes Incus said it moved (0
-    /// when it did not say). An operation Incus no longer knows is not taken as a success here: the receiving side
+    /// Follows the source's push to its end, keeping its progress readable. Answers the bytes Incus said it moved, or
+    /// `None` when it did not say: a push of a small difference can end before its first progress report. An operation Incus no longer knows is not taken as a success here: the receiving side
     /// decides.
     fn follow_push(
         &self,
@@ -2414,14 +2430,14 @@ impl Moves {
         source: &MoveWriter,
         push: &str,
         what: &str,
-    ) -> Result<u64, String> {
+    ) -> Result<Option<u64>, String> {
         let until = Instant::now() + ROUND_DEADLINE;
-        let mut bytes = 0u64;
+        let mut bytes = None;
         loop {
             match source.wait(push, self.poll) {
                 Ok(OpState::Running(operation)) => {
                     let (processed, speed) = progress_of(&operation);
-                    if let Some(processed) = processed {
+                    if processed.is_some() {
                         bytes = processed;
                     }
                     self.set_live(id, project, name, |progress| {
@@ -2431,7 +2447,7 @@ impl Moves {
                 }
                 Ok(OpState::Done(operation)) => {
                     if let (Some(processed), _) = progress_of(&operation) {
-                        bytes = processed;
+                        bytes = Some(processed);
                     }
                     return Ok(bytes);
                 }
@@ -3287,7 +3303,7 @@ fn fold(lines: &[Value]) -> BTreeMap<String, MoveRecord> {
                 instance.phase = "copying".to_string();
                 instance.rounds.push(json!({
                     "round": line["round"], "mode": line["mode"].as_str().unwrap_or("full"),
-                    "base": line["base"], "bytes": line["bytes"].as_u64().unwrap_or(0),
+                    "base": line["base"], "bytes": line["bytes"].as_u64(),
                     "elapsedMs": line["elapsedMs"], "rateBytesPerSecond": line["rateBytesPerSecond"],
                     "final": line["final"] == true,
                 }));

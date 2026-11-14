@@ -1306,7 +1306,7 @@ fn instance_move_status_result() -> Value {
                     json!({ "type": "string", "enum": ["full", "delta", "refresh", "mixed"] }),
                 ),
                 ("base", true, nullable(string())),
-                ("bytes", true, at_least(0)),
+                ("bytes", true, nullable(at_least(0))),
                 ("elapsedMs", true, nullable(int())),
                 ("rateBytesPerSecond", true, nullable(int())),
                 ("final", true, boolean()),

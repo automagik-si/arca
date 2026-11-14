@@ -11733,7 +11733,10 @@
                               },
                               "bytes": {
                                 "minimum": 0,
-                                "type": "integer"
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
                               },
                               "elapsedMs": {
                                 "type": [
