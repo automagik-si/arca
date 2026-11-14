@@ -105,6 +105,7 @@ struct Rig {
     dir: PathBuf,
     source: FakeIncus,
     target: FakeIncus,
+    third: FakeIncus,
     _kernel_fake: FakeIncus,
     _scratch: Scratch,
     kernel: Arc<Mutex<Kernel>>,
@@ -152,6 +153,7 @@ impl Rig {
         }
         let target = host(&dir.join("target"), Vec::new(), target_mib, true);
         source.link_migration(&target);
+        let third = host(&dir.join("third"), Vec::new(), target_mib, true);
         fs::create_dir_all(dir.join("kernel")).expect("kernel dir");
         let kernel_fake = FakeIncus::start(
             &dir.join("kernel"),
@@ -175,6 +177,11 @@ impl Rig {
                 "socket": dir.join("node-b-arca.sock"),
                 "tokenFile": dir.join("node-b.token"),
                 "incusSocket": target.socket(),
+            }, {
+                "name": "node-c",
+                "socket": dir.join("node-c-arca.sock"),
+                "tokenFile": dir.join("node-c.token"),
+                "incusSocket": third.socket(),
             }] },
         }))
         .expect("config");
@@ -241,6 +248,7 @@ impl Rig {
             dir,
             source,
             target,
+            third,
             _kernel_fake: kernel_fake,
             _scratch: scratch,
             kernel,
@@ -2236,6 +2244,110 @@ fn a_move_snapshot_that_cannot_be_deleted_is_left_for_the_owner() {
     );
 }
 
+// ---- The review of 5596780: each test below fails without the fix it names. ----
+
+/// N1: a moved source that is not finished waits here, stopped. Planning it to another host is refused: its copy on
+/// node-b runs, and a second copy started on node-c would run beside it with the same address.
+#[test]
+fn a_moved_source_that_is_not_finished_is_not_moved_again() {
+    let rig = Rig::new(vec![web()], 100);
+    let id = rig.start(&["web"])["move"].as_str().unwrap().to_string();
+    assert_eq!(rig.wait(&id)["phase"], "moved");
+    rig.source.link_migration(&rig.third);
+    let plan = rig
+        .call_as(
+            Scope::Viewer,
+            "instance_move_plan",
+            json!({ "instances": [{ "project": "shop", "name": "web" }], "target": "node-c" }),
+        )
+        .expect("the plan answers");
+    assert_eq!(plan["go"], false, "{plan}");
+    let reasons = plan["blocked"][0]["reasons"].to_string();
+    assert!(reasons.contains(&format!("finish move {id}")), "{reasons}");
+    assert!(!rig.third.holds("instance", "shop", "web"));
+    assert_eq!(
+        rig.source.instance_status("shop", "web").as_deref(),
+        Some("Stopped")
+    );
+}
+
+/// N1: a plan made before the first move ended is refused at its start too.
+#[test]
+fn a_plan_made_before_its_source_moved_does_not_start_after() {
+    let rig = Rig::new(vec![web()], 100);
+    let first = rig.plan_with(&["web"], json!({ "rounds": 1 }));
+    let second = rig.plan_with(&["web"], json!({ "rounds": 2 }));
+    let first_card = rig.propose_move(&first).expect("proposed");
+    let second_card = rig.propose_move(&second).expect("proposed");
+    let id = rig.approve(&first_card).expect("started")["move"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(rig.wait(&id)["phase"], "moved");
+    let Err(CallError::Refused { code, message }) = rig.approve(&second_card) else {
+        panic!("the second plan started");
+    };
+    assert_eq!(code, "AlreadyMoved", "{message}");
+    assert!(message.contains(&format!("finish move {id}")), "{message}");
+    assert_eq!(rig.source.pushes().len(), 2, "{:?}", rig.source.pushes());
+}
+
+/// N2: a source Incus reports Frozen at the cutover (a snapshot freezes it on dir, lvm and ceph) is neither stopped nor
+/// left beside a started copy: the move fails safely, deletes only its own copy, and Incus thaws the source.
+#[test]
+fn a_source_frozen_at_the_cutover_fails_the_move_safely() {
+    let mut frozen = web();
+    frozen["status"] = json!("Frozen");
+    let rig = Rig::new(vec![frozen], 100);
+    let id = rig.start(&["web"])["move"].as_str().unwrap().to_string();
+    let status = rig.wait(&id);
+    let one = &status["instances"][0];
+    assert_eq!(one["result"], "rolled_back", "{status}");
+    let reason = one["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("Frozen at the cutover"),
+        "refused before the stop and the last round: {one}"
+    );
+    assert!(
+        !rig.target.holds("instance", "shop", "web"),
+        "its own copy is removed"
+    );
+    assert_eq!(
+        rig.source.instance_status("shop", "web").as_deref(),
+        Some("Frozen")
+    );
+    assert!(
+        rig.journal()
+            .iter()
+            .all(|l| !(l["event"] == "cutover" && l["step"] == "starting")),
+        "the copy was never started"
+    );
+}
+
+/// N2: a source started again during the last round is read back before the copy starts, and the copy is not started.
+#[test]
+fn a_source_started_during_the_last_round_stops_the_copy_from_starting() {
+    let rig = Rig::new(vec![web()], 100);
+    rig.source.plan_push(PushPlan::Pass);
+    rig.source.plan_push(PushPlan::Pass);
+    rig.source.plan_push(hold());
+    let id = rig.start(&["web"])["move"].as_str().unwrap().to_string();
+    let last = held(&rig, 1);
+    writer(&rig.source)
+        .set_state("shop", "web", "start", false, Duration::from_secs(5))
+        .expect("started again");
+    rig.source.release_operation(&last);
+    let status = rig.wait(&id);
+    let one = &status["instances"][0];
+    assert_eq!(one["result"], "rolled_back", "{status}");
+    assert!(one["reason"].as_str().unwrap().contains("Running"), "{one}");
+    assert!(!rig.target.holds("instance", "shop", "web"));
+    assert_eq!(
+        rig.source.instance_status("shop", "web").as_deref(),
+        Some("Running")
+    );
+}
+
 /// The finish deletes the move's last snapshot on the target copy, after reading the copy back, and never the owner's.
 #[test]
 fn the_finish_deletes_the_moves_snapshots_on_the_copy_and_keeps_the_owners() {
@@ -2417,4 +2529,176 @@ fn a_round_whose_bytes_incus_did_not_report_says_so_and_never_zero() {
     let result = result_line(&rig, "web");
     assert_eq!(result["finalRoundBytes"], Value::Null, "{result}");
     assert_eq!(result["finalRoundMode"], "delta", "{result}");
+}
+
+/// N3: with no snapshot both hosts can share (here a dir target), the card estimates the downtime from the whole size,
+/// since the last round may resend the whole volume. On a btrfs pair the delta estimate is
+/// `each_refresh_round_sends_only_what_changed_since_the_snapshot_both_sides_share`'s.
+#[test]
+fn the_card_estimates_the_downtime_from_the_whole_size() {
+    let rig = Rig::new(vec![web()], 100);
+    rig.target.set_pool_driver("default", "dir");
+    let plan = rig.plan(&["web"]);
+    let one = &plan["plan"]["instances"][0];
+    let measured = one["bytes"]["measured"].as_u64().unwrap();
+    assert_eq!(
+        one["estimatedDowntimeSeconds"].as_u64().unwrap(),
+        30 + measured.div_ceil(50 * MIB)
+    );
+    assert!(
+        !one["rounds"]["order"]
+            .to_string()
+            .contains("only what changed"),
+        "{one}"
+    );
+    let card = rig.propose_move(&plan).expect("proposed")["details"].to_string();
+    assert!(card.contains("may resend everything"), "{card}");
+}
+
+/// N5: a kept source whose boot.autostart could not be turned off is named in the result for the owner.
+#[test]
+fn a_source_whose_autostart_stays_on_is_named_in_the_result() {
+    let rig = Rig::new(vec![web()], 100);
+    rig.source.set_reject_patch("/1.0/instances/web");
+    let id = rig.start(&["web"])["move"].as_str().unwrap().to_string();
+    let status = rig.wait(&id);
+    let one = &status["instances"][0];
+    assert_eq!(one["result"], "moved", "{status}");
+    assert!(
+        one["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("boot.autostart"),
+        "{one}"
+    );
+    assert_eq!(result_line(&rig, "web")["autostartOff"], false);
+    // The proposal's late result asks for the owner.
+    let late = (0..400).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(25));
+        let path = find_file(&rig.dir, "action-proposals.jsonl")?;
+        let text = fs::read_to_string(path).ok()?;
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|line| {
+                line["code"]
+                    .as_str()
+                    .is_some_and(|code| code.starts_with("Move"))
+            })
+    });
+    assert_eq!(late.expect("a late result")["code"], "MoveNeedsOwner");
+}
+
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+            return Some(path);
+        }
+        if path.is_dir()
+            && let Some(found) = find_file(&path, name)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// N1: a finish that reads the copy on the target back gone says so (copyGone), and the source may be moved again.
+#[test]
+fn a_finish_that_finds_the_copy_gone_lets_the_source_move_again() {
+    let rig = Rig::new(vec![web()], 100);
+    let id = rig.start(&["web"])["move"].as_str().unwrap().to_string();
+    assert_eq!(rig.wait(&id)["phase"], "moved");
+    writer(&rig.target)
+        .set_state("shop", "web", "stop", true, Duration::from_secs(5))
+        .expect("stopped");
+    writer(&rig.target)
+        .delete_instance("shop", "web")
+        .expect("the copy is removed on the target");
+    let finished = rig
+        .approve(&rig.propose_finish(&id).expect("proposed"))
+        .expect("finished");
+    assert_eq!(finished["deleted"], json!([]), "{finished}");
+    assert!(rig.source.holds("instance", "shop", "web"));
+    let line = rig
+        .journal()
+        .into_iter()
+        .find(|l| l["event"] == "finish")
+        .expect("a finish line");
+    assert_eq!(line["copyGone"], json!(["shop/web"]), "{line}");
+    // With no copy left, the move's snapshots on the kept source go too: a later move must not carry them.
+    assert_eq!(
+        move_snapshots(rig.source.snapshot_names("shop", "web")),
+        Vec::<String>::new()
+    );
+    assert!(
+        line["snapshotsDeleted"].to_string().contains("arca-move-"),
+        "{line}"
+    );
+    let plan = rig
+        .call_as(
+            Scope::Viewer,
+            "instance_move_plan",
+            json!({ "instances": [{ "project": "shop", "name": "web" }], "target": "node-b" }),
+        )
+        .expect("the plan answers");
+    assert_eq!(plan["go"], true, "{plan}");
+}
+
+/// N2: a finish keeps a moved source that reads Frozen, not Stopped: it may run again.
+#[test]
+fn a_finish_keeps_a_source_that_is_frozen() {
+    let rig = Rig::new(vec![web()], 100);
+    let id = rig.start(&["web"])["move"].as_str().unwrap().to_string();
+    assert_eq!(rig.wait(&id)["phase"], "moved");
+    rig.source.set_instance_status("shop", "web", "Frozen");
+    let finished = rig
+        .approve(&rig.propose_finish(&id).expect("proposed"))
+        .expect("finished");
+    assert!(
+        finished["kept"].to_string().contains("shop/web"),
+        "{finished}"
+    );
+    assert!(rig.source.holds("instance", "shop", "web"));
+}
+
+/// N7: when the source's spot-check file can be read neither before nor after the stop, the check fails.
+#[test]
+fn a_spot_check_with_no_reference_on_the_source_fails() {
+    let rig = Rig::new(vec![web()], 100);
+    rig.source.plan_push(hold());
+    let id = rig.start(&["web"])["move"].as_str().unwrap().to_string();
+    let first = held(&rig, 1);
+    // The file goes from the source once the plan was checked: no read of it works, before or after the stop.
+    rig.source.remove_guest_file("shop", "web", "/etc/hostname");
+    rig.source.release_operation(&first);
+    let status = rig.wait(&id);
+    let one = &status["instances"][0];
+    assert_eq!(one["result"], "rolled_back", "{status}");
+    assert!(
+        one["reason"]
+            .as_str()
+            .unwrap()
+            .contains("could not be read on the source"),
+        "{one}"
+    );
+}
+
+/// N7: a copy whose spot-check file differs from the source's fails the check.
+#[test]
+fn a_spot_check_that_differs_fails() {
+    let rig = Rig::new(vec![web()], 100);
+    rig.source.plan_push(PushPlan::Pass);
+    rig.source.plan_push(PushPlan::Pass);
+    rig.source.plan_push(hold());
+    let id = rig.start(&["web"])["move"].as_str().unwrap().to_string();
+    let last = held(&rig, 1);
+    // The last delta was taken; the source's file changes after it.
+    rig.source
+        .write_guest_file("shop", "web", "/etc/hostname", b"changed\n");
+    rig.source.release_operation(&last);
+    let status = rig.wait(&id);
+    let one = &status["instances"][0];
+    assert_eq!(one["result"], "rolled_back", "{status}");
+    assert!(one["reason"].as_str().unwrap().contains("differs"), "{one}");
 }

@@ -971,6 +971,20 @@ impl FakeIncus {
         store.expand(index, false);
     }
 
+    /// Sets the status of the instance `name` in `project`, as Incus itself changes it (a freeze for a snapshot): no request
+    /// is answered and no write is recorded. Panics when no such instance is held.
+    pub fn set_instance_status(&self, project: &str, name: &str, status: &str) {
+        let mut store = lock(&self.shared.store);
+        let object = store
+            .objects
+            .iter_mut()
+            .find(|object| {
+                object.kind == "instance" && object.project == project && object.name == name
+            })
+            .unwrap_or_else(|| panic!("no instance {project}/{name} to set the status of"));
+        object.body["status"] = json!(status);
+    }
+
     /// Replaces the server document `GET /1.0` answers, as a change of the daemon's addresses or certificate does.
     pub fn set_server(&self, server: Value) {
         lock(&self.shared.store).server = server;
@@ -4806,6 +4820,13 @@ impl FakeIncus {
                 && object.parent == name
                 && object.name == snapshot)
         });
+    }
+
+    /// Removes a file from an instance's guest, as the guest removed it: a read through the file API is then 404.
+    pub fn remove_guest_file(&self, project: &str, name: &str, path: &str) {
+        lock(&self.shared.service)
+            .files
+            .remove(&format!("{project}/{name}:{path}"));
     }
 
     /// Whether an object of `kind` (`instance` or `volume`) is held under that name.

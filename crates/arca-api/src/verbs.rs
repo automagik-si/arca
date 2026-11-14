@@ -1076,7 +1076,7 @@ static VERBS: [Verb; 73] = [
     },
     Verb {
         name: "instance_move",
-        summary: "Move the containers of a frozen plan to its linked host, only from the owner's approved card, once. It refuses a plan that expired, ran, is not the approved one, or whose instances changed or another move holds. Per instance, Incus pushes the container and its volumes in rounds while it runs (each later round a delta from the last shared snapshot), stops it, sends the last delta, starts the copy and checks it; the downtime runs from the stop to the passed checks. A failure rolls that instance back: only the copy it recorded is removed, once the source is read back, so it never deletes the only copy or leaves both running. The source is kept, stopped; instance_move_finish deletes it.",
+        summary: "Move a frozen plan's containers to its linked host, only from the owner's approved card, once. It refuses a plan that expired, ran, is not the approved one, or whose instances changed, another move holds or an unfinished move moved. Per instance, Incus pushes it and its volumes in rounds while it runs (later ones deltas from a shared snapshot), stops it, sends the last delta, starts the copy once the source reads Stopped, and checks it; downtime runs from the stop to passed checks. A failure rolls that instance back, never deleting the only copy or leaving both running: only the recorded copy is removed, once the source is read back. The source is kept, stopped, until instance_move_finish.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
