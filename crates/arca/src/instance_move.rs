@@ -20,12 +20,15 @@
 //!   and runs in the background: per instance, Incus pushes the container and its custom volumes from this host to the
 //!   target (`push`; each of the target's addresses is tried in order; a relay through this kernel is the fallback the
 //!   plan names and is not built yet), in rounds while it runs (without freezing it), then the source is stopped, the
-//!   last delta sent and the copy started; then it is checked. The downtime is measured from the stop to the passed
+//!   last delta sent and the copy started; then it is checked. On a btrfs pair each round first takes a move snapshot
+//!   (`arca-move-<id>-<round>`) and refreshes from the newest one both hosts hold, so it sends only what changed since;
+//!   only that shared snapshot is kept, and the finish or a rollback deletes it. The downtime is measured from the stop to the passed
 //!   checks. The kernel orchestrates; it copies no storage itself.
 //! - `instance_move_status` reads how a move stands; `instance_move_finish` (a card) deletes a verified move's sources.
 //!
 //! The journal, `instance-moves.jsonl` in the state directory, is append-only JSON lines (mode 0600) with the events
-//! `plan`, `begin`, `round`, `created`, `cutover`, `verify`, `result`, `rollback`, `end` and `finish`. It holds no
+//! `plan`, `begin`, `snapshot` (a move snapshot taken or deleted), `round`, `created`, `cutover`, `verify`, `result`,
+//! `rollback`, `end` and `finish`. It holds no
 //! secret: no websocket secret and no certificate, only the target certificate's fingerprint. A torn last line is
 //! skipped, and the next append starts on a new line. A move cannot begin unless its `plan` and `begin` lines are
 //! written, and an instance cannot go past its first round unless the `created` line (the uuid of the copy) is.

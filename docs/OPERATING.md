@@ -2294,10 +2294,12 @@ named by its `digest`, a SHA-256 over the canonical plan without its times. The 
 credential (the target's `incusSocket`), the transport (`push`, every address the target listens on in its order, the
 SHA-256 of its certificate, `relay` as the unavailable fallback), and, per instance, its `volatile.uuid`, a digest of its
 devices and one of its own config without the volatile keys, its profiles, its measured bytes (root, snapshots, custom volumes,
-host folders) and the bytes it needs with 10% headroom, its target pool, its custom volumes, the rounds in order, the
-cutover (stop the source, send the last delta, start the copy), the checks, and an estimated downtime (30 s for the stop,
-start and checks, plus a last delta of 1% of the data at 50 MiB/s: an estimate; the move measures the real one). A plan
-expires an hour after it is first made: planning the same source again answers the same digest and the same expiry, never
+host folders) and the bytes it needs with 10% headroom, its target pool, its custom volumes, its snapshot policy (see
+"Delta rounds" below), the rounds in order with their snapshot steps and expected bytes, the cutover (stop the source,
+take the final move snapshot, send the last delta, start the copy), the checks, and an estimated downtime: 30 s for the
+stop, start and checks, plus the last round at 50 MiB/s, which is a delta of 1% of the data where the policy is `delta`
+and the whole data where it is `none` (a refresh with no shared snapshot may resend everything). It is an estimate; the
+move measures the real one. A plan expires an hour after it is first made: planning the same source again answers the same digest and the same expiry, never
 a renewed one. A changed uuid, device, config, profile or size gives another digest. Plan files are pruned a day after
 they expire.
 
@@ -2323,16 +2325,17 @@ other moves running to the same target, their pending bytes are counted against 
 goes on in the background, one instance after the other:
 
 - the copy rounds while the container runs: each custom volume, then the container, are created on the target as a
-  migration (`push` mode) and pushed by this host's Incus; the first round copies everything with its snapshots, each next
-  one refreshes only what changed. These rounds ask Incus not to freeze the container (`allow_inconsistent`), so it keeps
+  migration (`push` mode) and pushed by this host's Incus; the first round copies everything with its snapshots (the
+  move's first snapshot among them), each next one refreshes from the last move snapshot both hosts share, so it sends
+  only what changed since (see "Delta rounds"). These rounds ask Incus not to freeze the container (`allow_inconsistent`), so it keeps
   serving: on dir, lvm and zfs block volumes their copy may be inconsistent, which the last round corrects. Each of the
   target's addresses is tried in order with the same receiving operation, as Incus's own client does, and the one that
   answered is used first for the rest. As each object lands in the first round, its uuid on the target is journaled
   (`created`): that line is what a rollback may delete, and the run stops without it. Before each round the target pool's
   free space is read again: a target that filled up fails the round. Each round is journaled with its bytes, rate and time.
 - the cutover: whether the source runs is read now, not at the begin. A running source is stopped (gracefully for a
-  minute, then forced), the last delta is sent consistently (frozen, with the source stopped), and the copy is started on
-  the target.
+  minute, then forced), the final move snapshot is taken of the stopped source, the last delta is sent consistently from
+  the last shared snapshot, and the copy is started on the target. The final round's bytes are journaled and shown apart.
 - the checks: the copy runs, and still runs after the other checks; each network card that had a global address on the
   source has one again (waiting up to a minute); each TCP proxy that listens on every address (`0.0.0.0` or `::`) and
   answered on this host just before the stop answers on the target's address (a proxy on one address is named as not
@@ -2367,9 +2370,9 @@ phase (`running`, `moved`, `partly_moved`, `rolled_back`, `needs_owner`, `finish
 process holds it), and per instance the phase (`waiting`, `copying`, `cutover`, `verifying`, `rolling_back`, then the
 result), rounds done and total, bytes moved (during a round, the figure Incus writes in the operation's `fs_progress`,
 such as `web: 1.20GB (3.00MB/s)`: decimal units, rounded to two decimals, counted per stream, so an estimate) and the
-measured total, the rate Incus reports, the
-elapsed time, the time left (only during the first round, from the rate; `null` when it cannot be said), the downtime
-once moved, the reason and the checks. `finish` says whether a finish is offered and what it would delete.
+measured total, the rate Incus reports, the elapsed time, the time left (while an object is sent whole, from the rate;
+`null` when it cannot be said), each round with its mode and bytes and the final round's bytes apart (see "Delta
+rounds"), the downtime once moved, the reason and the checks. `finish` says whether a finish is offered and what it would delete.
 
 **4. Finishing.** `instance_move_finish` is a card of its own (`action_propose` with `{move}`), offered only after the
 move ended with at least one verified instance, never on a timer and never by itself. Its card lists each source
@@ -2379,22 +2382,68 @@ running; a custom volume only when its copy is read back on the target and no in
 kept and named in `kept`. The moved copies on the target are not touched. A finish runs once.
 
 **The journal.** `instance-moves.jsonl` in the state directory (0600), append-only JSON lines: `plan` (written with the
-`begin` of the move that runs it, not when planning), `begin`, `round`, `created`, `cutover`, `verify`, `result`,
-`rollback`, `end` and `finish`. It holds no secret: no websocket secret and no certificate, only the certificate's
+`begin` of the move that runs it, not when planning), `begin`, `snapshot` (a move snapshot taken, or stale ones
+deleted), `round`, `created`, `cutover`, `verify`, `result`, `rollback`, `end` and `finish`. It holds no secret: no websocket secret and no certificate, only the certificate's
 SHA-256. It is read line by line with no size cap; a torn last line is skipped, and the next append starts on a new line;
 a line over 8 MiB is skipped and said on the log.
 
 **What the tests prove, and a real run.** The tests run two fake Incus daemons linked so that a push lands on the target.
 `crates/arca/tests/instance_move_live.rs` (ignored by default) runs the same verbs, card and grant against two live Incus
-daemons. Run between two Incus 7.6 hosts on btrfs, it moved a running container with a 300 MB data file: three rounds,
-the progress read live from `fs_progress`, all six checks passed (the proxy port probed at the target's address), about
-16 s of measured downtime, and the source kept stopped with `boot.autostart` off. A copy forced to fail its network check
-was stopped and deleted on the target, and the source ran again with its uuid and address.
+daemons. Before delta rounds, run between two Incus 7.6 hosts on btrfs, it moved a running container with a 300 MB data
+file: three rounds of 0.6 to 0.7 GB each, all six checks passed, about 16 s of measured downtime. With delta rounds, the
+same pair of hosts (two VMs, btrfs loop pools) and the same container (300 MB of random data, 1 MB rewritten each
+second, a heartbeat written every 250 ms, a proxy on port 8080): the first round sent 772 MB whole; the second and the
+final round were deltas from the move snapshot both hosts held, 1.9 s and 1.3 s long; the measured downtime was 4.4 s;
+the heartbeat's longest gap was 4.25 s and a poller on port 8080 of both hosts went 4.3 s without an answer (16.3 s
+before); the target's network interface received 4.6 MB in all during that gap. Incus wrote no `fs_progress` for either
+delta push, so those rounds say `bytes: null`; `btrfs send -p` between the move snapshots of an earlier run gave 1.5 MB
+and 2.6 MB for the two delta rounds. After each round only the newest move snapshot was left on both hosts, and the
+finish deleted the source and the last move snapshot on the copy. A copy forced to fail its network check (no DHCP on
+the target's bridge) was deleted on the target with its snapshots, the source's move snapshots were deleted, the owner's
+own snapshot was kept, and the source ran again with its uuid.
 
-**Known limit: refresh rounds are not deltas yet.** Without a snapshot the two hosts share, Incus's refresh of a btrfs
-container sends the whole volume again: in the run above each round sent the full 0.6 to 0.7 GB, so the last round, after
-the stop, takes as long as the first and the downtime is that of a full copy: the rounds do not shorten it yet. A move
-that takes a snapshot before each round, so Incus can send only the difference, is the next step.
+**Delta rounds.** A refresh sends only the difference when both hosts hold the same snapshot to send it from; without
+one, Incus's btrfs refresh resends the whole volume each round (a 0.6 GB container sent 0.6 to 0.7 GB in every round,
+the last one after the stop included, before this build). So the move keeps a snapshot both hosts share:
+
+- *Policy* (`snapshots` in each planned instance, bound by the digest): `delta` when the container's pool is btrfs on
+  both hosts, the pair verified on Incus 7.6; each custom volume is judged by its own pool the same way. Any other pair is
+  `none`, with the reason: no move snapshot is taken, and the rounds after the first are Incus's own refreshes (`refresh`
+  in the status, never called deltas). Between two different drivers Incus refreshes by rsync. A dir pool's snapshot is a
+  full local copy, and zfs, ceph and lvm have not been verified here, so none of them is taken as a delta pool yet.
+- *Names*: one per round, the final one last, `arca-move-<the move id's 12 hex digits>-<round>`, recorded in the plan's
+  `snapshots.names`. They follow from the digest, so the digest binds them; a plan file whose names were altered is
+  refused (`PlanChanged`). The writer takes and deletes no snapshot without the `arca-move-` prefix, and the move deletes
+  only names it journaled taking (a `snapshot` line with `step: taken`): the owner's own snapshots move with the
+  container and are never touched.
+- *Each round*: the round's move snapshot is taken of every delta object before anything is sent. A refresh is a
+  `delta` only when the target is read holding the newest earlier move snapshot this host holds, with the same name and
+  creation time to the whole second (Incus's migration carries the time in whole seconds, and its refresh compares them
+  so; the receiving host lists `…:14Z` for this host's `…:14.98582141Z`); otherwise that round is a `full` copy, and its round line says why (the target
+  does not hold it, or its snapshots could not be read). Once the target is read holding the new snapshot, the older move
+  snapshots are deleted on both hosts (a `snapshot` line with `step: deleted`); until then they are kept, so the next
+  round can still refresh from one. A snapshot that cannot be taken leaves that object without a new base (said in the
+  round line), and the next round is full. The final round's stale snapshots are deleted after the checks pass, outside
+  the measured downtime.
+- *Finish and rollback*: the last shared snapshot stays on both hosts until the finish. The finish deletes the move's
+  snapshots on each copy after reading the copy back (they are in the card's `Delete` rows and the result's
+  `snapshotsDeleted`), then deletes the source with its own. A rollback deletes them on the source when it is read back
+  as the plan's instance (a custom volume's while that volume is read back here), and a copy it deletes on the target
+  takes its snapshots with it; on a copy it keeps, it deletes them only when the copy's uuid is the one this move
+  recorded. A move snapshot that cannot be deleted is named in the rollback line's `snapshots.left`, and the instance is
+  `failed`, so the move is `needs_owner`.
+- *What the status shows*: per instance, `rounds` lists each round with its `mode` (`full`, `delta`, `refresh`, or
+  `mixed` when its objects differ), the `base` snapshot it refreshed from, its bytes, time and rate, and whether it was
+  the final one; `finalRoundBytes` is the final round's bytes. A small delta push can end before Incus writes its first
+  `fs_progress`: then the round's bytes, its rate and `finalRoundBytes` are `null` and the round line says Incus did not
+  report them; they are never given as 0, and `bytesMoved` counts only what Incus reported. The time left is given while
+  an object is sent whole.
+
+What the delta rounds cannot do: the first round is always a whole copy; a target that cannot hold the shared snapshot
+gets whole rounds; the final delta is what the container wrote during the last round before the stop, so a busy writer
+makes a longer cutover; a pool other than btrfs on both hosts gets no delta at all in this build (only btrfs to btrfs
+has been run on live daemons; dir, zfs, ceph and lvm have not); Incus may not report the bytes of a delta round; and two
+hosts that list one snapshot's time in different zones read as not sharing it, which costs a whole round.
 
 ## Snapshot storage and snapshots
 
