@@ -59,7 +59,11 @@
 //! else a fresh one the start leases ([`FakeIncus::set_lease`]; `/1.0/networks/<n>/leases`). A lease a start pins, or one
 //! [`FakeIncus::set_static_lease`] gives, is listed as static, as Incus lists the lease a NIC's `ipv4.address` names; any other
 //! as dynamic. Snapshots and backups are
-//! served under `/1.0/instances/<i>/snapshots` and `/1.0/instances/<i>/backups`. A POST to an instance moves it to the project
+//! served under `/1.0/instances/<i>/snapshots` and `/1.0/instances/<i>/backups`, a custom volume's snapshots under
+//! `/1.0/storage-pools/<p>/volumes/custom/<v>/snapshots`; a snapshot has a `created_at`, and an instance or a volume is
+//! deleted with its snapshots. A migration push carries the object's snapshots; a refresh deletes on the target the ones
+//! the source no longer holds and sends only what was written ([`FakeIncus::write_data`]) since the newest snapshot both
+//! sides hold, or the whole object when they share none ([`FakeIncus::streams`]). A POST to an instance moves it to the project
 //! its body names: it must be stopped, the target project must exist, and, as on Incus 7.5, the move is a copy that gets a new
 //! `volatile.uuid`. When a PATCH or a move takes a device out of the expanded devices, or changes it in more than its addresses, the fake clears that device's `volatile.<dev>.*` keys as Incus's `deviceVolatileReset`
 //! does: every one when the device goes or changes type, and otherwise each one whose key the new device sets. A restricted
@@ -344,6 +348,8 @@ enum Route {
     Console(Address),
     InstanceSnapshots(Address),
     InstanceBackups(Address),
+    /// A custom volume's snapshots: its address is a `vsnapshot` whose parent is `<pool>/<volume>`.
+    VolumeSnapshots(Address),
     ListOperations,
     Operation(String),
     OperationWait(String),
@@ -370,6 +376,7 @@ impl Route {
             Route::Console(_) => &["GET"],
             Route::InstanceSnapshots(_) => &["GET", "POST"],
             Route::InstanceBackups(_) => &["GET", "POST"],
+            Route::VolumeSnapshots(_) => &["GET", "POST"],
             _ => &["GET"],
         }
     }
@@ -463,6 +470,43 @@ impl Shared {
         let n = self.counter.fetch_add(1, Ordering::SeqCst);
         format!("00000000-0000-4000-8000-{n:012x}")
     }
+
+    /// A snapshot of the object `key` (`instance:<project>/<name>` or `volume:<project>/<pool>/<name>`) is taken now:
+    /// answers its creation time, unique in this fake, and marks how much had been written to the object by then, so a
+    /// refresh from it sends what was written since.
+    fn snapshot_taken(&self, key: &str) -> String {
+        let n = self.counter.fetch_add(1, Ordering::SeqCst);
+        let created = format!("2026-01-01T00:00:00.{n:09}Z");
+        let mut migration = lock(&self.migration);
+        let written = migration.written.get(key).copied().unwrap_or(0);
+        migration.marks.insert(created.clone(), written);
+        created
+    }
+}
+
+/// Where the snapshots of an object are kept: an instance's as `snapshot`s under its name, a custom volume's as
+/// `vsnapshot`s under `<pool>/<volume>`.
+fn snapshot_place(kind: &str, parent: &str, name: &str) -> (&'static str, String) {
+    if kind == "volume" {
+        ("vsnapshot", format!("{parent}/{name}"))
+    } else {
+        ("snapshot", name.to_string())
+    }
+}
+
+/// The snapshots of an object as `(name, created_at)`, oldest first.
+fn snapshots_held(store: &Store, kind: &str, project: &str, parent: &str, name: &str) -> Vec<Value> {
+    let (snapshot_kind, snapshot_parent) = snapshot_place(kind, parent, name);
+    store
+        .objects
+        .iter()
+        .filter(|object| {
+            object.kind == snapshot_kind
+                && object.project == project
+                && object.parent == snapshot_parent
+        })
+        .map(|object| object.body.clone())
+        .collect()
 }
 
 impl FakeIncus {
@@ -1449,6 +1493,12 @@ fn parse(target: &str) -> Option<Route> {
         ["storage-pools", pool, "volumes", "custom", name] => {
             Route::Object(address("volume", pool, name))
         }
+        ["storage-pools", pool, "volumes", "custom", name, "snapshots"] => {
+            Route::VolumeSnapshots(address("vsnapshot", &format!("{pool}/{name}"), ""))
+        }
+        ["storage-pools", pool, "volumes", "custom", name, "snapshots", snapshot] => {
+            Route::Object(address("vsnapshot", &format!("{pool}/{name}"), snapshot))
+        }
         ["storage-pools", pool, "buckets"] => Route::Collection(address("bucket", pool, "")),
         ["storage-pools", pool, "buckets", name] => Route::Object(address("bucket", pool, name)),
         ["operations"] if query == "all-projects=true&recursion=1" => Route::ListOperations,
@@ -1721,7 +1771,12 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
         ("GET", Route::InstanceState(address)) => instance_state(store, &address),
         ("PUT", Route::InstanceState(address)) => change_state(shared, store, request, &address),
         ("POST", Route::InstanceRebuild(address)) => rebuild(shared, store, request, &address),
-        ("GET", Route::InstanceSnapshots(address) | Route::InstanceBackups(address)) => {
+        (
+            "GET",
+            Route::InstanceSnapshots(address)
+            | Route::InstanceBackups(address)
+            | Route::VolumeSnapshots(address),
+        ) => {
             sync(Value::Array(
                 store
                     .objects
@@ -1740,6 +1795,9 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
         }
         ("POST", Route::InstanceBackups(address)) => {
             snapshot_or_backup(shared, store, request, &address, "backup")
+        }
+        ("POST", Route::VolumeSnapshots(address)) => {
+            volume_snapshot(shared, store, request, &address)
         }
         ("POST", Route::Object(address)) if address.kind == "volume" => {
             match serde_json::from_slice::<Value>(&request.body) {
@@ -2902,7 +2960,25 @@ fn delete(shared: &Shared, store: &mut Store, address: &Address) -> (u16, String
             error_envelope(400, "Cannot delete an ACL that is in use"),
         );
     }
-    store.objects.remove(index);
+    let gone = store.objects.remove(index);
+    // Incus deletes an instance's snapshots with it, and a custom volume's.
+    let (snapshot_kind, snapshot_parent) = match kind.as_str() {
+        "instance" => ("snapshot", gone.name.clone()),
+        "volume" => ("vsnapshot", format!("{}/{}", gone.parent, gone.name)),
+        _ => ("", String::new()),
+    };
+    if !snapshot_kind.is_empty() {
+        store.objects.retain(|object| {
+            !(object.kind == snapshot_kind
+                && object.project == gone.project
+                && object.parent == snapshot_parent)
+        });
+    }
+    let kind = if kind == "vsnapshot" {
+        "snapshot".to_string()
+    } else {
+        kind
+    };
     answered(shared, store, &kind, "DELETE", Ok(()))
 }
 
@@ -3844,14 +3920,71 @@ fn snapshot_or_backup(
             error_envelope(409, "the snapshot already exists"),
         );
     }
+    let mut body =
+        json!({ "name": name, "stateful": sent.get("stateful").cloned().unwrap_or(json!(false)) });
+    if kind == "snapshot" {
+        let key = format!("instance:{}/{}", address.project, address.parent);
+        body["created_at"] = json!(shared.snapshot_taken(&key));
+    }
     store.objects.push(Stored {
         kind: kind.to_string(),
         project: address.project.clone(),
         name: name.clone(),
         parent: address.parent.clone(),
-        body: json!({ "name": name, "stateful": sent.get("stateful").cloned().unwrap_or(json!(false)) }),
+        body,
     });
     answered(shared, store, kind, "POST", Ok(()))
+}
+
+/// Takes a snapshot of a custom volume (`parent` is `<pool>/<volume>`), with its creation time, as Incus does.
+fn volume_snapshot(
+    shared: &Shared,
+    store: &mut Store,
+    request: &Request,
+    address: &Address,
+) -> Answer {
+    let (pool, volume) = address.parent.split_once('/').unwrap_or_default();
+    let held = Address {
+        kind: "volume",
+        project: address.project.clone(),
+        parent: pool.to_string(),
+        name: volume.to_string(),
+    };
+    if store.find(&held).is_none() {
+        return (404, String::new(), error_envelope(404, "not found"));
+    }
+    let name = match serde_json::from_slice::<Value>(&request.body) {
+        Ok(Value::Object(sent)) => text_in(&sent, "name"),
+        _ => String::new(),
+    };
+    if name.is_empty() || name.contains('/') {
+        return (
+            400,
+            String::new(),
+            error_envelope(400, "the snapshot has no usable name"),
+        );
+    }
+    let place = Address {
+        name: name.clone(),
+        ..address.clone()
+    };
+    if store.find(&place).is_some() {
+        return (
+            409,
+            String::new(),
+            error_envelope(409, "the snapshot already exists"),
+        );
+    }
+    let key = format!("volume:{}/{pool}/{volume}", address.project);
+    let created = shared.snapshot_taken(&key);
+    store.objects.push(Stored {
+        kind: "vsnapshot".to_string(),
+        project: address.project.clone(),
+        name: name.clone(),
+        parent: address.parent.clone(),
+        body: json!({ "name": name, "created_at": created }),
+    });
+    answered(shared, store, "snapshot", "POST", Ok(()))
 }
 
 /// Moves a stopped instance to the project its POST names, under its own name, with its snapshots, as an operation. As Incus
@@ -4437,6 +4570,14 @@ struct MigrationFake {
     linger: u32,
     /// The receiving operations that failed and still run: their reads left, their error, and the object they hold.
     lingering: BTreeMap<String, (u32, String, Place)>,
+    /// The bytes written to each object so far ([`FakeIncus::write_data`]), by the key of [`MigrationFake::sizes`].
+    written: BTreeMap<String, u64>,
+    /// How much had been written to its object when each snapshot was taken, by the snapshot's creation time.
+    marks: BTreeMap<String, u64>,
+    /// Every stream a push sent: `{key, refresh, base, bytes}`, `base` the snapshot it sent the difference from.
+    streams: Vec<Value>,
+    /// How many of the next objects this fake receives land without their snapshots.
+    drop_snapshots: u32,
 }
 
 /// A receiving operation: the object it lands, and its two secrets.
@@ -4445,6 +4586,7 @@ struct Receiving {
     body: Value,
     control: String,
     fs: String,
+    refresh: bool,
 }
 
 impl FakeIncus {
@@ -4564,6 +4706,64 @@ impl FakeIncus {
             .insert(format!("{project}/{name}:{path}"), bytes.to_vec());
     }
 
+    /// Records `bytes` written to the object `key` (`instance:<project>/<name>` or `volume:<project>/<pool>/<name>`): a
+    /// refresh from a snapshot taken before sends them.
+    pub fn write_data(&self, key: &str, bytes: u64) {
+        *lock(&self.shared.migration)
+            .written
+            .entry(key.to_string())
+            .or_insert(0) += bytes;
+    }
+
+    /// Every stream a push of this fake sent, in order: `{key, refresh, base, bytes}`, `base` the snapshot both sides
+    /// held that it sent the difference from (`null` for a whole copy).
+    pub fn streams(&self) -> Vec<Value> {
+        lock(&self.shared.migration).streams.clone()
+    }
+
+    /// The names of the instance's snapshots, oldest first.
+    pub fn snapshot_names(&self, project: &str, name: &str) -> Vec<String> {
+        snapshots_held(&lock(&self.shared.store), "instance", project, "", name)
+            .iter()
+            .map(|snapshot| text_of(snapshot, "name"))
+            .collect()
+    }
+
+    /// The names of the custom volume's snapshots, oldest first.
+    pub fn volume_snapshot_names(&self, project: &str, pool: &str, name: &str) -> Vec<String> {
+        snapshots_held(&lock(&self.shared.store), "volume", project, pool, name)
+            .iter()
+            .map(|snapshot| text_of(snapshot, "name"))
+            .collect()
+    }
+
+    /// Takes a snapshot `snapshot` of the instance, as its owner would.
+    pub fn add_snapshot(&self, project: &str, name: &str, snapshot: &str) {
+        let created = self.shared.snapshot_taken(&format!("instance:{project}/{name}"));
+        lock(&self.shared.store).objects.push(Stored {
+            kind: "snapshot".to_string(),
+            project: project.to_string(),
+            name: snapshot.to_string(),
+            parent: name.to_string(),
+            body: json!({ "name": snapshot, "stateful": false, "created_at": created }),
+        });
+    }
+
+    /// The next `count` objects this fake receives land without their snapshots, as a target that cannot keep them.
+    pub fn receive_without_snapshots(&self, count: u32) {
+        lock(&self.shared.migration).drop_snapshots = count;
+    }
+
+    /// Loses the instance's snapshot `snapshot` without an API call, as a target that no longer holds it.
+    pub fn lose_snapshot(&self, project: &str, name: &str, snapshot: &str) {
+        lock(&self.shared.store).objects.retain(|object| {
+            !(object.kind == "snapshot"
+                && object.project == project
+                && object.parent == name
+                && object.name == snapshot)
+        });
+    }
+
     /// Whether an object of `kind` (`instance` or `volume`) is held under that name.
     pub fn holds(&self, kind: &str, project: &str, name: &str) -> bool {
         lock(&self.shared.store)
@@ -4646,6 +4846,7 @@ fn receive(
             body: Value::Object(body),
             control,
             fs,
+            refresh,
         },
     );
     (202, String::new(), async_envelope(&id, operation))
@@ -4697,6 +4898,49 @@ fn push(
     let prefix = format!("{}/{}:", object.project, object.name);
     let place = place_of_stored(object);
     let instance = object.kind == "instance";
+    // The snapshots go with the object unless the push says it sends the object only.
+    let only = sent.get("instance_only") == Some(&json!(true))
+        || sent.get("volume_only") == Some(&json!(true));
+    let snapshots = if only {
+        Vec::new()
+    } else {
+        snapshots_held(
+            store,
+            &object.kind,
+            &object.project,
+            &object.parent,
+            &object.name,
+        )
+    };
+    let peer = lock(&shared.peer).clone();
+    // A refresh sends only what was written since the newest snapshot both sides hold (same name, same creation time),
+    // as Incus's btrfs refresh sends the difference from the last snapshot the target has; without one it resends all.
+    let base: Option<(String, String)> = peer.as_ref().and_then(|peer| {
+        let (there, refresh) = lock(&peer.migration)
+            .receiving
+            .get(&receiving)
+            .map(|receiving| (receiving.place.clone(), receiving.refresh))?;
+        if !refresh {
+            return None;
+        }
+        let theirs = snapshots_held(
+            &lock(&peer.store),
+            &there.kind,
+            &there.project,
+            &there.parent,
+            &there.name,
+        );
+        snapshots.iter().rev().find_map(|snapshot| {
+            let named = (
+                text_of(snapshot, "name"),
+                text_of(snapshot, "created_at"),
+            );
+            theirs
+                .iter()
+                .any(|held| (text_of(held, "name"), text_of(held, "created_at")) == named)
+                .then_some(named)
+        })
+    });
     let (bytes, plan) = {
         let mut migration = lock(&shared.migration);
         let inconsistent = if sent.get("allow_inconsistent") == Some(&json!(true)) {
@@ -4707,7 +4951,25 @@ fn push(
         migration
             .pushes
             .push(format!("{key} -> {url}{inconsistent}"));
-        let bytes = migration.sizes.get(&key).copied().unwrap_or(1024 * 1024);
+        let full = migration.sizes.get(&key).copied().unwrap_or(1024 * 1024);
+        let bytes = match &base {
+            Some((_, created)) => {
+                let now = migration.written.get(&key).copied().unwrap_or(0);
+                let then = migration.marks.get(created).copied().unwrap_or(0);
+                now.saturating_sub(then).min(full)
+            }
+            None => full,
+        };
+        let refresh = peer.as_ref().is_some_and(|peer| {
+            lock(&peer.migration)
+                .receiving
+                .get(&receiving)
+                .is_some_and(|receiving| receiving.refresh)
+        });
+        migration.streams.push(json!({
+            "key": key, "refresh": refresh, "bytes": bytes,
+            "base": base.as_ref().map(|(name, _)| name.clone()),
+        }));
         (bytes, migration.plans.pop_front().unwrap_or(PushPlan::Pass))
     };
     let files: Vec<(String, Vec<u8>)> = if instance && !lock(&shared.migration).skip_files {
@@ -4720,7 +4982,6 @@ fn push(
     } else {
         Vec::new()
     };
-    let peer = lock(&shared.peer).clone();
     // An address the target does not answer on: the push fails to connect, and the receiving operation keeps waiting
     // for a push on another address, as Incus's does.
     let host = url
@@ -4762,7 +5023,7 @@ fn push(
         let Some(peer) = peer else {
             return Err("the target could not be reached".to_string());
         };
-        land(&peer, &receiving, &secrets, files, ok, message)
+        land(&peer, &receiving, &secrets, (files, snapshots), ok, message)
     };
     match plan {
         None => {
@@ -4818,7 +5079,7 @@ fn land(
     peer: &Shared,
     id: &str,
     secrets: &Map<String, Value>,
-    files: Vec<(String, Vec<u8>)>,
+    (files, snapshots): (Vec<(String, Vec<u8>)>, Vec<Value>),
     ok: bool,
     message: &str,
 ) -> Result<(), String> {
@@ -4912,6 +5173,49 @@ fn land(
         }
     };
     store.expand(at, false);
+    // The snapshots land with the object. A refresh first deletes the ones the source no longer holds (or holds with
+    // another creation time), as Incus's refresh does, then takes the ones it lacks.
+    let (snapshot_kind, snapshot_parent) = snapshot_place(&place.kind, &place.parent, &place.name);
+    let snapshots = {
+        let mut migration = lock(&peer.migration);
+        if migration.drop_snapshots > 0 {
+            migration.drop_snapshots -= 1;
+            Vec::new()
+        } else {
+            snapshots
+        }
+    };
+    let sent: Vec<(String, String)> = snapshots
+        .iter()
+        .map(|snapshot| (text_of(snapshot, "name"), text_of(snapshot, "created_at")))
+        .collect();
+    store.objects.retain(|object| {
+        !(object.kind == snapshot_kind
+            && object.project == place.project
+            && object.parent == snapshot_parent
+            && !sent.contains(&(
+                text_of(&object.body, "name"),
+                text_of(&object.body, "created_at"),
+            )))
+    });
+    for snapshot in snapshots {
+        let name = text_of(&snapshot, "name");
+        let held = store.objects.iter().any(|object| {
+            object.kind == snapshot_kind
+                && object.project == place.project
+                && object.parent == snapshot_parent
+                && object.name == name
+        });
+        if !held {
+            store.objects.push(Stored {
+                kind: snapshot_kind.to_string(),
+                project: place.project.clone(),
+                name,
+                parent: snapshot_parent.clone(),
+                body: snapshot,
+            });
+        }
+    }
     drop(guard);
     let mut service = lock(&peer.service);
     for (path, bytes) in files {
