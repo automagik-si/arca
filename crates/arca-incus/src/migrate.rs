@@ -46,7 +46,11 @@ pub struct Snapshot {
 }
 
 fn move_snapshot_ok(name: &str) -> Result<(), IncusError> {
-    if name.starts_with(MOVE_SNAPSHOT_PREFIX) && plain_name(name) {
+    if name
+        .strip_prefix(MOVE_SNAPSHOT_PREFIX)
+        .is_some_and(|rest| !rest.is_empty())
+        && plain_name(name)
+    {
         Ok(())
     } else {
         Err(refused(
