@@ -1928,7 +1928,11 @@ fn each_refresh_round_sends_only_what_changed_since_the_snapshot_both_sides_shar
     assert_eq!(plan["go"], true, "{plan}");
     let (snapshots, names) = snapshot_plan(&plan);
     assert_eq!(snapshots["mode"], "delta", "{snapshots}");
-    assert_eq!(names.len(), 3, "a snapshot per round, the final one included");
+    assert_eq!(
+        names.len(),
+        3,
+        "a snapshot per round, the final one included"
+    );
     assert!(
         names.iter().all(|name| name.starts_with("arca-move-")),
         "{names:?}"
@@ -1964,7 +1968,10 @@ fn each_refresh_round_sends_only_what_changed_since_the_snapshot_both_sides_shar
         "the first round took the move's first snapshot before it copied"
     );
     assert_eq!(
-        move_snapshots(rig.source.volume_snapshot_names("default", "default", "web-data")),
+        move_snapshots(
+            rig.source
+                .volume_snapshot_names("default", "default", "web-data")
+        ),
         [names[0].clone()]
     );
     rig.source.write_data("instance:shop/web", 3_000_000);
@@ -1976,7 +1983,10 @@ fn each_refresh_round_sends_only_what_changed_since_the_snapshot_both_sides_shar
         if let Some(next) = rig.source.held_pushes().into_iter().find(|id| *id != first) {
             break next;
         }
-        assert!(Instant::now() < until, "the second round's push never started");
+        assert!(
+            Instant::now() < until,
+            "the second round's push never started"
+        );
         std::thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(
@@ -2021,7 +2031,10 @@ fn each_refresh_round_sends_only_what_changed_since_the_snapshot_both_sides_shar
     let rounds = rounds_of(&rig, "web");
     let modes: Vec<&str> = rounds.iter().map(|r| r["mode"].as_str().unwrap()).collect();
     assert_eq!(modes, ["full", "delta", "delta"], "{rounds:?}");
-    let bytes: Vec<u64> = rounds.iter().map(|r| r["bytes"].as_u64().unwrap()).collect();
+    let bytes: Vec<u64> = rounds
+        .iter()
+        .map(|r| r["bytes"].as_u64().unwrap())
+        .collect();
     assert_eq!(bytes, [50_000_000, 3_200_000, 500_000]);
     assert_eq!(rounds[1]["base"], json!(names[0]));
     assert_eq!(rounds[2]["base"], json!(names[1]));
@@ -2036,7 +2049,11 @@ fn each_refresh_round_sends_only_what_changed_since_the_snapshot_both_sides_shar
         .collect();
     assert_eq!(
         shown,
-        [("full", 50_000_000), ("delta", 3_200_000), ("delta", 500_000)]
+        [
+            ("full", 50_000_000),
+            ("delta", 3_200_000),
+            ("delta", 500_000)
+        ]
     );
     assert_eq!(one["finalRoundBytes"], json!(500_000), "{one}");
     let result = result_line(&rig, "web");
@@ -2044,14 +2061,26 @@ fn each_refresh_round_sends_only_what_changed_since_the_snapshot_both_sides_shar
     assert_eq!(result["finalRoundMode"], "delta");
     // Only the last shared snapshot is kept, on both sides, until the finish.
     let last = vec![names[2].clone()];
-    assert_eq!(move_snapshots(rig.source.snapshot_names("shop", "web")), last);
-    assert_eq!(move_snapshots(rig.target.snapshot_names("shop", "web")), last);
     assert_eq!(
-        move_snapshots(rig.source.volume_snapshot_names("default", "default", "web-data")),
+        move_snapshots(rig.source.snapshot_names("shop", "web")),
         last
     );
     assert_eq!(
-        move_snapshots(rig.target.volume_snapshot_names("default", "default", "web-data")),
+        move_snapshots(rig.target.snapshot_names("shop", "web")),
+        last
+    );
+    assert_eq!(
+        move_snapshots(
+            rig.source
+                .volume_snapshot_names("default", "default", "web-data")
+        ),
+        last
+    );
+    assert_eq!(
+        move_snapshots(
+            rig.target
+                .volume_snapshot_names("default", "default", "web-data")
+        ),
         last
     );
 }
@@ -2087,8 +2116,14 @@ fn a_target_that_lacks_the_shared_snapshot_gets_a_full_round_and_the_journal_say
     assert_eq!(streams[2]["base"], json!(names[1]));
     assert_eq!(status["instances"][0]["rounds"][1]["mode"], "full");
     let last = vec![names[2].clone()];
-    assert_eq!(move_snapshots(rig.source.snapshot_names("shop", "web")), last);
-    assert_eq!(move_snapshots(rig.target.snapshot_names("shop", "web")), last);
+    assert_eq!(
+        move_snapshots(rig.source.snapshot_names("shop", "web")),
+        last
+    );
+    assert_eq!(
+        move_snapshots(rig.target.snapshot_names("shop", "web")),
+        last
+    );
 }
 
 /// A round that fails is rolled back: the move's snapshots go on the source and with the copy on the target, and the
@@ -2099,8 +2134,9 @@ fn a_failed_round_rolls_back_the_moves_snapshots_on_both_sides_and_keeps_the_own
     rig.source.add_snapshot("shop", "web", "before-upgrade");
     rig.files("containers-snapshots/shop_web/before-upgrade", 1);
     rig.source.plan_push(PushPlan::Pass);
-    rig.source
-        .plan_push(PushPlan::Fail("connection reset by the network".to_string()));
+    rig.source.plan_push(PushPlan::Fail(
+        "connection reset by the network".to_string(),
+    ));
     let plan = rig.plan(&["web"]);
     let (_, names) = snapshot_plan(&plan);
     let proposal = rig.propose_move(&plan).expect("proposed");
@@ -2143,8 +2179,11 @@ fn a_rollback_after_the_checks_deletes_the_volumes_move_snapshots() {
     assert_eq!(status["instances"][0]["result"], "rolled_back", "{status}");
     assert!(move_snapshots(rig.source.snapshot_names("shop", "web")).is_empty());
     assert!(
-        move_snapshots(rig.source.volume_snapshot_names("default", "default", "web-data"))
-            .is_empty()
+        move_snapshots(
+            rig.source
+                .volume_snapshot_names("default", "default", "web-data")
+        )
+        .is_empty()
     );
     assert!(!rig.target.holds("instance", "shop", "web"));
     assert!(!rig.target.holds("volume", "default", "web-data"));
@@ -2163,8 +2202,9 @@ fn a_rollback_after_the_checks_deletes_the_volumes_move_snapshots() {
 fn a_move_snapshot_that_cannot_be_deleted_is_left_for_the_owner() {
     let rig = Rig::new(vec![web()], 100);
     rig.source.plan_push(PushPlan::Pass);
-    rig.source
-        .plan_push(PushPlan::Fail("connection reset by the network".to_string()));
+    rig.source.plan_push(PushPlan::Fail(
+        "connection reset by the network".to_string(),
+    ));
     rig.source.set_reject_delete("arca-move-");
     let plan = rig.plan(&["web"]);
     let (_, names) = snapshot_plan(&plan);
@@ -2183,7 +2223,9 @@ fn a_move_snapshot_that_cannot_be_deleted_is_left_for_the_owner() {
     );
     let rollback = rollback_line(&rig, "web");
     assert!(
-        rollback["snapshots"]["left"].to_string().contains(&names[0]),
+        rollback["snapshots"]["left"]
+            .to_string()
+            .contains(&names[0]),
         "{rollback}"
     );
     // The rest of the rollback still ran: the copy is gone and the source runs.
@@ -2264,10 +2306,18 @@ fn the_plan_digest_binds_the_snapshot_names_and_policy() {
         )
         .to_hex()
     };
-    assert_eq!(digest_of(&bare), digest, "the digest is the plan's without its names");
+    assert_eq!(
+        digest_of(&bare),
+        digest,
+        "the digest is the plan's without its names"
+    );
     let mut other_policy = bare.clone();
     other_policy["instances"][0]["snapshots"]["mode"] = json!("none");
-    assert_ne!(digest_of(&other_policy), digest, "the policy is in the digest");
+    assert_ne!(
+        digest_of(&other_policy),
+        digest,
+        "the policy is in the digest"
+    );
     // A plan file altered on disk is refused at the run.
     let file = rig
         .dir
@@ -2299,7 +2349,10 @@ fn a_target_that_is_not_btrfs_takes_no_move_snapshot_and_claims_no_delta() {
     let snapshots = &plan["plan"]["instances"][0]["snapshots"];
     assert_eq!(snapshots["mode"], "none", "{snapshots}");
     assert_eq!(snapshots["names"], json!([]));
-    assert!(snapshots["why"].as_str().unwrap().contains("dir"), "{snapshots}");
+    assert!(
+        snapshots["why"].as_str().unwrap().contains("dir"),
+        "{snapshots}"
+    );
     // The estimate allows for a whole last round: 30 s and the measured bytes at 50 MiB/s.
     let instance = &plan["plan"]["instances"][0];
     let measured = instance["bytes"]["measured"].as_u64().unwrap();
@@ -2309,7 +2362,9 @@ fn a_target_that_is_not_btrfs_takes_no_move_snapshot_and_claims_no_delta() {
         "{instance}"
     );
     assert!(
-        instance["cutover"].to_string().contains("may resend everything"),
+        instance["cutover"]
+            .to_string()
+            .contains("may resend everything"),
         "{instance}"
     );
     let proposal = rig.propose_move(&plan).expect("proposed");

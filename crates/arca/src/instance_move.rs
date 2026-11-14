@@ -548,7 +548,12 @@ fn instance_path(project: &str, name: &str) -> String {
 /// are a function of the digest, so the digest binds them, and no two plans share them.
 fn snapshot_names(digest: &str, rounds_total: u64) -> Vec<String> {
     (1..=rounds_total)
-        .map(|round| format!("{MOVE_SNAPSHOT_PREFIX}{}-{round}", &digest[..12.min(digest.len())]))
+        .map(|round| {
+            format!(
+                "{MOVE_SNAPSHOT_PREFIX}{}-{round}",
+                &digest[..12.min(digest.len())]
+            )
+        })
         .collect()
 }
 
@@ -620,7 +625,9 @@ impl Object {
     /// The object as the journal names it.
     fn json(&self, snapshot: &str) -> Value {
         match &self.pool {
-            None => json!({ "kind": "instance", "project": self.here, "name": self.name, "snapshot": snapshot }),
+            None => {
+                json!({ "kind": "instance", "project": self.here, "name": self.name, "snapshot": snapshot })
+            }
             Some(pool) => json!({
                 "kind": "volume", "pool": pool, "name": self.name, "project": self.here,
                 "targetProject": self.there, "snapshot": snapshot,
@@ -633,9 +640,12 @@ impl Object {
         let snapshot = entry["snapshot"].as_str()?.to_string();
         let here = entry["project"].as_str()?.to_string();
         let object = Object {
-            pool: (entry["kind"] == "volume").then(|| entry["pool"].as_str().unwrap_or_default().to_string()),
+            pool: (entry["kind"] == "volume")
+                .then(|| entry["pool"].as_str().unwrap_or_default().to_string()),
             name: entry["name"].as_str()?.to_string(),
-            there: entry["targetProject"].as_str().map_or_else(|| here.clone(), str::to_string),
+            there: entry["targetProject"]
+                .as_str()
+                .map_or_else(|| here.clone(), str::to_string),
             here,
             delta: true,
         };
@@ -2301,9 +2311,9 @@ impl Moves {
             }
         };
         if !refresh {
-            let volume = object.pool.as_ref().map(|pool| {
-                json!({ "pool": pool, "name": object.name, "targetProject": object.there })
-            });
+            let volume = object.pool.as_ref().map(
+                |pool| json!({ "pool": pool, "name": object.name, "targetProject": object.there }),
+            );
             self.record(id, one, dest, made, volume.as_ref())?;
         }
         Ok(bytes)
@@ -2967,18 +2977,19 @@ fn rollback_snapshots(
                         .get(&volume_path(pool, &object.name, &object.here))
                         .is_ok();
                 (
-                source_ours,
-                !source_ours && made.volumes.iter().any(|volume| {
-                    volume["pool"] == pool.as_str()
-                        && volume["name"] == object.name.as_str()
-                        && dest
-                            .get(&volume_path(pool, &object.name, &object.there))
-                            .ok()
-                            .is_some_and(|doc| {
-                                !volume["uuid"].is_string()
-                                    || uuid_of(&doc).as_deref() == volume["uuid"].as_str()
-                            })
-                }),
+                    source_ours,
+                    !source_ours
+                        && made.volumes.iter().any(|volume| {
+                            volume["pool"] == pool.as_str()
+                                && volume["name"] == object.name.as_str()
+                                && dest
+                                    .get(&volume_path(pool, &object.name, &object.there))
+                                    .ok()
+                                    .is_some_and(|doc| {
+                                        !volume["uuid"].is_string()
+                                            || uuid_of(&doc).as_deref() == volume["uuid"].as_str()
+                                    })
+                        }),
                 )
             }
         };
@@ -4101,7 +4112,11 @@ mod tests {
         );
         assert!(delta_driver(Some("btrfs"), Some("btrfs")).is_ok());
         assert!(delta_driver(Some("zfs"), Some("zfs")).is_err());
-        assert!(delta_driver(Some("btrfs"), Some("dir")).unwrap_err().contains("rsync"));
+        assert!(
+            delta_driver(Some("btrfs"), Some("dir"))
+                .unwrap_err()
+                .contains("rsync")
+        );
         assert!(delta_driver(None, Some("btrfs")).is_err());
     }
 
