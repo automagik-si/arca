@@ -61,7 +61,8 @@
 //! as dynamic. Snapshots and backups are
 //! served under `/1.0/instances/<i>/snapshots` and `/1.0/instances/<i>/backups`, a custom volume's snapshots under
 //! `/1.0/storage-pools/<p>/volumes/custom/<v>/snapshots`; a snapshot has a `created_at`, and an instance or a volume is
-//! deleted with its snapshots. A migration push carries the object's snapshots; a refresh deletes on the target the ones
+//! deleted with its snapshots. A migration push carries the object's snapshots, their `created_at` in whole seconds as
+//! Incus's migration does; a refresh matches snapshots by name and that second, deletes on the target the ones
 //! the source no longer holds and sends only what was written ([`FakeIncus::write_data`]) since the newest snapshot both
 //! sides hold, or the whole object when they share none ([`FakeIncus::streams`]). A POST to an instance moves it to the project
 //! its body names: it must be stopped, the target project must exist, and, as on Incus 7.5, the move is a copy that gets a new
@@ -472,15 +473,33 @@ impl Shared {
     }
 
     /// A snapshot of the object `key` (`instance:<project>/<name>` or `volume:<project>/<pool>/<name>`) is taken now:
-    /// answers its creation time, unique in this fake, and marks how much had been written to the object by then, so a
-    /// refresh from it sends what was written since.
+    /// answers its creation time, unique in this fake to the whole second and with a fraction as Incus gives, and marks
+    /// how much had been written to the object by then, so a refresh from it sends what was written since.
     fn snapshot_taken(&self, key: &str) -> String {
         let n = self.counter.fetch_add(1, Ordering::SeqCst);
-        let created = format!("2026-01-01T00:00:00.{n:09}Z");
+        let created = format!(
+            "2026-01-01T{:02}:{:02}:{:02}.{:09}Z",
+            n / 3600 % 24,
+            n / 60 % 60,
+            n % 60,
+            n % 999_999_999 + 1
+        );
         let mut migration = lock(&self.migration);
         let written = migration.written.get(key).copied().unwrap_or(0);
         migration.marks.insert(created.clone(), written);
         created
+    }
+}
+
+/// A snapshot's creation time to the whole second: Incus's migration carries it in whole seconds, so the receiving
+/// side holds `…:14Z` for the sender's `…:14.98582141Z`, and a refresh compares the two at that precision.
+fn whole_second(created: &str) -> String {
+    match created.split_once('.') {
+        Some((second, rest)) => {
+            let zone = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            format!("{second}{zone}")
+        }
+        None => created.to_string(),
     }
 }
 
@@ -495,7 +514,13 @@ fn snapshot_place(kind: &str, parent: &str, name: &str) -> (&'static str, String
 }
 
 /// The snapshots of an object as `(name, created_at)`, oldest first.
-fn snapshots_held(store: &Store, kind: &str, project: &str, parent: &str, name: &str) -> Vec<Value> {
+fn snapshots_held(
+    store: &Store,
+    kind: &str,
+    project: &str,
+    parent: &str,
+    name: &str,
+) -> Vec<Value> {
     let (snapshot_kind, snapshot_parent) = snapshot_place(kind, parent, name);
     store
         .objects
@@ -1493,12 +1518,23 @@ fn parse(target: &str) -> Option<Route> {
         ["storage-pools", pool, "volumes", "custom", name] => {
             Route::Object(address("volume", pool, name))
         }
-        ["storage-pools", pool, "volumes", "custom", name, "snapshots"] => {
-            Route::VolumeSnapshots(address("vsnapshot", &format!("{pool}/{name}"), ""))
-        }
-        ["storage-pools", pool, "volumes", "custom", name, "snapshots", snapshot] => {
-            Route::Object(address("vsnapshot", &format!("{pool}/{name}"), snapshot))
-        }
+        [
+            "storage-pools",
+            pool,
+            "volumes",
+            "custom",
+            name,
+            "snapshots",
+        ] => Route::VolumeSnapshots(address("vsnapshot", &format!("{pool}/{name}"), "")),
+        [
+            "storage-pools",
+            pool,
+            "volumes",
+            "custom",
+            name,
+            "snapshots",
+            snapshot,
+        ] => Route::Object(address("vsnapshot", &format!("{pool}/{name}"), snapshot)),
         ["storage-pools", pool, "buckets"] => Route::Collection(address("bucket", pool, "")),
         ["storage-pools", pool, "buckets", name] => Route::Object(address("bucket", pool, name)),
         ["operations"] if query == "all-projects=true&recursion=1" => Route::ListOperations,
@@ -1776,20 +1812,18 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
             Route::InstanceSnapshots(address)
             | Route::InstanceBackups(address)
             | Route::VolumeSnapshots(address),
-        ) => {
-            sync(Value::Array(
-                store
-                    .objects
-                    .iter()
-                    .filter(|object| {
-                        object.kind == address.kind
-                            && object.project == address.project
-                            && object.parent == address.parent
-                    })
-                    .map(|object| object.body.clone())
-                    .collect(),
-            ))
-        }
+        ) => sync(Value::Array(
+            store
+                .objects
+                .iter()
+                .filter(|object| {
+                    object.kind == address.kind
+                        && object.project == address.project
+                        && object.parent == address.parent
+                })
+                .map(|object| object.body.clone())
+                .collect(),
+        )),
         ("POST", Route::InstanceSnapshots(address)) => {
             snapshot_or_backup(shared, store, request, &address, "snapshot")
         }
@@ -4739,7 +4773,9 @@ impl FakeIncus {
 
     /// Takes a snapshot `snapshot` of the instance, as its owner would.
     pub fn add_snapshot(&self, project: &str, name: &str, snapshot: &str) {
-        let created = self.shared.snapshot_taken(&format!("instance:{project}/{name}"));
+        let created = self
+            .shared
+            .snapshot_taken(&format!("instance:{project}/{name}"));
         lock(&self.shared.store).objects.push(Stored {
             kind: "snapshot".to_string(),
             project: project.to_string(),
@@ -4931,13 +4967,13 @@ fn push(
             &there.name,
         );
         snapshots.iter().rev().find_map(|snapshot| {
-            let named = (
-                text_of(snapshot, "name"),
-                text_of(snapshot, "created_at"),
-            );
+            let named = (text_of(snapshot, "name"), text_of(snapshot, "created_at"));
             theirs
                 .iter()
-                .any(|held| (text_of(held, "name"), text_of(held, "created_at")) == named)
+                .any(|held| {
+                    text_of(held, "name") == named.0
+                        && whole_second(&text_of(held, "created_at")) == whole_second(&named.1)
+                })
                 .then_some(named)
         })
     });
@@ -5187,7 +5223,12 @@ fn land(
     };
     let sent: Vec<(String, String)> = snapshots
         .iter()
-        .map(|snapshot| (text_of(snapshot, "name"), text_of(snapshot, "created_at")))
+        .map(|snapshot| {
+            (
+                text_of(snapshot, "name"),
+                whole_second(&text_of(snapshot, "created_at")),
+            )
+        })
         .collect();
     store.objects.retain(|object| {
         !(object.kind == snapshot_kind
@@ -5195,11 +5236,13 @@ fn land(
             && object.parent == snapshot_parent
             && !sent.contains(&(
                 text_of(&object.body, "name"),
-                text_of(&object.body, "created_at"),
+                whole_second(&text_of(&object.body, "created_at")),
             )))
     });
-    for snapshot in snapshots {
+    for mut snapshot in snapshots {
         let name = text_of(&snapshot, "name");
+        let created = whole_second(&text_of(&snapshot, "created_at"));
+        snapshot["created_at"] = json!(created);
         let held = store.objects.iter().any(|object| {
             object.kind == snapshot_kind
                 && object.project == place.project
