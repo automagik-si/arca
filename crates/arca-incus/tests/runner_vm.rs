@@ -1,9 +1,10 @@
 #![cfg(feature = "write")]
-//! The job machine writer's create against the fake Incus: the create body's config carries the pool's mark and the
-//! machine's limits and, for a copy of a kept machine's snapshot only, the key that has Incus rebuild the machine's UEFI
-//! variables from the host it runs on. No other key is sent. Its devices are the root disk the spec names, Arca's card and
-//! the agent drive, from an image and from a kept machine alike; a machine whose agent drive reads back as anything but
-//! that drive is deleted before it starts.
+//! The job machine writer's create against the fake Incus: the create body's config carries the pool's mark, the
+//! machine's limits, the key that has the agent name the card for the guest (Rule 59) and, for a copy of a kept machine's
+//! snapshot only, the key that has Incus rebuild the machine's UEFI variables from the host it runs on. No other key is
+//! sent. Its devices are the root disk the spec names, Arca's card (named `enp5s0` in the guest) and the agent drive, from
+//! an image and from a kept machine alike; a machine whose card or agent drive reads back as anything but those is
+//! deleted before it starts.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -137,15 +138,16 @@ fn a_copy_of_a_kept_machine_is_made_to_take_fresh_firmware_variables_from_the_ho
         create_keys(&rig),
         vec![keys(&[
             RUNNER_KEY,
+            "agent.nic_config",
             "limits.cpu",
             "limits.memory",
             "volatile.apply_nvram"
         ])]
     );
-    // The pool's mark and the machine's limits keep their values.
+    // The pool's mark, the machine's limits and the agent's NIC naming keep their values.
     assert_eq!(
         kept_keys(&rig, "acme-0-0a1b2c3d"),
-        json!({ RUNNER_KEY: "acme", "limits.cpu": "2", "limits.memory": "4096MiB" })
+        json!({ RUNNER_KEY: "acme", "agent.nic_config": "true", "limits.cpu": "2", "limits.memory": "4096MiB" })
     );
 }
 
@@ -160,11 +162,16 @@ fn a_machine_made_from_an_image_is_sent_no_firmware_key() {
         .expect("create");
     assert_eq!(
         create_keys(&rig),
-        vec![keys(&[RUNNER_KEY, "limits.cpu", "limits.memory"])]
+        vec![keys(&[
+            RUNNER_KEY,
+            "agent.nic_config",
+            "limits.cpu",
+            "limits.memory"
+        ])]
     );
     assert_eq!(
         config(&rig, "acme-0-0a1b2c3e"),
-        json!({ RUNNER_KEY: "acme", "limits.cpu": "2", "limits.memory": "4096MiB" })
+        json!({ RUNNER_KEY: "acme", "agent.nic_config": "true", "limits.cpu": "2", "limits.memory": "4096MiB" })
     );
 }
 
@@ -177,11 +184,13 @@ fn machine(rig: &Rig, name: &str) -> Option<Value> {
     Some(made.get("metadata").unwrap_or(&made).clone())
 }
 
-/// The card every job machine is given, for the pool `acme` on the spec's bridge.
+/// The card every job machine is given, for the pool `acme` on the spec's bridge. The agent names it `enp5s0` in the guest
+/// whatever its PCI slot, the one interface the public images configure (Rule 59).
 fn card() -> Value {
     json!({
         "type": "nic",
         "network": "arcarun-0000001",
+        "name": "enp5s0",
         "security.mac_filtering": "true",
         "security.ipv4_filtering": "true",
         "security.ipv6_filtering": "true",
@@ -293,6 +302,63 @@ fn a_job_machine_whose_agent_drive_reads_back_changed_is_deleted_before_it_start
         rig.fake.release_operation(&held);
         let error = create.join().expect("the create ends").expect_err(case);
         assert!(error.to_string().contains("agent ("), "{case}: {error}");
+        assert!(machine(&rig, name).is_none(), "{case}: the machine is gone");
+        assert!(
+            !rig.fake
+                .writes()
+                .iter()
+                .any(|write| write.path.contains("/state")),
+            "{case}: never started"
+        );
+    }
+}
+
+#[test]
+fn a_job_machine_whose_card_reads_back_changed_is_deleted_before_it_starts() {
+    // The card is checked whole: another guest name, none, or any other key than Arca's is not Arca's card.
+    let without_name = {
+        let mut card = card();
+        card.as_object_mut().expect("a card").remove("name");
+        card
+    };
+    let with = |key: &str, value: &str| {
+        let mut card = card();
+        card[key] = json!(value);
+        card
+    };
+    for (case, device) in [
+        ("another name", with("name", "enp4s0")),
+        ("no name", without_name),
+        ("an extra key", with("security.port_isolation", "false")),
+        ("another network", with("network", "incusbr0")),
+        ("filtering off", with("security.ipv4_filtering", "false")),
+    ] {
+        let rig = rig();
+        let name = "acme-0-0a1b2c60";
+        // The create is held while it runs, and the card is changed under it, as a profile or a hand edit could.
+        let held = rig.fake.hold_create(
+            &ObjectRef {
+                kind: IncusKind::Instance,
+                project: PROJECT.to_string(),
+                parent: None,
+                name: name.to_string(),
+                uuid: None,
+            },
+            Appears::WhileRunning,
+        );
+        let vms = RunnerVms::new(rig.fake.socket().to_path_buf(), PROJECT, "acme").expect("writer");
+        let spec = spec(name, kept_machine());
+        let create = thread::spawn(move || vms.create(&spec));
+        let until = Instant::now() + Duration::from_secs(20);
+        while machine(&rig, name).is_none() {
+            assert!(Instant::now() < until, "{case}: the create never arrived");
+            thread::sleep(Duration::from_millis(10));
+        }
+        rig.fake
+            .set_instance_device(PROJECT, name, "eth0", device.clone());
+        rig.fake.release_operation(&held);
+        let error = create.join().expect("the create ends").expect_err(case);
+        assert!(error.to_string().contains("eth0 (nic)"), "{case}: {error}");
         assert!(machine(&rig, name).is_none(), "{case}: the machine is gone");
         assert!(
             !rig.fake

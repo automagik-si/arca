@@ -199,6 +199,8 @@ fn a_job_machine_is_a_marked_vm_of_its_size_and_only_marked_machines_go() {
     assert_eq!(made["config"]["user.arcakernel.runner"], "acme");
     assert_eq!(made["config"]["limits.cpu"], "4");
     assert_eq!(made["config"]["limits.memory"], "16384MiB");
+    // The agent names the card for the guest, whatever its slot (Rule 59).
+    assert_eq!(made["config"]["agent.nic_config"], "true");
     // A second machine of that name is refused.
     assert!(launcher.create(&spec).is_err());
     // Only the pool's own machine is listed; another instance of the project is not touched.
@@ -277,12 +279,14 @@ fn a_pool_gets_its_own_bridge_and_its_machines_arcas_card_on_it() {
         ]
     );
     assert_eq!(machine["status"], "Running");
-    // The card replaces the profile's eth0: on the pool's bridge, filtered, nothing passes that no rule allows.
+    // The card replaces the profile's eth0: on the pool's bridge, named `enp5s0` in the guest whatever its slot (Rule
+    // 59), filtered, nothing passes that no rule allows.
     assert_eq!(
         machine["devices"]["eth0"],
         json!({
             "type": "nic",
             "network": bridge,
+            "name": "enp5s0",
             "security.mac_filtering": "true",
             "security.ipv4_filtering": "true",
             "security.ipv6_filtering": "true",
