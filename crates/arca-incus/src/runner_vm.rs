@@ -189,19 +189,7 @@ impl RunnerVms {
         if !plain_name(&spec.network) {
             return Err(refused("the network is not a plain name"));
         }
-        devices.insert(
-            "eth0".to_string(),
-            json!({
-                "type": "nic",
-                "network": spec.network,
-                "security.mac_filtering": "true",
-                "security.ipv4_filtering": "true",
-                "security.ipv6_filtering": "true",
-                "security.acls": self.acl_name(),
-                "security.acls.default.ingress.action": "reject",
-                "security.acls.default.egress.action": "reject",
-            }),
-        );
+        devices.insert("eth0".to_string(), self.card(&spec.network));
         // The agent's config share as a drive. Incus 7.6 offers that share over 9p only, which a QEMU built without
         // virtio-9p cannot give the guest, so without the drive the agent never starts (Rule 59). The name gives the
         // guest's `incus_agent` CD-ROM. Incus builds the drive for each machine from the host's agent and that machine's
@@ -215,6 +203,8 @@ impl RunnerVms {
             "start": false,
             "config": {
                 RUNNER_KEY: self.pool,
+                // The agent renames the card to its `name` at each start, whatever PCI slot it took (Rule 59).
+                "agent.nic_config": "true",
                 "limits.cpu": spec.cpu.to_string(),
                 "limits.memory": format!("{}MiB", spec.memory_mib),
             },
@@ -246,10 +236,11 @@ impl RunnerVms {
                 "the created instance does not carry the pool's mark",
             ));
         }
-        // Arca's card is the machine's only way out, and its root disk and the agent drive Arca gives it its only other
-        // devices: a card, a proxy, a passed-through device, a disk from a host directory, a host block device or a shared
-        // volume, a changed agent drive, or anything else a profile or the copied image machine gives would bypass the
-        // rules or share state between jobs. Such a machine is deleted before it ever starts.
+        // Arca's card, exactly as it was sent, is the machine's only way out, and its root disk and the agent drive Arca
+        // gives it its only other devices: a changed card (another network, filter or guest name), a second card, a
+        // proxy, a passed-through device, a disk from a host directory, a host block device or a shared volume, a changed
+        // agent drive, or anything else a profile or the copied image machine gives would bypass the rules, share state
+        // between jobs or leave the guest without its network. Such a machine is deleted before it ever starts.
         let devices = made
             .get("expanded_devices")
             .or_else(|| made.get("devices"))
@@ -260,10 +251,7 @@ impl RunnerVms {
             .iter()
             .filter_map(|(name, device)| {
                 let kind = device.get("type").and_then(Value::as_str).unwrap_or("");
-                let arcas = kind == "nic"
-                    && name == "eth0"
-                    && device.get("security.acls").and_then(Value::as_str)
-                        == Some(self.acl_name().as_str());
+                let arcas = name == "eth0" && *device == self.card(&spec.network);
                 let root = kind == "disk"
                     && device.get("path").and_then(Value::as_str) == Some("/")
                     && device.get("source").is_none();
@@ -304,6 +292,22 @@ impl RunnerVms {
         let start = json!({ "action": "start", "timeout": 30 });
         let envelope = self.json("PUT", &path, Some(&start), TIMEOUT)?;
         self.wait_for(&envelope)
+    }
+
+    /// The card every job machine is given as `eth0`: on `network`, with MAC, IPv4 and IPv6 filtering, the pool's ACL and
+    /// nothing passing that no rule allows. It is named [`NIC_NAME`] in the guest.
+    fn card(&self, network: &str) -> Value {
+        json!({
+            "type": "nic",
+            "network": network,
+            "name": NIC_NAME,
+            "security.mac_filtering": "true",
+            "security.ipv4_filtering": "true",
+            "security.ipv6_filtering": "true",
+            "security.acls": self.acl_name(),
+            "security.acls.default.ingress.action": "reject",
+            "security.acls.default.egress.action": "reject",
+        })
     }
 
     /// The name of the pool's own bridge: `arcarun-<seven hex digits of the pool's hash>`.
@@ -774,6 +778,11 @@ fn operation_id(text: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
+
+/// The name a job machine's card is given inside the guest, as every other Arca virtual machine's is (Rule 59, the kernel's
+/// `VM_NIC_NAME`): the one interface the public images configure. The agent drive takes a PCI slot, so the guest's kernel
+/// would name the card by another slot; with `agent.nic_config` the agent renames it to this name.
+const NIC_NAME: &str = "enp5s0";
 
 /// The name of a job machine's agent drive: Incus gives the guest a drive named `agent` as the `incus_agent` CD-ROM.
 const AGENT_DEVICE: &str = "agent";

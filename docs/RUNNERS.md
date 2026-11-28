@@ -241,8 +241,11 @@ for about that long.
 **The job machine's card.** Arca builds it; no profile gives it, and it is the machine's only card. `eth0` is on the
 pool's bridge with `security.mac_filtering`, `security.ipv4_filtering` and `security.ipv6_filtering` on (the address
 is the one Incus's DHCP gives it; a bridge without IPv6 drops every IPv6 frame), both default actions `reject`, and
-the pool's network ACL `arca-runner-<pool>` in `security.acls`. The machine is made stopped and read back: one with
-any device but its root disk, that card and the agent drive exactly as Arca sends it (another card, a proxy, an
+the pool's network ACL `arca-runner-<pool>` in `security.acls`. It is named `enp5s0` in the guest whatever its PCI slot:
+the card carries `name: enp5s0` and the machine `agent.nic_config: true`, so the agent renames it at each start to the one
+interface the runner image configures (the agent drive takes a slot, and the guest's kernel would otherwise call it
+`enp4s0` and never ask for an address). The machine is made stopped and read back: one with
+any device but its root disk, that card and the agent drive exactly as Arca sends it (another card or a changed one, a proxy, an
 InfiniBand or passed-through device, a disk from a host directory, a host block device or a shared volume, an agent drive
 with a path or another source, from a profile or copied from the image machine) is deleted
 before it ever starts, and the create fails naming the device. Only then
