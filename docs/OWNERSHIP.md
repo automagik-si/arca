@@ -1072,7 +1072,8 @@ same share as a drive. A restricted project always admits that disk (`checkRestr
 `internal/server/project/permissions.go`). The guest's interface name follows the PCI slot QEMU gives the NIC, which depends on
 the devices of the host's QEMU, and the public images configure `enp5s0` only; with `agent.nic_config` the agent renames the
 interface whose MAC is the device's to the device's `name` when it starts (`osReconfigureNetworkInterfaces` in Incus's
-`cmd/incus-agent/os_linux.go`), whatever its slot. Arca installs these devices at creation. A VM made before this rule keeps its original devices.
+`cmd/incus-agent/os_linux.go`), whatever its slot. Arca installs these devices at creation, a CI runner pool's job machines
+included (Rule 77). A VM made before this rule keeps its original devices.
 Source: `vm_config`, `vm_devices`, `vm_body` and `managed_vm_body` in `crates/arca/src/service.rs`; tests
 `every_virtual_machine_carries_the_agent_disk_and_a_nic_name_the_image_configures` and
 `a_vm_is_created_with_its_type_devices_and_limits_and_no_network_is_created_or_read`. The fake admits the drive in a
@@ -1757,11 +1758,14 @@ and in no other, and only virtual machines whose own config carries `user.arcake
 create sets that key; every later request (a file written into or read from the guest through the Incus agent, the
 one command started through the agent, a forced stop, a delete) reads the instance first and refuses one that is not a
 virtual machine carrying this pool's value. The key is in the kernel's namespace and names no entry, so every other
-writer classes such a machine as foreign and never writes it (Rules 2 and 3). A machine is created with its root disk,
-the writer's own `eth0` and the agent drive `agent` (`{"type":"disk","source":"agent:config"}`, as Rule 59 gives every
-other virtual machine, so its agent starts on a host whose QEMU has no 9p); it is created stopped, and one whose read-back
-shows any device but those three, or an `agent` device other than exactly that drive, is deleted at once, before it ever
-starts, and only a machine that passes is started. The same writer owns two more objects per pool: the
+writer classes such a machine as foreign and never writes it (Rules 2 and 3). A machine carries Rule 59's three parts,
+as every other virtual machine does: the agent drive `agent` (`{"type":"disk","source":"agent:config"}`, so its agent
+starts on a host whose QEMU has no 9p), the NIC name `enp5s0` on the writer's own `eth0`, and `agent.nic_config` set to
+`true` in its config, so the agent renames the card to the one interface the public images configure whatever PCI slot
+it took. It is created with its root disk, that `eth0` and that drive, stopped, and one whose read-back shows any device
+but those three, an `eth0` other than exactly the card the writer sent (another network, filter or guest name, no name,
+an extra key), or an `agent` device other than exactly that drive, is deleted at once, before it ever starts, and only a
+machine that passes is started. The same writer owns two more objects per pool: the
 network ACL `arca-runner-<pool>` that every job machine's card names, and, when the pool names no bridge, the pool's
 own bridge `arcarun-<hash>` (a managed bridge: NAT, no IPv6, `dns.include_hosts` off). Each is requested in the pool's project (Incus keeps it
 in the project that serves that project's networks), created with `user.arcakernel.runner` set to the pool's name,
@@ -1780,7 +1784,9 @@ Source: `RunnerVms`, `RUNNER_KEY`, `RUNNER_ACL_PREFIX` and `RUNNER_BRIDGE_PREFIX
 `a_taken_subnet_moves_the_pools_bridge_and_a_hand_made_bridge_of_its_name_is_left_alone` and
 `a_gone_pools_acl_and_bridge_are_deleted_and_no_other` in `crates/arca-runners/tests/incus_launcher.rs`;
 `a_job_machine_carries_the_agent_drive_whether_made_from_an_image_or_a_kept_machine` and
-`a_job_machine_whose_agent_drive_reads_back_changed_is_deleted_before_it_starts` in `crates/arca-incus/tests/runner_vm.rs`;
+`a_job_machine_whose_agent_drive_reads_back_changed_is_deleted_before_it_starts`,
+`a_job_machine_whose_card_reads_back_changed_is_deleted_before_it_starts` and
+`a_machine_made_from_an_image_is_sent_no_firmware_key` in `crates/arca-incus/tests/runner_vm.rs`;
 `crates/arca-runners/Cargo.toml`.
 
 ## Approved image imports
