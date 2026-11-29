@@ -95,6 +95,9 @@ fn machine_config(cpu: u32, mib: u64) -> Value {
 #[derive(Debug, Clone)]
 struct Job {
     slot: u32,
+    /// The slots of earlier jails of this name whose end failed too: which one the jail still there is on is not
+    /// known, so every one stays taken until an end of the name works.
+    older: Vec<u32>,
     root: PathBuf,
     identified: bool,
     /// False for a jail whose microVM was never made and whose end failed: it only holds its slot until a destroy
@@ -406,18 +409,43 @@ impl Shared {
             .map_err(|_| LaunchError(format!("the root helper's list: {answer}")))
     }
 
-    /// A placeholder for a jail that could not be ended: its slot stays taken until a destroy of its name ends it
-    /// (the pool's own, or its sweep's).
+    /// A placeholder for a jail that could not be ended: its slot stays taken until an end of its name works (a
+    /// destroy, the pool's own or its sweep's, or the next try of a class's snapshot). A name held already keeps the
+    /// slot it held as well.
     fn hold(&self, name: &str, slot: u32) {
-        locked(&self.jobs).insert(
-            name.to_string(),
-            Job {
-                slot,
-                root: PathBuf::new(),
-                identified: false,
-                made: false,
-            },
-        );
+        let mut jobs = locked(&self.jobs);
+        match jobs.get_mut(name) {
+            Some(job) => {
+                job.made = false;
+                if job.slot != slot && !job.older.contains(&slot) {
+                    job.older.push(slot);
+                }
+            }
+            None => {
+                jobs.insert(
+                    name.to_string(),
+                    Job {
+                        slot,
+                        older: Vec::new(),
+                        root: PathBuf::new(),
+                        identified: false,
+                        made: false,
+                    },
+                );
+            }
+        }
+    }
+
+    /// An end of `name` worked: its entry goes, and every slot it held is free.
+    fn ended(&self, name: &str) {
+        let Some(job) = locked(&self.jobs).remove(name) else {
+            return;
+        };
+        let mut slots = locked(&self.slots);
+        slots.remove(&job.slot);
+        for slot in &job.older {
+            slots.remove(slot);
+        }
     }
 
     fn end(&self, name: &str) -> Result<(), LaunchError> {
@@ -459,7 +487,11 @@ impl Shared {
         let ended = self.end(&name);
         locked(&self.making).remove(&name);
         match &ended {
-            Ok(()) => self.release_slot(slot),
+            // The jail of an earlier try that this end found, if any, is gone with this one: its held slot is free.
+            Ok(()) => {
+                self.release_slot(slot);
+                self.ended(&name);
+            }
             Err(error) => {
                 self.say(&format!(
                     "the snapshot jail {name} could not be ended: {error}"
@@ -661,6 +693,7 @@ impl Launcher for FirecrackerLauncher {
                     spec.name.clone(),
                     Job {
                         slot,
+                        older: Vec::new(),
                         root,
                         identified: false,
                         made: true,
@@ -671,6 +704,7 @@ impl Launcher for FirecrackerLauncher {
             Err(error) => {
                 if self.shared.end(&spec.name).is_ok() {
                     self.shared.release_slot(slot);
+                    self.shared.ended(&spec.name);
                 } else {
                     // Its jail may still hold the slot's tap: the slot stays taken until the pool's destroy ends it.
                     self.shared.hold(&spec.name, slot);
@@ -770,9 +804,7 @@ impl Launcher for FirecrackerLauncher {
 
     fn destroy(&self, name: &str) -> Result<(), LaunchError> {
         self.shared.end(name)?;
-        if let Some(job) = locked(&self.shared.jobs).remove(name) {
-            self.shared.release_slot(job.slot);
-        }
+        self.shared.ended(name);
         Ok(())
     }
 
