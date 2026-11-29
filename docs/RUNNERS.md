@@ -405,6 +405,7 @@ class's boot: the launcher's drop ends it. The snapshot is a full copy of the cl
    which the host keeps exactly as for an Incus machine. A microVM whose Firecracker process has ended (it crashed, or
    the guest powered off) counts as a runner that exited `-1`: the job record says so, and no read is waited on.
 5. `destroy`: the helper kills the jail's cgroup, deletes the tap and the jail with the job's disk. Nothing is reused.
+   It answers success only once no process of the jail is left (below); while one is, the jail and its tap stay.
 6. `existing`: the helper lists the jails marked with the pool's name, less the class boot the snapshot maker has
    under way, so the pool's sweep ends the ones it does not know, as it does Incus machines; a `destroy` of a class
    boot under way is refused. At the kernel's start, before any Firecracker pool starts, every jail on the host is
@@ -487,9 +488,18 @@ anything else is refused before any action:
 | `jail-restore <pool> <name> <key> <subnet> <slot> <index>` | a jail with a copy-on-write copy of the class's frozen root, the snapshot's files linked and the slot's tap, Firecracker started in it |
 | `keep <pool> <name> <key>` | moves a snapshot jail's root file and snapshot files into the store as the class's snapshot |
 | `prune <pool> <key>...` | deletes the pool's snapshots whose key is not listed |
-| `end <pool> <name>` | kills the jail's cgroup, deletes its tap, its jail and the job's disk |
+| `end <pool> <name>` | kills the jail's cgroup and any process left in `arca-fc` itself with the jail's `--id`, then deletes its tap, its jail and the job's disk; fails naming each process left |
 | `list <pool>` | the pool's jails |
-| `pools` | every pool the host's jails are marked with |
+| `pools` | ends each process in `arca-fc` itself that no jail folder names by its `--id`, then answers every pool the host's jails are marked with |
+
+Each jail runs in a cgroup of its own, `/sys/fs/cgroup/arca-fc/<name>`, which the helper makes before it starts the
+jailer with `--parent-cgroup arca-fc/<name>`: jailer v1.18, with cgroup v2 and no `--cgroup` property, writes its own
+pid into that folder's `cgroup.procs` when it exists (`Env::new` in its `env.rs`) and Firecracker inherits it. Named
+`arca-fc` alone, every jail's Firecracker sat in `arca-fc` itself, where ending one jail's cgroup reached none of them.
+`end` answers success only when the jail's cgroup is empty and gone and no process directly in `arca-fc` carries the
+jail's `--id`; a signal goes through a pidfd, so it reaches the process that was checked. The start-up sweep's `pools`
+first ends the processes directly in `arca-fc` that no jail folder names, a Firecracker whose jail a helper of an
+earlier release deleted while it ran.
 
 A slot is the job machine's `/30` in the pool's subnet: its tap's name and both addresses follow from it. Its jail's
 user is `uidBase + index × 16384 + slot`, where `index` is the pool's place among the node's Firecracker pools (in the

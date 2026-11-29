@@ -880,8 +880,11 @@ pub fn jailer_command(
         .args([
             "--cgroup-version",
             "2",
+            // jailer v1.18, cgroup v2 and no `--cgroup`: it writes its own pid into `<parent-cgroup>/cgroup.procs`
+            // when that folder exists (src/jailer/src/env.rs, `Env::new`), so the parent named is the jail's own
+            // cgroup, which `start_jail` makes. `arca-fc` alone put every jail's Firecracker in `arca-fc` itself.
             "--parent-cgroup",
-            PARENT_CGROUP,
+            &format!("{PARENT_CGROUP}/{name}"),
             "--new-pid-ns",
             "--daemonize",
         ])
@@ -901,10 +904,20 @@ pub fn jailer_command(
     Ok(jailer)
 }
 
-/// Starts the jailer on a jail whose files are in place.
-fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
-    let parent = Path::new(CGROUPS).join(PARENT_CGROUP);
-    folder(&parent, FOLDER_MODE)?;
+/// Starts the jailer on a jail whose files are in place, in the jail's own cgroup `arca-fc/<name>`, made first: the
+/// jailer joins it only when it is there.
+fn start_jail(settings: &Settings, cgroups: &Path, name: &str, uid: u32) -> Result<(), String> {
+    folder(&cgroups.join(PARENT_CGROUP), FOLDER_MODE)?;
+    let group = cgroup(cgroups, name);
+    folder(&group, FOLDER_MODE)?;
+    let left = procs(&group);
+    if !left.is_empty() {
+        return Err(format!(
+            "the cgroup {} holds processes already: {}",
+            group.display(),
+            pids(&left)
+        ));
+    }
     // The jail's sockets are made by Firecracker under this mask: its user and the jails' group only.
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(JAIL_UMASK));
     run_jailer(jailer_command(settings, name, uid)?)
@@ -1031,8 +1044,143 @@ fn keep_file(from: &Path, to: &Path, owner: (u32, u32)) -> Result<(), String> {
     Ok(())
 }
 
+/// The processes a cgroup holds, from its `cgroup.procs`; none when it is not there.
+fn procs(group: &Path) -> Vec<u32> {
+    fs::read_to_string(group.join("cgroup.procs"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|pid| pid.parse().ok())
+        .collect()
+}
+
+fn pids(pids: &[u32]) -> String {
+    pids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A process's command line, its words; empty once it has ended (a zombie's is empty).
+fn command_line(pid: u32) -> Vec<String> {
+    fs::read(format!("/proc/{pid}/cmdline"))
+        .unwrap_or_default()
+        .split(|byte| *byte == 0)
+        .filter(|word| !word.is_empty())
+        .map(|word| String::from_utf8_lossy(word).into_owned())
+        .collect()
+}
+
+/// The jail a jailer, or the Firecracker it started, belongs to: the `--id` on its command line.
+fn id_of(words: &[String]) -> Option<&str> {
+    words
+        .windows(2)
+        .find(|pair| pair[0] == "--id")
+        .map(|pair| pair[1].as_str())
+}
+
+/// A process's state and start time (in clock ticks since boot), from `/proc/<pid>/stat`; `None` once it is gone.
+/// Its start time tells it from a process that took its pid since.
+fn stat_of(pid: u32) -> Option<(char, u64)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // After the command's name in parentheses: the state (field 3), ..., the start time (field 22).
+    let fields: Vec<&str> = stat
+        .get(stat.rfind(')')? + 1..)?
+        .split_whitespace()
+        .collect();
+    let state = fields.first()?.chars().next()?;
+    let start = fields.get(19)?.parse().ok()?;
+    Some((state, start))
+}
+
+/// Whether the process found with start time `start` still runs: not gone, not a zombie, not another process.
+fn running(pid: u32, start: u64) -> bool {
+    stat_of(pid).is_some_and(|(state, now)| now == start && !matches!(state, 'Z' | 'X'))
+}
+
+/// A process found in a cgroup: its pid, its start time and its command line.
+struct Found {
+    pid: u32,
+    start: u64,
+    words: Vec<String>,
+}
+
+/// The running processes directly in the parent cgroup `arca-fc` (where the jailer put a jail's Firecracker before
+/// each jail had a cgroup of its own), each with its command line.
+fn in_parent(cgroups: &Path) -> Vec<Found> {
+    procs(&cgroups.join(PARENT_CGROUP))
+        .into_iter()
+        .filter_map(|pid| {
+            let (state, start) = stat_of(pid)?;
+            let words = command_line(pid);
+            (!matches!(state, 'Z' | 'X') && !words.is_empty()).then_some(Found {
+                pid,
+                start,
+                words,
+            })
+        })
+        .collect()
+}
+
+/// Kills `found` and waits until each has ended. Fails naming each one that has not, or could not be signalled. The
+/// signal goes through a pidfd opened before the process's start time is read again, so it reaches the process that
+/// was found, never one that took its pid since.
+fn end_processes(cgroups: &Path, found: Vec<Found>) -> Result<(), String> {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+    let parent = cgroups.join(PARENT_CGROUP);
+    let mut failed = Vec::new();
+    let mut sent = Vec::new();
+    for process in found {
+        let Some(raw) = i32::try_from(process.pid).ok().and_then(Pid::from_raw) else {
+            continue;
+        };
+        let Ok(handle) = pidfd_open(raw, PidfdFlags::empty()) else {
+            continue; // ended already
+        };
+        if !running(process.pid, process.start) {
+            continue; // ended, or its pid is another process's now
+        }
+        match pidfd_send_signal(&handle, Signal::KILL) {
+            Ok(()) => sent.push(process),
+            Err(rustix::io::Errno::SRCH) => {}
+            Err(error) => failed.push(format!(
+                "process {} ({}) could not be killed: {error}",
+                process.pid,
+                process.words.join(" ")
+            )),
+        }
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    while sent
+        .iter()
+        .any(|process| running(process.pid, process.start))
+        && Instant::now() < until
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for process in &sent {
+        if running(process.pid, process.start) {
+            failed.push(format!(
+                "process {} ({}) did not end",
+                process.pid,
+                process.words.join(" ")
+            ));
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "in the cgroup {}: {}",
+            parent.display(),
+            failed.join("; ")
+        ))
+    }
+}
+
 /// Ends the pool's jail `name`: its processes, its tap, its folder. `cgroups` is the host's cgroup v2 hierarchy
-/// ([`CGROUPS`]).
+/// ([`CGROUPS`]). It answers success only when no process of the jail is left: none in its cgroup `arca-fc/<name>`
+/// and none directly in `arca-fc` carrying its `--id` (a jail a helper of an earlier release started). While one is
+/// left the jail and its tap stay, for the next end.
 pub fn end_jail(settings: &Settings, cgroups: &Path, pool: &str, name: &str) -> Result<(), String> {
     let jail = settings.jail(name);
     let marked = fs::read_to_string(jail.join("arca-pool")).ok();
@@ -1043,16 +1191,27 @@ pub fn end_jail(settings: &Settings, cgroups: &Path, pool: &str, name: &str) -> 
     if group.exists() {
         let _ = fs::write(group.join("cgroup.kill"), "1");
         let until = Instant::now() + Duration::from_secs(5);
-        while fs::read_to_string(group.join("cgroup.procs"))
-            .is_ok_and(|procs| !procs.trim().is_empty())
-        {
+        loop {
+            let left = procs(&group);
+            if left.is_empty() {
+                break;
+            }
             if Instant::now() > until {
-                return Err(format!("the jail {name}'s processes did not end"));
+                return Err(format!(
+                    "the jail {name}'s processes did not end, in the cgroup {}: {}",
+                    group.display(),
+                    pids(&left)
+                ));
             }
             std::thread::sleep(Duration::from_millis(2));
         }
         fs::remove_dir(&group).map_err(|error| format!("{}: {error}", group.display()))?;
     }
+    let found = in_parent(cgroups)
+        .into_iter()
+        .filter(|process| id_of(&process.words) == Some(name))
+        .collect();
+    end_processes(cgroups, found).map_err(|why| format!("the jail {name}'s processes: {why}"))?;
     if let Some(slot) = fs::read_to_string(jail.join("arca-slot"))
         .ok()
         .and_then(|slot| slot.trim().parse().ok())
@@ -1117,7 +1276,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             fs::set_permissions(root.join(ROOT_DISK), fs::Permissions::from_mode(0o600))
                 .map_err(|error| error.to_string())?;
             make_tap(pool, subnet, *slot, uid, settings.gid)?;
-            start_jail(settings, name, uid)?;
+            start_jail(settings, Path::new(CGROUPS), name, uid)?;
             Ok(json!({ "root": root, "reflink": reflink }).to_string())
         }
         Command::JailRestore {
@@ -1145,7 +1304,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 link_or_clone(&class.join(file), &root.join(file))?;
             }
             make_tap(pool, subnet, *slot, uid, settings.gid)?;
-            start_jail(settings, name, uid)?;
+            start_jail(settings, Path::new(CGROUPS), name, uid)?;
             Ok(json!({ "root": root, "reflink": reflink }).to_string())
         }
         Command::Keep { pool, name, key } => {
@@ -1217,19 +1376,38 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
     }
 }
 
-/// Every pool the host's jails are marked with, as the helper answers `pools`. `cgroups` is the host's cgroup v2
-/// hierarchy ([`CGROUPS`]).
+/// Every pool the host's jails are marked with, as the helper answers `pools`: the start-up sweep's first step,
+/// which then ends each of their jails. First it ends every process directly in the parent cgroup `arca-fc` that no
+/// jail folder names by its `--id`: a Firecracker whose jail a helper of an earlier release deleted while it ran, which
+/// no `end` could reach. Those processes are read before the folders: a jail's folder is made before its jailer starts
+/// and deleted only after its processes ended. `cgroups` is the host's cgroup v2 hierarchy ([`CGROUPS`]).
 pub fn pools(settings: &Settings, cgroups: &Path) -> Result<String, String> {
-    let _ = cgroups;
-    // A mark that is no pool's name is no jail of Arca's: nothing could end it as a pool's.
-    let pools: std::collections::BTreeSet<String> =
+    let found = in_parent(cgroups);
+    let folders: Vec<(String, Option<String>)> =
         fs::read_dir(settings.jails.join(settings.exec_name()))
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|entry| fs::read_to_string(entry.path().join("arca-pool")).ok())
-            .filter(|pool| pool_ok(pool).is_ok())
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read_to_string(entry.path().join("arca-pool")).ok(),
+                )
+            })
             .collect();
+    let strays = found
+        .into_iter()
+        .filter(|process| {
+            id_of(&process.words).is_none_or(|id| folders.iter().all(|(name, _)| name != id))
+        })
+        .collect();
+    end_processes(cgroups, strays).map_err(|why| format!("a Firecracker no jail names: {why}"))?;
+    // A mark that is no pool's name is no jail of Arca's: nothing could end it as a pool's.
+    let pools: std::collections::BTreeSet<String> = folders
+        .into_iter()
+        .filter_map(|(_, pool)| pool)
+        .filter(|pool| pool_ok(pool).is_ok())
+        .collect();
     Ok(json!(pools).to_string())
 }
 
