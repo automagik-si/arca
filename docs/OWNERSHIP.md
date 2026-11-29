@@ -328,6 +328,7 @@ own image store, so an image an instance pulls lands inside the project and neve
 project's retirement deletes it (Rule 42). Incus 7.3 sets it to `"true"` by default; the kernel sets it so that nothing depends on
 that default. A plugin may set a `restricted`, `restricted.*` or `features.*` key
 on a project create only to the value the kernel pins it at or as allowed by Rules 41, 55 and 62.
+Any other value is refused, and so is any other key the kernel does not pin, whatever its value.
 `restricted.containers.privilege` set to `allow`, `features.images` set to `false` and `features.networks` set to anything
 are all refused. A patch to a guarded key is refused before any request except for the owner steps in Rules 55 and 62.
 A project is named by its own name. Whatever the provider allows, no request can PATCH a project: `exchange`, the one
