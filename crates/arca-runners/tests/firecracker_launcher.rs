@@ -13,8 +13,8 @@ use arca_runners::access::RegistrationAccess;
 use arca_runners::config::{FirecrackerConfig, LauncherKind, PoolConfig};
 use arca_runners::fake::{FakeGitHub, JobSpec};
 use arca_runners::firecracker::fake::FakeHelper;
-use arca_runners::firecracker::helper::{Command, Subnet, tap_name};
-use arca_runners::firecracker::{FirecrackerLauncher, MACHINE_ENDED, Waits};
+use arca_runners::firecracker::helper::{Command, Helper as _, Subnet, tap_name};
+use arca_runners::firecracker::{FirecrackerLauncher, MACHINE_ENDED, Waits, end_leftovers};
 use arca_runners::launcher::{Launcher, MachineSpec, RunnerStart};
 use arca_runners::record::Recorder;
 use arca_runners::scaleset::{Http, ScaleSetClient};
@@ -430,6 +430,7 @@ fn the_root_helper_refuses_anything_outside_its_command_set() {
         "prune acme ../x",
         "list",
         "list acme acme",
+        "pools acme",
         "exec acme /bin/sh",
     ] {
         assert!(
@@ -448,6 +449,7 @@ fn the_root_helper_refuses_anything_outside_its_command_set() {
         "prune acme 0123456789abcdef fedcba9876543210",
         "end acme acme-0-00000001",
         "list acme",
+        "pools",
     ] {
         let command =
             Command::parse(&words(accepted)).unwrap_or_else(|why| panic!("{accepted:?}: {why}"));
@@ -1069,5 +1071,64 @@ fn a_destroy_never_ends_a_class_boot_under_way() {
             .iter()
             .any(|command| matches!(command, Command::End { name, .. } if *name == booting)),
         "no end of the class boot"
+    );
+}
+
+/// A jail an earlier run left, marked with `pool`.
+fn leftover(helper: &FakeHelper, pool: &str, name: &str, slot: u32) {
+    helper
+        .run(&Command::JailBoot {
+            pool: pool.to_string(),
+            name: name.to_string(),
+            key: "0123456789abcdef".to_string(),
+            kernel: "vmlinux".to_string(),
+            rootfs: "rootfs.ext4".to_string(),
+            subnet: Subnet::parse("10.217.0.0/24").expect("subnet"),
+            slot,
+            users: 0,
+        })
+        .expect("a jail left by an earlier run");
+}
+
+fn net_downs(helper: &FakeHelper) -> Vec<String> {
+    helper
+        .commands()
+        .into_iter()
+        .filter_map(|command| match command {
+            Command::NetDown { pool } => Some(pool),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_nodes_start_ends_every_jail_left_and_a_removed_pools_rules() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    leftover(&helper, POOL, "acme-0-00000a01", 0);
+    leftover(&helper, "old", "old-0-00000a02", 0);
+    leftover(&helper, "old", "old-s-0123abcd", 1);
+    let gone = end_leftovers(&helper, &[POOL.to_string()]).expect("every jail ended");
+    assert_eq!(gone, vec!["old".to_string()], "the removed pool is named");
+    assert!(helper.jails().is_empty(), "{:?}", helper.jails());
+    assert_eq!(
+        net_downs(&helper),
+        vec!["old".to_string()],
+        "only the removed pool's rules are deleted"
+    );
+}
+
+#[test]
+fn a_removed_pools_rules_stay_while_one_of_its_jails_is_left() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    leftover(&helper, "old", "old-0-00000a03", 0);
+    helper.fail_ends(1);
+    let error = end_leftovers(&helper, &[POOL.to_string()]).expect_err("an end failed");
+    assert!(error.0.contains("old-0-00000a03"), "{error}");
+    assert_eq!(helper.jails(), vec!["old-0-00000a03".to_string()]);
+    assert!(
+        net_downs(&helper).is_empty(),
+        "the rules of a jail that may still run are kept"
     );
 }

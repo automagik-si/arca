@@ -602,3 +602,25 @@ fn the_jails_folder_itself_is_never_a_shared_sticky_one_nor_open_below() {
     );
     fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).expect("close it");
 }
+
+#[test]
+fn pools_names_every_pool_a_jail_is_marked_with() {
+    let lab = Lab::new();
+    lab.jail("acme-0-1", "acme", &[]);
+    lab.jail("acme-0-2", "acme", &[]);
+    lab.jail("old-0-1", "old", &[]);
+    lab.jail("odd-0-1", "../odd", &[]);
+    fs::create_dir_all(lab.dir.join("jails/firecracker/unmarked/root")).expect("unmarked");
+    let output = lab.helper(&["pools"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        text(&output),
+        r#"["acme","old"]"#,
+        "each pool once, a mark that is no pool's name left out"
+    );
+    assert_eq!(
+        lab.helper(&["pools", "acme"]).status.code(),
+        Some(2),
+        "pools takes no argument"
+    );
+}

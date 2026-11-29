@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use arca_alerts::eval::{RunnerSignInUse, Timed};
 use arca_runners::firecracker::FirecrackerLauncher;
-use arca_runners::firecracker::helper::ExecHelper;
+use arca_runners::firecracker::helper::{ExecHelper, Helper};
 use arca_runners::incus::{IncusLauncher, NetworkPlan};
 use arca_runners::record::Recorder;
 use arca_runners::scaleset::{Http, ScaleSetClient};
@@ -198,14 +198,11 @@ pub fn spawn(
         return Ok(None);
     };
     let socket = cfg.incus.socket.clone();
-    // Each Firecracker pool's place among the node's: its jails' users are drawn from a range of its own.
-    let firecracker_index: BTreeMap<String, u32> = runners
-        .pools
-        .iter()
-        .filter(|pool| pool.launcher == LauncherKind::Firecracker)
-        .zip(0u32..)
-        .map(|(pool, index)| (pool.name.clone(), index))
-        .collect();
+    let firecracker = firecracker_launchers(&runners.pools, |program: &[String]| {
+        ExecHelper::new(program.to_vec())
+            .map(|helper| Box::new(helper) as Box<dyn Helper>)
+            .map_err(|error| error.to_string())
+    });
     let (service_cidr, reserved) = (
         cfg.kernel.service_cidr.clone(),
         cfg.kernel.reserved_cidrs.clone(),
@@ -218,9 +215,7 @@ pub fn spawn(
         owner,
         move |pool| {
             if pool.launcher == LauncherKind::Firecracker {
-                let index = firecracker_index.get(&pool.name).copied().unwrap_or(0);
-                return firecracker_launcher(pool, index)
-                    .map(|launcher| Arc::new(AnyLauncher::Firecracker(launcher)));
+                return firecracker(pool).map(|launcher| Arc::new(AnyLauncher::Firecracker(launcher)));
             }
             // The host's routes as they are at this pool's start: a new bridge keeps clear of them, and an existing one
             // that a route now meets stops the pool.
@@ -312,14 +307,46 @@ fn incus_launcher(
     .map_err(|error| error.to_string())
 }
 
+/// What makes the launcher of each of the node's Firecracker pools, `pools` being all of the node's pools, and
+/// `helper` what runs a pool's root helper from its command line ([`ExecHelper`] on a node, a fake in the tests).
+pub fn firecracker_launchers<H>(
+    pools: &[PoolConfig],
+    helper: H,
+) -> impl Fn(&PoolConfig) -> Result<FirecrackerLauncher, String> + Send + 'static
+where
+    H: Fn(&[String]) -> Result<Box<dyn Helper>, String> + Send + 'static,
+{
+    // Each Firecracker pool's place among the node's: its jails' users are drawn from a range of its own.
+    let index: BTreeMap<String, u32> = pools
+        .iter()
+        .filter(|pool| pool.launcher == LauncherKind::Firecracker)
+        .zip(0u32..)
+        .map(|(pool, index)| (pool.name.clone(), index))
+        .collect();
+    move |pool| {
+        let config = pool
+            .firecracker
+            .as_ref()
+            .ok_or("the pool has no firecracker section")?;
+        firecracker_launcher(
+            pool,
+            index.get(&pool.name).copied().unwrap_or(0),
+            helper(&config.helper)?,
+        )
+    }
+}
+
 /// The Firecracker launcher of one pool: a microVM per job, restored from its class's snapshot, which the launcher
 /// makes at this start when the store has none (a boot of the class's size, a minute or two).
-fn firecracker_launcher(pool: &PoolConfig, index: u32) -> Result<FirecrackerLauncher, String> {
+fn firecracker_launcher(
+    pool: &PoolConfig,
+    index: u32,
+    helper: Box<dyn Helper>,
+) -> Result<FirecrackerLauncher, String> {
     let config = pool
         .firecracker
         .as_ref()
         .ok_or("the pool has no firecracker section")?;
-    let helper = ExecHelper::new(config.helper.clone()).map_err(|error| error.to_string())?;
     let classes: Vec<(u32, u64)> = pool
         .classes
         .iter()
@@ -331,7 +358,7 @@ fn firecracker_launcher(pool: &PoolConfig, index: u32) -> Result<FirecrackerLaun
             arca_runners::firecracker::helper::POOLS
         ));
     }
-    FirecrackerLauncher::new(Box::new(helper), &pool.name, index, config, &classes)
+    FirecrackerLauncher::new(helper, &pool.name, index, config, &classes)
         .map_err(|error| error.to_string())
 }
 
@@ -488,6 +515,88 @@ mod tests {
             .expect("stopped");
         assert!(!github.session_open(LABEL), "its session is closed");
         assert!(launcher.live().is_empty(), "no machine is left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_jail_left_on_the_host_ends_before_any_firecracker_pool_starts() {
+        use arca_runners::firecracker::fake::FakeHelper;
+        use arca_runners::firecracker::helper::{Command, Subnet};
+        let dir = std::path::PathBuf::from("/tmp").join(format!(
+            "afr-{}-{}",
+            std::process::id(),
+            arca_runners::time::now_ms()
+        ));
+        let helper = FakeHelper::new(&dir);
+        // Left by the run before: alpha was the first Firecracker pool then, and gamma is gone from the config now.
+        for (pool, name) in [("alpha", "alpha-0-00000b01"), ("gamma", "gamma-0-00000b02")] {
+            helper
+                .run(&Command::JailBoot {
+                    pool: pool.to_string(),
+                    name: name.to_string(),
+                    key: "0123456789abcdef".to_string(),
+                    kernel: "vmlinux".to_string(),
+                    rootfs: "rootfs.ext4".to_string(),
+                    subnet: Subnet::parse("10.217.0.0/24").expect("subnet"),
+                    slot: 0,
+                    users: 0,
+                })
+                .expect("a jail left");
+        }
+        let pool = |name: &str, subnet: &str| -> PoolConfig {
+            serde_json::from_value(json!({
+                "name": name,
+                "binding": "acme-org",
+                "launcher": "firecracker",
+                "budget": { "cpu": 8, "memory": "32GiB" },
+                "firecracker": {
+                    "kernel": "vmlinux-6.18.65",
+                    "rootfs": "rootfs-ubuntu24.ext4",
+                    "subnet": subnet,
+                    "dns": ["192.0.2.53"],
+                },
+                "classes": [{ "labels": [LABEL], "cpu": 2, "memory": "4GiB", "max": 2 }]
+            }))
+            .expect("a pool")
+        };
+        // beta now comes first: it has alpha's old index, so its users are the ones alpha's jail still runs as.
+        let pools = vec![
+            pool("beta", "10.218.0.0/24"),
+            pool("alpha", "10.217.0.0/24"),
+        ];
+        let made = helper.clone();
+        let launchers = firecracker_launchers(&pools, move |_: &[String]| {
+            Ok(Box::new(made.clone()) as Box<dyn Helper>)
+        });
+        let beta = launchers(&pools[0]).expect("beta's launcher");
+        let commands = helper.commands();
+        let started = commands
+            .iter()
+            .position(|command| matches!(command, Command::NetUp { .. }))
+            .expect("beta's network");
+        let before = &commands[..started];
+        for left in ["alpha-0-00000b01", "gamma-0-00000b02"] {
+            assert!(
+                before
+                    .iter()
+                    .any(|command| matches!(command, Command::End { name, .. } if name == left)),
+                "{left} is ended before any pool starts"
+            );
+        }
+        assert!(
+            before
+                .iter()
+                .any(|command| matches!(command, Command::NetDown { pool } if pool == "gamma")),
+            "the removed pool's rules are deleted"
+        );
+        let alpha = launchers(&pools[1]).expect("alpha's launcher");
+        let sweeps = helper
+            .commands()
+            .iter()
+            .filter(|command| matches!(command, Command::Pools))
+            .count();
+        assert_eq!(sweeps, 1, "the host is swept once, at the first pool");
+        drop((beta, alpha));
         let _ = std::fs::remove_dir_all(dir);
     }
 

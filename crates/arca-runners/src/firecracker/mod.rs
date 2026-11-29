@@ -171,6 +171,11 @@ fn random(count: usize) -> Result<Vec<u8>, LaunchError> {
     Ok(bytes)
 }
 
+/// At a node's start, before any of its Firecracker pools starts: ends the jails left on the host by an earlier run.
+pub fn end_leftovers(_helper: &dyn Helper, _pools: &[String]) -> Result<Vec<String>, LaunchError> {
+    Ok(Vec::new())
+}
+
 impl FirecrackerLauncher {
     /// The launcher of `pool`, whose classes are `classes` (`(vCPUs, MiB)`): it ends the pool's old jails, puts its
     /// network rules in place and deletes the pool's snapshots of other keys, then answers at once. A class whose

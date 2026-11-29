@@ -54,6 +54,8 @@ struct World {
 
 struct FakeVm {
     name: String,
+    /// The pool the jail is marked with.
+    pool: String,
     root: PathBuf,
     stopped: AtomicBool,
     agent: Mutex<Option<Arc<FakeAgent>>>,
@@ -164,6 +166,16 @@ impl FakeHelper {
         lock(&self.world).jails.keys().cloned().collect()
     }
 
+    /// The jails that exist now marked with `pool`.
+    fn pool_jails(&self, pool: &str) -> Vec<String> {
+        lock(&self.world)
+            .jails
+            .values()
+            .filter(|vm| vm.pool == pool)
+            .map(|vm| vm.name.clone())
+            .collect()
+    }
+
     /// The store's snapshot folders, `<pool>/<key>`.
     pub fn snapshots(&self) -> Vec<String> {
         let mut found = Vec::new();
@@ -193,9 +205,10 @@ impl FakeHelper {
         self.dir.join("jails").join(name).join("root")
     }
 
-    fn spawn(&self, name: &str, root: &Path) -> Result<(), String> {
+    fn spawn(&self, pool: &str, name: &str, root: &Path) -> Result<(), String> {
         let vm = Arc::new(FakeVm {
             name: name.to_string(),
+            pool: pool.to_string(),
             root: root.to_path_buf(),
             stopped: AtomicBool::new(false),
             agent: Mutex::new(None),
@@ -502,7 +515,7 @@ impl Helper for FakeHelper {
                     .exists();
                 Ok(json!({ "key": key, "present": present }).to_string())
             }
-            Command::JailBoot { name, .. } => {
+            Command::JailBoot { pool, name, .. } => {
                 {
                     let mut world = lock(&self.world);
                     if world.fail_boots > 0 {
@@ -517,7 +530,7 @@ impl Helper for FakeHelper {
                 }
                 fs::create_dir_all(&root).map_err(|error| refused(error.to_string()))?;
                 fs::write(root.join(ROOT_DISK), "").map_err(|error| refused(error.to_string()))?;
-                self.spawn(name, &root).map_err(refused)?;
+                self.spawn(pool, name, &root).map_err(refused)?;
                 Ok(json!({ "root": root, "reflink": true }).to_string())
             }
             Command::JailRestore {
@@ -536,7 +549,7 @@ impl Helper for FakeHelper {
                     fs::copy(class.join(file), root.join(file))
                         .map_err(|error| refused(error.to_string()))?;
                 }
-                self.spawn(name, &root).map_err(refused)?;
+                self.spawn(pool, name, &root).map_err(refused)?;
                 Ok(json!({ "root": root, "reflink": true }).to_string())
             }
             Command::Keep { pool, name, key } => {
@@ -576,7 +589,15 @@ impl Helper for FakeHelper {
                 let _ = fs::remove_dir_all(self.dir.join("jails").join(name));
                 Ok(String::new())
             }
-            Command::List { .. } => Ok(json!(self.jails()).to_string()),
+            Command::List { pool } => Ok(json!(self.pool_jails(pool)).to_string()),
+            Command::Pools => {
+                let pools: std::collections::BTreeSet<String> = lock(&self.world)
+                    .jails
+                    .values()
+                    .map(|vm| vm.pool.clone())
+                    .collect();
+                Ok(json!(pools).to_string())
+            }
         }
     }
 }

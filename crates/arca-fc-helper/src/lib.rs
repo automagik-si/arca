@@ -264,6 +264,8 @@ pub enum Command {
     End { pool: String, name: String },
     /// The pool's jails.
     List { pool: String },
+    /// Every pool the host's jails are marked with, the pools no longer configured among them.
+    Pools,
 }
 
 fn plain(text: &str, max: usize) -> bool {
@@ -426,6 +428,7 @@ impl Command {
             ["list", pool] => Self::List {
                 pool: pool_ok(pool)?,
             },
+            ["pools"] => Self::Pools,
             [] => return Err("no command".to_string()),
             [word, ..] => {
                 return Err(format!(
@@ -504,6 +507,7 @@ impl Command {
             }
             Self::End { pool, name } => vec!["end".into(), pool.clone(), name.clone()],
             Self::List { pool } => vec!["list".into(), pool.clone()],
+            Self::Pools => vec!["pools".into()],
         };
         words
     }
@@ -1169,6 +1173,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             names.sort();
             Ok(json!(names).to_string())
         }
+        Command::Pools => Ok(json!([]).to_string()),
     }
 }
 
