@@ -1103,19 +1103,20 @@ is its own instance, and the upgrade does not touch it. Its `service_status` sho
 
 An installed, unedited `automagik-workspace` template receives the new install pin the same way. Workspaces created
 before this release keep their original keeper, settings and install pin, so they do not follow the server lane.
-Their `service_status` shows `update.state` as `differs` against the new install pin.
+Their `service_status` shows `update.state` as `differs` against the new install pin. Use `service_update` to set an
+existing workspace's image pin.
 
 Keep a running service on the release it has, unless you move it yourself: Arca does not move one to its template's
 version by itself. A container moves in place with `service_update {name, digest}`: to the digest an OCI template now
 names, or, for a service made from a local image pinned by fingerprint, to that image's fingerprint, which must
-already be in the service project's image store. An update in place needs an image pinned by digest or fingerprint, a
+already be in the service project's image store. A container update needs an image pinned by digest or fingerprint, a
 template port for the health check, and the service's data on a declared volume (a template `data` path): the rebuild
 replaces the root, so whatever the service keeps there is gone, and a service whose template declares a volume it does
 not have is refused. A service that keeps data on its root, whose image is not pinned, or whose template declares no
 port, is not updatable in place: copy the data out, or create a new service. Keep the old image in the store until the
-update has succeeded, since rollback rebuilds the old root from it. Replacing a
-virtual machine with `service_remove` and `service_create` deletes its data. The workspace keeper updates the server
-and gate inside the VM and reuses their existing mounts.
+update has succeeded, since rollback rebuilds the old root from it. A virtual machine with `update.pin` can move to a
+different guest image while keeping its disks. Replacing a virtual machine with `service_remove` and `service_create`
+deletes its data. The workspace keeper updates the server and gate inside the VM and reuses their existing mounts.
 
 - The server's `/data` is its own volume, `<name>-data`, which `service_remove` deletes with the instance. A snapshot
   of the instance leaves that volume out; it needs its own: `snapshot_create` with `{project: "arcak-svc", volume:
@@ -1969,13 +1970,26 @@ moves a running container service made from an image by digest (today `automagik
 pinned by fingerprint (a template's `local:<alias>` beside a `digest`, see "A local image may be pinned") to another
 digest, or fingerprint, in one call. It is a destructive verb (it takes the optional `confirm`), needs a `doctor`
 token and asks the owner for nothing, except for `eraseData` (see below); it works inside a tenant as outside one.
-For a VM, use the separate `{name, settings, tenant?}` mode described under **Settings for one service**. An
-`automagik-workspace` VM follows the server lane through its own keeper. Before changing a container, the update reads
-the instance's snapshots. If it finds any, it names each one and leaves the service alone. Removing them requires a
-separate plan on the owner's passkey card. That plan is not available yet. If Arca cannot read the list, the update does
-not proceed. The update takes no snapshot and returns `snapshot: null` on success. Each step below has a line in
-`service-updates.jsonl` in the state directory (an append-only file of JSON lines: a `begin`, one line per step, an
-`end`; never a secret):
+For a VM whose template declares `update.pin`, call `service_update` with `{name, digest, timeoutSeconds?, tenant?}`.
+Give a full image reference, `<registry>/<name>@sha256:<64 lower-case hex digits>`. The registry and repository may
+change. Arca writes the pin into the guest settings file, then restarts a running VM. It checks that the VM stays
+running for 10 seconds, capped by `timeoutSeconds`, before saving the new pin in the service record. If Arca stops
+before saving the record, retry the same update to finish it. The guest software pulls and checks the image.
+A previously used, stopped VM boots briefly to receive the file and returns to stopped. A VM that has never booted
+receives the new pin in its cloud-init seed and stays stopped. Both read the pin on the next boot.
+
+If a VM update fails after a write, Arca restores the previous settings and, if the record write was attempted, the
+previous record. It restarts a VM that had been running and checks it over the same window. The call reports
+`rolled_back` when Arca confirms restoration and `rollback_failed` otherwise.
+`service_status.update.pin` shows the recorded pin. The journal records the steps. The root disk and data are preserved.
+Use the separate `{name, settings, tenant?}` mode under **Settings for one service** for other guest settings. An
+`automagik-workspace` VM follows the server lane through its own keeper.
+
+Before changing a container, the update reads the instance's snapshots. If it finds any, it names each one and leaves
+the service alone. Removing them requires a separate plan on the owner's passkey card. That plan is not available yet.
+If Arca cannot read the list, the update does not proceed. The update takes no snapshot and returns `snapshot: null`
+on success. For a container, each step below has a line in `service-updates.jsonl` in the state directory (an
+append-only file of JSON lines: a `begin`, one line per step, an `end`; never a secret):
 
 1. the instance is stopped if it runs;
 2. its root is rebuilt from `<repository>@<digest>`, or, for a local pinned image, from the project's own copy of the
@@ -6775,7 +6789,7 @@ settings (the template lists them in `createSettings`). The template supplies th
 | `publicUrl` | With `reach` `tailnet`, the machine's own `https://<machine>.<tailnet>.ts.net`. Otherwise the workspace's exact public origin, as a browser writes it, and a name, never an IP address: `https://` and a host name in lower case; no path and no closing slash; a port only when it is not 443 (1 to 65535, without a leading 0). The gate gets it as `AUTOMAGIK_GATE_ORIGIN` and stops on any other spelling, so the script refuses those first. The server is not given it. It ships empty, which means "not set": the server then starts alone, no gate is started, and every status line says so. |
 | `accessTeamDomain`, `accessAudience`, `accessEmails` | Your Cloudflare Access application for that address: the team's host name alone (`<team>.cloudflareaccess.com`, no `https://`, and no other domain), the application's audience tag, and the e-mail addresses that may sign in: text, one address or several separated by commas (`"owner@example.com, second@example.com"`, 1 to 16). A create that gives a list is refused (`settings.accessEmails: expected a string, the type of the template's default`); a workspace made before with a list keeps it, and its own keeper reads it. None is a secret. Set all three or none; they need `publicUrl`. They ship empty. The gate gets them as `AUTOMAGIK_GATE_ACCESS_TEAM_DOMAIN`, `AUTOMAGIK_GATE_ACCESS_AUD` and `AUTOMAGIK_GATE_ACCESS_EMAILS`: the text unchanged (the gate trims each address and compares without regard to case). An address the script does not take stops the workspace with `settings.accessEmails is 1 to 16 e-mail addresses ...`. |
 | `automagikPnpm` | Required absolute path of pnpm 10 baked into the server image, supplied by its owner. Passed as `AUTOMAGIK_PNPM`, with no fallback. Explicitly pins `/usr/local/bin/pnpm` from the image contract; an empty or missing setting refuses startup. Reconfirm the path for the final reviewed image. |
-| `serverImage` | The verified install digest for both the server and the gate (Automagik 3.160.2). The `service_status` pin reports this install version. The VM follows the server lane on its own after first boot. |
+| `serverImage` | The verified install digest for both the server and the gate (Automagik 3.160.2). The `service_status` pin reports the recorded pin: this install version, or the last pin `service_update` set. The VM follows the server lane on its own after first boot. |
 | `serverVersion` | The install image's Automagik version (3.160.2), supplied by the template. The keeper uses it for the first comparison with the server lane. |
 | `reach` | How people reach the workspace: `cloudflare` (the steps above; also when the setting is left out) or `tailnet` (see "On a tailnet instead" below). |
 
@@ -6957,8 +6971,14 @@ What to know:
   `systemctl status automagik-member-runner` and `journalctl -u automagik-member-runner` inside the machine say how it
   runs. Its refusals and failures also reach the console (`service_logs`).
 - **Changing workspace settings.** Propose the reach, public address and Access settings together with
-  `service_update`. The keeper reads them when the VM restarts. To move the server's image pin, edit
-  `serverImage` in the template: workspaces created afterwards run the new build.
+  `service_update`. The keeper reads them when the VM restarts. Use `service_update` with a full image reference in
+  `digest` to change the `serverImage` pin of an existing workspace. The update leaves `serverVersion` as it was. On
+  a workspace that follows the server lane, a keeper that has moved along the lane, before the update or after it,
+  starts the digest its follow state names, and the new pin is not used. A keeper that has not moved yet has no follow
+  state and starts the new pin. When that pin is in the lane's repository (`ghcr.io/automagik-si/automagik-server`),
+  the keeper follows the lane from it. A pin outside that repository turns lane following off, and the workspace keeps
+  the new pin until a later pin names the lane's repository again. Edit the template's `serverImage` to change the pin
+  supplied to new workspaces.
 
 ## A pool of GitHub Actions runners
 

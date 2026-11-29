@@ -989,3 +989,331 @@ fn vm_settings_restore_the_guest_file_and_record_if_the_restart_fails() {
         old
     );
 }
+
+fn pin_update_rig(start: bool, with_pin: bool) -> Rig {
+    let rig = Rig::with(mixed_kernel(&["br0"], roomy()), None, vec![]);
+    let mut template = pool_template();
+    template["settings"]["pin"] = json!(format!("registry.example/runner@{DIGEST}"));
+    if with_pin {
+        template["update"] = json!({"pin":"pin"});
+    }
+    rig.template("pool", template);
+    rig.call(
+        "service_create",
+        json!({"name":"p1","template":"pool","settings":{"group":9},"start":start}),
+    )
+    .unwrap();
+    rig
+}
+
+fn vm_pin_update(rig: &Rig, digest: &str) -> Result<Value, CallError> {
+    rig.call(
+        "service_update",
+        json!({"name":"p1","digest":digest,"timeoutSeconds":1}),
+    )
+}
+
+fn vm_settings_file(rig: &Rig) -> Value {
+    serde_json::from_slice(
+        &rig.fake.service_files()[&format!("{PROJECT}/p1:{}", service::GUEST_SETTINGS_PATH)],
+    )
+    .unwrap()
+}
+
+fn vm_pin_journal(path: &std::path::Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn vm_pin_update_retries_after_interruption_following_the_restart() {
+    let mut rig = pin_update_rig(true, true);
+    let record = entry(&rig, "service-p1").config;
+    let actions = rig.fake.state_actions(PROJECT, "p1").len();
+    let digest = format!("registry.example/runner@sha256:{}", "2".repeat(64));
+    let journal = rig.dir.join("service-updates.jsonl");
+    rig.handlers = service_handlers(
+        rig.kernel.clone(),
+        Arc::new(move || {
+            assert!(
+                !vm_pin_journal(&journal)
+                    .last()
+                    .is_some_and(|row| row["step"] == "power" && row["ok"] == true),
+                "simulated interruption after restart"
+            );
+            NOW
+        }),
+        rig.cfg.clone(),
+    )
+    .into_iter()
+    .collect();
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        vm_pin_update(&rig, &digest)
+    }));
+    assert!(interrupted.is_err());
+    assert_eq!(vm_settings_file(&rig)["pin"], digest);
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "p1")[actions..],
+        ["restart"]
+    );
+    assert_eq!(entry(&rig, "service-p1").config, record);
+
+    // The process restart discards the unwound handler and the poisoned in-memory gate.
+    rig.kernel.lock().unwrap().write_gate().clear_poison();
+    rig.handlers = service_handlers(rig.kernel.clone(), Arc::new(|| NOW), rig.cfg.clone())
+        .into_iter()
+        .collect();
+    let requests = rig.fake.service_requests().len();
+    assert_eq!(vm_pin_update(&rig, &digest).unwrap()["updated"], true);
+    assert!(
+        rig.fake.service_requests()[requests..]
+            .iter()
+            .any(|request| {
+                request.method == "POST" && request.path.contains(service::GUEST_SETTINGS_PATH)
+            })
+    );
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "p1")[actions..],
+        ["restart", "restart"]
+    );
+    assert_eq!(
+        entry(&rig, "service-p1").config["vm"]["settings"]["pin"],
+        digest
+    );
+}
+
+#[test]
+fn vm_pin_update_refuses_an_unavailable_guest_agent_without_rollback() {
+    let rig = pin_update_rig(true, true);
+    let record = entry(&rig, "service-p1").config;
+    let files = rig.fake.service_files();
+    let requests = rig.fake.service_requests().len();
+    let actions = rig.fake.state_actions(PROJECT, "p1");
+    rig.fake.set_guest_agent_unready(2);
+
+    let digest = format!("registry.example/runner@sha256:{}", "2".repeat(64));
+    let error = vm_pin_update(&rig, &digest).unwrap_err();
+    let (code, message) = error.refusal().unwrap();
+    assert_eq!(code, "refused");
+    assert!(message.ends_with("Nothing was changed"), "{message}");
+    assert_eq!(entry(&rig, "service-p1").config, record);
+    assert_eq!(rig.fake.service_files(), files);
+    assert_eq!(rig.fake.state_actions(PROJECT, "p1"), actions);
+    // The ownership and power checks read the instance; only one file request reaches the guest.
+    let sent: Vec<_> = rig.fake.service_requests()[requests..]
+        .iter()
+        .filter(|request| request.path.contains("/files?"))
+        .map(|request| (request.method.clone(), request.path.clone()))
+        .collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "POST");
+    assert!(sent[0].1.contains(service::GUEST_SETTINGS_PATH), "{sent:?}");
+
+    let rows = vm_pin_journal(&rig.dir.join("service-updates.jsonl"));
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1]["step"], "guest settings");
+    assert_eq!(rows[1]["ok"], false);
+    assert_eq!(
+        rows[1]["detail"]["why"],
+        "could not write the guest settings file"
+    );
+    assert_eq!(rows[2]["detail"]["why"], rows[1]["detail"]["why"]);
+}
+
+#[test]
+fn vm_pin_update_reports_failed_rollback_if_the_restored_vm_does_not_stay_running() {
+    let mut rig = pin_update_rig(true, true);
+    rig.handlers = arca::handlers::service_handlers_updating(
+        rig.kernel.clone(),
+        Arc::new(|| NOW),
+        rig.cfg.clone(),
+        None,
+        arca::handlers::UpdateOptions {
+            pace: std::time::Duration::from_millis(10),
+            ..Default::default()
+        },
+    )
+    .into_iter()
+    .collect();
+    // Both restarted versions stop during health checks. A temporary boot lasts long
+    // enough to write the old file and restart onto it.
+    rig.fake.exit_after_start(PROJECT, "p1", 8, "exited");
+    let old = guest_settings(&rig, "p1");
+    let record = entry(&rig, "service-p1").config;
+    let actions = rig.fake.state_actions(PROJECT, "p1").len();
+
+    let digest = format!("registry.example/runner@sha256:{}", "2".repeat(64));
+    let error = vm_pin_update(&rig, &digest).unwrap_err();
+    assert_eq!(error.refusal().unwrap().0, "rollback_failed");
+    assert_eq!(vm_settings_file(&rig), old);
+    assert_eq!(entry(&rig, "service-p1").config, record);
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "p1")[actions..],
+        ["restart", "start", "restart"]
+    );
+    assert_eq!(instance(&rig, "p1")["status"], "Stopped");
+    let rows = vm_pin_journal(&rig.dir.join("service-updates.jsonl"));
+    let failed = rows
+        .iter()
+        .find(|row| row["step"] == "restore health")
+        .unwrap();
+    assert_eq!(failed["ok"], false);
+    assert_eq!(
+        failed["detail"]["why"],
+        "health check: the VM did not stay running"
+    );
+}
+
+#[test]
+fn vm_pin_update_writes_guest_and_record_and_restarts_without_rebuilding() {
+    let rig = pin_update_rig(true, true);
+    let before = instance(&rig, "p1");
+    let actions = rig.fake.state_actions(PROJECT, "p1").len();
+    let digest = format!("other.example/team/runner@sha256:{}", "2".repeat(64));
+    let verb = arca_api::verb("service_update").unwrap();
+    arca_api::conforms(&(verb.params)(), &json!({"name":"p1","digest":digest})).unwrap();
+
+    let result = vm_pin_update(&rig, &digest).expect("update");
+    arca_api::conforms(&(verb.result)(), &result).unwrap();
+    assert_eq!(result["updated"], true);
+    assert_eq!(result["digest"], digest);
+    assert_eq!(result["restarted"], true);
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "p1")[actions..],
+        ["restart"]
+    );
+    assert!(rig.fake.rebuilds(PROJECT, "p1").is_empty());
+    let after = instance(&rig, "p1");
+    assert_eq!(after["status"], "Running");
+    assert_eq!(after["devices"], before["devices"]);
+    assert_eq!(
+        after["config"]["volatile.uuid"],
+        before["config"]["volatile.uuid"]
+    );
+    let status = rig.call("service_status", json!({"name":"p1"})).unwrap();
+    assert_eq!(status["update"]["pin"], digest);
+    assert_eq!(status["update"]["state"], "differs");
+    assert_eq!(status["settings"], vm_settings_file(&rig));
+    assert_eq!(status["settings"]["group"], 9);
+    assert_eq!(
+        entry(&rig, "service-p1").config["vm"]["settings"]["pin"],
+        digest
+    );
+    let writes = rig.fake.writes().len();
+    assert_eq!(vm_pin_update(&rig, &digest).unwrap()["updated"], false);
+    assert_eq!(rig.fake.writes().len(), writes);
+}
+
+#[test]
+fn vm_pin_update_rejects_malformed_digest_without_writing() {
+    let rig = pin_update_rig(true, true);
+    let writes = rig.fake.writes().len();
+    let record = entry(&rig, "service-p1").config;
+    for digest in [
+        DIGEST.to_string(),
+        "registry.example/runner:latest".into(),
+        "registry.example/runner@sha256:1234".into(),
+        format!("registry.example/@{DIGEST}"),
+        format!("registry.example//runner@{DIGEST}"),
+    ] {
+        assert!(
+            matches!(vm_pin_update(&rig, &digest), Err(CallError::Invalid(message)) if message.contains("<registry>/<name>@sha256:")),
+            "{digest}"
+        );
+    }
+    assert_eq!(rig.fake.writes().len(), writes);
+    assert_eq!(entry(&rig, "service-p1").config, record);
+    assert!(!rig.dir.join("service-updates.jsonl").exists());
+}
+
+#[test]
+fn vm_pin_update_rolls_back_a_vm_that_stops_during_health_check() {
+    let rig = pin_update_rig(true, true);
+    let record = entry(&rig, "service-p1").config;
+    let old = guest_settings(&rig, "p1");
+    let actions = rig.fake.state_actions(PROJECT, "p1").len();
+    rig.fake.exit_after_next_start(PROJECT, "p1", 2, "exited");
+
+    let digest = format!("registry.example/runner@sha256:{}", "2".repeat(64));
+    let error = vm_pin_update(&rig, &digest).unwrap_err();
+    let (code, message) = error.refusal().expect("update refusal");
+    assert_eq!(code, "rolled_back");
+    assert!(
+        message.contains("health check") && message.contains("rolled back"),
+        "{message}"
+    );
+    assert_eq!(entry(&rig, "service-p1").config, record);
+    assert_eq!(vm_settings_file(&rig), old);
+    assert_eq!(instance(&rig, "p1")["status"], "Running");
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "p1")[actions..],
+        ["restart", "start", "restart"]
+    );
+    assert!(rig.fake.rebuilds(PROJECT, "p1").is_empty());
+    let rows = vm_pin_journal(&rig.dir.join("service-updates.jsonl"));
+    assert!(rows.iter().any(|row| row["step"] == "health"
+        && row["ok"] == false
+        && row["detail"]["why"] == "health check: the VM did not stay running"));
+    assert!(
+        rows.iter()
+            .all(|row| row["step"] != "record" && row["step"] != "restore record")
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["step"] == "restore health" && row["ok"] == true)
+    );
+    assert_eq!(rows.last().unwrap()["step"], "end");
+    assert_eq!(rows.last().unwrap()["detail"]["rolledBack"], true);
+}
+
+#[test]
+fn vm_pin_update_keeps_a_previously_used_stopped_vm_stopped() {
+    let rig = pin_update_rig(false, true);
+    rig.fake
+        .set_last_used(PROJECT, "p1", "2020-01-01T00:00:00Z");
+    let actions = rig.fake.state_actions(PROJECT, "p1").len();
+    let digest = format!("registry.example/runner@sha256:{}", "2".repeat(64));
+    let result = vm_pin_update(&rig, &digest).unwrap();
+    assert_eq!(result["restarted"], false);
+    assert_eq!(vm_settings_file(&rig)["pin"], digest);
+    assert_eq!(instance(&rig, "p1")["status"], "Stopped");
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "p1")[actions..],
+        ["start", "stop"]
+    );
+}
+
+#[test]
+fn vm_pin_update_preserves_the_refusal_for_a_vm_without_a_pin() {
+    let rig = pin_update_rig(true, false);
+    let writes = rig.fake.writes().len();
+    let error = vm_pin_update(&rig, DIGEST).unwrap_err();
+    assert!(
+        error
+            .refusal()
+            .unwrap()
+            .1
+            .contains("only a container service")
+    );
+    assert_eq!(rig.fake.writes().len(), writes);
+}
+
+#[test]
+fn vm_pin_update_updates_the_first_boot_seed_without_starting() {
+    let rig = pin_update_rig(false, true);
+    rig.fake
+        .set_last_used(PROJECT, "p1", "0001-01-01T00:00:00Z");
+    let digest = format!("registry.example/runner@sha256:{}", "2".repeat(64));
+    let actions = rig.fake.state_actions(PROJECT, "p1");
+    assert_eq!(vm_pin_update(&rig, &digest).unwrap()["restarted"], false);
+    assert_eq!(rig.fake.state_actions(PROJECT, "p1"), actions);
+    assert!(rig.fake.service_files().is_empty());
+    assert_eq!(guest_settings(&rig, "p1")["pin"], digest);
+    assert_eq!(
+        rig.call("service_status", json!({"name":"p1"})).unwrap()["update"]["pin"],
+        digest
+    );
+}

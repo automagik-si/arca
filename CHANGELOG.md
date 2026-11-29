@@ -4,6 +4,9 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+A VM whose template declares `update.pin` can move to another image by digest with `service_update`. Arca records
+the new guest pin, restarts a running VM, and restores its previous pin if the update fails. The VM keeps its disks.
+
 A tenant's owner entry can set `snapshots: true` to allow Incus snapshots on project creation or reconciliation.
 This setting defaults to off. It lets Arca snapshot a tenant service's data volume.
 No verb takes such a snapshot yet, and Arca neither restores nor removes one, so each uses space in the storage pool
