@@ -80,12 +80,38 @@ fn tenant_snapshot_step_on_create_allows_a_volume_snapshot_in_its_project() {
         arca_kernel::ownership::KERNEL_ENTRY_KEY.into(),
         format!("t-{B}-service-box"),
     );
+    // A name without the `-<id>` suffix, an empty service name and a name that is not its mark's service.
+    let misnamed = [
+        ("box", format!("t-{A}-service-box")),
+        (&*format!("-{A}"), format!("t-{A}-service-")),
+        (&*format!("web-{A}"), format!("t-{A}-service-box")),
+    ]
+    .map(|(name, mark)| {
+        let mut target = seen.clone();
+        target.name = name.to_string();
+        target
+            .own_config
+            .insert(arca_kernel::ownership::KERNEL_ENTRY_KEY.into(), mark);
+        target
+    });
     let requests = rig.fake().requests().len();
     assert!(
         changer
             .snapshot_volume(&foreign, "pool1", "box-data", "before")
             .is_err()
     );
+    for target in &misnamed {
+        let refused = changer
+            .snapshot_volume(target, "pool1", "box-data", "before")
+            .expect_err("a tenant instance whose name and mark disagree");
+        assert!(
+            refused
+                .to_string()
+                .contains("a tenant's instance is not snapshotted here"),
+            "{}: {refused}",
+            target.name
+        );
+    }
     assert!(changer.snapshot_with_volumes(&seen, "before").is_err());
     assert_eq!(rig.fake().requests().len(), requests);
     changer
