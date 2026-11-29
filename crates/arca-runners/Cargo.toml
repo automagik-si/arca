@@ -6,12 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Automagik Arca's CI runners: GitHub's runner scale set protocol, a controller that starts one fresh machine per job, the machine launchers and a fake GitHub"
 
-[[bin]]
-name = "arca-fc-helper"
-path = "src/bin/arca-fc-helper.rs"
-
 [dependencies]
 arca-fc-agent.workspace = true
+arca-fc-helper.workspace = true
 arca-incus.workspace = true
 # The one crate that enables arca-incus's writer (docs/OWNERSHIP.md, Rules 28 and 77): the runner machines' writer,
 # `arca_incus::runner_vm`, is compiled with it, as the adoption writer is for the kernel.
@@ -22,7 +19,6 @@ axum.workspace = true
 base64.workspace = true
 getrandom.workspace = true
 reqwest.workspace = true
-rustix.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

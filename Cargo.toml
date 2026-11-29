@@ -18,6 +18,7 @@ arca-alerts = { path = "crates/arca-alerts" }
 arca-api = { path = "crates/arca-api" }
 arca-approval = { path = "crates/arca-approval" }
 arca-fc-agent = { path = "crates/arca-fc-agent" }
+arca-fc-helper = { path = "crates/arca-fc-helper" }
 arca-hostnet = { path = "crates/arca-hostnet" }
 arca-incus = { path = "crates/arca-incus" }
 arca-kernel = { path = "crates/arca-kernel" }

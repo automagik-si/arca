@@ -181,6 +181,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arca-fc-helper"
+version = "0.50.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "arca-hostnet"
 version = "0.50.0"
 dependencies = [
@@ -319,6 +329,7 @@ name = "arca-runners"
 version = "0.50.0"
 dependencies = [
  "arca-fc-agent",
+ "arca-fc-helper",
  "arca-incus",
  "arca-metrics",
  "arca-netproject",
@@ -327,7 +338,6 @@ dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
  "reqwest",
- "rustix",
  "rustls",
  "serde",
  "serde_json",

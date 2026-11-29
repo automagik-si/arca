@@ -45,9 +45,20 @@ pub fn call(
     path: &str,
     body: Option<&Value>,
 ) -> Result<String, LaunchError> {
+    call_waiting(socket, method, path, body, CALL_TIMEOUT)
+}
+
+/// [`call`], waiting up to `timeout` for the answer: a full snapshot writes the class's whole memory first.
+pub fn call_waiting(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> Result<String, LaunchError> {
     let failed =
         |error: std::io::Error| LaunchError(format!("Firecracker {method} {path}: {error}"));
-    let mut stream = connect(socket, CALL_TIMEOUT).map_err(failed)?;
+    let mut stream = connect(socket, timeout).map_err(failed)?;
     let body = body.map(Value::to_string).unwrap_or_default();
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\n\

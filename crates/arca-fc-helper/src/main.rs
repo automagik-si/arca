@@ -5,9 +5,7 @@
 
 use std::path::PathBuf;
 
-use arca_runners::firecracker::helper::{
-    Command, SETTINGS_PATH, Settings, execute, settings_file_is_roots,
-};
+use arca_fc_helper::{Command, SETTINGS_PATH, Settings, execute, settings_file_is_roots};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

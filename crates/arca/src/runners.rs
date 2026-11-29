@@ -1,18 +1,20 @@
 //! The runner pools as a kernel task: each pool of the node config's `runners` key runs on its own thread's runtime,
 //! signs in with the kernel's GitHub signer (its binding names a signer connection), makes its machines with the Incus
-//! launcher, keeps its records under `<stateDir>/runners/<pool>/`, and puts its sign-in state on a board the alerts
+//! launcher or the Firecracker one (its `launcher`), keeps its records under `<stateDir>/runners/<pool>/`, and puts its sign-in state on a board the alerts
 //! read. `docs/RUNNERS.md` has the design.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arca_alerts::eval::{RunnerSignInUse, Timed};
+use arca_runners::firecracker::FirecrackerLauncher;
+use arca_runners::firecracker::helper::ExecHelper;
 use arca_runners::incus::{IncusLauncher, NetworkPlan};
 use arca_runners::record::Recorder;
 use arca_runners::scaleset::{Http, ScaleSetClient};
 use arca_runners::{
-    Access, AccessError, ActionsConnection, JobRef, Launcher, MintRequest, Minted, Pool,
-    PoolConfig, Secret, SignInBoard, SignInReason,
+    Access, AccessError, ActionsConnection, AnyLauncher, JobRef, Launcher, LauncherKind,
+    MintRequest, Minted, Pool, PoolConfig, Secret, SignInBoard, SignInReason,
 };
 
 use crate::config::NodeConfig;
@@ -206,6 +208,10 @@ pub fn spawn(
         board,
         owner,
         move |pool| {
+            if pool.launcher == LauncherKind::Firecracker {
+                return firecracker_launcher(pool)
+                    .map(|launcher| Arc::new(AnyLauncher::Firecracker(launcher)));
+            }
             // The host's routes as they are at this pool's start: a new bridge keeps clear of them, and an existing one
             // that a route now meets stops the pool.
             let routes = std::fs::read_to_string(arca_netproject::routes::ROUTES)
@@ -222,7 +228,8 @@ pub fn spawn(
                 reserved: reserved.clone(),
                 routes,
             };
-            incus_launcher(pool, &socket, &plan).map(Arc::new)
+            incus_launcher(pool, &socket, &plan)
+                .map(|launcher| Arc::new(AnyLauncher::Incus(launcher)))
         },
     )
     .map(Some)
@@ -295,6 +302,23 @@ fn incus_launcher(
     .map_err(|error| error.to_string())
 }
 
+/// The Firecracker launcher of one pool: a microVM per job, restored from its class's snapshot, which the launcher
+/// makes at this start when the store has none (a boot of the class's size, a minute or two).
+fn firecracker_launcher(pool: &PoolConfig) -> Result<FirecrackerLauncher, String> {
+    let config = pool
+        .firecracker
+        .as_ref()
+        .ok_or("the pool has no firecracker section")?;
+    let helper = ExecHelper::new(config.helper.clone()).map_err(|error| error.to_string())?;
+    let classes: Vec<(u32, u64)> = pool
+        .classes
+        .iter()
+        .map(|class| (class.cpu, class.memory))
+        .collect();
+    FirecrackerLauncher::new(Box::new(helper), &pool.name, config, &classes)
+        .map_err(|error| error.to_string())
+}
+
 /// Deletes the network ACL and the own bridge of every pool that is gone from the node's config (a pool's are made at
 /// its start and reused at the next), and the own bridge of a pool that now names a network, logging each one. A node with no pool at all still runs it: its last pool may
 /// just have gone.
@@ -308,7 +332,7 @@ pub fn remove_gone_pools(cfg: &NodeConfig) {
     // A pool that names a network uses no bridge of its own: one left from before it named it is swept.
     let own: Vec<&str> = configured
         .iter()
-        .filter(|pool| pool.network.is_none())
+        .filter(|pool| pool.network.is_none() && pool.launcher == LauncherKind::Incus)
         .map(|pool| pool.name.as_str())
         .collect();
     for line in arca_runners::incus::remove_gone_pools(&cfg.incus.socket, &pools, &own) {
@@ -328,11 +352,14 @@ fn start_pool<A: Access, L: Launcher>(
     let client = Arc::new(ScaleSetClient::new(http, Arc::clone(access), &pool.binding));
     let recorder = Recorder::open(records.join(&pool.name), pool.log_days)
         .map_err(|error| format!("its folder could not be made: {error}"))?;
+    let place = match pool.launcher {
+        LauncherKind::Incus => format!("in project {}", pool.project),
+        LauncherKind::Firecracker => "as Firecracker microVMs".to_string(),
+    };
     eprintln!(
-        "arca: runners: pool {}: {} class(es) in project {}, budget {} CPUs and {} MiB",
+        "arca: runners: pool {}: {} class(es) {place}, budget {} CPUs and {} MiB",
         pool.name,
         pool.classes.len(),
-        pool.project,
         pool.budget.cpu,
         pool.budget.memory
     );

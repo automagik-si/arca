@@ -23,6 +23,7 @@ pub const SCRIPT_PATH: &str = "/usr/local/sbin/arca-job";
 pub const JIT_PATH: &str = "/run/arca-job-jit";
 pub const LOGS_PATH: &str = "/var/log/arca-job/logs.tar.gz";
 pub const EXIT_PATH: &str = "/var/log/arca-job/exit";
+pub const RUNNER_LOG_PATH: &str = "/var/log/arca-job/runner.log";
 
 /// The machine the agent runs in.
 #[derive(Default)]
@@ -195,6 +196,10 @@ impl Guest for SystemGuest {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    fn log_bytes(&self) -> u64 {
+        fs::metadata(RUNNER_LOG_PATH).map_or(0, |meta| meta.len())
     }
 
     fn logs(&self) -> Result<Option<Vec<u8>>, String> {

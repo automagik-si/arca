@@ -453,6 +453,10 @@ impl Guest for FakeAgent {
         }
     }
 
+    fn log_bytes(&self) -> u64 {
+        0
+    }
+
     fn logs(&self) -> Result<Option<Vec<u8>>, String> {
         Ok(self
             .state()

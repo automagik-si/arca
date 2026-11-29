@@ -38,6 +38,8 @@ pub enum Request {
     Wait { ms: u64 },
     /// The packed `runner.log` and `_diag`.
     Logs,
+    /// How far the runner's output has come: the size of `runner.log`.
+    Status,
 }
 
 /// What makes one job machine unlike every other restore of the same snapshot.
@@ -95,6 +97,9 @@ pub struct Response {
     /// `logs`: the number of raw bytes that follow the line; absent when there are no logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    /// `status`: the size of `runner.log`, 0 before the script wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_bytes: Option<u64>,
 }
 
 impl Response {
@@ -123,6 +128,8 @@ pub trait Guest: Send + Sync {
     /// Waits up to `wait` for the script; its exit code once it has exited.
     fn wait(&self, wait: Duration) -> Result<Option<i64>, String>;
     fn logs(&self) -> Result<Option<Vec<u8>>, String>;
+    /// The size of the runner's output so far.
+    fn log_bytes(&self) -> u64;
 }
 
 /// Answers one connection: reads one request line, acts, writes one answer line (and the logs' bytes).
@@ -166,6 +173,10 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
                 }
             }
             Err(error) => Response::failed(error),
+        },
+        Ok(Request::Status) => Response {
+            log_bytes: Some(guest.log_bytes()),
+            ..Response::done()
         },
     };
     let mut text = serde_json::to_string(&answer).map_err(io::Error::other)?;
@@ -323,6 +334,9 @@ mod tests {
         fn logs(&self) -> Result<Option<Vec<u8>>, String> {
             Ok(Some(b"packed\nlogs".to_vec()))
         }
+        fn log_bytes(&self) -> u64 {
+            7
+        }
     }
 
     fn identity() -> Identity {
@@ -353,6 +367,8 @@ mod tests {
         let (logs, bytes) = round(&guest, &Request::Logs);
         assert_eq!(logs.size, Some(11));
         assert_eq!(bytes.as_deref(), Some(&b"packed\nlogs"[..]));
+        let (status, _) = round(&guest, &Request::Status);
+        assert_eq!(status.log_bytes, Some(7));
         let (wait, _) = round(&guest, &Request::Wait { ms: 1 });
         assert_eq!(wait.exit, Some(0));
         let (done, _) = round(&guest, &Request::Identity(identity()));

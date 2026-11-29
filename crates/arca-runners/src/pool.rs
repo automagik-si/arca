@@ -25,6 +25,9 @@ use crate::time::{now_ms, parse_rfc3339};
 
 /// How long a machine may take from its create until its agent answers.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(300);
+/// The first pause between two readiness reads of a booting machine; it doubles up to [`READY_POLL_MAX`].
+pub const READY_POLL_FIRST: Duration = Duration::from_millis(20);
+pub const READY_POLL_MAX: Duration = Duration::from_millis(500);
 /// How long a runner may go on after GitHub said its job finished before its machine is ended: a runner exits on its
 /// own once its one job is done, so one still running is stuck. A runner whose job is still running is never ended.
 pub const COMPLETED_GRACE: Duration = Duration::from_secs(600);
@@ -714,57 +717,66 @@ impl<A: Access, L: Launcher> Pool<A, L> {
             memory_mib: config.memory,
             disk_gib: config.disk_gib,
         };
-        let launcher = Arc::clone(&self.launcher);
-        blocking(move || launcher.create(&spec))
-            .await
-            .map_err(|error| format!("the machine could not be made: {error}"))?;
-        let started = std::time::Instant::now();
-        loop {
-            if cancel.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            let launcher = Arc::clone(&self.launcher);
-            let probed = name.to_string();
-            if blocking(move || launcher.ready(&probed))
-                .await
-                .map_err(|error| format!("the machine could not be read: {error}"))?
-            {
-                break;
-            }
-            if started.elapsed() > self.timing.ready {
-                return Err("the machine did not boot in time".to_string());
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
         let scale_set_id = self.lock().classes[class]
             .scale_set_id
             .ok_or("the class has no scale set yet")?;
-        let minted = self
-            .client
-            .access()
-            .mint(MintRequest {
-                binding: self.config.binding.clone(),
-                scale_set_id,
-                runner_name: name.to_string(),
-                labels: config.labels.clone(),
-                work_folder: self.config.work_folder.clone(),
-                caller: format!("runner-pool:{}", self.config.name),
-            })
-            .await
-            .map_err(|error| {
-                if let Some(reason) = error.signin() {
-                    self.signin.failing_until_minted(&self.config.name, reason);
+        // The machine boots (or is restored) while the signer mints its runner configuration: neither waits for the
+        // other. A machine that is ready in a second would otherwise wait for GitHub's round trip after it.
+        let boot = async {
+            let launcher = Arc::clone(&self.launcher);
+            blocking(move || launcher.create(&spec))
+                .await
+                .map_err(|error| format!("the machine could not be made: {error}"))?;
+            let started = std::time::Instant::now();
+            // The first reads come quickly, for a machine that is ready at once; then every half second at most.
+            let mut pause = READY_POLL_FIRST;
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return Ok(false);
                 }
-                format!("no runner configuration: {error}")
-            })?;
-        self.signin.minted(&self.config.name);
-        {
+                let launcher = Arc::clone(&self.launcher);
+                let probed = name.to_string();
+                if blocking(move || launcher.ready(&probed))
+                    .await
+                    .map_err(|error| format!("the machine could not be read: {error}"))?
+                {
+                    return Ok(true);
+                }
+                if started.elapsed() > self.timing.ready {
+                    return Err("the machine did not boot in time".to_string());
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(READY_POLL_MAX);
+            }
+        };
+        let mint = self.client.access().mint(MintRequest {
+            binding: self.config.binding.clone(),
+            scale_set_id,
+            runner_name: name.to_string(),
+            labels: config.labels.clone(),
+            work_folder: self.config.work_folder.clone(),
+            caller: format!("runner-pool:{}", self.config.name),
+        });
+        let (booted, minted) = tokio::join!(boot, mint);
+        let minted = minted.map_err(|error| {
+            if let Some(reason) = error.signin() {
+                self.signin.failing_until_minted(&self.config.name, reason);
+            }
+            format!("no runner configuration: {error}")
+        });
+        // A runner minted for a machine that then failed or was ended is on GitHub: its id is kept, so it is removed.
+        if let Ok(minted) = &minted {
+            self.signin.minted(&self.config.name);
             let mut state = self.lock();
             if let Some(machine) = state.machines.get_mut(name) {
                 machine.mint_id = Some(minted.mint_id);
                 machine.runner_id = Some(minted.runner_id);
             }
         }
+        if !booted? {
+            return Ok(None);
+        }
+        let minted = minted?;
         let launcher = Arc::clone(&self.launcher);
         let target = name.to_string();
         let start = RunnerStart {

@@ -40,6 +40,8 @@ use helper::{
 pub const MACHINE_ENDED: i64 = -1;
 /// How long a class's first boot may take until the agent says Docker is up.
 pub const BOOT_WAIT: Duration = Duration::from_secs(300);
+/// How long a class's full snapshot may take to write: the class's whole memory goes to disk.
+pub const SNAPSHOT_WAIT: Duration = Duration::from_secs(900);
 /// How long `ready` waits for the agent of a restored machine before it answers "not yet".
 pub const READY_WAIT: Duration = Duration::from_secs(2);
 /// The kernel's command line at the class's boot: the root file system on the one virtio disk, systemd as init.
@@ -257,9 +259,14 @@ impl FirecrackerLauncher {
                 std::thread::sleep(Duration::from_millis(100));
             }
             api::call(&socket, "PATCH", "/vm", Some(&json!({ "state": "Paused" })))?;
-            put(
+            api::call_waiting(
+                &socket,
+                "PUT",
                 "/snapshot/create",
-                json!({ "snapshot_type": "Full", "snapshot_path": SNAPSHOT_STATE, "mem_file_path": SNAPSHOT_MEMORY }),
+                Some(
+                    &json!({ "snapshot_type": "Full", "snapshot_path": SNAPSHOT_STATE, "mem_file_path": SNAPSHOT_MEMORY }),
+                ),
+                SNAPSHOT_WAIT,
             )?;
             self.helper
                 .run(&Command::Keep {
@@ -288,6 +295,13 @@ impl FirecrackerLauncher {
         timeout: Duration,
     ) -> Result<(arca_fc_agent::Response, Option<Vec<u8>>), LaunchError> {
         api::agent(&job.root.join(VSOCK_SOCKET), request, timeout)
+    }
+
+    /// The vsock socket of a machine of this launcher: the guest agent answers there.
+    pub fn agent_socket(&self, name: &str) -> Option<PathBuf> {
+        locked(&self.jobs)
+            .get(name)
+            .map(|job| job.root.join(VSOCK_SOCKET))
     }
 
     fn alive(&self, job: &Job) -> bool {

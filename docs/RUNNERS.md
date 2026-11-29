@@ -188,8 +188,10 @@ Records and logs go to `<stateDir>/runners/<pool>/`.
    image builds its variables that way anyway and is sent no such key. A kept machine moved between hosts needs a
    runner project that is not restricted, or one with `restricted.virtual-machines.lowlevel=allow`: a restricted
    project drops the key.
-2. **Boot and wait for the Incus agent.** The launcher never uses a network path into the VM.
-3. **Hand over.** The controller asks the signer for one JIT configuration (`workFolder` `/home/runner/work`) and the
+2. **Boot and wait for the Incus agent.** The launcher never uses a network path into the VM. The controller reads
+   the machine's readiness 20 ms after its create, then waits twice as long each time, up to half a second.
+3. **Hand over.** The controller asks the signer for one JIT configuration (`workFolder` `/home/runner/work`) while
+   the machine boots, so neither waits for the other, and the
    launcher writes it into the VM through the agent's file API, on `/run` (memory), mode 0600, owned by root (`arca-job`
    reads it as root). It is never in the instance's config, on a command line or in a log.
 4. **Run.** The launcher starts `arca-job` (a short script this repository ships and the launcher writes into the VM)
@@ -416,26 +418,35 @@ line (`{"ok": true, ...}` or `{"ok": false, "error": ...}`):
 | `{"op":"start","script","jit","runnerDir","workFolder"}` | the runner's script is started |
 | `{"op":"wait","ms"}` | `exit`: the script's exit code, or `null` while it runs (waits up to `ms`) |
 | `{"op":"logs"}` | `size`, then that many raw bytes: `logs.tar.gz`, or `size: null` when there is none |
+| `{"op":"status"}` | `logBytes`: how much the runner has written to `runner.log` so far |
 
 The agent holds no credential: the runner configuration passes through it to `/run` once. The vsock socket lives in
 the jail, which only root reads.
 
 **The root helper** (`arca-fc-helper`) is the one program that needs root, and it does only this. Its settings are in
 a root-owned file (`/etc/arca/firecracker.json`: the Firecracker and jailer binaries, the jail folder, the snapshot
-store, the image folder, the jail's user and group), never on its command line. Every argument is checked against its
+store on the same file system, the image folder, the first jail user `uidBase` and the jails' group `gid`), never on
+its command line; a settings file another user may write is refused. Every argument is checked against its
 shape (a machine name that starts with the pool's name, a tap name of the pool, a `/30` inside the pool's subnet, a
-key of 16 hex digits, a file name with no `/`) and anything else is refused before any action:
+key of 16 hex digits, a file name with no `/`, a subnet inside the private ranges, a slot the subnet holds) and
+anything else is refused before any action:
 
 | Command | What it does as root |
 |---|---|
 | `net-up <pool> <subnet>` | the pool's nftables table (above) and IPv4 forwarding |
 | `net-down <pool>` | deletes the pool's table |
-| `jail-boot <pool> <name> <key> <kernel> <rootfs> <tap> <cidr> <cpus> <mib>` | a jail with the kernel, a copy of the root file and the tap, Firecracker started in it; for a class's snapshot |
-| `jail-restore <pool> <name> <key> <tap> <cidr> <cpus> <mib>` | a jail with a copy-on-write copy of the class's frozen root, the snapshot's files linked and the tap, Firecracker started in it |
+| `key <pool> <kernel> <rootfs> <cpus> <mib>` | the class's snapshot key, and whether the store has it |
+| `jail-boot <pool> <name> <key> <kernel> <rootfs> <subnet> <slot>` | a jail with the kernel, a copy of the root file and the slot's tap, Firecracker started in it; for a class's snapshot |
+| `jail-restore <pool> <name> <key> <subnet> <slot>` | a jail with a copy-on-write copy of the class's frozen root, the snapshot's files linked and the slot's tap, Firecracker started in it |
 | `keep <pool> <name> <key>` | moves a snapshot jail's root file and snapshot files into the store as the class's snapshot |
-| `forget <pool> <key>` | deletes a class's old snapshot |
+| `prune <pool> <key>...` | deletes the pool's snapshots whose key is not listed |
 | `end <pool> <name>` | kills the jail's cgroup, deletes its tap, its jail and the job's disk |
 | `list <pool>` | the pool's jails |
+
+A slot is the job machine's `/30` in the pool's subnet: its tap's name and both addresses follow from it, and its jail's
+user is `uidBase + slot`, so no two job machines share a user. The helper is a crate of its own
+([`crates/arca-fc-helper`](../crates/arca-fc-helper)), four dependencies, built static. Keep the jail folder's path
+short: a jail's sockets live in it and a Unix socket's path is at most 107 bytes.
 
 The launcher itself reads only the jail's two sockets (Firecracker's API and the vsock), which belong to the jail's
 user.
