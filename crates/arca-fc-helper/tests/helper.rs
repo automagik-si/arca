@@ -624,3 +624,46 @@ fn pools_names_every_pool_a_jail_is_marked_with() {
         "pools takes no argument"
     );
 }
+
+#[test]
+fn an_inventory_that_cannot_be_read_whole_is_an_error_never_a_shorter_list() {
+    let lab = Lab::new();
+    // First use: no jail was ever made, so there is no jailer's folder yet.
+    fs::remove_dir_all(lab.dir.join("jails/firecracker")).expect("no jailer's folder");
+    for args in [vec!["list", "acme"], vec!["pools"]] {
+        let output = lab.helper(&args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(text(&output), "[]", "{args:?}: nothing to list");
+    }
+    let jail = lab.jail("acme-0-1", "acme", &[]);
+    lab.jail("old-0-1", "old", &[]);
+    let exec = lab.dir.join("jails/firecracker");
+    fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).expect("made again");
+    let mark = jail.join("arca-pool");
+    fs::set_permissions(&mark, fs::Permissions::from_mode(0o000)).expect("close the mark");
+    // Root reads any mode: a mark it cannot read is an I/O error, which this stands in for.
+    if fs::read(&mark).is_err() {
+        for args in [vec!["list", "acme"], vec!["list", "old"], vec!["pools"]] {
+            let output = lab.helper(&args);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("acme-0-1"),
+                "{args:?} names what it could not read: {output:?}"
+            );
+        }
+    }
+    fs::set_permissions(&mark, fs::Permissions::from_mode(0o644)).expect("open the mark");
+    fs::set_permissions(&exec, fs::Permissions::from_mode(0o311)).expect("close the folder");
+    if fs::read_dir(&exec).is_err() {
+        for args in [vec!["list", "acme"], vec!["pools"]] {
+            let output = lab.helper(&args);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("jails/firecracker"),
+                "{args:?} names the folder it could not read: {output:?}"
+            );
+        }
+    }
+    fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).expect("open the folder");
+    assert_eq!(text(&lab.helper(&["pools"])), r#"["acme","old"]"#);
+}
