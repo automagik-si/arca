@@ -3641,6 +3641,11 @@ fn a_spot_check_that_differs_fails() {
 /// Plans `web` to node-c, as a Doctor retrying elsewhere would.
 fn plan_to_third(rig: &Rig) -> Value {
     rig.source.link_migration(&rig.third);
+    // A moved source keeps the move's last shared snapshot until a finish; on btrfs Incus keeps it in a folder of its
+    // own, which the size check walks.
+    for snapshot in rig.source.snapshot_names("shop", "web") {
+        rig.files(&format!("containers-snapshots/shop_web/{snapshot}"), 0);
+    }
     rig.call_as(
         Scope::Viewer,
         "instance_move_plan",
