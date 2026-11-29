@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.52.0 (2026-11-29)
+
+- Merge PR 345: janitor refuses a cancel once the running job reads as ended
+
 ## 0.51.0 (2026-11-29)
 
 - Merge PR 344: github_link test client reads the answer when the page closes before the body
