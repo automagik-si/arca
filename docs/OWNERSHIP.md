@@ -838,11 +838,13 @@ netproject apply retry without adopting a foreign object. No other route is admi
 tests: `own_project_and_network_observe_are_scoped`, `own_project_and_network_observe_refuses_foreign_and_other_routes`.
 
 
-**Rule 50.** Serve may execute only the service module's closed command enum, outside the effect journal and unavailable to
-plugins or Provider. It refuses adopted, OCI, foreign, retained, retiring, stopped and UUID-mismatched instances. Identity
+**Rule 50.** Serve may execute only the service module's closed command enum, and the one second type a formula declares
+(Rule 82, which states that type's own limits), outside the effect journal and unavailable to plugins or Provider. For the
+closed enum it refuses adopted, OCI, foreign, retained, retiring, stopped and UUID-mismatched instances. Identity
 comes from the newest live class-B instance effect, and a post-exec UUID check discards output from a changed instance.
 Every step has an in-instance SIGKILL timeout, a client deadline, a 64 KiB recording cap, and a synced private exec audit with
-no argv or output. Client deadlines mark that UUID hung; only key cleanup and daemon stop remain permitted. Recordings are
+no argv or output. Client deadlines mark that UUID hung; only key cleanup, daemon stop and, once the mark has aged (Rule 82), one journal
+read at a time remain permitted. Recordings are
 deleted on every outcome. After acquiring the state lock, startup sweeps at most 256 validated unfinished audit operations,
 newest first, by their exact recording names. A sweep failure does not stop serve.
 
@@ -1070,8 +1072,8 @@ same share as a drive. A restricted project always admits that disk (`checkRestr
 `internal/server/project/permissions.go`). The guest's interface name follows the PCI slot QEMU gives the NIC, which depends on
 the devices of the host's QEMU, and the public images configure `enp5s0` only; with `agent.nic_config` the agent renames the
 interface whose MAC is the device's to the device's `name` when it starts (`osReconfigureNetworkInterfaces` in Incus's
-`cmd/incus-agent/os_linux.go`), whatever its slot. Nothing is changed on a virtual machine after its create, so one made before
-this rule keeps the devices it has.
+`cmd/incus-agent/os_linux.go`), whatever its slot. Arca installs these devices at creation, a CI runner pool's job machines
+included (Rule 77). A VM made before this rule keeps its original devices.
 Source: `vm_config`, `vm_devices`, `vm_body` and `managed_vm_body` in `crates/arca/src/service.rs`; tests
 `every_virtual_machine_carries_the_agent_disk_and_a_nic_name_the_image_configures` and
 `a_vm_is_created_with_its_type_devices_and_limits_and_no_network_is_created_or_read`. The fake admits the drive in a
@@ -1117,8 +1119,7 @@ enter Incus's instance config.
   with one `write_files` entry that writes the object to `/etc/arca/settings.json`, its content base64, so no setting can
   change the YAML around it. Both are recorded in the service's record (`vm.userData`, `vm.vendorData`), because the create
   body is built from the record; a record without them is exactly the one an earlier kernel wrote, and its create is
-  unchanged. Neither may hold a secret, and nothing is changed on a virtual machine after its create (Rule 59), so a changed
-  script or setting applies to a machine created after the change.
+  unchanged. Neither may hold a secret. Editing the template changes the settings and script supplied to future VMs.
 - `createSettings` lists the top-level keys of `settings` that one `service_create` may replace with its own `settings`
   argument. The value in the template is the default and gives the shape. `create_settings` refuses, before any write and
   again when a create is proposed, and names the place down to a list's element (`setting_refusal`): a key that is not
@@ -1133,12 +1134,16 @@ enter Incus's instance config.
   zero of at most six digits, and under a key named `memory` more than the template's `limits.memory`; and a merged
   object over the settings size. The machine's `cloud-init.vendor-data` is built from the merged object; the record
   keeps the replaced values as `vm.settings`, and a record of a create that gave none has no such key and is the record
-  of before. `service_status` answers `settings`, read back from the record's vendor data (`Vm::guest_settings`), so it
-  is what the machine got whatever the template says later; the owner's card has one row for each replaced key with its
+  of before. `service_status` answers `settings`, from the recorded first-boot values and subsequent approved overrides
+  (`Vm::guest_settings`); the owner's card has one row for each replaced key with its
   value in words, and for a list one row for each element (`setting_rows`). The card cuts nothing a proposal carries:
   `ActionKind::prepare` refuses a setting whose row would pass 160 characters (`SETTING_ROW_MAX`), so the owner
   approves exactly what is shown. Settings never hold a
   secret. Tests in `crates/arca/tests/services/create_settings.rs`.
+- An owner-approved `service_update` can change listed `createSettings` in place. The node derives each old and new
+  value from the VM record and the requested changes, binds them to the card, and compares them again under the write
+  gate. It sends JSON to the fixed guest settings path using the same owned-instance file writer as VM secrets, then
+  restarts the running VM before recording the overrides. The service update journal records the named differences.
 - `update` is `{ "pin": "<key>" }`, on a virtual-machine template only: the key of `settings` that holds the version
   its service runs. `validate_vm_template` refuses a key that `settings` does not have, one that `createSettings`
   lists (a create never chooses the version), and a value that is not an image by digest (`image_by_digest`).
@@ -1755,11 +1760,35 @@ and in no other, and only virtual machines whose own config carries `user.arcake
 create sets that key; every later request (a file written into or read from the guest through the Incus agent, the
 one command started through the agent, a forced stop, a delete) reads the instance first and refuses one that is not a
 virtual machine carrying this pool's value. The key is in the kernel's namespace and names no entry, so every other
-writer classes such a machine as foreign and never writes it (Rules 2 and 3). The pool keeps a line per machine in
-`<stateDir>/runners/<pool>/jobs.jsonl`, as a run is a line of the run log. The writer is compiled with `arca-incus`'s
-`write` feature, which `arca-runners` receives through `arca-providers` and never enables itself (Rule 28).
-Source: `RunnerVms` and `RUNNER_KEY` in `crates/arca-incus/src/runner_vm.rs`; test
-`a_job_machine_is_a_marked_vm_of_its_size_and_only_marked_machines_go` in `crates/arca-runners/tests/incus_launcher.rs`;
+writer classes such a machine as foreign and never writes it (Rules 2 and 3). A machine carries Rule 59's three parts,
+as every other virtual machine does: the agent drive `agent` (`{"type":"disk","source":"agent:config"}`, so its agent
+starts on a host whose QEMU has no 9p), the NIC name `enp5s0` on the writer's own `eth0`, and `agent.nic_config` set to
+`true` in its config, so the agent renames the card to the one interface the public images configure whatever PCI slot
+it took. It is created with its root disk, that `eth0` and that drive, stopped, and one whose read-back shows any device
+but those three, an `eth0` other than exactly the card the writer sent (another network, filter or guest name, no name,
+an extra key), or an `agent` device other than exactly that drive, is deleted at once, before it ever starts, and only a
+machine that passes is started. The same writer owns two more objects per pool: the
+network ACL `arca-runner-<pool>` that every job machine's card names, and, when the pool names no bridge, the pool's
+own bridge `arcarun-<hash>` (a managed bridge: NAT, no IPv6, `dns.include_hosts` off). Each is requested in the pool's project (Incus keeps it
+in the project that serves that project's networks), created with `user.arcakernel.runner` set to the pool's name,
+and afterwards read first: the ACL's rules are replaced (one PATCH, the config kept), and either is deleted, only while
+it carries this pool's value; one of that name without it is refused and never written. The kernel deletes the ACL,
+then the bridge, of a pool that is gone from the config through that pool's writer, at its start, and the bridge of
+a configured pool that now names a network. The pool keeps a line per machine
+in `<stateDir>/runners/<pool>/jobs.jsonl`, as a run is a line of the run log. The writer is compiled with
+`arca-incus`'s `write` feature, which `arca-runners` receives through `arca-providers` and never enables itself
+(Rule 28).
+Source: `RunnerVms`, `RUNNER_KEY`, `RUNNER_ACL_PREFIX` and `RUNNER_BRIDGE_PREFIX` in
+`crates/arca-incus/src/runner_vm.rs`; tests `a_job_machine_is_a_marked_vm_of_its_size_and_only_marked_machines_go`,
+`a_machine_with_any_card_but_arcas_is_deleted_and_its_create_fails`,
+`a_machine_with_any_device_but_its_root_disk_and_arcas_card_is_deleted_before_it_starts`,
+`an_acl_of_the_pools_name_without_its_mark_is_left_alone`,
+`a_taken_subnet_moves_the_pools_bridge_and_a_hand_made_bridge_of_its_name_is_left_alone` and
+`a_gone_pools_acl_and_bridge_are_deleted_and_no_other` in `crates/arca-runners/tests/incus_launcher.rs`;
+`a_job_machine_carries_the_agent_drive_whether_made_from_an_image_or_a_kept_machine` and
+`a_job_machine_whose_agent_drive_reads_back_changed_is_deleted_before_it_starts`,
+`a_job_machine_whose_card_reads_back_changed_is_deleted_before_it_starts` and
+`a_machine_made_from_an_image_is_sent_no_firmware_key` in `crates/arca-incus/tests/runner_vm.rs`;
 `crates/arca-runners/Cargo.toml`.
 
 ## Approved image imports
@@ -1806,6 +1835,50 @@ snapshot_with_volumes, restore_with_volumes}` and `service_target` in
 `crates/arca-incus/src/lifecycle.rs`; the fake's `volume_snapshot` and `restore_volume` in `crates/arca-incus/src/fake.rs`;
 tests in `crates/arca-incus/tests/service_snapshots.rs`; by hand on a test node, the ignored tests of
 `crates/arca-incus/tests/service_snapshot_real_incus.rs`.
+
+## A formula's command
+
+**Rule 82.** The second type of service command is a command a template's formula declares (`appUpdate`): its update
+command, one try of its health check, or its version reader. It is made only from a formula that passes its checks for
+the template's kind, and the update command only with a version that passes the version rule, so the version is one
+argument and never the program. Its argument list is checked again where the request is built: 1 to 32 arguments, each 1
+to 567 bytes (a template's 512, less `{version}`, plus the longest version) with no control character, the first an
+absolute path, and a limit of 1 to 7200 seconds. It runs in a `system` container and in an OCI container of the node's
+own service project, and is refused, before any exec request, for an adopted instance, a tenant's instance, a virtual
+machine, another project, a record whose instance is not its own, a missing or changed uuid, a foreign or retained
+owner, a tombstone and a stopped instance. It keeps Rule 50's identity: the same freshly checked uuid before the start
+and the same post-exec uuid check, which discards the output of a changed instance. It is started detached (no
+websocket, no terminal), as root, with no environment added, under the in-instance `/usr/bin/timeout -k 2` with the
+formula's seconds, and waited on through its operation in the node's own project in bounded waits until a client
+deadline 5 seconds past that limit. Its two recordings are read as a stream and the last 64 KiB of each is kept in place
+of Rule 50's cap; a longer output is never an error and is reported as cut. The kept text is masked as a whole output
+is, as a service's log is (every PEM block whole, then per line control bytes, stored secret values, the instance's own
+environment values and credential shapes). A kept tail that the 64 KiB cut begins inside a secret or a key can show part
+of it, until #292 masks a cut tail; no verb runs a command of this type before then. Only a bounded tail is returned:
+the update command's last 60 lines of at most 300 characters, a failed health check's last 5, the version reader's first
+line only when it is a plain version. Both recordings are deleted on every outcome, and the audit is Rule 50's, with no
+argument and no output. Once Arca has passed its checks and tries to send the start request, any outcome that does not
+show the command ended sets the same hung mark Rule 50 sets, since the command may still run: no answer by the client
+deadline, a wait whose connection is refused, reset or cut, a wait answered with an error status (a 404 for the
+operation among them), a malformed or foreign operation, a start request whose connection fails or whose answer is cut
+or is not an operation, or an audit row that cannot be written once the command started. Only an operation Incus reports
+ended is an answer: one that succeeded, or one that failed (a status of 400 to 599 in its metadata), which sets no mark;
+nor does a start request Arca refused before trying to send it, or that Incus answered with an error status. A timeout
+on the owner re-read the start request makes before it is sent marks the instance as the deadline does; that errs toward
+the mark. Rule 50's own commands are still marked only at the deadline. The mark is kept in memory; no command of this
+type runs in a marked instance, nor any closed command but a cleanup. The mark is cleared when Arca sees the instance,
+with the same uuid, stopped, or stopped and started by Incus: a lifecycle stop, a start of a stopped instance or a
+restart, and a stop or restart that `service_update` (the follower's included) or `service_reconfigure` makes. A command
+that began before such a clear sets no mark when it fails after it. A mark also ages: once 5 minutes have passed, or the
+marking command's own limit when that is longer, one journal read of `service_logs` may run, one at a time per instance;
+its answer clears the mark, and any other outcome renews it for 5 minutes. Otherwise it goes only as Rule 50 drops it,
+when the uuid changes. Clearing it makes no stop.
+No rule here limits which program a formula names.
+Source: `FormulaCommand`, `FormulaState`, `FormulaStart`, `UnixIncusWriter::{start_formula_exec, formula_exec_state,
+formula_output}` in `crates/arca-incus/src/exec.rs` and `exchange_tail` in `crates/arca-incus/src/read.rs`;
+`DeclaredCommand` and `ServiceExec::{run_formula, hung, clear_hung_after_stop, clear_hung_seen_stopped}` in
+`crates/arca/src/service_exec.rs`;
+tests in `crates/arca/tests/services/formula_exec.rs`.
 
 ## Out of scope
 

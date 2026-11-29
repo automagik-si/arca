@@ -2772,7 +2772,8 @@
                           "route_add",
                           "route_remove",
                           "instance_import",
-                          "instance_import_undo"
+                          "instance_import_undo",
+                          "github_link"
                         ],
                         "type": "string"
                       },
@@ -2916,7 +2917,8 @@
               "route_add",
               "route_remove",
               "instance_import",
-              "instance_import_undo"
+              "instance_import_undo",
+              "github_link"
             ],
             "type": "string"
           }
@@ -3098,7 +3100,7 @@
                     "type": "string"
                   },
                   "settings": {
-                    "description": "For a virtual-machine template that lists createSettings: the settings this one service gets in place of the template's defaults, by name. Only a listed name is taken, and a value has the type of the template's default; an address is a plain https address. Never a secret: service_status shows them. Fixed at create.",
+                    "description": "For a virtual-machine template that lists createSettings: the settings this one service gets in place of the template's defaults, by name. Only a listed name is taken, and a value has the type of the template's default; an address is a plain https address. Never a secret: service_status shows them. The owner can change listed settings later with service_update.",
                     "type": "object"
                   },
                   "start": {
@@ -3160,7 +3162,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of service_update: Move a running container service made from an image by digest, or a local image pinned by fingerprint, to another one (or, with follow, say whether the node moves an Automagik server by itself): stopped, root rebuilt from the new image (data volume, config, secrets and firewall rules kept), started, checked within timeoutSeconds (120 by default); on any failure the old version is put back. A local image must already be in the project's image store. A service keeping its data on its root is refused unless eraseData. withTemplate also applies what its CURRENT template says, as service_reconfigure would, in the same restart. eraseData and withTemplate need an owner card (action_propose). Example: {\"digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"name\":\"nats\"}",
+                "description": "The args of service_update: Update a service in place. For a VM, propose settings from its template's createSettings. The owner sees the old and new values, then Arca writes the guest file and restarts the running VM. For a container, move to an OCI digest or an existing local image fingerprint, keeping its data volume, config, secrets and firewall rules. The node checks health within timeoutSeconds (default 120) and rolls back on failure. eraseData permits rebuilding a root that holds service data. withTemplate applies the current template in the same restart. settings, eraseData and withTemplate require owner approval. Use follow to change automatic Automagik image updates. Example: {\"digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"name\":\"nats\"}",
                 "examples": [
                   {
                     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
@@ -3169,7 +3171,7 @@
                 ],
                 "properties": {
                   "changes": {
-                    "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). Only with withTemplate: a proposal made with action_propose fills it in; the approved call applies it, in the same restart as the new image, only while it is still the difference. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                    "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). With withTemplate or VM settings, action_propose supplies the changes for owner approval. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
                   },
                   "confirm": {
                     "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
@@ -3197,13 +3199,17 @@
                     "description": "A proposal made with action_propose fills this in when the service's template says something different about no-new-privileges than the service has: the setting the update gives it, so the owner's card says that the service is restarted. A caller has no need to state it; if stated, it must be what the template says now. Give it with the digest the service already runs.",
                     "type": "boolean"
                   },
+                  "settings": {
+                    "description": "For a VM, propose replacements for names in its installed template's createSettings. The card shows each previous and new value. A running VM restarts. A previously used, stopped VM boots briefly for delivery. A new VM receives the settings on first boot.",
+                    "type": "object"
+                  },
                   "tenant": {
                     "description": "Optional. The tenant to act in: the verb then sees and changes only that tenant's project. Left out, it acts in the token's bound tenant, or in the node's own project when the token has no tenant binding. A node without kernel.tenants has no tenants.",
                     "pattern": "^[a-z2-7]{8}$",
                     "type": "string"
                   },
                   "timeoutSeconds": {
-                    "description": "How many seconds the service's first port has to answer TCP after the start, 1 to 900. 120 when absent.",
+                    "description": "How many seconds the service's health check has after the start, 1 to 900. 120 when absent.",
                     "maximum": 900,
                     "minimum": 1,
                     "type": "integer"
@@ -3898,7 +3904,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of instance_restart: Restart a running Incus instance that Arca owns or has adopted, gracefully, once the owner has approved it as an action proposal. Inside a tenant it needs no approval, from a token whose tool allowlist names it. A stopped instance is started instead, and the answer says so. An instance that is not Arca's is refused. Example: {\"instance\":\"web\",\"project\":\"arcak-svc\"}",
+                "description": "The args of instance_restart: Restart a running Incus instance that Arca owns or has adopted, gracefully, once the owner has approved it as an action proposal. Inside a tenant it needs no approval, from a token whose tool allowlist names it. A stopped instance is started instead, and the answer says so. A restart that fails and leaves the instance stopped is followed by one plain start, and the answer says that too. An instance that is not Arca's is refused. Example: {\"instance\":\"web\",\"project\":\"arcak-svc\"}",
                 "examples": [
                   {
                     "instance": "web",
@@ -4616,6 +4622,110 @@
                 ],
                 "title": "instance_import_undo",
                 "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The args of github_link: The steps of a GitHub App connection that a linked node's approval host relays from its GitHub page. begin and disconnect run only from a github_link proposal approved on this node: the owner's passkey, checked against the owner keys it trusts, or this node's other owner approvals. created (this node converts GitHub's code and keeps the App's key alone) and installed take only the flow that approved begin made, once, within the hour. refresh brings an installation of its App up to date from GitHub; claim, flow and bindings only read. Only for operators and a token whose tool list names it. Example: {\"labelSets\":[[\"self-hosted\",\"linux\"]],\"org\":\"acme\",\"origin\":\"https://page.example.com\",\"purpose\":\"runners\",\"step\":\"begin\"}",
+                "examples": [
+                  {
+                    "labelSets": [
+                      [
+                        "self-hosted",
+                        "linux"
+                      ]
+                    ],
+                    "org": "acme",
+                    "origin": "https://page.example.com",
+                    "purpose": "runners",
+                    "step": "begin"
+                  }
+                ],
+                "properties": {
+                  "binding": {
+                    "description": "A GitHub connection's id, as `github_bindings` lists it.",
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "code": {
+                    "description": "created: GitHub's one-hour code from the page's return. Never logged or shown.",
+                    "maxLength": 200,
+                    "type": "string"
+                  },
+                  "confirm": {
+                    "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
+                    "type": "boolean"
+                  },
+                  "installationId": {
+                    "description": "installed, refresh and claim: the installation GitHub's return named.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "labelSets": {
+                    "description": "begin: the runners' label sets, each as the person chose it, checked as the page's own form checks them.",
+                    "items": {
+                      "items": {
+                        "maxLength": 1000,
+                        "type": "string"
+                      },
+                      "maxItems": 100,
+                      "type": "array"
+                    },
+                    "maxItems": 100,
+                    "type": "array"
+                  },
+                  "org": {
+                    "description": "begin: the organisation's login, checked as the page's own form checks it. created and installed: the same organisation.",
+                    "maxLength": 1000,
+                    "type": "string"
+                  },
+                  "origin": {
+                    "description": "The page the owner connects from, which GitHub sends the browser back to: one whose owner passkeys this node trusts for approvals. begin binds it, and the later steps name the same.",
+                    "maxLength": 300,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "plan": {
+                    "description": "created, installed and flow: the id of the approved proposal whose begin made the flow.",
+                    "maxLength": 16,
+                    "minLength": 16,
+                    "pattern": "^act-[0-9a-f]{12}$",
+                    "type": "string"
+                  },
+                  "purpose": {
+                    "description": "begin: runners or repositories, the workspace repositories App. created and installed: the same.",
+                    "enum": [
+                      "runners",
+                      "repositories"
+                    ],
+                    "type": "string"
+                  },
+                  "state": {
+                    "description": "created, installed and flow: the manifest flow's state, as begin answered it.",
+                    "maxLength": 100,
+                    "type": "string"
+                  },
+                  "step": {
+                    "description": "begin and disconnect (from an approved proposal only), created and installed (the flow an approved begin made), refresh (an installation of an App this node holds, read again from GitHub), claim (whether one of this node's Apps holds an installation, writing nothing), flow and bindings (reads).",
+                    "enum": [
+                      "begin",
+                      "created",
+                      "installed",
+                      "refresh",
+                      "claim",
+                      "flow",
+                      "bindings",
+                      "disconnect"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "step",
+                  "origin"
+                ],
+                "title": "github_link",
+                "type": "object"
               }
             ],
             "description": "The action's own arguments: those of the anyOf branch whose title is the action.",
@@ -4675,7 +4785,8 @@
                 "route_add",
                 "route_remove",
                 "instance_import",
-                "instance_import_undo"
+                "instance_import_undo",
+                "github_link"
               ],
               "type": "string"
             },
@@ -5184,7 +5295,8 @@
                 "route_add",
                 "route_remove",
                 "instance_import",
-                "instance_import_undo"
+                "instance_import_undo",
+                "github_link"
               ],
               "type": "string"
             },
@@ -6430,7 +6542,7 @@
           "name": "settings",
           "required": false,
           "schema": {
-            "description": "For a virtual-machine template that lists createSettings: the settings this one service gets in place of the template's defaults, by name. Only a listed name is taken, and a value has the type of the template's default; an address is a plain https address. Never a secret: service_status shows them. Fixed at create.",
+            "description": "For a virtual-machine template that lists createSettings: the settings this one service gets in place of the template's defaults, by name. Only a listed name is taken, and a value has the type of the template's default; an address is a plain https address. Never a secret: service_status shows them. The owner can change listed settings later with service_update.",
             "type": "object"
           }
         },
@@ -6721,6 +6833,10 @@
                 "up",
                 "down"
               ],
+              "type": "string"
+            },
+            "stateProblem": {
+              "description": "Present when the create could not read the live state of some instances its address or MAC check is about, in the time it gives those reads: which ones, and why. The create went on and counted their records, leases and devices, so only an address or a MAC that one of their guests set by itself could be missed.",
               "type": "string"
             },
             "stoppedBecause": {
@@ -7745,7 +7861,7 @@
           "type": "object"
         }
       },
-      "summary": "One service, named by its name: its address, its ports, its links and its state, its recorded I/O limits when set, and for a virtual machine the settings it was created with. Never a secret. Use service_list first when the name is not known.",
+      "summary": "One service, named by its name: its address, its ports, its links and its state, its recorded I/O limits when set, and for a virtual machine its current settings. Never a secret. Use service_list first when the name is not known.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": true,
@@ -7801,6 +7917,11 @@
         "schema": {
           "additionalProperties": false,
           "properties": {
+            "journalNotRead": {
+              "description": "Present when source is console: why the journal was not read, in plain words. For an instance marked hung after a command that did not answer, it says that a stop and a start, or a restart, clears the mark.",
+              "maxLength": 400,
+              "type": "string"
+            },
             "lines": {
               "items": {
                 "maxLength": 2000,
@@ -7812,6 +7933,14 @@
             "note": {
               "description": "Present when the lines are not the service's journal: on a node that only looks they are the instance's console log, since the journal is read by running a command inside the instance.",
               "maxLength": 300,
+              "type": "string"
+            },
+            "source": {
+              "description": "Where the lines came from: journal (read inside the instance) or console (the instance's console log). A node of an earlier release leaves it out.",
+              "enum": [
+                "journal",
+                "console"
+              ],
               "type": "string"
             }
           },
@@ -7939,7 +8068,7 @@
           "name": "approval",
           "required": false,
           "schema": {
-            "description": "Only with eraseData or withTemplate: the one-shot grant of the approved action proposal. The owner approves the proposal, which says in words that the update erases the service's data, or shows every setting its template changes; this verb is not called with an approval of its own.",
+            "description": "Only with settings, eraseData or withTemplate: the one-shot grant of the approved action proposal. The owner approves the proposal, which says in words that the update erases the service's data, or shows every setting its template changes; this verb is not called with an approval of its own.",
             "maxLength": 16384,
             "minLength": 1,
             "type": "string"
@@ -7950,7 +8079,7 @@
           "required": false,
           "schema": {
             "additionalProperties": false,
-            "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). Only with withTemplate: a proposal made with action_propose fills it in; the approved call applies it, in the same restart as the new image, only while it is still the difference.",
+            "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). With withTemplate or VM settings, action_propose supplies the changes for owner approval.",
             "properties": {
               "entrypoint": {
                 "type": "object"
@@ -7978,6 +8107,10 @@
                   "type": "object"
                 },
                 "type": "array"
+              },
+              "settings": {
+                "description": "The requested VM settings that differ, by name, with new and (when previously set) old values.",
+                "type": "object"
               }
             },
             "type": "object"
@@ -8025,6 +8158,14 @@
           }
         },
         {
+          "name": "settings",
+          "required": false,
+          "schema": {
+            "description": "For a VM, propose replacements for names in its installed template's createSettings. The card shows each previous and new value. A running VM restarts. A previously used, stopped VM boots briefly for delivery. A new VM receives the settings on first boot.",
+            "type": "object"
+          }
+        },
+        {
           "name": "tenant",
           "required": false,
           "schema": {
@@ -8037,7 +8178,7 @@
           "name": "timeoutSeconds",
           "required": false,
           "schema": {
-            "description": "How many seconds the service's first port has to answer TCP after the start, 1 to 900. 120 when absent.",
+            "description": "How many seconds the service's health check has after the start, 1 to 900. 120 when absent.",
             "maximum": 900,
             "minimum": 1,
             "type": "integer"
@@ -8058,7 +8199,7 @@
           "additionalProperties": false,
           "properties": {
             "changes": {
-              "description": "Present with withTemplate: the template's difference that was applied with the new image, as the owner's card showed it. No secret value is in it.",
+              "description": "Present with VM settings or withTemplate: the changes applied, as the owner's card showed them. No secret value is in it.",
               "type": "object"
             },
             "digest": {
@@ -8097,7 +8238,7 @@
               "type": "object"
             },
             "restarted": {
-              "description": "Present with noNewPrivileges: whether the service was restarted for it (true when it was running).",
+              "description": "Present with settings or noNewPrivileges: whether the service was restarted for it (true when it was running).",
               "type": "boolean"
             },
             "run": {
@@ -8125,7 +8266,7 @@
               ]
             },
             "updated": {
-              "description": "False when the service already ran this digest and nothing was changed. True when the image moved, or when only the no-new-privileges setting changed to match the template.",
+              "description": "Whether this call changed the image, VM settings or no-new-privileges setting.",
               "type": "boolean"
             }
           },
@@ -8137,7 +8278,7 @@
           "type": "object"
         }
       },
-      "summary": "Move a running container service made from an image by digest, or a local image pinned by fingerprint, to another one (or, with follow, say whether the node moves an Automagik server by itself): stopped, root rebuilt from the new image (data volume, config, secrets and firewall rules kept), started, checked within timeoutSeconds (120 by default); on any failure the old version is put back. A local image must already be in the project's image store. A service keeping its data on its root is refused unless eraseData. withTemplate also applies what its CURRENT template says, as service_reconfigure would, in the same restart. eraseData and withTemplate need an owner card (action_propose).",
+      "summary": "Update a service in place. For a VM, propose settings from its template's createSettings. The owner sees the old and new values, then Arca writes the guest file and restarts the running VM. For a container, move to an OCI digest or an existing local image fingerprint, keeping its data volume, config, secrets and firewall rules. The node checks health within timeoutSeconds (default 120) and rolls back on failure. eraseData permits rebuilding a root that holds service data. withTemplate applies the current template in the same restart. settings, eraseData and withTemplate require owner approval. Use follow to change automatic Automagik image updates.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -12196,7 +12337,7 @@
           "type": "object"
         }
       },
-      "summary": "Restart a running Incus instance that Arca owns or has adopted, gracefully, once the owner has approved it as an action proposal. Inside a tenant it needs no approval, from a token whose tool allowlist names it. A stopped instance is started instead, and the answer says so. An instance that is not Arca's is refused.",
+      "summary": "Restart a running Incus instance that Arca owns or has adopted, gracefully, once the owner has approved it as an action proposal. Inside a tenant it needs no approval, from a token whose tool allowlist names it. A stopped instance is started instead, and the answer says so. A restart that fails and leaves the instance stopped is followed by one plain start, and the answer says that too. An instance that is not Arca's is refused.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -12319,6 +12460,10 @@
             "instances": {
               "minimum": 0,
               "type": "integer"
+            },
+            "stateProblem": {
+              "description": "Present when the create could not read the live state of some instances its address or MAC check is about, in the time it gives those reads: which ones, and why. The create went on and counted their records, leases and devices, so only an address or a MAC that one of their guests set by itself could be missed.",
+              "type": "string"
             },
             "use": {
               "properties": {
@@ -13593,6 +13738,10 @@
               },
               "type": "array"
             },
+            "stateProblem": {
+              "description": "Present when the create could not read the live state of some instances its address or MAC check is about, in the time it gives those reads: which ones, and why. The create went on and counted their records, leases and devices, so only an address or a MAC that one of their guests set by itself could be missed.",
+              "type": "string"
+            },
             "triggers": {
               "type": "array"
             }
@@ -13853,6 +14002,10 @@
                       "type": "object"
                     },
                     "type": "array"
+                  },
+                  "stateProblem": {
+                    "description": "Present when the create could not read the live state of some instances its address or MAC check is about, in the time it gives those reads: which ones, and why. The create went on and counted their records, leases and devices, so only an address or a MAC that one of their guests set by itself could be missed.",
+                    "type": "string"
                   },
                   "triggers": {
                     "type": "array"
@@ -15927,6 +16080,19 @@
                   },
                   "runnerGroup": {
                     "properties": {
+                      "access": {
+                        "enum": [
+                          "all-private",
+                          "selected",
+                          "unknown",
+                          "none",
+                          "unchecked"
+                        ],
+                        "type": "string"
+                      },
+                      "accessWords": {
+                        "type": "string"
+                      },
                       "createdByArca": {
                         "type": "boolean"
                       },
@@ -15936,6 +16102,12 @@
                       },
                       "name": {
                         "type": "string"
+                      },
+                      "repositories": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
                       },
                       "warning": {
                         "type": "string"
@@ -15982,6 +16154,13 @@
                       "revoked"
                     ],
                     "type": "string"
+                  },
+                  "syncError": {
+                    "type": "string"
+                  },
+                  "syncRetryAt": {
+                    "minimum": 0,
+                    "type": "integer"
                   },
                   "updatedAt": {
                     "minimum": 0,
@@ -16117,7 +16296,7 @@
           "type": "object"
         }
       },
-      "summary": "The GitHub organisations connected to this node: each one's id, mode (oauth, app or push), organisation, status, runner group, label sets and registered runners, and the device flows of the last day. Never a key, a grant, a token or a runner's credential.",
+      "summary": "The GitHub organisations connected to this node: each one's id, mode (oauth, app or push), organisation, status, runner group (with what it is open to: `access` all-private, every private and internal repository of the organisation; selected, the installation's repositories; unknown, a group Arca did not make; none, no repository, which the next sync opens; unchecked, the last sync failed, `syncError` says why; and `accessWords`, the same in words), label sets and registered runners, and the device flows of the last day. Never a key, a grant, a token or a runner's credential.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": true,
@@ -16518,6 +16697,19 @@
             },
             "runnerGroup": {
               "properties": {
+                "access": {
+                  "enum": [
+                    "all-private",
+                    "selected",
+                    "unknown",
+                    "none",
+                    "unchecked"
+                  ],
+                  "type": "string"
+                },
+                "accessWords": {
+                  "type": "string"
+                },
                 "createdByArca": {
                   "type": "boolean"
                 },
@@ -16527,6 +16719,12 @@
                 },
                 "name": {
                   "type": "string"
+                },
+                "repositories": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
                 },
                 "warning": {
                   "type": "string"
@@ -16574,6 +16772,13 @@
               ],
               "type": "string"
             },
+            "syncError": {
+              "type": "string"
+            },
+            "syncRetryAt": {
+              "minimum": 0,
+              "type": "integer"
+            },
             "updatedAt": {
               "minimum": 0,
               "type": "integer"
@@ -16600,6 +16805,399 @@
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
       "x-arca-scope": "operator",
+      "x-arca-writes": true
+    },
+    {
+      "name": "github_link",
+      "params": [
+        {
+          "name": "origin",
+          "required": true,
+          "schema": {
+            "description": "The page the owner connects from, which GitHub sends the browser back to: one whose owner passkeys this node trusts for approvals. begin binds it, and the later steps name the same.",
+            "maxLength": 300,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        {
+          "name": "step",
+          "required": true,
+          "schema": {
+            "description": "begin and disconnect (from an approved proposal only), created and installed (the flow an approved begin made), refresh (an installation of an App this node holds, read again from GitHub), claim (whether one of this node's Apps holds an installation, writing nothing), flow and bindings (reads).",
+            "enum": [
+              "begin",
+              "created",
+              "installed",
+              "refresh",
+              "claim",
+              "flow",
+              "bindings",
+              "disconnect"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "approval",
+          "required": false,
+          "schema": {
+            "description": "The one-shot execution grant an approved action proposal arms. A direct call carries none that works.",
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        {
+          "name": "binding",
+          "required": false,
+          "schema": {
+            "description": "A GitHub connection's id, as `github_bindings` lists it.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        {
+          "name": "code",
+          "required": false,
+          "schema": {
+            "description": "created: GitHub's one-hour code from the page's return. Never logged or shown.",
+            "maxLength": 200,
+            "type": "string"
+          }
+        },
+        {
+          "name": "confirm",
+          "required": false,
+          "schema": {
+            "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "installationId",
+          "required": false,
+          "schema": {
+            "description": "installed, refresh and claim: the installation GitHub's return named.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "labelSets",
+          "required": false,
+          "schema": {
+            "description": "begin: the runners' label sets, each as the person chose it, checked as the page's own form checks them.",
+            "items": {
+              "items": {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              "maxItems": 100,
+              "type": "array"
+            },
+            "maxItems": 100,
+            "type": "array"
+          }
+        },
+        {
+          "name": "org",
+          "required": false,
+          "schema": {
+            "description": "begin: the organisation's login, checked as the page's own form checks it. created and installed: the same organisation.",
+            "maxLength": 1000,
+            "type": "string"
+          }
+        },
+        {
+          "name": "plan",
+          "required": false,
+          "schema": {
+            "description": "created, installed and flow: the id of the approved proposal whose begin made the flow.",
+            "maxLength": 16,
+            "minLength": 16,
+            "pattern": "^act-[0-9a-f]{12}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "purpose",
+          "required": false,
+          "schema": {
+            "description": "begin: runners or repositories, the workspace repositories App. created and installed: the same.",
+            "enum": [
+              "runners",
+              "repositories"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "state",
+          "required": false,
+          "schema": {
+            "description": "created, installed and flow: the manifest flow's state, as begin answered it.",
+            "maxLength": 100,
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "account": {
+              "type": "string"
+            },
+            "actionUrl": {
+              "type": "string"
+            },
+            "app": {
+              "properties": {
+                "id": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "settingsUrl": {
+                  "type": "string"
+                },
+                "slug": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "appName": {
+              "type": "string"
+            },
+            "binding": {
+              "type": "string"
+            },
+            "bindings": {
+              "items": {
+                "properties": {
+                  "account": {
+                    "type": "string"
+                  },
+                  "app": {
+                    "properties": {
+                      "clientId": {
+                        "type": "string"
+                      },
+                      "htmlUrl": {
+                        "type": "string"
+                      },
+                      "id": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "ownerId": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "slug": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "slug",
+                      "clientId",
+                      "htmlUrl",
+                      "ownerId"
+                    ],
+                    "type": "object"
+                  },
+                  "createdAt": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "createdBy": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "installation": {
+                    "properties": {
+                      "id": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "repositories": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "repositorySelection": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "repositorySelection",
+                      "repositories"
+                    ],
+                    "type": "object"
+                  },
+                  "labelSets": {
+                    "items": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "type": "array"
+                  },
+                  "mode": {
+                    "enum": [
+                      "oauth",
+                      "app",
+                      "push"
+                    ],
+                    "type": "string"
+                  },
+                  "runnerGroup": {
+                    "properties": {
+                      "access": {
+                        "enum": [
+                          "all-private",
+                          "selected",
+                          "unknown",
+                          "none",
+                          "unchecked"
+                        ],
+                        "type": "string"
+                      },
+                      "accessWords": {
+                        "type": "string"
+                      },
+                      "createdByArca": {
+                        "type": "boolean"
+                      },
+                      "id": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "repositories": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "warning": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "name",
+                      "createdByArca"
+                    ],
+                    "type": "object"
+                  },
+                  "runners": {
+                    "items": {
+                      "properties": {
+                        "id": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "labels": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "id",
+                        "labels"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "status": {
+                    "enum": [
+                      "awaitingInstall",
+                      "active",
+                      "suspended",
+                      "revoked"
+                    ],
+                    "type": "string"
+                  },
+                  "syncError": {
+                    "type": "string"
+                  },
+                  "syncRetryAt": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "updatedAt": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "why": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "mode",
+                  "account",
+                  "status",
+                  "labelSets",
+                  "createdBy",
+                  "createdAt",
+                  "updatedAt"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "installUrl": {
+              "type": "string"
+            },
+            "installed": {
+              "type": "boolean"
+            },
+            "known": {
+              "type": "boolean"
+            },
+            "manifest": {
+              "type": "string"
+            },
+            "purpose": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "summary": "The steps of a GitHub App connection that a linked node's approval host relays from its GitHub page. begin and disconnect run only from a github_link proposal approved on this node: the owner's passkey, checked against the owner keys it trusts, or this node's other owner approvals. created (this node converts GitHub's code and keeps the App's key alone) and installed take only the flow that approved begin made, once, within the hour. refresh brings an installation of its App up to date from GitHub; claim, flow and bindings only read. Only for operators and a token whose tool list names it.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
       "x-arca-writes": true
     },
     {

@@ -475,7 +475,7 @@ the node's own records and Incus, exactly as on a node that makes changes. What 
   `unknown` and the note `not recorded by this node`; a node that makes changes would have written a record for a
   marked one.
 - `service_logs` reads the instance's console log, and its `note` says so: the journal is read by running a command
-  inside the instance, and a node that only looks runs none. A container's console log holds only what its init system
+  inside the instance, and a node that only looks runs none. Its `source` is `console`, and `journalNotRead` says why. A container's console log holds only what its init system
   wrote to the console, which is often much less than its journal, and may be nearly empty.
 - `omni_status` is refused, with that reason: it answers by running a command inside the service.
 - Every tool that would change an instance, a service, a database, a tenant, storage or a GPU assignment is refused
@@ -1085,10 +1085,11 @@ A new Automagik starts from Automagik's published image, and nothing is built on
 pinned to one of Automagik's releases by its digest: `automagik-server`, a container on the node reachable on its LAN
 address at port 3081, at 3.136.4 (`ghcr.io/automagik-si/automagik-server@sha256:49e997e3…`, one linux/amd64 image,
 about 190 MiB to pull), and `automagik-workspace`, a virtual machine of its own reached through a Cloudflare Tunnel or
-the tailnet, at 3.146.5 (`…@sha256:cc804cb0…`; see "An Automagik workspace in its own virtual machine"). For `automagik-server`, Incus pulls the image from the
+the tailnet, which installs 3.160.2 (`…@sha256:1b8fd166…`; see "An Automagik workspace in its own virtual machine"). For `automagik-server`, Incus pulls the image from the
 registry by that digest at the create. A workspace is created stopped, and Docker inside its machine pulls the image
 by its digest when the keeper first starts the server, after `instance_start`, once the image's GitHub build
-provenance verifies; the machine needs a route to `ghcr.io` then. Omni channels are not in 3.136.4: in Automagik's design the welcome installs Omni, and 3.136.4 has a bug
+provenance verifies. The VM then follows Automagik's stable server lane. It needs a route to `ghcr.io`.
+Omni channels are not in 3.136.4: in Automagik's design the welcome installs Omni, and 3.136.4 has a bug
 that loses the plugin. They come through the welcome once Automagik's fixed release is pinned here. The hand-built
 `automagik` template below stays as it is for what the published image does not give today: the Omni channels plugin
 until then, and being published on the tailnet with `service_publish`, which an OCI service cannot be. Build
@@ -1100,10 +1101,9 @@ upgrade, as any shipped template nobody edited. A service made before keeps runn
 is its own instance, and the upgrade does not touch it. Its `service_status` shows the newer release under `update`
 (`"state": "differs"`, the new digest as `templatePin`). A new `automagik-server` service pulls 3.136.4.
 
-From the release after 0.30.0, an unedited `automagik-workspace` moves to Automagik 3.146.5 the same way, with the
-provenance check before the pull and `accessEmails` as text. A workspace made before keeps its machine, its keeper,
-its image and its list of addresses: a virtual machine is not updated in place. Its `service_status` shows the pin as
-`differs`; `service_remove` and `service_create` give a new one at 3.146.5.
+An installed, unedited `automagik-workspace` template receives the new install pin the same way. Workspaces created
+before this release keep their original keeper, settings and install pin, so they do not follow the server lane.
+Their `service_status` shows `update.state` as `differs` against the new install pin.
 
 Keep a running service on the release it has, unless you move it yourself: Arca does not move one to its template's
 version by itself. A container moves in place with `service_update {name, digest}`: to the digest an OCI template now
@@ -1113,9 +1113,9 @@ template port for the health check, and the service's data on a declared volume 
 replaces the root, so whatever the service keeps there is gone, and a service whose template declares a volume it does
 not have is refused. A service that keeps data on its root, whose image is not pinned, or whose template declares no
 port, is not updatable in place: copy the data out, or create a new service. Keep the old image in the store until the
-update has succeeded, since rollback rebuilds the old root from it. A virtual machine
-has no update path: the way is a `service_remove` and a `service_create`, and the remove deletes the service's data,
-which Arca cannot put back into the new service:
+update has succeeded, since rollback rebuilds the old root from it. Replacing a
+virtual machine with `service_remove` and `service_create` deletes its data. The workspace keeper updates the server
+and gate inside the VM and reuses their existing mounts.
 
 - The server's `/data` is its own volume, `<name>-data`, which `service_remove` deletes with the instance. A snapshot
   of the instance leaves that volume out; it needs its own: `snapshot_create` with `{project: "arcak-svc", volume:
@@ -1201,10 +1201,10 @@ rebuilt: change `noNewPrivileges` in its template (`arca templates install`), th
 the service already runs. When the template and the service differ, that call checks the project as above, saves the
 record, writes `raw.lxc` into the instance and **restarts it if it runs, which interrupts it**. The setting takes effect
 at the next start, so a stopped service has it from then and is not restarted. The image and the data volume are not
-touched and nothing is rebuilt. After the restart the call runs the same health check as a digest update (the service's
-first port must answer, or the instance must stay running) and honours `timeoutSeconds`. If the write is refused, the
-restart fails or the service does not come back healthy, the old setting is put back in the record and in the instance's
-config, the service is restarted again, and the answer says so (`rolled_back` for the health check). The answer says
+touched and nothing is rebuilt. After the restart the call runs the same health check as a digest update and honours
+`timeoutSeconds`. If the write is refused, the restart fails or the service does not come back healthy, the old setting
+is put back in the record and in the instance's config. The service is restarted again, and the answer says so
+(`rolled_back` for the health check). The answer says
 `noNewPrivileges` and `restarted`. A proposal for it (`action_propose`) gets a card of its own: it says it turns
 no-new-privileges on or off, restarts the service, puts the old setting back if the service does not come back healthy,
 and erases nothing; it states no `eraseData`. A call, and a proposal, that also moves the digest are refused while the
@@ -1613,9 +1613,8 @@ others. Arca writes no such rule.
 
 `service_status` and `service_list` show `privatePort: { "address", "port" }`; `service_status` adds `ready`, true when
 the instance carries the device as Arca made it and the host still holds the address, and otherwise false with a
-`problem`. `service_update` leaves the device where it is and checks the service after the update through the private
-address (not the node's loopback, where the proxy does not listen). `service_remove` removes the instance with its
-device and the record, as for any service.
+`problem`. `service_update` leaves the device where it is and checks that port through the private address when it
+is the health check's target. `service_remove` removes the instance with its device and the record, as for any service.
 
 A worked example. Two nodes, joined by a private /24 on a dedicated interface; this node holds `198.51.100.7` on it and
 the other `198.51.100.8`. NATS on this node accepts leafnode connections on 7422, and only the other node dials it.
@@ -1970,12 +1969,13 @@ moves a running container service made from an image by digest (today `automagik
 pinned by fingerprint (a template's `local:<alias>` beside a `digest`, see "A local image may be pinned") to another
 digest, or fingerprint, in one call. It is a destructive verb (it takes the optional `confirm`), needs a `doctor`
 token and asks the owner for nothing, except for `eraseData` (see below); it works inside a tenant as outside one.
-There is no update path for `automagik-workspace` yet: it is a virtual machine, whose Docker pulls its own server
-image, and the verb refuses it. Before changing anything, the update reads the instance's snapshots. If it finds any,
-it names each one and leaves the service alone. Removing them requires a separate plan on the owner's passkey card.
-That plan is not available yet. If Arca cannot read the list, the update does not proceed. The update takes no snapshot
-and returns `snapshot: null` on success. Each step below has a line in `service-updates.jsonl` in the
-state directory (an append-only file of JSON lines: a `begin`, one line per step, an `end`; never a secret):
+For a VM, use the separate `{name, settings, tenant?}` mode described under **Settings for one service**. An
+`automagik-workspace` VM follows the server lane through its own keeper. Before changing a container, the update reads
+the instance's snapshots. If it finds any, it names each one and leaves the service alone. Removing them requires a
+separate plan on the owner's passkey card. That plan is not available yet. If Arca cannot read the list, the update does
+not proceed. The update takes no snapshot and returns `snapshot: null` on success. Each step below has a line in
+`service-updates.jsonl` in the state directory (an append-only file of JSON lines: a `begin`, one line per step, an
+`end`; never a secret):
 
 1. the instance is stopped if it runs;
 2. its root is rebuilt from `<repository>@<digest>`, or, for a local pinned image, from the project's own copy of the
@@ -1987,15 +1987,28 @@ state directory (an append-only file of JSON lines: a `begin`, one line per step
    (`/var/lib/autopg/data`, `/data`, `/app/data`) from 0.23.0; a service made from them up to 0.22.0 keeps its data
    on its root disk and gets no volume by itself;
 3. it is started;
-4. the health check, within `timeoutSeconds` (1 to 900, 120 when absent). The node can reach a service's port only
-   through a proxy, since the firewall opens nothing else to it. A service with a host port (`lan`) is tried
-   through it, on the node's loopback: the connection must stay open. A service whose first port is its droidd port
-   is tried at its address. Any other service must only stay running for 10 seconds;
+4. the health check, within `timeoutSeconds` (1 to 900, 120 when absent). The installed template can name the port
+   and optionally an HTTP path. The answer says which check passed;
 5. the new digest is written into the service's record, so a restart keeps it and `service_status` names it.
 
-Rollback rebuilds the root from the old image. If the old version was running before, Arca starts it and gives it
-30 seconds to answer. A successful rollback returns `rolled_back` with the failing step's words and a note if the
-old version does not answer yet.
+A container template can check TCP or HTTP.
+
+- `"health": { "port": 8080 }` checks that TCP port 8080 accepts a connection.
+- `"health": { "port": 8080, "httpPath": "/ready" }` sends an HTTP GET to that port and requires a 2xx response.
+  The path starts with `/`. The check uses plain HTTP and follows no redirects.
+
+The node tries the matching `lan` or `privatePort` proxy when there is one. Otherwise, it checks the service's
+address directly. At create and on update, a named port reached directly gets an ACL rule for TCP from the node's
+bridge address, like the droidd port. It adds no host listener. An image that starts but never answers the named check
+is rolled back, including any changes to the health rule.
+
+A template that omits `health` keeps the previous check. The node tries the `lan` or private proxy when present,
+or the droidd port when it is the first port. Other services with declared ports must stay running for 10 seconds
+or for `timeoutSeconds`, whichever is shorter. A successful running check says, for example, “kept running for 10 s”.
+
+A failure at any step puts the old version back: the root is rebuilt from the old image, and the old version is started
+if it was running before and given up to 30 seconds, bounded by `timeoutSeconds`, for its own health check. The call is
+refused with code `rolled_back` and the failing step's words (and a note when the old version fails its check).
 When Incus could not fetch the new image, the old root was never taken away: if it cannot fetch the old one either,
 the old version is started as it is, and the refusal says so. If Incus does not finish a rebuild in time, nothing is
 rolled back, so as not to rebuild twice at once: the refusal is `update_unsettled`, and the same update may be asked
@@ -2184,8 +2197,8 @@ run at once.
 
 A service made from the `automagik-server` template follows Automagik's releases by default, so it stays easy to
 update: the node moves it to each newer server image Automagik publishes, with `service_update`, and nobody has to ask.
-(`automagik-workspace` is a virtual machine, which `service_update` does not move, so it does not follow.) Only a
-container of the node's own project made from `ghcr.io/automagik-si/automagik-server` by digest can follow.
+This node-side follower moves containers in the node's own project made from `ghcr.io/automagik-si/automagik-server`
+by digest. The `automagik-workspace` VM checks the lane from inside the guest.
 
 On a timer of its own, every 10 minutes (`follow.intervalSeconds` in the node config, 60 to 86400), the node reads
 Automagik's record of its newest server image, `releases/download/server-lane/server-image.json` of
@@ -2378,6 +2391,9 @@ arca token mint --scope doctor --id relay-alpha \
   --out /etc/arca/alpha/beta-relay.secret --config /etc/arca/beta.json
 ```
 
+To connect GitHub on the linked kernel from this kernel's GitHub page, the list needs `github_link`, `action_propose`,
+`plan_list` and `action_approve` ("One prepared link, for this node or a linked node").
+
 For a linked kernel on another machine, add `peer_keys_sync` (see [Approving on another machine](#approving-on-another-machine)).
 `token_list` takes `node` too, but it is an `operator` verb and a `doctor` token cannot list it, so through this token it is
 refused `LinkToken`.
@@ -2395,7 +2411,17 @@ Among the service verbs, only these read live state:
   call still answers, with `ipv4` empty and `ipv4Problem` saying why. `service_list` reads no state: such a machine's
   row has `ipv4` empty and `ipv4In: "state"`, which says the address is there to be read and is not "none".
 - `service_create` and `function_create`, and `tenant_create`: a new instance's address, MAC or block must not be one
-  that an instance holds live without a record of it.
+  that an instance holds live without a record of it. They never read the listing with every instance's state. They
+  read the state of each running instance with a card on the service network, since only those can hold one of its
+  addresses. A virtual machine on a host bridge that names a `mac` reads the state of each running instance with any
+  card instead. The reads run side by side, eight at a time, and all of them share one budget of 10 seconds, the time
+  one read is given. A stopped instance, or one only on a host bridge, is never waited for.
+
+  A create never fails because one of those reads did not answer. When a state is not read in time (Incus did not
+  answer, failed, or the budget ran out before the read was made), the create counts that instance's records, leases
+  and devices, goes on, and names it in its answer's `stateProblem`, with why. The node's log has a line for each one.
+  The risk is small: only an address or a MAC that such a guest set by itself, and that no record or lease holds,
+  could be handed out again. A machine that `stateProblem` names has a guest agent that is slow or not answering.
 
 Outside the service verbs, the metrics sampler reads each running instance's own state for its CPU and memory, one
 instance at a time with a short deadline, and never the listing with every instance's state (see "Instances" under
@@ -2414,6 +2440,12 @@ fails, the call is refused in words, with a code of its own in `data.refusal`:
 
 The sentence says what was being read and for which service, and what the call had changed by then ("Nothing was
 changed.", or that a create did go through). It never holds Incus's own text.
+
+A read-only tool call (one served with `readOnlyHint: true`) that is the same as one still running, by the same token
+with the same arguments, joins that run and gets its answer instead of starting a handler of its own. A handler runs to
+its end even when its caller has gone, so a caller that times out and asks again no longer adds one more handler, and
+one more Incus read, each time. Once the run has answered the next call reads again; nothing is kept. Writes and the
+verbs not served read-only are never shared.
 
 `internal: the tool failed` is left for a fault of Arca's own: a handler that panicked, an answer that does not fit
 the verb's schema, or a failure a handler keeps to itself. A few failures that could be said in words are still among
@@ -3161,11 +3193,27 @@ ask and the owner approves on the approval page; an approved `instance_start` ru
 requests (`owner_approval_request`) have no word for a stop or a restart, so those two run through a proposal only. An
 instance that is not Arca's cannot be proposed either, so the owner is never shown a card for it.
 
-A stop and a restart are graceful: Incus gives the instance 60 seconds to shut down. Arca forces nothing. One call takes
-at most 150 seconds, and the approval page waits 180 seconds for a linked kernel's answer to an approval (30 for any other
-relayed write), so a slow stop on a linked host still answers as done or with its own refusal. An instance
-that does not shut down stays running and the call is refused with `InstanceStopFailed` or `InstanceRestartFailed`, with
-the state the instance is in now. A frozen instance, or one in an error state, is left as it is
+A stop and a restart are graceful: Incus gives the instance 60 seconds to shut down. Arca forces nothing. The state
+change of one call takes at most 280 seconds. A start or a restart of a virtual machine with secrets then waits for its
+agent, up to 120 seconds, and writes the secrets, which that bound leaves out. Every relayed approval on the approval
+page waits 310 seconds for a linked kernel's answer (30 for any other relayed write), so a slow stop on a linked host
+still answers as done or with its own refusal. An instance that does not shut down stays running and the call is refused
+with `InstanceStopFailed` or `InstanceRestartFailed`, with the state the instance is in now.
+
+A restart that Incus fails once it was sent (it failed its start half after its stop half) is followed by a read of the
+instance: one that is stopped then is sent one plain start, never forced, apart from the restart. A restart Incus has not
+finished by Arca's 90-second wait is waited on for 45 seconds more before anything is read, because Incus reports a
+restarting instance stopped until its start half comes up, and a start sent then would join that restart. When it has
+ended, Arca decides as above, and the start gets 45 seconds. A first wait that breaks off with an error is treated the
+same way: only the operation's own end says the restart ended. When it is still running, Arca sends nothing more and
+the call is refused with `InstanceRestartUnknown` (not a failure: Incus may still finish it), saying the restart is
+still running and the state is not known until it ends. A restart request Incus did not answer in time names no
+operation, so Arca starts nothing and refuses the call with `InstanceRestartUnknown` too, saying Incus may still be
+working on it. The answer says the restart failed, why, and what Arca did: the instance is running, or the call is refused with
+`InstanceRestartFailed` and the state it is in now. In `instance-actions.jsonl` the start has its own `separate_start`
+line, written before it is sent, and the action's `end` line has the outcome `started_after_restart`, or
+`running_after_restart` when the start was refused but the instance runs anyway. A restart still running when Arca stops
+waiting has a `restart_unfinished` line. A frozen instance, or one in an error state, is left as it is
 (`InstanceStateUnsupported`). An instance recreated between the owner check and the change is refused with
 `InstanceChanged`, and nothing is sent to it.
 
@@ -3180,8 +3228,10 @@ them. Each call that passes its gate is written to `instance-actions.jsonl` in t
 {"kind":"end","id":"ia-<ms>-<n>","outcome":"started","code":null,"uuid":"<volatile uuid>","status":"Running"}
 ```
 
-`outcome` is `started`, `already_running`, `stopped`, `already_stopped`, `restarted`, `started_from_stopped`, `refused` or
-`failed`, and `code` is the refusal's code for the last two: `failed` only when a state change was sent and did not finish.
+`outcome` is `started`, `already_running`, `stopped`, `already_stopped`, `restarted`, `started_from_stopped`,
+`started_after_restart`, `running_after_restart`, `refused`, `failed` or `unknown`, and `code` is the refusal's code for
+the last three: `failed` only when a state change was sent and did not finish, `unknown` (`InstanceRestartUnknown`) when
+a restart was sent and Arca does not know how it ended.
 `proposal` is the approved proposal a stop or a restart ran from; a start carries no grant, so it is `null` there. A
 start or a restart that wrote a virtual machine's secrets into its guest adds a third line,
 `{"kind":"guest_secrets","id":"ia-<ms>-<n>","outcome":"written","secrets":["<name>", ...]}`, or `"outcome":"failed"`
@@ -3978,8 +4028,9 @@ service, database, GPU, storage, snapshot, instance, function or tenant verbs: `
 `function_create` and `function_remove` (see [Functions](#functions)), and `tenant_create`, `tenant_remove` and
 `deploy_remove` (see [Tenants](#tenants)), and `route_add` and `route_remove` (see
 [Routes](#routes-names-for-your-instances-served-by-the-nodes-edge)), and `instance_move` and `instance_move_finish`
-(see [Moving containers and stopped virtual machines to a linked host](#moving-containers-and-stopped-virtual-machines-to-a-linked-host-instance_move)), are proposed the same
-way. The canvas Doctor proposes twenty-two of them (not `service_update`, `service_reconfigure`, `host_network_restore`,
+(see [Moving containers and stopped virtual machines to a linked host](#moving-containers-and-stopped-virtual-machines-to-a-linked-host-instance_move)), and `github_link`
+(see [One prepared link, for this node or a linked node](#one-prepared-link-for-this-node-or-a-linked-node), which the
+approval host's GitHub page proposes), are proposed the same way. The canvas Doctor proposes twenty-two of them (not `service_update`, `service_reconfigure`, `host_network_restore`,
 `route_add`, `route_remove`, `instance_move` or `instance_move_finish`); it reads `tenant_list`, `tenant_status`, `tenant_usage` (which names the deploy each instance
 came from), `function_list` and `function_runs` to know what to propose, and a removal of a tenant, a deploy or a
 function is drawn in the alert colour on its card. `action_propose` takes `{action, args}`; `args` is checked against
@@ -4285,9 +4336,17 @@ Every route of the page, the canvas routes below among them, answers the same wi
 (`/approve/` is `/approve`, `/approve/plans/` is `/approve/plans`): the same handler under the same rules, not a
 redirect, so a POST stays a POST and a query string stays with it. Two slashes, or an encoded one, are no route.
 
-The GETs need no token and admit no `Origin` or the configured one. Apart from the canvas chat POST described below, the
-POSTs admit only the exact configured `Origin` and refuse any other before reading the body. `/mcp` and every other MCP route
-keep refusing every `Origin`.
+The GETs need no token and admit no `Origin` or the configured one. Apart from the canvas chat POST described below and the
+GitHub page's own forms, the POSTs admit only the exact configured `Origin` and refuse any other before reading the body.
+Because every page sends `Referrer-Policy: no-referrer`, a browser posts a form with `Origin: null` even to its own origin;
+the GitHub page's forms that the browser posts itself (`/approve/github/app`, `/push`, `/device`, `/disconnect` and
+`/connections`) also admit `Origin: null`, but only with the browser's `Sec-Fetch-Site: same-origin`,
+`Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`, which no page script can set: a post from another site, from
+the same site on another port, from a sandboxed frame or from a `data:` page is still refused, and so is a browser that
+sends no Fetch Metadata. A refused request gets a 403 with a short page: "This request did not come from this page. Open
+the page again and press the button there." A refused request with no Fetch Metadata header at all, from a browser too
+old for the page, reads instead: "This browser is too old for this page. Open the page again in a current browser and
+press the button there." `/mcp` and every other MCP route keep refusing every `Origin`.
 
 With `approvalOrigin` set, the same page origin also serves the remote canvas at exactly these URLs, each with or
 without one trailing slash: `GET /approve/canvas`
@@ -4507,10 +4566,10 @@ Then:
   (`act-…`) to its `action_approve`, a delete plan's digest to its `approval_submit`. It answers what that kernel said:
   its result with `host` added, or its exact refusal (403 `{refusal, message}`, for example `WrongHost`, `BadSignature`,
   `Expired` or `Replayed`). `POST /approve/decline` with a `host` relays an action's decline to `plan_decline` the same
-  way. The page waits for a relayed approval as long as the action can run: 180 seconds, and for a `service_update`
+  way. The page waits for a relayed approval as long as the action can run: 310 seconds, and for a `service_update`
   longer: one Incus step of its rebuild may take 600 seconds (a registry pull included), its new version has its
   `timeoutSeconds` (120 by default) to answer, and after a rollback the old one has up to 30 more. A `service_update`
-  with `timeoutSeconds` 300 waits 1110 seconds. The wait comes from the card as last listed: a linked host the page
+  with `timeoutSeconds` 300 waits 1240 seconds. The wait comes from the card as last listed: a linked host the page
   could not read keeps the wait it was listed with before.
 - A `host` the page does not list is refused 403 `{ "refusal": "NotLinked", "message": "this machine is not linked for
   approvals yet" }`. A linked kernel that refuses the token answers 502 `LinkToken`, with a message that says what to
@@ -5997,13 +6056,25 @@ refused, before anything is created, and in words that name the setting:
   under a key named `memory` more than the machine's own memory (the template's `limits.memory`);
 - settings that pass 16KiB once merged.
 
-Settings are fixed at create, like the rest of a virtual machine's first boot: to change one, create the service
-again. They never hold a secret, and Arca shows them: `service_status` answers `settings`, the object the machine
-was created with, and when a create is proposed the owner's card has one row for each setting it replaces, with its
-value in words, so an address is seen before it is approved. A list has one row for each element (`Setting classes
-1`, `Setting classes 2`), each with its fields, so a long list is shown whole. The card cuts nothing: a proposal whose
-setting would need a row of more than 160 characters is refused when it is made, naming the row, and nothing is asked
-of the owner. The service's record keeps the replaced values as `vm.settings`.
+To change an existing VM, propose `service_update` with the names and values to replace.
+For example, an owner's assistant can submit this to `action_propose`:
+
+```json
+{"action":"service_update","args":{"name":"ci","settings":{"maxSlots":8}}}
+```
+
+The current template determines which keys and types it accepts. The VM's recorded settings supply all other
+values, including its original image pin. A template can add a key after the VM was created. The owner's card
+shows its previous value as `(unset)`. The node checks the old and new values again at approval.
+
+Arca writes the merged JSON to `/etc/arca/settings.json` through the guest agent and restarts a running VM.
+For a stopped VM it starts the machine briefly to deliver the file, then stops it again. If the VM has never
+booted, Arca updates its cloud-init seed and leaves it stopped. Its next boot reads the new values. The guest software must support the selected setting. This operation keeps the installed
+guest software, the disks, address, secrets and network rules. `service_status.settings` shows the effective
+values. The service update journal records each changed name and its previous and new values.
+
+Settings are public to the guest. Store secrets separately with `service_secret_set`. On a create card, Arca
+shows a list one element per row and refuses a setting whose row would exceed 160 characters.
 
 **What must hold between settings.** A template may also say what must hold between its settings, in
 `settingRules`, so that a create the machine itself would refuse at its first boot is refused before anything is
@@ -6152,6 +6223,39 @@ template writes them, each only when the formula has it (an empty list is not sh
 `"appUpdate": { "formula": "template", "components": ["queue", "runtime"], "alsoRestarts": [...], "notUpdated": [...] }`.
 A formula of the single form with neither list answers `{ "formula": "template" }` as before. An Arca older than this
 release refuses a template with any of the three keys.
+
+**How a formula's command runs.** This release can run a formula's command inside its service's container, though no
+verb does so yet. It runs in a `system` container and in an OCI container of the node's own service project, never in an
+adopted instance, a tenant's instance, a virtual machine or a stopped instance. Arca starts the program the formula
+names, with the formula's arguments, as root, with no environment of its own added and no shell. The command runs under
+the image's `/usr/bin/timeout`, which ends it at its `seconds`, so an image without that program fails every check of
+its formula. A health try is cut at 30 seconds, or sooner when less of `health.seconds` is left. Arca waits on the
+command for its `seconds` and 5 more. The last 64 KiB of each of its two outputs is kept, and a longer output is no
+error: the answer says the output was cut. That text is masked as `service_logs` masks a log, so a key, a stored secret,
+one of the instance's own environment values or a credential shows as `[secret]`. What is kept of a longer output begins
+wherever the cut fell, so when it falls inside a secret or a key, the part after the cut can show, until #292 masks a
+cut tail; no verb runs a formula's command before then. Of the update command the last 60 lines are kept, each cut at
+300 characters, and of a failed health check the last 5. Of the version reader only its first line is kept, and only
+when it is a plain version. The recordings are deleted from the instance every time, and the exec audit holds no
+argument and no output. If Incus does not answer for a command by Arca's deadline, the instance is marked hung, and so
+it is when Arca loses the answer in any other way once the command was started (a cut connection, an error in place of
+the operation, an answer that is not the operation), since the command may still run; and so it is when the owner check
+the start makes just before sending it times out, which errs toward the mark. An operation Incus reports failed is an
+answer and marks nothing. No formula command runs in a marked instance, and no command of Rule 50's closed list but its
+cleanups (removing the tailnet key directory, stopping the daemon). The mark stays until Arca sees the instance stopped,
+since a stopped instance runs nothing, or until the instance's uuid changes, since that is another instance. Arca sees it
+stopped when `instance_stop` stops it or finds it stopped, when `instance_start` starts it from stopped, when
+`instance_restart` restarts it or starts it after a restart that left it stopped, when `service_update` stops or restarts it (an update the Automagik follower makes
+included), and when `service_reconfigure` restarts it or stops it for a memory `/run`. A start of a running instance
+clears nothing, and a command that was already running when the instance stopped marks nothing when it fails afterwards.
+A mark also ages: 5 minutes after it was set (or after the marking command's own limit, when that is longer) the next
+`service_logs` tries the journal once, and only one such try runs at a time per instance. An answer clears the mark;
+any other outcome keeps it for 5 more minutes. The mark is kept in memory, so a restart of the node clears it too. While
+an instance is marked, `service_logs` answers its console log with `source` set to `console`, and `journalNotRead` says
+the instance is marked hung, how long is left until the journal is tried again (or that a try is running now), and
+that a stop and a start, or a restart, clears the mark now. The stops that clear a mark count per instance, by name and
+uuid: a stop of another instance with the same name, a tenant's in another project, clears nothing here. Every answer of `service_logs` names its `source`, `journal` or
+`console`, and says in `journalNotRead` why it did not read the journal whenever it did not.
 
 ### What every virtual machine carries
 
@@ -6664,16 +6768,15 @@ token passes through that assistant's conversation.
    own sign-in for your e-mail address first, and then the workspace.
 
 The settings. A `service_create` may give `reach`, `publicUrl`, `automagikPnpm`, `memberRunner` and the three Access
-settings (the template lists them in `createSettings`); `serverImage` is the template's own, since the image a workspace runs is not for a
-create to choose.
+settings (the template lists them in `createSettings`). The template supplies the install pin.
 
 | Setting | Meaning |
 |---------|---------|
 | `publicUrl` | With `reach` `tailnet`, the machine's own `https://<machine>.<tailnet>.ts.net`. Otherwise the workspace's exact public origin, as a browser writes it, and a name, never an IP address: `https://` and a host name in lower case; no path and no closing slash; a port only when it is not 443 (1 to 65535, without a leading 0). The gate gets it as `AUTOMAGIK_GATE_ORIGIN` and stops on any other spelling, so the script refuses those first. The server is not given it. It ships empty, which means "not set": the server then starts alone, no gate is started, and every status line says so. |
 | `accessTeamDomain`, `accessAudience`, `accessEmails` | Your Cloudflare Access application for that address: the team's host name alone (`<team>.cloudflareaccess.com`, no `https://`, and no other domain), the application's audience tag, and the e-mail addresses that may sign in: text, one address or several separated by commas (`"owner@example.com, second@example.com"`, 1 to 16). A create that gives a list is refused (`settings.accessEmails: expected a string, the type of the template's default`); a workspace made before with a list keeps it, and its own keeper reads it. None is a secret. Set all three or none; they need `publicUrl`. They ship empty. The gate gets them as `AUTOMAGIK_GATE_ACCESS_TEAM_DOMAIN`, `AUTOMAGIK_GATE_ACCESS_AUD` and `AUTOMAGIK_GATE_ACCESS_EMAILS`: the text unchanged (the gate trims each address and compares without regard to case). An address the script does not take stops the workspace with `settings.accessEmails is 1 to 16 e-mail addresses ...`. |
 | `automagikPnpm` | Required absolute path of pnpm 10 baked into the server image, supplied by its owner. Passed as `AUTOMAGIK_PNPM`, with no fallback. Explicitly pins `/usr/local/bin/pnpm` from the image contract; an empty or missing setting refuses startup. Reconfirm the path for the final reviewed image. |
-| `serverImage` | The Automagik server's public image, pinned by digest (Automagik 3.146.5). The server and the gate both run from this one value: to move to another build, replace it. A workspace needs a build that has the gate and its Cloudflare Access sign-in (see below), and one with GitHub build provenance from `automagik-si/automagik` (see "The image's provenance" below). |
-
+| `serverImage` | The verified install digest for both the server and the gate (Automagik 3.160.2). The `service_status` pin reports this install version. The VM follows the server lane on its own after first boot. |
+| `serverVersion` | The install image's Automagik version (3.160.2), supplied by the template. The keeper uses it for the first comparison with the server lane. |
 | `reach` | How people reach the workspace: `cloudflare` (the steps above; also when the setting is left out) or `tailnet` (see "On a tailnet instead" below). |
 
 Three things are not settings. The gate's port is 3082, as Automagik's compose file fixes it. The connector's image
@@ -6757,19 +6860,17 @@ What to know about this reach:
 
 What to know:
 
-- **The pinned server image.** `settings.serverImage` is Automagik's published release 3.146.5 (the Automagik
-  repository's commit `393254f`, image tag `3.146.5-393254fa`), the digest its release record `server-image.json`
-  names. It is no longer the image the `automagik-server` template pins (3.136.4). It has the gate, its
-  Cloudflare Access sign-in, and the gate's own sign-in with passkeys, which the tailnet reach uses; both reaches run
-  it. The gate's files (`compose.gate.yml`, `gate-entrypoint.mjs`, `gate-access.mjs`, `gate-claim.mjs`) are the same
-  as at commit `5fe0be6`, the build pinned up to Arca 0.16.0. The image's health check was rewritten since; it still
-  prints the code of the port it asks (the gate's in the gate's container, the server's in the server's), which is
-  all the keeper reads. Nothing of the Access sign-in changed between the build pinned before that (`8fb2e6f`) and
-  `5fe0be6`. An older build has no gate: its gate container stops at once, the keeper says `the gate stopped (exit code ...)` and
-  tries again after a pause, and the public address leads nowhere. Everything this script takes from the image
-  (three paths, the two ports, the claim code's place and the seven variable names) is in one block at the top of
-  `automagik-workspace.sh`, as commit `393254f` (release 3.146.5) has them; check the block when you move the pin to
-  a later build.
+- **The install image.** `settings.serverImage` starts the server and gate from the digest in the
+  `server-image.json` record for Automagik 3.160.2. Both reach modes use that image. The ports, entrypoints, and
+  gate environment the keeper expects are at the top of `automagik-workspace.sh`.
+- **Following the stable server lane.** Once the install image is healthy, the keeper checks
+  `server-lane/server-image.json` and repeats the check hourly while the workspace is healthy. It accepts a
+  newer version only if the digest matches that version's fixed release record and its build provenance
+  verifies. The server and gate restart with their existing `/data` mounts. If the server or the configured
+  gate fails to become healthy within five minutes, the keeper restarts both from the previous digest and skips
+  the failed digest while the lane still names it. The VM records its chosen digest and rollback state across
+  restarts. Look for `follow:` lines in `service_logs` to see which version the keeper tried and whether it
+  stayed on that version or rolled back.
 - **The image's provenance.** The keeper pulls the server's image only once its GitHub build-provenance attestation
   verifies: a SLSA v1 attestation of that digest whose signing certificate GitHub Actions issued to a workflow of
   `automagik-si/automagik` (Automagik's `server-image.yml` makes it at each release). The verifier is cosign v3.1.4,
@@ -6800,8 +6901,7 @@ What to know:
   `https://<team>.cloudflareaccess.com`, an outgoing call the service network allows like any other.
 - **All three Access settings, or none.** The gate does not start with one or two. The first boot checks the
   settings and says on the console what is wrong, and the keeper repeats it; nothing is started with settings that
-  cannot be used. Settings are fixed when the machine is created, so the cure is a corrected template and a new
-  machine.
+  cannot be used. Propose the corrected Access settings together with `service_update`.
 - **Where the token lives.** In Arca's private `secrets/` directory, in the machine's `/etc/arca-secrets/TUNNEL_TOKEN`
   (root's, mode 0600), and in a copy in the machine's memory (`/run/automagik-workspace/tunnel/token`) that only the
   connector's user reads. The connector reads that file; the token is not in its environment, on any command line or
@@ -6856,8 +6956,8 @@ What to know:
 
   `systemctl status automagik-member-runner` and `journalctl -u automagik-member-runner` inside the machine say how it
   runs. Its refusals and failures also reach the console (`service_logs`).
-- **The settings are fixed.** They are read when the machine is created. To change the reach, the public address
-  or the Access settings, create the workspace again with other settings. To move the server's image pin, edit
+- **Changing workspace settings.** Propose the reach, public address and Access settings together with
+  `service_update`. The keeper reads them when the VM restarts. To move the server's image pin, edit
   `serverImage` in the template: workspaces created afterwards run the new build.
 
 ## A pool of GitHub Actions runners
@@ -6942,9 +7042,11 @@ since it is where the pool's credential will be used.
 | `runnerGroupId` | yes | The number of the runner group the runners join (step 1). Not used for a repository. |
 | `classes` | yes | The label sets, each with its slot size: `name` (a-z, 0-9), `labels` (what a job's `runs-on` asks for), `cpu`, `memory` and `slots` (how many runners of this class the pool keeps). Given at create, it replaces the whole list. Each class is checked like the template's first: whole numbers for `cpu` and `slots`, and a `memory` above zero and at most the machine's. The card shows one row a class. |
 | `maxSlots` | yes | The cap: never more than this many slots at once, whatever the classes add up to. Never below the number of classes: a create with less is refused ("A place for every class" below). |
+| `memory` | yes | `reserved` (default) reserves a slot's full class memory before starting it. `ceiling` lets slots share the pool's memory budget, with each slot capped at its class memory. |
 | `aptPackages` | yes | The Ubuntu packages added to the runner image, which the machine builds once ("The runner image's packages" below). The default is `["libatomic1", "build-essential", "zstd", "wget", "skopeo", "xz-utils", "zip", "rsync", "gh"]`. Given at create, it replaces the whole list, so name the defaults too when you add one; `[]` runs the runner image as it is. |
 | `registration` | yes | `jit` (the default): a just-in-time runner per job, registered with the pool's App or token. `registration-token`: no GitHub credential at all; each slot is registered once with a registration token and keeps its runner between jobs ("Without a GitHub credential" below). |
 | `runnerGroup` | yes | With `registration-token`, the runner group's name as GitHub shows it (config.sh names a group by name). Required for an organisation. |
+| `keepBetweenJobs` | yes | `false` (the default) gives each job clean Docker, tool and dependency caches in both modes. `true` lets slots reuse those caches within their shares. |
 | `allowDefaultRunnerGroup` | no | `true` lets a `jit` pool start on the organisation's default runner group (the registration-token mode does not read it; it takes the default group with a warning). Leave it out. |
 | `reserveMemory` | no | Memory kept back for the virtual machine itself. The slots share what is left. |
 | `dockerCache`, `dependencyCache` | no | The disk the Docker layer caches and the dependency caches may use, over all slots. |
@@ -6963,7 +7065,13 @@ is never started (two slots of 10GiB beside the two small ones would not fit). G
 job needs: a full `cargo test` of a large workspace has been seen to fill a 10GiB slot. Settings are read when the pool is created and are fixed from then on (see "What to
 know").
 
-**Sizing so that every slot fits.** A slot is started only while its whole memory fits, so the rule is:
+**Sizing so that every slot fits.** Add up `cpu × slots` for every class. The pool assigns each slot its own CPUs
+at startup, giving the first slot in each class priority. If the total exceeds the CPUs the machine has, the pool
+logs both numbers and slots without a full CPU assignment stay queued. `maxSlots` caps how many runners start and
+each slot keeps its CPU assignment when it is idle or queued.
+
+With `memory: reserved`, a slot starts only when its whole memory is available. To run every slot at once, their
+combined memory must fit this budget.
 
     the memory of all slots together  <=  the memory the machine reports  -  reserveMemory
 
@@ -6976,6 +7084,22 @@ controller now says this at its start and in every status block, as a `WARNING` 
 much. (It does not say this when `maxSlots` is below the number of slots: then they are not meant to run all at
 once.) A slot that is larger by itself than the memory for slots never starts, whatever `maxSlots` is, and the jobs
 that ask for its labels wait for ever: the controller says that too, as a `WARNING` that names the class.
+
+With `memory: ceiling`, the pool starts slots up to `maxSlots` and their dedicated CPU assignments without waiting
+for each slot's full class memory to be free. Each slot keeps its class's `MemoryMax`. The parent slice caps the pool
+at the machine's reported memory minus `reserveMemory`, so each slot's ceiling still has to fit that budget on its
+own. The sum of the ceilings can exceed the budget. A job can be OOM-killed when it reaches its slot limit or when
+concurrent slots fill the pool budget under memory pressure. Status reports `memory_ceilings` and `memory_budget`
+in this mode.
+
+**What a job sees.** For steps that run directly on the runner, `nproc` reports the class's CPU count and `MemTotal`
+in `/proc/meminfo` reports its memory limit. Docker pins the runner and its daemon with `--cpuset-cpus`, and both
+mount LXCFS views of `/proc/meminfo`, `/proc/cpuinfo`, `/proc/stat` and `/proc/loadavg`, plus `/proc/swaps` and
+`/proc/uptime` when LXCFS serves them. A slot waits to register if its LXCFS mount or a required file is missing and
+logs the cause. The systemd slice enforces `AllowedCPUs`, `CPUQuota`, `MemoryMax` and `MemorySwapMax=0`. Docker's
+`--cgroup-parent` places the runner and daemon in that slice, so containers the daemon starts also share those
+limits and CPU assignment. Those inner containers, including job and service containers, get their own `/proc`
+without the LXCFS mounts and can see the machine's memory in `MemTotal`.
 
 **A place for every class.** `maxSlots` caps registered runners, and a runner that is registered and waits for a job
 keeps its place until a job ends. So that no class is left without a runner behind the idle runners of the others,
@@ -7008,8 +7132,8 @@ What this is not:
   every registered runner may take a job at any moment. A runner that has a job is never retired, and neither is a
   class's only runner; one that is updating itself is not retired before its update is over. So when every runner
   that could give its place up is at work, the class waits until a job ends, or until an update is over.
-- A place is not memory. A slot still starts only when its whole memory fits (above), and the pool retires nothing
-  for a class whose slot would still lack its memory.
+- With `memory: reserved`, the pool retires an idle runner for another class only if the new slot would have
+  enough memory to start. Every admitted slot needs its own CPUs under either memory setting.
 - It is one place a class, not a share. Beyond that one place, the busiest classes can hold all the others.
 
 A pool with one class has nothing to hand out between classes and works as it did.
@@ -7022,8 +7146,8 @@ its line breaks, the one at its end too; a key pasted on one line works too. For
 or log shows a value again. When the App's two secrets and a token are all set, the pool uses the App and says so.
 
 **5. Arca: `instance_start`** with `{"project": "arcak-svc", "instance": "ci-pool"}`. The virtual machine starts and
-the answer names the secrets written into it. Its first boot installs Docker and downloads the two images, which
-takes a few minutes.
+the answer names the secrets written into it. Its first boot installs Docker and LXCFS and downloads the two
+images, which takes a few minutes.
 
 **6. Check.** `service_logs` with `{"name": "ci-pool"}` shows the pool's own lines (below), among them the runner
 group it registers in. On GitHub, the organisation's "Settings", "Actions", "Runners" lists runners named
@@ -7090,14 +7214,20 @@ What the pool does with it:
   can be deleted as unneeded while every slot still looks registered. If a slot then waits for a token, run
   `instance_start` again within the token's hour: Arca writes the stored token again and the slot registers with it.
 
-**This mode keeps per-slot state between jobs.** The slot's runner is persistent: it takes job after job in the same
-container, beside the same Docker daemon, with the same work directory (`_work`), the same Docker layer cache, the
-same tool cache and the same files any job left in the runner's home. The slot is not cleaned per job; only the two
-cache budgets are checked after each job, as in the other mode. A job can therefore see what an earlier job on that
-slot left, and can leave something for a later one: use it only for repositories that trust each other. Each job is
-still recorded in `jobs.tsv` with its name, result and seconds, but its memory peak is the slot's since its runner
-started (a slice's peak cannot be set back while it runs), and its CPU time is the slot's since the job began. This
-mode is a bridge until each job runs in a fresh machine of its own; the `jit` mode stays as it was.
+**The runner keeps its container and registration between jobs.** A root-owned, read-only completed hook waits for
+the controller to clear `_work` as root, empty the Docker store and caches, and replace the daemon. It removes the
+old Docker bridges and restores the shared namespace's routes and firewall rules before starting the replacement.
+Service containers still answer on localhost. The controller allows five minutes for the whole reset, including
+daemon readiness. The hook allows one controller poll and 15 seconds more. Before workflow steps run, the started
+hook requires a fresh daemon, empty caches and confirmation that the controller emptied `_work` before GitHub set
+up the new job. A failed or interrupted reset stops the runner, which can restart with its saved registration.
+Set `keepBetweenJobs: true` to use the existing persistent daemon and cache budgets without these hooks.
+
+The completed hook also clears what the runner user can remove from `/tmp`. A job can still change
+the persistent runner's own files and executables, which can affect its later jobs. Use this mode only for
+repositories that trust each other. In `jit` mode the pool replaces the runner and removes its work, socket and
+home layer before requesting the next runner. Each job is recorded in `jobs.tsv` with its name, result and
+seconds. The memory peak is the slot's since its runner started, and CPU time is the slot's since the job began.
 
 ### Who can reach what
 
@@ -7133,7 +7263,7 @@ arca-runner-pool: totals busy=2 idle=1 starting=0 queued=1 jobs_done=412 failure
 |---------------|---------|
 | `busy`, `idle` | Runners with a job, and runners registered and waiting for one. |
 | `starting` | Slots registering, starting or cleaning up. |
-| `queued` | Slots the pool wants and has not started. The slot's own line says why: the cap, memory no slot has reserved, memory that is free now, a pause after a failure, or no credential. |
+| `queued` | Slots waiting for dedicated CPUs, a place under the cap, memory, a retry after a failure, or a credential. The slot's own line gives the reason. |
 | `jobs_done` | Jobs finished since the controller started, whatever their result. |
 | `failures` | Failures of the pool itself since the controller started: GitHub refused the credential or a registration, the runner group was refused, a container did not start, a runner went away before it took a job. A job that fails its own steps is a job done, with `result=Failed`. |
 | `runner_updates` | Runners that GitHub told to update themselves before their job (see "Pins" below). Above zero means the pool's pinned runner is behind. |
@@ -7209,21 +7339,20 @@ neither has been measured on the pool itself.
   `/var/log/arca-runner-pool/runner-image-build.log` inside the machine. The packages come from Ubuntu's archive on
   the day of the build, so two machines built on different days can differ in their versions; the runner image
   underneath is the pinned one.
-- **Admission by memory.** A slot starts only while there is memory for its whole size: memory that no other slot has
-  reserved, and memory the machine has free at that moment. A slot's memory is a hard limit with no swap, so a job that
-  passes it is stopped by the kernel and no other slot pays for it. CPU is different: each slot has a ceiling of its
-  `cpu`, and slots share the machine's CPUs.
-- **Docker, and how far jobs are apart.** Each slot has a Docker daemon of its own, started fresh for each job. A
-  job's containers, volumes and networks are removed after it; the daemon's images and build cache stay for the next
-  job of that slot. Two jobs therefore never see each other's containers or share a daemon. They are not walled off
+- **Docker, and how far jobs are apart.** In `jit` mode, each slot starts a Docker daemon of its own for each job.
+  The pool removes the job's containers, volumes and networks after it. Jobs are not walled off
   from each other the way two virtual machines are ("Who can reach what" above). One shared daemon would have reused
   more cache and separated jobs less; a daemon without root would separate them more and refuse the jobs that need
   privileged containers.
-- **Caches.** Each slot keeps its Docker layer cache, a tool cache (`RUNNER_TOOL_CACHE`, which the `setup-*` actions
-  fill) and a directory for anything else a workflow wants to keep (`POOL_CACHE_DIR`, `/var/cache/pool` in the job).
-  They are on the virtual machine's disk and survive jobs and restarts. Each slot has an equal share of `dockerCache`
-  and of `dependencyCache`; a cache that passes its share after a job is emptied, and the log says so. A cache is
-  shared by the jobs that run in the same slot one after another, so a job can leave something there for a later one.
+- **Caches.** By default, a `jit` slot replaces its Docker store, tool cache (`RUNNER_TOOL_CACHE` at
+  `/opt/hostedtoolcache`) and dependency cache (`POOL_CACHE_DIR` at `/var/cache/pool`) with empty directories
+  before registering the next runner. If the reset fails, the slot logs the failure and retries before
+  registering. In `registration-token` mode the controller replaces the daemon and clears those caches while
+  the completed hook waits. In both
+  modes each job pulls its images and sets up its tools and dependencies again until a read-only cache is
+  available. With `keepBetweenJobs: true`, images, build cache and the two filesystem caches can survive jobs
+  and restarts. Each slot has an equal share of `dockerCache` and `dependencyCache`. The pool trims and logs any
+  cache that exceeds its share after a job. A later job on the same slot can read what an earlier job left there.
 - **Where the credential lives.** In Arca's private `secrets/` directory, and in the virtual machine in
   `/etc/arca-secrets`, readable by root there. It is not in Incus's config, in Arca's journals or in any log. The
   controller makes every short-lived token from it by itself and prints none. A runner's one-job registration is
@@ -7337,16 +7466,182 @@ you stop.
 ### Mode 2: a GitHub App made for you (manifest flow)
 
 The page posts an App manifest to GitHub. The person sees GitHub's own "Create GitHub App" screen with everything
-filled in, presses Create, then picks the repositories on the install screen. The App asks for organisation
-"Self-hosted runners: read and write" and nothing else, has no webhook, and is private to the organisation. GitHub
-hands its private key to Arca's callback, which writes it to the store.
+filled in, presses Create, then installs it with GitHub's own Install button. The App asks for organisation
+"Self-hosted runners: read and write" and nothing else, has no webhook, and is private to the organisation; since it
+asks for no repository permission, GitHub's install screen offers no repository choice. GitHub hands its private key
+to Arca's callback, which writes it to the store.
 
-After the install, Arca makes a runner group called `Arca runners` open to exactly the repositories picked (or adopts
-the group of that name if one exists). When GitHub's plan has no runner groups, it falls back to the default group and
-says so. Every runner is then minted just in time, one per job: `github_runner_mint` (or the signer's in-process call,
+After the install, Arca makes a runner group called `Arca runners`, public repositories off. What it opens the group to,
+and what the page, `github_bindings` (`runnerGroup.access`, `accessWords`) and the audit `sync` line
+(`runnerGroupAccess`, `words`) say:
+
+| The installation lists | The group | What Arca does | `access` and words |
+|---|---|---|---|
+| no repository (the usual case) | made by Arca now, or recorded without an access (made by Arca 0.45 or older) | `visibility: all` | `all-private`: "Every private and internal repository of `<org>` may send jobs here. Narrow it in the runner group on GitHub." |
+| repositories | Arca's | `visibility: selected`, exactly those | `selected`: "Only these repositories of `<org>` may send jobs here: …" |
+| no repository any more | Arca's, recorded `selected` | stays `selected`, with none | `selected`: open to no repository; "connected, open to no repository" on the page |
+| anything | a group of that name already there, `selected` with no repository | taken as Arca's, as in the rows above | as above |
+| anything | a group of that name already there, any other (yours) | nothing: not opened, not renamed | `all-private` when it is `all` with public repositories off, else `unknown` |
+| anything | the default group (a plan without runner groups) | nothing | `unknown`, with a warning |
+
+Arca changes a group's visibility only when what it is open to changes, under the name GitHub has for it, and sends
+its repository list only when the installation's list changed. So what you narrow or rename in the group's settings on
+GitHub ("Settings", "Actions", "Runner groups") stays; Arca's words then still say what it last set, since it does not
+read the group back.
+
+The sync runs on GitHub's install return, on its later returns (`refresh`), and when a pool session signs in (the
+pool's start included): one at a time per connection, for twenty seconds at most, after which the sign-in goes on with
+the group as recorded, and not again for ten minutes after one that succeeded (the classes that start together share
+it). A listing GitHub answers in any shape but a `repositories` array (an empty one only with `total_count: 0`), or does
+not answer, changes nothing: the connection reads `unchecked`, "connected, runner group not checked yet" on the page,
+with the reason (`syncError`) and the time Arca checks again (`syncRetryAt`, shown as "HH:MM UTC"). The node retries
+such a sync by itself, with no sign-in or `refresh`: after about a minute, then doubling, up to ten minutes, until one
+succeeds; a restart starts it again at the time the record keeps. The classes that wait while a sync runs take its
+outcome, a failure included. A suspended or disconnected connection is not checked again and promises no check, and a
+disconnected one's record is not written again. A sync that changes nothing writes no audit line.
+
+A connection made by Arca 0.45 or older whose installation lists no repository reads `none` ("connected, open to no
+repository", with a `why`) until its next sync. That sync reads the group first: still `selected` with no repository,
+it opens it; `selected` with repositories you gave it on GitHub, it leaves it and records those
+(`runnerGroup.repositories`); anything else it records as it reads it. Any group it does not open is recorded as not
+Arca's (`createdByArca: false`), so no later sync writes to it. Nothing is asked of the owner.
+
+Every runner is then minted just in time, one per job: `github_runner_mint` (or the signer's in-process call,
 `Signer::mint`) returns one ephemeral runner configuration and writes who asked, when, the labels, the runner group and,
 once known, the job. A runner for a scale set is minted only when GitHub says the scale set is in the connection's own
 runner group; another group's scale set is refused (`ScaleSetOutsideGroup`) and the refusal logs the group it is in.
+
+### One prepared link, for this node or a linked node
+
+Whoever prepares the connection sends the owner one link; the owner opens it, signs in with the passkey (once, on the
+page they already use), checks the filled form and clicks one button. Nothing is typed.
+
+```
+https://arca.example.com/approve/github?mode=app&org=acme&labels=self-hosted,linux,x64;gpu
+```
+
+| `mode` | Fields | The form it fills |
+|--------|--------|-------------------|
+| `app` | `org`, `labels` | Arca's App in the organisation (Mode 2): **Continue to GitHub** |
+| `repositories` | `org`, or `repository=<owner>/<name>` (its owner is the organisation) | The workspace repositories App |
+| `push` | `org`, `labels` | Push mode (Mode 3), this node only |
+| `oauth` | `org`, `group`, `labels`, `runners` | The device-code sign-in (Mode 1), this node only |
+
+`labels` holds the label sets with `;` between sets and `,` between the labels of a set (URL-encode spaces). The values
+stay editable on the page and are checked when the form is posted, with the same words a typed form gets; a link never
+skips the passkey sign-in or the click. Opening the link begins nothing.
+
+**A linked node.** Add `node=<name>`, one of the names `arca_status` lists under `approval.linkedHosts`:
+
+```
+https://arca.example.com/approve/github?mode=app&node=beta&org=acme&labels=self-hosted,linux,x64
+```
+
+The page says which node it connects ("You are connecting the linked node beta") and connects it with `app` or
+`repositories`. Opening the page asks the linked node nothing: the form comes from the link and the list of linked
+nodes. Its connections are read when the owner presses **Show the connections on beta**, each with its Disconnect.
+
+The owner proves themself to the linked node, not to this page. The form's one button is their approval, one passkey
+tap:
+
+1. The page asks the linked node whether it takes GitHub connections from this page (`github_link`, step `flow`), then
+   has it record a `github_link` action proposal for exactly what the form says: `begin`, the organisation, the kind of
+   App (`runners` or `repositories`), the label sets, and this page's origin, which GitHub sends the browser back to.
+2. The owner's passkey signs that card's statement, which names the linked node's own host, the proposal's id and
+   argument digest, and a fresh nonce.
+3. The page relays the approval to the linked node's `action_approve`. The linked node checks the passkey's assertion
+   itself, against the owner keys it trusts for approvals (`approval.peerKeys`, or `trustOwnerKeysFrom` with
+   `approval.origins`), and spends the nonce, as for every approved action: an assertion is taken once, for that card
+   only. Only then does it begin the manifest flow, with the one-shot grant the approval arms.
+
+GitHub's two returns go to the linked node with the proposal's id, and are taken only for the flow that approved begin
+made: the same proposal, page, organisation and kind, within the hour. The owner taps once. A disconnect is approved
+the same way (`github_link` with `disconnect` and the connection).
+
+Who can approve a `github_link` card on the linked node is who can approve any action proposal there:
+
+- the owner's passkey, with a key the linked node trusts for approvals: the page's button, as above, or the same card
+  on an approval page that lists the linked node's plans;
+- the owner's signed-in session on the linked node ("Approving in your own signed-in session"), for `begin` only: it
+  is never asked about a `disconnect`, which erases, and that card keeps its passkey;
+- the terminal of a static `admin` token on the linked node ("Approving a plan from the terminal"), for both.
+
+No other token approves one: the relay token, the linked node's operator and doctor tokens, and the page's node itself
+begin and disconnect nothing without one of these approvals.
+
+The linked node converts GitHub's code into the App and its key itself, so the key is written on the linked node alone,
+and `github_bindings` there shows the connection. What passes through this node is GitHub's one-hour code, in one
+relayed call's body: never logged, journaled or shown. This node keeps, in memory for an hour, which node each flow
+belongs to, its proposal and the App's name, and in `github-linked-apps.json` in its state directory (no secret in it)
+which linked node holds which App, and which installation GitHub made in a flow this node relayed.
+
+GitHub's later returns carry no `state` (the owner changed the repositories, or finished an install after the hour).
+GitHub sends them through the owner's own browser to `/approve/github/installed`, a public address, so a return
+without a live flow acts only with the owner's signed-in session on this page. Without it the page shows the GitHub
+page's passkey sign-in and goes on with the return after it; nobody else gets more than that sign-in, whatever
+installation the address names, and no node and no GitHub API is asked. With the session, one installation is read at
+most once a minute ("Read a moment ago" otherwise), and one read at a time: a reload while it runs is told "Being read
+now" and asks nothing. A read counts against the minute only once the update itself answered (or every node said it
+does not hold the installation, or two claim it), so the reload after "Not brought up to date yet" is read.
+
+Who brings the installation up to date (`github_link` step `refresh`: the node reads the installation again from
+GitHub with its own App's key and brings its runner group to the repositories GitHub names, so a repository the owner
+removes leaves the pool's group):
+
+- **An installation the file names.** This page saw GitHub make it for that node's App in a flow it relayed, and GitHub
+  never moves an installation to another App, so that node alone decides. It is asked whether its App still holds it
+  (`github_link` step `claim`: the node asks GitHub with its App's own key and writes nothing). If it does, it is
+  brought up to date. If GitHub tells it the installation is not its App's (404), nobody gets the update ("Not
+  connected"), whatever another node claims.
+- **Any other installation** (an install finished after the hour). This node and every linked node that holds an App
+  from this page are asked at the same time, all within 30 seconds together. A linked node's claim counts only when it
+  names an App this page relayed for that node, so a linked node can claim a return only for an App this page relayed
+  to it. Exactly one claim: that node brings it up to date. Two or more: nothing is done on any of them, and the page
+  names the nodes that claim it ("Claimed by more than one node"); disconnect it on the node that should not hold it,
+  then reload. None: "Not connected". A compromised node that claims, with its own App, an installation no other node
+  holds cannot be told apart here from an honest one: only GitHub knows, and only that App's key may ask it.
+- **A node that does not say.** Only GitHub's 404 means "not this App's". A node that does not answer within the bound,
+  or whose GitHub answers an error, a refusal or its rate limit (5xx, 403, 429), decides nothing: the page says "Not
+  brought up to date yet", names it, and changes nothing (no entry is removed from the file and no other node gets the
+  update) until it does.
+
+An installation found this way is not written to the file. A return of a flow is shown as connected only for the
+connection that flow made. This node sends the browser only to addresses on GitHub's own web host.
+
+What the linked node needs, once:
+
+- **Its relay token names `github_link`, `action_propose`, `plan_list` and `action_approve`.** Add them to the
+  `--tools` of the token this node holds for it in `approval.linkedHosts[].tokenFile` (see
+  [Asking a linked node: `node`](#asking-a-linked-node-node)). `github_link` is offered only to the linked node's
+  operators and to a token whose list names it; a doctor token without a list is not offered it and is refused.
+- **It trusts the owner's passkeys for this page.** `approval.peerKeys` (this page's host as a source, with this page's
+  origin) or `approval.trustOwnerKeysFrom` with `approval.origins`. A page whose passkeys it does not trust is told so
+  before any card is made (`NotApprovalHost`), and nothing is begun.
+- **It reaches GitHub's API**, as every node that mints runners does.
+
+When something goes wrong, the page says so in plain words:
+
+- A `node` that is not linked: "Not a linked node", naming the linked nodes. Nothing is begun.
+- A linked node on an older Arca, without `github_link`: it says the node runs an older Arca and to update it first.
+- The linked node does not answer before GitHub is opened: "Nothing was made on GitHub."
+- An approval that is replayed, made for another card, or made with a passkey the linked node does not trust: the
+  linked node refuses it in its own words, and nothing is begun.
+- Its answer does not come back when GitHub sends the browser back after **Create**: the page says the outcome is not
+  known yet and asks the linked node what it holds of the flow (step `flow`). If the node took the App, the page goes on
+  to GitHub's install screen; if it says it has not taken it yet, reload within the hour; if it cannot be asked, the
+  page says it does not know yet. GitHub holds the new App (the page names it, `Arca runners xxxxxx`); delete it at
+  `https://github.com/organizations/<org>/settings/apps` if you do not go on. The page never says nothing is stored
+  unless the linked node said so.
+- Its answer does not come back after **Install**: the page first reads the linked node's connections (step
+  `bindings`). If the installation is in use there, the page says it is connected. If the node cannot be asked yet,
+  GitHub holds the App and its installation and the linked node holds its key; whether it recorded the installation is
+  not known yet. Reload the page once the node answers: the reload reads the node's connections again, and goes on as
+  connected if the node recorded it while the page was not waiting. Only if it did not is the owner told how to
+  uninstall and delete the App.
+- A linked node that took GitHub's code but could not store the App keeps nothing of it (no key without its
+  connection) and names the App to delete.
+
+Device-code sign-ins and pushed configurations are not relayed: they connect only the node whose page it is.
 
 ### Mode 3: you push the configurations (push mode)
 
@@ -7368,8 +7663,9 @@ mint answers `Empty` and the pool waits.
 - **Device-code runners stay offline.** Their files (`.runner`, `.credentials`, `.credentials_rsaparams`) are in the
   store and `Signer::runner_files` reads them, but no host and no pool template reads them yet. The runners are
   registered on GitHub and stay offline until that is wired.
-- **The pool is not wired yet.** The runner pool's template does not call `Signer::mint` yet; until it does, App and
-  push connections mint only through `github_runner_mint`.
+- **The template pool is not wired.** The fixed-slot `github-runner-pool` template does not call `Signer::mint`. The
+  per-job pools of the node config's `runners` key do, for App connections ("Per-job runners: the first real job"
+  below); push connections still mint only through `github_runner_mint`.
 - **Who may mint.** Any `operator` token may call `github_runner_mint` and receive a runner's credential (above). To
   harden: the verb only for a token whose tool list names it, or the in-process call only.
 - **A restart while registering.** A kernel restart while a device-code connection is registering loses the flow
@@ -7419,6 +7715,87 @@ job attachment and disconnect, with the caller and the time. It holds no credent
 | `github_runner_mint` | operator | One just-in-time runner configuration for a connection's labels |
 | `github_mint_job` | operator | Records which job a minted runner took |
 | `github_disconnect` | operator | Ends a connection (above); destructive, so `confirm: false` refuses it |
+| `github_link` | operator, or a token whose `--tools` names it | The approval host's page connecting this node over the link ("One prepared link" above). `begin` and `disconnect` run only from a `github_link` proposal the owner approved with a passkey this node trusts; `created` and `installed` only for the flow that approval made; `refresh` reads an installation of an App this node holds again from GitHub; `claim` asks GitHub, writing nothing, whether one of its Apps holds an installation; `flow` and `bindings` read. Destructive, so `confirm: false` refuses it |
+
+## Per-job runners: the first real job
+
+The node config's `runners` key runs GitHub Actions jobs one per fresh virtual machine, each cloned from the runner
+image for its job and deleted after it. [`RUNNERS.md`](RUNNERS.md) is the design; this is what one node needs before a
+first real job, and how to read a pool.
+
+**What the node needs**
+
+1. **Kernel mode.** Only a kernel-mode node reads `runners`; it starts the pools when the kernel starts.
+2. **The runner image, in the pool's project.** `images/github-runner/build.sh ubuntu24` builds it
+   ([`images/github-runner/README.md`](../images/github-runner/README.md)) and leaves either the image
+   `arca-runner-image-<tag>` or, when the host is short of room, the stopped machine `arca-runner-image-<tag>` with a
+   snapshot `image`. The pool's `image` is `arca-runner-image-<tag>` for the first and `arca-runner-image-<tag>/image`
+   for the second. Never start or change the kept machine: every job machine is a copy of its snapshot.
+3. **Room in the project.** Each machine counts its class's full CPUs and memory against the Incus project's limits
+   (`incus project info <project>`) and against the pool's `budget`. Every other instance in the project counts too,
+   stopped ones included, so the kept image machine's own `limits.cpu` and `limits.memory` take their share. Make the
+   budget fit what the project has free: a project with an 8 GiB memory limit that holds a kept image machine of 1 GiB
+   has 7 GiB for job machines, so two machines of 4 GiB do not fit and two of 3 GiB do (the example below). A machine
+   the project has no room for is refused by Incus; the pool records it as a failure and waits before the next try.
+   **The network:** each pool gets a bridge of its own, `arcarun-<hash>`, which Arca makes when the pool starts (a /24
+   in `172.16.0.0/12` clear of the node's networks, `kernel.serviceCidr` and `kernel.reservedCidrs`) and deletes when
+   the pool is removed; the project must be allowed to make a network (an unrestricted runner project is). Every
+   machine gets Arca's card on it, replacing any `eth0` a profile gives, and no other device but its root disk: a
+   profile (or the image machine) that gives another card, a proxy, a passed-through device or another disk (a host
+   directory, a host block device, a shared volume) makes every create fail, so give the pool profiles without one. The card
+   reaches DNS on the bridge's gateway and the internet, and nothing else: no service, tenant or other job machine, no
+   private range, the tailnet range or the host's own addresses, and nothing reaches into it. The pool's ACL,
+   `arca-runner-<pool>`, is made when the pool starts (RUNNERS.md, "The job machine's network"). A pool's `network`
+   can name an existing bridge instead; on the shared service bridge a job could use up its DHCP addresses and stop
+   services and tenants from starting (RUNNERS.md says what else that costs).
+4. **The organisation's App connection and its runner group.** Connect the organisation on `/approve/github` with
+   "a GitHub App made for you" (Mode 2 above), pick the repositories that may send jobs, and give one label set per size
+   class. Send the owner one prepared link for it ("One prepared link, for this node or a linked node" above):
+   `/approve/github?mode=app&org=<org>&labels=<set>;<set>`, with `&node=<name>` when the pool runs on a linked node
+   that has no page of its own. The App's runner group, `Arca runners`, holds exactly those repositories. `github_bindings` lists the
+   connection's id (`gh-…`), its runner group and its label sets. A device-code or push connection cannot serve a pool.
+5. **`runners.pools` in the node config**, then a kernel restart (a restart ends the jobs running then: do it while
+   the queue is quiet):
+
+   ```json
+   "runners": { "pools": [ {
+     "name": "ci", "binding": "gh-…", "project": "ci",
+     "image": "arca-runner-image-ubuntu24-20261111-370/image",
+     "budget": { "cpu": 4, "memory": "6GiB" },
+     "classes": [ { "labels": ["acme-2vcpu-ubuntu-2404"], "cpu": 2, "memory": "3GiB", "max": 2 } ]
+   } ] }
+   ```
+
+   `binding` is the connection's id and the class's `labels` one of its label sets, exactly; leave `runnerGroupId`
+   unset (the connection's own group).
+6. **A workflow** in one of the picked repositories (a private one: see RUNNERS.md on public repositories) with
+   `runs-on:` that label set and `on: workflow_dispatch`, run by hand.
+
+**Reading a pool**
+
+- **The kernel's log.** `arca: runners: pool <name>: …` lines: the pool started (its classes, project and budget), a
+  machine that failed and why, a runner that could not be removed. A pool that could not start says so once.
+- **`alerts_list`.** `runner-signin` fires for a pool whose sign-in fails (bad credentials, App not installed,
+  forbidden, no connection of that id); the reason is in the kernel's log line.
+- **`<stateDir>/runners/<pool>/jobs.jsonl`.** One line per machine: runner, class, repository, run and job, result,
+  queue and assign times, `bootSeconds` (clone to runner start), `machineSeconds`, `runnerExit`, `logs` and `note`. A
+  machine that never ran a job writes a line with the job fields empty. The note `the runner exited <code> before it
+  took a job` means the runner refused its configuration or the image cannot run it: read its logs; the class waits
+  before the next machine.
+- **`<stateDir>/runners/<pool>/logs/<runner>/logs.tar.gz`** (root only, kept 7 days): `var/log/arca-job/runner.log`
+  (what `arca-job` and the runner printed, with each start and exit code) and the runner's `_diag` folder, e.g.
+  `sudo tar -xzOf <file> var/log/arca-job/runner.log`.
+- **`github_audit`.** Every runner configuration minted for the connection, with the runner's name and, once known, its
+  job.
+- **The pool's network:** `incus network list user.arcakernel.runner=<pool>` shows its own bridge, and
+  `incus network acl show arca-runner-<pool> --project <project>` its rules. A pool whose bridge or ACL could not be
+  made (no free /24, a named bridge that is not there or has no IPv4 address, its own bridge now overlapping a route
+  or a network that came since, or a network or an ACL of that name made by hand) does not
+  start, and the kernel's log says why. A pool removed from the config has its ACL and its bridge deleted at the next
+  kernel start (`arca: runners: pool <name> is gone: …`). An existing pool needs nothing in its config: at its next
+  start it moves to its own bridge.
+- **The machines alive now:** `incus list --project <project> user.arcakernel.runner=<pool>`. None stays after its job;
+  the pool deletes any marked machine it does not know at start and every five minutes.
 
 ## A pool of GitLab runners
 
@@ -8137,12 +8514,13 @@ against a fake GitHub API (a small HTTP server in the test that checks every tok
 `docker` (`tests/runner_pool/fake-docker.sh`, which plays a runner that takes one job with the configuration it was
 started with). It needs `bash`, `curl`, `jq`, `openssl` and `flock` on the machine that runs it. It covers
 registration with an App and with a token, one job per runner, replacement, admission by reserved and by free memory,
-the cap, the job records and their bound, the pause after failures, the refusal of the default runner group at the
-start and after a later change on GitHub, a public repository's warning, a runner that GitHub tells to update itself,
-the shared layer of the runner's files and both ways back from it, a token renewed before an old runner is removed,
-cleanup of exactly this pool's leftovers, the URL and API host rules, and that no credential is in any output, file
-or command line. `crates/arca/tests/services/vm_secrets.rs` and `create_settings.rs` cover the kernel's half against
-the fake Incus.
+admission with memory ceilings, the cap, distinct CPU assignments and LXCFS mount arguments for each class,
+registration waiting for LXCFS, the job records and their bound, the pause after failures, the refusal of the default
+runner group at the start and after a later change on GitHub, a public repository's warning, a runner that GitHub
+tells to update itself, the shared layer of the runner's files and both ways back from it, a token renewed before an
+old runner is removed, cleanup of exactly this pool's leftovers, the URL and API host rules, and that no credential
+is in any output, file or command line. `crates/arca/tests/services/vm_secrets.rs` and `create_settings.rs` cover the
+kernel's half against the fake Incus.
 
 The controller runs in these tests with nothing on its `PATH` but the stand-ins and the programs the script declares
 (`POOL_PROGRAMS`), so a program it starts without declaring fails them; the first boot checks that same list on the
@@ -8187,6 +8565,7 @@ Not proven yet, by these tests or on that node:
   mounted, and the daemon seeing the updated tools. A machine where it does not work falls back by itself, which is
   tested; that the layered start works is not;
 - jobs that use `container:` and `services:`;
+- the values of `nproc` and `MemTotal` in a real job for each runner class;
 - that GitHub lists a runner as `offline` when it is, and answers a repository's `private` field as its
   documentation says;
 - that the memory limit and the CPU ceiling of a slot's slice hold for a job's own containers, those it starts
@@ -8554,11 +8933,10 @@ own control group when the runner puts a limit there. Today's pool does not (the
 the job cannot read) and gives the job no variable with it, so on the pool the script uses the class's number from
 the workflow (`CI_SLOT_CPUS`). On a hosted runner it tells them nothing.
 
-rustup, the cargo registry, the target directory, npm's cache and the test browser are kept in the pool's
-`POOL_CACHE_DIR`, and Node in the runner's tool cache, so the next job in the same slot does not start from nothing.
-Each slot has its own, and the pool empties one that passes the slot's share of `dependencyCache`. The setup step
-prints what the cache holds; if the target directory alone comes close to that share, give the pool that serves
-this repository a larger `dependencyCache`.
+The setup step uses `POOL_CACHE_DIR` for rustup, the cargo registry, the target directory, npm's cache and the test
+browser, and the runner's tool cache for Node. A pool with `keepBetweenJobs: true` reuses them on the same slot
+until they exceed its share of `dependencyCache`. The setup step prints what the cache holds. With the default
+cache policy, each job sets them up again.
 
 **Comparing with GitHub's runners.** `.github/workflows/bench.yml` is started by hand only. It runs the `test` job
 twice on one commit, on `ubuntu-latest` and on the pool, and writes for each, in the run's summary: the CPU model,

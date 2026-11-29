@@ -66,12 +66,21 @@ Scale sets are GitHub's mechanism for runners that come and go with demand.
 - Each size class is one scale set, named after its first label, in the pool's runner group. A scale set receives
   only the jobs whose `runs-on` matches its labels, so the label a job asks for decides the size of its machine.
 - The runner group is GitHub's list of repositories that may send jobs here. It is the access control; a label is not.
+  When the App's installation lists no repository (the usual case: the App asks only for the organisation
+  permission, so GitHub offers no choice), Arca opens its own group to every private and internal repository of the
+  organisation (`visibility: all`), public repositories off; when it lists repositories, to exactly those. A group of
+  Arca's name it did not make is left as it is. The table, and how a change you make on GitHub is kept, are under
+  "Mode 2" in [OPERATING.md](OPERATING.md). `github_bindings` says which holds as `runnerGroup.access` (`all-private`,
+  `selected`, `unknown`; `none` for a connection made by Arca 0.45 or older that the next sync opens; `unchecked`
+  after a sync that failed) and in words as `runnerGroup.accessWords`.
 
 **Public repositories and fork pull requests.** A runner group serves a public repository only when its "Allow public
 repositories" setting is on. Then a pull request from a fork can carry its own workflow file naming the pool's label, and
 GitHub runs the pull request's copy of the workflow for `pull_request` events: anyone's code, with passwordless sudo, on
-a machine of the pool. No credential reaches the machine and the machine is destroyed after the job, but until
-per-person network isolation lands it sits on the host's network beside other jobs' machines. So, in GitHub's settings:
+a machine of the pool. No credential reaches the machine, the machine is destroyed after the job, and its network card
+reaches the internet only (see "The job machine's network" below): it sits on the pool's own bridge, and reaches no
+service, tenant or other job machine, no private network and none of the host's addresses. It is still anyone's code using the node's internet connection and
+its CPU. So, in GitHub's settings:
 
 - leave the runner group's "Allow public repositories" off for a pool that serves private repositories only;
 - before a pool serves a public repository, set that repository's (or the organisation's) Actions setting "Approval for
@@ -101,8 +110,10 @@ times. GitHub cannot narrow this permission to one runner group; the restraint i
 binding's runner group with the labels the person chose), and the key never leaves the kernel.
 
 **The pool signs in through the signer.** A pool's `binding` is a GitHub App connection the person made on the
-approval page (the one-link GitHub connect). A device-flow or push connection cannot mint runners: the signer refuses
-it, the pool only logs the refusal and tries again, and no runner ever starts. The pool asks the kernel's signer for the Actions service connection and for every
+approval page (the one-link GitHub connect). A device-flow or push connection cannot serve a pool. A device-flow one
+mints nothing. A push one does hand out the configurations its owner pushed (`github_runner_mint` answers them), but it
+has no Actions service connection: the signer answers the pool's sign-in with `Empty`, so the pool gets no scale set,
+logs the refusal, tries again, and never starts a machine. The pool asks the kernel's signer for the Actions service connection and for every
 runner configuration; the signer refuses a scale set outside the connection's runner group and labels outside the
 connection's label sets, and writes every mint to its audit log. The pool holds no key and no token of its own, and
 there is no token file to place.
@@ -120,7 +131,7 @@ The node config's `runners` key (a kernel-mode node only):
         "binding": "gh-acme",
         "budget": { "cpu": 16, "memory": "64GiB" },
         "project": "arcak-runners",
-        "image": "runner-ubuntu-2404",
+        "image": "arca-runner-image-ubuntu24-20261111-370/image",
         "storagePool": "default",
         "classes": [
           { "labels": ["acme-4vcpu-ubuntu-2404"], "cpu": 4, "memory": "16GiB", "diskGiB": 80, "warm": 1, "max": 4 }
@@ -131,35 +142,151 @@ The node config's `runners` key (a kernel-mode node only):
 }
 ```
 
-`binding` is the signer connection's id. The scale sets go into the runner group the connection made for the
-repositories the person picked. Leave `runnerGroupId` unset: a pool that names any other group makes its scale sets
-there, and the signer then refuses every runner configuration, since it mints only into the connection's own group.
+`binding` is the signer connection's id. The scale sets go into the runner group the connection made (above). A
+session's sign-in, the pool's start included, first brings that group up to date (the signer's `sync`, for twenty
+seconds at most, not again for ten minutes after one that succeeded); a sync that fails keeps the group as recorded,
+logs why, and is retried by the node itself after about a minute, doubling up to ten minutes. Leave
+`runnerGroupId` unset: a pool that names it does not run that sync, and a pool that names any other group makes its
+scale sets there, and the signer then refuses every runner configuration, since it mints only into the connection's
+own group.
 Each class's labels must be one of the connection's label sets. A class whose labels are not boots a machine, is
 refused at the mint and waits; it tries again every five minutes at most, one machine boot each time, and never runs a
 job.
-`name` is at most 52 characters: a machine's name is the pool's name, `-<class>-` and 8 hex digits, and Incus allows 63. `image` is a local image alias or fingerprint, or
-`<instance>/<snapshot>` of a stopped template VM in the same project.
+`name` is at most 52 characters: a machine's name is the pool's name, `-<class>-` and 8 hex digits, and Incus allows 63.
+`image` is the runner image [`images/github-runner/build.sh`](../images/github-runner/README.md) made for a tag:
+`arca-runner-image-<tag>/image` when the build kept the stopped machine `arca-runner-image-<tag>` with its snapshot
+`image` (it must be in the pool's project; never start or change it, every job machine is a copy of that snapshot), or
+`arca-runner-image-<tag>` when the build published it as an image. Any other local image alias or fingerprint, or
+`<instance>/<snapshot>` of a stopped VM in the pool's project, works the same way.
+`network` (optional) names an existing bridge for the machines' card; absent, the pool gets its own bridge (see "The
+job machine's network"). A named bridge must be visible from the pool's project (a project with `features.networks`
+sees its own networks only) and have an IPv4 address, its gateway: the pool's access rules are built from it. A
+`network` Incus does not have (a misspelling) stops the pool, and the kernel's log says so. Any `eth0` a profile of
+`profiles` gives is replaced by the card, and a profile or an image machine that gives any other device but the root
+disk and the agent drive (a second card, a proxy, a passed-through device, a disk from a host directory, a host block
+device or a shared volume) makes every create fail. `name` makes the pool's ACL `arca-runner-<name>`, which Incus allows up to 63
+characters.
 Records and logs go to `<stateDir>/runners/<pool>/`.
 
 ## The job machine
 
 1. **Clone.** `POST /1.0/instances` with `type: virtual-machine`, the runner image as source, the class's
-   `limits.cpu`, `limits.memory` and root disk size, in the pool's own Incus project and network, marked
-   `user.arcakernel.runner=<pool>`. On ZFS and Ceph RBD the root disk is a copy-on-write clone of the image's volume: about a
-   second, and it costs only the blocks the job writes.
+   `limits.cpu`, `limits.memory` and root disk size, the card below as `eth0` and the agent drive `agent`
+   (`{"type": "disk", "source": "agent:config"}`), in the pool's own Incus project, marked
+   `user.arcakernel.runner=<pool>`. The agent drive carries the Incus agent's config into the guest, so a job machine's
+   agent starts on a host whose QEMU has no 9p file sharing (the RHEL family's qemu-kvm, for one), where Incus has no
+   other way to give it; Incus builds the drive for each machine from the host's agent and that machine's own
+   certificates, so it shares nothing between jobs. On a storage pool whose driver clones volumes (btrfs, ZFS, Ceph RBD) the root disk is
+   a copy-on-write clone of the image's volume, and it costs only the blocks the job writes; on another driver
+   (`dir`, LVM without a thin pool) it is a full copy. Only btrfs is measured (below, "How it is proven"): the copy and
+   the start take one to two and a half seconds, the boot to a ready agent about 25 seconds. ZFS and Ceph RBD are
+   expected to clone the same way and are not measured: a Ceph pool clones only with `ceph.rbd.clone_copy` left on
+   (Incus's default), and only when the image or the kept machine is in the same storage pool as the job machines.
+   A copy of a kept machine's snapshot is also sent `volatile.apply_nvram=true`, so it gets fresh UEFI variables from
+   the host it runs on at its first start: a kept machine built on one host runs on another whose Incus names its
+   firmware files otherwise, and the machine keeps its Secure Boot setting (on by default). A machine made from an
+   image builds its variables that way anyway and is sent no such key. A kept machine moved between hosts needs a
+   runner project that is not restricted, or one with `restricted.virtual-machines.lowlevel=allow`: a restricted
+   project drops the key.
 2. **Boot and wait for the Incus agent.** The launcher never uses a network path into the VM.
 3. **Hand over.** The controller asks the signer for one JIT configuration (`workFolder` `/home/runner/work`) and the
    launcher writes it into the VM through the agent's file API, on `/run` (memory), mode 0600, owned by root (`arca-job`
    reads it as root). It is never in the instance's config, on a command line or in a log.
 4. **Run.** The launcher starts `arca-job` (a short script this repository ships and the launcher writes into the VM)
-   through the agent. It reads the JIT file, deletes it, starts the runner as `runner` in a login session (so
-   `/etc/environment` and limits apply, as on GitHub), and writes the runner's output to `/var/log/arca-job/`. The
-   runner takes exactly one job and exits.
+   through the agent. It stops the image's own `arca-runner.service` (which waits for a configuration handed over
+   another way), reads the JIT file, deletes it, starts the runner as `runner` in a login session (so the limits apply)
+   with `/etc/environment` loaded (as on GitHub), and writes the runner's output to `/var/log/arca-job/`. The runner
+   takes exactly one job and exits. `arca-job` runs the runner program itself (`bin/Runner.Listener run`), not its
+   `run.sh`: `run.sh` starts the runner again for ever after a "retryable" exit, and a configuration the runner cannot
+   use is one, so a refused configuration would keep the machine forever. `arca-job` starts it again after an update
+   exit (3 or 4, as `run.sh` does, at most three times) and once after a retryable exit (2), and then keeps the
+   runner's exit code.
 5. **Collect.** When the runner exits, `arca-job` packs its output and `_diag` into one archive. The launcher reads it
    through the agent and stores it on the host as `<state>/runners/<pool>/logs/<runner>/logs.tar.gz`, directory 0700
    and file 0600, owned by root. Logs older than seven days are deleted.
 6. **Destroy.** Force stop, delete. Nothing is reused. A destroy that fails (Incus refused it or timed out) is tried
    again, waiting longer each time, and the machine keeps its share of the budget until it is gone.
+
+**The job machine's network.** By default each pool has a bridge of its own, `arcarun-` and seven hex digits of the
+pool's name hashed. Arca makes it when the pool starts (or finds it and reuses it), marked
+`user.arcakernel.runner=<pool>`: a /24 with NAT, DHCP and DNS, no IPv6, and `dns.include_hosts` off, so its DNS does
+not hand a job the names in the host's `/etc/hosts` (it still forwards every other name to the host's resolver). Its
+subnet is the first /24 of `172.16.0.0/12`, tried from a point the pool's name fixes, that overlaps none of the node's
+`kernel.serviceCidr`, its `kernel.reservedCidrs`, a route of the host's main routing table (`/proc/net/route`, read
+the way `arca init` reads it), any Incus network's subnet in any project and the subnet of any address on an
+interface Incus lists; so a restart, or a rebuilt node with the same networks, gives the pool the same subnet. Routes
+the main table does not show (a VPN that keeps its routes in a table of its own, as Tailscale does in table 52) are
+not seen: name those ranges in `kernel.reservedCidrs`. At each start an existing bridge is checked again against the
+same list: when a route or a network that came since now meets its subnet, the pool does not start and the kernel's
+log names the bridge, its subnet and what it meets. Arca never renumbers it; remove what overlaps, or delete the
+bridge once no machine uses it and Arca makes a new one clear of it at the next start.
+
+A pool that is gone from the config has its bridge deleted at the next kernel start, after its ACL, and so does a
+pool that now names a `network`, or one renamed (the old name's bridge has no pool). Incus refuses either while a
+machine still uses it; the kernel says so and tries again at the next start. A network of the bridge's name without
+the pool's mark stops the pool and is left alone.
+
+Its own bridge keeps a job off the node's service bridge: there, a job's DHCP requests could take every free address
+of the service subnet (Incus accepts the DHCP broadcast before any rule, and checks only the frame's own MAC), so no
+new service, tenant or job machine would start until the leases lapse; every job machine would take an address that
+may sit inside a tenant's block; and the bridge's DNS would tell a job every instance name on it. A pool whose
+`network` names a shared bridge accepts all of that, and Incus also lets its machines reach port 53 of any
+`dns.nameservers` that bridge names.
+
+A known limit: on its own bridge a job can still take every address of that bridge's DHCP range (the `0.0.0.0`
+broadcast passes before the ACL). Services and tenants are not touched, but the pool's next machines get no address
+until those leases lapse (Incus's default lease is an hour), so one hostile pull request can stall that pool's jobs
+for about that long.
+
+**The job machine's card.** Arca builds it; no profile gives it, and it is the machine's only card. `eth0` is on the
+pool's bridge with `security.mac_filtering`, `security.ipv4_filtering` and `security.ipv6_filtering` on (the address
+is the one Incus's DHCP gives it; a bridge without IPv6 drops every IPv6 frame), both default actions `reject`, and
+the pool's network ACL `arca-runner-<pool>` in `security.acls`. It is named `enp5s0` in the guest whatever its PCI slot:
+the card carries `name: enp5s0` and the machine `agent.nic_config: true`, so the agent renames it at each start to the one
+interface the runner image configures (the agent drive takes a slot, and the guest's kernel would otherwise call it
+`enp4s0` and never ask for an address). The machine is made stopped and read back: one with
+any device but its root disk, that card and the agent drive exactly as Arca sends it (another card or a changed one, a proxy, an
+InfiniBand or passed-through device, a disk from a host directory, a host block device or a shared volume, an agent drive
+with a path or another source, from a profile or copied from the image machine) is deleted
+before it ever starts, and the create fails naming the device. Only then
+is it started. The ACL is made when the pool starts and found and reused at the next start; before each machine its rules
+are built again from the host's addresses as they are then and replaced when they changed (a new host address is
+rejected from the next machine on). It carries `user.arcakernel.runner=<pool>`; an ACL of that name without the mark
+stops the pool from starting and is left alone. A pool that is gone from the config has its ACL deleted at the next
+kernel start. The rules are a tenant service's, in the same order and shape, with the job's whole bridge subnet (at its
+real prefix) and the node's service subnet rejected instead of the subnet outside a block, since a job machine has no
+block of its own:
+
+- egress: reject the bridge's whole subnet and the service subnet; allow DHCP (udp 67) and DNS (udp and tcp 53) on the
+  gateway; reject the private ranges whole (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), the tailnet range
+  (`100.64.0.0/10`), link-local and loopback; reject all IPv6; reject multicast, broadcast, `0.0.0.0/8` and
+  `240.0.0.0/4`; reject the host's own addresses, the gateway among them; allow the rest (the internet);
+- ingress: none. The default `reject` refuses every connection into the machine, from the host, a neighbour or another
+  job machine; answers to what it opened pass.
+
+Incus does not keep the rules' order: it puts every `drop`, then every `reject`, then every `allow`, then the card's
+default action (`FirewallACLRules` in `internal/server/network/acl/acl_firewall.go`), so a reject always outweighs an
+allow. The gateway's DNS still answers although the gateway is in a rejected range: Incus's filter for a card that has
+an ACL accepts DNS (udp and tcp 53) to the bridge's own addresses, and a DHCP request sent from `0.0.0.0` to the
+broadcast address, before it reaches the ACL's rules (`nftablesInstanceBridgeFilter` in
+`internal/server/firewall/drivers/drivers_nftables_templates.go`). The allows for DHCP and DNS on the gateway state
+that intent; they open nothing themselves. Any other DHCP packet a machine sends from its own address to the gateway or
+the broadcast address meets a reject; whether a client's renewal needs one depends on the client, and it was not
+measured. The card's rules sit in the bridge's own filter, per port (`InstanceSetupBridgeFilter` in
+`drivers_nftables.go`, chains `in`, `fwd` and `out`), so they hold between two machines on the same bridge as much as
+towards the host; in the forward path Incus turns a reject into a drop, so a refused neighbour times out.
+
+**An existing pool after this change.** It needs nothing in its config: at its next start it gets its own bridge and
+its machines leave the bridge their project's profile gave them. The pool's project must be allowed to make a network
+(an unrestricted project, as a runner project is; with `features.networks` off the bridge lives in `default`), and
+`172.16.0.0/12` must have a free /24. A pool that should stay on a bridge it was on names it in `network`. A profile in
+`profiles` that gives a device other than the root disk, `eth0` or `agent` must lose it, or every create fails.
+
+**A runner that refuses its configuration.** A runner that exits with an error before it took a job (its
+configuration was refused, or the image cannot run it) is a failure, as a machine that could not boot is: its record
+carries the runner's exit code, its logs and the note `the runner exited <code> before it took a job`, its runner is
+removed from GitHub, and the class waits before it makes the next machine, longer after each failure in a row (five
+minutes at most).
 
 The pool never ends a runner that has a job: the job runs as long as it runs, and a failed read of the runner (Incus
 restarting or stalled) is not an exit, so the pool reads again five seconds later. A runner without a job whose reads
@@ -185,8 +312,10 @@ service cannot have that class of outage. A VM also runs systemd services, sets 
 **What the guest image must provide** (the contract with the image build):
 
 - user `runner` with passwordless sudo and membership of `docker`; Docker enabled as a systemd service;
-- the runner program in `/home/runner/actions-runner` (the pool setting `runnerDir` changes it);
+- the runner program in `/home/runner/actions-runner` (the pool setting `runnerDir` changes it; Arca's build makes it a
+  link to `/home/runner/runners/<version>`), started as `bin/Runner.Listener run`;
 - the Incus agent (Incus VM images from the image server carry it; a built image adds the `incus-agent` setup);
+- `systemctl`, when the image has its own `arca-runner.service` (Arca's build has; `arca-job` stops it);
 - `bash`, `tar`, `gzip`, `runuser` (util-linux).
 
 ## Size, budget and warm runners
@@ -242,8 +371,49 @@ time.
   config it minted, completes them. It can answer 401, 404 and 403 to drive the alert.
 - **Fake launcher** (tests): an in-memory machine per runner that "runs" a job when told.
 - **Incus launcher** (tests): against the repository's fake Incus, a machine is a marked virtual machine of its
-  class's size, and only the pool's marked machines are listed and destroyed. The runner hand-over (file pushes and
-  the exec) is a next test.
+  class's size with the card above, and only the pool's marked machines are listed and destroyed. The pool's own
+  bridge is made marked, with NAT and no IPv6, in a subnet clear of the service subnet, the reserved ranges and the
+  host's networks, the same each time, and reused without a write; a taken first choice moves it; a hand-made network
+  of its name stops the pool untouched; `network` puts the card on that bridge and closes its real prefix. A machine
+  that a profile gives a second card is deleted and its create fails. The ACL holds no ingress rule and the job rules,
+  is reused without a write, and is patched before a machine when the host gained an address. A hand-made ACL of its
+  name is never taken over, and a gone pool's ACL and bridge are deleted, and nothing else. The rules themselves are
+  checked against a model of Incus's weighing (`crates/arca-netproject/src/tenant.rs`): no address of the job's subnet
+  or the service subnet on any protocol, no private, tailnet, link-local, loopback, multicast or host address, the
+  internet, and no /24 assumed for a smaller bridge.
+- **Real Incus** (`crates/arca-runners/tests/real_incus_runner.rs`, ignored, run by hand with
+  `ARCA_REAL_RUNNER_PROOF=1`): on a real Incus with the runner image, one machine at a time, with a JIT configuration
+  of GitHub's shape that no runner can use (no GitHub credential and no call to GitHub). One test drives the launcher
+  step by step: clone, agent ready, hand-over, the runner's refusal, the configuration gone from the machine, the logs
+  (`runner.log` and `_diag`), destroy, nothing of the pool left and the image unchanged. The other runs a whole pool
+  (fake GitHub, real launcher) and finds the refusal recorded as above, the logs stored 0600 in a 0700 folder, the
+  runner removed and no machine left. Measured on a btrfs pool (Ubuntu 24.04 image, 2 vCPU, 4 GiB, two runs on
+  2026-11-27):
+
+  | Step | Time |
+  | --- | --- |
+  | Clone (copy-on-write copy of the image's snapshot, and the start) | 1.0 to 2.5 s |
+  | Boot to a ready Incus agent | 24.2 to 24.3 s |
+  | Hand-over (JIT file and `arca-job` written, the exec started) | 0.03 to 0.04 s |
+  | Runner refuses the configuration (exit 2, tried twice, 5 s apart) | 5.9 to 6.2 s |
+  | Destroy (force stop and delete) | 0.5 s |
+  | Pool: from the class asking for a machine to the job record | 31.6 s |
+
+  A third test proves the network from inside the pool's job machines on the pool's own bridge (made for the test and
+  deleted after it, as the ACL is), in a project without `features.networks`. Besides two job machines it makes two
+  throwaway machines with no rules of their own: the target, with a card on the pool's bridge and a card on the service
+  bridge and a listener the host reaches on both addresses, and the relay, with one card on the pool's bridge, which
+  must reach the target's service-bridge address through the host (the path a job would take) first. The gateway's
+  8443 and a private address outside both bridges are checked from the host too. So each refusal below is the job's
+  rules and nothing else's, and each must be a connect that timed out (exit 124); any other code fails the test. Run on
+  2026-11-27 (two job machines of 2 vCPU and 2 GiB): DNS on the gateway answered both (udp and tcp) and a public https
+  site answered; refused, each with exit 124: the target on the same bridge, the target into the job machine, the
+  second job machine into the first, the target's service-bridge address (which the relay reached), the gateway's 8443
+  and the private address. The machines, the bridge and the ACL are deleted on every exit path; the guard that deletes
+  them is made before the first of them. The two tests above pass with the pool on its own bridge and the machine made
+  stopped, checked, then started.
+
+  The runner refuses the made-up configuration at its own key check, before it calls any server.
 - **Dogfood** (our own organisation, one pool): a test workflow and one real CI job. Counted: jobs, pass rate, queue
   time, boot time. And the **state-leak test**: job N writes a marker file in `$HOME`, `/tmp`, `/opt` and the workspace,
   and builds a Docker image; job N+1 on the same class must find none of them.

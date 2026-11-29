@@ -172,7 +172,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 103] = [
+static VERBS: [Verb; 104] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -490,7 +490,7 @@ static VERBS: [Verb; 103] = [
     },
     Verb {
         name: "service_status",
-        summary: "One service, named by its name: its address, its ports, its links and its state, its recorded I/O limits when set, and for a virtual machine the settings it was created with. Never a secret. Use service_list first when the name is not known.",
+        summary: "One service, named by its name: its address, its ports, its links and its state, its recorded I/O limits when set, and for a virtual machine its current settings. Never a secret. Use service_list first when the name is not known.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -535,7 +535,7 @@ static VERBS: [Verb; 103] = [
     },
     Verb {
         name: "service_update",
-        summary: "Move a running container service made from an image by digest, or a local image pinned by fingerprint, to another one (or, with follow, say whether the node moves an Automagik server by itself): stopped, root rebuilt from the new image (data volume, config, secrets and firewall rules kept), started, checked within timeoutSeconds (120 by default); on any failure the old version is put back. A local image must already be in the project's image store. A service keeping its data on its root is refused unless eraseData. withTemplate also applies what its CURRENT template says, as service_reconfigure would, in the same restart. eraseData and withTemplate need an owner card (action_propose).",
+        summary: "Update a service in place. For a VM, propose settings from its template's createSettings. The owner sees the old and new values, then Arca writes the guest file and restarts the running VM. For a container, move to an OCI digest or an existing local image fingerprint, keeping its data volume, config, secrets and firewall rules. The node checks health within timeoutSeconds (default 120) and rolls back on failure. eraseData permits rebuilding a root that holds service data. withTemplate applies the current template in the same restart. settings, eraseData and withTemplate require owner approval. Use follow to change automatic Automagik image updates.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1035,7 +1035,7 @@ static VERBS: [Verb; 103] = [
     },
     Verb {
         name: "instance_restart",
-        summary: "Restart a running Incus instance that Arca owns or has adopted, gracefully, once the owner has approved it as an action proposal. Inside a tenant it needs no approval, from a token whose tool allowlist names it. A stopped instance is started instead, and the answer says so. An instance that is not Arca's is refused.",
+        summary: "Restart a running Incus instance that Arca owns or has adopted, gracefully, once the owner has approved it as an action proposal. Inside a tenant it needs no approval, from a token whose tool allowlist names it. A stopped instance is started instead, and the answer says so. A restart that fails and leaves the instance stopped is followed by one plain start, and the answer says that too. An instance that is not Arca's is refused.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1060,7 +1060,7 @@ static VERBS: [Verb; 103] = [
         summary_text: summary_tenant,
         cut: no_cut,
         params: tenant_create_params,
-        result: tenant_status_result,
+        result: tenant_create_result,
         target: Target::Node,
     },
     Verb {
@@ -1455,7 +1455,7 @@ static VERBS: [Verb; 103] = [
     },
     Verb {
         name: "github_bindings",
-        summary: "The GitHub organisations connected to this node: each one's id, mode (oauth, app or push), organisation, status, runner group, label sets and registered runners, and the device flows of the last day. Never a key, a grant, a token or a runner's credential.",
+        summary: "The GitHub organisations connected to this node: each one's id, mode (oauth, app or push), organisation, status, runner group (with what it is open to: `access` all-private, every private and internal repository of the organisation; selected, the installation's repositories; unknown, a group Arca did not make; none, no repository, which the next sync opens; unchecked, the last sync failed, `syncError` says why; and `accessWords`, the same in words), label sets and registered runners, and the device flows of the last day. Never a key, a grant, a token or a runner's credential.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -1526,6 +1526,21 @@ static VERBS: [Verb; 103] = [
         cut: no_cut,
         params: github_disconnect_params,
         result: github_binding_record,
+        target: Target::Node,
+    },
+    Verb {
+        name: "github_link",
+        summary: "The steps of a GitHub App connection that a linked node's approval host relays from its GitHub page. begin and disconnect run only from a github_link proposal approved on this node: the owner's passkey, checked against the owner keys it trusts, or this node's other owner approvals. created (this node converts GitHub's code and keeps the App's key alone) and installed take only the flow that approved begin made, once, within the hour. refresh brings an installation of its App up to date from GitHub; claim, flow and bindings only read. Only for operators and a token whose tool list names it.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: true,
+        untrusted: true,
+        output_key: None,
+        summary_text: summary_github_link,
+        cut: no_cut,
+        params: github_link_params,
+        result: github_link_result,
         target: Target::Node,
     },
     Verb {
@@ -2310,6 +2325,106 @@ fn github_mint_job_result() -> Value {
     result(vec![("ok", true, boolean())])
 }
 
+fn summary_github_link(v: &Value) -> String {
+    if let Some(binding) = v["binding"].as_str() {
+        return format!("GitHub connection {binding}");
+    }
+    if let Some(bindings) = v["bindings"].as_array() {
+        return format!("{} GitHub connection(s)", bindings.len());
+    }
+    if v["actionUrl"].is_string() {
+        return format!(
+            "GitHub App flow begun: {}",
+            v["appName"].as_str().unwrap_or("?")
+        );
+    }
+    format!(
+        "GitHub connection {} for {}: {}",
+        v["id"].as_str().unwrap_or("?"),
+        v["account"].as_str().unwrap_or("?"),
+        v["status"].as_str().unwrap_or("?")
+    )
+}
+
+fn github_link_params() -> Value {
+    with_confirm(params(vec![
+        (
+            "step",
+            true,
+            json!({ "description": "begin and disconnect (from an approved proposal only), created and installed (the flow an approved begin made), refresh (an installation of an App this node holds, read again from GitHub), claim (whether one of this node's Apps holds an installation, writing nothing), flow and bindings (reads).", "enum": ["begin", "created", "installed", "refresh", "claim", "flow", "bindings", "disconnect"], "type": "string" }),
+        ),
+        (
+            "origin",
+            true,
+            json!({ "description": "The page the owner connects from, which GitHub sends the browser back to: one whose owner passkeys this node trusts for approvals. begin binds it, and the later steps name the same.", "maxLength": 300, "minLength": 1, "type": "string" }),
+        ),
+        (
+            "org",
+            false,
+            json!({ "description": "begin: the organisation's login, checked as the page's own form checks it. created and installed: the same organisation.", "maxLength": 1000, "type": "string" }),
+        ),
+        (
+            "labelSets",
+            false,
+            json!({ "description": "begin: the runners' label sets, each as the person chose it, checked as the page's own form checks them.", "items": { "items": { "maxLength": 1000, "type": "string" }, "maxItems": 100, "type": "array" }, "maxItems": 100, "type": "array" }),
+        ),
+        (
+            "purpose",
+            false,
+            json!({ "description": "begin: runners or repositories, the workspace repositories App. created and installed: the same.", "enum": ["runners", "repositories"], "type": "string" }),
+        ),
+        (
+            "plan",
+            false,
+            json!({ "description": "created, installed and flow: the id of the approved proposal whose begin made the flow.", "maxLength": 16, "minLength": 16, "pattern": "^act-[0-9a-f]{12}$", "type": "string" }),
+        ),
+        (
+            "state",
+            false,
+            json!({ "description": "created, installed and flow: the manifest flow's state, as begin answered it.", "maxLength": 100, "type": "string" }),
+        ),
+        (
+            "code",
+            false,
+            json!({ "description": "created: GitHub's one-hour code from the page's return. Never logged or shown.", "maxLength": 200, "type": "string" }),
+        ),
+        (
+            "installationId",
+            false,
+            json!({ "description": "installed, refresh and claim: the installation GitHub's return named.", "minimum": 0, "type": "integer" }),
+        ),
+        ("binding", false, github_binding_schema()),
+        ("approval", false, approval_schema()),
+    ]))
+}
+
+fn github_link_result() -> Value {
+    result(vec![
+        ("actionUrl", false, string()),
+        ("manifest", false, string()),
+        ("state", false, string()),
+        ("appName", false, string()),
+        ("installUrl", false, string()),
+        ("known", false, boolean()),
+        ("installed", false, boolean()),
+        ("purpose", false, string()),
+        ("binding", false, string()),
+        ("account", false, string()),
+        (
+            "app",
+            false,
+            result(vec![
+                ("id", false, at_least(0)),
+                ("slug", false, string()),
+                ("settingsUrl", false, string()),
+            ]),
+        ),
+        ("bindings", false, array(github_binding_record())),
+        ("id", false, string()),
+        ("status", false, string()),
+    ])
+}
+
 fn github_disconnect_params() -> Value {
     with_confirm(params(vec![("binding", true, github_binding_schema())]))
 }
@@ -2467,6 +2582,8 @@ fn github_binding_record() -> Value {
         ),
         ("why", false, string()),
         ("labelSets", true, array(array(string()))),
+        ("syncError", false, string()),
+        ("syncRetryAt", false, at_least(0)),
         (
             "runnerGroup",
             false,
@@ -2475,6 +2592,13 @@ fn github_binding_record() -> Value {
                 ("name", true, string()),
                 ("createdByArca", true, boolean()),
                 ("warning", false, string()),
+                (
+                    "access",
+                    false,
+                    one_of(&["all-private", "selected", "unknown", "none", "unchecked"]),
+                ),
+                ("accessWords", false, string()),
+                ("repositories", false, array(string())),
             ]),
         ),
         (
@@ -3198,6 +3322,7 @@ fn function_result() -> Value {
             ])),
         ),
         ("destinations", false, json!({ "type": "array" })),
+        ("stateProblem", false, state_problem_schema()),
         ("internet", true, boolean()),
         ("triggers", true, json!({ "type": "array" })),
         ("limits", true, json!({ "type": "object" })),
@@ -3535,6 +3660,12 @@ fn tenant_status_result() -> Value {
     result(tenant_status_fields())
 }
 
+fn tenant_create_result() -> Value {
+    let mut fields = tenant_status_fields();
+    fields.push(("stateProblem", false, state_problem_schema()));
+    result(fields)
+}
+
 fn tenant_list_result() -> Value {
     result(vec![("tenants", true, array(tenant_status_result()))])
 }
@@ -3835,12 +3966,13 @@ pub fn may_call(scope: Scope, v: &Verb) -> bool {
     scope >= v.min_scope
 }
 
-/// The verbs a token reaches only as an operator (or admin), or by naming the verb in its tool list. Their minimum scope is
-/// viewer, so one narrow token can be made for them (a support triage token), but a viewer or doctor token with no list
-/// never reaches them: the support feed holds every filer's words, and the ack changes what each filer is told. A list
+/// The verbs a token reaches only as an operator (or admin), or by naming the verb in its tool list. The support feed's
+/// minimum scope is viewer, so one narrow token can be made for them (a support triage token), but a viewer or doctor token
+/// with no list never reaches them: the support feed holds every filer's words, and the ack changes what each filer is
+/// told. `github_link` (doctor) is the relay token's alone: an agent's doctor token with no list is not offered it. A list
 /// that names one widens rather than narrows, so a path that lets a caller pick its own list (an OAuth refresh) checks
 /// [`may_call_listed`] with no list against what was approved.
-pub const NAMED_ONLY: [&str; 2] = ["support_reports", "support_report_ack"];
+pub const NAMED_ONLY: [&str; 3] = ["support_reports", "support_report_ack", "github_link"];
 
 /// Whether a token of `scope` with the tool list `tools` (`None`: no list) may call `v`: [`may_call`], the list, and for a
 /// [`NAMED_ONLY`] verb an operator scope or a list that names it.
@@ -3894,7 +4026,7 @@ fn not_confirmed(name: &str) -> String {
         "deploy_rollback" => "nothing was rolled back",
         "deploy_remove" => "nothing was removed",
         "function_remove" => "nothing was removed",
-        "github_disconnect" => "nothing was disconnected",
+        "github_disconnect" | "github_link" => "nothing was disconnected",
         "instance_import_undo" => "nothing was removed",
         "instance_move" => "nothing was moved",
         _ => "nothing was deleted",
@@ -4555,7 +4687,7 @@ fn plan_list_result() -> Value {
 }
 
 /// The verbs an action proposal may name. The list is closed here and checked by the handler again.
-pub(crate) const ACTION_NAMES: [&str; 35] = [
+pub(crate) const ACTION_NAMES: [&str; 36] = [
     "reach_connect",
     "reach_disconnect",
     "service_create",
@@ -4591,6 +4723,7 @@ pub(crate) const ACTION_NAMES: [&str; 35] = [
     "route_remove",
     "instance_import",
     "instance_import_undo",
+    "github_link",
 ];
 
 /// A plan or action proposal id: a delete plan's 64 hex digits, or an action proposal's `act-` and twelve.
@@ -4669,7 +4802,7 @@ pub fn kernel_filled(action: &str) -> &'static [&'static str] {
 }
 
 /// One `args` of each action, as an assistant proposes it: the fields it must name, and no field in [`KERNEL_FILLED`].
-const ACTION_EXAMPLES: [(&str, &str); 35] = [
+const ACTION_EXAMPLES: [(&str, &str); 36] = [
     ("reach_connect", r#"{"kind":"tailscale"}"#),
     ("reach_disconnect", r#"{"name":"node-ts"}"#),
     ("service_create", r#"{"name":"nats","template":"nats"}"#),
@@ -4737,6 +4870,10 @@ const ACTION_EXAMPLES: [(&str, &str); 35] = [
     (
         "instance_import_undo",
         r#"{"project":"people","name":"web-1"}"#,
+    ),
+    (
+        "github_link",
+        r#"{"step":"begin","origin":"https://page.example.com","org":"acme","purpose":"runners","labelSets":[["self-hosted","linux"]]}"#,
     ),
 ];
 
@@ -5776,12 +5913,21 @@ fn service_create_params_base() -> Value {
                 "type": "boolean"
             },
             "settings": {
-                "description": "For a virtual-machine template that lists createSettings: the settings this one service gets in place of the template's defaults, by name. Only a listed name is taken, and a value has the type of the template's default; an address is a plain https address. Never a secret: service_status shows them. Fixed at create.",
+                "description": "For a virtual-machine template that lists createSettings: the settings this one service gets in place of the template's defaults, by name. Only a listed name is taken, and a value has the type of the template's default; an address is a plain https address. Never a secret: service_status shows them. The owner can change listed settings later with service_update.",
                 "type": "object"
             }
         },
         "required": ["template", "name"],
         "type": "object"
+    })
+}
+
+/// The `stateProblem` a create answers when it could not read the live state of some instances its address or MAC check
+/// is about.
+fn state_problem_schema() -> Value {
+    json!({
+        "description": "Present when the create could not read the live state of some instances its address or MAC check is about, in the time it gives those reads: which ones, and why. The create went on and counted their records, leases and devices, so only an address or a MAC that one of their guests set by itself could be missed.",
+        "type": "string"
     })
 }
 
@@ -5792,6 +5938,7 @@ fn service_create_result() -> Value {
         "maxLength": 4096,
         "type": "string"
     });
+    view["properties"]["stateProblem"] = state_problem_schema();
     with_run(&mut view);
     view
 }
@@ -5984,8 +6131,10 @@ pub fn cut_service_logs(v: &Value) -> Option<Value> {
     if start > 0 || out.iter().zip(&lines[start..]).any(|(a, b)| a != b) {
         let mut cut = json!({ "lines": out });
         // What the answer says about where its lines came from stays with the lines that are left.
-        if let Some(note) = v.get("note") {
-            cut["note"] = note.clone();
+        for key in ["note", "source", "journalNotRead"] {
+            if let Some(said) = v.get(key) {
+                cut[key] = said.clone();
+            }
         }
         Some(cut)
     } else {
@@ -6065,9 +6214,19 @@ fn service_logs_result() -> Value {
                 "maxItems": 200,
                 "type": "array"
             },
+            "journalNotRead": {
+                "description": "Present when source is console: why the journal was not read, in plain words. For an instance marked hung after a command that did not answer, it says that a stop and a start, or a restart, clears the mark.",
+                "maxLength": 400,
+                "type": "string"
+            },
             "note": {
                 "description": "Present when the lines are not the service's journal: on a node that only looks they are the instance's console log, since the journal is read by running a command inside the instance.",
                 "maxLength": 300,
+                "type": "string"
+            },
+            "source": {
+                "description": "Where the lines came from: journal (read inside the instance) or console (the instance's console log). A node of an earlier release leaves it out.",
+                "enum": ["journal", "console"],
                 "type": "string"
             }
         },
@@ -6205,6 +6364,12 @@ pub fn summary_service_release(_: &Value) -> String {
 
 /// A short line for a successful `service_update`.
 pub fn summary_service_update(v: &Value) -> String {
+    if v["changes"].get("settings").is_some() {
+        return v["message"]
+            .as_str()
+            .unwrap_or("VM settings updated.")
+            .to_string();
+    }
     if v.get("follow").is_some() {
         "Service's follow setting changed.".to_string()
     } else if v["updated"] == false {
@@ -6313,16 +6478,24 @@ fn service_update_params() -> Value {
 }
 
 fn service_update_params_base() -> Value {
+    let mut changes = template_changes_schema(
+        "With withTemplate or VM settings, action_propose supplies the changes for owner approval.",
+    );
+    changes["properties"]["settings"] = json!({"type":"object", "description":"The requested VM settings that differ, by name, with new and (when previously set) old values."});
     with_confirm(json!({
         "additionalProperties": false,
         "properties": {
             "approval": {
-                "description": "Only with eraseData or withTemplate: the one-shot grant of the approved action proposal. The owner approves the proposal, which says in words that the update erases the service's data, or shows every setting its template changes; this verb is not called with an approval of its own.",
+                "description": "Only with settings, eraseData or withTemplate: the one-shot grant of the approved action proposal. The owner approves the proposal, which says in words that the update erases the service's data, or shows every setting its template changes; this verb is not called with an approval of its own.",
                 "maxLength": 16384,
                 "minLength": 1,
                 "type": "string"
             },
-            "changes": template_changes_schema("Only with withTemplate: a proposal made with action_propose fills it in; the approved call applies it, in the same restart as the new image, only while it is still the difference."),
+            "changes": changes,
+            "settings": {
+                "type": "object",
+                "description": "For a VM, propose replacements for names in its installed template's createSettings. The card shows each previous and new value. A running VM restarts. A previously used, stopped VM boots briefly for delivery. A new VM receives the settings on first boot."
+            },
             "digest": {
                 "description": "The image to move to: sha256: and 64 lower-case hex digits. For an OCI image, the digest, and the service keeps its image's repository; for a service made from a local image pinned by fingerprint, the new image's fingerprint. Give it, or follow, not both.",
                 "pattern": "^sha256:[0-9a-f]{64}$",
@@ -6342,7 +6515,7 @@ fn service_update_params_base() -> Value {
                 "type": "boolean"
             },
             "timeoutSeconds": {
-                "description": "How many seconds the service's first port has to answer TCP after the start, 1 to 900. 120 when absent.",
+                "description": "How many seconds the service's health check has after the start, 1 to 900. 120 when absent.",
                 "maximum": 900,
                 "minimum": 1,
                 "type": "integer"
@@ -6362,7 +6535,7 @@ fn service_update_result() -> Value {
         "additionalProperties": false,
         "properties": {
             "changes": {
-                "description": "Present with withTemplate: the template's difference that was applied with the new image, as the owner's card showed it. No secret value is in it.",
+                "description": "Present with VM settings or withTemplate: the changes applied, as the owner's card showed them. No secret value is in it.",
                 "type": "object"
             },
             "digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
@@ -6377,7 +6550,7 @@ fn service_update_result() -> Value {
             },
             "readBack": read_back_schema(),
             "restarted": {
-                "description": "Present with noNewPrivileges: whether the service was restarted for it (true when it was running).",
+                "description": "Present with settings or noNewPrivileges: whether the service was restarted for it (true when it was running).",
                 "type": "boolean"
             },
             "service": { "type": "string" },
@@ -6386,7 +6559,7 @@ fn service_update_result() -> Value {
                 "type": ["string", "null"]
             },
             "updated": {
-                "description": "False when the service already ran this digest and nothing was changed. True when the image moved, or when only the no-new-privileges setting changed to match the template.",
+                "description": "Whether this call changed the image, VM settings or no-new-privileges setting.",
                 "type": "boolean"
             }
         },
