@@ -170,7 +170,7 @@ fn cases() -> Vec<(&'static str, Value, Value, &'static str)> {
         (
             "instance_move_finish",
             json!({ "move": "mv-abababababab", "approval": "0123456789abcdef" }),
-            json!({ "move": "mv-abababababab", "deleted": ["shop/web"], "kept": [], "message": "finished" }),
+            json!({ "move": "mv-abababababab", "deleted": ["shop/web"], "kept": [], "snapshotsDeleted": [], "message": "finished" }),
             "confirm is false: nothing was deleted and no approval was spent",
         ),
         (
