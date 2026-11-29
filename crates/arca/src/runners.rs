@@ -229,7 +229,7 @@ pub fn spawn(
                 routes,
             };
             incus_launcher(pool, &socket, &plan)
-                .map(|launcher| Arc::new(AnyLauncher::Incus(launcher)))
+                .map(|launcher| Arc::new(AnyLauncher::Incus(Box::new(launcher))))
         },
     )
     .map(Some)

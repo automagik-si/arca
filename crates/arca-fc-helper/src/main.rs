@@ -32,7 +32,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(why) = settings.check_folders() {
+    if let Err(why) = settings.check() {
         eprintln!("arca-fc-helper: refused: {why}");
         std::process::exit(2);
     }

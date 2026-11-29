@@ -75,14 +75,14 @@ pub trait Launcher: Send + Sync + 'static {
 
 /// The launcher a pool's config picked.
 pub enum AnyLauncher {
-    Incus(crate::incus::IncusLauncher),
+    Incus(Box<crate::incus::IncusLauncher>),
     Firecracker(crate::firecracker::FirecrackerLauncher),
 }
 
 impl AnyLauncher {
     fn inner(&self) -> &dyn Launcher {
         match self {
-            Self::Incus(launcher) => launcher,
+            Self::Incus(launcher) => launcher.as_ref(),
             Self::Firecracker(launcher) => launcher,
         }
     }

@@ -36,6 +36,8 @@ pub const SNAPSHOT_MEMORY: &str = "snap.mem";
 /// The guest's card's MAC: every restore keeps the snapshot's. Each machine is alone on its tap, so none collide, and a
 /// frame from a tap with another source is dropped.
 pub const GUEST_MAC: &str = "06:00:0a:d9:00:02";
+/// How many jail users the helper hands out from `uidBase`: one per `/30` of the three private ranges.
+pub const JAIL_USERS: u32 = ((1 << 24) + (1 << 20) + (1 << 16)) / 4;
 /// Where Firecracker's standard output and error go (the guest's serial console among them): nowhere on disk.
 pub const JAILER_OUTPUT: &str = "/dev/null";
 
@@ -54,15 +56,47 @@ pub struct Settings {
     pub store: PathBuf,
     /// The kernels and root files a pool names.
     pub images: PathBuf,
-    /// A jail's user is `uidBase + slot`, so no two job machines share one.
+    /// The first jail user: a jail's user follows from its `/30` ([`jail_uid`]), `uidBase` to
+    /// `uidBase + JAIL_USERS - 1`, a range no other user of the host may have.
     pub uid_base: u32,
     pub gid: u32,
 }
 
 impl Settings {
-    /// The jail, store and image folders and the folders above them: owned by root or by the helper's own user, and
-    /// closed to writes by anyone else, as the jailer's guide asks.
-    pub fn check_folders(&self) -> Result<(), String> {
+    /// The jail, store and image folders and every folder above them: owned by root or by the helper's own user,
+    /// and closed to writes by anyone else (a root-owned sticky folder such as `/tmp` aside), as the jailer's guide
+    /// asks; and a jail user range clear of root and system users.
+    pub fn check(&self) -> Result<(), String> {
+        if self.uid_base < 1000
+            || self
+                .uid_base
+                .checked_add(JAIL_USERS)
+                .is_none_or(|end| end > i32::MAX as u32)
+        {
+            return Err(format!(
+                "uidBase {} leaves no room for {JAIL_USERS} jail users above the system's",
+                self.uid_base
+            ));
+        }
+        let me = rustix::process::geteuid().as_raw();
+        for folder in [&self.jails, &self.store, &self.images] {
+            let mut path = Some(folder.as_path());
+            while let Some(at) = path {
+                let meta =
+                    fs::metadata(at).map_err(|error| format!("{}: {error}", at.display()))?;
+                let sticky = meta.mode() & 0o1000 != 0 && meta.uid() == 0;
+                if !meta.is_dir()
+                    || (meta.uid() != 0 && meta.uid() != me)
+                    || (meta.mode() & 0o022 != 0 && !sticky)
+                {
+                    return Err(format!(
+                        "{} must be a folder of root's (or the helper's user) that nobody else may write",
+                        at.display()
+                    ));
+                }
+                path = at.parent();
+            }
+        }
         Ok(())
     }
 
@@ -431,14 +465,24 @@ impl Command {
     }
 }
 
-/// The nftables rules of a pool: the job machines' egress-only rules (`docs/RUNNERS.md`).
+/// The nftables rules of a pool: the job machines' egress-only rules (`docs/RUNNERS.md`). A packet from a tap whose
+/// source MAC or address is not the one its machine was given, or any IPv6, is dropped before anything else sees it.
 pub fn nft_rules(pool: &str, subnet: &Subnet) -> String {
     let table = table_name(pool);
     let taps = format!("fc{}*", pool_tag(pool));
+    let given = (0..subnet.slots())
+        .map(|slot| format!("\"{}\" . {}", tap_name(pool, slot), subnet.guest(slot)))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "table inet {table} {{}}\n\
          delete table inet {table}\n\
          table inet {table} {{\n\
+         \x20 chain guard {{ type filter hook prerouting priority -300; policy accept;\n\
+         \x20   iifname \"{taps}\" meta nfproto ipv6 drop\n\
+         \x20   iifname \"{taps}\" ether saddr != {GUEST_MAC} drop\n\
+         \x20   iifname \"{taps}\" iifname . ip saddr != {{ {given} }} drop\n\
+         \x20 }}\n\
          \x20 chain input {{ type filter hook input priority -10; policy accept;\n\
          \x20   iifname \"{taps}\" drop\n\
          \x20 }}\n\
@@ -465,6 +509,23 @@ fn sh(program: &str, args: &[&str]) -> Result<(), String> {
         .map_err(|error| format!("{program}: {error}"))?;
     if output.status.success() {
         Ok(())
+    } else {
+        Err(format!(
+            "{program} {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+fn capture(program: &str, args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("{program}: {error}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err(format!(
             "{program} {}: {}",
@@ -538,6 +599,12 @@ pub fn key_of(inputs: &KeyInputs) -> String {
         hash.update(b"\n");
     }
     hash.update(format!("{} {}\n", inputs.cpus, inputs.mib).as_bytes());
+    for line in [&inputs.host_kernel, &inputs.cpu, &inputs.boot] {
+        hash.update(line.len().to_string().as_bytes());
+        hash.update(b":");
+        hash.update(line.as_bytes());
+        hash.update(b"\n");
+    }
     hash.finalize()
         .iter()
         .take(8)
@@ -546,8 +613,31 @@ pub fn key_of(inputs: &KeyInputs) -> String {
 }
 
 /// The host CPU's lines that matter to a snapshot, from `/proc/cpuinfo`'s first processor.
-pub fn host_cpu(_cpuinfo: &str) -> String {
-    String::new()
+pub fn host_cpu(cpuinfo: &str) -> String {
+    const KEPT: [&str; 7] = [
+        "vendor_id",
+        "cpu family",
+        "model",
+        "model name",
+        "stepping",
+        "microcode",
+        "flags",
+    ];
+    let first = cpuinfo.split("\n\n").next().unwrap_or_default();
+    first
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            let name = name.trim();
+            KEPT.contains(&name).then(|| {
+                format!(
+                    "{name}: {}",
+                    value.split_whitespace().collect::<Vec<_>>().join(" ")
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The key inputs of a class on this host.
@@ -565,22 +655,67 @@ pub fn key_inputs(
         rootfs: stamp(&settings.images.join(rootfs))?,
         cpus,
         mib,
-        host_kernel: String::new(),
-        cpu: String::new(),
+        host_kernel: fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map_err(|error| format!("the host kernel's release: {error}"))?
+            .trim()
+            .to_string(),
+        cpu: host_cpu(
+            &fs::read_to_string("/proc/cpuinfo")
+                .map_err(|error| format!("the host CPU: {error}"))?,
+        ),
         boot: boot.to_string(),
     })
 }
 
 /// What on this host would drop the packets the pool's taps forward, from `nft -j list chains`: a forward chain of
 /// another table whose policy is drop, and firewalld's own. Empty when nothing would.
-pub fn forward_blockers(_chains: &str, _own_table: &str) -> Vec<String> {
-    Vec::new()
+pub fn forward_blockers(chains: &str, own_table: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(chains) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut firewalld = false;
+    for item in value["nftables"].as_array().into_iter().flatten() {
+        let chain = &item["chain"];
+        let (Some(family), Some(table), Some(name)) = (
+            chain["family"].as_str(),
+            chain["table"].as_str(),
+            chain["name"].as_str(),
+        ) else {
+            continue;
+        };
+        if table == own_table || chain["hook"].as_str() != Some("forward") {
+            continue;
+        }
+        if table == "firewalld" {
+            if !firewalld {
+                firewalld = true;
+                found.push(format!(
+                    "firewalld filters forwarding (table {family} {table}, chain {name})"
+                ));
+            }
+        } else if chain["policy"].as_str() == Some("drop") {
+            found.push(format!(
+                "table {family} {table}, chain {name}, drops forwarded packets by default"
+            ));
+        }
+    }
+    found
 }
 
 /// The user a jail runs as: one per `/30` of every private range, so no two job machines on the host share one while
 /// the pools' subnets do not overlap.
-pub fn jail_uid(settings: &Settings, _subnet: &Subnet, slot: u32) -> u32 {
-    settings.uid_base + slot
+pub fn jail_uid(settings: &Settings, subnet: &Subnet, slot: u32) -> u32 {
+    let at = u32::from(subnet.base) + slot * 4;
+    let offset = [
+        (0x0a00_0000_u32, 8, 0_u32),
+        (0xac10_0000, 12, 1 << 24),
+        (0xc0a8_0000, 16, (1 << 24) + (1 << 20)),
+    ]
+    .iter()
+    .find(|(range, bits, _)| at & (u32::MAX << (32 - bits)) == *range)
+    .map_or(0, |(range, _, first)| first + (at - range));
+    settings.uid_base + offset / 4
 }
 
 /// Copies `from` to `to` copy-on-write when the file system can (a reflink: no block is copied), else in full.
@@ -647,11 +782,14 @@ pub fn jailer_command(
     name: &str,
     uid: u32,
 ) -> Result<std::process::Command, String> {
-    let console = fs::File::create(settings.jail(name).join("console.log"))
-        .map_err(|error| format!("the jail's console log: {error}"))?;
-    let errors = console
+    // Firecracker inherits these: its log and the guest's serial console, which a job could fill without end.
+    let output = fs::OpenOptions::new()
+        .write(true)
+        .open(JAILER_OUTPUT)
+        .map_err(|error| format!("{JAILER_OUTPUT}: {error}"))?;
+    let errors = output
         .try_clone()
-        .map_err(|error| format!("the jail's console log: {error}"))?;
+        .map_err(|error| format!("{JAILER_OUTPUT}: {error}"))?;
     let mut jailer = std::process::Command::new(&settings.jailer);
     jailer
         .args(["--id", name])
@@ -674,7 +812,7 @@ pub fn jailer_command(
         ])
         .args(["--", "--api-sock", &format!("/{API_SOCKET}")])
         .stdin(Stdio::null())
-        .stdout(console)
+        .stdout(output)
         .stderr(errors)
         .process_group(0);
     Ok(jailer)
@@ -686,6 +824,8 @@ fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
     if !parent.exists() {
         fs::create_dir(&parent).map_err(|error| format!("{}: {error}", parent.display()))?;
     }
+    // The jail's sockets are made by Firecracker under this mask: its user and the jails' group only.
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o007));
     let mut jailer = jailer_command(settings, name, uid)?
         .spawn()
         .map_err(|error| format!("{}: {error}", settings.jailer.display()))?;
@@ -711,14 +851,62 @@ fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
 
 /// A new jail folder of the pool, with its mark; its `root` folder is the chroot.
 pub fn new_jail(settings: &Settings, pool: &str, name: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt as _;
     let jail = settings.jail(name);
-    if jail.exists() {
+    if fs::symlink_metadata(&jail).is_ok() {
         return Err(format!("the jail {name} exists already"));
     }
     let root = jail.join("root");
-    fs::create_dir_all(&root).map_err(|error| format!("{}: {error}", root.display()))?;
+    let parent = jail.parent().ok_or("a jail has a parent folder")?;
+    fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    let root_user = rustix::process::geteuid().is_root();
+    for folder in [&jail, &root] {
+        fs::DirBuilder::new()
+            .mode(0o750)
+            .create(folder)
+            .map_err(|error| format!("{}: {error}", folder.display()))?;
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o750))
+            .map_err(|error| format!("{}: {error}", folder.display()))?;
+        if root_user {
+            chown(folder, 0, settings.gid)?;
+        }
+    }
     fs::write(jail.join("arca-pool"), pool).map_err(|error| format!("the jail's mark: {error}"))?;
     Ok(root)
+}
+
+/// Moves one file a jail made into the store, owned like the store and read only. A link, or a file with another
+/// name elsewhere, is refused: the jail's user can write the folder it comes from, the helper runs as root.
+fn keep_file(from: &Path, to: &Path, owner: (u32, u32)) -> Result<(), String> {
+    use rustix::fs::{Mode, OFlags};
+    let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", from.display());
+    let file = rustix::fs::open(
+        from,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|error| failed(&error))?;
+    let stat = rustix::fs::fstat(&file).map_err(|error| failed(&error))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+        || stat.st_nlink != 1
+    {
+        return Err(failed(&"not a plain file of the jail's own"));
+    }
+    rustix::fs::fchown(
+        &file,
+        Some(rustix::fs::Uid::from_raw(owner.0)),
+        Some(rustix::fs::Gid::from_raw(owner.1)),
+    )
+    .map_err(|error| failed(&error))?;
+    rustix::fs::fchmod(&file, Mode::from_raw_mode(0o444)).map_err(|error| failed(&error))?;
+    fs::rename(from, to).map_err(|error| failed(&error))?;
+    // The name moved may have been swapped between the checks and the rename: the kept file must be the one checked.
+    let kept = fs::symlink_metadata(to).map_err(|error| failed(&error))?;
+    if kept.ino() != stat.st_ino || kept.dev() != stat.st_dev {
+        let _ = fs::remove_file(to);
+        return Err(failed(&"the file changed while it was kept"));
+    }
+    Ok(())
 }
 
 fn end(settings: &Settings, pool: &str, name: &str) -> Result<(), String> {
@@ -760,7 +948,10 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             fs::write("/proc/sys/net/ipv4/ip_forward", "1")
                 .map_err(|error| format!("IPv4 forwarding: {error}"))?;
             with_input("nft", &["-f", "-"], &nft_rules(pool, subnet))?;
-            Ok(json!({ "forward": Vec::<String>::new() }).to_string())
+            let blockers = capture("nft", &["-j", "list", "chains"])
+                .map(|chains| forward_blockers(&chains, &table_name(pool)))
+                .unwrap_or_default();
+            Ok(json!({ "forward": blockers }).to_string())
         }
         Command::NetDown { pool } => {
             let _ = sh("nft", &["delete", "table", "inet", &table_name(pool)]);
@@ -840,15 +1031,22 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             }
             let class = settings.store.join(pool).join(key);
             let part = settings.store.join(pool).join(format!("{key}.part"));
+            let store = fs::metadata(&settings.store)
+                .map_err(|error| format!("{}: {error}", settings.store.display()))?;
             let _ = fs::remove_dir_all(&part);
             fs::create_dir_all(&part).map_err(|error| format!("{}: {error}", part.display()))?;
-            for file in [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY] {
-                let kept = part.join(file);
-                fs::rename(jail.join("root").join(file), &kept)
-                    .map_err(|error| format!("{file}: {error}"))?;
-                chown(&kept, 0, 0)?;
-                fs::set_permissions(&kept, fs::Permissions::from_mode(0o444))
-                    .map_err(|error| error.to_string())?;
+            let kept = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY]
+                .iter()
+                .try_for_each(|file| {
+                    keep_file(
+                        &jail.join("root").join(file),
+                        &part.join(file),
+                        (store.uid(), store.gid()),
+                    )
+                });
+            if let Err(why) = kept {
+                let _ = fs::remove_dir_all(&part);
+                return Err(why);
             }
             let _ = fs::remove_dir_all(&class);
             fs::rename(&part, &class).map_err(|error| format!("{}: {error}", class.display()))?;

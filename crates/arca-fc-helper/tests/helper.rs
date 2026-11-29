@@ -322,7 +322,7 @@ fn firecrackers_output_goes_to_no_file() {
     fs::write(
         &jailer,
         format!(
-            "#!/bin/sh\nreadlink /proc/self/fd/1 > {out}/out1\nreadlink /proc/self/fd/2 > {out}/out2\n\
+            "#!/bin/sh\none=$(readlink /proc/$$/fd/1)\ntwo=$(readlink /proc/$$/fd/2)\necho \"$one\" > {out}/out1\necho \"$two\" > {out}/out2\n\
              head -c 1000000 /dev/zero\nhead -c 1000000 /dev/zero >&2\n",
             out = lab.dir.display()
         ),
@@ -417,12 +417,14 @@ fn inputs() -> KeyInputs {
     }
 }
 
+type Change = fn(&mut KeyInputs);
+
 #[test]
 fn a_change_to_any_key_input_makes_a_new_key() {
     let base = key_of(&inputs());
     assert_eq!(base.len(), 16);
     assert_eq!(base, key_of(&inputs()), "the same inputs, the same key");
-    let changes: [(&str, fn(&mut KeyInputs)); 8] = [
+    let changes: [(&str, Change); 8] = [
         ("firecracker", |inputs| inputs.firecracker.push('9')),
         ("kernel", |inputs| inputs.kernel.push('9')),
         ("rootfs", |inputs| inputs.rootfs.push('9')),

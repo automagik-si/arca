@@ -390,10 +390,14 @@ impl<A: Access, L: Launcher> Pool<A, L> {
     }
 
     /// How many runners GitHub may count on for a class: its machines now, plus what the free budget holds, up to
-    /// its max.
+    /// its max; none while the launcher cannot make the class's machines yet.
     pub fn capacity(&self, class: usize) -> u32 {
-        let state = self.lock();
         let config = &self.config.classes[class];
+        // A class the launcher cannot make yet (its Firecracker snapshot is being made) has no room at all.
+        if !self.launcher.class_ready(config.cpu, config.memory) {
+            return 0;
+        }
+        let state = self.lock();
         let live = live_of(&state, class);
         let free_cpu = self.config.budget.cpu.saturating_sub(state.cpu_used) / config.cpu.max(1);
         let free_memory =
@@ -465,6 +469,7 @@ impl<A: Access, L: Launcher> Pool<A, L> {
     /// Starts the machines a class wants and has room for, and ends one idle machine above what it wants.
     pub fn reconcile(self: &Arc<Self>, class: usize) {
         let config = &self.config.classes[class];
+        let makeable = self.launcher.class_ready(config.cpu, config.memory);
         let mut spawn = Vec::new();
         {
             let mut state = self.lock();
@@ -476,6 +481,7 @@ impl<A: Access, L: Launcher> Pool<A, L> {
             let wanted = config.warm.saturating_add(assigned).min(config.max);
             let mut live = live_of(&state, class);
             while live < wanted
+                && makeable
                 && now >= state.classes[class].retry_at_ms
                 && state.cpu_used + config.cpu <= self.config.budget.cpu
                 && state.memory_used + config.memory <= self.config.budget.memory
