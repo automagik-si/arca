@@ -51,6 +51,34 @@ pub const POOL_USERS: u32 = 1 << 14;
 pub const JAIL_USERS: u32 = POOLS * POOL_USERS;
 /// Where Firecracker's standard output and error go (the guest's serial console among them): nowhere on disk.
 pub const JAILER_OUTPUT: &str = "/dev/null";
+/// The umask the helper sets before anything else: a mode it makes is its own, never its caller's (a service manager's
+/// `UMask=0077`, which sudo keeps, made the jailer's folder 0700 and closed the jails to the launcher). The jailer
+/// alone runs under [`JAIL_UMASK`].
+pub const HELPER_UMASK: u32 = 0o022;
+/// The umask the jailer and its Firecracker run under: the sockets they make are the jail user's and the group's.
+pub const JAIL_UMASK: u32 = 0o007;
+/// The mode of every folder the helper makes outside a jail: the jailer's folder, the store's pool and class
+/// folders, the jails' cgroups.
+pub const FOLDER_MODE: u32 = 0o755;
+/// A jail's folder and its `root`: root's, with the jails' group.
+pub const JAIL_MODE: u32 = 0o750;
+
+/// Sets [`HELPER_UMASK`]: the helper's first step, before it reads or makes anything.
+pub fn set_umask() {
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(HELPER_UMASK));
+}
+
+/// Makes `path` and the folders above it that are missing, and gives `path` `mode` whatever the umask.
+fn folder(path: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(mode)
+        .create(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
 
 /// The helper's settings, from its root-owned file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -758,11 +786,17 @@ pub fn jail_uid(settings: &Settings, users: u32, slot: u32) -> u32 {
 /// Copies `from` to `to` copy-on-write when the file system can (a reflink: no block is copied), else in full.
 /// `true` when it was a reflink.
 pub fn clone_file(from: &Path, to: &Path) -> Result<bool, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let source = fs::File::open(from).map_err(|error| format!("{}: {error}", from.display()))?;
     let target = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o644)
         .open(to)
+        .map_err(|error| format!("{}: {error}", to.display()))?;
+    // Readable by the jail's user whatever the umask (a kernel cloned into a jail); a root disk is closed after.
+    target
+        .set_permissions(fs::Permissions::from_mode(0o644))
         .map_err(|error| format!("{}: {error}", to.display()))?;
     if rustix::fs::ioctl_ficlone(&target, &source).is_ok() {
         return Ok(true);
@@ -865,12 +899,10 @@ pub fn jailer_command(
 
 /// Starts the jailer on a jail whose files are in place.
 fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
-    let parent = Path::new("/sys/fs/cgroup").join(PARENT_CGROUP);
-    if !parent.exists() {
-        fs::create_dir(&parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-    }
+    let parent = Path::new(CGROUPS).join(PARENT_CGROUP);
+    folder(&parent, FOLDER_MODE)?;
     // The jail's sockets are made by Firecracker under this mask: its user and the jails' group only.
-    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o007));
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(JAIL_UMASK));
     run_jailer(jailer_command(settings, name, uid)?)
 }
 
@@ -929,19 +961,17 @@ pub fn new_jail(settings: &Settings, pool: &str, name: &str) -> Result<PathBuf, 
     }
     let root = jail.join("root");
     let parent = jail.parent().ok_or("a jail has a parent folder")?;
-    // The jailer's folder for every jail: nobody else may write it (`Settings::check` refuses it otherwise).
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(parent)
-        .map_err(|error| format!("{}: {error}", parent.display()))?;
+    // The jailer's folder for every jail: nobody else may write it (`Settings::check` refuses it otherwise), and the
+    // launcher passes through it to the jail's sockets. Its mode is set each time, so one a caller's umask closed is
+    // opened again.
+    folder(parent, FOLDER_MODE)?;
     let root_user = rustix::process::geteuid().is_root();
     for folder in [&jail, &root] {
         fs::DirBuilder::new()
-            .mode(0o750)
+            .mode(JAIL_MODE)
             .create(folder)
             .map_err(|error| format!("{}: {error}", folder.display()))?;
-        fs::set_permissions(folder, fs::Permissions::from_mode(0o750))
+        fs::set_permissions(folder, fs::Permissions::from_mode(JAIL_MODE))
             .map_err(|error| format!("{}: {error}", folder.display()))?;
         if root_user {
             chown(folder, 0, settings.gid)?;
@@ -1125,7 +1155,8 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             let store = fs::metadata(&settings.store)
                 .map_err(|error| format!("{}: {error}", settings.store.display()))?;
             let _ = fs::remove_dir_all(&part);
-            fs::create_dir_all(&part).map_err(|error| format!("{}: {error}", part.display()))?;
+            folder(&settings.store.join(pool), FOLDER_MODE)?;
+            folder(&part, FOLDER_MODE)?;
             let kept = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY]
                 .iter()
                 .try_for_each(|file| {
