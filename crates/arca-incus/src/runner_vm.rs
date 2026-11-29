@@ -261,6 +261,19 @@ impl RunnerVms {
             .collect();
         if !others.is_empty() {
             let named = others.join(", ");
+            // Arca's card replaces a profile's `eth0` whole: a changed one is not a profile's doing.
+            let card = others.iter().any(|other| other.starts_with("eth0 ("));
+            let mut advice = Vec::new();
+            if others.len() > usize::from(card) {
+                advice.push(
+                    "the others came from a profile or the image machine: give the pool profiles and an image without one",
+                );
+            }
+            if card {
+                advice.push(
+                    "Arca's card read back changed from the one it sent, which no profile can do (Arca's card replaces a profile's eth0 whole)",
+                );
+            }
             let deleted = self.destroy(&spec.name);
             // The create landed, so this is not a refusal before any write: it says what became of the machine.
             return Err(IncusError::AppliedUnconfirmed(Box::new(
@@ -275,12 +288,13 @@ impl RunnerVms {
                     uuid: None,
                     owner: None,
                     reason: format!(
-                        "the job machine had a device other than its root disk, Arca's card and its agent drive ({named}, from a profile or the image machine), so it was {} before it started; give the pool profiles and an image without one",
+                        "the job machine had a device other than its root disk, Arca's card and its agent drive ({named}), so it was {} before it started; {}",
                         if deleted.is_ok() {
                             "deleted"
                         } else {
                             "left to be deleted"
-                        }
+                        },
+                        advice.join("; ")
                     ),
                 },
             )));
@@ -780,8 +794,9 @@ fn operation_id(text: &str) -> bool {
 }
 
 /// The name a job machine's card is given inside the guest, as every other Arca virtual machine's is (Rule 59, the kernel's
-/// `VM_NIC_NAME`): the one interface the public images configure. The agent drive takes a PCI slot, so the guest's kernel
-/// would name the card by another slot; with `agent.nic_config` the agent renames it to this name.
+/// `VM_NIC_NAME`): the one interface the public images configure. The guest's kernel names the card by its PCI slot, which
+/// depends on the host's QEMU: without 9p there is one PCIe port fewer, and the card would be `enp4s0`. With
+/// `agent.nic_config` the agent renames it to this name.
 const NIC_NAME: &str = "enp5s0";
 
 /// The name of a job machine's agent drive: Incus gives the guest a drive named `agent` as the `incus_agent` CD-ROM.
