@@ -245,8 +245,9 @@ pool's bridge with `security.mac_filtering`, `security.ipv4_filtering` and `secu
 is the one Incus's DHCP gives it; a bridge without IPv6 drops every IPv6 frame), both default actions `reject`, and
 the pool's network ACL `arca-runner-<pool>` in `security.acls`. It is named `enp5s0` in the guest whatever its PCI slot:
 the card carries `name: enp5s0` and the machine `agent.nic_config: true`, so the agent renames it at each start to the one
-interface the runner image configures (the agent drive takes a slot, and the guest's kernel would otherwise call it
-`enp4s0` and never ask for an address). The machine is made stopped and read back: one with
+interface the runner image configures. The guest's kernel names the card by its PCI slot, which depends on the host's
+QEMU: on a host without 9p there is one PCIe port fewer, so the card would be `enp4s0` and the guest would never ask for
+an address. The machine is made stopped and read back: one with
 any device but its root disk, that card and the agent drive exactly as Arca sends it (another card or a changed one, a proxy, an
 InfiniBand or passed-through device, a disk from a host directory, a host block device or a shared volume, an agent drive
 with a path or another source, from a profile or copied from the image machine) is deleted
@@ -306,10 +307,14 @@ start, and any it finds every five minutes after (a machine an earlier destroy o
 again destroys every machine of the pool, busy or not, and the jobs on them fail on GitHub and write no record here.
 Until adoption lands, deploy a node with a pool when its queue is quiet.
 
-**Why a VM and not a container.** Docker inside an LXC container depends on the host's LXC and runc settings, and a
-runc security fix in November 2025 broke it on Incus and other LXC hosts until their configuration changed. A CI
-service cannot have that class of outage. A VM also runs systemd services, sets its own sysctls, can offer `/dev/kvm`
-(nested virtualisation, a separate size class), and is a hardware boundary between jobs.
+**Why a virtual machine, and why a restored microVM.** A job's machine has a kernel of its own, runs Docker as a
+normal systemd service, sets its own sysctls, can offer `/dev/kvm` (nested virtualisation, a separate size class), and
+is a hardware boundary between jobs. Booting a whole machine for each job costs about a minute (the Incus launcher,
+above). The Firecracker launcher (below) instead restores each job's microVM from a snapshot of its class's machine
+taken with systemd, Docker and the agent already up: from the restore call to the runner started takes about a second.
+Neither launcher runs a job in a container. Docker inside an LXC container depends on the host's LXC and runc
+settings: a runc security fix in November 2025 broke it on Incus and other LXC hosts until their configuration
+changed.
 
 **What the guest image must provide** (the contract with the image build):
 
@@ -401,8 +406,9 @@ class's boot: the launcher's drop ends it. The snapshot is a full copy of the cl
    the guest powered off) counts as a runner that exited `-1`: the job record says so, and no read is waited on.
 5. `destroy`: the helper kills the jail's cgroup, deletes the tap and the jail with the job's disk. Nothing is reused.
 6. `existing`: the helper lists the jails marked with the pool's name, less the class boot the snapshot maker has
-   under way, so the pool's sweep ends the ones it does not know, as it does Incus machines. At the launcher's start
-   every jail of the pool is ended, a class boot of an earlier run too.
+   under way, so the pool's sweep ends the ones it does not know, as it does Incus machines; a `destroy` of a class
+   boot under way is refused. At the kernel's start, before any Firecracker pool starts, every jail on the host is
+   ended, a class boot of an earlier run and the jails of a pool gone from the configuration too (below).
 
 A snapshot is restored once per job and never resumed twice into the same state without step 2. What step 2 does not
 change is the same in every restore of a class, as it would be in clones of one machine:
@@ -480,11 +486,16 @@ anything else is refused before any action:
 | `prune <pool> <key>...` | deletes the pool's snapshots whose key is not listed |
 | `end <pool> <name>` | kills the jail's cgroup, deletes its tap, its jail and the job's disk |
 | `list <pool>` | the pool's jails |
+| `pools` | every pool the host's jails are marked with |
 
 A slot is the job machine's `/30` in the pool's subnet: its tap's name and both addresses follow from it. Its jail's
 user is `uidBase + index × 16384 + slot`, where `index` is the pool's place among the node's Firecracker pools (in the
-configuration's order, at most 256 pools) and 16384 the slots of the largest subnet, a `/16`: no two job machines on
-the host share a user, whatever the pools' subnets. `uidBase` to `uidBase + 4194303` must be no other user's. The helper is a crate of its own
+configuration's order, at most 256 pools) and 16384 the slots of the largest subnet, a `/16`. A pool's index changes
+when a Firecracker pool is added before it, removed or moved, so a jail left by the run before may run as a user that
+another pool now hands out. So at the kernel's start, before any Firecracker pool starts, every jail on the host is
+ended, whichever pool's mark it carries, and while one of them could not be ended no Firecracker pool starts. No two job
+machines on the host share a user, whatever the pools' subnets and however the pool list changed across a restart.
+`uidBase` to `uidBase + 4194303` must be no other user's. The helper is a crate of its own
 ([`crates/arca-fc-helper`](../crates/arca-fc-helper)), four dependencies, built static. Keep the jail folder's path
 short: a jail's sockets live in it and a Unix socket's path is at most 107 bytes.
 
@@ -498,10 +509,16 @@ fails, Firecracker's log. Nothing a microVM does can grow a file on the host:
   quotes what it holds, read without waiting and without following a link.
 - The jailer's own errors (before it hands the jail to its daemon) go to the helper through a pipe; a failed
   `jail-boot` or `jail-restore` quotes their first 64 KiB, and the rest is read and dropped.
+- The jailer the helper waits for exits 0 right after its first fork, so a failure after that fork (the daemon's
+  `setsid` and second fork, the clone into a new PID namespace, the pid file, the exec of Firecracker) is quoted
+  nowhere: it shows only as the launcher's 10 s wait for the API socket, with nothing in Firecracker's log.
 
-A pool taken out of the configuration leaves its things on the host: its nftables table
-(`nft delete table inet arca_fc_<tag>`), its snapshots (`<store>/<pool>/`, a root file and a memory file per class) and
-IPv4 forwarding, which `net-up` turned on for the whole host. Delete them by hand while the launcher does not.
+A pool taken out of the configuration has its jails ended at the kernel's next start (its microVMs, with their taps
+and disks), and its nftables table deleted once none of them is left, while the node still has a Firecracker pool.
+It still leaves on the host its snapshots (`<store>/<pool>/`, a root file and a memory file per class), IPv4
+forwarding, which `net-up` turned on for the whole host, and its nftables table (`nft delete table inet
+arca_fc_<tag>`) when no jail of it was left to name the pool: the table's name carries a hash of the pool's name, not
+the name. A node with no Firecracker pool left ends nothing. Delete these by hand while the launcher does not.
 
 **Measured** (`crates/arca-runners/tests/real_firecracker.rs`, ignored, run by hand as root with
 `ARCA_REAL_FC_PROOF=1`): in a lab virtual machine of its own (nested KVM, 6 vCPUs, 16 GiB, its disks capped at 150 MB/s

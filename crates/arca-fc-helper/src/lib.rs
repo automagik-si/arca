@@ -876,8 +876,11 @@ fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
     run_jailer(jailer_command(settings, name, uid)?)
 }
 
-/// Runs the jailer until it has started Firecracker: its status says whether the jail started, and a failure quotes
-/// the first [`JAILER_ERRORS_MAX`] bytes of what it wrote to its standard error (the rest is read and dropped).
+/// Runs the jailer until the process it started exits, which with `--daemonize` is right after the jailer's first fork:
+/// its status covers the jailer's work up to that fork, and a failure quotes the first [`JAILER_ERRORS_MAX`] bytes of
+/// what it wrote to its standard error (the rest is read and dropped). What fails after that fork (the daemon's `setsid`
+/// and second fork, the clone into a new PID namespace, the pid file, the exec of Firecracker) is quoted nowhere: the
+/// launcher sees it only as its 10 s wait for the API socket, with nothing in Firecracker's log.
 pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
     use std::io::Read as _;
     let mut jailer = command
