@@ -1183,3 +1183,112 @@ fn a_removed_pools_rules_that_failed_to_go_are_tried_again_once_its_last_jail_is
         "a pool whose rules went is not named again"
     );
 }
+
+const SLOT_RACE: &str =
+    "a_sweep_between_a_failed_snapshot_end_and_its_bookkeeping_never_loses_the_slot";
+
+/// The maker's snapshot is kept but its jail's end fails. While the maker writes that to its log, a sweep lists the jail
+/// and its destroy ends it. The maker's log line is held up the way a slow standard error does it: run in a child
+/// process whose standard error is a pipe the parent leaves full until the sweep had its chance.
+#[test]
+fn a_sweep_between_a_failed_snapshot_end_and_its_bookkeeping_never_loses_the_slot() {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    if std::env::var_os("ARCA_SLOT_RACE_CHILD").is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([SLOT_RACE, "--exact", "--nocapture", "--test-threads=1"])
+            .env("ARCA_SLOT_RACE_CHILD", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the child test");
+        let (stdout, mut stderr) = (
+            child.stdout.take().expect("stdout"),
+            child.stderr.take().expect("stderr"),
+        );
+        let (drain, drained) = std::sync::mpsc::channel();
+        let out = std::thread::spawn(move || {
+            let mut text = String::new();
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                // libtest's "test <name> ... " has no line end of its own.
+                if line.ends_with("drain") {
+                    let _ = drain.send(());
+                }
+                text.push_str(&line);
+                text.push('\n');
+            }
+            text
+        });
+        let _ = drained.recv_timeout(Duration::from_secs(60));
+        let mut errors = String::new();
+        let _ = stderr.read_to_string(&mut errors);
+        let status = child.wait().expect("the child ends");
+        let out = out.join().expect("its output");
+        assert!(
+            status.success(),
+            "{out}\n{}",
+            errors.trim_start_matches('.')
+        );
+        return;
+    }
+    // Standard error is held: this write fills the pipe and waits, holding it, until the parent reads.
+    let filler = std::thread::spawn(|| {
+        let _ = std::io::stderr().write_all(&vec![b'.'; 1 << 20]);
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    // The first end is the snapshot jail's, after its snapshot was kept.
+    helper.fail_ends(1);
+    let launcher = Arc::new(
+        FirecrackerLauncher::with_waits(
+            Box::new(helper.clone()),
+            POOL,
+            0,
+            &config(),
+            &[(2, 4096)],
+            waits(),
+        )
+        .expect("launcher"),
+    );
+    let sweep = {
+        let launcher = Arc::clone(&launcher);
+        std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < until {
+                let names = launcher.existing().map_err(|error| error.0)?;
+                if let Some(name) = names.into_iter().find(|name| name.contains("-s-")) {
+                    return launcher.destroy(&name).map_err(|error| error.0);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err("the snapshot jail was never listed".to_string())
+        })
+    };
+    let until = Instant::now() + Duration::from_secs(3);
+    while !sweep.is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("drain");
+    std::io::stdout().flush().expect("stdout");
+    let swept = sweep.join().expect("the sweep");
+    swept.expect("the sweep ended the jail whose end had failed");
+    filler.join().expect("the filler");
+    assert!(
+        launcher.wait_classes(Duration::from_secs(10)),
+        "the class's snapshot was kept"
+    );
+    launcher.create(&spec("acme-0-00000c01")).expect("create");
+    let slot = helper
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            Command::JailRestore { name, slot, .. } if name == "acme-0-00000c01" => Some(*slot),
+            _ => None,
+        })
+        .expect("the job's restore");
+    assert_eq!(slot, 0, "the slot of the jail the sweep ended is free");
+    assert!(helper.jails().contains(&"acme-0-00000c01".to_string()));
+}
