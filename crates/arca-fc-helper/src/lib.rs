@@ -879,9 +879,12 @@ fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
 
 /// Runs the jailer until the process it started exits, which with `--daemonize` is right after the jailer's first fork:
 /// its status covers the jailer's work up to that fork, and a failure quotes the first [`JAILER_ERRORS_MAX`] bytes of
-/// what it wrote to its standard error (the rest is read and dropped). What fails after that fork (the daemon's `setsid`
-/// and second fork, the clone into a new PID namespace, the pid file, the exec of Firecracker) is quoted nowhere: the
-/// launcher sees it only as its 10 s wait for the API socket, with nothing in Firecracker's log.
+/// what it wrote to its standard error (the rest is read and dropped). What fails after that fork is quoted nowhere. A
+/// failure that keeps Firecracker from starting (the daemon's `setsid`, second fork or redirect to `/dev/null`, the
+/// clone into a new PID namespace, the exec of Firecracker) the launcher sees only as its 10 s wait for the API socket,
+/// with nothing in Firecracker's log. The pid file is written after that clone, beside Firecracker starting in the new
+/// namespace: a failed write ends only the jailer, so the socket appears, the machine works and the jail has no pid
+/// file, which Arca never reads.
 pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
     use std::io::Read as _;
     let mut jailer = command

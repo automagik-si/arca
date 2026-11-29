@@ -407,8 +407,9 @@ class's boot: the launcher's drop ends it. The snapshot is a full copy of the cl
 5. `destroy`: the helper kills the jail's cgroup, deletes the tap and the jail with the job's disk. Nothing is reused.
 6. `existing`: the helper lists the jails marked with the pool's name, less the class boot the snapshot maker has
    under way, so the pool's sweep ends the ones it does not know, as it does Incus machines; a `destroy` of a class
-   boot under way is refused. At the kernel's start, before any Firecracker pool starts, every jail on the host is
-   ended, a class boot of an earlier run and the jails of a pool gone from the configuration too (below).
+   boot under way is refused. At the kernel's start, before any Firecracker pool starts, every jail in the helper's
+   jail folder is ended (in each jailer's folder there, whatever Firecracker's file name was when the jail was made),
+   a class boot of an earlier run and the jails of a pool gone from the configuration too (below).
 
 A snapshot is restored once per job and never resumed twice into the same state without step 2. What step 2 does not
 change is the same in every restore of a class, as it would be in clones of one machine:
@@ -477,24 +478,32 @@ anything else is refused before any action:
 
 | Command | What it does as root |
 |---|---|
-| `net-up <pool> <subnet>` | the pool's nftables table (above) and IPv4 forwarding; answers what on the host would drop forwarded packets |
-| `net-down <pool>` | deletes the pool's table |
+| `net-up <pool> <subnet>` | the pool's net mark (`<jails>/arca-net/<pool>`), then its nftables table (above) and IPv4 forwarding; answers what on the host would drop forwarded packets |
+| `net-down <pool>` | deletes the pool's table, then its net mark; a table nftables does not list is deleted already, any other failure is the command's and the mark stays |
 | `key <pool> <kernel> <rootfs> <cpus> <mib> <boot>` | the class's snapshot key (`<boot>`: 16 hex digits of the launcher's boot settings), and whether the store has it |
 | `jail-boot <pool> <name> <key> <kernel> <rootfs> <subnet> <slot> <index>` | a jail with the kernel, a copy of the root file and the slot's tap, Firecracker started in it; for a class's snapshot |
 | `jail-restore <pool> <name> <key> <subnet> <slot> <index>` | a jail with a copy-on-write copy of the class's frozen root, the snapshot's files linked and the slot's tap, Firecracker started in it |
 | `keep <pool> <name> <key>` | moves a snapshot jail's root file and snapshot files into the store as the class's snapshot |
 | `prune <pool> <key>...` | deletes the pool's snapshots whose key is not listed |
 | `end <pool> <name>` | kills the jail's cgroup, deletes its tap, its jail and the job's disk |
-| `list <pool>` | the pool's jails |
-| `pools` | every pool the host's jails are marked with |
+| `list <pool>` | the pool's jails, in every jailer's folder under the jail folder |
+| `pools` | every pool a jail there is marked with, and every pool with a net mark |
+
+`list` and `pools` read every folder under the jail folder (the net marks' aside): the jailer's folder is named after
+Firecracker's file name, so a jail made before the binary was renamed is in a folder of the old name. A jailer's folder
+that is not there yet holds no jail; a folder or a mark they cannot read makes them fail, naming it, never answer a
+shorter list. `end` ends the jail of the name in each of those folders.
 
 A slot is the job machine's `/30` in the pool's subnet: its tap's name and both addresses follow from it. Its jail's
 user is `uidBase + index × 16384 + slot`, where `index` is the pool's place among the node's Firecracker pools (in the
 configuration's order, at most 256 pools) and 16384 the slots of the largest subnet, a `/16`. A pool's index changes
 when a Firecracker pool is added before it, removed or moved, so a jail left by the run before may run as a user that
-another pool now hands out. So at the kernel's start, before any Firecracker pool starts, every jail on the host is
-ended, whichever pool's mark it carries, and while one of them could not be ended no Firecracker pool starts. No two job
-machines on the host share a user, whatever the pools' subnets and however the pool list changed across a restart.
+another pool now hands out. So at the kernel's start, before any Firecracker pool starts, every jail `list` finds in
+the jail folder is ended, whichever pool's mark it carries. While one of them could not be ended, or the jails could not
+all be listed, no Firecracker pool starts, and on a list that failed no pool's network rules are deleted either. No two
+job machines made in the same jail folder share a user, whatever the pools' subnets, the Firecracker binary's name and
+however the pool list changed across a restart. A jail in a jail folder the settings no longer name is not found: end
+it by hand before such a change.
 `uidBase` to `uidBase + 4194303` must be no other user's. The helper is a crate of its own
 ([`crates/arca-fc-helper`](../crates/arca-fc-helper)), four dependencies, built static. Keep the jail folder's path
 short: a jail's sockets live in it and a Unix socket's path is at most 107 bytes.
@@ -509,16 +518,22 @@ fails, Firecracker's log. Nothing a microVM does can grow a file on the host:
   quotes what it holds, read without waiting and without following a link.
 - The jailer's own errors (before it hands the jail to its daemon) go to the helper through a pipe; a failed
   `jail-boot` or `jail-restore` quotes their first 64 KiB, and the rest is read and dropped.
-- The jailer the helper waits for exits 0 right after its first fork, so a failure after that fork (the daemon's
-  `setsid` and second fork, the clone into a new PID namespace, the pid file, the exec of Firecracker) is quoted
-  nowhere: it shows only as the launcher's 10 s wait for the API socket, with nothing in Firecracker's log.
+- The jailer the helper waits for exits 0 right after its first fork, so what fails after that fork is quoted nowhere
+  (the daemon's standard error is `/dev/null`). A failure that keeps Firecracker from starting (the daemon's `setsid`,
+  its second fork or its redirect to `/dev/null`, the clone into a new PID namespace, the exec of Firecracker, or
+  Firecracker stopping before it makes its socket) shows only as the launcher's 10 s wait for the API socket, with
+  nothing in Firecracker's log. The pid file is written by the jailer after the clone, while Firecracker starts in the
+  new namespace: if that write fails the jailer exits, unseen, and Firecracker runs on. Its socket appears and the
+  machine is used like any other; only the jail's pid file is missing, which Arca never reads.
 
 A pool taken out of the configuration has its jails ended at the kernel's next start (its microVMs, with their taps
 and disks), and its nftables table deleted once none of them is left, while the node still has a Firecracker pool.
-It still leaves on the host its snapshots (`<store>/<pool>/`, a root file and a memory file per class), IPv4
-forwarding, which `net-up` turned on for the whole host, and its nftables table (`nft delete table inet
-arca_fc_<tag>`) when no jail of it was left to name the pool: the table's name carries a hash of the pool's name, not
-the name. A node with no Firecracker pool left ends nothing. Delete these by hand while the launcher does not.
+The pool's net mark names it to `pools` until its `net-down` worked, so a `net-down` that failed is tried again at each
+start, with or without a jail of the pool left. It still leaves on the host its snapshots (`<store>/<pool>/`, a root
+file and a memory file per class), IPv4 forwarding, which `net-up` turned on for the whole host, and the nftables
+table (`nft delete table inet arca_fc_<tag>`) of a pool whose rules a helper without net marks made and that had no
+jail left to name it: the table's name carries a hash of the pool's name, not the name. A node with no Firecracker
+pool left ends nothing. Delete these by hand while the launcher does not.
 
 **Measured** (`crates/arca-runners/tests/real_firecracker.rs`, ignored, run by hand as root with
 `ARCA_REAL_FC_PROOF=1`): in a lab virtual machine of its own (nested KVM, 6 vCPUs, 16 GiB, its disks capped at 150 MB/s
