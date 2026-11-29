@@ -128,7 +128,8 @@ struct Shared {
     made: Condvar,
     jobs: Mutex<BTreeMap<String, Job>>,
     slots: Mutex<BTreeSet<u32>>,
-    /// The snapshot jails the maker has under way: the pool's sweep must not take them for leftovers.
+    /// The snapshot jails the maker has under way: the pool's sweep must not take them for leftovers. Held across a
+    /// snapshot jail's end and its slot's bookkeeping, and across a destroy's; taken before `jobs` and `slots`.
     making: Mutex<BTreeSet<String>>,
     stopping: AtomicBool,
 }
@@ -556,9 +557,10 @@ impl Shared {
                 })
                 .map(|_| ())
         })();
-        let ended = self.end(&name);
-        locked(&self.making).remove(&name);
-        match &ended {
+        // Held from the end until its slot is accounted for: a sweep lists the jail, or destroys it, only after that,
+        // so a destroy's bookkeeping never comes before this one's.
+        let mut making = locked(&self.making);
+        match self.end(&name) {
             // The jail of an earlier try that this end found, if any, is gone with this one: its held slot is free.
             Ok(()) => {
                 self.release_slot(slot);
@@ -571,6 +573,8 @@ impl Shared {
                 self.hold(&name, slot);
             }
         }
+        making.remove(&name);
+        drop(making);
         // A kept snapshot is in the store whether or not its boot jail ended.
         made
     }
@@ -875,8 +879,8 @@ impl Launcher for FirecrackerLauncher {
     }
 
     /// A class boot the snapshot maker has under way is refused: a sweep may have listed its name earlier, as a jail
-    /// held after a failed end that a later try ended. Held across the end, so no class boot of the name starts
-    /// meanwhile.
+    /// held after a failed end that a later try ended. Held across the end and its bookkeeping, so no class boot of the
+    /// name starts, and no maker's bookkeeping of it runs, meanwhile.
     fn destroy(&self, name: &str) -> Result<(), LaunchError> {
         let making = locked(&self.shared.making);
         if making.contains(name) {
@@ -885,8 +889,8 @@ impl Launcher for FirecrackerLauncher {
             )));
         }
         self.shared.end(name)?;
-        drop(making);
         self.shared.ended(name);
+        drop(making);
         Ok(())
     }
 
