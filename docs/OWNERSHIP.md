@@ -1782,6 +1782,9 @@ through the state changer's snapshot writes, outside the desired-state journal, 
 of the node's own service project `arcak-svc` whose own config carries a service's mark (`service-<name>`) and no tombstone,
 with one exception. A custom volume alone can also be snapshotted in a tenant's project when its owner entry has allowed
 snapshots (Rule 62). The instance must carry the matching `t-<id>-service-<name>` mark for `<name>-<id>` in that project.
+No verb asks for one yet, and no restore or removal reaches a tenant's project, so each such snapshot uses space in the
+storage pool until it is removed outside Arca. It is the volume's, not the instance's, so it does not block
+`service_update` (below), which takes none of its own.
 A target outside the family, an adoption project, an instance whose mark is an adoption's, an instance without the
 required service mark and one being removed are refused from the instance the caller read, before any request. The instance
 is then read again and refused when its uuid, its type or its mark changed. A volume is written only when the instance

@@ -9,6 +9,9 @@ service alone. The update takes no snapshot. Rollback rebuilds the root from the
 
 A tenant's owner entry can set `snapshots: true` to allow Incus snapshots on project creation or reconciliation.
 This setting defaults to off. It lets Arca snapshot a tenant service's data volume.
+No verb takes such a snapshot yet, and Arca neither restores nor removes one, so each uses space in the storage pool
+until it is removed outside Arca. `service_update` still takes no snapshot there, and a data-volume snapshot does not
+block an update.
 
 ## 0.38.0 (2026-11-19)
 

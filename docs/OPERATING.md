@@ -7720,6 +7720,10 @@ The tenant's desired-state owner entry (`tenant-<id>`) can set `snapshots: true`
 `restricted.snapshots=allow` when it creates the project or applies the step to an existing project, with no approval
 card. The setting defaults to off. With it on, Arca can take an Incus snapshot of a data volume mounted and owned by one
 of that tenant's services.
+No verb takes such a snapshot yet. Nothing in Arca restores or removes a tenant's volume snapshot either, so each one
+uses space in the storage pool until it is removed outside Arca. `service_update` in that tenant still takes no
+snapshot. A data-volume snapshot does not stop an update; an instance snapshot, which Arca never takes in a tenant,
+blocks it as it does everywhere.
 
 The verbs:
 
