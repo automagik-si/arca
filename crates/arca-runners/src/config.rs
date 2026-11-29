@@ -43,11 +43,20 @@ pub struct PoolConfig {
     pub budget: Budget,
     /// The size classes. Each is one scale set on GitHub.
     pub classes: Vec<ClassConfig>,
-    /// The Incus project the machines are made in.
+    /// What makes the job machines: Incus virtual machines (the default) or Firecracker microVMs restored from a
+    /// snapshot per class.
+    #[serde(default)]
+    pub launcher: LauncherKind,
+    /// The Firecracker launcher's settings, needed with `launcher: "firecracker"`.
+    #[serde(default)]
+    pub firecracker: Option<FirecrackerConfig>,
+    /// The Incus project the machines are made in (the Incus launcher).
+    #[serde(default)]
     pub project: String,
     /// The runner image: `arca-runner-image-<tag>/image`, the stopped machine `images/github-runner/build.sh` kept and
     /// its snapshot, or `arca-runner-image-<tag>`, the image it published. Any image alias or fingerprint, or
-    /// `<instance>/<snapshot>` of a stopped instance in the pool's project, works the same way.
+    /// `<instance>/<snapshot>` of a stopped instance in the pool's project, works the same way (the Incus launcher).
+    #[serde(default)]
     pub image: String,
     /// The profiles of every machine, in order; empty takes the project's `default`. A profile's `eth0` is replaced by
     /// the card Arca gives every machine; a profile that gives any other card makes every create fail.
@@ -71,6 +80,41 @@ pub struct PoolConfig {
     /// How long, in days, a job's logs are kept on the host.
     #[serde(default = "default_log_days")]
     pub log_days: u32,
+}
+
+/// Which launcher makes a pool's machines.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LauncherKind {
+    #[default]
+    Incus,
+    Firecracker,
+}
+
+/// The Firecracker launcher's settings (`docs/RUNNERS.md`, "The Firecracker launcher").
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FirecrackerConfig {
+    /// The guest kernel: a file name in the root helper's image folder.
+    pub kernel: String,
+    /// The ext4 root file `images/firecracker/rootfs.sh` made: a file name in the same folder.
+    pub rootfs: String,
+    /// The private range the job machines' `/30`s are taken from.
+    pub subnet: String,
+    /// The DNS servers a job machine asks: public ones, since a job reaches no private address.
+    #[serde(default = "default_dns")]
+    pub dns: Vec<String>,
+    /// The root helper's command line before its arguments.
+    #[serde(default = "default_helper")]
+    pub helper: Vec<String>,
+}
+
+fn default_dns() -> Vec<String> {
+    vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()]
+}
+
+fn default_helper() -> Vec<String> {
+    vec!["arca-fc-helper".to_string()]
 }
 
 /// The most a pool holds at once. A machine counts its full size from its create to its delete.
@@ -113,8 +157,16 @@ impl ClassConfig {
 impl PoolConfig {
     /// Every rule a pool's settings must keep, with the first one broken named.
     pub fn check(&self) -> Result<(), String> {
-        if !plain(&self.name) || !plain(&self.project) {
-            return Err("a pool's name and project are plain names".to_string());
+        if !plain(&self.name) {
+            return Err("a pool's name is a plain name".to_string());
+        }
+        match self.launcher {
+            LauncherKind::Incus => {
+                if !plain(&self.project) || self.image.is_empty() {
+                    return Err("an Incus pool names a plain project and an image".to_string());
+                }
+            }
+            LauncherKind::Firecracker => self.check_firecracker()?,
         }
         if self
             .url
@@ -155,6 +207,65 @@ impl PoolConfig {
         }
         if !self.work_folder.starts_with('/') || !self.runner_dir.starts_with('/') {
             return Err("runnerDir and workFolder are absolute paths".to_string());
+        }
+        Ok(())
+    }
+}
+
+impl PoolConfig {
+    fn check_firecracker(&self) -> Result<(), String> {
+        let firecracker = self
+            .firecracker
+            .as_ref()
+            .ok_or("a pool with launcher firecracker has a firecracker section")?;
+        let file = |name: &str| {
+            !name.is_empty()
+                && !name.starts_with('.')
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        };
+        if !file(&firecracker.kernel) || !file(&firecracker.rootfs) {
+            return Err(
+                "firecracker's kernel and rootfs are file names of the helper's image folder"
+                    .to_string(),
+            );
+        }
+        let subnet = crate::firecracker::helper::Subnet::parse(&firecracker.subnet)?;
+        let machines: u32 = self.classes.iter().map(|class| class.max).sum();
+        if subnet.slots() < machines + self.classes.len() as u32 {
+            return Err(format!(
+                "firecracker's subnet {subnet} holds {} machines, fewer than the classes' max and their snapshots",
+                subnet.slots()
+            ));
+        }
+        if firecracker.dns.is_empty()
+            || firecracker.dns.iter().any(|server| {
+                server.parse::<std::net::Ipv4Addr>().map_or(true, |ip| {
+                    ip.is_private() || ip.is_loopback() || ip.is_link_local()
+                })
+            })
+        {
+            return Err(
+                "firecracker's dns are public IPv4 addresses: a job reaches no private one"
+                    .to_string(),
+            );
+        }
+        if firecracker.helper.is_empty() {
+            return Err("firecracker's helper names a command".to_string());
+        }
+        for class in &self.classes {
+            if class.disk_gib.is_some() {
+                return Err(
+                    "a Firecracker class keeps the root file's size: diskGiB is not supported"
+                        .to_string(),
+                );
+            }
+            if class.cpu > 1 && class.cpu % 2 == 1 || class.cpu > 32 {
+                return Err(
+                    "a Firecracker class has 1 or an even number of CPUs, up to 32".to_string(),
+                );
+            }
         }
         Ok(())
     }

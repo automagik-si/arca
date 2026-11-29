@@ -1,0 +1,24 @@
+[package]
+name = "arca-fc-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Automagik Arca's Firecracker root helper: the fixed set of root steps the Firecracker launcher needs (jails, taps, nftables, class snapshots), every argument checked before any action"
+
+[lib]
+name = "arca_fc_helper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "arca-fc-helper"
+path = "src/main.rs"
+
+[dependencies]
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

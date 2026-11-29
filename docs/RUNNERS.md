@@ -36,8 +36,8 @@ runner group ── scale set per label set ◄── listener: one long poll pe
                                              │                    │
                                              ▼                    │
                                            launcher (trait) ──────┴──► VM clone of the runner image
-                                             today: Incus VM          runner + Docker on the VM
-                                             later: Cloud Hypervisor  one job, then deleted
+                                             Incus VM (default), or   runner + Docker on the VM
+                                             Firecracker microVM      one job, then deleted
 ```
 
 - **Listener.** A Rust port of GitHub's own scale set client (`actions/scaleset`, the protocol
@@ -49,9 +49,9 @@ runner group ── scale set per label set ◄── listener: one long poll pe
 - **Signer.** The one place that holds the GitHub App's private key and its installation tokens. It derives the
   Actions service connection (a one-hour token) the listener uses, and mints every just-in-time (JIT) runner
   configuration, with an audit record per mint. The key never leaves it, and never enters a job's machine.
-- **Launcher.** A trait with one implementation today: an Incus virtual machine cloned from the runner image. The
-  controller, the listener and the tests do not know which launcher they drive. A Cloud Hypervisor microVM launcher
-  with snapshot-restore replaces it later behind the same trait.
+- **Launcher.** A trait with two implementations: an Incus virtual machine cloned from the runner image (the default),
+  and a Firecracker microVM restored from a memory snapshot (a pool's `launcher: "firecracker"`, below). The
+  controller, the listener and the tests do not know which launcher they drive.
 - **Image.** A real Ubuntu VM image built from GitHub's own `actions/runner-images` scripts, with the runner program
   installed for user `runner` and Docker as a systemd service. Built and versioned separately; the launcher only names
   it.
@@ -188,8 +188,10 @@ Records and logs go to `<stateDir>/runners/<pool>/`.
    image builds its variables that way anyway and is sent no such key. A kept machine moved between hosts needs a
    runner project that is not restricted, or one with `restricted.virtual-machines.lowlevel=allow`: a restricted
    project drops the key.
-2. **Boot and wait for the Incus agent.** The launcher never uses a network path into the VM.
-3. **Hand over.** The controller asks the signer for one JIT configuration (`workFolder` `/home/runner/work`) and the
+2. **Boot and wait for the Incus agent.** The launcher never uses a network path into the VM. The controller reads
+   the machine's readiness 20 ms after its create, then waits twice as long each time, up to half a second.
+3. **Hand over.** The controller asks the signer for one JIT configuration (`workFolder` `/home/runner/work`) while
+   the machine boots, so neither waits for the other, and the
    launcher writes it into the VM through the agent's file API, on `/run` (memory), mode 0600, owned by root (`arca-job`
    reads it as root). It is never in the instance's config, on a command line or in a log.
 4. **Run.** The launcher starts `arca-job` (a short script this repository ships and the launcher writes into the VM)
@@ -318,6 +320,218 @@ service cannot have that class of outage. A VM also runs systemd services, sets 
 - `systemctl`, when the image has its own `arca-runner.service` (Arca's build has; `arca-job` stops it);
 - `bash`, `tar`, `gzip`, `runuser` (util-linux).
 
+## The Firecracker launcher: a job machine restored, not booted
+
+The Incus launcher boots a whole virtual machine for every job (firmware, kernel, systemd, the agent), so a job with
+`warm: 0` waits about a minute before it starts. The Firecracker launcher boots each size class **once**, keeps a full
+snapshot of that machine (its memory and its devices' state), and gives every job a **restore** of it: the job machine
+resumes with systemd, Docker and the agent already up. A pool picks it with `"launcher": "firecracker"`; `incus` stays
+the default, and nothing of an Incus pool changes.
+
+```json
+{
+  "name": "acme",
+  "binding": "gh-acme",
+  "launcher": "firecracker",
+  "budget": { "cpu": 16, "memory": "64GiB" },
+  "firecracker": {
+    "kernel": "vmlinux-6.18.65",
+    "rootfs": "rootfs-ubuntu24-20261111-370.ext4",
+    "subnet": "10.217.0.0/20",
+    "dns": ["1.1.1.1", "9.9.9.9"]
+  },
+  "classes": [
+    { "labels": ["acme-4vcpu-ubuntu-2404"], "cpu": 4, "memory": "16GiB", "warm": 0, "max": 4 }
+  ]
+}
+```
+
+`kernel` and `rootfs` are file names in the helper's image folder (below), never paths. `subnet` holds one `/30` per job
+machine (a `/20` holds 1024); it must overlap no network of the host. `dns` are the servers a job asks: public ones,
+since a job reaches no private address (the Incus launcher's jobs ask the bridge's gateway instead). `project` and
+`image` are Incus's and are not used.
+
+**The parts.** Firecracker, pinned to v1.18.0, runs every microVM under its own jailer: a chroot of its own, its own
+user, a cgroup, a new PID namespace. [`images/firecracker/fetch.sh`](../images/firecracker/fetch.sh) downloads that
+release and installs `firecracker` and `jailer` only when the archive matches the SHA-256 pinned in the script; the
+helper runs whatever binaries its settings name, so a host is set up with this script. The guest kernel and root disk are
+made by scripts in [`images/firecracker/`](../images/firecracker/): `kernel.sh` builds kernel.org's longterm 6.18
+(Firecracker supports 6.18 guests to 2028) from Firecracker's own guest config with Docker's needs merged on top
+(overlayfs, cgroup v2, netfilter and NAT, bridge, veth, vsock, VMGenID) and checks each one held, the same bytes from
+the same inputs; `rootfs.sh` turns the runner image's root partition into one ext4 file, with the same `ubuntu-latest`
+toolset byte for byte, no partition table, firmware, boot loader or kernel, and cloud-init, netplan's DHCP and apt's
+timers off. A small static agent, `arca-fc-agent` (crates/arca-fc-agent), is the one program Arca adds to the guest.
+
+**Per class: the snapshot.** At the pool's start, for each class, the launcher asks the helper for the class's snapshot
+key: a hash of the Firecracker binary, the kernel file and the root file (each by path, size and modification time;
+the agent is inside the root file), the class's vCPUs and memory, the host kernel's release, the host CPU as a snapshot
+depends on it (vendor, family, model, stepping, microcode, flags, from `/proc/cpuinfo`), and the launcher's own boot
+settings (the kernel's command line, the guest's MAC, the vsock id, the machine settings, the agent's protocol
+version). A snapshot may only be restored on the software and hardware it was made on, so a host update, a new CPU or
+a new launcher makes a new key and a new snapshot by itself; the old one is deleted.
+
+The pool starts at once. A class whose snapshot the store lacks has it made in the background: a microVM of the
+class's size boots from a copy of the root file, the launcher waits until the agent says Docker is active, pauses it,
+takes a full snapshot (the memory file and the state file), and ends it without ever resuming it. The snapshot keeps
+that copy of the root file beside it, frozen: it is the disk the snapshot's memory remembers. Until its snapshot is
+made a class takes no job: it has no room (`capacity` 0, so GitHub hands it nothing) and the pool makes none of its
+machines; the pool's other classes and the other pools run meanwhile. A snapshot that fails is logged with its reason
+and tried again after a minute, then after twice as long each time, up to 15 minutes. A kernel stop does not wait for a
+class's boot: the launcher's drop ends it. The snapshot is a full copy of the class's memory on the host's disk
+(16 GiB for a 16 GiB class) and is never sent anywhere.
+
+**Per job.** Each step is one call of the `Launcher` trait:
+
+1. `create`: the helper makes the job's jail with a copy-on-write copy of the class's frozen root file (a reflink on
+   XFS or btrfs: no block is copied, the job pays only for what it writes; a file system without reflinks makes a full
+   copy, and the launcher's log says so once), hard links to the snapshot's two files (read only, shared by every job
+   of the class) and the job's tap device, and starts Firecracker under the jailer. The launcher then loads the
+   snapshot with the job's tap in place of the class's (`network_overrides`) and the guest's clock advanced to now
+   (`clock_realtime`), and resumes it.
+2. `ready`: the launcher reaches the agent over vsock and makes the machine unique before anything else runs in it:
+   it hands the guest 64 bytes from the host's random source, which the agent mixes into the kernel's pool (the kernel
+   has already reseeded itself from Firecracker's VMGenID, which changes on every restore, and has a virtio entropy
+   device), sets the clock to the host's time, the hostname to the runner's name, a fresh machine-id, and the job's
+   address, gateway and DNS servers. Only then is the machine ready.
+3. `start_runner`: the launcher sends the agent the runner configuration and the same `arca-job` script the Incus
+   launcher uses; the agent writes them on `/run` (memory, 0600, root) and starts the script, which runs the runner
+   once, as above.
+4. `runner_exited`, `collect_logs`: the agent answers the runner's exit code and the packed `runner.log` and `_diag`,
+   which the host keeps exactly as for an Incus machine. A microVM whose Firecracker process has ended (it crashed, or
+   the guest powered off) counts as a runner that exited `-1`: the job record says so, and no read is waited on.
+5. `destroy`: the helper kills the jail's cgroup, deletes the tap and the jail with the job's disk. Nothing is reused.
+6. `existing`: the helper lists the jails marked with the pool's name, less the class boot the snapshot maker has
+   under way, so the pool's sweep ends the ones it does not know, as it does Incus machines. At the launcher's start
+   every jail of the pool is ended, a class boot of an earlier run too.
+
+A snapshot is restored once per job and never resumed twice into the same state without step 2. What step 2 does not
+change is the same in every restore of a class, as it would be in clones of one machine:
+`/proc/sys/kernel/random/boot_id`; the kernel's secrets drawn at its boot (the TCP sequence and port offset keys, the
+hash keys); Docker's engine id (`/var/lib/docker/engine-id`, read when the daemon starts, which a restore does not
+redo) and the rest of the daemon's state; the root file system's ext4 UUID; the machine-id that services already
+running (journald, dbus) read at the class's boot; the guest's MAC. None of them is a secret a job is given: the runner
+configuration reaches a machine only after its restore, on `/run`, and is deleted by `arca-job`.
+
+**The network.** Each job machine has one tap device on the host, `fc` + seven hex digits of the pool's name hashed +
+four of its slot, routed, with a `/30` of the pool's `subnet` of its own: the host side is the gateway, the guest the
+other address. No bridge: two job machines share no link, so a neighbour cannot be reached, spoofed or listened to at
+layer 2. The helper's `net-up` puts the pool's rules in an nftables table of their own, the same egress-only rules as
+an Incus job machine's, its MAC and address filtering included:
+
+- first, from the pool's taps (`prerouting`, before conntrack and routing): drop any IPv6, any frame whose source MAC
+  is not the guest's, and any packet whose source address is not the one its tap's slot was given (a set of every
+  slot's tap and address), so a job can neither forge another address nor take another job's;
+
+- forward, from the pool's taps: drop the private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), the
+  tailnet range (`100.64.0.0/10`), link-local, loopback, multicast, `0.0.0.0/8`, `240.0.0.0/4` and all IPv6; allow
+  the rest (the internet), masqueraded behind the host's own address;
+- forward, to the pool's taps: only the answers to what the job opened;
+- input, from the pool's taps: drop everything, so no host address (the gateway among them) answers a job.
+
+**Hosts with firewalld or Docker.** The pool's table accepts what a job sends, but an accept in one nftables table does
+not override a drop in another table on the same hook, so a host whose own firewall drops forwarded packets drops the
+jobs' too: they fail closed, with no checkout, no pull and no DNS. `net-up` reads the host's forward chains and the
+launcher logs one line naming the ones that would drop them. Docker sets the `FORWARD` policy to drop: add
+`iptables -I DOCKER-USER -i fc<tag>+ -j ACCEPT` and `iptables -I DOCKER-USER -o fc<tag>+ -m conntrack --ctstate
+RELATED,ESTABLISHED -j ACCEPT` (the pool's table has already dropped what a job may not reach). firewalld rejects
+forwarding between zones it was not told about: put the pool's taps in the trusted zone (on a firewalld that takes
+interface names with a trailing `+`, `firewall-cmd --permanent --zone=trusted --add-interface=fc<tag>+`), or add a
+policy that lets their zone forward to the uplink's. `<tag>` is in the log line and in the taps' names. A host with
+legacy iptables (not the nftables back end) is not read.
+
+**The guest agent** (`arca-fc-agent`, Rust, static, no network listener) listens on vsock port 52. The host connects
+to the jail's vsock socket, writes `CONNECT 52`, and sends one JSON request per connection, one line, answered by one
+line (`{"ok": true, ...}` or `{"ok": false, "error": ...}`):
+
+| Request | Answer |
+|---|---|
+| `{"op":"hello"}` | `ready` (Docker is active and the agent can start a runner), the agent's version |
+| `{"op":"identity","hostname","machineId","seed","unixMs","address","gateway","dns"}` | done; applied in that order |
+| `{"op":"start","script","jit","runnerDir","workFolder"}` | the runner's script is started |
+| `{"op":"wait","ms"}` | `exit`: the script's exit code, or `null` while it runs (waits up to `ms`) |
+| `{"op":"logs"}` | `size`, then that many raw bytes: `logs.tar.gz`, or `size: null` when there is none |
+| `{"op":"status"}` | `logBytes`: how much the runner has written to `runner.log` so far |
+
+The agent holds no credential: the runner configuration passes through it to `/run` once. The vsock socket lives in
+the jail: the helper makes each jail folder mode 0750, root's with the jails' group, and starts the jailer under umask
+007, so the sockets are the jail user's and the group's only. The kernel reaches them as root, or as a member of that
+group.
+
+**The root helper** (`arca-fc-helper`) is the one program that needs root, and it does only this. Its settings are in
+a root-owned file (`/etc/arca/firecracker.json`: the Firecracker and jailer binaries, the jail folder, the snapshot
+store on the same file system, the image folder, the first jail user `uidBase` and the jails' group `gid`), never on
+its command line; a settings file another user may write is refused, and so is a jail, store or image folder (or the
+jailer's own folder in the jail folder, `<jails>/firecracker`) that anyone but root, or the helper's own user, may
+write, or any folder above them that others may write. A root-owned sticky folder such as `/tmp` may be above them,
+never one of them. `keep` takes
+only plain files with no other name: a link the jail's user planted in its folder is refused, never followed. Every argument is checked against its
+shape (a machine name that starts with the pool's name, a tap name of the pool, a `/30` inside the pool's subnet, a
+key of 16 hex digits, a file name with no `/`, a subnet inside the private ranges, a slot the subnet holds) and
+anything else is refused before any action:
+
+| Command | What it does as root |
+|---|---|
+| `net-up <pool> <subnet>` | the pool's nftables table (above) and IPv4 forwarding; answers what on the host would drop forwarded packets |
+| `net-down <pool>` | deletes the pool's table |
+| `key <pool> <kernel> <rootfs> <cpus> <mib> <boot>` | the class's snapshot key (`<boot>`: 16 hex digits of the launcher's boot settings), and whether the store has it |
+| `jail-boot <pool> <name> <key> <kernel> <rootfs> <subnet> <slot> <index>` | a jail with the kernel, a copy of the root file and the slot's tap, Firecracker started in it; for a class's snapshot |
+| `jail-restore <pool> <name> <key> <subnet> <slot> <index>` | a jail with a copy-on-write copy of the class's frozen root, the snapshot's files linked and the slot's tap, Firecracker started in it |
+| `keep <pool> <name> <key>` | moves a snapshot jail's root file and snapshot files into the store as the class's snapshot |
+| `prune <pool> <key>...` | deletes the pool's snapshots whose key is not listed |
+| `end <pool> <name>` | kills the jail's cgroup, deletes its tap, its jail and the job's disk |
+| `list <pool>` | the pool's jails |
+
+A slot is the job machine's `/30` in the pool's subnet: its tap's name and both addresses follow from it. Its jail's
+user is `uidBase + index × 16384 + slot`, where `index` is the pool's place among the node's Firecracker pools (in the
+configuration's order, at most 256 pools) and 16384 the slots of the largest subnet, a `/16`: no two job machines on
+the host share a user, whatever the pools' subnets. `uidBase` to `uidBase + 4194303` must be no other user's. The helper is a crate of its own
+([`crates/arca-fc-helper`](../crates/arca-fc-helper)), four dependencies, built static. Keep the jail folder's path
+short: a jail's sockets live in it and a Unix socket's path is at most 107 bytes.
+
+The launcher itself reads only the jail's two sockets (Firecracker's API and the vsock) and, when a boot or a restore
+fails, Firecracker's log. Nothing a microVM does can grow a file on the host:
+
+- The jailer runs with `--daemonize`: Firecracker's standard input, output and error are `/dev/null`, and the guest
+  boots with no serial console and no serial port (`8250.nr_uarts=0`).
+- Firecracker's log (`--log-path /fc.log`, level Warning) is a FIFO the helper makes in the jail. Firecracker writes it
+  without blocking, so it holds at most a pipe's 64 KiB and drops what does not fit. A failed class boot or restore
+  quotes what it holds, read without waiting and without following a link.
+- The jailer's own errors (before it hands the jail to its daemon) go to the helper through a pipe; a failed
+  `jail-boot` or `jail-restore` quotes their first 64 KiB, and the rest is read and dropped.
+
+A pool taken out of the configuration leaves its things on the host: its nftables table
+(`nft delete table inet arca_fc_<tag>`), its snapshots (`<store>/<pool>/`, a root file and a memory file per class) and
+IPv4 forwarding, which `net-up` turned on for the whole host. Delete them by hand while the launcher does not.
+
+**Measured** (`crates/arca-runners/tests/real_firecracker.rs`, ignored, run by hand as root with
+`ARCA_REAL_FC_PROOF=1`): in a lab virtual machine of its own (nested KVM, 6 vCPUs, 16 GiB, its disks capped at 150 MB/s
+read and 80 MB/s write, XFS with reflinks), Firecracker v1.18.0, kernel 6.18.65, the runner image's toolset as a 72 GiB
+root file (55 GiB used), a class of 2 vCPUs and 4 GiB, on 2026-11-29, at the review's second round of fixes. The class's snapshot took 68 s once (boot to
+Docker active, pause, a 4 GiB memory file). Ten restores, one at a time, each with a made-up runner configuration of
+GitHub's shape, which the real `Runner.Listener` refuses at its key check:
+
+| Step | Median | Range |
+| --- | --- | --- |
+| Restore call (the helper's jail with a reflinked root and the tap, the jailer, the snapshot load and resume) | 0.55 s | 0.45 to 0.72 s |
+| Restore to a ready agent (the uniqueness steps included) | 0.34 s | 0.27 to 0.42 s |
+| Ready to the runner's script started | 0.02 s | 0.01 to 0.03 s |
+| Runner started to its first line of output (.NET's start) | 1.72 s | 1.48 to 2.49 s |
+| Destroy | 0.01 s | 0.01 to 0.02 s |
+| **Restore call to the runner's first log line** | **2.63 s** | 2.37 to 3.48 s |
+
+That last line is the restore to the runner's first line of output, not to a runner connected to GitHub: the made-up
+configuration is refused before any connection. One run of the ten went over 3 s (3.48 s, its .NET start 2.49 s). The
+step comparable to the Incus launcher's `bootSeconds` (create to the runner started, 47.8 to 51.3 s) is the restore
+call, the ready agent and the start together: 0.89 s median, 0.76 to 1.05 s. The ten ran one at a time, with the
+host's page cache warm, the serial console off, the source filter on and Firecracker's log in its FIFO.
+
+Then one restored machine pulled `alpine`, built an image and ran it (the build in 5.7 s), reached the internet, and
+reached neither its gateway (the host) nor a private address the host reaches. It then sent from another slot's
+address and from another MAC: a watch table of the test's own counted 5 packets of each coming in on its tap and none
+leaving the host. The next restore found none of the
+marker files (`$HOME`, `/tmp`) nor the image the first made, and had its own hostname and machine-id. Real GitHub jobs
+on this launcher are measured after the merge, on a node with the GitHub connection.
+
 ## Size, budget and warm runners
 
 - A pool reserves a **budget**: total CPUs and memory it may hold at once on this host. A runner of a class counts its
@@ -428,8 +642,8 @@ time.
    logs and job records.
 3. Dogfood on one class with the image from the image build: the first real job, the state-leak test, the fingerprint.
 4. Next slices: one-click onboarding (the App's installation creates the runner group and scale sets), per-person
-   project and network isolation, a Docker Hub pull-through mirror, the Cloud Hypervisor launcher with snapshot-restore,
-   placement across hosts.
+   project and network isolation, a Docker Hub pull-through mirror, placement across hosts.
+5. The Firecracker launcher (below): a job machine restored from a memory snapshot instead of booted.
 
 ## Not in this design
 

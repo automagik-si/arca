@@ -286,8 +286,9 @@ impl FakeGitHub {
             .any(|set| set.name == name && set.session.is_some())
     }
 
-    /// A runner came online with this configuration. Returns its name; an unknown configuration is refused.
-    fn runner_online(&self, jit: &str) -> Option<String> {
+    /// A runner comes online with the configuration `jit`: the name GitHub minted it for, or `None` for a configuration
+    /// it never minted or one already used. A fake machine of any launcher calls it when its runner starts.
+    pub fn runner_online(&self, jit: &str) -> Option<String> {
         let mut world = self.lock();
         let runner = world
             .runners
@@ -312,7 +313,7 @@ impl FakeGitHub {
     }
 
     /// The job the runner of that name runs: its spec and how long it has run.
-    fn runner_job(&self, name: &str) -> Option<(i64, JobSpec, Duration)> {
+    pub fn runner_job(&self, name: &str) -> Option<(i64, JobSpec, Duration)> {
         let world = self.lock();
         let runner = world.runners.values().find(|runner| runner.name == name)?;
         let job = world.jobs.get(&runner.job?)?;
@@ -320,7 +321,7 @@ impl FakeGitHub {
     }
 
     /// The runner of that name finished its job with `result`. The runner is gone after it, as a JIT runner is.
-    fn finish(&self, name: &str, result: &str) {
+    pub fn finish(&self, name: &str, result: &str) {
         let mut world = self.lock();
         let Some(runner_id) = world
             .runners
@@ -1025,6 +1026,7 @@ struct Machines {
     fail_watches: u32,
     refuse_with: Option<i64>,
     destroyed_while_registered: Vec<String>,
+    unready: BTreeSet<(u32, u64)>,
 }
 
 /// The fake launcher. Its machines run the fake GitHub's jobs.
@@ -1058,6 +1060,16 @@ impl FakeLauncher {
     /// The bug a fixed slot has: a new machine starts with the disk of the last one destroyed.
     pub fn reuse_disks(&self, reuse: bool) {
         self.lock().reuse = reuse;
+    }
+
+    /// Whether the launcher can make machines of a class size yet (a Firecracker class whose snapshot is not made).
+    pub fn class_ready_as(&self, cpu: u32, memory_mib: u64, ready: bool) {
+        let mut machines = self.lock();
+        if ready {
+            machines.unready.remove(&(cpu, memory_mib));
+        } else {
+            machines.unready.insert((cpu, memory_mib));
+        }
     }
 
     /// The next `count` creates fail.
@@ -1141,6 +1153,10 @@ impl FakeLauncher {
 }
 
 impl Launcher for FakeLauncher {
+    fn class_ready(&self, cpu: u32, memory_mib: u64) -> bool {
+        !self.lock().unready.contains(&(cpu, memory_mib))
+    }
+
     fn create(&self, spec: &MachineSpec) -> Result<(), LaunchError> {
         let mut machines = self.lock();
         if machines.fail_creates > 0 {

@@ -1,6 +1,7 @@
 //! The job machine, behind a trait: the controller asks for a machine of a size, hands it one runner configuration,
 //! waits for its runner to exit, reads its logs and destroys it. How the machine is made is the launcher's: an Incus
-//! virtual machine today ([`crate::incus::IncusLauncher`]), a Cloud Hypervisor microVM later.
+//! virtual machine ([`crate::incus::IncusLauncher`]) or a Firecracker microVM restored from its class's snapshot
+//! ([`crate::firecracker::FirecrackerLauncher`]); a pool's config picks one, and [`AnyLauncher`] holds either.
 //!
 //! The calls block: the controller makes them on tokio's blocking threads.
 
@@ -62,6 +63,66 @@ pub trait Launcher: Send + Sync + 'static {
     /// Stops and deletes the machine. One that is gone is not an error.
     fn destroy(&self, name: &str) -> Result<(), LaunchError>;
 
+    /// Whether the launcher can make a machine of this class size now. A launcher that prepares each class first
+    /// (the Firecracker launcher's snapshot) says no until it has: the pool counts no room for that class meanwhile.
+    fn class_ready(&self, _cpu: u32, _memory_mib: u64) -> bool {
+        true
+    }
+
     /// The pool's machines that exist now, whatever made them: at start, every one of them is left over.
     fn existing(&self) -> Result<Vec<String>, LaunchError>;
+}
+
+/// The launcher a pool's config picked.
+pub enum AnyLauncher {
+    Incus(Box<crate::incus::IncusLauncher>),
+    Firecracker(crate::firecracker::FirecrackerLauncher),
+}
+
+impl AnyLauncher {
+    fn inner(&self) -> &dyn Launcher {
+        match self {
+            Self::Incus(launcher) => launcher.as_ref(),
+            Self::Firecracker(launcher) => launcher,
+        }
+    }
+}
+
+impl Launcher for AnyLauncher {
+    fn create(&self, spec: &MachineSpec) -> Result<(), LaunchError> {
+        self.inner().create(spec)
+    }
+
+    fn ready(&self, name: &str) -> Result<bool, LaunchError> {
+        self.inner().ready(name)
+    }
+
+    fn start_runner(
+        &self,
+        name: &str,
+        jit: &Secret,
+        start: &RunnerStart,
+    ) -> Result<(), LaunchError> {
+        self.inner().start_runner(name, jit, start)
+    }
+
+    fn runner_exited(&self, name: &str, wait: Duration) -> Result<Option<i64>, LaunchError> {
+        self.inner().runner_exited(name, wait)
+    }
+
+    fn collect_logs(&self, name: &str) -> Result<Option<Vec<u8>>, LaunchError> {
+        self.inner().collect_logs(name)
+    }
+
+    fn destroy(&self, name: &str) -> Result<(), LaunchError> {
+        self.inner().destroy(name)
+    }
+
+    fn class_ready(&self, cpu: u32, memory_mib: u64) -> bool {
+        self.inner().class_ready(cpu, memory_mib)
+    }
+
+    fn existing(&self) -> Result<Vec<String>, LaunchError> {
+        self.inner().existing()
+    }
 }

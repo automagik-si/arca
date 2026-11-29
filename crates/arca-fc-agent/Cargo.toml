@@ -1,0 +1,25 @@
+[package]
+name = "arca-fc-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Automagik Arca's agent inside a Firecracker job machine: answers the host on vsock, makes a restored machine unique, starts its one runner and hands back its exit code and logs"
+
+[lib]
+name = "arca_fc_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "arca-fc-agent"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# The workspace forbids unsafe code; this crate denies it and allows it in one module, `vsock`, which makes the
+# AF_VSOCK listening socket (four libc calls) that neither std nor rustix wraps.
+[lints.rust]
+unsafe_code = "deny"
