@@ -311,8 +311,8 @@ fn incus_launcher(
 /// What makes the launcher of each of the node's Firecracker pools, `pools` being all of the node's pools, and
 /// `helper` what runs a pool's root helper from its command line ([`ExecHelper`] on a node, a fake in the tests).
 ///
-/// Its first call, before it makes any launcher, ends every jail on the host ([`end_leftovers`]) through each of the
-/// pools' helpers: the pools start one after another, so no pool's snapshot maker or job starts while a jail of an
+/// Its first call, before it makes any launcher, ends every jail in each of the pools' helpers' jail folders
+/// ([`end_leftovers`]): the pools start one after another, so no pool's snapshot maker or job starts while a jail of an
 /// earlier run, of any pool, still runs as one of its users. While one could not be ended, or the host's jails could not
 /// all be listed, no Firecracker pool starts.
 pub fn firecracker_launchers<H>(

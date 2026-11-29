@@ -171,7 +171,8 @@ fn random(count: usize) -> Result<Vec<u8>, LaunchError> {
     Ok(bytes)
 }
 
-/// At a node's start, before any of its Firecracker pools starts: ends every jail on the host, whichever pool's mark
+/// At a node's start, before any of its Firecracker pools starts: ends every jail the helper finds in its jail folder
+/// (in each jailer's folder there, whatever Firecracker's file name was when the jail was made), whichever pool's mark
 /// it carries. A pool's jail users follow its place among the node's Firecracker pools, which a change to the pool
 /// list moves, so a jail an earlier run left may run as a user another pool is about to hand out. A pool the jails name
 /// that is not one of `pools` (gone from the configuration) has its nftables table deleted too, once none of its jails
