@@ -286,8 +286,9 @@ impl FakeGitHub {
             .any(|set| set.name == name && set.session.is_some())
     }
 
-    /// A runner came online with this configuration. Returns its name; an unknown configuration is refused.
-    fn runner_online(&self, jit: &str) -> Option<String> {
+    /// A runner comes online with the configuration `jit`: the name GitHub minted it for, or `None` for a configuration
+    /// it never minted or one already used. A fake machine of any launcher calls it when its runner starts.
+    pub fn runner_online(&self, jit: &str) -> Option<String> {
         let mut world = self.lock();
         let runner = world
             .runners
@@ -312,7 +313,7 @@ impl FakeGitHub {
     }
 
     /// The job the runner of that name runs: its spec and how long it has run.
-    fn runner_job(&self, name: &str) -> Option<(i64, JobSpec, Duration)> {
+    pub fn runner_job(&self, name: &str) -> Option<(i64, JobSpec, Duration)> {
         let world = self.lock();
         let runner = world.runners.values().find(|runner| runner.name == name)?;
         let job = world.jobs.get(&runner.job?)?;
@@ -320,7 +321,7 @@ impl FakeGitHub {
     }
 
     /// The runner of that name finished its job with `result`. The runner is gone after it, as a JIT runner is.
-    fn finish(&self, name: &str, result: &str) {
+    pub fn finish(&self, name: &str, result: &str) {
         let mut world = self.lock();
         let Some(runner_id) = world
             .runners

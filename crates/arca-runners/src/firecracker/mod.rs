@@ -1,0 +1,472 @@
+//! The Firecracker launcher: a job machine restored from its class's memory snapshot, not booted.
+//!
+//! At the pool's start the launcher ends every jail the pool left, puts the pool's network rules in place and makes
+//! sure each class has its snapshot: a microVM of the class's size boots once from a copy of the root file, the guest
+//! agent says Docker is up, the microVM is paused and fully snapshotted, then ended without ever resuming. Per job:
+//!
+//! - `create`: the root helper makes a jail with a copy-on-write copy of the class's frozen root file, the snapshot's
+//!   files and the job's tap, and starts Firecracker in it under the jailer; the launcher loads the snapshot with the
+//!   job's tap and the clock moved to now, and resumes it.
+//! - `ready`: once the agent answers, the launcher makes the machine unique (a seed from the host's random source, the
+//!   clock, hostname, machine-id, address, gateway and DNS servers) before it says yes.
+//! - `start_runner`: the agent writes the runner's configuration and `arca-job` and starts it.
+//! - `runner_exited`, `collect_logs`: the agent's answers. A microVM whose Firecracker process is gone counts as a
+//!   runner that exited [`MACHINE_ENDED`].
+//! - `destroy`: the helper kills the jail and deletes it with its tap and the job's disk.
+//!
+//! Everything that needs root goes through [`helper::Helper`]; `docs/RUNNERS.md` lists its commands.
+
+pub mod api;
+pub mod fake;
+pub mod helper;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use arca_fc_agent::{Identity, Request, Start};
+use serde_json::{Value, json};
+
+use crate::config::FirecrackerConfig;
+use crate::launcher::{LaunchError, Launcher, MachineSpec, RunnerStart};
+use crate::secret::Secret;
+use helper::{
+    API_SOCKET, Command, Helper, KERNEL, ROOT_DISK, SNAPSHOT_MEMORY, SNAPSHOT_STATE, Subnet,
+    VSOCK_SOCKET, tap_name,
+};
+
+/// The exit code of a runner whose microVM's Firecracker process ended under it (a crash, or the guest powered off).
+pub const MACHINE_ENDED: i64 = -1;
+/// How long a class's first boot may take until the agent says Docker is up.
+pub const BOOT_WAIT: Duration = Duration::from_secs(300);
+/// How long `ready` waits for the agent of a restored machine before it answers "not yet".
+pub const READY_WAIT: Duration = Duration::from_secs(2);
+/// The kernel's command line at the class's boot: the root file system on the one virtio disk, systemd as init.
+pub const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off nomodule i8042.noaux i8042.nomux \
+                             i8042.dumbkbd root=/dev/vda rw quiet";
+/// The guest's card's MAC: every restore keeps the snapshot's. Each machine is alone on its tap, so none collide.
+pub const GUEST_MAC: &str = "06:00:0a:d9:00:02";
+
+#[derive(Debug, Clone)]
+struct Job {
+    slot: u32,
+    root: PathBuf,
+    identified: bool,
+}
+
+/// The Firecracker launcher of one pool.
+pub struct FirecrackerLauncher {
+    helper: Box<dyn Helper>,
+    pool: String,
+    kernel: String,
+    rootfs: String,
+    subnet: Subnet,
+    dns: Vec<String>,
+    boot_wait: Duration,
+    /// The snapshot key of each class size, `(vCPUs, MiB)`.
+    classes: Mutex<BTreeMap<(u32, u64), String>>,
+    jobs: Mutex<BTreeMap<String, Job>>,
+    slots: Mutex<BTreeSet<u32>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn root_of(answer: &str) -> Result<PathBuf, LaunchError> {
+    serde_json::from_str::<Value>(answer)
+        .ok()
+        .and_then(|value| value.get("root").and_then(Value::as_str).map(PathBuf::from))
+        .ok_or_else(|| LaunchError(format!("the root helper named no jail: {answer}")))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn random(count: usize) -> Result<Vec<u8>, LaunchError> {
+    let mut bytes = vec![0u8; count];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| LaunchError(format!("the host's random source: {error}")))?;
+    Ok(bytes)
+}
+
+impl FirecrackerLauncher {
+    /// The launcher of `pool`, whose classes are `classes` (`(vCPUs, MiB)`): it ends the pool's old jails, puts its
+    /// network rules in place, makes each class's snapshot that is missing and deletes the pool's other snapshots.
+    pub fn new(
+        helper: Box<dyn Helper>,
+        pool: &str,
+        config: &FirecrackerConfig,
+        classes: &[(u32, u64)],
+    ) -> Result<Self, LaunchError> {
+        Self::with_boot_wait(helper, pool, config, classes, BOOT_WAIT)
+    }
+
+    /// As [`Self::new`], with another wait for a class's first boot.
+    pub fn with_boot_wait(
+        helper: Box<dyn Helper>,
+        pool: &str,
+        config: &FirecrackerConfig,
+        classes: &[(u32, u64)],
+        boot_wait: Duration,
+    ) -> Result<Self, LaunchError> {
+        if !boot_wait.is_zero() {
+            return Err(LaunchError(
+                "RED-STUB: the Firecracker launcher is not built yet".to_string(),
+            ));
+        }
+        let subnet = Subnet::parse(&config.subnet).map_err(LaunchError)?;
+        let launcher = Self {
+            helper,
+            pool: pool.to_string(),
+            kernel: config.kernel.clone(),
+            rootfs: config.rootfs.clone(),
+            subnet,
+            dns: config.dns.clone(),
+            boot_wait,
+            classes: Mutex::new(BTreeMap::new()),
+            jobs: Mutex::new(BTreeMap::new()),
+            slots: Mutex::new(BTreeSet::new()),
+        };
+        // Nothing of the pool runs yet: every jail it has is left from an earlier run, and holds a tap a slot names.
+        for name in launcher.existing()? {
+            launcher.end(&name)?;
+        }
+        launcher.helper.run(&Command::NetUp {
+            pool: pool.to_string(),
+            subnet,
+        })?;
+        let mut keys = Vec::new();
+        for &(cpu, mib) in classes {
+            keys.push(launcher.class_key(cpu, mib)?);
+        }
+        launcher.helper.run(&Command::Prune {
+            pool: pool.to_string(),
+            keys,
+        })?;
+        Ok(launcher)
+    }
+
+    /// The snapshot key of a class size, the snapshot made first when the store has none.
+    fn class_key(&self, cpu: u32, mib: u64) -> Result<String, LaunchError> {
+        if let Some(key) = locked(&self.classes).get(&(cpu, mib)) {
+            return Ok(key.clone());
+        }
+        let answer = self.helper.run(&Command::Key {
+            pool: self.pool.clone(),
+            kernel: self.kernel.clone(),
+            rootfs: self.rootfs.clone(),
+            cpus: cpu,
+            mib,
+        })?;
+        let value: Value = serde_json::from_str(&answer)
+            .map_err(|_| LaunchError(format!("the root helper's key answer: {answer}")))?;
+        let key = value
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| LaunchError(format!("the root helper's key answer: {answer}")))?
+            .to_string();
+        if value.get("present").and_then(Value::as_bool) != Some(true) {
+            self.make_snapshot(cpu, mib, &key)?;
+        }
+        locked(&self.classes).insert((cpu, mib), key.clone());
+        Ok(key)
+    }
+
+    fn take_slot(&self) -> Result<u32, LaunchError> {
+        let mut slots = locked(&self.slots);
+        let slot = (0..self.subnet.slots())
+            .find(|slot| !slots.contains(slot))
+            .ok_or_else(|| LaunchError(format!("every /30 of {} is taken", self.subnet)))?;
+        slots.insert(slot);
+        Ok(slot)
+    }
+
+    fn release_slot(&self, slot: u32) {
+        locked(&self.slots).remove(&slot);
+    }
+
+    fn end(&self, name: &str) -> Result<(), LaunchError> {
+        self.helper
+            .run(&Command::End {
+                pool: self.pool.clone(),
+                name: name.to_string(),
+            })
+            .map(|_| ())
+    }
+
+    /// Boots a microVM of the class's size, waits for the agent to say Docker is up, pauses it and keeps its full
+    /// snapshot with its root file. The microVM is never resumed after the snapshot.
+    fn make_snapshot(&self, cpu: u32, mib: u64, key: &str) -> Result<(), LaunchError> {
+        let slot = self.take_slot()?;
+        let name = format!("{}-s-{}", self.pool, &key[..8]);
+        let made = (|| {
+            let root = root_of(&self.helper.run(&Command::JailBoot {
+                pool: self.pool.clone(),
+                name: name.clone(),
+                key: key.to_string(),
+                kernel: self.kernel.clone(),
+                rootfs: self.rootfs.clone(),
+                subnet: self.subnet,
+                slot,
+            })?)?;
+            let socket = root.join(API_SOCKET);
+            api::wait_socket(&socket, Duration::from_secs(10))?;
+            let put =
+                |path: &str, body: Value| api::call(&socket, "PUT", path, Some(&body)).map(|_| ());
+            put(
+                "/machine-config",
+                json!({ "vcpu_count": cpu, "mem_size_mib": mib, "smt": false }),
+            )?;
+            put(
+                "/boot-source",
+                json!({ "kernel_image_path": KERNEL, "boot_args": BOOT_ARGS }),
+            )?;
+            put(
+                "/drives/rootfs",
+                json!({ "drive_id": "rootfs", "path_on_host": ROOT_DISK, "is_root_device": true, "is_read_only": false }),
+            )?;
+            put(
+                "/network-interfaces/eth0",
+                json!({ "iface_id": "eth0", "host_dev_name": tap_name(&self.pool, slot), "guest_mac": GUEST_MAC }),
+            )?;
+            put(
+                "/vsock",
+                json!({ "guest_cid": 3, "uds_path": VSOCK_SOCKET }),
+            )?;
+            put("/entropy", json!({}))?;
+            put("/actions", json!({ "action_type": "InstanceStart" }))?;
+            let vsock = root.join(VSOCK_SOCKET);
+            let until = Instant::now() + self.boot_wait;
+            loop {
+                if let Ok((answer, _)) = api::agent(&vsock, &Request::Hello, Duration::from_secs(5))
+                    && answer.ready == Some(true)
+                {
+                    break;
+                }
+                if Instant::now() > until {
+                    return Err(LaunchError(format!(
+                        "the class's first boot ({cpu} vCPUs, {mib} MiB) did not bring Docker up in {} s",
+                        self.boot_wait.as_secs()
+                    )));
+                }
+                if !api::alive(&socket) {
+                    return Err(LaunchError(
+                        "the class's first boot ended before Docker was up".to_string(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            api::call(&socket, "PATCH", "/vm", Some(&json!({ "state": "Paused" })))?;
+            put(
+                "/snapshot/create",
+                json!({ "snapshot_type": "Full", "snapshot_path": SNAPSHOT_STATE, "mem_file_path": SNAPSHOT_MEMORY }),
+            )?;
+            self.helper
+                .run(&Command::Keep {
+                    pool: self.pool.clone(),
+                    name: name.clone(),
+                    key: key.to_string(),
+                })
+                .map(|_| ())
+        })();
+        let ended = self.end(&name);
+        self.release_slot(slot);
+        made.and(ended)
+    }
+
+    fn job(&self, name: &str) -> Result<Job, LaunchError> {
+        locked(&self.jobs)
+            .get(name)
+            .cloned()
+            .ok_or_else(|| LaunchError(format!("no microVM {name} of this launcher")))
+    }
+
+    fn agent(
+        &self,
+        job: &Job,
+        request: &Request,
+        timeout: Duration,
+    ) -> Result<(arca_fc_agent::Response, Option<Vec<u8>>), LaunchError> {
+        api::agent(&job.root.join(VSOCK_SOCKET), request, timeout)
+    }
+
+    fn alive(&self, job: &Job) -> bool {
+        api::alive(&job.root.join(API_SOCKET))
+    }
+
+    fn identity(&self, name: &str, job: &Job) -> Result<Identity, LaunchError> {
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| {
+                u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+            });
+        Ok(Identity {
+            hostname: name.to_string(),
+            machine_id: hex(&random(16)?),
+            seed: hex(&random(64)?),
+            unix_ms,
+            address: format!("{}/30", self.subnet.guest(job.slot)),
+            gateway: self.subnet.gateway(job.slot).to_string(),
+            dns: self.dns.clone(),
+        })
+    }
+}
+
+impl Launcher for FirecrackerLauncher {
+    fn create(&self, spec: &MachineSpec) -> Result<(), LaunchError> {
+        if spec.disk_gib.is_some() {
+            return Err(LaunchError(
+                "the Firecracker launcher keeps the root file's size: a class's diskGiB is not supported".to_string(),
+            ));
+        }
+        let key = self.class_key(spec.cpu, spec.memory_mib)?;
+        let slot = self.take_slot()?;
+        let restored = (|| {
+            let root = root_of(&self.helper.run(&Command::JailRestore {
+                pool: self.pool.clone(),
+                name: spec.name.clone(),
+                key: key.clone(),
+                subnet: self.subnet,
+                slot,
+            })?)?;
+            let socket = root.join(API_SOCKET);
+            api::wait_socket(&socket, Duration::from_secs(10))?;
+            api::call(
+                &socket,
+                "PUT",
+                "/snapshot/load",
+                Some(&json!({
+                    "snapshot_path": SNAPSHOT_STATE,
+                    "mem_backend": { "backend_type": "File", "backend_path": SNAPSHOT_MEMORY },
+                    "network_overrides": [{ "iface_id": "eth0", "host_dev_name": tap_name(&self.pool, slot) }],
+                    "clock_realtime": true,
+                    "resume_vm": true,
+                })),
+            )?;
+            Ok(root)
+        })();
+        match restored {
+            Ok(root) => {
+                locked(&self.jobs).insert(
+                    spec.name.clone(),
+                    Job {
+                        slot,
+                        root,
+                        identified: false,
+                    },
+                );
+                Ok(())
+            }
+            Err(error) => {
+                if self.end(&spec.name).is_ok() {
+                    self.release_slot(slot);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn ready(&self, name: &str) -> Result<bool, LaunchError> {
+        let job = self.job(name)?;
+        if job.identified {
+            return Ok(true);
+        }
+        let until = Instant::now() + READY_WAIT;
+        loop {
+            match self.agent(&job, &Request::Hello, READY_WAIT) {
+                Ok((answer, _)) if answer.ready == Some(true) => break,
+                Ok(_) => return Ok(false),
+                Err(error) => {
+                    if !self.alive(&job) {
+                        return Err(LaunchError(format!("the microVM {name} ended: {error}")));
+                    }
+                    if Instant::now() >= until {
+                        return Ok(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        let identity = self.identity(name, &job)?;
+        self.agent(&job, &Request::Identity(identity), api::CALL_TIMEOUT)?;
+        if let Some(job) = locked(&self.jobs).get_mut(name) {
+            job.identified = true;
+        }
+        Ok(true)
+    }
+
+    fn start_runner(
+        &self,
+        name: &str,
+        jit: &Secret,
+        start: &RunnerStart,
+    ) -> Result<(), LaunchError> {
+        let job = self.job(name)?;
+        if !job.identified {
+            return Err(LaunchError(format!(
+                "the microVM {name} was not made unique yet"
+            )));
+        }
+        self.agent(
+            &job,
+            &Request::Start(Start {
+                script: crate::incus::GUEST_SCRIPT.to_string(),
+                jit: jit.expose().to_string(),
+                runner_dir: start.runner_dir.clone(),
+                work_folder: start.work_folder.clone(),
+            }),
+            api::CALL_TIMEOUT,
+        )
+        .map(|_| ())
+    }
+
+    fn runner_exited(&self, name: &str, wait: Duration) -> Result<Option<i64>, LaunchError> {
+        let job = self.job(name)?;
+        let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        match self.agent(&job, &Request::Wait { ms }, wait + api::CALL_TIMEOUT) {
+            Ok((answer, _)) => Ok(answer.exit),
+            Err(error) => {
+                if self.alive(&job) {
+                    Err(error)
+                } else {
+                    Ok(Some(MACHINE_ENDED))
+                }
+            }
+        }
+    }
+
+    fn collect_logs(&self, name: &str) -> Result<Option<Vec<u8>>, LaunchError> {
+        let job = self.job(name)?;
+        match self.agent(&job, &Request::Logs, api::CALL_TIMEOUT) {
+            Ok((_, logs)) => Ok(logs),
+            Err(error) => {
+                if self.alive(&job) {
+                    Err(error)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    fn destroy(&self, name: &str) -> Result<(), LaunchError> {
+        self.end(name)?;
+        if let Some(job) = locked(&self.jobs).remove(name) {
+            self.release_slot(job.slot);
+        }
+        Ok(())
+    }
+
+    fn existing(&self) -> Result<Vec<String>, LaunchError> {
+        let answer = self.helper.run(&Command::List {
+            pool: self.pool.clone(),
+        })?;
+        serde_json::from_str(&answer)
+            .map_err(|_| LaunchError(format!("the root helper's list: {answer}")))
+    }
+}

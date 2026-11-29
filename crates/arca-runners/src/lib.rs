@@ -9,8 +9,9 @@
 //! - [`listener`]: one long poll per scale set, handing every message to the pool.
 //! - [`pool`]: the controller. It keeps, per size class, `warm + assigned jobs` runners inside the pool's budget, starts
 //!   one machine per runner, records each job and destroys the machine when its runner exits.
-//! - [`launcher`]: the trait a job machine is made through, with the Incus virtual machine launcher ([`incus`]) and an
-//!   in-memory one for tests ([`fake`]).
+//! - [`launcher`]: the trait a job machine is made through, with the Incus virtual machine launcher ([`incus`]), the
+//!   Firecracker microVM launcher that restores a snapshot per job ([`firecracker`]) and an in-memory one for tests
+//!   ([`fake`]).
 //! - [`signin`]: each pool's sign-in state, which Arca's alerts read.
 //! - [`fake`]: a fake GitHub that speaks the protocol and plays GitHub's part with a queue of jobs.
 //!
@@ -19,6 +20,7 @@
 pub mod access;
 pub mod config;
 pub mod fake;
+pub mod firecracker;
 pub mod incus;
 pub mod launcher;
 pub mod listener;
@@ -30,8 +32,8 @@ pub mod signin;
 pub mod time;
 
 pub use access::{Access, AccessError, ActionsConnection, JobRef, MintRequest, Minted};
-pub use config::{ClassConfig, PoolConfig};
-pub use launcher::{LaunchError, Launcher, MachineSpec};
+pub use config::{ClassConfig, FirecrackerConfig, LauncherKind, PoolConfig};
+pub use launcher::{AnyLauncher, LaunchError, Launcher, MachineSpec};
 pub use pool::{Pool, Timing};
 pub use secret::Secret;
 pub use signin::{SignInBoard, SignInReason};

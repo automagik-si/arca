@@ -1,0 +1,634 @@
+//! The Firecracker launcher against a fake root helper whose jails run a fake Firecracker API socket and a fake guest
+//! agent: a class's snapshot is made once (boot, agent ready, pause, full snapshot, kept) and reused; a job is a
+//! restore of it with its own tap and slot, made unique before its runner starts, watched, its logs read, destroyed;
+//! a crash mid-job and a restore that fails are handled; the pool runs jobs through it against the fake GitHub with no
+//! state leaking between jobs; the root helper refuses anything outside its command set; the config is checked.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use arca_runners::access::RegistrationAccess;
+use arca_runners::config::{FirecrackerConfig, LauncherKind, PoolConfig};
+use arca_runners::fake::{FakeGitHub, JobSpec};
+use arca_runners::firecracker::fake::FakeHelper;
+use arca_runners::firecracker::helper::{Command, Subnet, tap_name};
+use arca_runners::firecracker::{FirecrackerLauncher, MACHINE_ENDED};
+use arca_runners::launcher::{Launcher, MachineSpec, RunnerStart};
+use arca_runners::record::Recorder;
+use arca_runners::scaleset::{Http, ScaleSetClient};
+use arca_runners::{Pool, Secret, SignInBoard, Timing};
+use serde_json::{Value, json};
+
+static SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+const POOL: &str = "acme";
+
+fn scratch() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "arca-fc-launcher-{}-{}-{}",
+        std::process::id(),
+        arca_runners::time::now_ms(),
+        SCRATCH.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).expect("scratch");
+    dir
+}
+
+fn config() -> FirecrackerConfig {
+    FirecrackerConfig {
+        kernel: "vmlinux-6.18.65".to_string(),
+        rootfs: "rootfs-ubuntu24.ext4".to_string(),
+        subnet: "10.217.0.0/24".to_string(),
+        dns: vec!["192.0.2.53".to_string()],
+        helper: vec!["arca-fc-helper".to_string()],
+    }
+}
+
+fn launcher(helper: &FakeHelper) -> FirecrackerLauncher {
+    FirecrackerLauncher::with_boot_wait(
+        Box::new(helper.clone()),
+        POOL,
+        &config(),
+        &[(2, 4096)],
+        Duration::from_secs(10),
+    )
+    .expect("launcher")
+}
+
+fn spec(name: &str) -> MachineSpec {
+    MachineSpec {
+        name: name.to_string(),
+        cpu: 2,
+        memory_mib: 4096,
+        disk_gib: None,
+    }
+}
+
+fn start() -> RunnerStart {
+    RunnerStart {
+        runner_dir: "/home/runner/actions-runner".to_string(),
+        work_folder: "/home/runner/work".to_string(),
+    }
+}
+
+fn ready(launcher: &FirecrackerLauncher, name: &str) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !launcher.ready(name).expect("ready") {
+        assert!(Instant::now() < until, "the machine became ready");
+    }
+}
+
+fn paths(helper: &FakeHelper, jail: &str) -> Vec<String> {
+    helper
+        .api_calls()
+        .into_iter()
+        .filter(|call| call.jail == jail)
+        .map(|call| format!("{} {}", call.method, call.path))
+        .collect()
+}
+
+#[test]
+fn a_class_snapshot_is_made_once_from_a_boot_and_never_resumed() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let first = launcher(&helper);
+    let commands = helper.commands();
+    assert!(
+        matches!(&commands[0], Command::List { pool } if pool == POOL),
+        "old jails first: {commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::NetUp { pool, subnet }
+        if pool == POOL && *subnet == Subnet::parse("10.217.0.0/24").expect("subnet")))
+    );
+    let boot = commands
+        .iter()
+        .find_map(|command| match command {
+            Command::JailBoot {
+                name,
+                kernel,
+                rootfs,
+                slot,
+                ..
+            } => Some((name.clone(), kernel.clone(), rootfs.clone(), *slot)),
+            _ => None,
+        })
+        .expect("a boot for the class");
+    assert_eq!(boot.1, "vmlinux-6.18.65");
+    assert_eq!(boot.2, "rootfs-ubuntu24.ext4");
+    assert!(boot.0.starts_with("acme-s-"));
+    assert_eq!(
+        paths(&helper, &boot.0),
+        vec![
+            "PUT /machine-config",
+            "PUT /boot-source",
+            "PUT /drives/rootfs",
+            "PUT /network-interfaces/eth0",
+            "PUT /vsock",
+            "PUT /entropy",
+            "PUT /actions",
+            "PATCH /vm",
+            "PUT /snapshot/create",
+        ],
+        "boot, pause, snapshot; never resumed"
+    );
+    let calls = helper.api_calls();
+    let machine = calls
+        .iter()
+        .find(|call| call.path == "/machine-config")
+        .expect("machine config");
+    assert_eq!(machine.body["vcpu_count"], 2);
+    assert_eq!(machine.body["mem_size_mib"], 4096);
+    let create = calls
+        .iter()
+        .find(|call| call.path == "/snapshot/create")
+        .expect("create");
+    assert_eq!(create.body["snapshot_type"], "Full");
+    let keep = commands
+        .iter()
+        .position(|command| matches!(command, Command::Keep { .. }))
+        .expect("kept");
+    let end = commands
+        .iter()
+        .position(|command| matches!(command, Command::End { name, .. } if *name == boot.0))
+        .expect("the boot's jail ended");
+    assert!(keep < end, "kept before its jail is ended");
+    assert_eq!(helper.snapshots().len(), 1);
+    assert!(
+        helper.jails().is_empty(),
+        "no jail left: {:?}",
+        helper.jails()
+    );
+    drop(first);
+
+    // The next start finds the snapshot and boots nothing.
+    let before = helper.commands().len();
+    let _second = launcher(&helper);
+    assert!(
+        !helper.commands()[before..]
+            .iter()
+            .any(|command| matches!(command, Command::JailBoot { .. })),
+        "the snapshot is reused"
+    );
+    assert!(
+        helper.commands()[before..]
+            .iter()
+            .any(|command| matches!(command, Command::Prune { keys, .. } if keys.len() == 1))
+    );
+}
+
+#[test]
+fn a_job_is_a_restore_made_unique_then_watched_read_and_destroyed() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    helper.exit_code(0);
+    let launcher = launcher(&helper);
+    launcher.create(&spec("acme-0-0000000a")).expect("create");
+    launcher.create(&spec("acme-0-0000000b")).expect("create");
+    let restores: Vec<(String, u32)> = helper
+        .commands()
+        .into_iter()
+        .filter_map(|command| match command {
+            Command::JailRestore { name, slot, .. } => Some((name, slot)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        restores,
+        vec![
+            ("acme-0-0000000a".to_string(), 0),
+            ("acme-0-0000000b".to_string(), 1)
+        ]
+    );
+    let load = helper
+        .api_calls()
+        .into_iter()
+        .find(|call| call.jail == "acme-0-0000000b" && call.path == "/snapshot/load")
+        .expect("a load");
+    assert_eq!(load.body["network_overrides"][0]["iface_id"], "eth0");
+    assert_eq!(
+        load.body["network_overrides"][0]["host_dev_name"],
+        Value::from(tap_name(POOL, 1))
+    );
+    assert_eq!(load.body["clock_realtime"], true);
+    assert_eq!(load.body["resume_vm"], true);
+    assert_eq!(load.body["mem_backend"]["backend_type"], "File");
+    assert!(
+        launcher
+            .start_runner("acme-0-0000000a", &Secret::new("jit-a"), &start())
+            .is_err(),
+        "no runner before the machine is made unique"
+    );
+
+    ready(&launcher, "acme-0-0000000a");
+    ready(&launcher, "acme-0-0000000b");
+    let identities = helper.identities();
+    assert_eq!(identities.len(), 2, "one identity each, once");
+    let (a, b) = (&identities[0].1, &identities[1].1);
+    assert_eq!(a.hostname, "acme-0-0000000a");
+    assert_eq!(a.address, "10.217.0.2/30");
+    assert_eq!(a.gateway, "10.217.0.1");
+    assert_eq!(b.address, "10.217.0.6/30");
+    assert_eq!(a.dns, vec!["192.0.2.53".to_string()]);
+    assert_eq!(a.seed.len(), 128);
+    assert_ne!(a.seed, b.seed, "each restore is seeded apart");
+    assert_ne!(a.machine_id, b.machine_id);
+    let now = arca_runners::time::now_ms();
+    assert!(now.abs_diff(a.unix_ms) < 60_000, "the clock is the host's");
+    assert!(
+        launcher.ready("acme-0-0000000a").expect("ready"),
+        "ready stays ready"
+    );
+    assert_eq!(helper.identities().len(), 2);
+
+    launcher
+        .start_runner("acme-0-0000000a", &Secret::new("jit-a"), &start())
+        .expect("start");
+    let starts = helper.starts();
+    assert_eq!(starts[0].1.jit, "jit-a");
+    assert_eq!(starts[0].1.script, arca_runners::incus::GUEST_SCRIPT);
+    assert_eq!(starts[0].1.work_folder, "/home/runner/work");
+    assert_eq!(
+        launcher
+            .runner_exited("acme-0-0000000a", Duration::from_secs(1))
+            .expect("watch"),
+        Some(0)
+    );
+    assert_eq!(
+        launcher.collect_logs("acme-0-0000000a").expect("logs"),
+        Some(b"logs of acme-0-0000000a".to_vec())
+    );
+
+    let mut existing = launcher.existing().expect("existing");
+    existing.sort();
+    assert_eq!(
+        existing,
+        vec!["acme-0-0000000a".to_string(), "acme-0-0000000b".to_string()]
+    );
+    launcher.destroy("acme-0-0000000a").expect("destroy");
+    assert_eq!(
+        launcher.existing().expect("existing"),
+        vec!["acme-0-0000000b".to_string()]
+    );
+    launcher
+        .destroy("acme-0-0000000a")
+        .expect("a machine that is gone is destroyed");
+    // Its slot is free again.
+    launcher.create(&spec("acme-0-0000000c")).expect("create");
+    assert!(helper.commands().iter().any(|command| matches!(command,
+        Command::JailRestore { name, slot: 0, .. } if name == "acme-0-0000000c")));
+}
+
+#[test]
+fn a_machine_whose_agent_is_not_up_yet_is_not_ready() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let launcher = launcher(&helper);
+    helper.not_ready(2);
+    launcher.create(&spec("acme-0-00000001")).expect("create");
+    assert!(!launcher.ready("acme-0-00000001").expect("ready"));
+    assert!(!launcher.ready("acme-0-00000001").expect("ready"));
+    assert!(launcher.ready("acme-0-00000001").expect("ready"));
+    assert_eq!(helper.identities().len(), 1);
+}
+
+#[test]
+fn a_crash_mid_job_is_an_exit_and_the_machine_still_goes() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    helper.exit_code(0);
+    let launcher = launcher(&helper);
+    launcher.create(&spec("acme-0-0000c0de")).expect("create");
+    ready(&launcher, "acme-0-0000c0de");
+    helper.crash("acme-0-0000c0de");
+    assert_eq!(
+        launcher
+            .runner_exited("acme-0-0000c0de", Duration::from_millis(100))
+            .expect("an ended process is an exit"),
+        Some(MACHINE_ENDED)
+    );
+    assert_eq!(
+        launcher.collect_logs("acme-0-0000c0de").expect("no logs"),
+        None
+    );
+    launcher.destroy("acme-0-0000c0de").expect("destroy");
+    assert!(helper.jails().is_empty());
+    let mut other = launcher.create(&spec("acme-0-0000c0df"));
+    assert!(other.is_ok());
+    ready(&launcher, "acme-0-0000c0df");
+    helper.crash("acme-0-0000c0df");
+    other = launcher.ready("acme-0-0000c0df").map(|_| ());
+    assert!(other.is_ok(), "a machine made unique stays ready");
+}
+
+#[test]
+fn a_restore_that_fails_ends_its_jail_and_frees_its_slot() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let launcher = launcher(&helper);
+    helper.fail_restores(1);
+    let error = launcher
+        .create(&spec("acme-0-0000bad0"))
+        .expect_err("the restore failed");
+    assert!(error.0.contains("/snapshot/load"), "{error}");
+    assert!(helper.jails().is_empty(), "its jail is gone");
+    assert!(helper.commands().iter().any(|command| matches!(command,
+        Command::End { name, .. } if name == "acme-0-0000bad0")));
+    launcher
+        .create(&spec("acme-0-0000bad1"))
+        .expect("the next restore");
+    assert!(helper.commands().iter().any(|command| matches!(command,
+        Command::JailRestore { name, slot: 0, .. } if name == "acme-0-0000bad1")));
+    // A machine whose process ended before it was made unique fails its readiness read.
+    helper.crash("acme-0-0000bad1");
+    assert!(launcher.ready("acme-0-0000bad1").is_err());
+}
+
+#[test]
+fn a_class_with_a_disk_size_is_refused() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let launcher = launcher(&helper);
+    let mut sized = spec("acme-0-00000d15");
+    sized.disk_gib = Some(80);
+    assert!(launcher.create(&sized).is_err());
+    assert!(helper.jails().is_empty());
+}
+
+#[test]
+fn old_jails_of_the_pool_are_ended_before_anything_runs() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let first = launcher(&helper);
+    first.create(&spec("acme-0-00000aaa")).expect("create");
+    drop(first);
+    let _again = launcher(&helper);
+    assert!(helper.jails().is_empty(), "the left jail was ended");
+}
+
+#[test]
+fn the_root_helper_refuses_anything_outside_its_command_set() {
+    let words = |text: &str| {
+        text.split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<String>>()
+    };
+    for refused in [
+        "",
+        "rm -rf /",
+        "net-up acme",
+        "net-up acme 10.217.0.0/24 extra",
+        "net-up acme 8.8.8.0/24",
+        "net-up acme 10.217.0.1/24",
+        "net-up acme 10.0.0.0/8",
+        "net-up Acme 10.217.0.0/24",
+        "net-up ../acme 10.217.0.0/24",
+        "jail-restore acme other-0-00000001 0123456789abcdef 10.217.0.0/24 0",
+        "jail-restore acme acme 0123456789abcdef 10.217.0.0/24 0",
+        "jail-restore acme acme-0-0000/../x 0123456789abcdef 10.217.0.0/24 0",
+        "jail-restore acme acme-0-00000001 0123456789ABCDEF 10.217.0.0/24 0",
+        "jail-restore acme acme-0-00000001 0123456789abcde 10.217.0.0/24 0",
+        "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 64",
+        "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 -1",
+        "jail-boot acme acme-s-01234567 0123456789abcdef ../vmlinux rootfs.ext4 10.217.0.0/24 0",
+        "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux /etc/shadow 10.217.0.0/24 0",
+        "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux .hidden 10.217.0.0/24 0",
+        "key acme vmlinux rootfs.ext4 3 4096",
+        "key acme vmlinux rootfs.ext4 2 64",
+        "end acme",
+        "end acme /",
+        "keep acme acme-s-01234567 nothex",
+        "prune acme ../x",
+        "list",
+        "list acme acme",
+        "exec acme /bin/sh",
+    ] {
+        assert!(
+            Command::parse(&words(refused)).is_err(),
+            "{refused:?} is refused"
+        );
+    }
+    for accepted in [
+        "net-up acme 10.217.0.0/24",
+        "net-down acme",
+        "key acme vmlinux-6.18.65 rootfs-ubuntu24.ext4 2 4096",
+        "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux rootfs.ext4 10.217.0.0/24 0",
+        "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 63",
+        "keep acme acme-s-01234567 0123456789abcdef",
+        "prune acme",
+        "prune acme 0123456789abcdef fedcba9876543210",
+        "end acme acme-0-00000001",
+        "list acme",
+    ] {
+        let command =
+            Command::parse(&words(accepted)).unwrap_or_else(|why| panic!("{accepted:?}: {why}"));
+        assert_eq!(command.args(), words(accepted), "args read back");
+    }
+}
+
+#[test]
+fn a_pool_subnet_hands_out_slash_30s() {
+    let subnet = Subnet::parse("10.217.0.0/20").expect("subnet");
+    assert_eq!(subnet.slots(), 1024);
+    assert_eq!(subnet.gateway(0).to_string(), "10.217.0.1");
+    assert_eq!(subnet.guest(0).to_string(), "10.217.0.2");
+    assert_eq!(subnet.guest(1023).to_string(), "10.217.15.254");
+    let tap = tap_name("acme", 1023);
+    assert_eq!(tap.len(), 13);
+    assert!(tap.starts_with("fc") && tap.ends_with("03ff"), "{tap}");
+    assert_ne!(tap_name("acme", 0), tap_name("acme-two", 0));
+}
+
+fn pool_json() -> Value {
+    json!({
+        "name": "acme",
+        "binding": "acme-org",
+        "launcher": "firecracker",
+        "budget": { "cpu": 16, "memory": "64GiB" },
+        "firecracker": {
+            "kernel": "vmlinux-6.18.65",
+            "rootfs": "rootfs-ubuntu24-20261111-370.ext4",
+            "subnet": "10.217.0.0/20"
+        },
+        "classes": [
+            { "labels": ["acme-4vcpu-ubuntu-2404"], "cpu": 4, "memory": "16GiB", "max": 4 }
+        ]
+    })
+}
+
+#[test]
+fn a_firecracker_pool_reads_and_checks() {
+    let pool: PoolConfig = serde_json::from_value(pool_json()).expect("a pool");
+    pool.check().expect("valid without project or image");
+    assert_eq!(pool.launcher, LauncherKind::Firecracker);
+    let firecracker = pool.firecracker.as_ref().expect("section");
+    assert_eq!(
+        firecracker.dns,
+        vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()]
+    );
+    assert_eq!(firecracker.helper, vec!["arca-fc-helper".to_string()]);
+
+    let incus: PoolConfig = serde_json::from_value(json!({
+        "name": "acme", "binding": "acme-org", "budget": { "cpu": 4, "memory": "8GiB" },
+        "classes": [{ "labels": ["acme-2"], "cpu": 2, "memory": "4GiB", "max": 1 }]
+    }))
+    .expect("a pool");
+    assert_eq!(incus.launcher, LauncherKind::Incus, "Incus is the default");
+    assert!(
+        incus.check().is_err(),
+        "an Incus pool still names its project and image"
+    );
+
+    let broken = |edit: &dyn Fn(&mut Value)| {
+        let mut value = pool_json();
+        edit(&mut value);
+        serde_json::from_value::<PoolConfig>(value).map_or(true, |pool| pool.check().is_err())
+    };
+    assert!(broken(&|value| {
+        value.as_object_mut().expect("object").remove("firecracker");
+    }));
+    assert!(broken(
+        &|value| value["firecracker"]["kernel"] = json!("/boot/vmlinuz")
+    ));
+    assert!(broken(
+        &|value| value["firecracker"]["subnet"] = json!("198.51.100.0/24")
+    ));
+    assert!(broken(
+        &|value| value["firecracker"]["subnet"] = json!("10.217.0.0/29")
+    ));
+    assert!(broken(
+        &|value| value["firecracker"]["dns"] = json!(["192.168.1.1"])
+    ));
+    assert!(broken(&|value| value["firecracker"]["dns"] = json!([])));
+    assert!(broken(&|value| value["firecracker"]["extra"] = json!(1)));
+    assert!(broken(&|value| value["classes"][0]["cpu"] = json!(3)));
+    assert!(broken(&|value| value["classes"][0]["diskGiB"] = json!(80)));
+    assert!(broken(&|value| value["launcher"] = json!("qemu")));
+}
+
+const TOKEN: &str = "fake-installation-token";
+const LABEL: &str = "acme-2vcpu-ubuntu-2404";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pool_runs_jobs_on_restored_machines_and_no_state_leaks() {
+    let dir = scratch();
+    let github = FakeGitHub::start(TOKEN).await.expect("fake GitHub");
+    let helper = FakeHelper::with_github(&dir.join("fc"), github.clone());
+    let made = helper.clone();
+    let launcher = tokio::task::spawn_blocking(move || {
+        FirecrackerLauncher::with_boot_wait(
+            Box::new(made),
+            POOL,
+            &config(),
+            &[(2, 8192)],
+            Duration::from_secs(10),
+        )
+    })
+    .await
+    .expect("join")
+    .expect("launcher");
+    let mut value = pool_json();
+    value["url"] = json!("https://github.com/acme");
+    value["runnerGroupId"] = json!(3);
+    value["firecracker"]["subnet"] = json!("10.217.0.0/24");
+    value["classes"] = json!([{ "labels": [LABEL], "cpu": 2, "memory": "8GiB", "max": 2 }]);
+    let config: PoolConfig = serde_json::from_value(value).expect("a pool");
+    config.check().expect("valid");
+    let http = Http::new().expect("http");
+    let access = Arc::new(
+        RegistrationAccess::new(
+            http.clone(),
+            github.api_url(),
+            "https://github.com/acme",
+            Secret::new(TOKEN),
+        )
+        .expect("access"),
+    );
+    let client = Arc::new(ScaleSetClient::new(http, access, &config.binding));
+    let recorder = Recorder::open(dir.join("records"), 7).expect("recorder");
+    let timing = Timing {
+        sweep_every: Duration::from_secs(3600),
+        ..Timing::default()
+    };
+    let pool = Pool::with_timing(
+        config,
+        client,
+        Arc::new(launcher),
+        SignInBoard::new(),
+        recorder,
+        "arca-node-test",
+        timing,
+    );
+    let (stop, watch) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(Arc::clone(&pool).run(watch));
+
+    let writer = JobSpec {
+        name: "leak-writer".to_string(),
+        repo: "acme/app".to_string(),
+        labels: vec![LABEL.to_string()],
+        seconds: 0.2,
+        writes: vec![
+            "/home/runner/marker".to_string(),
+            "docker:leak-image".to_string(),
+        ],
+        absent: vec![],
+    };
+    github.queue_job(writer);
+    let until = Instant::now() + Duration::from_secs(30);
+    while github.finished().len() < 1 {
+        assert!(Instant::now() < until, "the writer finished");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let reader = JobSpec {
+        name: "leak-reader".to_string(),
+        repo: "acme/app".to_string(),
+        labels: vec![LABEL.to_string()],
+        seconds: 0.2,
+        writes: vec![],
+        absent: vec![
+            "/home/runner/marker".to_string(),
+            "docker:leak-image".to_string(),
+        ],
+    };
+    github.queue_job(reader);
+    while github.finished().len() < 2 {
+        assert!(Instant::now() < until, "the reader finished");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let finished = github.finished();
+    assert_eq!(finished[0].result, "succeeded");
+    assert_eq!(
+        finished[1].result, "succeeded",
+        "the reader found nothing of the writer's"
+    );
+    assert_ne!(
+        finished[0].runner, finished[1].runner,
+        "a fresh machine each"
+    );
+
+    let jails_used: BTreeSet<String> = helper
+        .commands()
+        .into_iter()
+        .filter_map(|command| match command {
+            Command::JailRestore { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect();
+    assert!(jails_used.contains(&finished[0].runner) && jails_used.contains(&finished[1].runner));
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(30), task).await;
+    let ended = tokio::task::spawn_blocking(move || {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !helper.jails().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        helper.jails()
+    })
+    .await
+    .expect("join");
+    assert!(ended.is_empty(), "no jail left: {ended:?}");
+}

@@ -1,0 +1,141 @@
+//! Firecracker's API over its Unix socket, and the guest agent through the vsock socket: plain blocking calls, one
+//! connection each.
+
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use arca_fc_agent::{Request, Response};
+use serde_json::Value;
+
+use crate::launcher::LaunchError;
+
+/// How long one API or agent call may take.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn connect(socket: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
+    let stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    Ok(stream)
+}
+
+/// Waits until something accepts on `socket`, up to `wait`.
+pub fn wait_socket(socket: &Path, wait: Duration) -> Result<(), LaunchError> {
+    let until = Instant::now() + wait;
+    loop {
+        match UnixStream::connect(socket) {
+            Ok(_) => return Ok(()),
+            Err(error) if Instant::now() >= until => {
+                return Err(LaunchError(format!(
+                    "Firecracker's socket {} did not open: {error}",
+                    socket.display()
+                )));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+/// One API request; `Ok` for a 2xx answer, with its body.
+pub fn call(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<String, LaunchError> {
+    let failed =
+        |error: std::io::Error| LaunchError(format!("Firecracker {method} {path}: {error}"));
+    let mut stream = connect(socket, CALL_TIMEOUT).map_err(failed)?;
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).map_err(failed)?;
+    let mut reader = BufReader::new(stream);
+    let mut status = String::new();
+    reader.read_line(&mut status).map_err(failed)?;
+    let code: u16 = status
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| {
+            LaunchError(format!(
+                "Firecracker {method} {path}: no status in {status:?}"
+            ))
+        })?;
+    let mut length = 0usize;
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).map_err(failed)?;
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut answer = vec![0u8; length.min(1 << 20)];
+    reader.read_exact(&mut answer).map_err(failed)?;
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    if (200..300).contains(&code) {
+        Ok(answer)
+    } else {
+        Err(LaunchError(format!(
+            "Firecracker {method} {path} answered {code}: {answer}"
+        )))
+    }
+}
+
+/// Whether Firecracker still answers on its API socket.
+pub fn alive(socket: &Path) -> bool {
+    call(socket, "GET", "/", None).is_ok()
+}
+
+/// One request to the guest agent through Firecracker's vsock socket.
+pub fn agent(
+    vsock: &Path,
+    request: &Request,
+    timeout: Duration,
+) -> Result<(Response, Option<Vec<u8>>), LaunchError> {
+    let failed = |error: std::io::Error| LaunchError(format!("the guest agent: {error}"));
+    let mut stream = connect(vsock, timeout).map_err(failed)?;
+    stream
+        .write_all(format!("CONNECT {}\n", arca_fc_agent::PORT).as_bytes())
+        .map_err(failed)?;
+    // Firecracker answers `OK <host port>\n` once the guest accepted, byte by byte so nothing past it is read.
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while line.len() < 64 {
+        match stream.read(&mut byte).map_err(failed)? {
+            0 => {
+                return Err(LaunchError(
+                    "the guest agent is not listening yet".to_string(),
+                ));
+            }
+            _ if byte[0] == b'\n' => break,
+            _ => line.push(byte[0]),
+        }
+    }
+    if !line.starts_with(b"OK ") {
+        return Err(LaunchError(format!(
+            "Firecracker's vsock answered {:?}",
+            String::from_utf8_lossy(&line)
+        )));
+    }
+    let (answer, body) = arca_fc_agent::call(stream, request).map_err(failed)?;
+    if answer.ok {
+        Ok((answer, body))
+    } else {
+        Err(LaunchError(format!(
+            "the guest agent refused: {}",
+            answer.error.unwrap_or_default()
+        )))
+    }
+}

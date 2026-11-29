@@ -1,0 +1,403 @@
+//! The agent inside a Firecracker job machine, and the protocol the host speaks to it.
+//!
+//! The agent listens on vsock port [`PORT`]. The host reaches it through Firecracker's vsock socket (it writes
+//! `CONNECT 52\n` and reads `OK <port>\n`), then sends one [`Request`] per connection as one JSON line and reads one
+//! [`Response`] line; a `logs` answer is followed by `size` raw bytes. `docs/RUNNERS.md` ("The Firecracker launcher")
+//! has the design.
+//!
+//! [`serve`] answers one connection for any [`Guest`]: [`system::SystemGuest`] acts on the machine it runs in, and the
+//! launcher's tests give it a fake one. [`call`] is the host's side of one request.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+pub mod system;
+
+/// The vsock port the agent listens on.
+pub const PORT: u32 = 52;
+/// The agent's version, answered to `hello`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The longest request or answer line: a request carries the runner's script and its configuration.
+pub const MAX_LINE: usize = 1 << 20;
+/// The largest packed log the agent hands back.
+pub const MAX_LOGS: u64 = 256 << 20;
+
+/// One request of the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Request {
+    /// Whether the machine can start a runner.
+    Hello,
+    /// Makes a restored machine unique. Sent once, before `start`.
+    Identity(Identity),
+    /// Writes the runner's script and configuration and starts the script.
+    Start(Start),
+    /// Waits up to `ms` for the script to exit.
+    Wait { ms: u64 },
+    /// The packed `runner.log` and `_diag`.
+    Logs,
+}
+
+/// What makes one job machine unlike every other restore of the same snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Identity {
+    pub hostname: String,
+    /// 32 hex digits.
+    pub machine_id: String,
+    /// 64 bytes from the host's random source, as 128 hex digits: mixed into the guest kernel's pool.
+    pub seed: String,
+    /// The host's clock, in milliseconds since the epoch.
+    pub unix_ms: u64,
+    /// The guest's address with its prefix, such as `10.217.0.2/30`.
+    pub address: String,
+    pub gateway: String,
+    pub dns: Vec<String>,
+}
+
+/// The runner's one start.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Start {
+    /// The `arca-job` script.
+    pub script: String,
+    /// The runner's just-in-time configuration.
+    pub jit: String,
+    pub runner_dir: String,
+    pub work_folder: String,
+}
+
+impl std::fmt::Debug for Start {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Start")
+            .field("runner_dir", &self.runner_dir)
+            .field("work_folder", &self.work_folder)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One answer. Fields a request does not use are absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Response {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// `wait`: the script's exit code; absent while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<i64>,
+    /// `logs`: the number of raw bytes that follow the line; absent when there are no logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+impl Response {
+    fn done() -> Self {
+        Self {
+            ok: true,
+            ..Self::default()
+        }
+    }
+
+    fn failed(error: String) -> Self {
+        Self {
+            ok: false,
+            error: Some(error),
+            ..Self::default()
+        }
+    }
+}
+
+/// What the agent does on the machine it runs in.
+pub trait Guest: Send + Sync {
+    /// Whether the machine has come far enough to start a runner (Docker is active).
+    fn ready(&self) -> bool;
+    fn identity(&self, identity: &Identity) -> Result<(), String>;
+    fn start(&self, start: &Start) -> Result<(), String>;
+    /// Waits up to `wait` for the script; its exit code once it has exited.
+    fn wait(&self, wait: Duration) -> Result<Option<i64>, String>;
+    fn logs(&self) -> Result<Option<Vec<u8>>, String>;
+}
+
+/// Answers one connection: reads one request line, acts, writes one answer line (and the logs' bytes).
+pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let line = read_line(&mut reader)?;
+    let request = serde_json::from_str::<Request>(&line);
+    let mut stream = reader.into_inner();
+    let mut body = None;
+    let answer = match request {
+        Err(error) => Response::failed(format!("not a request: {error}")),
+        Ok(Request::Hello) => Response {
+            ready: Some(guest.ready()),
+            version: Some(VERSION.to_string()),
+            ..Response::done()
+        },
+        Ok(Request::Identity(identity)) => {
+            match check_identity(&identity).and_then(|()| guest.identity(&identity)) {
+                Ok(()) => Response::done(),
+                Err(error) => Response::failed(error),
+            }
+        }
+        Ok(Request::Start(start)) => match guest.start(&start) {
+            Ok(()) => Response::done(),
+            Err(error) => Response::failed(error),
+        },
+        Ok(Request::Wait { ms }) => match guest.wait(Duration::from_millis(ms.min(60_000))) {
+            Ok(exit) => Response {
+                exit,
+                ..Response::done()
+            },
+            Err(error) => Response::failed(error),
+        },
+        Ok(Request::Logs) => match guest.logs() {
+            Ok(logs) => {
+                let size = logs.as_ref().map(|bytes| bytes.len() as u64);
+                body = logs;
+                Response {
+                    size,
+                    ..Response::done()
+                }
+            }
+            Err(error) => Response::failed(error),
+        },
+    };
+    let mut text = serde_json::to_string(&answer).map_err(io::Error::other)?;
+    text.push('\n');
+    stream.write_all(text.as_bytes())?;
+    if let Some(bytes) = body {
+        stream.write_all(&bytes)?;
+    }
+    stream.flush()
+}
+
+/// The host's side of one request on a connected stream: the answer, and the bytes a `logs` answer carries.
+pub fn call<S: Read + Write>(
+    stream: S,
+    request: &Request,
+) -> io::Result<(Response, Option<Vec<u8>>)> {
+    let mut stream = stream;
+    let mut text = serde_json::to_string(request).map_err(io::Error::other)?;
+    text.push('\n');
+    stream.write_all(text.as_bytes())?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let line = read_line(&mut reader)?;
+    let answer: Response = serde_json::from_str(&line)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let body = match answer.size {
+        Some(size) if size > MAX_LOGS => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the agent's logs are larger than the host takes",
+            ));
+        }
+        Some(size) => {
+            let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+            reader.take(size).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != size {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the agent's logs ended early",
+                ));
+            }
+            Some(bytes)
+        }
+        None => None,
+    };
+    Ok((answer, body))
+}
+
+fn read_line<R: BufRead>(reader: &mut R) -> io::Result<String> {
+    let mut line = Vec::new();
+    let read = reader
+        .take(MAX_LINE as u64 + 1)
+        .read_until(b'\n', &mut line)?;
+    if read == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the connection closed before a line",
+        ));
+    }
+    if line.last() != Some(&b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a line longer than the protocol allows",
+        ));
+    }
+    line.pop();
+    String::from_utf8(line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// The shape of an identity, before any of it is applied: the guest runs commands with these values.
+pub fn check_identity(identity: &Identity) -> Result<(), String> {
+    let hostname_ok = !identity.hostname.is_empty()
+        && identity.hostname.len() <= 63
+        && identity
+            .hostname
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && !identity.hostname.starts_with('-');
+    if !hostname_ok {
+        return Err("the hostname is not a plain name".to_string());
+    }
+    if identity.machine_id.len() != 32 || !hex(&identity.machine_id) {
+        return Err("the machine-id is not 32 hex digits".to_string());
+    }
+    if identity.seed.len() != 128 || !hex(&identity.seed) {
+        return Err("the seed is not 64 bytes as hex".to_string());
+    }
+    let (address, prefix) = identity
+        .address
+        .split_once('/')
+        .ok_or("the address has no prefix")?;
+    address
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|_| "the address is not IPv4")?;
+    prefix
+        .parse::<u8>()
+        .ok()
+        .filter(|prefix| (8..=30).contains(prefix))
+        .ok_or("the address's prefix is not 8 to 30")?;
+    identity
+        .gateway
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|_| "the gateway is not IPv4")?;
+    if identity.dns.is_empty()
+        || identity
+            .dns
+            .iter()
+            .any(|server| server.parse::<std::net::Ipv4Addr>().is_err())
+    {
+        return Err("the DNS servers are not IPv4 addresses".to_string());
+    }
+    Ok(())
+}
+
+fn hex(text: &str) -> bool {
+    text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Hex digits as bytes.
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Recorded {
+        identity: Mutex<Option<Identity>>,
+    }
+
+    impl Guest for Recorded {
+        fn ready(&self) -> bool {
+            true
+        }
+        fn identity(&self, identity: &Identity) -> Result<(), String> {
+            *self.identity.lock().expect("lock") = Some(identity.clone());
+            Ok(())
+        }
+        fn start(&self, _: &Start) -> Result<(), String> {
+            Ok(())
+        }
+        fn wait(&self, _: Duration) -> Result<Option<i64>, String> {
+            Ok(Some(0))
+        }
+        fn logs(&self) -> Result<Option<Vec<u8>>, String> {
+            Ok(Some(b"packed\nlogs".to_vec()))
+        }
+    }
+
+    fn identity() -> Identity {
+        Identity {
+            hostname: "acme-0-0123abcd".to_string(),
+            machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+            seed: "ab".repeat(64),
+            unix_ms: 1,
+            address: "10.217.0.2/30".to_string(),
+            gateway: "10.217.0.1".to_string(),
+            dns: vec!["192.0.2.53".to_string()],
+        }
+    }
+
+    fn round(guest: &Recorded, request: &Request) -> (Response, Option<Vec<u8>>) {
+        let (host, agent) = UnixStream::pair().expect("pair");
+        std::thread::scope(|scope| {
+            scope.spawn(|| serve(agent, guest).expect("serve"));
+            call(host, request).expect("call")
+        })
+    }
+
+    #[test]
+    fn requests_are_answered_and_logs_follow_their_line() {
+        let guest = Recorded::default();
+        let (hello, _) = round(&guest, &Request::Hello);
+        assert_eq!(hello.ready, Some(true));
+        let (logs, bytes) = round(&guest, &Request::Logs);
+        assert_eq!(logs.size, Some(11));
+        assert_eq!(bytes.as_deref(), Some(&b"packed\nlogs"[..]));
+        let (wait, _) = round(&guest, &Request::Wait { ms: 1 });
+        assert_eq!(wait.exit, Some(0));
+        let (done, _) = round(&guest, &Request::Identity(identity()));
+        assert!(done.ok);
+        assert_eq!(
+            guest.identity.lock().expect("lock").clone(),
+            Some(identity())
+        );
+    }
+
+    #[test]
+    fn an_identity_of_the_wrong_shape_is_refused_before_it_is_applied() {
+        let guest = Recorded::default();
+        for broken in [
+            Identity {
+                hostname: "a;reboot".to_string(),
+                ..identity()
+            },
+            Identity {
+                address: "10.217.0.2".to_string(),
+                ..identity()
+            },
+            Identity {
+                seed: "00".to_string(),
+                ..identity()
+            },
+            Identity {
+                dns: vec!["one.one.one.one".to_string()],
+                ..identity()
+            },
+        ] {
+            let (answer, _) = round(&guest, &Request::Identity(broken));
+            assert!(!answer.ok, "refused");
+        }
+        assert_eq!(*guest.identity.lock().expect("lock"), None);
+    }
+
+    #[test]
+    fn a_start_never_prints_its_configuration() {
+        let start = Start {
+            script: "#!/bin/sh".to_string(),
+            jit: "secret-jit".to_string(),
+            runner_dir: "/r".to_string(),
+            work_folder: "/w".to_string(),
+        };
+        assert!(!format!("{start:?}").contains("secret-jit"));
+    }
+}
