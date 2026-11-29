@@ -4339,7 +4339,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of instance_move: Move a frozen plan's instances to its linked host, only from the owner's approved card, once. It refuses a plan that expired, ran, is not the approved one, or whose instances changed, another move holds, or have a copy that may run. Incus pushes a container in rounds while it runs, stops it, sends the last round, starts the copy once the source reads Stopped, and checks it. A stopped virtual machine is copied once as it stays stopped (an Incus push, or rbd into an empty machine), started there, and counts once its guest answers. A failure rolls that instance back, never deleting the only copy or leaving both running. The source is kept, stopped, until instance_move_finish. Example: {\"instances\":[{\"name\":\"web\",\"project\":\"shop\"}],\"plan\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"target\":\"node-b\"}",
+                "description": "The args of instance_move: Move a frozen plan's instances to its linked host, only from the owner's approved card, once. It refuses a plan that expired, ran, is not the approved one, or whose instances changed, another move holds, or have a copy that may run. Incus pushes a container in rounds while it runs (later ones as deltas), stops it, sends the last round, starts the copy once the source reads Stopped, and checks it. A stopped virtual machine is copied once as it stays stopped (an Incus push, or rbd into an empty machine), started there, and counts once its guest answers. A failure rolls it back, never deleting the only copy or leaving both running. The source is kept, stopped, until instance_move_finish. Example: {\"instances\":[{\"name\":\"web\",\"project\":\"shop\"}],\"plan\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"target\":\"node-b\"}",
                 "examples": [
                   {
                     "instances": [
@@ -4411,7 +4411,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of instance_move_finish: Finish a verified move, once the owner has approved it as an action proposal: delete each moved source instance on this host and the custom volumes it took with it, each only once its copy is read back on the target. It is offered only after the move's checks passed, never on a timer and never by itself; a source that runs again, or a volume another instance uses, is kept and named. instance_move_status shows what it would delete. Example: {\"move\":\"mv-000000000000\"}",
+                "description": "The args of instance_move_finish: Finish a verified move, once the owner has approved it as an action proposal: delete the move's snapshots on each copy, then each moved source instance on this host and the custom volumes it took with it, each only once its copy is read back on the target. It is offered only after the move's checks passed, never on a timer and never by itself; a source that runs again, or a volume another instance uses, is kept and named. instance_move_status shows what it would delete. Example: {\"move\":\"mv-000000000000\"}",
                 "examples": [
                   {
                     "move": "mv-000000000000"
@@ -15193,7 +15193,7 @@
           "type": "object"
         }
       },
-      "summary": "Freeze the plan of a move of containers and stopped virtual machines to a linked host, for the owner's one card. It runs instance_move_preflight again: any no-go blocks the plan, as does a virtual machine that is not stopped, an ephemeral container or an unreadable spot-check file. When all pass it keeps the plan and answers its digest: source, target, credential, each instance's uuid and bytes, the rounds and cutover, the checks, how each is copied (an Incus push, or rbd for a virtual machine on Ceph when the linked host names its cluster) and the rollback promise. It expires an hour after it is first made; a changed source gives another digest. Nothing is stopped, copied or created.",
+      "summary": "Freeze the plan of a move of containers and stopped virtual machines to a linked host, for the owner's card. It runs instance_move_preflight again: any no-go blocks it, as does a virtual machine not stopped, an ephemeral container or an unreadable spot-check file. When all pass it keeps the plan and answers its digest: source, target, credential, each instance's uuid and bytes, the rounds (later ones deltas on btrfs) and cutover, the checks, how each is copied (an Incus push, or rbd for a Ceph virtual machine when the linked host names its cluster) and the rollback promise. It expires an hour after it is made; a changed source gives another digest. Nothing is stopped, copied or created.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -15326,7 +15326,7 @@
           "type": "object"
         }
       },
-      "summary": "Move a frozen plan's instances to its linked host, only from the owner's approved card, once. It refuses a plan that expired, ran, is not the approved one, or whose instances changed, another move holds, or have a copy that may run. Incus pushes a container in rounds while it runs, stops it, sends the last round, starts the copy once the source reads Stopped, and checks it. A stopped virtual machine is copied once as it stays stopped (an Incus push, or rbd into an empty machine), started there, and counts once its guest answers. A failure rolls that instance back, never deleting the only copy or leaving both running. The source is kept, stopped, until instance_move_finish.",
+      "summary": "Move a frozen plan's instances to its linked host, only from the owner's approved card, once. It refuses a plan that expired, ran, is not the approved one, or whose instances changed, another move holds, or have a copy that may run. Incus pushes a container in rounds while it runs (later ones as deltas), stops it, sends the last round, starts the copy once the source reads Stopped, and checks it. A stopped virtual machine is copied once as it stays stopped (an Incus push, or rbd into an empty machine), started there, and counts once its guest answers. A failure rolls it back, never deleting the only copy or leaving both running. The source is kept, stopped, until instance_move_finish.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -15425,6 +15425,12 @@
                           "minimum": 0,
                           "type": "integer"
                         },
+                        "finalRoundBytes": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
                         "name": {
                           "type": "string"
                         },
@@ -15462,6 +15468,64 @@
                             }
                           ]
                         },
+                        "rounds": {
+                          "items": {
+                            "properties": {
+                              "base": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "bytes": {
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "elapsedMs": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "final": {
+                                "type": "boolean"
+                              },
+                              "mode": {
+                                "enum": [
+                                  "full",
+                                  "delta",
+                                  "refresh",
+                                  "mixed"
+                                ],
+                                "type": "string"
+                              },
+                              "rateBytesPerSecond": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "round": {
+                                "minimum": 1,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "round",
+                              "mode",
+                              "base",
+                              "bytes",
+                              "elapsedMs",
+                              "rateBytesPerSecond",
+                              "final"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
                         "roundsDone": {
                           "minimum": 0,
                           "type": "integer"
@@ -15491,7 +15555,9 @@
                         "timeLeftMs",
                         "downtimeMs",
                         "reason",
-                        "checks"
+                        "checks",
+                        "rounds",
+                        "finalRoundBytes"
                       ],
                       "type": "object"
                     },
@@ -15538,7 +15604,7 @@
           "type": "object"
         }
       },
-      "summary": "How a move stands, read-only: its phase, and per instance the rounds done of the total, the bytes moved of the measured bytes, the rate, the time it has taken and the time left, the measured downtime and the checks once it ends, and whether it can be finished. A figure Incus has not given yet is null. Without a move id, the recent moves.",
+      "summary": "How a move stands, read-only: its phase, and per instance the rounds done of the total, each round's bytes, rate, time and whether it was a delta or a full copy, the final round's bytes apart, the bytes moved of the measured bytes, the rate, the time it has taken and the time left, the measured downtime and the checks once it ends, and whether it can be finished. A figure Incus has not given yet is null. Without a move id, the recent moves.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": true,
@@ -15599,18 +15665,25 @@
             },
             "move": {
               "type": "string"
+            },
+            "snapshotsDeleted": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           },
           "required": [
             "move",
             "deleted",
             "kept",
+            "snapshotsDeleted",
             "message"
           ],
           "type": "object"
         }
       },
-      "summary": "Finish a verified move, once the owner has approved it as an action proposal: delete each moved source instance on this host and the custom volumes it took with it, each only once its copy is read back on the target. It is offered only after the move's checks passed, never on a timer and never by itself; a source that runs again, or a volume another instance uses, is kept and named. instance_move_status shows what it would delete.",
+      "summary": "Finish a verified move, once the owner has approved it as an action proposal: delete the move's snapshots on each copy, then each moved source instance on this host and the custom volumes it took with it, each only once its copy is read back on the target. It is offered only after the move's checks passed, never on a timer and never by itself; a source that runs again, or a volume another instance uses, is kept and named. instance_move_status shows what it would delete.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,

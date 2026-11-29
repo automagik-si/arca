@@ -1705,19 +1705,43 @@ fn http(
     }
     request.push_str("\r\n");
     stream.write_all(request.as_bytes()).expect("the request");
-    stream.write_all(body).expect("the body");
+    // A page that refuses the request on its head can answer and close before the body is all written (issue 334):
+    // the body's write then fails with a broken pipe or a reset, and the answer is still there to read and to judge.
+    // When the body did go out but the page closed without reading it, the kernel resets the connection once the
+    // answer has been read, so a reset at the end of the read is that answer's end, if the answer is whole.
+    if let Err(error) = stream.write_all(body) {
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ),
+            "the body: {error:?}"
+        );
+    }
     let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).expect("the answer");
+    let reset = match stream.read_to_end(&mut answer) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => true,
+        Err(error) => panic!("the answer: {error:?}"),
+    };
     let split = answer
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
         .expect("a head");
     let head = String::from_utf8_lossy(&answer[..split]).to_string();
     let mut rest = answer[split + 4..].to_vec();
-    if head
+    let chunked = head
         .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
+        .contains("transfer-encoding: chunked");
+    // After a reset the answer must be whole: all of its Content-Length, or chunks up to the last, empty one.
+    assert!(
+        !reset
+            || chunked
+            || head_value(&head, "content-length").and_then(|length| length.parse().ok())
+                == Some(rest.len()),
+        "the answer, cut short by a reset: {head}"
+    );
+    if chunked {
         let mut decoded = Vec::new();
         loop {
             let line = rest

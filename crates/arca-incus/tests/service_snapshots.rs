@@ -211,15 +211,20 @@ fn a_running_and_a_stopped_instance_are_snapshotted_with_their_volumes_and_never
             writes,
             "{name}: one POST per part, and no other write"
         );
-        // The body of a volume's snapshot is its name alone; the fake keeps it as sent.
+        // The body of a volume's snapshot is its name alone; the fake keeps it as sent, with the creation time Incus
+        // gives it.
         for v in &volumes {
-            assert_eq!(
-                rig.get(&format!(
+            let mut kept = rig
+                .get(&format!(
                     "{}/pre-app-update-1?project={PROJECT}",
                     volume_snapshots(v)
-                )),
-                Some(json!({ "name": "pre-app-update-1" }))
-            );
+                ))
+                .expect("the snapshot is kept");
+            let created = kept
+                .as_object_mut()
+                .and_then(|fields| fields.remove("created_at"));
+            assert!(created.is_some_and(|at| at.is_string()), "{kept}");
+            assert_eq!(kept, json!({ "name": "pre-app-update-1" }));
         }
         assert!(
             rig.fake.state_actions(PROJECT, name).is_empty(),

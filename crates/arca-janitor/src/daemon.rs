@@ -358,8 +358,11 @@ impl Inner {
     }
 
     fn cancel(&self, id: &str) -> Response {
+        // The slot outlives the job's end while its final record is written: once the job reads as ended, as Status
+        // reports it, the cancel falls through to the "already ended" answer (#334).
         if let Some(r) = lock(&self.running).as_ref()
             && r.id == id
+            && lock(&r.job).state == State::Running
         {
             r.cancel.store(true, Ordering::Relaxed);
             return Response {
