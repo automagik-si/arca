@@ -4,6 +4,13 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.51.0 (2026-11-29)
+
+- Merge PR 344: github_link test client reads the answer when the page closes before the body
+- Merge PR 343: fc-helper tests write jailer stubs from a child shell, no ETXTBSY
+- Merge PR 341: instance_move refresh rounds send only the delta since a shared move snapshot
+- Merge PR 340: Firecracker microVM launcher that restores a memory snapshot per job
+
 ## 0.50.0 (2026-11-29)
 
 A VM whose template declares `update.pin` can move to another image by digest with `service_update`. Arca records
