@@ -3,12 +3,12 @@
 //! launcher or the Firecracker one (its `launcher`), keeps its records under `<stateDir>/runners/<pool>/`, and puts its sign-in state on a board the alerts
 //! read. `docs/RUNNERS.md` has the design.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arca_alerts::eval::{RunnerSignInUse, Timed};
-use arca_runners::firecracker::FirecrackerLauncher;
+use arca_runners::firecracker::{FirecrackerLauncher, end_leftovers};
 use arca_runners::firecracker::helper::{ExecHelper, Helper};
 use arca_runners::incus::{IncusLauncher, NetworkPlan};
 use arca_runners::record::Recorder;
@@ -309,6 +309,10 @@ fn incus_launcher(
 
 /// What makes the launcher of each of the node's Firecracker pools, `pools` being all of the node's pools, and
 /// `helper` what runs a pool's root helper from its command line ([`ExecHelper`] on a node, a fake in the tests).
+///
+/// Its first call, before it makes any launcher, ends every jail on the host ([`end_leftovers`]) through each of the
+/// pools' helpers: the pools start one after another, so no pool's snapshot maker or job starts while a jail of an
+/// earlier run, of any pool, still runs as one of its users. While one could not be ended no Firecracker pool starts.
 pub fn firecracker_launchers<H>(
     pools: &[PoolConfig],
     helper: H,
@@ -323,7 +327,29 @@ where
         .zip(0u32..)
         .map(|(pool, index)| (pool.name.clone(), index))
         .collect();
+    let names: Vec<String> = index.keys().cloned().collect();
+    let programs: BTreeSet<Vec<String>> = pools
+        .iter()
+        .filter(|pool| pool.launcher == LauncherKind::Firecracker)
+        .filter_map(|pool| pool.firecracker.as_ref())
+        .map(|config| config.helper.clone())
+        .collect();
+    let swept: OnceLock<Result<(), String>> = OnceLock::new();
     move |pool| {
+        swept
+            .get_or_init(|| {
+                for program in &programs {
+                    let gone = end_leftovers(helper(program)?.as_ref(), &names)
+                        .map_err(|error| error.to_string())?;
+                    for pool in gone {
+                        eprintln!(
+                            "arca: runners: pool {pool} is gone from the config: its jails are ended and its network rules deleted"
+                        );
+                    }
+                }
+                Ok(())
+            })
+            .clone()?;
         let config = pool
             .firecracker
             .as_ref()

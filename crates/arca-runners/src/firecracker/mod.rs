@@ -171,9 +171,56 @@ fn random(count: usize) -> Result<Vec<u8>, LaunchError> {
     Ok(bytes)
 }
 
-/// At a node's start, before any of its Firecracker pools starts: ends the jails left on the host by an earlier run.
-pub fn end_leftovers(_helper: &dyn Helper, _pools: &[String]) -> Result<Vec<String>, LaunchError> {
-    Ok(Vec::new())
+/// At a node's start, before any of its Firecracker pools starts: ends every jail on the host, whichever pool's mark
+/// it carries. A pool's jail users follow its place among the node's Firecracker pools, which a change to the pool
+/// list moves, so a jail an earlier run left may run as a user another pool is about to hand out. A pool the jails name
+/// that is not one of `pools` (gone from the configuration) has its nftables table deleted too, once none of its jails
+/// is left: a job machine that still runs keeps its rules. Answers those pools. Every jail is tried, and an end that
+/// fails is named in the error.
+pub fn end_leftovers(helper: &dyn Helper, pools: &[String]) -> Result<Vec<String>, LaunchError> {
+    let answer = helper.run(&Command::Pools)?;
+    let marked: Vec<String> = serde_json::from_str(&answer)
+        .map_err(|_| LaunchError(format!("the root helper's pools: {answer}")))?;
+    let (mut gone, mut failed) = (Vec::new(), Vec::new());
+    for pool in marked {
+        let listed = helper
+            .run(&Command::List { pool: pool.clone() })
+            .and_then(|answer| {
+                serde_json::from_str::<Vec<String>>(&answer)
+                    .map_err(|_| LaunchError(format!("the root helper's list: {answer}")))
+            });
+        let names = match listed {
+            Ok(names) => names,
+            Err(error) => {
+                failed.push(format!("pool {pool}'s jails: {error}"));
+                continue;
+            }
+        };
+        let mut left = false;
+        for name in names {
+            if let Err(error) = helper.run(&Command::End {
+                pool: pool.clone(),
+                name: name.clone(),
+            }) {
+                failed.push(format!("{name}: {error}"));
+                left = true;
+            }
+        }
+        if !pools.contains(&pool) {
+            if !left && let Err(error) = helper.run(&Command::NetDown { pool: pool.clone() }) {
+                failed.push(format!("pool {pool}'s network rules: {error}"));
+            }
+            gone.push(pool);
+        }
+    }
+    if failed.is_empty() {
+        Ok(gone)
+    } else {
+        Err(LaunchError(format!(
+            "what an earlier run left could not all be ended: {}",
+            failed.join("; ")
+        )))
+    }
 }
 
 impl FirecrackerLauncher {

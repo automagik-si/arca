@@ -1173,7 +1173,18 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             names.sort();
             Ok(json!(names).to_string())
         }
-        Command::Pools => Ok(json!([]).to_string()),
+        Command::Pools => {
+            // A mark that is no pool's name is no jail of Arca's: nothing could end it as a pool's.
+            let pools: std::collections::BTreeSet<String> =
+                fs::read_dir(settings.jails.join(settings.exec_name()))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|entry| fs::read_to_string(entry.path().join("arca-pool")).ok())
+                    .filter(|pool| pool_ok(pool).is_ok())
+                    .collect();
+            Ok(json!(pools).to_string())
+        }
     }
 }
 
