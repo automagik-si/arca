@@ -102,6 +102,25 @@ fn text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+/// Writes the executable stub `script` at `path` from a child shell, never from this process. A test thread that forks
+/// while this process holds a file open for write hands that descriptor to its child until the child's exec, and an exec
+/// of the file meanwhile fails with ETXTBSY ("Text file busy"); a rename into place would not help, since the leaked
+/// descriptor is on the same inode. The old file is unlinked first, so the stub is a new inode only the shell ever
+/// opened for write, and the shell has exited when this returns.
+fn write_stub(path: &Path, script: &str) {
+    let status = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "rm -f \"$2\" && printf %s \"$1\" > \"$2\"",
+            "sh",
+            script,
+        ])
+        .arg(path)
+        .status()
+        .expect("sh runs");
+    assert!(status.success(), "the stub {} is written", path.display());
+}
+
 #[test]
 fn arguments_outside_the_command_set_are_refused_before_anything() {
     let lab = Lab::new();
@@ -328,15 +347,14 @@ fn a_jail_is_made_closed_to_others_whatever_the_umask() {
 fn firecrackers_output_goes_to_no_file() {
     let lab = Lab::new();
     let jailer = lab.dir.join("bin/jailer");
-    fs::write(
+    write_stub(
         &jailer,
-        format!(
+        &format!(
             "#!/bin/sh\none=$(readlink /proc/$$/fd/1)\ntwo=$(readlink /proc/$$/fd/2)\necho \"$one\" > {out}/out1\necho \"$two\" > {out}/out2\n\
              head -c 1000000 /dev/zero\nhead -c 1000000 /dev/zero >&2\n",
             out = lab.dir.display()
         ),
-    )
-    .expect("jailer");
+    );
     fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
     let root = new_jail(&lab.settings(), "acme", "acme-0-9").expect("jail");
     run_jailer(jailer_command(&lab.settings(), "acme-0-9", 200_009).expect("command"))
@@ -546,11 +564,10 @@ fn no_two_jails_on_the_host_share_a_user_whatever_the_subnets() {
 fn the_jailers_own_errors_are_quoted_and_capped() {
     let lab = Lab::new();
     let jailer = lab.dir.join("bin/jailer");
-    fs::write(
+    write_stub(
         &jailer,
         "#!/bin/sh\necho 'jailer: the cgroup arca-fc cannot be joined' >&2\nhead -c 1000000 /dev/zero | tr '\\0' x >&2\nexit 3\n",
-    )
-    .expect("jailer");
+    );
     fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
     new_jail(&lab.settings(), "acme", "acme-0-a").expect("jail");
     let error = run_jailer(jailer_command(&lab.settings(), "acme-0-a", 200_010).expect("command"))
