@@ -461,7 +461,10 @@ line (`{"ok": true, ...}` or `{"ok": false, "error": ...}`):
 The agent holds no credential: the runner configuration passes through it to `/run` once. The vsock socket lives in
 the jail: the helper makes each jail folder mode 0750, root's with the jails' group, and starts the jailer under umask
 007, so the sockets are the jail user's and the group's only. The kernel reaches them as root, or as a member of that
-group.
+group. Every other mode is the helper's own, never its caller's: it sets umask 022 before anything else (a service
+manager's `UMask=0077`, which sudo keeps, once made the jailer's folder 0700 and closed every jail to the kernel), and
+gives each folder it makes its mode explicitly: the jailer's folder `<jails>/firecracker` 0755 (set again at every
+jail, so one left closed is opened), a jail and its `root` 0750, the store's pool and class folders 0755.
 
 **The root helper** (`arca-fc-helper`) is the one program that needs root, and it does only this. Its settings are in
 a root-owned file (`/etc/arca/firecracker.json`: the Firecracker and jailer binaries, the jail folder, the snapshot

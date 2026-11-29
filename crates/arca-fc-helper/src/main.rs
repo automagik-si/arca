@@ -5,9 +5,13 @@
 
 use std::path::PathBuf;
 
-use arca_fc_helper::{Command, SETTINGS_PATH, Settings, execute, settings_file_is_roots};
+use arca_fc_helper::{
+    Command, SETTINGS_PATH, Settings, execute, set_umask, settings_file_is_roots,
+};
 
 fn main() {
+    // Before anything else: the modes the helper makes are its own, never its caller's umask.
+    set_umask();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = match Command::parse(&args) {
         Ok(command) => command,
