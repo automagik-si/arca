@@ -697,3 +697,83 @@ fn a_jail_made_under_another_firecracker_name_is_still_listed_and_ended() {
     assert!(!old.join("gone-0-1").exists(), "the older jail is ended");
     assert_eq!(text(&lab.helper(&["pools"])), r#"["acme"]"#);
 }
+
+#[test]
+fn net_down_fails_while_the_table_stays_and_the_pool_stays_named_for_its_retry() {
+    let lab = Lab::new();
+    // nftables stood in for: what a delete answers and which tables a listing shows are the test's.
+    let stub = lab.dir.join("nft-stub");
+    fs::create_dir_all(&stub).expect("stub folder");
+    fs::write(
+        stub.join("nft"),
+        format!(
+            "#!/bin/sh\nd={}\ncase \"$*\" in\n\
+             \"delete table inet \"*) cat \"$d/says\" >&2; exit \"$(cat \"$d/exit\")\" ;;\n\
+             \"-j list tables\") cat \"$d/tables\" ;;\n\
+             \"-f -\") cat >/dev/null ;;\n\
+             \"-j list chains\") echo '{{\"nftables\": []}}' ;;\n\
+             *) exit 64 ;;\nesac\n",
+            stub.display()
+        ),
+    )
+    .expect("stub");
+    fs::set_permissions(stub.join("nft"), fs::Permissions::from_mode(0o755)).expect("mode");
+    let nft = |exit: u8, says: &str, listed: bool| {
+        let table = format!("arca_fc_{}", pool_tag("gone"));
+        let tables = if listed {
+            format!(
+                r#"{{"nftables": [{{"metainfo": {{"json_schema_version": 1}}}}, {{"table": {{"family": "inet", "name": "{table}", "handle": 7}}}}]}}"#
+            )
+        } else {
+            r#"{"nftables": [{"metainfo": {"json_schema_version": 1}}]}"#.to_string()
+        };
+        fs::write(stub.join("exit"), exit.to_string()).expect("exit");
+        fs::write(stub.join("says"), says).expect("says");
+        fs::write(stub.join("tables"), tables).expect("tables");
+    };
+    let run = |args: &[&str]| {
+        let path = std::env::var("PATH").unwrap_or_default();
+        std::process::Command::new(env!("CARGO_BIN_EXE_arca-fc-helper"))
+            .env("ARCA_FC_HELPER_SETTINGS", &lab.settings)
+            .env("PATH", format!("{}:{path}", stub.display()))
+            .args(args)
+            .output()
+            .expect("the helper runs")
+    };
+    // A delete that fails while the table is still there is a failure, never a success.
+    nft(
+        19,
+        "Error: Could not process rule: Device or resource busy",
+        true,
+    );
+    let down = run(&["net-down", "gone"]);
+    assert_eq!(down.status.code(), Some(1), "{down:?}");
+    assert!(
+        String::from_utf8_lossy(&down.stderr).contains("resource busy"),
+        "{down:?}"
+    );
+    // net-up names the pool before any rule (without root it stops at IPv4 forwarding), so a pool with no jail
+    // left is still named for its net-down.
+    let _ = run(&["net-up", "gone", "10.217.0.0/24"]);
+    assert_eq!(text(&lab.helper(&["pools"])), r#"["gone"]"#);
+    assert_eq!(run(&["net-down", "gone"]).status.code(), Some(1));
+    assert_eq!(
+        text(&lab.helper(&["pools"])),
+        r#"["gone"]"#,
+        "a net-down that failed leaves the pool named, for the next start to try again"
+    );
+    // A table that is gone already is deleted: the pool is no longer named.
+    nft(
+        1,
+        "Error: Could not process rule: No such file or directory",
+        false,
+    );
+    let down = run(&["net-down", "gone"]);
+    assert!(down.status.success(), "{down:?}");
+    assert_eq!(text(&lab.helper(&["pools"])), "[]");
+    // And a delete that works forgets the pool too.
+    let _ = run(&["net-up", "gone", "10.217.0.0/24"]);
+    nft(0, "", true);
+    assert!(run(&["net-down", "gone"]).status.success());
+    assert_eq!(text(&lab.helper(&["pools"])), "[]");
+}
