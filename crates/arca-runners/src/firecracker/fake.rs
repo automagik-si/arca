@@ -511,6 +511,10 @@ impl Helper for FakeHelper {
                     }
                 }
                 let root = self.jail_root(name);
+                // As the real helper's: a jail of that name that is still there is never made again.
+                if root.exists() {
+                    return Err(refused(format!("the jail {name} exists already")));
+                }
                 fs::create_dir_all(&root).map_err(|error| refused(error.to_string()))?;
                 fs::write(root.join(ROOT_DISK), "").map_err(|error| refused(error.to_string()))?;
                 self.spawn(name, &root).map_err(refused)?;

@@ -966,3 +966,68 @@ fn a_machine_that_was_never_made_is_not_dialled() {
     assert!(launcher.ready("acme-0-0000bad6").is_err());
     launcher.destroy("acme-0-0000bad6").expect("destroy");
 }
+
+/// A class whose first boot never brings Docker up and whose snapshot jail then fails to end `failed_ends` times in a
+/// row: each retry finds the jail still there until an end works, and the boot after that is let through. Answers the
+/// slot the first job is given once the class is made.
+fn first_slot_after_held_snapshot_jails(failed_ends: u32) -> u32 {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    helper.not_ready(u32::MAX);
+    helper.fail_ends(failed_ends);
+    let launcher = FirecrackerLauncher::with_waits(
+        Box::new(helper.clone()),
+        POOL,
+        0,
+        &config(),
+        &[(2, 4096)],
+        Waits {
+            boot: Duration::from_millis(300),
+            retry_first: Duration::from_millis(500),
+            retry_max: Duration::from_secs(1),
+        },
+    )
+    .expect("launcher");
+    let until = Instant::now() + Duration::from_secs(10);
+    while !helper
+        .commands()
+        .iter()
+        .any(|command| matches!(command, Command::End { name, .. } if name.contains("-s-")))
+    {
+        assert!(Instant::now() < until, "the first boot's jail was ended");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // From now on a boot brings Docker up: the boot after the jail is gone makes the snapshot.
+    helper.not_ready(0);
+    assert!(
+        launcher.wait_classes(Duration::from_secs(20)),
+        "the class is made once its old jail is ended"
+    );
+    launcher.create(&spec("acme-0-00000901")).expect("create");
+    helper
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            Command::JailRestore { name, slot, .. } if name == "acme-0-00000901" => Some(*slot),
+            _ => None,
+        })
+        .expect("the job's restore")
+}
+
+#[test]
+fn a_held_snapshot_jail_frees_its_slot_when_a_retry_ends_it() {
+    assert_eq!(
+        first_slot_after_held_snapshot_jails(1),
+        0,
+        "slot 0, held by the snapshot jail whose end failed, is free once a retry's end worked"
+    );
+}
+
+#[test]
+fn a_second_failed_end_keeps_the_first_held_slot_and_frees_both() {
+    assert_eq!(
+        first_slot_after_held_snapshot_jails(2),
+        0,
+        "neither the first held slot nor the second is lost"
+    );
+}
