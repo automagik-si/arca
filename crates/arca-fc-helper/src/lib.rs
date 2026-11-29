@@ -217,9 +217,9 @@ pub fn table_name(pool: &str) -> String {
 /// One command of the helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// The pool's nftables table and IPv4 forwarding.
+    /// The pool's net mark, then its nftables table and IPv4 forwarding.
     NetUp { pool: String, subnet: Subnet },
-    /// Deletes the pool's table.
+    /// Deletes the pool's table (one that is not there is deleted already) and then its net mark.
     NetDown { pool: String },
     /// The key of a class's snapshot, and whether the store has it.
     Key {
@@ -264,8 +264,8 @@ pub enum Command {
     End { pool: String, name: String },
     /// The pool's jails, in every jailer's folder under the jail folder.
     List { pool: String },
-    /// Every pool a jail in any jailer's folder under the jail folder is marked with, the pools no longer configured
-    /// among them.
+    /// Every pool a jail in any jailer's folder under the jail folder is marked with, and every pool with a net mark:
+    /// the pools no longer configured among them.
     Pools,
 }
 
@@ -1031,9 +1031,65 @@ fn end(jail: &Path, pool: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The folder of the pools' net marks, in the jail folder: a file per pool whose rules a `net-up` made and no
+/// `net-down` has deleted yet. Its entries are files, so no jail is ever read from it.
+const NET_MARKS: &str = "arca-net";
+
+/// Writes (`up`) or deletes a pool's net mark. Deleting one that is not there is no error.
+fn net_mark(settings: &Settings, pool: &str, up: bool) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let folder = settings.jails.join(NET_MARKS);
+    let mark = folder.join(pool);
+    let failed = |error: std::io::Error| format!("the pool's net mark {}: {error}", mark.display());
+    if up {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&folder)
+            .map_err(|error| format!("{}: {error}", folder.display()))?;
+        fs::write(&mark, pool).map_err(failed)
+    } else {
+        match fs::remove_file(&mark) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(error)),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The pools with a net mark. No folder is none; one that cannot be read is an error naming it.
+fn net_marks(settings: &Settings) -> Result<Vec<String>, String> {
+    let folder = settings.jails.join(NET_MARKS);
+    let failed = |error: std::io::Error| format!("{}: {error}", folder.display());
+    let entries = match fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(failed(error)),
+    };
+    let mut pools = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        if entry.file_type().map_err(failed)?.is_file() {
+            pools.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    Ok(pools)
+}
+
+/// Whether `nft -j list tables` lists the `inet` table `table`.
+fn table_listed(tables: &str, table: &str) -> Result<bool, String> {
+    let value: serde_json::Value = serde_json::from_str(tables)
+        .map_err(|error| format!("nftables' list of tables: {error}"))?;
+    let items = value["nftables"]
+        .as_array()
+        .ok_or("nftables' list of tables has no \"nftables\" array")?;
+    Ok(items
+        .iter()
+        .any(|item| item["table"]["family"] == "inet" && item["table"]["name"] == table))
+}
+
 /// The jailer's folders under `jails`: the one of the configured Firecracker's file name, first, and every other folder
-/// there, which an earlier run made under another file name (a versioned binary renamed across a restart). A folder
-/// that cannot be read is an error naming it.
+/// there but the net marks' ([`NET_MARKS`]), which an earlier run made under another file name (a versioned binary
+/// renamed across a restart). A folder that cannot be read is an error naming it.
 fn jailer_folders(settings: &Settings) -> Result<Vec<PathBuf>, String> {
     let current = settings.exec_name();
     let mut folders = vec![settings.jails.join(&current)];
@@ -1047,7 +1103,8 @@ fn jailer_folders(settings: &Settings) -> Result<Vec<PathBuf>, String> {
         let kind = entry
             .file_type()
             .map_err(|error| format!("{}: {error}", entry.path().display()))?;
-        if kind.is_dir() && entry.file_name().to_string_lossy() != current {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if kind.is_dir() && name != current && name != NET_MARKS {
             folders.push(entry.path());
         }
     }
@@ -1060,7 +1117,7 @@ fn jails_named(settings: &Settings, name: &str) -> Result<Vec<PathBuf>, String> 
     let mut jails = Vec::new();
     for (index, folder) in jailer_folders(settings)?.into_iter().enumerate() {
         let jail = folder.join(name);
-        if index == 0 || fs::symlink_metadata(&jail).is_ok() {
+        if index == 0 || fs::symlink_metadata(&jail).is_ok_and(|meta| meta.is_dir()) {
             jails.push(jail);
         }
     }
@@ -1099,6 +1156,8 @@ fn marked_jails(settings: &Settings) -> Result<Vec<(String, String)>, String> {
 pub fn execute(settings: &Settings, command: &Command) -> Result<String, String> {
     match command {
         Command::NetUp { pool, subnet } => {
+            // Named before any rule is made: a pool with rules is never forgotten, whatever jails it has left.
+            net_mark(settings, pool, true)?;
             fs::write("/proc/sys/net/ipv4/ip_forward", "1")
                 .map_err(|error| format!("IPv4 forwarding: {error}"))?;
             with_input("nft", &["-f", "-"], &nft_rules(pool, subnet))?;
@@ -1108,7 +1167,16 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             Ok(json!({ "forward": blockers }).to_string())
         }
         Command::NetDown { pool } => {
-            let _ = sh("nft", &["delete", "table", "inet", &table_name(pool)]);
+            let table = table_name(pool);
+            if let Err(why) = sh("nft", &["delete", "table", "inet", &table]) {
+                // A table that is not there is deleted already; any other failure keeps the pool's mark for a retry.
+                let tables = capture("nft", &["-j", "list", "tables"])
+                    .map_err(|error| format!("{why}; the tables could not be listed: {error}"))?;
+                if table_listed(&tables, &table)? {
+                    return Err(why);
+                }
+            }
+            net_mark(settings, pool, false)?;
             Ok(String::new())
         }
         Command::Key {
@@ -1251,6 +1319,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             let pools: std::collections::BTreeSet<String> = marked_jails(settings)?
                 .into_iter()
                 .map(|(_, mark)| mark)
+                .chain(net_marks(settings)?)
                 .filter(|pool| pool_ok(pool).is_ok())
                 .collect();
             Ok(json!(pools).to_string())
