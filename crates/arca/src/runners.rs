@@ -3,6 +3,7 @@
 //! launcher or the Firecracker one (its `launcher`), keeps its records under `<stateDir>/runners/<pool>/`, and puts its sign-in state on a board the alerts
 //! read. `docs/RUNNERS.md` has the design.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -197,6 +198,14 @@ pub fn spawn(
         return Ok(None);
     };
     let socket = cfg.incus.socket.clone();
+    // Each Firecracker pool's place among the node's: its jails' users are drawn from a range of its own.
+    let firecracker_index: BTreeMap<String, u32> = runners
+        .pools
+        .iter()
+        .filter(|pool| pool.launcher == LauncherKind::Firecracker)
+        .zip(0u32..)
+        .map(|(pool, index)| (pool.name.clone(), index))
+        .collect();
     let (service_cidr, reserved) = (
         cfg.kernel.service_cidr.clone(),
         cfg.kernel.reserved_cidrs.clone(),
@@ -209,7 +218,8 @@ pub fn spawn(
         owner,
         move |pool| {
             if pool.launcher == LauncherKind::Firecracker {
-                return firecracker_launcher(pool)
+                let index = firecracker_index.get(&pool.name).copied().unwrap_or(0);
+                return firecracker_launcher(pool, index)
                     .map(|launcher| Arc::new(AnyLauncher::Firecracker(launcher)));
             }
             // The host's routes as they are at this pool's start: a new bridge keeps clear of them, and an existing one
@@ -304,7 +314,7 @@ fn incus_launcher(
 
 /// The Firecracker launcher of one pool: a microVM per job, restored from its class's snapshot, which the launcher
 /// makes at this start when the store has none (a boot of the class's size, a minute or two).
-fn firecracker_launcher(pool: &PoolConfig) -> Result<FirecrackerLauncher, String> {
+fn firecracker_launcher(pool: &PoolConfig, index: u32) -> Result<FirecrackerLauncher, String> {
     let config = pool
         .firecracker
         .as_ref()
@@ -315,7 +325,13 @@ fn firecracker_launcher(pool: &PoolConfig) -> Result<FirecrackerLauncher, String
         .iter()
         .map(|class| (class.cpu, class.memory))
         .collect();
-    FirecrackerLauncher::new(Box::new(helper), &pool.name, config, &classes)
+    if index >= arca_runners::firecracker::helper::POOLS {
+        return Err(format!(
+            "a node runs at most {} Firecracker pools",
+            arca_runners::firecracker::helper::POOLS
+        ));
+    }
+    FirecrackerLauncher::new(Box::new(helper), &pool.name, index, config, &classes)
         .map_err(|error| error.to_string())
 }
 

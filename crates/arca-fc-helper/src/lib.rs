@@ -33,10 +33,19 @@ pub const ROOT_DISK: &str = "rootfs.ext4";
 pub const KERNEL: &str = "vmlinux";
 pub const SNAPSHOT_STATE: &str = "snap.state";
 pub const SNAPSHOT_MEMORY: &str = "snap.mem";
+/// Inside a jail: Firecracker's log, a FIFO whose pipe holds at most 64 KiB and drops what does not fit (Firecracker
+/// writes it without blocking), so a guest that makes Firecracker log without end fills nothing.
+pub const FIRECRACKER_LOG: &str = "fc.log";
+/// The most of the jailer's own errors a failure message quotes.
+pub const JAILER_ERRORS_MAX: usize = 64 * 1024;
 /// The guest's card's MAC: every restore keeps the snapshot's. Each machine is alone on its tap, so none collide, and a
 /// frame from a tap with another source is dropped.
 pub const GUEST_MAC: &str = "06:00:0a:d9:00:02";
-/// How many jail users the helper hands out from `uidBase`: one per `/30` of the three private ranges.
+/// How many pools' jail users the helper keeps apart: a pool's index (the launcher's) is below this.
+pub const POOLS: u32 = 256;
+/// The jail users of one pool: one per slot of the largest subnet, a `/16`.
+pub const POOL_USERS: u32 = 1 << 14;
+/// How many jail users the helper hands out from `uidBase`.
 pub const JAIL_USERS: u32 = ((1 << 24) + (1 << 20) + (1 << 16)) / 4;
 /// Where Firecracker's standard output and error go (the guest's serial console among them): nowhere on disk.
 pub const JAILER_OUTPUT: &str = "/dev/null";
@@ -224,6 +233,8 @@ pub enum Command {
         rootfs: String,
         subnet: Subnet,
         slot: u32,
+        /// The pool's index among the host's Firecracker pools: its jail users are its own.
+        users: u32,
     },
     /// A jail for one job: a copy-on-write copy of the class's frozen root and the snapshot's files.
     JailRestore {
@@ -232,6 +243,7 @@ pub enum Command {
         key: String,
         subnet: Subnet,
         slot: u32,
+        users: u32,
     },
     /// Moves a snapshot jail's root file and snapshot files into the store as the class's snapshot.
     Keep {
@@ -306,6 +318,15 @@ fn number<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, String> {
         .map_err(|_| format!("{text:?} is not a {what}"))
 }
 
+fn users_ok(text: &str) -> Result<u32, String> {
+    let users: u32 = number(text, "pool index")?;
+    if users < POOLS {
+        Ok(users)
+    } else {
+        Err(format!("pool index {users} is not below {POOLS}"))
+    }
+}
+
 fn slot_ok(text: &str, subnet: &Subnet) -> Result<u32, String> {
     let slot: u32 = number(text, "slot")?;
     if slot < subnet.slots() {
@@ -345,7 +366,17 @@ impl Command {
                     boot: key_ok(boot)?,
                 }
             }
-            ["jail-boot", pool, name, key, kernel, rootfs, subnet, slot] => {
+            [
+                "jail-boot",
+                pool,
+                name,
+                key,
+                kernel,
+                rootfs,
+                subnet,
+                slot,
+                users,
+            ] => {
                 let subnet = Subnet::parse(subnet)?;
                 Self::JailBoot {
                     pool: pool_ok(pool)?,
@@ -354,16 +385,18 @@ impl Command {
                     kernel: file_ok(kernel)?,
                     rootfs: file_ok(rootfs)?,
                     slot: slot_ok(slot, &subnet)?,
+                    users: users_ok(users)?,
                     subnet,
                 }
             }
-            ["jail-restore", pool, name, key, subnet, slot] => {
+            ["jail-restore", pool, name, key, subnet, slot, users] => {
                 let subnet = Subnet::parse(subnet)?;
                 Self::JailRestore {
                     pool: pool_ok(pool)?,
                     name: name_ok(pool, name)?,
                     key: key_ok(key)?,
                     slot: slot_ok(slot, &subnet)?,
+                    users: users_ok(users)?,
                     subnet,
                 }
             }
@@ -426,6 +459,7 @@ impl Command {
                 rootfs,
                 subnet,
                 slot,
+                users,
             } => vec![
                 "jail-boot".into(),
                 pool.clone(),
@@ -435,6 +469,7 @@ impl Command {
                 rootfs.clone(),
                 subnet.to_string(),
                 slot.to_string(),
+                users.to_string(),
             ],
             Self::JailRestore {
                 pool,
@@ -442,6 +477,7 @@ impl Command {
                 key,
                 subnet,
                 slot,
+                users,
             } => vec![
                 "jail-restore".into(),
                 pool.clone(),
@@ -449,6 +485,7 @@ impl Command {
                 key.clone(),
                 subnet.to_string(),
                 slot.to_string(),
+                users.to_string(),
             ],
             Self::Keep { pool, name, key } => {
                 vec!["keep".into(), pool.clone(), name.clone(), key.clone()]
@@ -703,19 +740,10 @@ pub fn forward_blockers(chains: &str, own_table: &str) -> Vec<String> {
     found
 }
 
-/// The user a jail runs as: one per `/30` of every private range, so no two job machines on the host share one while
-/// the pools' subnets do not overlap.
-pub fn jail_uid(settings: &Settings, subnet: &Subnet, slot: u32) -> u32 {
-    let at = u32::from(subnet.base) + slot * 4;
-    let offset = [
-        (0x0a00_0000_u32, 8, 0_u32),
-        (0xac10_0000, 12, 1 << 24),
-        (0xc0a8_0000, 16, (1 << 24) + (1 << 20)),
-    ]
-    .iter()
-    .find(|(range, bits, _)| at & (u32::MAX << (32 - bits)) == *range)
-    .map_or(0, |(range, _, first)| first + (at - range));
-    settings.uid_base + offset / 4
+/// The user a jail runs as: `uidBase`, plus the pool's index times [`POOL_USERS`], plus the slot, so no two job
+/// machines on the host share one whatever their pools' subnets.
+pub fn jail_uid(settings: &Settings, _users: u32, slot: u32) -> u32 {
+    settings.uid_base + slot
 }
 
 /// Copies `from` to `to` copy-on-write when the file system can (a reflink: no block is copied), else in full.
@@ -826,9 +854,14 @@ fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
     }
     // The jail's sockets are made by Firecracker under this mask: its user and the jails' group only.
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o007));
-    let mut jailer = jailer_command(settings, name, uid)?
+    run_jailer(jailer_command(settings, name, uid)?)
+}
+
+/// Runs the jailer until it has started Firecracker: its status says whether the jail started.
+pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
+    let mut jailer = command
         .spawn()
-        .map_err(|error| format!("{}: {error}", settings.jailer.display()))?;
+        .map_err(|error| format!("the jailer: {error}"))?;
     // With a new PID namespace the jailer forks Firecracker and exits: its status says whether the jail started.
     let until = Instant::now() + Duration::from_secs(10);
     loop {
@@ -980,8 +1013,9 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             rootfs,
             subnet,
             slot,
+            users,
         } => {
-            let uid = jail_uid(settings, subnet, *slot);
+            let uid = jail_uid(settings, *users, *slot);
             let root = new_jail(settings, pool, name)?;
             fs::write(settings.jail(name).join("arca-slot"), slot.to_string())
                 .map_err(|error| error.to_string())?;
@@ -1000,8 +1034,9 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             key,
             subnet,
             slot,
+            users,
         } => {
-            let uid = jail_uid(settings, subnet, *slot);
+            let uid = jail_uid(settings, *users, *slot);
             let class = settings.store.join(pool).join(key);
             if !class.join(SNAPSHOT_MEMORY).is_file() {
                 return Err(format!("pool {pool} has no snapshot {key}"));

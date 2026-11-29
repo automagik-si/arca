@@ -110,6 +110,8 @@ struct Class {
 struct Shared {
     helper: Box<dyn Helper>,
     pool: String,
+    /// The pool's index among the host's Firecracker pools: its jails' users are its own.
+    users: u32,
     kernel: String,
     rootfs: String,
     subnet: Subnet,
@@ -166,19 +168,24 @@ impl FirecrackerLauncher {
     /// network rules in place and deletes the pool's snapshots of other keys, then answers at once. A class whose
     /// snapshot the store lacks has it made in the background, retried after a failure; until it is made the class
     /// takes no machine ([`Launcher::class_ready`]).
+    ///
+    /// `index` is the pool's place among the host's Firecracker pools (below [`helper::POOLS`]): its jails' users are
+    /// drawn from a range of their own.
     pub fn new(
         helper: Box<dyn Helper>,
         pool: &str,
+        index: u32,
         config: &FirecrackerConfig,
         classes: &[(u32, u64)],
     ) -> Result<Self, LaunchError> {
-        Self::with_waits(helper, pool, config, classes, Waits::default())
+        Self::with_waits(helper, pool, index, config, classes, Waits::default())
     }
 
     /// As [`Self::new`], with other waits.
     pub fn with_waits(
         helper: Box<dyn Helper>,
         pool: &str,
+        index: u32,
         config: &FirecrackerConfig,
         classes: &[(u32, u64)],
         waits: Waits,
@@ -188,6 +195,7 @@ impl FirecrackerLauncher {
             shared: Arc::new(Shared {
                 helper,
                 pool: pool.to_string(),
+                users: index,
                 kernel: config.kernel.clone(),
                 rootfs: config.rootfs.clone(),
                 subnet,
@@ -405,6 +413,7 @@ impl Shared {
                 rootfs: self.rootfs.clone(),
                 subnet: self.subnet,
                 slot,
+                users: self.users,
             })?)?;
             let socket = root.join(API_SOCKET);
             api::wait_socket(&socket, Duration::from_secs(10))?;
@@ -536,6 +545,7 @@ impl Launcher for FirecrackerLauncher {
                 key: key.clone(),
                 subnet: self.shared.subnet,
                 slot,
+                users: self.shared.users,
             })?)?;
             let socket = root.join(API_SOCKET);
             api::wait_socket(&socket, Duration::from_secs(10))?;

@@ -66,6 +66,7 @@ fn launcher(helper: &FakeHelper) -> FirecrackerLauncher {
     let launcher = FirecrackerLauncher::with_waits(
         Box::new(helper.clone()),
         POOL,
+        0,
         &config(),
         &[(2, 4096)],
         waits(),
@@ -408,16 +409,17 @@ fn the_root_helper_refuses_anything_outside_its_command_set() {
         "net-up acme 10.0.0.0/8",
         "net-up Acme 10.217.0.0/24",
         "net-up ../acme 10.217.0.0/24",
-        "jail-restore acme other-0-00000001 0123456789abcdef 10.217.0.0/24 0",
-        "jail-restore acme acme 0123456789abcdef 10.217.0.0/24 0",
-        "jail-restore acme acme-0-0000/../x 0123456789abcdef 10.217.0.0/24 0",
-        "jail-restore acme acme-0-00000001 0123456789ABCDEF 10.217.0.0/24 0",
-        "jail-restore acme acme-0-00000001 0123456789abcde 10.217.0.0/24 0",
-        "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 64",
-        "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 -1",
-        "jail-boot acme acme-s-01234567 0123456789abcdef ../vmlinux rootfs.ext4 10.217.0.0/24 0",
-        "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux /etc/shadow 10.217.0.0/24 0",
-        "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux .hidden 10.217.0.0/24 0",
+        "jail-restore acme other-0-00000001 0123456789abcdef 10.217.0.0/24 0 0",
+        "jail-restore acme acme 0123456789abcdef 10.217.0.0/24 0 0",
+        "jail-restore acme acme-0-0000/../x 0123456789abcdef 10.217.0.0/24 0 0",
+        "jail-restore acme acme-0-00000001 0123456789ABCDEF 10.217.0.0/24 0 0",
+        "jail-restore acme acme-0-00000001 0123456789abcde 10.217.0.0/24 0 0",
+        "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 64 0",
+        "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 -1 0",
+        "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 0 256",
+        "jail-boot acme acme-s-01234567 0123456789abcdef ../vmlinux rootfs.ext4 10.217.0.0/24 0 0",
+        "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux /etc/shadow 10.217.0.0/24 0 0",
+        "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux .hidden 10.217.0.0/24 0 0",
         "key acme vmlinux rootfs.ext4 3 4096 0123456789abcdef",
         "key acme vmlinux rootfs.ext4 2 64 0123456789abcdef",
         "key acme vmlinux rootfs.ext4 2 4096",
@@ -439,8 +441,8 @@ fn the_root_helper_refuses_anything_outside_its_command_set() {
         "net-up acme 10.217.0.0/24",
         "net-down acme",
         "key acme vmlinux-6.18.65 rootfs-ubuntu24.ext4 2 4096 0123456789abcdef",
-        "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux rootfs.ext4 10.217.0.0/24 0",
-        "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 63",
+        "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux rootfs.ext4 10.217.0.0/24 0 0",
+        "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 63 0",
         "keep acme acme-s-01234567 0123456789abcdef",
         "prune acme",
         "prune acme 0123456789abcdef fedcba9876543210",
@@ -543,9 +545,15 @@ async fn a_pool_runs_jobs_on_restored_machines_and_no_state_leaks() {
     let helper = FakeHelper::with_github(&dir.join("fc"), github.clone());
     let made = helper.clone();
     let launcher = tokio::task::spawn_blocking(move || {
-        let launcher =
-            FirecrackerLauncher::with_waits(Box::new(made), POOL, &config(), &[(2, 8192)], waits())
-                .expect("launcher");
+        let launcher = FirecrackerLauncher::with_waits(
+            Box::new(made),
+            POOL,
+            0,
+            &config(),
+            &[(2, 8192)],
+            waits(),
+        )
+        .expect("launcher");
         assert!(launcher.wait_classes(Duration::from_secs(10)));
         launcher
     })
@@ -695,6 +703,7 @@ fn a_class_whose_snapshot_fails_is_retried_in_the_background_and_takes_no_job_un
     let launcher = FirecrackerLauncher::with_waits(
         Box::new(helper.clone()),
         POOL,
+        0,
         &config(),
         &[(2, 4096)],
         waits(),
@@ -732,6 +741,7 @@ fn a_launcher_dropped_during_a_class_boot_ends_it_without_waiting() {
     let launcher = FirecrackerLauncher::with_waits(
         Box::new(helper.clone()),
         POOL,
+        0,
         &config(),
         &[(2, 4096)],
         waits(),
@@ -789,4 +799,170 @@ fn a_slot_whose_jail_could_not_be_ended_is_freed_by_its_destroy() {
         Command::JailRestore { name, slot: 0, .. } if name == "acme-0-0000bad4")),
         "slot 0 is free again"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_never_ends_a_class_boot_under_way() {
+    let dir = scratch();
+    let github = FakeGitHub::start(TOKEN).await.expect("fake GitHub");
+    let helper = FakeHelper::with_github(&dir.join("fc"), github.clone());
+    // About 3 s to Docker: three sweeps come by during the class's boot.
+    helper.not_ready(30);
+    let made = helper.clone();
+    let launcher = tokio::task::spawn_blocking(move || {
+        FirecrackerLauncher::with_waits(Box::new(made), POOL, 0, &config(), &[(2, 8192)], waits())
+            .expect("launcher")
+    })
+    .await
+    .expect("join");
+    let mut value = pool_json();
+    value["url"] = json!("https://github.com/acme");
+    value["runnerGroupId"] = json!(3);
+    value["firecracker"]["subnet"] = json!("10.217.0.0/24");
+    value["classes"] = json!([{ "labels": [LABEL], "cpu": 2, "memory": "8GiB", "max": 2 }]);
+    let config: PoolConfig = serde_json::from_value(value).expect("a pool");
+    config.check().expect("valid");
+    let http = Http::new().expect("http");
+    let access = Arc::new(
+        RegistrationAccess::new(
+            http.clone(),
+            github.api_url(),
+            "https://github.com/acme",
+            Secret::new(TOKEN),
+        )
+        .expect("access"),
+    );
+    let client = Arc::new(ScaleSetClient::new(http, access, &config.binding));
+    let recorder = Recorder::open(dir.join("records"), 7).expect("recorder");
+    let timing = Timing {
+        sweep_every: Duration::from_secs(1),
+        ..Timing::default()
+    };
+    let pool = Pool::with_timing(
+        config,
+        client,
+        Arc::new(launcher),
+        SignInBoard::new(),
+        recorder,
+        "arca-node-test",
+        timing,
+    );
+    let (stop, watch) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(Arc::clone(&pool).run(watch));
+    let until = Instant::now() + Duration::from_secs(20);
+    while pool.capacity(0) == 0 {
+        assert!(
+            Instant::now() < until,
+            "the class's snapshot was made under the sweeps"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let commands = helper.commands();
+    let boots = commands
+        .iter()
+        .filter(|command| matches!(command, Command::JailBoot { .. }))
+        .count();
+    assert_eq!(boots, 1, "one boot, never ended by a sweep");
+    let kept = commands
+        .iter()
+        .position(|command| matches!(command, Command::Keep { .. }))
+        .expect("kept");
+    assert!(
+        !commands[..kept]
+            .iter()
+            .any(|command| matches!(command, Command::End { name, .. } if name.contains("-s-"))),
+        "no end of the snapshot jail before it was kept"
+    );
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(30), task).await;
+}
+
+#[test]
+fn a_pools_jails_carry_its_index_for_their_users() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let launcher = FirecrackerLauncher::with_waits(
+        Box::new(helper.clone()),
+        POOL,
+        7,
+        &config(),
+        &[(2, 4096)],
+        waits(),
+    )
+    .expect("launcher");
+    assert!(launcher.wait_classes(Duration::from_secs(10)));
+    launcher.create(&spec("acme-0-00000700")).expect("create");
+    let commands = helper.commands();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::JailBoot { users: 7, .. }))
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::JailRestore { users: 7, .. }))
+    );
+}
+
+#[test]
+fn a_kept_snapshot_is_used_although_its_boot_jail_did_not_end() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    helper.fail_ends(1);
+    let launcher = FirecrackerLauncher::with_waits(
+        Box::new(helper.clone()),
+        POOL,
+        0,
+        &config(),
+        &[(2, 4096)],
+        waits(),
+    )
+    .expect("launcher");
+    assert!(
+        launcher.wait_classes(Duration::from_secs(5)),
+        "the kept snapshot counts"
+    );
+    let boots = helper
+        .commands()
+        .iter()
+        .filter(|command| matches!(command, Command::JailBoot { .. }))
+        .count();
+    assert_eq!(boots, 1, "no second boot for a snapshot the store has");
+    launcher.create(&spec("acme-0-00000801")).expect("create");
+}
+
+#[test]
+fn a_restore_that_fails_says_what_firecracker_logged() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let launcher = launcher(&helper);
+    helper.fail_restores(1);
+    let error = launcher
+        .create(&spec("acme-0-0000bad5"))
+        .expect_err("the restore failed");
+    assert!(
+        error
+            .0
+            .contains("the memory file does not match the state file"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_machine_that_was_never_made_is_not_dialled() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let launcher = launcher(&helper);
+    helper.fail_restores(1);
+    helper.fail_ends(1);
+    launcher
+        .create(&spec("acme-0-0000bad6"))
+        .expect_err("the restore failed and so did its end");
+    let refused = launcher
+        .collect_logs("acme-0-0000bad6")
+        .expect_err("no agent to read");
+    assert!(refused.0.contains("never made"), "{refused}");
+    assert!(launcher.ready("acme-0-0000bad6").is_err());
+    launcher.destroy("acme-0-0000bad6").expect("destroy");
 }

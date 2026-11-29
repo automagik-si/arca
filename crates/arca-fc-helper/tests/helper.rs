@@ -11,8 +11,9 @@ use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arca_fc_helper::{
-    GUEST_MAC, KeyInputs, Settings, Subnet, forward_blockers, host_cpu, jail_uid, jailer_command,
-    key_of, new_jail, nft_rules, pool_tag,
+    FIRECRACKER_LOG, GUEST_MAC, JAILER_ERRORS_MAX, KeyInputs, POOL_USERS, POOLS, Settings, Subnet,
+    forward_blockers, host_cpu, jail_uid, jailer_command, key_of, new_jail, nft_rules, pool_tag,
+    run_jailer,
 };
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
@@ -114,7 +115,15 @@ fn arguments_outside_the_command_set_are_refused_before_anything() {
         vec!["key", "acme", "../vmlinux", "root.ext4", "2", "4096", BOOT],
         vec!["key", "acme", "vmlinux", "root.ext4", "3", "4096", BOOT],
         vec!["key", "acme", "vmlinux", "root.ext4", "2", "4096", "NOTHEX"],
-        vec!["jail-restore", "acme", "acme-0-2", KEY, "8.8.8.0/24", "0"],
+        vec![
+            "jail-restore",
+            "acme",
+            "acme-0-2",
+            KEY,
+            "8.8.8.0/24",
+            "0",
+            "0",
+        ],
         vec![
             "jail-restore",
             "acme",
@@ -330,22 +339,36 @@ fn firecrackers_output_goes_to_no_file() {
     .expect("jailer");
     fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
     let root = new_jail(&lab.settings(), "acme", "acme-0-9").expect("jail");
-    let status = jailer_command(&lab.settings(), "acme-0-9", 200_009)
-        .expect("command")
-        .status()
+    run_jailer(jailer_command(&lab.settings(), "acme-0-9", 200_009).expect("command"))
         .expect("the fake jailer ran");
-    assert!(status.success());
     assert_eq!(
         fs::read_to_string(lab.dir.join("out1"))
             .expect("out1")
             .trim(),
         "/dev/null"
     );
-    assert_eq!(
-        fs::read_to_string(lab.dir.join("out2"))
-            .expect("out2")
-            .trim(),
-        "/dev/null"
+    let errors = fs::read_to_string(lab.dir.join("out2")).expect("out2");
+    assert!(
+        errors.starts_with("pipe:"),
+        "the jailer's own errors go to the helper's capped read: {errors}"
+    );
+    let command = jailer_command(&lab.settings(), "acme-0-9", 200_009).expect("command");
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        args.contains(&"--daemonize".to_string()),
+        "Firecracker's own stdio is /dev/null: {args:?}"
+    );
+    let log = args
+        .iter()
+        .position(|arg| arg == "--log-path")
+        .expect("a log path");
+    assert_eq!(args[log + 1], format!("/{FIRECRACKER_LOG}"));
+    assert!(
+        root.join(FIRECRACKER_LOG).exists(),
+        "the log FIFO is in the jail"
     );
     let jail = root.parent().expect("jail");
     let files: Vec<String> = fs::read_dir(jail)
@@ -494,24 +517,88 @@ fn what_would_drop_forwarded_packets_is_named() {
 }
 
 #[test]
-fn no_two_jails_on_the_host_share_a_user() {
+fn no_two_jails_on_the_host_share_a_user_whatever_the_subnets() {
     let lab = Lab::new();
     let settings = lab.settings();
     let mut users = std::collections::BTreeSet::new();
-    for subnet in [
-        "10.217.0.0/24",
-        "10.218.0.0/24",
-        "172.16.0.0/24",
-        "192.168.0.0/24",
-    ] {
-        let subnet = Subnet::parse(subnet).expect("subnet");
-        for slot in 0..subnet.slots() {
-            let uid = jail_uid(&settings, &subnet, slot);
+    for index in [0, 1, 2, POOLS - 1] {
+        for slot in (0..POOL_USERS).step_by(97).chain([POOL_USERS - 1]) {
+            let uid = jail_uid(&settings, index, slot);
             assert!(uid >= settings.uid_base);
             assert!(
+                uid < settings.uid_base + POOLS * POOL_USERS,
+                "inside the range the docs give"
+            );
+            assert!(
                 users.insert(uid),
-                "{subnet} slot {slot} has a user of its own"
+                "pool {index} slot {slot} has a user of its own"
             );
         }
     }
+    // The largest subnet's every slot fits a pool's range.
+    assert_eq!(
+        Subnet::parse("10.0.0.0/16").expect("subnet").slots(),
+        POOL_USERS
+    );
+}
+
+#[test]
+fn the_jailers_own_errors_are_quoted_and_capped() {
+    let lab = Lab::new();
+    let jailer = lab.dir.join("bin/jailer");
+    fs::write(
+        &jailer,
+        "#!/bin/sh\necho 'jailer: the cgroup arca-fc cannot be joined' >&2\nhead -c 1000000 /dev/zero | tr '\\0' x >&2\nexit 3\n",
+    )
+    .expect("jailer");
+    fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
+    new_jail(&lab.settings(), "acme", "acme-0-a").expect("jail");
+    let error = run_jailer(jailer_command(&lab.settings(), "acme-0-a", 200_010).expect("command"))
+        .expect_err("the jailer failed");
+    assert!(
+        error.contains("the cgroup arca-fc cannot be joined"),
+        "{}",
+        &error[..error.len().min(300)]
+    );
+    assert!(
+        error.len() <= JAILER_ERRORS_MAX + 256,
+        "capped: {} bytes",
+        error.len()
+    );
+}
+
+#[test]
+fn a_jail_has_its_firecracker_log_as_a_fifo_closed_to_others() {
+    use std::os::unix::fs::FileTypeExt as _;
+    let lab = Lab::new();
+    let root = new_jail(&lab.settings(), "acme", "acme-0-b").expect("jail");
+    let log = fs::symlink_metadata(root.join(FIRECRACKER_LOG)).expect("the log");
+    assert!(log.file_type().is_fifo(), "a FIFO, never a file that grows");
+    assert_eq!(log.mode() & 0o7777, 0o640);
+}
+
+#[test]
+fn the_jails_folder_itself_is_never_a_shared_sticky_one_nor_open_below() {
+    let lab = Lab::new();
+    let mut settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&lab.settings).expect("settings")).expect("json");
+    settings["jails"] = serde_json::json!("/tmp");
+    fs::write(&lab.settings, settings.to_string()).expect("settings");
+    let output = lab.helper(&["list", "acme"]);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "a sticky /tmp is no jails folder"
+    );
+    settings["jails"] = serde_json::json!(lab.dir.join("jails"));
+    fs::write(&lab.settings, settings.to_string()).expect("settings");
+    assert!(lab.helper(&["list", "acme"]).status.success());
+    let exec = lab.dir.join("jails/firecracker");
+    fs::set_permissions(&exec, fs::Permissions::from_mode(0o777)).expect("open it");
+    assert_eq!(
+        lab.helper(&["list", "acme"]).status.code(),
+        Some(2),
+        "the jailer's own folder is checked"
+    );
+    fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).expect("close it");
 }

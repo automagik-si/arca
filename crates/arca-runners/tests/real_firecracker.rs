@@ -49,6 +49,7 @@ fn launcher() -> (FirecrackerLauncher, f64, MachineSpec) {
     let launcher = FirecrackerLauncher::new(
         Box::new(ExecHelper::new(helper).expect("helper")),
         "lab",
+        0,
         &config,
         &[(cpu, mib)],
     )

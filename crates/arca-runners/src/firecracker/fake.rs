@@ -23,7 +23,8 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::helper::{
-    API_SOCKET, Command, Helper, ROOT_DISK, SNAPSHOT_MEMORY, SNAPSHOT_STATE, VSOCK_SOCKET,
+    API_SOCKET, Command, FIRECRACKER_LOG, Helper, ROOT_DISK, SNAPSHOT_MEMORY, SNAPSHOT_STATE,
+    VSOCK_SOCKET,
 };
 use crate::fake::FakeGitHub;
 use crate::launcher::LaunchError;
@@ -281,6 +282,11 @@ impl FakeHelper {
                     failing
                 };
                 if failing || !vm.root.join(SNAPSHOT_MEMORY).exists() {
+                    // The real one logs why before it answers; its log is the jail's bounded `fc.log`.
+                    let _ = fs::write(
+                        vm.root.join(FIRECRACKER_LOG),
+                        "fake firecracker: the memory file does not match the state file\n",
+                    );
                     (
                         400,
                         json!({ "fault_message": "Load snapshot error" }).to_string(),
