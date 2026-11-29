@@ -214,11 +214,6 @@ impl PoolConfig {
 
 impl PoolConfig {
     fn check_firecracker(&self) -> Result<(), String> {
-        if !self.name.is_empty() {
-            return Err(
-                "RED-STUB: the Firecracker launcher's settings are not built yet".to_string(),
-            );
-        }
         let firecracker = self
             .firecracker
             .as_ref()

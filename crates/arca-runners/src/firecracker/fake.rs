@@ -220,7 +220,8 @@ impl FakeHelper {
             Err(_) => return,
         });
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() {
+        // A connection closed without a request is a probe of the socket.
+        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
             return;
         }
         let mut parts = line.split_whitespace();

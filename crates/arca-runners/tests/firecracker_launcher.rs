@@ -25,9 +25,16 @@ static SCRATCH: AtomicU64 = AtomicU64::new(0);
 
 const POOL: &str = "acme";
 
+/// A short folder: a jail's sockets live in it, and a Unix socket's path is at most 107 bytes.
 fn scratch() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "arca-fc-launcher-{}-{}-{}",
+    let base = std::env::temp_dir();
+    let base = if base.as_os_str().len() <= 24 {
+        base
+    } else {
+        std::path::PathBuf::from("/tmp")
+    };
+    let dir = base.join(format!(
+        "afc-{}-{}-{}",
         std::process::id(),
         arca_runners::time::now_ms(),
         SCRATCH.fetch_add(1, Ordering::SeqCst)

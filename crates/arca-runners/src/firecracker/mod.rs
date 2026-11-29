@@ -114,11 +114,6 @@ impl FirecrackerLauncher {
         classes: &[(u32, u64)],
         boot_wait: Duration,
     ) -> Result<Self, LaunchError> {
-        if !boot_wait.is_zero() {
-            return Err(LaunchError(
-                "RED-STUB: the Firecracker launcher is not built yet".to_string(),
-            ));
-        }
         let subnet = Subnet::parse(&config.subnet).map_err(LaunchError)?;
         let launcher = Self {
             helper,

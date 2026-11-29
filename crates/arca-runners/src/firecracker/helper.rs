@@ -84,9 +84,6 @@ pub struct Subnet {
 
 impl Subnet {
     pub fn parse(text: &str) -> Result<Self, String> {
-        if !text.is_empty() {
-            return Err("RED-STUB: a pool's subnet is not built yet".to_string());
-        }
         let (ip, prefix) = text
             .split_once('/')
             .ok_or_else(|| format!("{text} is not a subnet"))?;
@@ -275,9 +272,6 @@ fn slot_ok(text: &str, subnet: &Subnet) -> Result<u32, String> {
 impl Command {
     /// The command the helper's arguments name, or why they name none. Nothing is done before this answers.
     pub fn parse(args: &[String]) -> Result<Self, String> {
-        if !args.is_empty() {
-            return Err("RED-STUB: the helper's commands are not built yet".to_string());
-        }
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         let command = match words.as_slice() {
             ["net-up", pool, subnet] => Self::NetUp {
