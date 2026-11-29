@@ -1031,3 +1031,43 @@ fn a_second_failed_end_keeps_the_first_held_slot_and_frees_both() {
         "neither the first held slot nor the second is lost"
     );
 }
+
+#[test]
+fn a_destroy_never_ends_a_class_boot_under_way() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    helper.not_ready(u32::MAX);
+    let launcher = FirecrackerLauncher::with_waits(
+        Box::new(helper.clone()),
+        POOL,
+        0,
+        &config(),
+        &[(2, 4096)],
+        Waits {
+            boot: Duration::from_secs(30),
+            ..waits()
+        },
+    )
+    .expect("launcher");
+    let until = Instant::now() + Duration::from_secs(5);
+    let booting = loop {
+        if let Some(name) = helper.jails().into_iter().next() {
+            break name;
+        }
+        assert!(Instant::now() < until, "the class's boot started");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // A sweep that listed this name when it was a held jail, and destroys it late, finds a new class boot under it.
+    let refused = launcher
+        .destroy(&booting)
+        .expect_err("a class boot under way is the launcher's own");
+    assert!(refused.0.contains("under way"), "{refused}");
+    assert_eq!(helper.jails(), vec![booting.clone()], "the boot goes on");
+    assert!(
+        !helper
+            .commands()
+            .iter()
+            .any(|command| matches!(command, Command::End { name, .. } if *name == booting)),
+        "no end of the class boot"
+    );
+}
