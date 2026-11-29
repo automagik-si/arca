@@ -4,6 +4,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.50.0 (2026-11-29)
+
 A VM whose template declares `update.pin` can move to another image by digest with `service_update`. Arca records
 the new guest pin, restarts a running VM, and restores its previous pin if the update fails. The VM keeps its disks.
 
@@ -12,6 +14,9 @@ This setting defaults to off. It lets Arca snapshot a tenant service's data volu
 No verb takes such a snapshot yet, and Arca neither restores nor removes one, so each uses space in the storage pool
 until it is removed outside Arca. `service_update` still takes no snapshot there, and a data-volume snapshot does not
 block an update.
+
+- Merge PR 300: update VM image pins in place
+- Merge PR 293: tenant projects hold data-volume snapshots
 
 ## 0.49.0 (2026-11-28)
 
