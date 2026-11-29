@@ -667,3 +667,33 @@ fn an_inventory_that_cannot_be_read_whole_is_an_error_never_a_shorter_list() {
     fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).expect("open the folder");
     assert_eq!(text(&lab.helper(&["pools"])), r#"["acme","old"]"#);
 }
+
+#[test]
+fn a_jail_made_under_another_firecracker_name_is_still_listed_and_ended() {
+    let lab = Lab::new();
+    // The run before had Firecracker under a versioned name: its jailer's folder carries that name.
+    let old = lab.dir.join("jails/firecracker-v1.17.0");
+    fs::create_dir_all(old.join("acme-0-1/root")).expect("an older jail");
+    fs::write(old.join("acme-0-1/arca-pool"), "acme").expect("its mark");
+    fs::create_dir_all(old.join("gone-0-1/root")).expect("an older jail");
+    fs::write(old.join("gone-0-1/arca-pool"), "gone").expect("its mark");
+    for folder in [&old, &old.join("acme-0-1"), &old.join("gone-0-1")] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).expect("mode");
+    }
+    lab.jail("acme-0-2", "acme", &[]);
+    fs::set_permissions(
+        lab.dir.join("jails/firecracker"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("mode");
+    assert_eq!(text(&lab.helper(&["pools"])), r#"["acme","gone"]"#);
+    assert_eq!(
+        text(&lab.helper(&["list", "acme"])),
+        r#"["acme-0-1","acme-0-2"]"#
+    );
+    assert_eq!(text(&lab.helper(&["list", "gone"])), r#"["gone-0-1"]"#);
+    let ended = lab.helper(&["end", "gone", "gone-0-1"]);
+    assert!(ended.status.success(), "{ended:?}");
+    assert!(!old.join("gone-0-1").exists(), "the older jail is ended");
+    assert_eq!(text(&lab.helper(&["pools"])), r#"["acme"]"#);
+}
