@@ -586,7 +586,10 @@ impl StateChanger {
         (done, left)
     }
 
-    /// Checks the target before making any request, then reads it again and verifies its identity and ownership.
+    /// Reads the instance `seen` names again and checks, before any write, that it is a service instance Arca made and
+    /// is not removing, in the node's own service project or, with `allow_tenant`, in its own tenant's project, and that
+    /// it is the instance `seen` was read from. The checks on `seen` come first, so a target that is not a service's is
+    /// refused before any request.
     fn owned_service(
         &self,
         seen: &InstanceState,
