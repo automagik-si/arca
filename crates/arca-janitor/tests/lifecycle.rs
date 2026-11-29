@@ -126,8 +126,15 @@ fn one_job_runs_at_a_time_and_both_kinds_of_cancel_work() {
 #[test]
 fn a_cancel_is_refused_once_status_reads_ended_while_the_final_record_is_written() {
     let t = TempDir::new("ended-window");
-    // No pressure file and no throttle tick during the test: the job writes its record when it starts its phase and
-    // when it ends, nothing in between.
+    // A calm pressure file read once (a missing one falls back to the host's load, which pauses the job on a busy
+    // machine and writes its record): the job writes its record when it starts its phase and when it ends, nothing
+    // in between.
+    let calm = t.path().join("pressure");
+    std::fs::write(
+        &calm,
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    )
+    .unwrap();
     let home = t.path().to_path_buf();
     let socket = t.path().join("j.sock");
     let daemon = Daemon::start(DaemonOptions {
@@ -136,7 +143,7 @@ fn a_cancel_is_refused_once_status_reads_ended_while_the_final_record_is_written
         priority: priority(true),
         config: Arc::new(move || Ok(Config::defaults(&home, "testhost"))),
         throttle: Some(Throttle {
-            psi_path: t.path().join("no-pressure"),
+            psi_path: calm,
             threshold: 10.0,
             check_every: Duration::from_secs(3600),
             backoff_start: Duration::from_secs(2),
