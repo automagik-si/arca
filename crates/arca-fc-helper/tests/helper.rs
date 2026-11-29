@@ -625,13 +625,25 @@ struct Daemon(std::process::Child);
 
 impl Daemon {
     fn new(id: &str) -> Self {
-        Self(
+        let daemon = Self(
             std::process::Command::new("sh")
                 .args(["-c", "while :; do sleep 1; done", "sh", "--id", id])
                 .stdin(std::process::Stdio::null())
                 .spawn()
                 .expect("a process"),
-        )
+        );
+        // A spawn can answer before the kernel has put the new command line in place: wait until it shows.
+        let cmdline = format!("/proc/{}/cmdline", daemon.pid());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !fs::read(&cmdline)
+            .unwrap_or_default()
+            .split(|byte| *byte == 0)
+            .any(|word| word == id.as_bytes())
+        {
+            assert!(std::time::Instant::now() < until, "the process started");
+            std::thread::yield_now();
+        }
+        daemon
     }
 
     fn pid(&self) -> u32 {
