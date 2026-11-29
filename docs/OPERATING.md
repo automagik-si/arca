@@ -6789,7 +6789,7 @@ settings (the template lists them in `createSettings`). The template supplies th
 | `publicUrl` | With `reach` `tailnet`, the machine's own `https://<machine>.<tailnet>.ts.net`. Otherwise the workspace's exact public origin, as a browser writes it, and a name, never an IP address: `https://` and a host name in lower case; no path and no closing slash; a port only when it is not 443 (1 to 65535, without a leading 0). The gate gets it as `AUTOMAGIK_GATE_ORIGIN` and stops on any other spelling, so the script refuses those first. The server is not given it. It ships empty, which means "not set": the server then starts alone, no gate is started, and every status line says so. |
 | `accessTeamDomain`, `accessAudience`, `accessEmails` | Your Cloudflare Access application for that address: the team's host name alone (`<team>.cloudflareaccess.com`, no `https://`, and no other domain), the application's audience tag, and the e-mail addresses that may sign in: text, one address or several separated by commas (`"owner@example.com, second@example.com"`, 1 to 16). A create that gives a list is refused (`settings.accessEmails: expected a string, the type of the template's default`); a workspace made before with a list keeps it, and its own keeper reads it. None is a secret. Set all three or none; they need `publicUrl`. They ship empty. The gate gets them as `AUTOMAGIK_GATE_ACCESS_TEAM_DOMAIN`, `AUTOMAGIK_GATE_ACCESS_AUD` and `AUTOMAGIK_GATE_ACCESS_EMAILS`: the text unchanged (the gate trims each address and compares without regard to case). An address the script does not take stops the workspace with `settings.accessEmails is 1 to 16 e-mail addresses ...`. |
 | `automagikPnpm` | Required absolute path of pnpm 10 baked into the server image, supplied by its owner. Passed as `AUTOMAGIK_PNPM`, with no fallback. Explicitly pins `/usr/local/bin/pnpm` from the image contract; an empty or missing setting refuses startup. Reconfirm the path for the final reviewed image. |
-| `serverImage` | The verified install digest for both the server and the gate (Automagik 3.160.2). The `service_status` pin reports this install version. The VM follows the server lane on its own after first boot. |
+| `serverImage` | The verified install digest for both the server and the gate (Automagik 3.160.2). The `service_status` pin reports the recorded pin: this install version, or the last pin `service_update` set. The VM follows the server lane on its own after first boot. |
 | `serverVersion` | The install image's Automagik version (3.160.2), supplied by the template. The keeper uses it for the first comparison with the server lane. |
 | `reach` | How people reach the workspace: `cloudflare` (the steps above; also when the setting is left out) or `tailnet` (see "On a tailnet instead" below). |
 
@@ -6972,9 +6972,12 @@ What to know:
   runs. Its refusals and failures also reach the console (`service_logs`).
 - **Changing workspace settings.** Propose the reach, public address and Access settings together with
   `service_update`. The keeper reads them when the VM restarts. Use `service_update` with a full image reference in
-  `digest` to change the `serverImage` pin of an existing workspace. A workspace that follows the server lane uses
-  the new pin only until its keeper's first move along the lane; from then on the keeper starts the digest its follow
-  state names. The update leaves `serverVersion` as it was. Edit the template's `serverImage` to change the pin
+  `digest` to change the `serverImage` pin of an existing workspace. The update leaves `serverVersion` as it was. On
+  a workspace that follows the server lane, a keeper that has moved along the lane, before the update or after it,
+  starts the digest its follow state names, and the new pin is not used. A keeper that has not moved yet has no follow
+  state and starts the new pin. When that pin is in the lane's repository (`ghcr.io/automagik-si/automagik-server`),
+  the keeper follows the lane from it. A pin outside that repository turns lane following off, and the workspace keeps
+  the new pin until a later pin names the lane's repository again. Edit the template's `serverImage` to change the pin
   supplied to new workspaces.
 
 ## A pool of GitHub Actions runners
