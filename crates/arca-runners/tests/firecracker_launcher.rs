@@ -1132,3 +1132,24 @@ fn a_removed_pools_rules_stay_while_one_of_its_jails_is_left() {
         "the rules of a jail that may still run are kept"
     );
 }
+
+#[test]
+fn a_jail_list_that_fails_deletes_no_pools_rules() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    // Marked pools are listed in name order: "able"'s list is the one that fails, before "old"'s.
+    leftover(&helper, "able", "able-0-00000a04", 0);
+    leftover(&helper, "old", "old-0-00000a05", 1);
+    helper.fail_lists(1);
+    let error = end_leftovers(&helper, &[POOL.to_string()]).expect_err("a list failed");
+    assert_eq!(
+        net_downs(&helper),
+        Vec::<String>::new(),
+        "no pool's rules are deleted on an incomplete inventory"
+    );
+    assert!(error.0.contains("could not all be listed"), "{error}");
+    assert!(
+        helper.jails().contains(&"able-0-00000a04".to_string()),
+        "the jail the failed list hid is left as it is"
+    );
+}

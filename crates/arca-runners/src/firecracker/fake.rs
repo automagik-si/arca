@@ -47,6 +47,7 @@ struct World {
     fail_restores: u32,
     fail_boots: u32,
     fail_ends: u32,
+    fail_lists: u32,
     not_ready: u32,
     exit_code: i64,
     jails: BTreeMap<String, Arc<FakeVm>>,
@@ -142,6 +143,11 @@ impl FakeHelper {
     /// The next `count` ends fail.
     pub fn fail_ends(&self, count: u32) {
         lock(&self.world).fail_ends = count;
+    }
+
+    /// The next `count` lists fail, as a jail folder or mark the helper cannot read makes them.
+    pub fn fail_lists(&self, count: u32) {
+        lock(&self.world).fail_lists = count;
     }
 
     /// A new agent answers "not ready" to this many `hello`s first.
@@ -589,7 +595,16 @@ impl Helper for FakeHelper {
                 let _ = fs::remove_dir_all(self.dir.join("jails").join(name));
                 Ok(String::new())
             }
-            Command::List { pool } => Ok(json!(self.pool_jails(pool)).to_string()),
+            Command::List { pool } => {
+                {
+                    let mut world = lock(&self.world);
+                    if world.fail_lists > 0 {
+                        world.fail_lists -= 1;
+                        return Err(refused("the jails could not be read".to_string()));
+                    }
+                }
+                Ok(json!(self.pool_jails(pool)).to_string())
+            }
             Command::Pools => {
                 let pools: std::collections::BTreeSet<String> = lock(&self.world)
                     .jails
