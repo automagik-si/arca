@@ -22,6 +22,8 @@ use sha2::{Digest as _, Sha256};
 
 /// Where the helper's settings are.
 pub const SETTINGS_PATH: &str = "/etc/arca/firecracker.json";
+/// Where the host's cgroup v2 hierarchy is mounted.
+pub const CGROUPS: &str = "/sys/fs/cgroup";
 /// The cgroup every jail is placed under.
 pub const PARENT_CGROUP: &str = "arca-fc";
 /// The most job machines one pool's subnet may hold: four hex digits in a tap's name.
@@ -787,8 +789,8 @@ fn chown(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn cgroup(name: &str) -> PathBuf {
-    Path::new("/sys/fs/cgroup").join(PARENT_CGROUP).join(name)
+fn cgroup(cgroups: &Path, name: &str) -> PathBuf {
+    cgroups.join(PARENT_CGROUP).join(name)
 }
 
 fn make_tap(pool: &str, subnet: &Subnet, slot: u32, uid: u32, gid: u32) -> Result<(), String> {
@@ -999,13 +1001,15 @@ fn keep_file(from: &Path, to: &Path, owner: (u32, u32)) -> Result<(), String> {
     Ok(())
 }
 
-fn end(settings: &Settings, pool: &str, name: &str) -> Result<(), String> {
+/// Ends the pool's jail `name`: its processes, its tap, its folder. `cgroups` is the host's cgroup v2 hierarchy
+/// ([`CGROUPS`]).
+pub fn end_jail(settings: &Settings, cgroups: &Path, pool: &str, name: &str) -> Result<(), String> {
     let jail = settings.jail(name);
     let marked = fs::read_to_string(jail.join("arca-pool")).ok();
     if jail.exists() && marked.as_deref() != Some(pool) {
         return Err(format!("the jail {name} is not pool {pool}'s"));
     }
-    let group = cgroup(name);
+    let group = cgroup(cgroups, name);
     if group.exists() {
         let _ = fs::write(group.join("cgroup.kill"), "1");
         let until = Instant::now() + Duration::from_secs(5);
@@ -1119,7 +1123,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             if fs::read_to_string(jail.join("arca-pool")).ok().as_deref() != Some(pool.as_str()) {
                 return Err(format!("the jail {name} is not pool {pool}'s"));
             }
-            let group = cgroup(name);
+            let group = cgroup(Path::new(CGROUPS), name);
             if group.exists() {
                 let _ = fs::write(group.join("cgroup.kill"), "1");
             }
@@ -1159,7 +1163,9 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             }
             Ok(json!({ "removed": removed }).to_string())
         }
-        Command::End { pool, name } => end(settings, pool, name).map(|()| String::new()),
+        Command::End { pool, name } => {
+            end_jail(settings, Path::new(CGROUPS), pool, name).map(|()| String::new())
+        }
         Command::List { pool } => {
             let mut names: Vec<String> = fs::read_dir(settings.jails.join(settings.exec_name()))
                 .into_iter()
@@ -1176,19 +1182,24 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             names.sort();
             Ok(json!(names).to_string())
         }
-        Command::Pools => {
-            // A mark that is no pool's name is no jail of Arca's: nothing could end it as a pool's.
-            let pools: std::collections::BTreeSet<String> =
-                fs::read_dir(settings.jails.join(settings.exec_name()))
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter_map(|entry| fs::read_to_string(entry.path().join("arca-pool")).ok())
-                    .filter(|pool| pool_ok(pool).is_ok())
-                    .collect();
-            Ok(json!(pools).to_string())
-        }
+        Command::Pools => pools(settings, Path::new(CGROUPS)),
     }
+}
+
+/// Every pool the host's jails are marked with, as the helper answers `pools`. `cgroups` is the host's cgroup v2
+/// hierarchy ([`CGROUPS`]).
+pub fn pools(settings: &Settings, cgroups: &Path) -> Result<String, String> {
+    let _ = cgroups;
+    // A mark that is no pool's name is no jail of Arca's: nothing could end it as a pool's.
+    let pools: std::collections::BTreeSet<String> =
+        fs::read_dir(settings.jails.join(settings.exec_name()))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| fs::read_to_string(entry.path().join("arca-pool")).ok())
+            .filter(|pool| pool_ok(pool).is_ok())
+            .collect();
+    Ok(json!(pools).to_string())
 }
 
 /// A file's owner and mode, for the helper's check of its own settings file: root's, and nobody else may write it.

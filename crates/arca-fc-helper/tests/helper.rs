@@ -11,9 +11,9 @@ use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arca_fc_helper::{
-    FIRECRACKER_LOG, GUEST_MAC, JAILER_ERRORS_MAX, KeyInputs, POOL_USERS, POOLS, Settings, Subnet,
-    forward_blockers, host_cpu, jail_uid, jailer_command, key_of, new_jail, nft_rules, pool_tag,
-    run_jailer,
+    FIRECRACKER_LOG, GUEST_MAC, JAILER_ERRORS_MAX, KeyInputs, PARENT_CGROUP, POOL_USERS, POOLS,
+    Settings, Subnet, end_jail, forward_blockers, host_cpu, jail_uid, jailer_command, key_of,
+    new_jail, nft_rules, pool_tag, pools, run_jailer,
 };
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
@@ -623,4 +623,121 @@ fn pools_names_every_pool_a_jail_is_marked_with() {
         Some(2),
         "pools takes no argument"
     );
+}
+
+/// A process whose command line carries `--id <id>`, as a jailer's Firecracker's does; killed when dropped.
+struct Daemon(std::process::Child);
+
+impl Daemon {
+    fn new(id: &str) -> Self {
+        Self(
+            std::process::Command::new("sh")
+                .args(["-c", "while :; do sleep 1; done", "sh", "--id", id])
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .expect("a process"),
+        )
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn running(&mut self) -> bool {
+        self.0.try_wait().expect("wait").is_none()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Lab {
+    /// A cgroup v2 hierarchy of the lab's own whose parent cgroup lists `pids` directly, as the jailer of an earlier
+    /// release left a jail's Firecracker; its root.
+    fn cgroups(&self, pids: &[u32]) -> PathBuf {
+        let cgroups = self.dir.join("cgroup");
+        fs::create_dir_all(cgroups.join(PARENT_CGROUP)).expect("cgroup");
+        let procs: String = pids.iter().map(|pid| format!("{pid}\n")).collect();
+        fs::write(cgroups.join(PARENT_CGROUP).join("cgroup.procs"), procs).expect("procs");
+        cgroups
+    }
+}
+
+#[test]
+fn each_jail_is_put_in_a_cgroup_of_its_own() {
+    let lab = Lab::new();
+    let command = jailer_command(&lab.settings(), "acme-0-9", 200_009).expect("command");
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    // jailer v1.18 with cgroup v2 and no `--cgroup` writes its pid into `<parent-cgroup>/cgroup.procs` itself: the
+    // parent named is the jail's own cgroup, never `arca-fc`, where every jail would share one.
+    let parent = args
+        .iter()
+        .position(|arg| arg == "--parent-cgroup")
+        .expect("a parent cgroup");
+    assert_eq!(args[parent + 1], format!("{PARENT_CGROUP}/acme-0-9"));
+    assert!(!args.contains(&"--cgroup".to_string()), "{args:?}");
+}
+
+#[test]
+fn end_leaves_no_firecracker_of_the_jail_in_the_parent_cgroup() {
+    let lab = Lab::new();
+    let jail = lab.jail("acme-0-1", "acme", &["rootfs.ext4"]);
+    let mut own = Daemon::new("acme-0-1");
+    let mut other = Daemon::new("acme-0-10");
+    let cgroups = lab.cgroups(&[own.pid(), other.pid()]);
+    end_jail(&lab.settings(), &cgroups, "acme", "acme-0-1").expect("ended");
+    assert!(!own.running(), "the jail's Firecracker is ended");
+    assert!(other.running(), "another jail's is not");
+    assert!(!jail.exists());
+
+    // A jail whose folder an earlier helper deleted while its Firecracker kept running is ended too.
+    let mut gone = Daemon::new("acme-0-3");
+    let cgroups = lab.cgroups(&[gone.pid(), other.pid()]);
+    end_jail(&lab.settings(), &cgroups, "acme", "acme-0-3").expect("ended");
+    assert!(!gone.running(), "the leaked Firecracker is ended");
+    assert!(other.running());
+}
+
+#[test]
+fn end_names_a_jail_process_left_and_keeps_the_jail() {
+    let lab = Lab::new();
+    let jail = lab.jail("acme-0-2", "acme", &["rootfs.ext4"]);
+    let daemon = Daemon::new("acme-0-2");
+    let cgroups = lab.cgroups(&[]);
+    // A cgroup of the jail's that stays populated (in the lab, `cgroup.kill` is a plain file and kills nothing).
+    let group = cgroups.join(PARENT_CGROUP).join("acme-0-2");
+    fs::create_dir_all(&group).expect("cgroup");
+    fs::write(group.join("cgroup.procs"), format!("{}\n", daemon.pid())).expect("procs");
+    let error = end_jail(&lab.settings(), &cgroups, "acme", "acme-0-2").expect_err("never success");
+    assert!(
+        error.contains(&daemon.pid().to_string()),
+        "the process left is named: {error}"
+    );
+    assert!(
+        jail.join("root/rootfs.ext4").is_file(),
+        "the jail stays for the next end"
+    );
+}
+
+#[test]
+fn the_start_up_sweep_ends_a_firecracker_no_jail_names() {
+    let lab = Lab::new();
+    lab.jail("acme-0-1", "acme", &[]);
+    let mut stray = Daemon::new("acme-0-5");
+    let mut named = Daemon::new("acme-0-1");
+    let cgroups = lab.cgroups(&[stray.pid(), named.pid()]);
+    let answer = pools(&lab.settings(), &cgroups).expect("pools");
+    assert_eq!(answer, r#"["acme"]"#);
+    assert!(
+        !stray.running(),
+        "a Firecracker in the parent cgroup whose jail is gone is ended"
+    );
+    assert!(named.running(), "a jail's own is left to its end");
 }
