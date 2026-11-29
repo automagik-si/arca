@@ -9,6 +9,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 use arca_fc_helper::{
     FIRECRACKER_LOG, GUEST_MAC, JAILER_ERRORS_MAX, KeyInputs, PARENT_CGROUP, POOL_USERS, POOLS,
@@ -17,6 +18,21 @@ use arca_fc_helper::{
 };
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
+/// Held to read across every fork the tests make, and to write while a script they run is open for writing: a child
+/// forked meanwhile would hold the script's file open until it execs, and running the script would fail with "Text
+/// file busy".
+static FORKS: RwLock<()> = RwLock::new(());
+
+fn forking() -> RwLockReadGuard<'static, ()> {
+    FORKS.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Writes a script a test runs, executable, with no fork of the tests in between.
+fn script(path: &Path, text: &str) {
+    let _alone = FORKS.write().unwrap_or_else(PoisonError::into_inner);
+    fs::write(path, text).expect("script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("mode");
+}
 const KEY: &str = "0123456789abcdef";
 const BOOT: &str = "fedcba9876543210";
 
@@ -65,6 +81,7 @@ impl Lab {
     }
 
     fn helper(&self, args: &[&str]) -> Output {
+        let _forks = forking();
         std::process::Command::new(env!("CARGO_BIN_EXE_arca-fc-helper"))
             .env("ARCA_FC_HELPER_SETTINGS", &self.settings)
             .args(args)
@@ -328,19 +345,19 @@ fn a_jail_is_made_closed_to_others_whatever_the_umask() {
 fn firecrackers_output_goes_to_no_file() {
     let lab = Lab::new();
     let jailer = lab.dir.join("bin/jailer");
-    fs::write(
+    script(
         &jailer,
-        format!(
+        &format!(
             "#!/bin/sh\none=$(readlink /proc/$$/fd/1)\ntwo=$(readlink /proc/$$/fd/2)\necho \"$one\" > {out}/out1\necho \"$two\" > {out}/out2\n\
              head -c 1000000 /dev/zero\nhead -c 1000000 /dev/zero >&2\n",
             out = lab.dir.display()
         ),
-    )
-    .expect("jailer");
-    fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
+    );
     let root = new_jail(&lab.settings(), "acme", "acme-0-9").expect("jail");
+    let forks = forking();
     run_jailer(jailer_command(&lab.settings(), "acme-0-9", 200_009).expect("command"))
         .expect("the fake jailer ran");
+    drop(forks);
     assert_eq!(
         fs::read_to_string(lab.dir.join("out1"))
             .expect("out1")
@@ -401,6 +418,7 @@ fn the_pools_rules_drop_what_a_tap_was_not_given() {
         "only the subnet's slots"
     );
     // Where an unprivileged network namespace is allowed, nftables itself checks the rules.
+    let _forks = forking();
     let namespaces = std::process::Command::new("unshare")
         .args(["-rn", "true"])
         .status()
@@ -546,15 +564,15 @@ fn no_two_jails_on_the_host_share_a_user_whatever_the_subnets() {
 fn the_jailers_own_errors_are_quoted_and_capped() {
     let lab = Lab::new();
     let jailer = lab.dir.join("bin/jailer");
-    fs::write(
+    script(
         &jailer,
         "#!/bin/sh\necho 'jailer: the cgroup arca-fc cannot be joined' >&2\nhead -c 1000000 /dev/zero | tr '\\0' x >&2\nexit 3\n",
-    )
-    .expect("jailer");
-    fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
+    );
     new_jail(&lab.settings(), "acme", "acme-0-a").expect("jail");
+    let forks = forking();
     let error = run_jailer(jailer_command(&lab.settings(), "acme-0-a", 200_010).expect("command"))
         .expect_err("the jailer failed");
+    drop(forks);
     assert!(
         error.contains("the cgroup arca-fc cannot be joined"),
         "{}",
@@ -630,6 +648,7 @@ struct Daemon(std::process::Child);
 
 impl Daemon {
     fn new(id: &str) -> Self {
+        let forks = forking();
         let daemon = Self(
             std::process::Command::new("sh")
                 .args(["-c", "while :; do sleep 1; done", "sh", "--id", id])
@@ -637,6 +656,7 @@ impl Daemon {
                 .spawn()
                 .expect("a process"),
         );
+        drop(forks);
         // A spawn can answer before the kernel has put the new command line in place: wait until it shows.
         let cmdline = format!("/proc/{}/cmdline", daemon.pid());
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
