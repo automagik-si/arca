@@ -313,7 +313,8 @@ fn incus_launcher(
 ///
 /// Its first call, before it makes any launcher, ends every jail on the host ([`end_leftovers`]) through each of the
 /// pools' helpers: the pools start one after another, so no pool's snapshot maker or job starts while a jail of an
-/// earlier run, of any pool, still runs as one of its users. While one could not be ended no Firecracker pool starts.
+/// earlier run, of any pool, still runs as one of its users. While one could not be ended, or the host's jails could not
+/// all be listed, no Firecracker pool starts.
 pub fn firecracker_launchers<H>(
     pools: &[PoolConfig],
     helper: H,

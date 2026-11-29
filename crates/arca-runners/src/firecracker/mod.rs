@@ -176,26 +176,37 @@ fn random(count: usize) -> Result<Vec<u8>, LaunchError> {
 /// list moves, so a jail an earlier run left may run as a user another pool is about to hand out. A pool the jails name
 /// that is not one of `pools` (gone from the configuration) has its nftables table deleted too, once none of its jails
 /// is left: a job machine that still runs keeps its rules. Answers those pools. Every jail is tried, and an end that
-/// fails is named in the error.
+/// fails is named in the error. A list the helper could not answer in full is an error too, and then no pool's rules
+/// are deleted: a jail it missed may still run.
 pub fn end_leftovers(helper: &dyn Helper, pools: &[String]) -> Result<Vec<String>, LaunchError> {
-    let answer = helper.run(&Command::Pools)?;
+    let refused = |why: String| {
+        LaunchError(format!(
+            "the host's jails could not all be listed, so no Firecracker pool starts and no pool's network rules \
+             are deleted: {why}"
+        ))
+    };
+    let answer = helper
+        .run(&Command::Pools)
+        .map_err(|error| refused(error.to_string()))?;
     let marked: Vec<String> = serde_json::from_str(&answer)
-        .map_err(|_| LaunchError(format!("the root helper's pools: {answer}")))?;
-    let (mut gone, mut failed) = (Vec::new(), Vec::new());
+        .map_err(|_| refused(format!("the root helper's pools: {answer}")))?;
+    // The whole inventory first: a pool's rules are deleted only on a list of every jail.
+    let mut listed = Vec::new();
+    let mut unlisted = Vec::new();
     for pool in marked {
-        let listed = helper
+        let names = helper
             .run(&Command::List { pool: pool.clone() })
             .and_then(|answer| {
                 serde_json::from_str::<Vec<String>>(&answer)
                     .map_err(|_| LaunchError(format!("the root helper's list: {answer}")))
             });
-        let names = match listed {
-            Ok(names) => names,
-            Err(error) => {
-                failed.push(format!("pool {pool}'s jails: {error}"));
-                continue;
-            }
-        };
+        match names {
+            Ok(names) => listed.push((pool, names)),
+            Err(error) => unlisted.push(format!("pool {pool}'s jails: {error}")),
+        }
+    }
+    let (mut gone, mut failed) = (Vec::new(), Vec::new());
+    for (pool, names) in listed {
         let mut left = false;
         for name in names {
             if let Err(error) = helper.run(&Command::End {
@@ -207,11 +218,19 @@ pub fn end_leftovers(helper: &dyn Helper, pools: &[String]) -> Result<Vec<String
             }
         }
         if !pools.contains(&pool) {
-            if !left && let Err(error) = helper.run(&Command::NetDown { pool: pool.clone() }) {
+            if !left
+                && unlisted.is_empty()
+                && let Err(error) = helper.run(&Command::NetDown { pool: pool.clone() })
+            {
                 failed.push(format!("pool {pool}'s network rules: {error}"));
             }
             gone.push(pool);
         }
+    }
+    if !unlisted.is_empty() {
+        let mut why = unlisted;
+        why.extend(failed);
+        return Err(refused(why.join("; ")));
     }
     if failed.is_empty() {
         Ok(gone)

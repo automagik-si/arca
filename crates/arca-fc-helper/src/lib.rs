@@ -1031,6 +1031,32 @@ fn end(settings: &Settings, pool: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Every marked jail in the jailer's folder, `(name, mark)`. A folder that is not there yet (no jail was ever made)
+/// holds none. A folder or a mark that cannot be read is an error naming it, never a shorter answer: the launcher hands
+/// out jail users and deletes a pool's rules on what this answers.
+fn marked_jails(settings: &Settings) -> Result<Vec<(String, String)>, String> {
+    use std::io::ErrorKind;
+    let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+    let folder = settings.jails.join(settings.exec_name());
+    let entries = match fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(failed(&folder, error)),
+    };
+    let mut marked = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| failed(&folder, error))?;
+        let mark = entry.path().join("arca-pool");
+        match fs::read_to_string(&mark) {
+            Ok(pool) => marked.push((entry.file_name().to_string_lossy().into_owned(), pool)),
+            // No mark (or no folder to hold one): no jail of Arca's, or one whose mark is not written yet.
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(error) => return Err(failed(&mark, error)),
+        }
+    }
+    Ok(marked)
+}
+
 /// Does one command as root, with the helper's settings. Its answer is what the helper prints.
 pub fn execute(settings: &Settings, command: &Command) -> Result<String, String> {
     match command {
@@ -1161,31 +1187,21 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
         }
         Command::End { pool, name } => end(settings, pool, name).map(|()| String::new()),
         Command::List { pool } => {
-            let mut names: Vec<String> = fs::read_dir(settings.jails.join(settings.exec_name()))
+            let mut names: Vec<String> = marked_jails(settings)?
                 .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|entry| {
-                    fs::read_to_string(entry.path().join("arca-pool"))
-                        .ok()
-                        .as_deref()
-                        == Some(pool.as_str())
-                })
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|(_, mark)| mark == pool)
+                .map(|(name, _)| name)
                 .collect();
             names.sort();
             Ok(json!(names).to_string())
         }
         Command::Pools => {
             // A mark that is no pool's name is no jail of Arca's: nothing could end it as a pool's.
-            let pools: std::collections::BTreeSet<String> =
-                fs::read_dir(settings.jails.join(settings.exec_name()))
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter_map(|entry| fs::read_to_string(entry.path().join("arca-pool")).ok())
-                    .filter(|pool| pool_ok(pool).is_ok())
-                    .collect();
+            let pools: std::collections::BTreeSet<String> = marked_jails(settings)?
+                .into_iter()
+                .map(|(_, mark)| mark)
+                .filter(|pool| pool_ok(pool).is_ok())
+                .collect();
             Ok(json!(pools).to_string())
         }
     }
