@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use arca_alerts::eval::{RunnerSignInUse, Timed};
-use arca_runners::firecracker::{FirecrackerLauncher, end_leftovers};
 use arca_runners::firecracker::helper::{ExecHelper, Helper};
+use arca_runners::firecracker::{FirecrackerLauncher, end_leftovers};
 use arca_runners::incus::{IncusLauncher, NetworkPlan};
 use arca_runners::record::Recorder;
 use arca_runners::scaleset::{Http, ScaleSetClient};
@@ -215,7 +215,8 @@ pub fn spawn(
         owner,
         move |pool| {
             if pool.launcher == LauncherKind::Firecracker {
-                return firecracker(pool).map(|launcher| Arc::new(AnyLauncher::Firecracker(launcher)));
+                return firecracker(pool)
+                    .map(|launcher| Arc::new(AnyLauncher::Firecracker(launcher)));
             }
             // The host's routes as they are at this pool's start: a new bridge keeps clear of them, and an existing one
             // that a route now meets stops the pool.
