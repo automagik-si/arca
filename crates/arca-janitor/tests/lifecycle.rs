@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use arca_janitor::config::Config;
 use arca_janitor::daemon::{Daemon, DaemonOptions, Request, Response, request};
-use arca_janitor::jobs::{Job, JobParams, ProbeParams, SpaceReportParams, State};
+use arca_janitor::jobs::{Job, JobParams, ProbeParams, SpaceReportParams, State, Throttle};
 use arca_janitor::platform::Priority;
 use arca_janitor::store::Store;
 use arca_janitor::testutil::TempDir;
@@ -116,6 +116,76 @@ fn one_job_runs_at_a_time_and_both_kinds_of_cancel_work() {
     daemon.stop();
     let stored: Job = Store::new(t.path().join("state")).load_job(&third).unwrap();
     assert_eq!(stored.state, State::Done);
+}
+
+/// #334: once status reads a job as ended, a cancel of it is refused, also while the daemon is still writing the
+/// job's final record. That write (an fsync'd file, then a rename) runs before the daemon lets go of the running job,
+/// so the test above fails whenever its poll lands inside it. A FIFO at the record's temp path holds the write open,
+/// which makes that window certain instead of a few milliseconds of fsync.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancel_is_refused_once_status_reads_ended_while_the_final_record_is_written() {
+    let t = TempDir::new("ended-window");
+    // No pressure file and no throttle tick during the test: the job writes its record when it starts its phase and
+    // when it ends, nothing in between.
+    let home = t.path().to_path_buf();
+    let socket = t.path().join("j.sock");
+    let daemon = Daemon::start(DaemonOptions {
+        store: Store::new(t.path().join("state")),
+        socket: socket.clone(),
+        priority: priority(true),
+        config: Arc::new(move || Ok(Config::defaults(&home, "testhost"))),
+        throttle: Some(Throttle {
+            psi_path: t.path().join("no-pressure"),
+            threshold: 10.0,
+            check_every: Duration::from_secs(3600),
+            backoff_start: Duration::from_secs(2),
+            backoff_max: Duration::from_secs(60),
+        }),
+    })
+    .unwrap();
+    let id = submit(&socket, probe(30)).id.unwrap();
+    assert_eq!(wait_for(&socket, &id, State::Running).state, State::Running);
+    // Status reads the running job from memory; wait until its phase record is on disk too, so the next write to this
+    // path is the final one.
+    let store = Store::new(t.path().join("state"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !store
+        .load_job::<Job>(&id)
+        .is_ok_and(|j| j.progress.phase == "probing")
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let hold = t
+        .path()
+        .join("state")
+        .join("jobs")
+        .join(format!("{id}.tmp{}", std::process::id()));
+    let made = std::process::Command::new("mkfifo")
+        .arg(&hold)
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo {}", hold.display());
+
+    assert!(
+        request(&socket, &Request::Cancel { id: id.clone() })
+            .unwrap()
+            .ok
+    );
+    let job = wait_for(&socket, &id, State::Cancelled);
+    assert_eq!(job.state, State::Cancelled);
+    let again = request(&socket, &Request::Cancel { id: id.clone() }).unwrap();
+
+    // Let the held write go: opening the read end unblocks the daemon's open of the write end.
+    let drain = hold.clone();
+    std::thread::spawn(move || std::fs::read(drain));
+    assert!(
+        !again.ok,
+        "status reads {} but a second cancel answered {again:?}",
+        job.state.as_str()
+    );
+    daemon.stop();
 }
 
 #[test]
