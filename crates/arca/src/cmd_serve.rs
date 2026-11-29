@@ -550,6 +550,11 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     } else {
         None
     };
+    if let Some(signer) = &github_signer {
+        // The node's own retries of failed runner-group syncs start again, at the times their records keep (issue 328).
+        let _entered = runtime.enter();
+        signer.resume_retries();
+    }
     let repository_secrets = if kernel_mode {
         let signer = github_signer
             .clone()
@@ -583,7 +588,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             Arc::clone(repository_secrets.as_ref().ok_or_else(|| {
                 Failure::Runtime("the guest secret writer is unavailable".into())
             })?);
-        Some(Arc::new(
+        Some(
             crate::lifecycle::InstanceLifecycle::new(
                 cfg.incus.socket.clone(),
                 family,
@@ -599,7 +604,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             .with_after_start(Arc::new(move |project, instance| {
                 guest_secrets.deliver(project, instance)
             })),
-        ))
+        )
     } else {
         None
     };
@@ -668,6 +673,14 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     } else {
         None
     };
+    let action_slot = ActionSlot::default();
+    let (service_handlers, reach_reads) = crate::handlers::service_handlers_with_reach(
+        kernel.clone(),
+        clock.clone(),
+        Arc::new(cfg.clone()),
+        functions,
+        crate::handlers::UpdateOptions::default(),
+    );
     // The services that follow Automagik's releases are looked at on a timer of their own, as the sweep above is. It
     // asks the network for nothing while no service follows. A timer that cannot start is said on the log.
     if kernel_mode && cfg.kernel.service_cidr.is_some() {
@@ -677,6 +690,8 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             Arc::new(cfg.clone()),
             crate::handlers::UpdateOptions::default(),
             crate::handlers::FollowEdges::default(),
+            // The marks the service verbs obey: an update that stops a service clears its mark there (Rule 82).
+            &service_handlers,
         ));
         if let Err(error) = crate::handlers::spawn_follower(
             follower,
@@ -685,14 +700,13 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             eprintln!("arca: the Automagik follower did not start: {error}");
         }
     }
-    let action_slot = ActionSlot::default();
-    let (service_handlers, reach_reads) = crate::handlers::service_handlers_with_reach(
-        kernel.clone(),
-        clock.clone(),
-        Arc::new(cfg.clone()),
-        functions,
-        crate::handlers::UpdateOptions::default(),
-    );
+    // An instance the lifecycle sees stopped loses the hung mark the service verbs obey (Rule 82).
+    let lifecycle = lifecycle.map(|lifecycle| {
+        let exec = crate::handlers::service_exec(&service_handlers);
+        Arc::new(lifecycle.with_after_stop(Arc::new(move |instance, uuid| {
+            exec.clear_hung_seen_stopped(instance, uuid);
+        })))
+    });
     // A database made from the node's template is created by the service handler itself.
     let service_create = crate::handlers::service_create_handler(&service_handlers);
     // The moves to linked hosts: their plans, their runs and their journal. A move a stopped kernel left unfinished is
@@ -732,6 +746,18 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             Arc::new(cfg.clone()),
         ))
         .chain(crate::instance_move::handlers(moves))
+        // Its approval host's GitHub page connects this node over the link: begin and disconnect from a github_link
+        // proposal the owner approved (so it runs from here too), the returns for the flow that approval made.
+        .chain(github_signer.as_ref().map(|signer| {
+            (
+                crate::github_handlers::LINK_VERB,
+                crate::github_handlers::link_handler(
+                    signer,
+                    Arc::clone(&kernel),
+                    github_link_origins(&cfg),
+                ),
+            )
+        }))
         .collect();
     // The owner approval requests: the three verbs and the approval page share one store in the state directory.
     let dashboard = cfg
@@ -758,11 +784,19 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         for (verb, handler) in crate::github_handlers::handlers(signer) {
             server = server.handle(verb, handler);
         }
-        if let Some(board) = runner_board {
-            crate::runners::spawn(&cfg, &runner_owner, signer.clone(), board)
-                .map_err(Failure::Runtime)?;
-        }
     }
+    // The runner pools run while the kernel serves: this holds them. The network ACL and the own bridge of a pool that
+    // is gone from the config go first.
+    if kernel_mode {
+        crate::runners::remove_gone_pools(&cfg);
+    }
+    let _runner_pools = match (&github_signer, runner_board) {
+        (Some(signer), Some(board)) => {
+            crate::runners::spawn(&cfg, &runner_owner, signer.clone(), board)
+                .map_err(Failure::Runtime)?
+        }
+        _ => None,
+    };
     for (verb, handler) in crate::approval_requests::handlers(
         Arc::clone(&kernel),
         clock.clone(),
@@ -1424,6 +1458,28 @@ fn peer_passkeys(cfg: &NodeConfig) -> Vec<PeerPasskeys> {
             peer
         })
         .collect()
+}
+
+/// The page origins `github_link` takes steps from: the origins whose owner passkeys this kernel trusts for approvals, which are
+/// `approval.origins` when `approval.trustOwnerKeysFrom` names a file, and each `approval.peerKeys` source's origins. None
+/// without an `approval` key: then no page connects this node over the link.
+pub fn github_link_origins(cfg: &NodeConfig) -> Vec<String> {
+    let Some(approval) = cfg.approval.as_ref() else {
+        return Vec::new();
+    };
+    let mut origins = if approval.trust_owner_keys_from.is_empty() {
+        Vec::new()
+    } else {
+        approval.origins.clone()
+    };
+    if let Some(peers) = &approval.peer_keys {
+        for source in peers.sources() {
+            origins.extend(source.origins.iter().cloned());
+        }
+    }
+    origins.sort();
+    origins.dedup();
+    origins
 }
 
 /// Whether this kernel accepts approvals relayed from another kernel's page: its config has an `approval` key that names at

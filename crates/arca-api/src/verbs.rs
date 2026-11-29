@@ -172,7 +172,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 103] = [
+static VERBS: [Verb; 104] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -1035,7 +1035,7 @@ static VERBS: [Verb; 103] = [
     },
     Verb {
         name: "instance_restart",
-        summary: "Restart a running Incus instance that Arca owns or has adopted, gracefully, once the owner has approved it as an action proposal. Inside a tenant it needs no approval, from a token whose tool allowlist names it. A stopped instance is started instead, and the answer says so. An instance that is not Arca's is refused.",
+        summary: "Restart a running Incus instance that Arca owns or has adopted, gracefully, once the owner has approved it as an action proposal. Inside a tenant it needs no approval, from a token whose tool allowlist names it. A stopped instance is started instead, and the answer says so. A restart that fails and leaves the instance stopped is followed by one plain start, and the answer says that too. An instance that is not Arca's is refused.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1060,7 +1060,7 @@ static VERBS: [Verb; 103] = [
         summary_text: summary_tenant,
         cut: no_cut,
         params: tenant_create_params,
-        result: tenant_status_result,
+        result: tenant_create_result,
         target: Target::Node,
     },
     Verb {
@@ -1455,7 +1455,7 @@ static VERBS: [Verb; 103] = [
     },
     Verb {
         name: "github_bindings",
-        summary: "The GitHub organisations connected to this node: each one's id, mode (oauth, app or push), organisation, status, runner group, label sets and registered runners, and the device flows of the last day. Never a key, a grant, a token or a runner's credential.",
+        summary: "The GitHub organisations connected to this node: each one's id, mode (oauth, app or push), organisation, status, runner group (with what it is open to: `access` all-private, every private and internal repository of the organisation; selected, the installation's repositories; unknown, a group Arca did not make; none, no repository, which the next sync opens; unchecked, the last sync failed, `syncError` says why; and `accessWords`, the same in words), label sets and registered runners, and the device flows of the last day. Never a key, a grant, a token or a runner's credential.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -1526,6 +1526,21 @@ static VERBS: [Verb; 103] = [
         cut: no_cut,
         params: github_disconnect_params,
         result: github_binding_record,
+        target: Target::Node,
+    },
+    Verb {
+        name: "github_link",
+        summary: "The steps of a GitHub App connection that a linked node's approval host relays from its GitHub page. begin and disconnect run only from a github_link proposal approved on this node: the owner's passkey, checked against the owner keys it trusts, or this node's other owner approvals. created (this node converts GitHub's code and keeps the App's key alone) and installed take only the flow that approved begin made, once, within the hour. refresh brings an installation of its App up to date from GitHub; claim, flow and bindings only read. Only for operators and a token whose tool list names it.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: true,
+        untrusted: true,
+        output_key: None,
+        summary_text: summary_github_link,
+        cut: no_cut,
+        params: github_link_params,
+        result: github_link_result,
         target: Target::Node,
     },
     Verb {
@@ -2310,6 +2325,106 @@ fn github_mint_job_result() -> Value {
     result(vec![("ok", true, boolean())])
 }
 
+fn summary_github_link(v: &Value) -> String {
+    if let Some(binding) = v["binding"].as_str() {
+        return format!("GitHub connection {binding}");
+    }
+    if let Some(bindings) = v["bindings"].as_array() {
+        return format!("{} GitHub connection(s)", bindings.len());
+    }
+    if v["actionUrl"].is_string() {
+        return format!(
+            "GitHub App flow begun: {}",
+            v["appName"].as_str().unwrap_or("?")
+        );
+    }
+    format!(
+        "GitHub connection {} for {}: {}",
+        v["id"].as_str().unwrap_or("?"),
+        v["account"].as_str().unwrap_or("?"),
+        v["status"].as_str().unwrap_or("?")
+    )
+}
+
+fn github_link_params() -> Value {
+    with_confirm(params(vec![
+        (
+            "step",
+            true,
+            json!({ "description": "begin and disconnect (from an approved proposal only), created and installed (the flow an approved begin made), refresh (an installation of an App this node holds, read again from GitHub), claim (whether one of this node's Apps holds an installation, writing nothing), flow and bindings (reads).", "enum": ["begin", "created", "installed", "refresh", "claim", "flow", "bindings", "disconnect"], "type": "string" }),
+        ),
+        (
+            "origin",
+            true,
+            json!({ "description": "The page the owner connects from, which GitHub sends the browser back to: one whose owner passkeys this node trusts for approvals. begin binds it, and the later steps name the same.", "maxLength": 300, "minLength": 1, "type": "string" }),
+        ),
+        (
+            "org",
+            false,
+            json!({ "description": "begin: the organisation's login, checked as the page's own form checks it. created and installed: the same organisation.", "maxLength": 1000, "type": "string" }),
+        ),
+        (
+            "labelSets",
+            false,
+            json!({ "description": "begin: the runners' label sets, each as the person chose it, checked as the page's own form checks them.", "items": { "items": { "maxLength": 1000, "type": "string" }, "maxItems": 100, "type": "array" }, "maxItems": 100, "type": "array" }),
+        ),
+        (
+            "purpose",
+            false,
+            json!({ "description": "begin: runners or repositories, the workspace repositories App. created and installed: the same.", "enum": ["runners", "repositories"], "type": "string" }),
+        ),
+        (
+            "plan",
+            false,
+            json!({ "description": "created, installed and flow: the id of the approved proposal whose begin made the flow.", "maxLength": 16, "minLength": 16, "pattern": "^act-[0-9a-f]{12}$", "type": "string" }),
+        ),
+        (
+            "state",
+            false,
+            json!({ "description": "created, installed and flow: the manifest flow's state, as begin answered it.", "maxLength": 100, "type": "string" }),
+        ),
+        (
+            "code",
+            false,
+            json!({ "description": "created: GitHub's one-hour code from the page's return. Never logged or shown.", "maxLength": 200, "type": "string" }),
+        ),
+        (
+            "installationId",
+            false,
+            json!({ "description": "installed, refresh and claim: the installation GitHub's return named.", "minimum": 0, "type": "integer" }),
+        ),
+        ("binding", false, github_binding_schema()),
+        ("approval", false, approval_schema()),
+    ]))
+}
+
+fn github_link_result() -> Value {
+    result(vec![
+        ("actionUrl", false, string()),
+        ("manifest", false, string()),
+        ("state", false, string()),
+        ("appName", false, string()),
+        ("installUrl", false, string()),
+        ("known", false, boolean()),
+        ("installed", false, boolean()),
+        ("purpose", false, string()),
+        ("binding", false, string()),
+        ("account", false, string()),
+        (
+            "app",
+            false,
+            result(vec![
+                ("id", false, at_least(0)),
+                ("slug", false, string()),
+                ("settingsUrl", false, string()),
+            ]),
+        ),
+        ("bindings", false, array(github_binding_record())),
+        ("id", false, string()),
+        ("status", false, string()),
+    ])
+}
+
 fn github_disconnect_params() -> Value {
     with_confirm(params(vec![("binding", true, github_binding_schema())]))
 }
@@ -2467,6 +2582,8 @@ fn github_binding_record() -> Value {
         ),
         ("why", false, string()),
         ("labelSets", true, array(array(string()))),
+        ("syncError", false, string()),
+        ("syncRetryAt", false, at_least(0)),
         (
             "runnerGroup",
             false,
@@ -2475,6 +2592,13 @@ fn github_binding_record() -> Value {
                 ("name", true, string()),
                 ("createdByArca", true, boolean()),
                 ("warning", false, string()),
+                (
+                    "access",
+                    false,
+                    one_of(&["all-private", "selected", "unknown", "none", "unchecked"]),
+                ),
+                ("accessWords", false, string()),
+                ("repositories", false, array(string())),
             ]),
         ),
         (
@@ -3198,6 +3322,7 @@ fn function_result() -> Value {
             ])),
         ),
         ("destinations", false, json!({ "type": "array" })),
+        ("stateProblem", false, state_problem_schema()),
         ("internet", true, boolean()),
         ("triggers", true, json!({ "type": "array" })),
         ("limits", true, json!({ "type": "object" })),
@@ -3535,6 +3660,12 @@ fn tenant_status_result() -> Value {
     result(tenant_status_fields())
 }
 
+fn tenant_create_result() -> Value {
+    let mut fields = tenant_status_fields();
+    fields.push(("stateProblem", false, state_problem_schema()));
+    result(fields)
+}
+
 fn tenant_list_result() -> Value {
     result(vec![("tenants", true, array(tenant_status_result()))])
 }
@@ -3835,12 +3966,13 @@ pub fn may_call(scope: Scope, v: &Verb) -> bool {
     scope >= v.min_scope
 }
 
-/// The verbs a token reaches only as an operator (or admin), or by naming the verb in its tool list. Their minimum scope is
-/// viewer, so one narrow token can be made for them (a support triage token), but a viewer or doctor token with no list
-/// never reaches them: the support feed holds every filer's words, and the ack changes what each filer is told. A list
+/// The verbs a token reaches only as an operator (or admin), or by naming the verb in its tool list. The support feed's
+/// minimum scope is viewer, so one narrow token can be made for them (a support triage token), but a viewer or doctor token
+/// with no list never reaches them: the support feed holds every filer's words, and the ack changes what each filer is
+/// told. `github_link` (doctor) is the relay token's alone: an agent's doctor token with no list is not offered it. A list
 /// that names one widens rather than narrows, so a path that lets a caller pick its own list (an OAuth refresh) checks
 /// [`may_call_listed`] with no list against what was approved.
-pub const NAMED_ONLY: [&str; 2] = ["support_reports", "support_report_ack"];
+pub const NAMED_ONLY: [&str; 3] = ["support_reports", "support_report_ack", "github_link"];
 
 /// Whether a token of `scope` with the tool list `tools` (`None`: no list) may call `v`: [`may_call`], the list, and for a
 /// [`NAMED_ONLY`] verb an operator scope or a list that names it.
@@ -3894,7 +4026,7 @@ fn not_confirmed(name: &str) -> String {
         "deploy_rollback" => "nothing was rolled back",
         "deploy_remove" => "nothing was removed",
         "function_remove" => "nothing was removed",
-        "github_disconnect" => "nothing was disconnected",
+        "github_disconnect" | "github_link" => "nothing was disconnected",
         "instance_import_undo" => "nothing was removed",
         "instance_move" => "nothing was moved",
         _ => "nothing was deleted",
@@ -4555,7 +4687,7 @@ fn plan_list_result() -> Value {
 }
 
 /// The verbs an action proposal may name. The list is closed here and checked by the handler again.
-pub(crate) const ACTION_NAMES: [&str; 35] = [
+pub(crate) const ACTION_NAMES: [&str; 36] = [
     "reach_connect",
     "reach_disconnect",
     "service_create",
@@ -4591,6 +4723,7 @@ pub(crate) const ACTION_NAMES: [&str; 35] = [
     "route_remove",
     "instance_import",
     "instance_import_undo",
+    "github_link",
 ];
 
 /// A plan or action proposal id: a delete plan's 64 hex digits, or an action proposal's `act-` and twelve.
@@ -4669,7 +4802,7 @@ pub fn kernel_filled(action: &str) -> &'static [&'static str] {
 }
 
 /// One `args` of each action, as an assistant proposes it: the fields it must name, and no field in [`KERNEL_FILLED`].
-const ACTION_EXAMPLES: [(&str, &str); 35] = [
+const ACTION_EXAMPLES: [(&str, &str); 36] = [
     ("reach_connect", r#"{"kind":"tailscale"}"#),
     ("reach_disconnect", r#"{"name":"node-ts"}"#),
     ("service_create", r#"{"name":"nats","template":"nats"}"#),
@@ -4737,6 +4870,10 @@ const ACTION_EXAMPLES: [(&str, &str); 35] = [
     (
         "instance_import_undo",
         r#"{"project":"people","name":"web-1"}"#,
+    ),
+    (
+        "github_link",
+        r#"{"step":"begin","origin":"https://page.example.com","org":"acme","purpose":"runners","labelSets":[["self-hosted","linux"]]}"#,
     ),
 ];
 
@@ -5785,6 +5922,15 @@ fn service_create_params_base() -> Value {
     })
 }
 
+/// The `stateProblem` a create answers when it could not read the live state of some instances its address or MAC check
+/// is about.
+fn state_problem_schema() -> Value {
+    json!({
+        "description": "Present when the create could not read the live state of some instances its address or MAC check is about, in the time it gives those reads: which ones, and why. The create went on and counted their records, leases and devices, so only an address or a MAC that one of their guests set by itself could be missed.",
+        "type": "string"
+    })
+}
+
 fn service_create_result() -> Value {
     let mut view = service_view_schema();
     view["properties"]["stoppedBecause"] = json!({
@@ -5792,6 +5938,7 @@ fn service_create_result() -> Value {
         "maxLength": 4096,
         "type": "string"
     });
+    view["properties"]["stateProblem"] = state_problem_schema();
     with_run(&mut view);
     view
 }
@@ -5984,8 +6131,10 @@ pub fn cut_service_logs(v: &Value) -> Option<Value> {
     if start > 0 || out.iter().zip(&lines[start..]).any(|(a, b)| a != b) {
         let mut cut = json!({ "lines": out });
         // What the answer says about where its lines came from stays with the lines that are left.
-        if let Some(note) = v.get("note") {
-            cut["note"] = note.clone();
+        for key in ["note", "source", "journalNotRead"] {
+            if let Some(said) = v.get(key) {
+                cut[key] = said.clone();
+            }
         }
         Some(cut)
     } else {
@@ -6065,9 +6214,19 @@ fn service_logs_result() -> Value {
                 "maxItems": 200,
                 "type": "array"
             },
+            "journalNotRead": {
+                "description": "Present when source is console: why the journal was not read, in plain words. For an instance marked hung after a command that did not answer, it says that a stop and a start, or a restart, clears the mark.",
+                "maxLength": 400,
+                "type": "string"
+            },
             "note": {
                 "description": "Present when the lines are not the service's journal: on a node that only looks they are the instance's console log, since the journal is read by running a command inside the instance.",
                 "maxLength": 300,
+                "type": "string"
+            },
+            "source": {
+                "description": "Where the lines came from: journal (read inside the instance) or console (the instance's console log). A node of an earlier release leaves it out.",
+                "enum": ["journal", "console"],
                 "type": "string"
             }
         },
@@ -6359,7 +6518,7 @@ fn service_update_params_base() -> Value {
                 "type": "boolean"
             },
             "timeoutSeconds": {
-                "description": "How many seconds the service's first port has to answer TCP after the start, 1 to 900. 120 when absent. For a running VM updated by digest, the VM must stay running for 10 seconds or this timeout, whichever is shorter.",
+                "description": "How many seconds the service's health check has after the start, 1 to 900. 120 when absent. For a running VM updated by digest, the VM must stay running for 10 seconds or this timeout, whichever is shorter.",
                 "maximum": 900,
                 "minimum": 1,
                 "type": "integer"
@@ -6399,7 +6558,7 @@ fn service_update_result() -> Value {
             },
             "service": { "type": "string" },
             "snapshot": {
-                "description": "The snapshot of the old version taken before the rebuild, or null when the service's project does not allow snapshots (no project Arca makes does). Absent when nothing was changed.",
+                "description": "Null after a digest update. Absent when nothing was changed.",
                 "type": ["string", "null"]
             },
             "updated": {

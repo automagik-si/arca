@@ -4,11 +4,132 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+A VM whose template declares `update.pin` can move to another image by digest with `service_update`. Arca records
+the new guest pin, restarts a running VM, and restores its previous pin if the update fails. The VM keeps its disks.
+
+## 0.49.0 (2026-11-28)
+
+- Merge PR 338: job machines name their NIC enp5s0 and set agent.nic_config, Rule 59's other two parts
+
+## 0.48.0 (2026-11-28)
+
+- Merge PR 336: job machines carry the agent drive, so their agent starts on a host whose QEMU has no 9p
+
+## 0.47.0 (2026-11-28)
+
+- style(runner): cargo fmt the firmware key tests (#332)
+- Merge PR 333: a job machine copied from a kept machine takes fresh firmware variables from the host it runs on
+
+## 0.46.0 (2026-11-28)
+
+- Merge PR 329: a runner group Arca made open to no repository is opened to all private repositories, by itself and with retries
+
+## 0.45.0 (2026-11-28)
+
+- Merge PR 327: the browser test's skip is seen and a wrong Chrome path fails; an old browser is told why it is refused
+
+## 0.44.0 (2026-11-28)
+
+- Merge PR 326: the GitHub page's own form posts pass the Origin rule in a real browser, proven by a browser test
+
+## 0.43.0 (2026-11-28)
+
+- Merge PR 324: a state-less GitHub return acts only when exactly one node holds the installation, within one hard deadline, and only GitHub's 404 means not held
+
+## 0.42.0 (2026-11-28)
+
+- Merge PR 323: GitHub's return address acts only for the owner's signed-in session, and a connection is matched by its own App
+- Merge PR 322: a late install answer reads the node's real connections, returns fall through to the node that owns them, and the docs name who may approve
+
+## 0.41.0 (2026-11-28)
+
+- Merge PR 321: GitHub is connected by one prepared link, and a linked node from the owner's own page with the owner's passkey checked on that node
+
+## 0.40.0 (2026-11-28)
+
+A service whose instance was marked hung reads its journal again once the instance is stopped. When a command inside
+an instance does not answer, Arca marks the instance and runs nothing more in it. The mark was meant to go when Arca saw
+the instance stopped, but nothing cleared it short of restarting the node, so `service_logs` kept reading the console
+log, which is empty after a restart, and answered no lines without saying why. Now `instance_stop`, `instance_start` of a
+stopped instance, `instance_restart`, a `service_update` that stops or restarts the service (the Automagik follower's
+own updates included) and a `service_reconfigure` that restarts it clear the mark. A start of a running instance stops
+nothing, so the mark stays. A mark also ages: after five minutes the next `service_logs` tries the journal once, one try
+at a time, and an answer clears the mark; `journalNotRead` says how long is left until that try, which is longer
+after a long declared command. `service_logs` also says where its lines came from, in a new
+`source` field (`journal` or `console`), and when it did not read the journal, a new `journalNotRead` field says why.
+
+An approved `instance_restart` no longer leaves the instance stopped. When Incus failed the restart's start half after a
+slow shutdown, the call ended refused and the service stayed down until someone started it. Now Arca reads the instance
+after the failure, and one that is stopped is sent one plain start, never forced. A restart Incus has not finished by
+Arca's 90-second wait is waited on for 45 seconds more first, and if it is still running Arca sends nothing and refuses
+the call with the new code `InstanceRestartUnknown` (outcome `unknown` in the journal), so it never starts an instance
+Incus is still restarting. The answer says what happened, and the
+instance action journal has a `separate_start` or `restart_unfinished` line. One instance state change may now take up
+to 280 seconds, and every relayed approval and the canvas instance cards wait 310 seconds.
+
+Repeated read-only tool calls no longer pile up. A caller that times out and asks again used to start one more handler
+beside the one it left running, so a slow read could fill the node's CPUs with reads nobody was waiting for. Now the
+same read by the same token joins the run that is still going.
+
+`service_update` checks for instance snapshots before changing the service. If any exist, it names them and leaves the
+service alone. The update takes no snapshot. Rollback rebuilds the root from the old image.
+
+`service_create`, `function_create` and `tenant_create` no longer read every instance on the node with its live state.
+Incus can take seconds to read one virtual machine's state, and the whole listing took as long as the slowest machine,
+so a create in one project could be refused `incus_unavailable` because of an unrelated machine elsewhere. A create now
+lists the instances without state, then reads the state of each running instance with a card on the service network,
+since only those can hold an address a create must not hand out. A virtual machine on a host bridge that names a `mac`
+reads the state of each running instance with a card instead. The reads run side by side and share one budget of 10
+seconds. A create never fails because one of them did not answer: it counts that instance's records, leases and
+devices, goes on, and names it in a new `stateProblem` field of its answer. Stopped instances and instances off the
+service network are never waited for.
+
+- Merge PR 316: a runner job machine gets Arca's own network card and rules, on the pool's own bridge
+- Merge PR 318: hung-mark follow-ups (per-instance clears, the real wait in the answer, a probe that dies ends) and the v0.39.0 template entry that turns the release-list test green
+- Merge PR 313: a hung mark clears on a stop or restart, ages out after five minutes, and service_logs says where its lines came from
+- Merge PR 317: a restart whose outcome is not known says unknown, and no wait error lets a start join it
+- Merge PR 311: a restart that leaves the instance stopped is followed by one start, and a restart still running is waited on, never started into
+- Merge PR 315: runner proof follow-ups (leak check reads everything collected, live-pool guard, measured-on-btrfs wording, budget example)
+- Merge PR 312: the per-job runner hand-over is proven on a real machine
+- Merge PR 305: identical read-only calls in flight are joined
+- Merge PR 304: a create never depends on every instance's state
+- Merge PR 294: refuse service_update over instance snapshots
+- Merge origin/dev (v0.39.0 release) into dev
+- Merge PR 301: bound workspace server lane checks
+
+## 0.39.0 (2026-11-26)
+
 Owners can change a VM's named `createSettings` in place by approving a `service_update` card. The card and
 service update journal show each changed value. Arca writes the guest settings file and restarts a running VM.
 
-A VM whose template declares `update.pin` can move to another image by digest with `service_update`. Arca records
-the new guest pin, restarts a running VM, and restores its previous pin if the update fails. The VM keeps its disks.
+GitHub runner pool slots start each job with clean Docker, tool and dependency caches. `jit` also checks that
+the old work, socket and home layer are gone before it requests a runner. In `registration-token` mode the
+completed hook waits while the controller clears `_work` as root, empties the caches, restores the slot network's
+routes and firewall rules, and replaces the Docker daemon. The persistent runner keeps its registration, and
+changes to its files can still affect its later jobs. Set `keepBetweenJobs: true` at create to reuse caches within
+their shares in either mode.
+
+Arca can now run a formula's command inside its service's container: a `system` container or an OCI container of the
+node's own service project. It is started as the formula names it, as root and with no environment added, under the
+image's `/usr/bin/timeout`, and waited on until its `seconds` and 5 more. The last 64 KiB of each output is kept, a
+longer output is no error, and what is kept is masked as `service_logs` masks a log. When the kept tail starts inside a
+secret or a key, it can still show part of it; issue #292 closes that, and it must land before any verb runs a formula
+command. A command whose end Incus does not show, by the deadline or because its answer was lost, marks the instance
+hung until Arca sees it stopped. No verb runs a formula yet, so nothing changes on a node by this release alone. See
+OPERATING.md.
+
+New `automagik-workspace` VMs install Automagik 3.160.2 by verified digest, then follow the stable server lane.
+The keeper checks each newer digest against its fixed release record and verifies its build provenance before
+pulling it. If the new server or gate fails its health check, the keeper restores the previous image. Both moves
+reuse the existing `/data` mounts and appear in `service_logs`.
+
+- Merge PR 298: Automagik workspace follows Automagik's server lane, install pinned to 3.160.2
+- Merge PR 269: formula command for app updates
+- Merge PR 283 fix 3: clear workspace and network residue between jobs
+- Merge PR 283: runner pool slots start each job clean
+- Merge PR 284: runner slots get cpuset and the limits the job sees, memory ceiling setting, registration-token mode
+- Merge PR 282: change a VM service's create settings in place
+- Merge PR 274: service_update health port asked, not assumed
 
 ## 0.38.0 (2026-11-19)
 
@@ -17,9 +138,7 @@ name, without stopping or starting it; restore the parts it names on a stopped i
 is a path of the host is listed as not snapshotted. If one part fails, the parts already taken are removed and the
 answer names the failing part. The node's service project may now hold snapshots: its owner's entry gains a
 `snapshots` step that sets `restricted.snapshots` to `allow`, written with no card the first time such a snapshot
-needs it. No verb uses this yet, so nothing changes on a node by this release alone. Once a node's project holds
-snapshots, `service_update` takes its own pre-update snapshot there and restores it on a rollback, and each update
-keeps one snapshot until a later release removes old ones.
+needs it. No verb uses this yet, so nothing changes on a node by this release alone.
 
 A `system` container template's `appUpdate` may name several `components` of one instance, in the order they are
 updated, each with its own `update`, `health` and `version` under the same rules as the single form, and either form
@@ -32,10 +151,24 @@ The approval page now shows pending owner approval requests from linked kernels,
 relays passkey approvals and declines. The linked kernel decides the request, and only the requesting token can read
 the approval string there. See OPERATING.md for the relay token's tool list.
 
+Container templates can declare a TCP port or an HTTP path and port in `health`. All eight shipped templates that
+serve on a port now declare `health`. New services made from those templates carry `health` in their records at
+create. Existing services gain it at their next successful `service_update` using the updated template. A direct
+check keeps a permanent TCP ACL rule from the node's bridge address to the service's health port while the record
+carries that check.
+`service_update` now names the check it ran. An image that starts but never serves on its named port is rolled back.
+Older releases refuse templates that carry `health`. Once a service record carries `health`, downgrading past
+this release is unsupported. Older releases silently skip those records, so the services disappear from list
+and status.
+
 - Merge PR 271: a linked kernel's owner approval requests reach the owner's page
 - Merge PR 268: an appUpdate formula of several ordered components
 - Merge PR 267: app update design addendum for #266 and #265
 - Merge PR 264: service snapshots of an instance with its data volumes, restore and removal
+
+GitHub Actions runner pool slots have dedicated CPUs and report their class's CPU count and memory limit to jobs
+that run directly on the runner. Set `memory` to `ceiling` to admit slots without reserving each one's full memory
+up front. Each slot keeps its own limit, and the pool's running slots share the memory left after `reserveMemory`.
 
 ## 0.37.0 (2026-11-18)
 

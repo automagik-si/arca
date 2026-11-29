@@ -204,7 +204,6 @@ fn one_card_moves_the_image_and_the_template_from_no_entrypoint_to_a_shell_one_w
         [
             "begin",
             "stop",
-            "snapshot",
             "rebuild",
             "apply",
             "empty /run",
@@ -242,16 +241,11 @@ fn a_failed_health_check_puts_back_the_old_root_and_no_entrypoint_exactly() {
             "{message}"
         );
 
-        // The old root: from the snapshot where the project allows one, else rebuilt from the old digest.
-        if snapshots {
-            assert_eq!(rig.fake.rebuilds(PROJECT, "app"), vec!["registry"]);
-            assert_eq!(rig.fake.restores(PROJECT, "app").len(), 1);
-        } else {
-            assert_eq!(
-                rig.fake.rebuilds(PROJECT, "app"),
-                vec!["registry", "registry"]
-            );
-        }
+        assert_eq!(
+            rig.fake.rebuilds(PROJECT, "app"),
+            vec!["registry", "registry"]
+        );
+        assert!(rig.fake.restores(PROJECT, "app").is_empty());
         // The old record, exactly: no entrypoint, the old environment, the old digest.
         let record = rig.service_config("app");
         assert_eq!(record.entrypoint, None);
@@ -259,7 +253,7 @@ fn a_failed_health_check_puts_back_the_old_root_and_no_entrypoint_exactly() {
         assert_eq!(record.ports, before.ports);
         assert_eq!(alias_of_record(&rig), old_alias);
         // And the old config on the instance: the template's entrypoint and its new value are gone, so the image's own
-        // command runs again. The fake keeps config across a restore, so this is the record put back, not the snapshot.
+        // command runs again.
         let after = config(&rig);
         assert!(after.get("oci.entrypoint").is_none(), "{after}");
         assert!(after.get(service::ENTRYPOINT_KEY).is_none(), "{after}");
@@ -472,7 +466,6 @@ fn without_the_flag_an_update_keeps_the_record_and_answers_as_before() {
         [
             "begin",
             "stop",
-            "snapshot",
             "rebuild",
             "empty /run",
             "start",
@@ -481,26 +474,6 @@ fn without_the_flag_an_update_keeps_the_record_and_answers_as_before() {
             "end"
         ]
     );
-}
-
-/// The node's handlers again, with `clock` and `probe` of the test's own.
-fn handlers_with(
-    rig: &mut Rig,
-    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
-    probe: arca::handlers::UpdateProbe,
-) {
-    rig.handlers = service_handlers_updating(
-        rig.kernel.clone(),
-        clock,
-        rig.cfg.clone(),
-        None,
-        UpdateOptions {
-            probe,
-            pace: Duration::from_millis(10),
-        },
-    )
-    .into_iter()
-    .collect();
 }
 
 /// The template of a service reached at its address on `droidd`, one of `ports`: no lan proxy.
@@ -530,7 +503,7 @@ fn the_health_check_looks_at_the_port_the_template_moves_the_service_to_never_th
     handlers_with(
         &mut rig,
         Arc::new(|| NOW),
-        Arc::new(move |_, port, _| {
+        Arc::new(move |_, port, _, _, _| {
             log.lock().unwrap().push(port);
             port == 9090
         }),
@@ -538,13 +511,23 @@ fn the_health_check_looks_at_the_port_the_template_moves_the_service_to_never_th
     let mut moved = direct([9090, 8080], 8080);
     moved["entrypoint"] = json!(["/bin/sh", "-ec", SHELL_SCRIPT]);
     rig.template("app", moved);
-    let proposed = propose_update(&rig, with_template()).expect("proposed");
+    let proposed = propose_update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "withTemplate": true }),
+    )
+    .expect("proposed");
     assert!(
         proposed["args"]["changes"].get("ports").is_some(),
         "{proposed}"
     );
     let done = approve(&rig, &key, &proposed).expect("the new version runs");
     assert_eq!(done["updated"], true, "{done}");
+    assert!(
+        done["message"]
+            .as_str()
+            .unwrap()
+            .contains("kept running for 10 s")
+    );
     assert!(probed.lock().unwrap().is_empty(), "{:?}", probed.lock());
     assert_eq!(rig.service_config("app").ports, vec![9090, 8080]);
 
@@ -563,7 +546,7 @@ fn the_health_check_looks_at_the_port_the_template_moves_the_service_to_never_th
     handlers_with(
         &mut rig,
         Arc::new(|| NOW),
-        Arc::new(move |address, port, forwarded| {
+        Arc::new(move |address, port, forwarded, _, _| {
             log.lock()
                 .unwrap()
                 .push((address.to_string(), port, forwarded));
@@ -634,7 +617,7 @@ fn a_secret_set_while_the_update_runs_leaves_the_template_unwritten_and_the_roll
             NOW
         })
     };
-    handlers_with(&mut rig, clock, Arc::new(|_, _, _| true));
+    handlers_with(&mut rig, clock, Arc::new(|_, _, _, _, _| true));
     assert!(
         setter
             .set(Arc::clone(&rig.handlers["service_secret_set"]))
@@ -838,14 +821,11 @@ fn a_rollback_of_an_older_service_leaves_the_old_roots_run_on_its_disk() {
         let (code, message) = refusal_words(approve(&rig, &key, &proposed));
         assert_eq!(code, "rolled_back", "{message}");
         assert!(message.contains("health check"), "{message}");
-        if snapshots {
-            assert_eq!(rig.fake.restores(PROJECT, "app").len(), 1);
-        } else {
-            assert_eq!(
-                rig.fake.rebuilds(PROJECT, "app"),
-                vec!["registry", "registry"]
-            );
-        }
+        assert_eq!(
+            rig.fake.rebuilds(PROJECT, "app"),
+            vec!["registry", "registry"]
+        );
+        assert!(rig.fake.restores(PROJECT, "app").is_empty());
 
         // The old record and config: no memory /run, and its root keeps what the image ships in /run.
         assert!(!rig.service_config("app").run_tmpfs);
@@ -861,7 +841,7 @@ fn a_rollback_of_an_older_service_leaves_the_old_roots_run_on_its_disk() {
         let steps: Vec<String> = journal(&rig).into_iter().map(|(step, _)| step).collect();
         let back = steps
             .iter()
-            .position(|step| step == "restore" || step == "rebuild back")
+            .position(|step| step == "rebuild back")
             .unwrap_or_else(|| panic!("the old root in {steps:?}"));
         let emptied: Vec<usize> = steps
             .iter()

@@ -153,6 +153,8 @@ struct PageState {
     setup_command: String,
     /// The GitHub signer, when the page serves `/approve/github` (see `crate::github_page`).
     github: Option<crate::github_signer::Signer>,
+    /// The linked nodes the GitHub page connects (`approval.linkedHosts`), and the flows it began on them.
+    github_links: Arc<crate::github_page::Links>,
     reach: Option<ReachReads>,
     reach_cache: Arc<Mutex<Option<ReachSnapshot>>>,
 }
@@ -367,6 +369,7 @@ impl Page {
                 gate: None,
                 setup_command: SETUP_COMMAND.to_string(),
                 github: None,
+                github_links: Arc::new(crate::github_page::Links::none()),
                 reach: None,
                 reach_cache: Arc::new(Mutex::new(None)),
             },
@@ -408,6 +411,10 @@ impl Page {
 
     /// The linked kernels whose waiting cards the page lists and to which it relays passkey answers and declines.
     pub fn with_linked_hosts(mut self, hosts: Vec<LinkedHost>) -> Self {
+        self.state.github_links = Arc::new(
+            crate::github_page::Links::over(hosts.clone())
+                .kept_in(self.state.state_dir.join(GITHUB_LINKED_INDEX)),
+        );
         self.state.linked = Arc::new(hosts);
         self
     }
@@ -518,8 +525,13 @@ impl Page {
                 (gh::APP_PATH, post(github_app)),
                 (gh::PUSH_PATH, post(github_push)),
                 (gh::DISCONNECT_PATH, post(github_disconnect)),
+                (gh::PREPARE_PATH, post(github_prepare)),
+                (gh::CONNECTIONS_PATH, post(github_connections)),
                 (gh::CREATED_PATH, get(github_created)),
-                (gh::INSTALLED_PATH, get(github_installed)),
+                (
+                    gh::INSTALLED_PATH,
+                    get(github_installed).post(canvas_sign_in),
+                ),
             ] {
                 router = both(router, path, route);
             }
@@ -580,36 +592,90 @@ fn page_closed(why: String) -> Response {
         .into_response()
 }
 
+/// The GitHub page's forms that a browser posts itself, as a navigation, rather than the page's script by `fetch`.
+const NAVIGATION_FORMS: [&str; 5] = [
+    crate::github_page::APP_PATH,
+    crate::github_page::PUSH_PATH,
+    crate::github_page::DEVICE_PATH,
+    crate::github_page::DISCONNECT_PATH,
+    crate::github_page::CONNECTIONS_PATH,
+];
+
 /// The page's Origin rule, before any body is read: a POST needs the exact configured Origin; a GET needs none or the exact
 /// one. The canvas chat POST also accepts a browser's `Sec-Fetch-Site: same-origin` when no Origin is sent. A present but
 /// non-text Origin is never treated as missing, and a foreign Origin is always 403.
+///
+/// One more POST passes, on the GitHub page's own forms ([`NAVIGATION_FORMS`]) only: `Origin: null` together with
+/// `Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document` (issue 325). Every page here
+/// sends `Referrer-Policy: no-referrer`, and under it a browser sends `Origin: null` on a form post even to its own origin,
+/// so the page's own forms were refused. The browser sets the Fetch Metadata headers and no page script can: a page of
+/// another origin, of the same site on another port, a sandboxed frame and a `data:` or `file:` page (an opaque origin)
+/// are `same-site` or `cross-site`, and a redirect through another origin makes the post `cross-site`. A form in a frame
+/// that posts into its own frame is an `iframe`, not a `document`; one that posts to the top window is a `document`, but
+/// its frame is `same-site` or `cross-site` all the same, and no page here can frame or be framed. A browser that sends no
+/// Fetch Metadata is still refused, and told that it is too old for the page. The session cookie stays `SameSite=Strict`,
+/// and a linked node's form still carries the owner's passkey approval, which that node checks.
+///
+/// The exception trusts every document of this origin: a form injected into one of its pages would pass, as it would
+/// under `Referrer-Policy: same-origin`. No page here writes HTML it did not make (no HTML sink, and every value the
+/// GitHub page shows is escaped), and the CSP lets no frame in.
 async fn origin_rule(
     State(state): State<Arc<PageState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let origin = request
-        .headers()
-        .get(header::ORIGIN)
-        .map(|value| value.to_str().ok());
+    let headers = request.headers();
+    let origin = headers.get(header::ORIGIN).map(|value| value.to_str().ok());
     let origin_present = origin.is_some();
     let origin_valid = origin.is_some_and(|value| value.is_some_and(|value| value == state.origin));
-    let same_origin_fetch = request
-        .headers()
-        .get("sec-fetch-site")
-        .and_then(|value| value.to_str().ok())
-        == Some("same-origin");
+    let fetch = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let same_origin_fetch = fetch("sec-fetch-site") == Some("same-origin");
     let path = request.uri().path();
-    let chat = path.strip_suffix('/').unwrap_or(path) == canvas::CHAT_PATH;
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let chat = path == canvas::CHAT_PATH;
+    let page_form = state.github.is_some()
+        && NAVIGATION_FORMS.contains(&path)
+        && origin == Some(Some("null"))
+        && same_origin_fetch
+        && fetch("sec-fetch-mode") == Some("navigate")
+        && fetch("sec-fetch-dest") == Some("document");
     let allowed = if request.method() == Method::POST {
-        origin_valid || (chat && !origin_present && same_origin_fetch)
+        origin_valid || (chat && !origin_present && same_origin_fetch) || page_form
     } else {
         origin_valid || !origin_present
     };
     if !allowed {
-        return StatusCode::FORBIDDEN.into_response();
+        let fetch_metadata = ["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"]
+            .iter()
+            .any(|name| headers.contains_key(*name));
+        return not_from_this_page(fetch_metadata);
     }
     next.run(request).await
+}
+
+/// The Origin rule's refusal: what the person does next, and nothing of the rule. A request that carries no Fetch Metadata
+/// header (`fetch_metadata` false) comes from a browser too old for the page's forms, or from no browser: pressing the
+/// button again would end here again, so the page says to use a current browser.
+fn not_from_this_page(fetch_metadata: bool) -> Response {
+    let words = if fetch_metadata {
+        "This request did not come from this page. Open the page again and press the button there."
+    } else {
+        "This browser is too old for this page. Open the page again in a current browser and press the button there."
+    };
+    let mut response = (
+        StatusCode::FORBIDDEN,
+        format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Arca</title></head>\
+             <body><p>{words}</p></body></html>"
+        ),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    response
 }
 
 /// Headers on every `/approve` response, including the existing approval page, refusals and the proxied canvas. No response,
@@ -663,16 +729,34 @@ fn github_caller(credential: &str) -> String {
     format!("page:{}", credential.chars().take(24).collect::<String>())
 }
 
+/// The file in the state directory where the GitHub page keeps which linked node holds which App and installation. No
+/// secret is in it.
+const GITHUB_LINKED_INDEX: &str = "github-linked-apps.json";
+
 fn github_ctx<'a>(
     state: &'a PageState,
     signer: &'a crate::github_signer::Signer,
     caller: &'a str,
+    here: &'a str,
+    credentials: &'a [String],
 ) -> crate::github_page::Ctx<'a> {
     crate::github_page::Ctx {
         signer,
         origin: &state.origin,
         caller,
+        here,
+        links: &state.github_links,
+        credentials,
     }
+}
+
+/// This node's own name on the GitHub page: the host its approval statements name.
+fn github_here(state: &PageState) -> String {
+    state
+        .kernel
+        .lock()
+        .map(|kernel| kernel.host().to_string())
+        .unwrap_or_default()
 }
 
 async fn github_view(
@@ -685,20 +769,28 @@ async fn github_view(
     };
     let now = (state.clock)();
     let Some(credential) = state.canvas.session(&headers, now) else {
-        let ids = trusted_credential_ids(&state);
-        return canvas_html(
-            render_credentials(canvas::SIGN_IN_PAGE, &ids)
-                .replace("<title>Automagik Arca canvas</title>", "<title>Arca: GitHub runners</title>")
-                .replace("<h1>Arca canvas</h1>", "<h1>GitHub runners</h1>")
-                .replace(
-                    "<p>Sign in with the passkey you use for Arca. It views the canvas; it approves nothing.</p>",
-                    "<p>Sign in with the passkey you use for Arca to connect GitHub runners and see their connections.</p>",
-                ),
-        );
+        return github_sign_in(&state);
     };
     let caller = github_caller(&credential);
     let query = crate::github_page::parse_form(uri.query().unwrap_or(""));
-    crate::github_page::view(&github_ctx(&state, signer, &caller), &query)
+    let here = github_here(&state);
+    let ids = trusted_credential_ids(&state);
+    crate::github_page::view(&github_ctx(&state, signer, &caller, &here, &ids), &query).await
+}
+
+/// The GitHub page's passkey sign-in. Its script signs in at the address it is on and loads it again, so a return from
+/// GitHub that needs the session goes on after it.
+fn github_sign_in(state: &PageState) -> Response {
+    let ids = trusted_credential_ids(state);
+    canvas_html(
+        render_credentials(canvas::SIGN_IN_PAGE, &ids)
+            .replace("<title>Automagik Arca canvas</title>", "<title>Arca: GitHub runners</title>")
+            .replace("<h1>Arca canvas</h1>", "<h1>GitHub runners</h1>")
+            .replace(
+                "<p>Sign in with the passkey you use for Arca. It views the canvas; it approves nothing.</p>",
+                "<p>Sign in with the passkey you use for Arca to connect GitHub runners and see their connections.</p>",
+            ),
+    )
 }
 
 /// The signed-in caller and the form of a GitHub page POST; `None` when no passkey session came with it.
@@ -734,7 +826,10 @@ async fn github_device(
     };
     match github_form(&state, &headers, &body) {
         Some((caller, form)) => {
-            crate::github_page::device(&github_ctx(&state, signer, &caller), &form).await
+            let here = github_here(&state);
+            let ids = trusted_credential_ids(&state);
+            crate::github_page::device(&github_ctx(&state, signer, &caller, &here, &ids), &form)
+                .await
         }
         None => github_signed_out(),
     }
@@ -750,7 +845,10 @@ async fn github_app(
     };
     match github_form(&state, &headers, &body) {
         Some((caller, form)) => {
-            crate::github_page::app_start(&github_ctx(&state, signer, &caller), &form)
+            let here = github_here(&state);
+            let ids = trusted_credential_ids(&state);
+            crate::github_page::app_start(&github_ctx(&state, signer, &caller, &here, &ids), &form)
+                .await
         }
         None => github_signed_out(),
     }
@@ -766,7 +864,9 @@ async fn github_push(
     };
     match github_form(&state, &headers, &body) {
         Some((caller, form)) => {
-            crate::github_page::push(&github_ctx(&state, signer, &caller), &form)
+            let here = github_here(&state);
+            let ids = trusted_credential_ids(&state);
+            crate::github_page::push(&github_ctx(&state, signer, &caller, &here, &ids), &form)
         }
         None => github_signed_out(),
     }
@@ -782,7 +882,51 @@ async fn github_disconnect(
     };
     match github_form(&state, &headers, &body) {
         Some((caller, form)) => {
-            crate::github_page::disconnect(&github_ctx(&state, signer, &caller), &form).await
+            let here = github_here(&state);
+            let ids = trusted_credential_ids(&state);
+            crate::github_page::disconnect(&github_ctx(&state, signer, &caller, &here, &ids), &form)
+                .await
+        }
+        None => github_signed_out(),
+    }
+}
+
+async fn github_prepare(
+    State(state): State<Arc<PageState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(signer) = &state.github else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match github_form(&state, &headers, &body) {
+        Some((caller, form)) => {
+            let here = github_here(&state);
+            let ids = trusted_credential_ids(&state);
+            crate::github_page::prepare(&github_ctx(&state, signer, &caller, &here, &ids), &form)
+                .await
+        }
+        None => github_signed_out(),
+    }
+}
+
+async fn github_connections(
+    State(state): State<Arc<PageState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(signer) = &state.github else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match github_form(&state, &headers, &body) {
+        Some((caller, form)) => {
+            let here = github_here(&state);
+            let ids = trusted_credential_ids(&state);
+            crate::github_page::connections(
+                &github_ctx(&state, signer, &caller, &here, &ids),
+                &form,
+            )
+            .await
         }
         None => github_signed_out(),
     }
@@ -793,15 +937,34 @@ async fn github_created(State(state): State<Arc<PageState>>, uri: axum::http::Ur
         return StatusCode::NOT_FOUND.into_response();
     };
     let query = crate::github_page::parse_form(uri.query().unwrap_or(""));
-    crate::github_page::created(&github_ctx(&state, signer, "github"), &query).await
+    let here = github_here(&state);
+    let ids = trusted_credential_ids(&state);
+    crate::github_page::created(&github_ctx(&state, signer, "github", &here, &ids), &query).await
 }
 
-async fn github_installed(State(state): State<Arc<PageState>>, uri: axum::http::Uri) -> Response {
+/// GitHub's return after Install. A return of a live flow this page began acts on its own; any other (a change of
+/// repositories, an install finished after the hour, or anyone at all) acts only for the owner's signed-in session, and
+/// without one the GitHub page's sign-in comes first and the return goes on after it.
+async fn github_installed(
+    State(state): State<Arc<PageState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
     let Some(signer) = &state.github else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let query = crate::github_page::parse_form(uri.query().unwrap_or(""));
-    crate::github_page::installed(&github_ctx(&state, signer, "github"), &query).await
+    let here = github_here(&state);
+    let ids = trusted_credential_ids(&state);
+    let credential = state.canvas.session(&headers, (state.clock)());
+    let caller = credential
+        .as_deref()
+        .map_or_else(|| "github".to_string(), github_caller);
+    let ctx = github_ctx(&state, signer, &caller, &here, &ids);
+    if credential.is_none() && !crate::github_page::live_return(&ctx, &query) {
+        return github_sign_in(&state);
+    }
+    crate::github_page::installed(&ctx, &query, credential.is_some()).await
 }
 
 async fn canvas_page(State(state): State<Arc<PageState>>, headers: HeaderMap) -> Response {

@@ -345,22 +345,30 @@ pub struct Follower {
     /// The last thing said on the log about a look that could not be made, so it is said once.
     said: Mutex<Option<String>>,
     paused: AtomicBool,
-    /// How long a moved service's first port has to answer; the update's own default when absent.
+    /// How long the updated service has to pass its health check. Absent uses the update's default.
     health_seconds: Option<u64>,
     /// The digests whose version is known without asking anyone: the images the shipped template pinned.
     pins: Vec<(String, String)>,
 }
 
 impl Follower {
+    /// The exec handle whose hung marks the follower's updates clear.
+    pub fn exec(&self) -> Arc<crate::service_exec::ServiceExec> {
+        self.handler.exec.clone()
+    }
+
     pub fn new(
         kernel: Arc<Mutex<Kernel>>,
         clock: Clock,
         cfg: Arc<NodeConfig>,
         update: service_update::UpdateOptions,
         edges: FollowEdges,
+        handlers: &crate::handlers::ServiceHandlers,
     ) -> Follower {
         let writes = write_gate(&kernel);
-        let exec = Arc::new(crate::service_exec::ServiceExec::new(cfg.clone()));
+        // The exec handle of the node's own service handlers, and no other: an update that stops a service clears the
+        // hung mark `service_logs` obeys (Rule 82).
+        let exec = crate::handlers::service_exec(handlers);
         Follower {
             handler: ServiceHandler {
                 verb: "service_update",
@@ -391,7 +399,7 @@ impl Follower {
         self
     }
 
-    /// How many seconds a moved service's first port has to answer (`service_update`'s `timeoutSeconds`).
+    /// How many seconds the updated service has to pass its health check (`service_update`'s `timeoutSeconds`).
     pub fn with_health_seconds(mut self, seconds: u64) -> Follower {
         self.health_seconds = Some(seconds);
         self

@@ -13,7 +13,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -31,6 +31,10 @@ const APPROVAL_MARGIN: Duration = Duration::from_secs(30);
 /// not be reached" while it goes on. An action with its own longer wait gets that too ([`approval_wait`]).
 pub const APPROVAL_TIMEOUT: Duration =
     Duration::from_secs(arca_incus::CALL_BUDGET.as_secs() + APPROVAL_MARGIN.as_secs());
+/// The longest a relayed `github_link` step may take: four of GitHub's own request limits, so a slow GitHub answers through
+/// the relay rather than as "could not be reached" while the node goes on.
+pub const LINK_TIMEOUT: Duration =
+    Duration::from_secs(crate::github_api::REQUEST_BUDGET.as_secs() * 4);
 /// The longest a listing or a status read may take. The canvas polls the list, so a linked kernel that hangs must not hold
 /// the page's own list.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -218,6 +222,9 @@ pub fn timeout_for(verb: &str) -> Duration {
     match verb {
         "plan_list" | "arca_status" | "owner_approval_list" => LIST_TIMEOUT,
         "action_approve" | "approval_submit" => APPROVAL_TIMEOUT,
+        // GitHub's returns: the node converts GitHub's code, or reads the installation and puts its runner group in
+        // place, several GitHub requests of their own limit each, before it answers.
+        "github_link" => LINK_TIMEOUT,
         _ => TIMEOUT,
     }
 }
@@ -264,13 +271,15 @@ fn read_token(host: &LinkedHost) -> Result<String, RelayError> {
     Ok(token.to_string())
 }
 
-/// One POST of `body` to the linked kernel's `/mcp`. The reply is read to its end, up to [`REPLY_MAX`].
+/// One POST of `body` to the linked kernel's `/mcp`. The reply is read to its end, up to [`REPLY_MAX`], all within
+/// `timeout`: one deadline for the whole reply, so a node that sends a byte at a time is cut off at it.
 fn post(
     host: &LinkedHost,
     token: &str,
     body: &Value,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), RelayError> {
+    let deadline = Instant::now() + timeout;
     let mut stream = UnixStream::connect(&host.socket).map_err(|_| RelayError::Unreachable)?;
     stream
         .set_read_timeout(Some(timeout))
@@ -285,10 +294,23 @@ fn post(
         .write_all(request.as_bytes())
         .map_err(|_| RelayError::Unreachable)?;
     let mut reply = Vec::new();
-    stream
-        .take(REPLY_MAX)
-        .read_to_end(&mut reply)
-        .map_err(|_| RelayError::Unreachable)?;
+    let mut chunk = [0u8; 8192];
+    while (reply.len() as u64) < REPLY_MAX {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(RelayError::Unreachable)?;
+        stream
+            .set_read_timeout(Some(left))
+            .map_err(|_| RelayError::Unreachable)?;
+        let room = (REPLY_MAX - reply.len() as u64).min(chunk.len() as u64) as usize;
+        match stream.read(&mut chunk[..room]) {
+            Ok(0) => break,
+            Ok(read) => reply.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(RelayError::Unreachable),
+        }
+    }
     let end = reply
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -368,7 +390,7 @@ mod tests {
         // Incus step, 300 s for the new version and 30 s for the old one after a rollback.
         let card = approval_wait("service_update", &json!({ "timeoutSeconds": 300 }));
         assert_eq!(card, APPROVAL_TIMEOUT + step + Duration::from_secs(330));
-        assert_eq!(card, Duration::from_secs(180 + 600 + 330));
+        assert_eq!(card, Duration::from_secs(310 + 600 + 330));
         // Without timeoutSeconds the update checks for its default 120 s.
         assert_eq!(
             approval_wait("service_update", &json!({})),
