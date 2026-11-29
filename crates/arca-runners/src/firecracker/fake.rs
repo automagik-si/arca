@@ -48,6 +48,9 @@ struct World {
     fail_boots: u32,
     fail_ends: u32,
     fail_lists: u32,
+    fail_net_downs: u32,
+    /// The pools whose rules a net-up made and no net-down has deleted: the real helper's net marks.
+    nets: std::collections::BTreeSet<String>,
     not_ready: u32,
     exit_code: i64,
     jails: BTreeMap<String, Arc<FakeVm>>,
@@ -148,6 +151,11 @@ impl FakeHelper {
     /// The next `count` lists fail, as a jail folder or mark the helper cannot read makes them.
     pub fn fail_lists(&self, count: u32) {
         lock(&self.world).fail_lists = count;
+    }
+
+    /// The next `count` net-downs fail, and the pool's rules stay.
+    pub fn fail_net_downs(&self, count: u32) {
+        lock(&self.world).fail_net_downs = count;
     }
 
     /// A new agent answers "not ready" to this many `hello`s first.
@@ -510,7 +518,19 @@ impl Helper for FakeHelper {
         lock(&self.world).commands.push(command.clone());
         let refused = |why: String| LaunchError(format!("the fake helper: {why}"));
         match command {
-            Command::NetUp { .. } | Command::NetDown { .. } => Ok(String::new()),
+            Command::NetUp { pool, .. } => {
+                lock(&self.world).nets.insert(pool.clone());
+                Ok(String::new())
+            }
+            Command::NetDown { pool } => {
+                let mut world = lock(&self.world);
+                if world.fail_net_downs > 0 {
+                    world.fail_net_downs -= 1;
+                    return Err(refused("the pool's table could not be deleted".to_string()));
+                }
+                world.nets.remove(pool);
+                Ok(String::new())
+            }
             Command::Key { pool, .. } => {
                 let key = fake_key(command);
                 let present = self
@@ -606,10 +626,12 @@ impl Helper for FakeHelper {
                 Ok(json!(self.pool_jails(pool)).to_string())
             }
             Command::Pools => {
-                let pools: std::collections::BTreeSet<String> = lock(&self.world)
+                let world = lock(&self.world);
+                let pools: std::collections::BTreeSet<String> = world
                     .jails
                     .values()
                     .map(|vm| vm.pool.clone())
+                    .chain(world.nets.iter().cloned())
                     .collect();
                 Ok(json!(pools).to_string())
             }

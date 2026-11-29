@@ -1153,3 +1153,33 @@ fn a_jail_list_that_fails_deletes_no_pools_rules() {
         "the jail the failed list hid is left as it is"
     );
 }
+
+#[test]
+fn a_removed_pools_rules_that_failed_to_go_are_tried_again_once_its_last_jail_is_gone() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    // The run before had pool "old" up, with one job machine.
+    helper
+        .run(&Command::NetUp {
+            pool: "old".to_string(),
+            subnet: Subnet::parse("10.217.0.0/24").expect("subnet"),
+        })
+        .expect("its rules");
+    leftover(&helper, "old", "old-0-00000a06", 0);
+    helper.fail_net_downs(1);
+    let error = end_leftovers(&helper, &[POOL.to_string()]).expect_err("the net-down failed");
+    assert!(error.0.contains("pool old's network rules"), "{error}");
+    assert!(helper.jails().is_empty(), "its last jail is ended");
+    // The next start still finds the pool, with no jail left to name it, and deletes its rules.
+    let gone = end_leftovers(&helper, &[POOL.to_string()]).expect("the retry works");
+    assert_eq!(gone, vec!["old".to_string()]);
+    assert_eq!(
+        net_downs(&helper),
+        vec!["old".to_string(), "old".to_string()]
+    );
+    assert_eq!(
+        end_leftovers(&helper, &[POOL.to_string()]).expect("nothing left"),
+        Vec::<String>::new(),
+        "a pool whose rules went is not named again"
+    );
+}
