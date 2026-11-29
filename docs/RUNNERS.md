@@ -506,28 +506,29 @@ IPv4 forwarding, which `net-up` turned on for the whole host. Delete them by han
 **Measured** (`crates/arca-runners/tests/real_firecracker.rs`, ignored, run by hand as root with
 `ARCA_REAL_FC_PROOF=1`): in a lab virtual machine of its own (nested KVM, 6 vCPUs, 16 GiB, its disks capped at 150 MB/s
 read and 80 MB/s write, XFS with reflinks), Firecracker v1.18.0, kernel 6.18.65, the runner image's toolset as a 72 GiB
-root file (55 GiB used), a class of 2 vCPUs and 4 GiB, on 2026-11-29. The class's snapshot took 65 s once (boot to
+root file (55 GiB used), a class of 2 vCPUs and 4 GiB, on 2026-11-29, at the review's second round of fixes. The class's snapshot took 68 s once (boot to
 Docker active, pause, a 4 GiB memory file). Ten restores, one at a time, each with a made-up runner configuration of
 GitHub's shape, which the real `Runner.Listener` refuses at its key check:
 
 | Step | Median | Range |
 | --- | --- | --- |
-| Restore call (the helper's jail with a reflinked root and the tap, the jailer, the snapshot load and resume) | 0.51 s | 0.37 to 0.65 s |
-| Restore to a ready agent (the uniqueness steps included) | 0.36 s | 0.28 to 0.52 s |
-| Ready to the runner's script started | 0.01 s | 0.01 to 0.04 s |
-| Runner started to its first line of output (.NET's start) | 1.71 s | 1.51 to 2.00 s |
+| Restore call (the helper's jail with a reflinked root and the tap, the jailer, the snapshot load and resume) | 0.55 s | 0.45 to 0.72 s |
+| Restore to a ready agent (the uniqueness steps included) | 0.34 s | 0.27 to 0.42 s |
+| Ready to the runner's script started | 0.02 s | 0.01 to 0.03 s |
+| Runner started to its first line of output (.NET's start) | 1.72 s | 1.48 to 2.49 s |
 | Destroy | 0.01 s | 0.01 to 0.02 s |
-| **Restore call to the runner's first log line** | **2.61 s** | 2.27 to 3.03 s |
+| **Restore call to the runner's first log line** | **2.63 s** | 2.37 to 3.48 s |
 
 That last line is the restore to the runner's first line of output, not to a runner connected to GitHub: the made-up
-configuration is refused before any connection. One run of the ten went over 3 s (3.03 s). The step comparable to the
-Incus launcher's `bootSeconds` (create to the runner started, 47.8 to 51.3 s) is the restore call, the ready agent and
-the start together: 0.89 s median, 0.73 to 1.13 s. The ten ran one at a time, with the host's page cache warm. They were measured before the
-review's first round of fixes (the serial console was still on and the source filter not yet in place) and were not
-measured again.
+configuration is refused before any connection. One run of the ten went over 3 s (3.48 s, its .NET start 2.49 s). The
+step comparable to the Incus launcher's `bootSeconds` (create to the runner started, 47.8 to 51.3 s) is the restore
+call, the ready agent and the start together: 0.89 s median, 0.76 to 1.05 s. The ten ran one at a time, with the
+host's page cache warm, the serial console off, the source filter on and Firecracker's log in its FIFO.
 
-Then one restored machine pulled `alpine`, built an image and ran it (the build in 6.1 s), reached the internet, and
-reached neither its gateway (the host) nor a private address the host reaches; the next restore found none of the
+Then one restored machine pulled `alpine`, built an image and ran it (the build in 5.7 s), reached the internet, and
+reached neither its gateway (the host) nor a private address the host reaches. It then sent from another slot's
+address and from another MAC: a watch table of the test's own counted 5 packets of each coming in on its tap and none
+leaving the host. The next restore found none of the
 marker files (`$HOME`, `/tmp`) nor the image the first made, and had its own hostname and machine-id. Real GitHub jobs
 on this launcher are measured after the merge, on a node with the GitHub connection.
 
