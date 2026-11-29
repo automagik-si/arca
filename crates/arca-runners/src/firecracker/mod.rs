@@ -802,8 +802,18 @@ impl Launcher for FirecrackerLauncher {
         }
     }
 
+    /// A class boot the snapshot maker has under way is refused: a sweep may have listed its name earlier, as a jail
+    /// held after a failed end that a later try ended. Held across the end, so no class boot of the name starts
+    /// meanwhile.
     fn destroy(&self, name: &str) -> Result<(), LaunchError> {
+        let making = locked(&self.shared.making);
+        if making.contains(name) {
+            return Err(LaunchError(format!(
+                "{name} is the class boot the snapshot maker has under way, not a machine to end"
+            )));
+        }
         self.shared.end(name)?;
+        drop(making);
         self.shared.ended(name);
         Ok(())
     }
