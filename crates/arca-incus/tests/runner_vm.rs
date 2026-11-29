@@ -335,7 +335,8 @@ fn a_job_machine_whose_card_reads_back_changed_is_deleted_before_it_starts() {
     ] {
         let rig = rig();
         let name = "acme-0-0a1b2c60";
-        // The create is held while it runs, and the card is changed under it, as a profile or a hand edit could.
+        // The create is held while it runs, and the card is changed under it, as a hand edit could; a profile cannot,
+        // since Arca's card replaces a profile's `eth0` whole.
         let held = rig.fake.hold_create(
             &ObjectRef {
                 kind: IncusKind::Instance,
@@ -359,6 +360,14 @@ fn a_job_machine_whose_card_reads_back_changed_is_deleted_before_it_starts() {
         rig.fake.release_operation(&held);
         let error = create.join().expect("the create ends").expect_err(case);
         assert!(error.to_string().contains("eth0 (nic)"), "{case}: {error}");
+        assert!(
+            error.to_string().contains("Arca's card read back changed"),
+            "{case}: the error says the card changed: {error}"
+        );
+        assert!(
+            !error.to_string().contains("give the pool profiles"),
+            "{case}: no profile can change the card, so none is blamed: {error}"
+        );
         assert!(machine(&rig, name).is_none(), "{case}: the machine is gone");
         assert!(
             !rig.fake
