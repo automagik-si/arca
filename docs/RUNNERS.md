@@ -400,8 +400,9 @@ class's boot: the launcher's drop ends it. The snapshot is a full copy of the cl
    which the host keeps exactly as for an Incus machine. A microVM whose Firecracker process has ended (it crashed, or
    the guest powered off) counts as a runner that exited `-1`: the job record says so, and no read is waited on.
 5. `destroy`: the helper kills the jail's cgroup, deletes the tap and the jail with the job's disk. Nothing is reused.
-6. `existing`: the helper lists the jails marked with the pool's name, so the pool's sweep ends the ones it does not
-   know, as it does Incus machines.
+6. `existing`: the helper lists the jails marked with the pool's name, less the class boot the snapshot maker has
+   under way, so the pool's sweep ends the ones it does not know, as it does Incus machines. At the launcher's start
+   every jail of the pool is ended, a class boot of an earlier run too.
 
 A snapshot is restored once per job and never resumed twice into the same state without step 2. What step 2 does not
 change is the same in every restore of a class, as it would be in clones of one machine:
@@ -459,8 +460,10 @@ group.
 **The root helper** (`arca-fc-helper`) is the one program that needs root, and it does only this. Its settings are in
 a root-owned file (`/etc/arca/firecracker.json`: the Firecracker and jailer binaries, the jail folder, the snapshot
 store on the same file system, the image folder, the first jail user `uidBase` and the jails' group `gid`), never on
-its command line; a settings file another user may write is refused, and so is a jail, store or image folder that
-anyone but root may write, or any folder above them (a root-owned sticky folder such as `/tmp` aside). `keep` takes
+its command line; a settings file another user may write is refused, and so is a jail, store or image folder (or the
+jailer's own folder in the jail folder, `<jails>/firecracker`) that anyone but root, or the helper's own user, may
+write, or any folder above them that others may write. A root-owned sticky folder such as `/tmp` may be above them,
+never one of them. `keep` takes
 only plain files with no other name: a link the jail's user planted in its folder is refused, never followed. Every argument is checked against its
 shape (a machine name that starts with the pool's name, a tap name of the pool, a `/30` inside the pool's subnet, a
 key of 16 hex digits, a file name with no `/`, a subnet inside the private ranges, a slot the subnet holds) and
@@ -471,22 +474,30 @@ anything else is refused before any action:
 | `net-up <pool> <subnet>` | the pool's nftables table (above) and IPv4 forwarding; answers what on the host would drop forwarded packets |
 | `net-down <pool>` | deletes the pool's table |
 | `key <pool> <kernel> <rootfs> <cpus> <mib> <boot>` | the class's snapshot key (`<boot>`: 16 hex digits of the launcher's boot settings), and whether the store has it |
-| `jail-boot <pool> <name> <key> <kernel> <rootfs> <subnet> <slot>` | a jail with the kernel, a copy of the root file and the slot's tap, Firecracker started in it; for a class's snapshot |
-| `jail-restore <pool> <name> <key> <subnet> <slot>` | a jail with a copy-on-write copy of the class's frozen root, the snapshot's files linked and the slot's tap, Firecracker started in it |
+| `jail-boot <pool> <name> <key> <kernel> <rootfs> <subnet> <slot> <index>` | a jail with the kernel, a copy of the root file and the slot's tap, Firecracker started in it; for a class's snapshot |
+| `jail-restore <pool> <name> <key> <subnet> <slot> <index>` | a jail with a copy-on-write copy of the class's frozen root, the snapshot's files linked and the slot's tap, Firecracker started in it |
 | `keep <pool> <name> <key>` | moves a snapshot jail's root file and snapshot files into the store as the class's snapshot |
 | `prune <pool> <key>...` | deletes the pool's snapshots whose key is not listed |
 | `end <pool> <name>` | kills the jail's cgroup, deletes its tap, its jail and the job's disk |
 | `list <pool>` | the pool's jails |
 
-A slot is the job machine's `/30` in the pool's subnet: its tap's name and both addresses follow from it, and so does its
-jail's user: `uidBase` plus the `/30`'s place among all the private ranges' `/30`s, so no two job machines on the host
-share a user while the pools' subnets do not overlap. `uidBase` to `uidBase + 4456447` must be no other user's. The helper is a crate of its own
+A slot is the job machine's `/30` in the pool's subnet: its tap's name and both addresses follow from it. Its jail's
+user is `uidBase + index × 16384 + slot`, where `index` is the pool's place among the node's Firecracker pools (in the
+configuration's order, at most 256 pools) and 16384 the slots of the largest subnet, a `/16`: no two job machines on
+the host share a user, whatever the pools' subnets. `uidBase` to `uidBase + 4194303` must be no other user's. The helper is a crate of its own
 ([`crates/arca-fc-helper`](../crates/arca-fc-helper)), four dependencies, built static. Keep the jail folder's path
 short: a jail's sockets live in it and a Unix socket's path is at most 107 bytes.
 
-The launcher itself reads only the jail's two sockets (Firecracker's API and the vsock). Firecracker's standard output
-and error, its log and the guest's serial console among them, go to `/dev/null`, and the guest boots with no serial
-console and no serial port (`8250.nr_uarts=0`): a job could otherwise write to a file on the host without end.
+The launcher itself reads only the jail's two sockets (Firecracker's API and the vsock) and, when a boot or a restore
+fails, Firecracker's log. Nothing a microVM does can grow a file on the host:
+
+- The jailer runs with `--daemonize`: Firecracker's standard input, output and error are `/dev/null`, and the guest
+  boots with no serial console and no serial port (`8250.nr_uarts=0`).
+- Firecracker's log (`--log-path /fc.log`, level Warning) is a FIFO the helper makes in the jail. Firecracker writes it
+  without blocking, so it holds at most a pipe's 64 KiB and drops what does not fit. A failed class boot or restore
+  quotes what it holds, read without waiting and without following a link.
+- The jailer's own errors (before it hands the jail to its daemon) go to the helper through a pipe; a failed
+  `jail-boot` or `jail-restore` quotes their first 64 KiB, and the rest is read and dropped.
 
 A pool taken out of the configuration leaves its things on the host: its nftables table
 (`nft delete table inet arca_fc_<tag>`), its snapshots (`<store>/<pool>/`, a root file and a memory file per class) and

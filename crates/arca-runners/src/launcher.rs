@@ -63,13 +63,13 @@ pub trait Launcher: Send + Sync + 'static {
     /// Stops and deletes the machine. One that is gone is not an error.
     fn destroy(&self, name: &str) -> Result<(), LaunchError>;
 
-    /// The pool's machines that exist now, whatever made them: at start, every one of them is left over.
     /// Whether the launcher can make a machine of this class size now. A launcher that prepares each class first
     /// (the Firecracker launcher's snapshot) says no until it has: the pool counts no room for that class meanwhile.
     fn class_ready(&self, _cpu: u32, _memory_mib: u64) -> bool {
         true
     }
 
+    /// The pool's machines that exist now, whatever made them: at start, every one of them is left over.
     fn existing(&self) -> Result<Vec<String>, LaunchError>;
 }
 

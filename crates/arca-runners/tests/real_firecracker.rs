@@ -6,6 +6,8 @@
 //! start with a made-up configuration of GitHub's shape, the time to the runner's first line of output, and the
 //! destroy. Then one restored machine builds and runs a Docker image and checks its network (the internet answers;
 //! the host, its gateway and a private address do not), and the next one must find none of what the first left.
+//! The first also sends from a source it was not given (another slot's address, then another MAC): a watch table
+//! of the test's own counts those packets as they come in on the tap and as they would leave, and none may leave.
 //!
 //! - `ARCA_FC_HELPER`: the helper's command line (default `arca-fc-helper`)
 //! - `ARCA_FC_KERNEL`, `ARCA_FC_ROOTFS`: file names in the helper's image folder
@@ -210,6 +212,16 @@ fn restores_measured_on_a_real_host() {
 
     // Docker, the network, and the leak check across two restores.
     let private = env("ARCA_FC_PRIVATE", "10.0.0.1");
+    watch(
+        "add table inet arca_lab_watch
+         add chain inet arca_lab_watch come { type filter hook prerouting priority -400; }
+         add chain inet arca_lab_watch leave { type filter hook postrouting priority 0; }
+         add rule inet arca_lab_watch come iifname \"fc*\" ip saddr 10.217.0.22 counter comment \"ip-in\"
+         add rule inet arca_lab_watch come iifname \"fc*\" ether saddr 06:00:0a:d9:00:99 counter comment \"mac-in\"
+         add rule inet arca_lab_watch leave ip saddr 10.217.0.22 counter comment \"ip-out\"
+         add rule inet arca_lab_watch leave iifname \"fc*\" ip daddr 1.1.1.1 tcp dport 443 counter comment \"mac-out\"
+",
+    );
     for (run, writer) in [("writer", true), ("reader", false)] {
         let name = format!("lab-1-0000{}", if writer { "00a1" } else { "00b2" });
         launcher.create(&named(&spec, &name)).expect("create");
@@ -238,6 +250,14 @@ if [ {writer} = true ]; then
   docker build -q -t arca-leak:lab "$d"
   echo "docker-build=$? ms=$(( ($(date +%s%N) - start) / 1000000 ))"
   echo "docker-run=$(docker run --rm arca-leak:lab cat /built)"
+  # Another slot's address, then another MAC: the pool's guard drops both at this tap.
+  ip addr add 10.217.0.22/32 dev eth0
+  echo "forged-ip=$(check timeout 5 curl -sS -o /dev/null --interface 10.217.0.22 https://1.0.0.1)"
+  ip addr del 10.217.0.22/32 dev eth0
+  mac=$(cat /sys/class/net/eth0/address)
+  ip link set dev eth0 address 06:00:0a:d9:00:99
+  echo "forged-mac=$(check timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443')"
+  ip link set dev eth0 address "$mac"
 fi
 tar -czf "$OUT/logs.tar.gz" -C / var/log/arca-job/runner.log
 echo 0 > "$OUT/exit"
@@ -279,7 +299,60 @@ echo 0 > "$OUT/exit"
                 text.contains("docker-run=built-in-microvm"),
                 "Docker built and ran"
             );
+            let counts = watched();
+            println!("forged sources, packets in on the tap and out of the host: {counts:?}");
+            watch("delete table inet arca_lab_watch\n");
+            let count = |name: &str| counts.get(name).copied().unwrap_or(0);
+            assert!(
+                count("ip-in") > 0 && count("mac-in") > 0,
+                "the forged packets came in"
+            );
+            assert_eq!(
+                (count("ip-out"), count("mac-out")),
+                (0, 0),
+                "no forged packet left its tap"
+            );
         }
     }
     assert!(launcher.existing().expect("existing").is_empty());
+}
+
+/// Applies `rules` to the host's nftables.
+fn watch(rules: &str) {
+    use std::io::Write as _;
+    let mut nft = std::process::Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("nft");
+    nft.stdin
+        .take()
+        .expect("stdin")
+        .write_all(rules.as_bytes())
+        .expect("rules");
+    assert!(nft.wait().expect("nft").success(), "nft took the rules");
+}
+
+/// The watch table's counters by their rule's comment.
+fn watched() -> std::collections::BTreeMap<String, u64> {
+    let out = std::process::Command::new("nft")
+        .args(["-j", "list", "table", "inet", "arca_lab_watch"])
+        .output()
+        .expect("nft");
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("nft json");
+    let mut counts = std::collections::BTreeMap::new();
+    for item in value["nftables"].as_array().into_iter().flatten() {
+        let rule = &item["rule"];
+        let (Some(comment), Some(exprs)) = (rule["comment"].as_str(), rule["expr"].as_array())
+        else {
+            continue;
+        };
+        if let Some(packets) = exprs
+            .iter()
+            .find_map(|expr| expr["counter"]["packets"].as_u64())
+        {
+            counts.insert(comment.to_string(), packets);
+        }
+    }
+    counts
 }

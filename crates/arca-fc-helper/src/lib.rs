@@ -45,8 +45,8 @@ pub const GUEST_MAC: &str = "06:00:0a:d9:00:02";
 pub const POOLS: u32 = 256;
 /// The jail users of one pool: one per slot of the largest subnet, a `/16`.
 pub const POOL_USERS: u32 = 1 << 14;
-/// How many jail users the helper hands out from `uidBase`.
-pub const JAIL_USERS: u32 = ((1 << 24) + (1 << 20) + (1 << 16)) / 4;
+/// How many jail users the helper hands out from `uidBase`: `uidBase` to `uidBase + JAIL_USERS - 1`.
+pub const JAIL_USERS: u32 = POOLS * POOL_USERS;
 /// Where Firecracker's standard output and error go (the guest's serial console among them): nowhere on disk.
 pub const JAILER_OUTPUT: &str = "/dev/null";
 
@@ -88,12 +88,19 @@ impl Settings {
             ));
         }
         let me = rustix::process::geteuid().as_raw();
-        for folder in [&self.jails, &self.store, &self.images] {
-            let mut path = Some(folder.as_path());
+        // The jailer's own folder under `jails` holds every jail: checked too once it is there.
+        let exec = self.jails.join(self.exec_name());
+        let mut folders = vec![self.jails.as_path(), &self.store, &self.images];
+        if fs::symlink_metadata(&exec).is_ok() {
+            folders.push(&exec);
+        }
+        for folder in folders {
+            let mut path = Some(folder);
             while let Some(at) = path {
                 let meta =
                     fs::metadata(at).map_err(|error| format!("{}: {error}", at.display()))?;
-                let sticky = meta.mode() & 0o1000 != 0 && meta.uid() == 0;
+                // A root-owned sticky folder such as /tmp may be above them, never one of them.
+                let sticky = at != folder && meta.mode() & 0o1000 != 0 && meta.uid() == 0;
                 if !meta.is_dir()
                     || (meta.uid() != 0 && meta.uid() != me)
                     || (meta.mode() & 0o022 != 0 && !sticky)
@@ -742,8 +749,8 @@ pub fn forward_blockers(chains: &str, own_table: &str) -> Vec<String> {
 
 /// The user a jail runs as: `uidBase`, plus the pool's index times [`POOL_USERS`], plus the slot, so no two job
 /// machines on the host share one whatever their pools' subnets.
-pub fn jail_uid(settings: &Settings, _users: u32, slot: u32) -> u32 {
-    settings.uid_base + slot
+pub fn jail_uid(settings: &Settings, users: u32, slot: u32) -> u32 {
+    settings.uid_base + users * POOL_USERS + slot
 }
 
 /// Copies `from` to `to` copy-on-write when the file system can (a reflink: no block is copied), else in full.
@@ -810,13 +817,12 @@ pub fn jailer_command(
     name: &str,
     uid: u32,
 ) -> Result<std::process::Command, String> {
-    // Firecracker inherits these: its log and the guest's serial console, which a job could fill without end.
+    // The jailer's own errors go to the helper (`run_jailer`, capped). With `--daemonize` the jailer gives Firecracker
+    // /dev/null for all three, so a serial console the guest turned on is written nowhere; Firecracker's log goes to
+    // the jail's FIFO, which holds at most a pipe's 64 KiB.
     let output = fs::OpenOptions::new()
         .write(true)
         .open(JAILER_OUTPUT)
-        .map_err(|error| format!("{JAILER_OUTPUT}: {error}"))?;
-    let errors = output
-        .try_clone()
         .map_err(|error| format!("{JAILER_OUTPUT}: {error}"))?;
     let mut jailer = std::process::Command::new(&settings.jailer);
     jailer
@@ -837,11 +843,20 @@ pub fn jailer_command(
             "--parent-cgroup",
             PARENT_CGROUP,
             "--new-pid-ns",
+            "--daemonize",
         ])
-        .args(["--", "--api-sock", &format!("/{API_SOCKET}")])
+        .args([
+            "--",
+            "--api-sock",
+            &format!("/{API_SOCKET}"),
+            "--log-path",
+            &format!("/{FIRECRACKER_LOG}"),
+            "--level",
+            "Warning",
+        ])
         .stdin(Stdio::null())
         .stdout(output)
-        .stderr(errors)
+        .stderr(Stdio::piped())
         .process_group(0);
     Ok(jailer)
 }
@@ -857,12 +872,32 @@ fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
     run_jailer(jailer_command(settings, name, uid)?)
 }
 
-/// Runs the jailer until it has started Firecracker: its status says whether the jail started.
+/// Runs the jailer until it has started Firecracker: its status says whether the jail started, and a failure quotes
+/// the first [`JAILER_ERRORS_MAX`] bytes of what it wrote to its standard error (the rest is read and dropped).
 pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
+    use std::io::Read as _;
     let mut jailer = command
         .spawn()
         .map_err(|error| format!("the jailer: {error}"))?;
-    // With a new PID namespace the jailer forks Firecracker and exits: its status says whether the jail started.
+    let (sent, errors) = std::sync::mpsc::channel();
+    if let Some(mut pipe) = jailer.stderr.take() {
+        std::thread::spawn(move || {
+            let (mut kept, mut chunk) = (Vec::new(), [0u8; 8192]);
+            while let Ok(read @ 1..) = pipe.read(&mut chunk) {
+                let room = JAILER_ERRORS_MAX.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..read.min(room)]);
+            }
+            let _ = sent.send(kept);
+        });
+    }
+    // What the jailer wrote before it exited is in the pipe: a short wait for its end, never a long one.
+    let quoted = || {
+        errors
+            .recv_timeout(Duration::from_millis(500))
+            .map(|kept| String::from_utf8_lossy(&kept).trim().to_string())
+            .unwrap_or_default()
+    };
+    // The jailer exits once it has handed the jail to its daemon: its status says whether the jail was set up.
     let until = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = jailer
@@ -872,11 +907,12 @@ pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
             return if status.success() {
                 Ok(())
             } else {
-                Err(format!("the jailer exited {status}"))
+                Err(format!("the jailer exited {status}: {}", quoted()))
             };
         }
         if Instant::now() > until {
-            return Err("the jailer did not start in 10 s".to_string());
+            let _ = jailer.kill();
+            return Err(format!("the jailer did not start in 10 s: {}", quoted()));
         }
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -891,7 +927,12 @@ pub fn new_jail(settings: &Settings, pool: &str, name: &str) -> Result<PathBuf, 
     }
     let root = jail.join("root");
     let parent = jail.parent().ok_or("a jail has a parent folder")?;
-    fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    // The jailer's folder for every jail: nobody else may write it (`Settings::check` refuses it otherwise).
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(parent)
+        .map_err(|error| format!("{}: {error}", parent.display()))?;
     let root_user = rustix::process::geteuid().is_root();
     for folder in [&jail, &root] {
         fs::DirBuilder::new()
@@ -904,6 +945,15 @@ pub fn new_jail(settings: &Settings, pool: &str, name: &str) -> Result<PathBuf, 
             chown(folder, 0, settings.gid)?;
         }
     }
+    let log = root.join(FIRECRACKER_LOG);
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &log,
+        rustix::fs::Mode::from_raw_mode(0o640),
+    )
+    .map_err(|error| format!("{}: {error}", log.display()))?;
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o640))
+        .map_err(|error| format!("{}: {error}", log.display()))?;
     fs::write(jail.join("arca-pool"), pool).map_err(|error| format!("the jail's mark: {error}"))?;
     Ok(root)
 }
@@ -1022,6 +1072,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))?;
             let reflink = clone_file(&settings.images.join(rootfs), &root.join(ROOT_DISK))?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
+            chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
             fs::set_permissions(root.join(ROOT_DISK), fs::Permissions::from_mode(0o600))
                 .map_err(|error| error.to_string())?;
             make_tap(pool, subnet, *slot, uid, settings.gid)?;
@@ -1046,6 +1097,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 .map_err(|error| error.to_string())?;
             let reflink = clone_file(&class.join(ROOT_DISK), &root.join(ROOT_DISK))?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
+            chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
             fs::set_permissions(root.join(ROOT_DISK), fs::Permissions::from_mode(0o600))
                 .map_err(|error| error.to_string())?;
             for file in [SNAPSHOT_STATE, SNAPSHOT_MEMORY] {

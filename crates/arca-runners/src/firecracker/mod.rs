@@ -22,7 +22,7 @@ pub mod fake;
 pub mod helper;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -34,8 +34,8 @@ use crate::config::FirecrackerConfig;
 use crate::launcher::{LaunchError, Launcher, MachineSpec, RunnerStart};
 use crate::secret::Secret;
 use helper::{
-    API_SOCKET, Command, GUEST_MAC, Helper, KERNEL, ROOT_DISK, SNAPSHOT_MEMORY, SNAPSHOT_STATE,
-    Subnet, VSOCK_SOCKET, tap_name,
+    API_SOCKET, Command, FIRECRACKER_LOG, GUEST_MAC, Helper, KERNEL, ROOT_DISK, SNAPSHOT_MEMORY,
+    SNAPSHOT_STATE, Subnet, VSOCK_SOCKET, tap_name,
 };
 
 /// The exit code of a runner whose microVM's Firecracker process ended under it (a crash, or the guest powered off).
@@ -97,6 +97,9 @@ struct Job {
     slot: u32,
     root: PathBuf,
     identified: bool,
+    /// False for a jail whose microVM was never made and whose end failed: it only holds its slot until a destroy
+    /// ends it, and nothing dials it.
+    made: bool,
 }
 
 /// A class size's snapshot: its key, and whether the store has it yet.
@@ -122,6 +125,8 @@ struct Shared {
     made: Condvar,
     jobs: Mutex<BTreeMap<String, Job>>,
     slots: Mutex<BTreeSet<u32>>,
+    /// The snapshot jails the maker has under way: the pool's sweep must not take them for leftovers.
+    making: Mutex<BTreeSet<String>>,
     stopping: AtomicBool,
 }
 
@@ -205,12 +210,14 @@ impl FirecrackerLauncher {
                 made: Condvar::new(),
                 jobs: Mutex::new(BTreeMap::new()),
                 slots: Mutex::new(BTreeSet::new()),
+                making: Mutex::new(BTreeSet::new()),
                 stopping: AtomicBool::new(false),
             }),
             _stop: None,
         };
-        // Nothing of the pool runs yet: every jail it has is left from an earlier run, and holds a tap a slot names.
-        for name in launcher.existing()? {
+        // Nothing of the pool runs yet: every jail it has is left from an earlier run, snapshot jails too, and holds a
+        // tap a slot names.
+        for name in launcher.shared.list()? {
             launcher.shared.end(&name)?;
         }
         let answer = launcher.shared.helper.run(&Command::NetUp {
@@ -390,6 +397,29 @@ impl Shared {
         locked(&self.slots).remove(&slot);
     }
 
+    /// Every jail of the pool, the snapshot maker's included.
+    fn list(&self) -> Result<Vec<String>, LaunchError> {
+        let answer = self.helper.run(&Command::List {
+            pool: self.pool.clone(),
+        })?;
+        serde_json::from_str(&answer)
+            .map_err(|_| LaunchError(format!("the root helper's list: {answer}")))
+    }
+
+    /// A placeholder for a jail that could not be ended: its slot stays taken until a destroy of its name ends it
+    /// (the pool's own, or its sweep's).
+    fn hold(&self, name: &str, slot: u32) {
+        locked(&self.jobs).insert(
+            name.to_string(),
+            Job {
+                slot,
+                root: PathBuf::new(),
+                identified: false,
+                made: false,
+            },
+        );
+    }
+
     fn end(&self, name: &str) -> Result<(), LaunchError> {
         self.helper
             .run(&Command::End {
@@ -404,6 +434,7 @@ impl Shared {
     fn make_snapshot(&self, cpu: u32, mib: u64, key: &str) -> Result<(), LaunchError> {
         let slot = self.take_slot()?;
         let name = format!("{}-s-{}", self.pool, &key[..8]);
+        locked(&self.making).insert(name.clone());
         let made = (|| {
             let root = root_of(&self.helper.run(&Command::JailBoot {
                 pool: self.pool.clone(),
@@ -415,6 +446,68 @@ impl Shared {
                 slot,
                 users: self.users,
             })?)?;
+            self.boot_class(cpu, mib, slot, &root)
+                .map_err(|error| with_log(&root, error))?;
+            self.helper
+                .run(&Command::Keep {
+                    pool: self.pool.clone(),
+                    name: name.clone(),
+                    key: key.to_string(),
+                })
+                .map(|_| ())
+        })();
+        let ended = self.end(&name);
+        locked(&self.making).remove(&name);
+        match &ended {
+            Ok(()) => self.release_slot(slot),
+            Err(error) => {
+                self.say(&format!(
+                    "the snapshot jail {name} could not be ended: {error}"
+                ));
+                self.hold(&name, slot);
+            }
+        }
+        // A kept snapshot is in the store whether or not its boot jail ended.
+        made
+    }
+}
+
+/// The most of Firecracker's log a failure quotes.
+const LOG_QUOTED: u64 = 64 * 1024;
+
+/// Firecracker's log in a jail, for a failure's message: what its FIFO holds now (at most a pipe's 64 KiB), read
+/// without waiting for more and without following a link.
+fn firecracker_log(root: &Path) -> String {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    let Ok(fd) = rustix::fs::open(
+        root.join(FIRECRACKER_LOG),
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return String::new();
+    };
+    let mut kept = Vec::new();
+    // An empty FIFO with its writer open answers "would block": the end of what it holds.
+    let _ = std::fs::File::from(fd)
+        .take(LOG_QUOTED)
+        .read_to_end(&mut kept);
+    String::from_utf8_lossy(&kept).trim().to_string()
+}
+
+fn with_log(root: &Path, error: LaunchError) -> LaunchError {
+    let log = firecracker_log(root);
+    if log.is_empty() {
+        error
+    } else {
+        LaunchError(format!("{error}; Firecracker logged: {log}"))
+    }
+}
+
+impl Shared {
+    /// Configures and starts a class's first boot in its jail, waits for Docker, pauses it and writes its snapshot.
+    fn boot_class(&self, cpu: u32, mib: u64, slot: u32, root: &Path) -> Result<(), LaunchError> {
+        {
             let socket = root.join(API_SOCKET);
             api::wait_socket(&socket, Duration::from_secs(10))?;
             let put =
@@ -472,24 +565,22 @@ impl Shared {
                 ),
                 SNAPSHOT_WAIT,
             )?;
-            self.helper
-                .run(&Command::Keep {
-                    pool: self.pool.clone(),
-                    name: name.clone(),
-                    key: key.to_string(),
-                })
-                .map(|_| ())
-        })();
-        let ended = self.end(&name);
-        self.release_slot(slot);
-        made.and(ended)
+            Ok(())
+        }
     }
 
     fn job(&self, name: &str) -> Result<Job, LaunchError> {
-        locked(&self.jobs)
+        let job = locked(&self.jobs)
             .get(name)
             .cloned()
-            .ok_or_else(|| LaunchError(format!("no microVM {name} of this launcher")))
+            .ok_or_else(|| LaunchError(format!("no microVM {name} of this launcher")))?;
+        if job.made {
+            Ok(job)
+        } else {
+            Err(LaunchError(format!(
+                "the microVM {name} was never made: its jail waits for its end"
+            )))
+        }
     }
 
     fn agent(
@@ -548,8 +639,7 @@ impl Launcher for FirecrackerLauncher {
                 users: self.shared.users,
             })?)?;
             let socket = root.join(API_SOCKET);
-            api::wait_socket(&socket, Duration::from_secs(10))?;
-            api::call(
+            let loaded = api::wait_socket(&socket, Duration::from_secs(10)).and_then(|()| api::call(
                 &socket,
                 "PUT",
                 "/snapshot/load",
@@ -560,8 +650,10 @@ impl Launcher for FirecrackerLauncher {
                     "clock_realtime": true,
                     "resume_vm": true,
                 })),
-            )?;
-            Ok(root)
+            ));
+            loaded
+                .map(|_| root.clone())
+                .map_err(|error| with_log(&root, error))
         })();
         match restored {
             Ok(root) => {
@@ -571,6 +663,7 @@ impl Launcher for FirecrackerLauncher {
                         slot,
                         root,
                         identified: false,
+                        made: true,
                     },
                 );
                 Ok(())
@@ -580,14 +673,7 @@ impl Launcher for FirecrackerLauncher {
                     self.shared.release_slot(slot);
                 } else {
                     // Its jail may still hold the slot's tap: the slot stays taken until the pool's destroy ends it.
-                    locked(&self.shared.jobs).insert(
-                        spec.name.clone(),
-                        Job {
-                            slot,
-                            root: PathBuf::new(),
-                            identified: false,
-                        },
-                    );
+                    self.shared.hold(&spec.name, slot);
                 }
                 Err(error)
             }
@@ -690,11 +776,13 @@ impl Launcher for FirecrackerLauncher {
         Ok(())
     }
 
+    /// The pool's jails, less the class boots the snapshot maker has under way: the pool's sweep ends what this
+    /// names, and a class boot is the launcher's own, not a leftover.
     fn existing(&self) -> Result<Vec<String>, LaunchError> {
-        let answer = self.shared.helper.run(&Command::List {
-            pool: self.shared.pool.clone(),
-        })?;
-        serde_json::from_str(&answer)
-            .map_err(|_| LaunchError(format!("the root helper's list: {answer}")))
+        // Held across the list: a class boot starts, or ends, either before it or after this answer.
+        let making = locked(&self.shared.making);
+        let mut names = self.shared.list()?;
+        names.retain(|name| !making.contains(name));
+        Ok(names)
     }
 }
