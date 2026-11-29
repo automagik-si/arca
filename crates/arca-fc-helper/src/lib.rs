@@ -791,7 +791,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             let mut removed = Vec::new();
             for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !keys.iter().any(|key| *key == name) {
+                if !keys.contains(&name) {
                     fs::remove_dir_all(entry.path())
                         .map_err(|error| format!("{}: {error}", entry.path().display()))?;
                     removed.push(name);

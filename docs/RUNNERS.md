@@ -451,9 +451,26 @@ short: a jail's sockets live in it and a Unix socket's path is at most 107 bytes
 The launcher itself reads only the jail's two sockets (Firecracker's API and the vsock), which belong to the jail's
 user.
 
-**Measured.** In a lab machine on one host (nested KVM), see the pull request of issue 339 for the table: the restore
-call, restore to a ready agent, ready to a started runner, the destroy, a Docker build and run inside a restored job
-machine, and the leak check (a file and a Docker image made in job machine N are absent in N+1).
+**Measured** (`crates/arca-runners/tests/real_firecracker.rs`, ignored, run by hand as root with
+`ARCA_REAL_FC_PROOF=1`): in a lab virtual machine of its own (nested KVM, 6 vCPUs, 16 GiB, its disks capped at 150 MB/s
+read and 80 MB/s write, XFS with reflinks), Firecracker v1.18.0, kernel 6.18.65, the runner image's toolset as a 72 GiB
+root file (55 GiB used), a class of 2 vCPUs and 4 GiB, on 2026-11-29. The class's snapshot took 65 s once (boot to
+Docker active, pause, a 4 GiB memory file). Ten restores, one at a time, each with a made-up runner configuration of
+GitHub's shape, which the real `Runner.Listener` refuses at its key check:
+
+| Step | Median | Range |
+| --- | --- | --- |
+| Restore call (the helper's jail with a reflinked root and the tap, the jailer, the snapshot load and resume) | 0.51 s | 0.37 to 0.65 s |
+| Restore to a ready agent (the uniqueness steps included) | 0.36 s | 0.28 to 0.52 s |
+| Ready to the runner's script started | 0.01 s | 0.01 to 0.04 s |
+| Runner started to its first line of output (.NET's start) | 1.71 s | 1.51 to 2.00 s |
+| Destroy | 0.01 s | 0.01 to 0.02 s |
+| **Restore call to the runner's first line** | **2.61 s** | max 3.03 s |
+
+Then one restored machine pulled `alpine`, built an image and ran it (the build in 6.1 s), reached the internet, and
+reached neither its gateway (the host) nor a private address the host reaches; the next restore found none of the
+marker files (`$HOME`, `/tmp`) nor the image the first made, and had its own hostname and machine-id. Real GitHub jobs
+on this launcher are measured after the merge, on a node with the GitHub connection.
 
 ## Size, budget and warm runners
 

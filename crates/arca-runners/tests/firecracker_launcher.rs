@@ -586,7 +586,7 @@ async fn a_pool_runs_jobs_on_restored_machines_and_no_state_leaks() {
     };
     github.queue_job(writer);
     let until = Instant::now() + Duration::from_secs(30);
-    while github.finished().len() < 1 {
+    while github.finished().is_empty() {
         assert!(Instant::now() < until, "the writer finished");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
