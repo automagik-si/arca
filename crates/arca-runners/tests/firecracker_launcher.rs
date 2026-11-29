@@ -14,7 +14,7 @@ use arca_runners::config::{FirecrackerConfig, LauncherKind, PoolConfig};
 use arca_runners::fake::{FakeGitHub, JobSpec};
 use arca_runners::firecracker::fake::FakeHelper;
 use arca_runners::firecracker::helper::{Command, Subnet, tap_name};
-use arca_runners::firecracker::{FirecrackerLauncher, MACHINE_ENDED};
+use arca_runners::firecracker::{FirecrackerLauncher, MACHINE_ENDED, Waits};
 use arca_runners::launcher::{Launcher, MachineSpec, RunnerStart};
 use arca_runners::record::Recorder;
 use arca_runners::scaleset::{Http, ScaleSetClient};
@@ -53,15 +53,29 @@ fn config() -> FirecrackerConfig {
     }
 }
 
+fn waits() -> Waits {
+    Waits {
+        boot: Duration::from_secs(10),
+        retry_first: Duration::from_millis(50),
+        retry_max: Duration::from_millis(200),
+    }
+}
+
+/// A launcher whose class snapshot is made (it is made in the background).
 fn launcher(helper: &FakeHelper) -> FirecrackerLauncher {
-    FirecrackerLauncher::with_boot_wait(
+    let launcher = FirecrackerLauncher::with_waits(
         Box::new(helper.clone()),
         POOL,
         &config(),
         &[(2, 4096)],
-        Duration::from_secs(10),
+        waits(),
     )
-    .expect("launcher")
+    .expect("launcher");
+    assert!(
+        launcher.wait_classes(Duration::from_secs(10)),
+        "the class's snapshot"
+    );
+    launcher
 }
 
 fn spec(name: &str) -> MachineSpec {
@@ -404,8 +418,10 @@ fn the_root_helper_refuses_anything_outside_its_command_set() {
         "jail-boot acme acme-s-01234567 0123456789abcdef ../vmlinux rootfs.ext4 10.217.0.0/24 0",
         "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux /etc/shadow 10.217.0.0/24 0",
         "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux .hidden 10.217.0.0/24 0",
-        "key acme vmlinux rootfs.ext4 3 4096",
-        "key acme vmlinux rootfs.ext4 2 64",
+        "key acme vmlinux rootfs.ext4 3 4096 0123456789abcdef",
+        "key acme vmlinux rootfs.ext4 2 64 0123456789abcdef",
+        "key acme vmlinux rootfs.ext4 2 4096",
+        "key acme vmlinux rootfs.ext4 2 4096 0123456789ABCDEF",
         "end acme",
         "end acme /",
         "keep acme acme-s-01234567 nothex",
@@ -422,7 +438,7 @@ fn the_root_helper_refuses_anything_outside_its_command_set() {
     for accepted in [
         "net-up acme 10.217.0.0/24",
         "net-down acme",
-        "key acme vmlinux-6.18.65 rootfs-ubuntu24.ext4 2 4096",
+        "key acme vmlinux-6.18.65 rootfs-ubuntu24.ext4 2 4096 0123456789abcdef",
         "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux rootfs.ext4 10.217.0.0/24 0",
         "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 63",
         "keep acme acme-s-01234567 0123456789abcdef",
@@ -527,17 +543,14 @@ async fn a_pool_runs_jobs_on_restored_machines_and_no_state_leaks() {
     let helper = FakeHelper::with_github(&dir.join("fc"), github.clone());
     let made = helper.clone();
     let launcher = tokio::task::spawn_blocking(move || {
-        FirecrackerLauncher::with_boot_wait(
-            Box::new(made),
-            POOL,
-            &config(),
-            &[(2, 8192)],
-            Duration::from_secs(10),
-        )
+        let launcher =
+            FirecrackerLauncher::with_waits(Box::new(made), POOL, &config(), &[(2, 8192)], waits())
+                .expect("launcher");
+        assert!(launcher.wait_classes(Duration::from_secs(10)));
+        launcher
     })
     .await
-    .expect("join")
-    .expect("launcher");
+    .expect("join");
     let mut value = pool_json();
     value["url"] = json!("https://github.com/acme");
     value["runnerGroupId"] = json!(3);
@@ -638,4 +651,142 @@ async fn a_pool_runs_jobs_on_restored_machines_and_no_state_leaks() {
     .await
     .expect("join");
     assert!(ended.is_empty(), "no jail left: {ended:?}");
+}
+
+#[test]
+fn the_guest_has_no_serial_console() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let _launcher = launcher(&helper);
+    let boot = helper
+        .api_calls()
+        .into_iter()
+        .find(|call| call.path == "/boot-source")
+        .expect("the class's boot");
+    let args = boot.body["boot_args"].as_str().expect("boot args");
+    assert!(!args.contains("console="), "no serial console: {args}");
+    assert!(args.contains("8250.nr_uarts=0"), "no serial port: {args}");
+}
+
+#[test]
+fn the_key_carries_the_launchers_own_boot_settings() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let _launcher = launcher(&helper);
+    let boot = helper
+        .commands()
+        .into_iter()
+        .find_map(|command| match command {
+            Command::Key { boot, .. } => Some(boot),
+            _ => None,
+        })
+        .expect("a key asked");
+    assert_eq!(boot, arca_runners::firecracker::boot_digest(2, 4096));
+    assert_ne!(boot, arca_runners::firecracker::boot_digest(4, 4096));
+    assert_ne!(boot, arca_runners::firecracker::boot_digest(2, 8192));
+}
+
+#[test]
+fn a_class_whose_snapshot_fails_is_retried_in_the_background_and_takes_no_job_until_made() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    helper.fail_boots(2);
+    let started = Instant::now();
+    let launcher = FirecrackerLauncher::with_waits(
+        Box::new(helper.clone()),
+        POOL,
+        &config(),
+        &[(2, 4096)],
+        waits(),
+    )
+    .expect("the launcher starts although its class's snapshot failed");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "no wait at start"
+    );
+    if !launcher.class_ready(2, 4096) {
+        let refused = launcher
+            .create(&spec("acme-0-00000e01"))
+            .expect_err("no machine before the snapshot");
+        assert!(refused.0.contains("snapshot"), "{refused}");
+    }
+    assert!(
+        launcher.wait_classes(Duration::from_secs(10)),
+        "made on a retry"
+    );
+    assert!(launcher.class_ready(2, 4096));
+    let boots = helper
+        .commands()
+        .iter()
+        .filter(|command| matches!(command, Command::JailBoot { .. }))
+        .count();
+    assert_eq!(boots, 3, "two failures, then the boot that worked");
+    launcher.create(&spec("acme-0-00000e02")).expect("create");
+}
+
+#[test]
+fn a_launcher_dropped_during_a_class_boot_ends_it_without_waiting() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    helper.not_ready(u32::MAX);
+    let launcher = FirecrackerLauncher::with_waits(
+        Box::new(helper.clone()),
+        POOL,
+        &config(),
+        &[(2, 4096)],
+        waits(),
+    )
+    .expect("launcher");
+    let until = Instant::now() + Duration::from_secs(5);
+    while helper.jails().is_empty() {
+        assert!(Instant::now() < until, "the class's boot started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!launcher.class_ready(2, 4096));
+    let dropped = Instant::now();
+    drop(launcher);
+    assert!(
+        dropped.elapsed() < Duration::from_millis(500),
+        "a stop does not wait for a boot"
+    );
+    let until = Instant::now() + Duration::from_secs(5);
+    while !helper.jails().is_empty() {
+        assert!(
+            Instant::now() < until,
+            "the boot's jail is ended: {:?}",
+            helper.jails()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        helper.snapshots().is_empty(),
+        "no snapshot of a cancelled boot"
+    );
+}
+
+#[test]
+fn a_slot_whose_jail_could_not_be_ended_is_freed_by_its_destroy() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let launcher = launcher(&helper);
+    helper.fail_restores(1);
+    helper.fail_ends(1);
+    launcher
+        .create(&spec("acme-0-0000bad2"))
+        .expect_err("the restore failed and so did its end");
+    launcher.create(&spec("acme-0-0000bad3")).expect("create");
+    assert!(
+        helper.commands().iter().any(|command| matches!(command,
+        Command::JailRestore { name, slot: 1, .. } if name == "acme-0-0000bad3")),
+        "slot 0 is still held"
+    );
+    launcher
+        .destroy("acme-0-0000bad2")
+        .expect("the destroy ends it");
+    launcher.create(&spec("acme-0-0000bad4")).expect("create");
+    assert!(
+        helper.commands().iter().any(|command| matches!(command,
+        Command::JailRestore { name, slot: 0, .. } if name == "acme-0-0000bad4")),
+        "slot 0 is free again"
+    );
 }

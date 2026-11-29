@@ -871,3 +871,41 @@ async fn a_runner_that_refuses_its_configuration_is_a_failure_the_class_waits_on
     );
     rig.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_class_the_launcher_cannot_make_yet_takes_no_job_until_it_can() {
+    let rig = rig(config(0, 4, 32), |_, launcher| {
+        launcher.class_ready_as(4, 16 * 1024, false);
+    })
+    .await;
+    until("the session", Duration::from_secs(10), || {
+        rig.github.session_open(LABEL)
+    })
+    .await;
+    rig.github
+        .queue_job(job("waits for its class", &[LABEL], 0.1));
+    rig.github.queue_job(job("small", &["acme-small"], 0.1));
+    until("the small class's job", Duration::from_secs(20), || {
+        rig.github.finished().len() == 1
+    })
+    .await;
+    assert_eq!(
+        rig.pool.capacity(0),
+        0,
+        "no room counted for a class not ready"
+    );
+    assert!(
+        rig.launcher.created().iter().all(|spec| spec.cpu == 2),
+        "no machine of the class not ready: {:?}",
+        rig.launcher.created()
+    );
+    rig.launcher.class_ready_as(4, 16 * 1024, true);
+    until(
+        "the class's job once it is ready",
+        Duration::from_secs(30),
+        || rig.github.finished().len() == 2,
+    )
+    .await;
+    assert!(rig.pool.capacity(0) > 0);
+    rig.finish().await;
+}

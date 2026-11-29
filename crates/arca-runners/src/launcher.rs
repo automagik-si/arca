@@ -64,6 +64,12 @@ pub trait Launcher: Send + Sync + 'static {
     fn destroy(&self, name: &str) -> Result<(), LaunchError>;
 
     /// The pool's machines that exist now, whatever made them: at start, every one of them is left over.
+    /// Whether the launcher can make a machine of this class size now. A launcher that prepares each class first
+    /// (the Firecracker launcher's snapshot) says no until it has: the pool counts no room for that class meanwhile.
+    fn class_ready(&self, _cpu: u32, _memory_mib: u64) -> bool {
+        true
+    }
+
     fn existing(&self) -> Result<Vec<String>, LaunchError>;
 }
 
@@ -110,6 +116,10 @@ impl Launcher for AnyLauncher {
 
     fn destroy(&self, name: &str) -> Result<(), LaunchError> {
         self.inner().destroy(name)
+    }
+
+    fn class_ready(&self, cpu: u32, memory_mib: u64) -> bool {
+        self.inner().class_ready(cpu, memory_mib)
     }
 
     fn existing(&self) -> Result<Vec<String>, LaunchError> {

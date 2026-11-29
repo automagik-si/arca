@@ -32,6 +32,10 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Err(why) = settings.check_folders() {
+        eprintln!("arca-fc-helper: refused: {why}");
+        std::process::exit(2);
+    }
     match execute(&settings, &command) {
         Ok(answer) => {
             if !answer.is_empty() {

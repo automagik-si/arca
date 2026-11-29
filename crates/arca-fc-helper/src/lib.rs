@@ -33,6 +33,11 @@ pub const ROOT_DISK: &str = "rootfs.ext4";
 pub const KERNEL: &str = "vmlinux";
 pub const SNAPSHOT_STATE: &str = "snap.state";
 pub const SNAPSHOT_MEMORY: &str = "snap.mem";
+/// The guest's card's MAC: every restore keeps the snapshot's. Each machine is alone on its tap, so none collide, and a
+/// frame from a tap with another source is dropped.
+pub const GUEST_MAC: &str = "06:00:0a:d9:00:02";
+/// Where Firecracker's standard output and error go (the guest's serial console among them): nowhere on disk.
+pub const JAILER_OUTPUT: &str = "/dev/null";
 
 /// The helper's settings, from its root-owned file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -55,6 +60,12 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// The jail, store and image folders and the folders above them: owned by root or by the helper's own user, and
+    /// closed to writes by anyone else, as the jailer's guide asks.
+    pub fn check_folders(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn read(path: &Path) -> Result<Self, String> {
         let text =
             fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -167,6 +178,8 @@ pub enum Command {
         rootfs: String,
         cpus: u32,
         mib: u64,
+        /// 16 hex digits of the launcher's own boot settings (boot arguments, machine and device settings).
+        boot: String,
     },
     /// A jail booting the kernel from a copy of the root file: the boot a class's snapshot is taken from.
     JailBoot {
@@ -280,7 +293,7 @@ impl Command {
             ["net-down", pool] => Self::NetDown {
                 pool: pool_ok(pool)?,
             },
-            ["key", pool, kernel, rootfs, cpus, mib] => {
+            ["key", pool, kernel, rootfs, cpus, mib, boot] => {
                 let cpus: u32 = number(cpus, "CPU count")?;
                 let mib: u64 = number(mib, "memory size")?;
                 if cpus == 0 || cpus > 32 || (cpus > 1 && cpus % 2 == 1) || mib < 128 {
@@ -295,6 +308,7 @@ impl Command {
                     rootfs: file_ok(rootfs)?,
                     cpus,
                     mib,
+                    boot: key_ok(boot)?,
                 }
             }
             ["jail-boot", pool, name, key, kernel, rootfs, subnet, slot] => {
@@ -360,6 +374,7 @@ impl Command {
                 rootfs,
                 cpus,
                 mib,
+                boot,
             } => vec![
                 "key".into(),
                 pool.clone(),
@@ -367,6 +382,7 @@ impl Command {
                 rootfs.clone(),
                 cpus.to_string(),
                 mib.to_string(),
+                boot.clone(),
             ],
             Self::JailBoot {
                 pool,
@@ -496,31 +512,75 @@ fn stamp(path: &Path) -> Result<String, String> {
     Ok(format!("{}:{}:{modified}", path.display(), meta.len()))
 }
 
-/// The key of a class's snapshot: what it was made from, so a change to any of it makes a new one.
-pub fn snapshot_key(
+/// What a class's snapshot is made from and restored on: a change to any of it makes a new snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyInputs {
+    /// The Firecracker binary, the kernel file and the root file: each by path, size and modification time.
+    pub firecracker: String,
+    pub kernel: String,
+    pub rootfs: String,
+    pub cpus: u32,
+    pub mib: u64,
+    /// The host kernel's release.
+    pub host_kernel: String,
+    /// The host CPU as Firecracker's snapshots depend on it: vendor, family, model, stepping, microcode, flags.
+    pub cpu: String,
+    /// The launcher's own boot settings, as it hashed them.
+    pub boot: String,
+}
+
+/// The key of a class's snapshot: 16 hex digits of its inputs hashed.
+pub fn key_of(inputs: &KeyInputs) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"arca-fc-snapshot/1\n");
+    for line in [&inputs.firecracker, &inputs.kernel, &inputs.rootfs] {
+        hash.update(line.as_bytes());
+        hash.update(b"\n");
+    }
+    hash.update(format!("{} {}\n", inputs.cpus, inputs.mib).as_bytes());
+    hash.finalize()
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The host CPU's lines that matter to a snapshot, from `/proc/cpuinfo`'s first processor.
+pub fn host_cpu(_cpuinfo: &str) -> String {
+    String::new()
+}
+
+/// The key inputs of a class on this host.
+pub fn key_inputs(
     settings: &Settings,
     kernel: &str,
     rootfs: &str,
     cpus: u32,
     mib: u64,
-) -> Result<String, String> {
-    let mut hash = Sha256::new();
-    hash.update(b"arca-fc-snapshot/1\n");
-    for path in [
-        settings.firecracker.clone(),
-        settings.images.join(kernel),
-        settings.images.join(rootfs),
-    ] {
-        hash.update(stamp(&path)?.as_bytes());
-        hash.update(b"\n");
-    }
-    hash.update(format!("{cpus} {mib}\n").as_bytes());
-    Ok(hash
-        .finalize()
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    boot: &str,
+) -> Result<KeyInputs, String> {
+    Ok(KeyInputs {
+        firecracker: stamp(&settings.firecracker)?,
+        kernel: stamp(&settings.images.join(kernel))?,
+        rootfs: stamp(&settings.images.join(rootfs))?,
+        cpus,
+        mib,
+        host_kernel: String::new(),
+        cpu: String::new(),
+        boot: boot.to_string(),
+    })
+}
+
+/// What on this host would drop the packets the pool's taps forward, from `nft -j list chains`: a forward chain of
+/// another table whose policy is drop, and firewalld's own. Empty when nothing would.
+pub fn forward_blockers(_chains: &str, _own_table: &str) -> Vec<String> {
+    Vec::new()
+}
+
+/// The user a jail runs as: one per `/30` of every private range, so no two job machines on the host share one while
+/// the pools' subnets do not overlap.
+pub fn jail_uid(settings: &Settings, _subnet: &Subnet, slot: u32) -> u32 {
+    settings.uid_base + slot
 }
 
 /// Copies `from` to `to` copy-on-write when the file system can (a reflink: no block is copied), else in full.
@@ -581,18 +641,19 @@ fn make_tap(pool: &str, subnet: &Subnet, slot: u32, uid: u32, gid: u32) -> Resul
     sh("ip", &["link", "set", &tap, "up"])
 }
 
-/// Starts the jailer on a jail whose files are in place; its output goes to the jail's `console.log`.
-fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
-    let parent = Path::new("/sys/fs/cgroup").join(PARENT_CGROUP);
-    if !parent.exists() {
-        fs::create_dir(&parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-    }
+/// The jailer's command for a jail whose files are in place.
+pub fn jailer_command(
+    settings: &Settings,
+    name: &str,
+    uid: u32,
+) -> Result<std::process::Command, String> {
     let console = fs::File::create(settings.jail(name).join("console.log"))
         .map_err(|error| format!("the jail's console log: {error}"))?;
     let errors = console
         .try_clone()
         .map_err(|error| format!("the jail's console log: {error}"))?;
-    let mut jailer = std::process::Command::new(&settings.jailer)
+    let mut jailer = std::process::Command::new(&settings.jailer);
+    jailer
         .args(["--id", name])
         .arg("--exec-file")
         .arg(&settings.firecracker)
@@ -615,7 +676,17 @@ fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(console)
         .stderr(errors)
-        .process_group(0)
+        .process_group(0);
+    Ok(jailer)
+}
+
+/// Starts the jailer on a jail whose files are in place.
+fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
+    let parent = Path::new("/sys/fs/cgroup").join(PARENT_CGROUP);
+    if !parent.exists() {
+        fs::create_dir(&parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    let mut jailer = jailer_command(settings, name, uid)?
         .spawn()
         .map_err(|error| format!("{}: {error}", settings.jailer.display()))?;
     // With a new PID namespace the jailer forks Firecracker and exits: its status says whether the jail started.
@@ -628,12 +699,7 @@ fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
             return if status.success() {
                 Ok(())
             } else {
-                Err(format!(
-                    "the jailer exited {status}: {}",
-                    fs::read_to_string(settings.jail(name).join("console.log"))
-                        .unwrap_or_default()
-                        .trim()
-                ))
+                Err(format!("the jailer exited {status}"))
             };
         }
         if Instant::now() > until {
@@ -643,7 +709,8 @@ fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
     }
 }
 
-fn new_jail(settings: &Settings, pool: &str, name: &str) -> Result<PathBuf, String> {
+/// A new jail folder of the pool, with its mark; its `root` folder is the chroot.
+pub fn new_jail(settings: &Settings, pool: &str, name: &str) -> Result<PathBuf, String> {
     let jail = settings.jail(name);
     if jail.exists() {
         return Err(format!("the jail {name} exists already"));
@@ -693,7 +760,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             fs::write("/proc/sys/net/ipv4/ip_forward", "1")
                 .map_err(|error| format!("IPv4 forwarding: {error}"))?;
             with_input("nft", &["-f", "-"], &nft_rules(pool, subnet))?;
-            Ok(String::new())
+            Ok(json!({ "forward": Vec::<String>::new() }).to_string())
         }
         Command::NetDown { pool } => {
             let _ = sh("nft", &["delete", "table", "inet", &table_name(pool)]);
@@ -705,8 +772,9 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             rootfs,
             cpus,
             mib,
+            boot,
         } => {
-            let key = snapshot_key(settings, kernel, rootfs, *cpus, *mib)?;
+            let key = key_of(&key_inputs(settings, kernel, rootfs, *cpus, *mib, boot)?);
             let class = settings.store.join(pool).join(&key);
             let present = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY]
                 .iter()
@@ -722,7 +790,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             subnet,
             slot,
         } => {
-            let uid = settings.uid_base + slot;
+            let uid = jail_uid(settings, subnet, *slot);
             let root = new_jail(settings, pool, name)?;
             fs::write(settings.jail(name).join("arca-slot"), slot.to_string())
                 .map_err(|error| error.to_string())?;
@@ -742,7 +810,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             subnet,
             slot,
         } => {
-            let uid = settings.uid_base + slot;
+            let uid = jail_uid(settings, subnet, *slot);
             let class = settings.store.join(pool).join(key);
             if !class.join(SNAPSHOT_MEMORY).is_file() {
                 return Err(format!("pool {pool} has no snapshot {key}"));

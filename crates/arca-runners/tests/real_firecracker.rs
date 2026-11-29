@@ -52,7 +52,11 @@ fn launcher() -> (FirecrackerLauncher, f64, MachineSpec) {
         &config,
         &[(cpu, mib)],
     )
-    .expect("the launcher and the class's snapshot");
+    .expect("the launcher");
+    assert!(
+        launcher.wait_classes(Duration::from_secs(1800)),
+        "the class's snapshot"
+    );
     let spec = MachineSpec {
         name: String::new(),
         cpu,

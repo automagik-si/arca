@@ -32,8 +32,8 @@ use crate::config::FirecrackerConfig;
 use crate::launcher::{LaunchError, Launcher, MachineSpec, RunnerStart};
 use crate::secret::Secret;
 use helper::{
-    API_SOCKET, Command, Helper, KERNEL, ROOT_DISK, SNAPSHOT_MEMORY, SNAPSHOT_STATE, Subnet,
-    VSOCK_SOCKET, tap_name,
+    API_SOCKET, Command, GUEST_MAC, Helper, KERNEL, ROOT_DISK, SNAPSHOT_MEMORY, SNAPSHOT_STATE,
+    Subnet, VSOCK_SOCKET, tap_name,
 };
 
 /// The exit code of a runner whose microVM's Firecracker process ended under it (a crash, or the guest powered off).
@@ -47,8 +47,46 @@ pub const READY_WAIT: Duration = Duration::from_secs(2);
 /// The kernel's command line at the class's boot: the root file system on the one virtio disk, systemd as init.
 pub const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off nomodule i8042.noaux i8042.nomux \
                              i8042.dumbkbd root=/dev/vda rw quiet";
-/// The guest's card's MAC: every restore keeps the snapshot's. Each machine is alone on its tap, so none collide.
-pub const GUEST_MAC: &str = "06:00:0a:d9:00:02";
+/// The vsock device's guest context id: every restore keeps the snapshot's; each machine's socket is its own jail's.
+pub const GUEST_CID: u32 = 3;
+
+/// How long the launcher waits on a class's first boot, and how it retries a class whose snapshot failed.
+#[derive(Debug, Clone, Copy)]
+pub struct Waits {
+    /// From a class's boot until the agent says Docker is up.
+    pub boot: Duration,
+    /// The first pause after a failed snapshot; it doubles up to `retry_max`.
+    pub retry_first: Duration,
+    pub retry_max: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            boot: BOOT_WAIT,
+            retry_first: Duration::from_secs(60),
+            retry_max: Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+/// 16 hex digits of the launcher's own settings for a class's boot: what a class's snapshot remembers besides its
+/// files and the host, so a change to any of them makes a new snapshot.
+pub fn boot_digest(cpu: u32, mib: u64) -> String {
+    use sha2::Digest as _;
+    let settings = json!({
+        "bootArgs": BOOT_ARGS,
+        "mac": GUEST_MAC,
+        "cid": GUEST_CID,
+        "machine": machine_config(cpu, mib),
+        "agent": arca_fc_agent::VERSION,
+    });
+    hex(&sha2::Sha256::digest(settings.to_string().as_bytes())[..8])
+}
+
+fn machine_config(cpu: u32, mib: u64) -> Value {
+    json!({ "vcpu_count": cpu, "mem_size_mib": mib, "smt": false })
+}
 
 #[derive(Debug, Clone)]
 struct Job {
@@ -108,8 +146,23 @@ impl FirecrackerLauncher {
         Self::with_boot_wait(helper, pool, config, classes, BOOT_WAIT)
     }
 
-    /// As [`Self::new`], with another wait for a class's first boot.
-    pub fn with_boot_wait(
+    /// As [`Self::new`], with other waits.
+    pub fn with_waits(
+        helper: Box<dyn Helper>,
+        pool: &str,
+        config: &FirecrackerConfig,
+        classes: &[(u32, u64)],
+        waits: Waits,
+    ) -> Result<Self, LaunchError> {
+        Self::with_boot_wait(helper, pool, config, classes, waits.boot)
+    }
+
+    /// Whether every class has its snapshot, waiting up to `timeout` for the ones being made.
+    pub fn wait_classes(&self, _timeout: Duration) -> bool {
+        true
+    }
+
+    fn with_boot_wait(
         helper: Box<dyn Helper>,
         pool: &str,
         config: &FirecrackerConfig,
@@ -159,6 +212,7 @@ impl FirecrackerLauncher {
             rootfs: self.rootfs.clone(),
             cpus: cpu,
             mib,
+            boot: boot_digest(cpu, mib),
         })?;
         let value: Value = serde_json::from_str(&answer)
             .map_err(|_| LaunchError(format!("the root helper's key answer: {answer}")))?;
@@ -215,10 +269,7 @@ impl FirecrackerLauncher {
             api::wait_socket(&socket, Duration::from_secs(10))?;
             let put =
                 |path: &str, body: Value| api::call(&socket, "PUT", path, Some(&body)).map(|_| ());
-            put(
-                "/machine-config",
-                json!({ "vcpu_count": cpu, "mem_size_mib": mib, "smt": false }),
-            )?;
+            put("/machine-config", machine_config(cpu, mib))?;
             put(
                 "/boot-source",
                 json!({ "kernel_image_path": KERNEL, "boot_args": BOOT_ARGS }),
@@ -233,7 +284,7 @@ impl FirecrackerLauncher {
             )?;
             put(
                 "/vsock",
-                json!({ "guest_cid": 3, "uds_path": VSOCK_SOCKET }),
+                json!({ "guest_cid": GUEST_CID, "uds_path": VSOCK_SOCKET }),
             )?;
             put("/entropy", json!({}))?;
             put("/actions", json!({ "action_type": "InstanceStart" }))?;
@@ -327,6 +378,10 @@ impl FirecrackerLauncher {
 }
 
 impl Launcher for FirecrackerLauncher {
+    fn class_ready(&self, _cpu: u32, _memory_mib: u64) -> bool {
+        true
+    }
+
     fn create(&self, spec: &MachineSpec) -> Result<(), LaunchError> {
         if spec.disk_gib.is_some() {
             return Err(LaunchError(

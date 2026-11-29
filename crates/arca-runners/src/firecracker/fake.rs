@@ -44,6 +44,7 @@ struct World {
     identities: Vec<(String, Identity)>,
     starts: Vec<(String, Start)>,
     fail_restores: u32,
+    fail_boots: u32,
     fail_ends: u32,
     not_ready: u32,
     exit_code: i64,
@@ -128,6 +129,11 @@ impl FakeHelper {
     /// The next `count` snapshot loads fail, and their Firecracker ends, as the real one does.
     pub fn fail_restores(&self, count: u32) {
         lock(&self.world).fail_restores = count;
+    }
+
+    /// The next `count` class boots fail at the jail.
+    pub fn fail_boots(&self, count: u32) {
+        lock(&self.world).fail_boots = count;
     }
 
     /// The next `count` ends fail.
@@ -491,6 +497,13 @@ impl Helper for FakeHelper {
                 Ok(json!({ "key": key, "present": present }).to_string())
             }
             Command::JailBoot { name, .. } => {
+                {
+                    let mut world = lock(&self.world);
+                    if world.fail_boots > 0 {
+                        world.fail_boots -= 1;
+                        return Err(refused("the boot's jail failed".to_string()));
+                    }
+                }
                 let root = self.jail_root(name);
                 fs::create_dir_all(&root).map_err(|error| refused(error.to_string()))?;
                 fs::write(root.join(ROOT_DISK), "").map_err(|error| refused(error.to_string()))?;

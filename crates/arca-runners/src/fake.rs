@@ -1026,6 +1026,7 @@ struct Machines {
     fail_watches: u32,
     refuse_with: Option<i64>,
     destroyed_while_registered: Vec<String>,
+    unready: BTreeSet<(u32, u64)>,
 }
 
 /// The fake launcher. Its machines run the fake GitHub's jobs.
@@ -1059,6 +1060,16 @@ impl FakeLauncher {
     /// The bug a fixed slot has: a new machine starts with the disk of the last one destroyed.
     pub fn reuse_disks(&self, reuse: bool) {
         self.lock().reuse = reuse;
+    }
+
+    /// Whether the launcher can make machines of a class size yet (a Firecracker class whose snapshot is not made).
+    pub fn class_ready_as(&self, cpu: u32, memory_mib: u64, ready: bool) {
+        let mut machines = self.lock();
+        if ready {
+            machines.unready.remove(&(cpu, memory_mib));
+        } else {
+            machines.unready.insert((cpu, memory_mib));
+        }
     }
 
     /// The next `count` creates fail.
@@ -1142,6 +1153,10 @@ impl FakeLauncher {
 }
 
 impl Launcher for FakeLauncher {
+    fn class_ready(&self, cpu: u32, memory_mib: u64) -> bool {
+        !self.lock().unready.contains(&(cpu, memory_mib))
+    }
+
     fn create(&self, spec: &MachineSpec) -> Result<(), LaunchError> {
         let mut machines = self.lock();
         if machines.fail_creates > 0 {
