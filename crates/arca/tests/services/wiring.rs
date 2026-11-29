@@ -37,6 +37,7 @@ fn op(rig: &Rig, verb: &str, args: Value) -> Result<Value, CallError> {
             token_id: "operator".into(),
             scope: Scope::Operator,
             tools: None,
+            limits: Default::default(),
         },
     )
 }
@@ -252,6 +253,7 @@ fn the_shipped_postgres_template_approved_from_a_card_starts_and_gives_a_linked_
         token_id: "viewer".into(),
         scope: Scope::Viewer,
         tools: None,
+        limits: Default::default(),
     };
     let executor = arca::handlers::ActionExecutor::new(
         rig.handlers
@@ -393,6 +395,7 @@ fn a_card_that_waited_across_the_replacement_of_its_template_is_refused_and_prop
         token_id: "viewer".into(),
         scope: Scope::Viewer,
         tools: None,
+        limits: Default::default(),
     };
     let executor = arca::handlers::ActionExecutor::new(
         rig.handlers
@@ -622,6 +625,7 @@ fn g5_secrets_reach_no_answer_audit_journal_or_public_metadata() {
             token_id: "viewer".into(),
             scope: Scope::Viewer,
             tools: None,
+            limits: Default::default(),
         },
     )
     .unwrap();
@@ -1261,7 +1265,7 @@ fn g5_file_request_is_root_0600_and_exec_environment_adds_nothing() {
     let calls = rig.fake.service_requests();
     let files: Vec<_> = calls
         .iter()
-        .filter(|r| r.path.contains("/files?"))
+        .filter(|r| r.path.contains("/files?") && r.method == "POST")
         .collect();
     assert_eq!(files.len(), 1);
     let file = files[0];
@@ -1479,7 +1483,7 @@ fn g5_system_journal_and_capped_fallback_delete_both_recordings() {
     assert_eq!(
         rig.call("service_logs", json!({"name":"dash","lines":2}))
             .unwrap(),
-        json!({"lines":["one","two"]})
+        json!({"lines":["one","two"],"source":"journal"})
     );
     rig.fake
         .set_console_log(PROJECT, "dash", "console fallback");
@@ -1489,7 +1493,11 @@ fn g5_system_journal_and_capped_fallback_delete_both_recordings() {
     assert_eq!(
         rig.call("service_logs", json!({"name":"dash","lines":2}))
             .unwrap(),
-        json!({"lines":["console fallback"]})
+        json!({
+            "lines": ["console fallback"],
+            "source": "console",
+            "journalNotRead": "the journal read failed: service exec output exceeds 64 KiB"
+        })
     );
     assert_eq!(rig.fake.recordings(), 0);
     let deletes = rig
@@ -1701,6 +1709,7 @@ fn g5_bad_removal_approval_runs_no_exec_and_other_verbs_answer_during_logout() {
                 token_id: "operator".into(),
                 scope: Scope::Operator,
                 tools: None,
+                limits: Default::default(),
             },
         )
     });
@@ -1825,6 +1834,7 @@ fn g5_publication_preserves_secret_updates_made_during_its_exec() {
                 token_id: "operator".into(),
                 scope: Scope::Operator,
                 tools: None,
+                limits: Default::default(),
             },
         )
     });
@@ -1923,5 +1933,175 @@ fn a_netproject_read_failure_does_not_refuse_a_service_connect() {
         op(&rig, "service_connect", json!({"from":"app","to":"db"}))
             .expect("the service update ignores the project entry's read failure"),
         json!({"env":["DATABASE_URL"]})
+    );
+}
+
+#[test]
+fn a_service_config_failure_reports_the_kernel_reason() {
+    let rig = Rig::new();
+    rig.template("two", json!({"name":"two","kind":"oci","image":"docker.io/library/example","digest":DIGEST,"ports":[],"secrets":["FIRST"],"env":{"FIRST":"{{secret:FIRST}}"}}));
+    rig.call("service_create", json!({"name":"two","template":"two"}))
+        .unwrap();
+    rig.fake.set_reject_patch("/1.0/instances/");
+    let error = op(
+        &rig,
+        "service_secret_set",
+        json!({"name":"two","key":"FIRST","value":"synthetic-replacement"}),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, CallError::Refused { message, .. } if message.contains("the patch did not land"))
+    );
+}
+
+/// A disconnect stores no plain value of the consumer's own environment as a secret. Its consumer's environment is
+/// rebuilt for the link's names alone. Before, every template value was stored as one of the consumer's secret files,
+/// and a value that is plain text the provider then redacts (here `true`, the value of the ACL's `user.arca.managed`)
+/// made every later reconcile of the consumer read its own ACL as unmanaged. A data volume plays no part, so the three
+/// consumers tell the two apart. Every name and address is synthetic.
+#[test]
+fn a_disconnect_stores_no_plain_value_of_the_consumers_environment_and_the_consumer_reconciles_after_it()
+ {
+    let rig = Rig::with(
+        FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![],
+            networks: vec![],
+            pools: vec![("pool1".into(), json!({}))],
+        },
+        vec![PROJECT.to_string()],
+        Some("192.0.2.0/24"),
+    );
+    rig.template(
+        "web",
+        json!({"name":"web","kind":"oci","image":"docker.io/library/example","digest":DIGEST,"ports":[8443],"env":{}}),
+    );
+    rig.call("service_create", json!({"name":"web","template":"web"}))
+        .expect("the provider");
+    let data = json!({"path":"/data","uid":0,"gid":0,"size":"1GiB"});
+    for (name, consumer) in [
+        ("both", json!({"data":data,"env":{"MODE":"true"}})),
+        ("volume", json!({"data":data,"env":{}})),
+        ("plain", json!({"env":{"MODE":"true"}})),
+    ] {
+        let mut template = json!({"name":name,"kind":"oci","image":"docker.io/library/example","digest":DIGEST,"ports":[]});
+        template
+            .as_object_mut()
+            .unwrap()
+            .extend(consumer.as_object().unwrap().clone());
+        rig.template(name, template);
+        rig.call("service_create", json!({"name":name,"template":name}))
+            .expect("the consumer");
+        op(&rig, "service_connect", json!({"from":name,"to":"web"})).expect("connect");
+        op(&rig, "service_disconnect", json!({"from":name,"to":"web"}))
+            .unwrap_or_else(|error| panic!("{name}: disconnect: {error:?}"));
+        // No secret file of the consumer holds a plain value of its environment.
+        if let Ok(files) = fs::read_dir(rig.dir.join(format!("secrets/service-{name}"))) {
+            for file in files.flatten() {
+                assert_ne!(
+                    fs::read_to_string(file.path()).unwrap_or_default(),
+                    "true",
+                    "{name}: {:?}",
+                    file.file_name()
+                );
+            }
+        }
+        // The consumer still reconciles: a second link and its disconnect both apply.
+        op(&rig, "service_connect", json!({"from":name,"to":"web"}))
+            .unwrap_or_else(|error| panic!("{name}: connect again: {error:?}"));
+        op(&rig, "service_disconnect", json!({"from":name,"to":"web"}))
+            .unwrap_or_else(|error| panic!("{name}: disconnect again: {error:?}"));
+        assert_eq!(
+            rig.get(&format!(
+                "/1.0/network-acls/{PROJECT}-svc-web?project=default"
+            ))
+            .expect("acl")["ingress"],
+            json!([]),
+            "{name}"
+        );
+        if name != "volume" {
+            assert_eq!(
+                instance(&rig, name)["config"]["environment.MODE"],
+                "true",
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn runtime_settlement_releases_the_kernel_for_approval_page_and_sign_in_readers() {
+    let rig = Rig::new();
+    rig.template("two",json!({"name":"two","kind":"oci","image":"docker.io/library/example","digest":DIGEST,"ports":[],"secrets":["FIRST"],"env":{"FIRST":"{{secret:FIRST}}"}}));
+    rig.call("service_create", json!({"name":"two","template":"two"}))
+        .unwrap();
+    let cfg = rig.service_config("two");
+    let path = format!("/1.0/instances/{}?project={}", cfg.instance, cfg.project);
+    rig.fake.drop_patch_answer(&path, false);
+    rig.fake.set_operations_unreadable(true);
+    let error = op(
+        &rig,
+        "service_secret_set",
+        json!({"name":"two","key":"FIRST","value":"synthetic-first"}),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error,CallError::Refused {message,..} if message.contains("intent stays open"))
+    );
+    rig.fake.set_operations_unreadable(false);
+    let held = rig.fake.hold_operation(&ObjectRef {
+        kind: IncusKind::Instance,
+        project: cfg.project.clone(),
+        parent: None,
+        name: cfg.instance.clone(),
+        uuid: None,
+    });
+    let from = rig.fake.requests().len();
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rig_ref = &rig;
+        let write = scope.spawn(move || {
+            tx.send(op(
+                rig_ref,
+                "service_secret_set",
+                json!({"name":"two","key":"FIRST","value":"synthetic-second"}),
+            ))
+            .unwrap();
+        });
+        let until = Instant::now() + Duration::from_secs(3);
+        while !rig.fake.requests()[from..]
+            .iter()
+            .any(|q| q.path == arca_incus::OPERATIONS_PATH)
+            && Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let probed = rig.fake.requests()[from..]
+            .iter()
+            .any(|q| q.path == arca_incus::OPERATIONS_PATH);
+        let kernel = rig.kernel.clone();
+        let (owner_tx, owner_rx) = std::sync::mpsc::channel();
+        let owner = scope.spawn(move || {
+            let kernel = kernel.lock().unwrap();
+            // These are the actual kernel reads used by the approval page and OAuth owner_lines.
+            let _ = kernel.pending_plans();
+            let _ = kernel.owner_passkey_lines();
+            owner_tx.send(()).unwrap();
+        });
+        let prompt = matches!(rx.recv_timeout(Duration::from_millis(500)), Ok(Err(_)));
+        let owner_prompt = owner_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+        rig.fake.release_operation(&held);
+        write.join().unwrap();
+        owner.join().unwrap();
+        assert!(
+            probed && prompt && owner_prompt,
+            "runtime recovery must release the owner-facing kernel mutex"
+        );
+    });
+    assert!(
+        !rig.fake.requests()[from..]
+            .iter()
+            .any(|q| q.path.contains("/wait"))
     );
 }

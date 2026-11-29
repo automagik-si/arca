@@ -9,14 +9,15 @@
 //! method without an id is refused as an invalid request, so a write never runs with no answer to its caller. An `id` is
 //! a string or a number; a `null` id is invalid.
 
-use arca_api::verbs::{NOT_CONFIRMED, take_confirm};
+use arca_api::verbs::{LINKED_NODE, NODE, NOT_CONFIRMED, take_confirm};
 use std::sync::Arc;
 
-use arca_api::{Scope, Verb, conforms, may_call};
+use arca_api::{Verb, conforms};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::auth::Caller;
+use crate::elicit::{Asking, Modes, PendingPlan};
 use crate::http::Server;
 use crate::tools::CallError;
 use crate::version::{self, Era, Mirrors, PROTOCOL_VERSION, SERVER_INFO_META, SUPPORTED_VERSIONS};
@@ -41,8 +42,10 @@ pub struct Answer {
     pub status: StatusCode,
     pub body: Value,
     /// When set, the answer is an SSE stream of these messages, the last of which is the call's own reply, and `body` is
-    /// not sent. Only a call by the admin token that the terminal is asked about streams ([`crate::elicit`]).
+    /// not sent. Only a call whose terminal is asked about a plan streams ([`crate::elicit`]).
     pub stream: Option<tokio::sync::mpsc::Receiver<Value>>,
+    /// The session id an `initialize` was given, sent back as `Mcp-Session-Id` ([`crate::elicit`]).
+    pub session: Option<String>,
 }
 
 impl Answer {
@@ -51,6 +54,7 @@ impl Answer {
             status: StatusCode::OK,
             body,
             stream: None,
+            session: None,
         }
     }
 }
@@ -113,20 +117,35 @@ pub async fn dispatch(
                 status: StatusCode::BAD_REQUEST,
                 body: error_reply(id, refusal.code, &refusal.message, refusal.data),
                 stream: None,
+                session: None,
             }));
         }
     };
     let body = match (era, method) {
-        // Discovery is answered to anyone who asks, in the one shape it has: it is how a caller learns the versions.
-        (_, "server/discover") => result_reply(id, discover_result()),
+        // Discovery is answered to anyone who asks: it is how a caller learns the versions. A caller this server may ask
+        // to approve is offered `2025-11-25` alone, because only there can the server ask it when it did not call: its
+        // client then initializes and opens the server's stream ([`listen`]). A request in `2026-07-28` is still served.
+        (_, "server/discover") => {
+            let asks = server
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.approver.may_ask(caller) != Asking::No);
+            result_reply(id, discover_result(asks))
+        }
         (Era::Legacy, "initialize") => {
-            // The server keeps no session, so what an admin client can be asked is remembered by its token's id.
+            // What a client that may be asked can be asked is remembered by its token's id. Such a client is given a
+            // session id, so a restart of the server (which forgets it) tells the client to initialize again.
+            let mut session = None;
             if let Some(terminal) = &server.terminal
-                && caller.scope == Scope::Admin
+                && terminal.approver.may_ask(caller) != Asking::No
             {
                 terminal.note_initialize(&caller.token_id, &params);
+                session = terminal.open_session(&caller.token_id);
             }
-            result_reply(id, initialize_result())
+            return Ok(Some(Answer {
+                session,
+                ..Answer::ok(result_reply(id, initialize_result()))
+            }));
         }
         (Era::Legacy, "ping") => result_reply(id, json!({})),
         (Era::Legacy, "tools/list") => {
@@ -152,6 +171,7 @@ pub async fn dispatch(
                     status: StatusCode::OK,
                     body: Value::Null,
                     stream,
+                    session: None,
                 }));
             }
             if era == Era::Modern
@@ -167,6 +187,7 @@ pub async fn dispatch(
                 status: StatusCode::NOT_FOUND,
                 body: error_reply(id, METHOD_NOT_FOUND, "method not found", None),
                 stream: None,
+                session: None,
             }));
         }
     };
@@ -189,14 +210,20 @@ fn initialize_result() -> Value {
 }
 
 /// The answer to `server/discover`: the versions, the capabilities and the server's name and release. It is the same
-/// for every caller, so any cache may keep it.
-fn discover_result() -> Value {
+/// for every caller, so any cache may keep it, except for a caller the server may ask to approve (`asks`): that one is
+/// offered `2025-11-25` alone, and the answer is its own.
+fn discover_result(asks: bool) -> Value {
+    let (versions, scope): (&[&str], &str) = if asks {
+        (&[PROTOCOL_VERSION], "private")
+    } else {
+        (&SUPPORTED_VERSIONS, "public")
+    };
     modern_result(json!({
-        "supportedVersions": SUPPORTED_VERSIONS,
+        "supportedVersions": versions,
         "capabilities": capabilities(),
         "serverInfo": server_info(),
         "ttlMs": CACHE_TTL_MS,
-        "cacheScope": "public"
+        "cacheScope": scope
     }))
 }
 
@@ -220,12 +247,15 @@ fn modern_result(mut result: Value) -> Value {
 }
 
 /// The tools the caller may call, in table order. A write verb is absent for a viewer, and `token_list` for anything
-/// below an operator.
+/// below an operator. A token limited to named services is offered no verb that reaches the whole node.
 fn tools_for(server: &Server, caller: &Caller) -> Vec<Value> {
+    let limited = caller.limits.services.is_some();
     server
         .verbs
         .iter()
-        .filter(|v| may_call(caller.scope, v) && caller.allows_tool(v.name))
+        .filter(|v| caller.admits(v))
+        .filter(|v| caller.limits.tenant.is_none() || arca_api::tenant::offered(v))
+        .filter(|v| !limited || arca_api::limits::offered(v))
         .map(|v| {
             json!({
                 "name": v.name,
@@ -262,7 +292,7 @@ async fn call_tool(
     let Some(verb) = server.verbs.iter().find(|v| v.name == name) else {
         return Ok(Some(error_reply(id, unknown_tool, "not_found", None)));
     };
-    if !may_call(caller.scope, verb) || !caller.allows_tool(verb.name) {
+    if !caller.admits(verb) {
         return Err(CallError::Forbidden {
             verb: name.to_string(),
         });
@@ -271,8 +301,45 @@ async fn call_tool(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    if let Some(tenant) = &caller.limits.tenant {
+        let resolved = arca_api::tenant::resolve(verb, tenant, &mut arguments).and_then(|inner| {
+            if inner.is_some_and(|inner| !caller.admits(inner)) {
+                Err("the proposed action is outside this token's scope or tools")
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(why) = resolved {
+            return Ok(Some(error_reply(
+                id,
+                REFUSED,
+                why,
+                Some(json!({ "refusal": arca_api::tenant::OUTSIDE_TENANT })),
+            )));
+        }
+    }
     if let Err(why) = conforms(&(verb.params)(), &arguments) {
         return Ok(Some(result_reply(id, invalid_arguments(&why))));
+    }
+    // A token limited to named services is held to them here, before anything runs: on what the call touches, and on what
+    // a proposal would do once the owner approved it. Its limit is this node's, so it is never relayed to a linked one.
+    if let Some(services) = &caller.limits.services {
+        let outside = if verb.takes_node() && arguments.get(NODE).is_some() {
+            Err(arca_api::limits::Outside(format!(
+                "{} is refused: this token is limited to named services of this node, and a linked node does not hold its limit",
+                verb.name
+            )))
+        } else {
+            arca_api::limits::check(verb, services, &arguments)
+        };
+        if let Err(arca_api::limits::Outside(why)) = outside {
+            return Ok(Some(error_reply(
+                id,
+                REFUSED,
+                &why,
+                Some(json!({ "refusal": arca_api::limits::OUTSIDE_SERVICES })),
+            )));
+        }
     }
     // A destructive verb's `confirm` is the door's: it is taken out here, so the handler, and every approval it checks or
     // binds, sees the call without it. `false` refuses before the handler runs, so nothing changes and nothing is spent.
@@ -284,14 +351,30 @@ async fn call_tool(
             Some(json!({ "refusal": NOT_CONFIRMED })),
         )));
     }
+    // A call that names a linked node is relayed to it, here, after the caller's own scope and tool list were checked
+    // above: the linked node's token never widens what this caller may call. Nothing below runs for it, so this kernel's
+    // terminal is never asked about a plan that waits on another node.
+    if verb.takes_node()
+        && let Some(node) = arguments
+            .as_object_mut()
+            .and_then(|fields| fields.remove(NODE))
+    {
+        let node = node.as_str().unwrap_or_default().to_string();
+        return Ok(Some(
+            relay_to_node(server, id, verb.name, node, arguments).await,
+        ));
+    }
     let Some(handler) = server.handlers.get(name).cloned() else {
         return Ok(Some(error_reply(id, unknown_tool, "not_found", None)));
     };
     // Whether the terminal of this caller may be asked to approve the plan this call answers with, and, on a retry of
     // `2026-07-28` that carries a state of ours, what the client answered.
-    let terminal = terminal_for(server, caller, params, era);
+    let asked = terminal_for(server, caller, params, era);
+    let terminal = asked.as_ref().map(|(terminal, _, _)| *terminal);
     let call = crate::elicit::call_digest(name, &arguments);
     let mut asking = terminal.is_some();
+    // Whether this is the retry of a call that sent the owner to confirm with a passkey: it is never sent there twice.
+    let mut stepped = false;
     if let (Some(terminal), Era::Modern) = (terminal, era)
         && let Some(state) = params.get("requestState").and_then(Value::as_str)
     {
@@ -305,6 +388,42 @@ async fn call_tool(
                 )));
             }
             crate::elicit::State::Expired => asking = false,
+            crate::elicit::State::StepUp => stepped = true,
+            crate::elicit::State::Many { plans, listing } => {
+                let responses = params.get("inputResponses");
+                let said: Vec<crate::elicit::Answer> = plans
+                    .iter()
+                    .map(|(plan, _)| {
+                        responses
+                            .and_then(|responses| responses.get(plan))
+                            .map_or(crate::elicit::Answer::Left, crate::elicit::answer)
+                    })
+                    .collect();
+                // A state is spent once, by the first answer that decides anything: a second use is as a forged one.
+                if said
+                    .iter()
+                    .any(|answer| *answer != crate::elicit::Answer::Left)
+                    && !terminal.claim(state, now_seconds())
+                {
+                    return Ok(Some(error_reply(
+                        id,
+                        INVALID_PARAMS,
+                        "requestState is not valid for this call",
+                        None,
+                    )));
+                }
+                let mut decisions = Vec::new();
+                for ((plan, created_at), answer) in plans.iter().zip(said) {
+                    decisions.push(decide(terminal, caller, plan, *created_at, answer).await);
+                }
+                let approving = Approving {
+                    verb: *verb,
+                    proposal: listing,
+                    only_looks: server.only_looks,
+                    log: Arc::clone(&server.log),
+                };
+                return Ok(Some(many_reply(id, approving, decisions)));
+            }
             crate::elicit::State::Plan { plan, proposal } => {
                 let answer = params
                     .get("inputResponses")
@@ -331,17 +450,63 @@ async fn call_tool(
                         approved_reply(terminal, caller, id, &plan, approving).await,
                     ));
                 }
+                // A no from the owner's signed-in session declines the plan: the state is spent, and the answer is the
+                // proposal the question stated, declined. The call is not run again, so it does not propose it anew.
+                if answer.map(crate::elicit::answer) == Some(crate::elicit::Answer::No) {
+                    if !terminal.claim(state, now_seconds()) {
+                        return Ok(Some(error_reply(
+                            id,
+                            INVALID_PARAMS,
+                            "requestState is not valid for this call",
+                            None,
+                        )));
+                    }
+                    let created_at = proposal["createdAt"].as_u64().unwrap_or(0);
+                    if decline(terminal, caller, &plan, created_at).await {
+                        let approving = Approving {
+                            verb: *verb,
+                            proposal,
+                            only_looks: server.only_looks,
+                            log: Arc::clone(&server.log),
+                        };
+                        return Ok(Some(declined_reply(id, caller, approving)));
+                    }
+                }
                 // A decline, a cancel or no answer leaves the plan waiting: the call answers as it would without asking.
                 asking = false;
             }
         }
     }
+    // What a limited token's answer is cut by: the call's own arguments, which the handler takes.
+    let limited = caller
+        .limits
+        .services
+        .clone()
+        .map(|services| (services, arguments.clone()));
     let owned_caller = caller.clone();
-    let outcome = tokio::task::spawn_blocking(move || handler.call(arguments, &owned_caller)).await;
+    // A read-only call joins an identical one still running, by the same caller (token, scope, tool list and limits)
+    // with the same arguments, instead of starting a handler of its own: a caller that gave up does not stop its
+    // handler, so retries would pile them up.
+    let outcome = if verb.read_only_hint() {
+        let key = crate::flight::Flights::key(name, &format!("{caller:?}"), &arguments);
+        match server
+            .reads
+            .run(key, move || handler.call(arguments, &owned_caller))
+            .await
+        {
+            crate::flight::Ran::Answered(result) => Ok(result),
+            crate::flight::Ran::Panicked => Err(true),
+            crate::flight::Ran::Stopped => Err(false),
+        }
+    } else {
+        tokio::task::spawn_blocking(move || handler.call(arguments, &owned_caller))
+            .await
+            .map_err(|stopped| stopped.is_panic())
+    };
     let result = match outcome {
         Ok(result) => result,
-        Err(stopped) => {
-            let why = if stopped.is_panic() {
+        Err(panicked) => {
+            let why = if panicked {
                 "its handler panicked"
             } else {
                 "its handler was stopped before it answered"
@@ -354,7 +519,28 @@ async fn call_tool(
         }
     };
     match result {
-        Ok(value) => {
+        Ok(mut value) => {
+            if let Some(tenant) = &caller.limits.tenant {
+                arca_api::tenant::cut(verb, tenant, &mut value);
+            }
+            let value = match &limited {
+                None => value,
+                Some((services, args)) => {
+                    match arca_api::limits::cut(verb, services, args, value) {
+                        Some(value) => value,
+                        None => {
+                            (server.log)(&internal_line(
+                                name,
+                                "its answer has no cut for a token limited to named services",
+                            ));
+                            return Ok(Some(result_reply(
+                                id,
+                                tool_failure("internal", "the tool failed"),
+                            )));
+                        }
+                    }
+                }
+            };
             let (cut, value) = match (verb.cut)(&value) {
                 Some(capped) => (
                     Some(
@@ -375,9 +561,27 @@ async fn call_tool(
                     tool_failure("internal", "the tool failed"),
                 )));
             }
-            let waiting = terminal
-                .filter(|_| asking)
-                .and_then(|t| t.approver.pending(name, &value).map(|plan| (t, plan)));
+            let asked = asked.filter(|_| asking);
+            // A plan whose question is open on the session's stream now is not asked on the call too.
+            let many: Vec<PendingPlan> = asked
+                .as_ref()
+                .map(|(terminal, _, _)| {
+                    terminal
+                        .approver
+                        .waiting(name, &value, caller)
+                        .into_iter()
+                        .filter(|plan| !terminal.on_stream(plan))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let waiting = asked
+                .as_ref()
+                .filter(|(_, asking, modes)| *asking == Asking::Yes && modes.form)
+                .and_then(|(t, _, _)| {
+                    t.approver
+                        .pending(name, &value, caller)
+                        .map(|plan| (*t, plan))
+                });
             let approving = Approving {
                 verb: *verb,
                 proposal: value.clone(),
@@ -388,9 +592,66 @@ async fn call_tool(
                 id.clone(),
                 tool_result(verb, value, cut.as_deref(), server.only_looks),
             );
+            if let Some((terminal, asking, modes)) = asked.filter(|_| !many.is_empty()) {
+                let step_up = match asking {
+                    Asking::Yes if modes.form => None,
+                    Asking::StepUp { url } if modes.url && !stepped => Some(url),
+                    _ => return Ok(Some(reply)),
+                };
+                return Ok(Some(match (era, step_up) {
+                    (Era::Modern, Some(url)) => {
+                        let state = terminal.sign_step_up(&caller.token_id, &call, now_seconds());
+                        result_reply(id, step_up_required(&url, &state))
+                    }
+                    (Era::Modern, None) => {
+                        // A plan a stream took meanwhile is left to the stream.
+                        let many: Vec<PendingPlan> = many
+                            .into_iter()
+                            .filter(|plan| terminal.claim_for_call(plan, now_seconds()))
+                            .collect();
+                        if many.is_empty() {
+                            return Ok(Some(reply));
+                        }
+                        let state = terminal.sign_many(
+                            &caller.token_id,
+                            &many,
+                            &approving.proposal,
+                            &call,
+                            now_seconds(),
+                        );
+                        result_reply(id, many_required(&many, &state, caller.is_issued()))
+                    }
+                    (Era::Legacy, step_up) => {
+                        let asking = ManyAsk {
+                            plans: many,
+                            step_up,
+                            form: modes.form,
+                        };
+                        match ask_many_on_stream(
+                            server,
+                            caller,
+                            id,
+                            asking,
+                            reply.clone(),
+                            approving,
+                        ) {
+                            Some(messages) => {
+                                *stream_out = Some(messages);
+                                Value::Null
+                            }
+                            None => reply,
+                        }
+                    }
+                }));
+            }
             let Some((terminal, plan)) = waiting else {
                 return Ok(Some(reply));
             };
+            // A plan whose question is open on the session's stream is not asked on the call too; one asked here is not
+            // put to the stream after.
+            if !terminal.claim_for_call(&plan, now_seconds()) {
+                return Ok(Some(reply));
+            }
             match era {
                 Era::Modern => {
                     let state = terminal.sign(
@@ -402,7 +663,7 @@ async fn call_tool(
                     );
                     Ok(Some(result_reply(
                         id,
-                        input_required(&plan.message, &state),
+                        input_required(&plan.message, &state, caller.is_issued()),
                     )))
                 }
                 Era::Legacy => {
@@ -443,6 +704,81 @@ async fn call_tool(
     }
 }
 
+/// One call relayed to the linked node `node`: that node's reply as it wrote it, with [`LINKED_NODE`] naming it in a
+/// result's structured content or in a refusal's `data`, and a last text block naming it on a tool result that carries no
+/// structured content. Every field the node wrote is left as it wrote it, so the answer still fits the tool's own
+/// `outputSchema`. A name that is not linked is an invalid argument; a node that cannot be asked is a refusal that names
+/// it.
+async fn relay_to_node(
+    server: &Arc<Server>,
+    id: Value,
+    verb: &'static str,
+    node: String,
+    arguments: Value,
+) -> Value {
+    let Some(linked) = server.linked.clone() else {
+        return result_reply(
+            id,
+            invalid_arguments(&format!(
+                "/{NODE}: this kernel has no linked nodes; leave {NODE} out to ask this kernel"
+            )),
+        );
+    };
+    let asked = node.clone();
+    let outcome = tokio::task::spawn_blocking(move || linked.relay(&asked, verb, arguments)).await;
+    match outcome {
+        Ok(Ok(reply)) => relayed_reply(id, &node, reply),
+        Ok(Err(CallError::Invalid(why))) => result_reply(id, invalid_arguments(&why)),
+        Ok(Err(refused)) if refused.refusal().is_some() => {
+            let message = refused.refusal().map_or("", |(_, message)| message);
+            let mut data = refused.refusal_data().unwrap_or_else(|| json!({}));
+            data[LINKED_NODE] = json!(node);
+            error_reply(id, REFUSED, message, Some(data))
+        }
+        Ok(Err(other)) => {
+            (server.log)(&internal_line(
+                verb,
+                &format!("the relay to a linked node failed ({other:?})"),
+            ));
+            result_reply(id, tool_failure("internal", "the tool failed"))
+        }
+        Err(_) => {
+            (server.log)(&internal_line(
+                verb,
+                "the relay to a linked node was stopped before it answered",
+            ));
+            result_reply(id, tool_failure("internal", "the tool failed"))
+        }
+    }
+}
+
+/// A linked node's JSON-RPC `reply` under this request's `id`, with [`LINKED_NODE`] added (see [`relay_to_node`]).
+fn relayed_reply(id: Value, node: &str, mut reply: Value) -> Value {
+    if let Some(error) = reply.get_mut("error").filter(|error| error.is_object()) {
+        let code = error["code"].as_i64().unwrap_or(REFUSED);
+        let message = error["message"].as_str().unwrap_or_default().to_string();
+        let mut data = match error.get_mut("data").map(Value::take) {
+            Some(Value::Object(data)) => data,
+            _ => serde_json::Map::new(),
+        };
+        data.insert(LINKED_NODE.to_string(), json!(node));
+        return error_reply(id, code, &message, Some(Value::Object(data)));
+    }
+    let mut result = reply
+        .get_mut("result")
+        .map(Value::take)
+        .unwrap_or_else(|| json!({}));
+    if let Some(structured) = result
+        .get_mut("structuredContent")
+        .and_then(Value::as_object_mut)
+    {
+        structured.insert(LINKED_NODE.to_string(), json!(node));
+    } else if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+        content.push(json!({ "type": "text", "text": format!("{LINKED_NODE}: {node}") }));
+    }
+    result_reply(id, result)
+}
+
 /// The unix time in seconds.
 fn now_seconds() -> u64 {
     std::time::SystemTime::now()
@@ -450,37 +786,288 @@ fn now_seconds() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-/// The terminal of `caller`, when it may be asked: the server has a way to approve, the caller holds the admin scope, and
-/// its client declared elicitation (at `initialize` on `2025-11-25`, in this request's own `_meta` on `2026-07-28`).
+/// The terminal of `caller`, when it may be asked: the server has a way to approve, the node says this caller may be asked
+/// ([`crate::elicit::TerminalApprover::may_ask`]), and its client declared elicitation (at `initialize` on `2025-11-25`,
+/// in this request's own `_meta` on `2026-07-28`). With it, whether it may be asked now and the modes its client declared.
 fn terminal_for<'a>(
     server: &'a Server,
     caller: &Caller,
     params: &Value,
     era: Era,
-) -> Option<&'a crate::elicit::Terminal> {
+) -> Option<(&'a crate::elicit::Terminal, Asking, Modes)> {
     let terminal = server.terminal.as_ref()?;
-    if caller.scope != Scope::Admin {
+    let asking = terminal.approver.may_ask(caller);
+    if asking == Asking::No {
         return None;
     }
-    let declared = match era {
-        Era::Legacy => terminal.is_capable(&caller.token_id),
-        Era::Modern => crate::elicit::declares_elicitation(
-            params
+    let modes = match era {
+        Era::Legacy => terminal.modes(&caller.token_id),
+        Era::Modern => {
+            let declared = params
                 .get("_meta")
-                .and_then(|meta| meta.get(version::CAPABILITIES_META)),
-        ),
+                .and_then(|meta| meta.get(version::CAPABILITIES_META));
+            Modes {
+                form: crate::elicit::declares_elicitation(declared),
+                url: crate::elicit::declares_url(declared),
+            }
+        }
     };
-    declared.then_some(terminal)
+    (modes.form || modes.url).then_some((terminal, asking, modes))
+}
+
+/// The `2026-07-28` result that asks about several plans at once: one form request each, keyed by the plan's id.
+fn many_required(plans: &[PendingPlan], state: &str, declines: bool) -> Value {
+    let requests: serde_json::Map<String, Value> = plans
+        .iter()
+        .map(|plan| {
+            (
+                plan.id.clone(),
+                json!({
+                    "method": "elicitation/create",
+                    "params": crate::elicit::request_params(&plan.message, declines)
+                }),
+            )
+        })
+        .collect();
+    json!({
+        "resultType": "input_required",
+        "inputRequests": Value::Object(requests),
+        "requestState": state
+    })
+}
+
+/// The `2026-07-28` result that sends the owner to confirm with a passkey at `url` (URL mode); the retry asks again.
+fn step_up_required(url: &str, state: &str) -> Value {
+    json!({
+        "resultType": "input_required",
+        "inputRequests": {
+            crate::elicit::STEP_UP_KEY: {
+                "method": "elicitation/create",
+                "params": crate::elicit::url_params(crate::elicit::STEP_UP_MESSAGE, url, crate::elicit::STEP_UP_KEY)
+            }
+        },
+        "requestState": state
+    })
+}
+
+/// What a `2025-11-25` stream asks about several plans: the plans, the page to confirm at first when the session must, and
+/// whether its client takes forms.
+struct ManyAsk {
+    plans: Vec<PendingPlan>,
+    step_up: Option<String>,
+    form: bool,
+}
+
+/// Opens the SSE stream of a `2025-11-25` listing call that asks about several plans. When the session must confirm with a
+/// passkey first, a URL-mode request sends the owner to the page, and the stream waits until the session may be asked,
+/// then says the confirmation is complete. Each plan is then asked in turn; a yes approves and runs it. The last message is
+/// the call's reply: the listing with what was decided. A decline, a timeout or a closed stream leaves the rest waiting.
+fn ask_many_on_stream(
+    server: &Arc<Server>,
+    caller: &Caller,
+    id: Value,
+    asking: ManyAsk,
+    normal: Value,
+    approving: Approving,
+) -> Option<tokio::sync::mpsc::Receiver<Value>> {
+    server.terminal.as_ref()?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Value>(4);
+    let server = Arc::clone(server);
+    let caller = caller.clone();
+    tokio::spawn(async move {
+        let Some(terminal) = server.terminal.as_ref() else {
+            return;
+        };
+        if let Some(url) = asking.step_up {
+            let Some((request_id, answer)) = terminal.expect(&caller.token_id) else {
+                let _ = tx.send(normal).await;
+                return;
+            };
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "elicitation/create",
+                "params": crate::elicit::url_params(crate::elicit::STEP_UP_MESSAGE, &url, &request_id)
+            });
+            if tx.send(request).await.is_err() {
+                terminal.forget(&request_id);
+                return;
+            }
+            let answered = tokio::select! {
+                answered = tokio::time::timeout(terminal.timeout, answer) => answered.ok().and_then(Result::ok),
+                () = tx.closed() => None,
+            };
+            terminal.forget(&request_id);
+            if answered.is_none_or(|response| response["result"]["action"] != "accept") {
+                let _ = tx.send(normal).await;
+                return;
+            }
+            let deadline = tokio::time::Instant::now() + terminal.timeout;
+            while terminal.approver.may_ask(&caller) != Asking::Yes {
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = tx.send(normal).await;
+                    return;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                    () = tx.closed() => return,
+                }
+            }
+            let complete = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/elicitation/complete",
+                "params": { "elicitationId": request_id }
+            });
+            if tx.send(complete).await.is_err() {
+                return;
+            }
+            if !asking.form {
+                let _ = tx.send(normal).await;
+                return;
+            }
+        }
+        let mut decisions = Vec::new();
+        for plan in asking.plans {
+            // Asked here on the owner's request, it is not put to the session's stream after; one a stream took meanwhile is
+            // left to the stream.
+            if !terminal.claim_for_call(&plan, now_seconds()) {
+                continue;
+            }
+            let Some((request_id, answer)) = terminal.expect(&caller.token_id) else {
+                break;
+            };
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "elicitation/create",
+                "params": crate::elicit::request_params(&plan.message, caller.is_issued())
+            });
+            if tx.send(request).await.is_err() {
+                terminal.forget(&request_id);
+                return;
+            }
+            let answered = tokio::select! {
+                answered = tokio::time::timeout(terminal.timeout, answer) => answered.ok().and_then(Result::ok),
+                () = tx.closed() => {
+                    terminal.forget(&request_id);
+                    return;
+                }
+            };
+            terminal.forget(&request_id);
+            let said = answered.map_or(crate::elicit::Answer::Left, |response| {
+                crate::elicit::answer(&response["result"])
+            });
+            decisions.push(decide(terminal, &caller, &plan.id, plan.created_at, said).await);
+        }
+        let _ = tx.send(many_reply(id, approving, decisions)).await;
+    });
+    Some(rx)
+}
+
+/// Asks the node to decline `plan`, made at `created_at`, after `caller` said no. Answers whether it was declined.
+async fn decline(
+    terminal: &crate::elicit::Terminal,
+    caller: &Caller,
+    plan: &str,
+    created_at: u64,
+) -> bool {
+    let approver = Arc::clone(&terminal.approver);
+    let (owned_caller, owned_plan) = (caller.clone(), plan.to_string());
+    tokio::task::spawn_blocking(move || approver.decline(&owned_plan, created_at, &owned_caller))
+        .await
+        .unwrap_or(false)
+}
+
+/// The reply of a call whose plan the owner's signed-in session said no to, and the node declined: the proposal as the
+/// question showed it, with `declinedIn`. It passes the same result check as any answer.
+fn declined_reply(id: Value, caller: &Caller, approving: Approving) -> Value {
+    let Approving {
+        verb,
+        mut proposal,
+        only_looks,
+        log,
+    } = approving;
+    proposal["declinedIn"] = json!("terminal");
+    if let Err(why) = conforms(&(verb.result)(), &proposal) {
+        log(&internal_line(
+            verb.name,
+            &format!("its declined answer does not fit the verb's result schema ({why})"),
+        ));
+        return result_reply(id, tool_failure("internal", "the tool failed"));
+    }
+    let summary = (verb.summary_text)(&proposal);
+    let mut result = tool_result(&verb, proposal, None, only_looks);
+    result["content"][0]["text"] = json!(format!(
+        "declined in the owner's signed-in session {}: {summary}",
+        caller.token_id
+    ));
+    result_reply(id, result)
+}
+
+/// What became of one plan asked about: approved and run, refused when approved, declined, or left waiting on its card.
+pub(crate) async fn decide(
+    terminal: &crate::elicit::Terminal,
+    caller: &Caller,
+    plan: &str,
+    created_at: u64,
+    answer: crate::elicit::Answer,
+) -> Value {
+    match answer {
+        crate::elicit::Answer::Yes => {}
+        crate::elicit::Answer::No => {
+            let decision = if decline(terminal, caller, plan, created_at).await {
+                "declined"
+            } else {
+                "left"
+            };
+            return json!({ "id": plan, "decision": decision });
+        }
+        crate::elicit::Answer::Left => return json!({ "id": plan, "decision": "left" }),
+    }
+    let approver = Arc::clone(&terminal.approver);
+    let (owned_caller, owned_plan) = (caller.clone(), plan.to_string());
+    let run = tokio::task::spawn_blocking(move || {
+        approver.approve(&owned_plan, created_at, &owned_caller)
+    })
+    .await;
+    match run {
+        Ok(Ok(output)) => json!({ "id": plan, "decision": "approved", "result": output }),
+        Ok(Err(refused)) => json!({
+            "id": plan,
+            "decision": "refused",
+            "message": refused.refusal().map_or("the plan was not run", |(_, message)| message),
+        }),
+        Err(_) => json!({ "id": plan, "decision": "refused", "message": "the plan was not run" }),
+    }
+}
+
+/// The reply of a listing whose plans were asked about: the listing as it was shown, with what was decided for each.
+fn many_reply(id: Value, approving: Approving, decisions: Vec<Value>) -> Value {
+    let Approving {
+        verb,
+        mut proposal,
+        only_looks,
+        log,
+    } = approving;
+    proposal["decisions"] = json!(decisions);
+    if let Err(why) = conforms(&(verb.result)(), &proposal) {
+        log(&internal_line(
+            verb.name,
+            &format!("its answer with decisions does not fit the verb's result schema ({why})"),
+        ));
+        return result_reply(id, tool_failure("internal", "the tool failed"));
+    }
+    result_reply(id, tool_result(&verb, proposal, None, only_looks))
 }
 
 /// The `2026-07-28` result that asks for input: one elicitation request and the state the client sends back with its answer.
-fn input_required(message: &str, state: &str) -> Value {
+fn input_required(message: &str, state: &str, declines: bool) -> Value {
     json!({
         "resultType": "input_required",
         "inputRequests": {
             crate::elicit::APPROVE_KEY: {
                 "method": "elicitation/create",
-                "params": crate::elicit::request_params(message)
+                "params": crate::elicit::request_params(message, declines)
             }
         },
         "requestState": state
@@ -505,7 +1092,7 @@ fn ask_on_stream(
         "jsonrpc": "2.0",
         "id": request_id,
         "method": "elicitation/create",
-        "params": crate::elicit::request_params(&plan.message)
+        "params": crate::elicit::request_params(&plan.message, caller.is_issued())
     });
     if tx.try_send(request).is_err() {
         terminal.forget(&request_id);
@@ -522,9 +1109,17 @@ fn ask_on_stream(
             () = tx.closed() => None,
         };
         terminal.forget(&request_id);
-        let reply = match decision {
-            Some(response) if crate::elicit::is_yes(&response["result"]) => {
+        let said = decision.map_or(crate::elicit::Answer::Left, |response| {
+            crate::elicit::answer(&response["result"])
+        });
+        let reply = match said {
+            crate::elicit::Answer::Yes => {
                 approved_reply(terminal, &caller, id, &plan.id, approving).await
+            }
+            crate::elicit::Answer::No
+                if decline(terminal, &caller, &plan.id, plan.created_at).await =>
+            {
+                declined_reply(id, &caller, approving)
             }
             _ => normal,
         };
@@ -578,8 +1173,13 @@ async fn approved_reply(
             }
             let summary = (verb.summary_text)(&proposal);
             let mut result = tool_result(&verb, proposal, None, only_looks);
+            let by = if caller.is_issued() {
+                "the owner's signed-in session"
+            } else {
+                "admin token"
+            };
             result["content"][0]["text"] = json!(format!(
-                "approved in the terminal by admin token {} and run: {summary}",
+                "approved in the terminal by {by} {} and run: {summary}",
                 caller.token_id
             ));
             result_reply(id, result)
@@ -814,6 +1414,7 @@ mod tests {
             cut: |_| Some(json!({ "cut": true })),
             params: || json!({ "type": "object", "properties": {} }),
             result: || json!({ "type": "array", "items": { "type": "string" } }),
+            target: arca_api::limits::Target::Node,
         }
     }
 
@@ -910,15 +1511,17 @@ mod tests {
         );
 
         let list = arca_api::verb("service_list").unwrap();
-        let row = json!({"name":"svc","template":"nats","state":"running","ipv4":"192.0.2.10","ports":[],"links":[],"published":null,"lanPort":null});
+        let row = json!({"name":"svc","template":"nats","state":"running","ipv4":"192.0.2.10","ports":[],"links":[],"published":null,"lanPort":null,
+            "id":null,"uuid":null,"createdAt":null,"startedAt":null,"limits":null,"data":null,"labels":{}});
         let original = json!({"services": vec![row; 259]});
         let cut = arca_api::verbs::service_cut_description(list.name, &original).unwrap();
         let capped = (list.cut)(&original).unwrap();
         conforms(&(list.result)(), &capped).unwrap();
         let result = tool_result(list, capped, Some(&cut), false);
         let rows = "\n- svc (nats): running at 192.0.2.10".repeat(50);
+        assert_eq!(result["content"][0]["text"], UNTRUSTED_NOTE);
         assert_eq!(
-            result["content"][0]["text"],
+            result["content"][1]["text"],
             format!(
                 "256 service(s){rows}\n- and 206 more\n(truncated: 3 service row(s) omitted of 259 original row(s))"
             )

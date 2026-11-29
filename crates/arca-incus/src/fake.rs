@@ -3,14 +3,14 @@
 //!
 //! GET routes: `/1.0`, `/1.0/projects?recursion=1`, `/1.0/instances?all-projects=true&recursion=1`,
 //! `/1.0/instances?all-projects=true&recursion=2`, `/1.0/storage-pools?recursion=1`, `/1.0/storage-pools/<pool>` (its driver set by
-//! [`FakeIncus::set_pool_driver`]), `/1.0/storage-pools/<pool>/resources`,
+//! [`FakeIncus::set_pool_driver`], its config by [`FakeIncus::set_pool_config`]), `/1.0/storage-pools/<pool>/resources`,
 //! `/1.0/networks?recursion=1` and `/1.0/networks/<name>/state` (the host's interfaces, set by
 //! [`FakeIncus::set_host_interfaces`]), every object path, `/1.0/operations?all-projects=true&recursion=1`, and
 //! `/1.0/operations/<id>` with its `/wait`. Any other GET is 404.
 //!
 //! The `recursion=2` instance listing is the `recursion=1` rows, each with a `state` object. A running instance's `state` holds
 //! `cpu.usage` (nanoseconds) and `memory.usage` (bytes), set by [`FakeIncus::set_instance_usage`] and zero until a test sets them.
-//! A running instance's cards are in its `state` only when [`FakeIncus::set_live_network`] set them. A stopped instance's `state` is `null`. [`FakeIncus::set_last_used`] sets an instance's `last_used_at`, as a start does.
+//! A running instance's cards are in its `state` only when [`FakeIncus::set_live_network`] set them. A stopped instance's `state` is `null`. [`FakeIncus::set_last_used`] sets an instance's `last_used_at`, as a start does (a start through the fake sets it too).
 //!
 //! Operations: the listing groups every operation the fake holds by its status in lower case, as Incus does. A held operation
 //! ([`FakeIncus::hold_operation`], [`FakeIncus::hold_create`]) stays running (status code 103) and names its object in
@@ -53,18 +53,22 @@
 //! included, is refused when the container's init would get other arguments than its `oci.entrypoint` names, by the chain
 //! Incus 7.6 runs and the split of the node's liblxc ([`lxc_execute_argv`], [`FakeIncus::set_lxc_split`]), and when an
 //! `environment.*` value holds a line break or a carriage return, as Incus 7.6 refuses either at start. A graceful stop can be made to
-//! outlast its timeout ([`FakeIncus::hang_stop`]), and then only `force: true` stops it. A NIC's MAC is its device's `hwaddr`,
+//! outlast its timeout ([`FakeIncus::hang_stop`]), and then only `force: true` stops it. A test can refuse a start
+//! ([`FakeIncus::refuse_start`], [`FakeIncus::refuse_start_once`]), a restart's start half with it, which leaves the instance
+//! stopped, and hold a stop or a restart past its caller's wait ([`FakeIncus::hold_state`]): a held restart's start half
+//! is pending until the operation ends, and a start sent meanwhile joins it ([`FakeIncus::joined_starts`]). A NIC's MAC is its device's `hwaddr`,
 //! else its `volatile.<dev>.hwaddr`, else one the start
 //! generates and keeps there. Its IPv4 is its device's `ipv4.address`, else the lease its MAC holds in the DHCP lease table,
 //! else a fresh one the start leases ([`FakeIncus::set_lease`]; `/1.0/networks/<n>/leases`). A lease a start pins, or one
 //! [`FakeIncus::set_static_lease`] gives, is listed as static, as Incus lists the lease a NIC's `ipv4.address` names; any other
 //! as dynamic. Snapshots and backups are
 //! served under `/1.0/instances/<i>/snapshots` and `/1.0/instances/<i>/backups`, a custom volume's snapshots under
-//! `/1.0/storage-pools/<p>/volumes/custom/<v>/snapshots`; a snapshot has a `created_at`, and an instance or a volume is
-//! deleted with its snapshots. A migration push carries the object's snapshots, their `created_at` in whole seconds as
-//! Incus's migration does; a refresh matches snapshots by name and that second, deletes on the target the ones
-//! the source no longer holds and sends only what was written ([`FakeIncus::write_data`]) since the newest snapshot both
-//! sides hold, or the whole object when they share none ([`FakeIncus::streams`]). A POST to an instance moves it to the project
+//! `/1.0/storage-pools/<p>/volumes/custom/<v>/snapshots`, restored by a PUT of the volume naming `restore`; a snapshot has
+//! a `created_at`, and an instance or a volume is deleted with its snapshots. A migration push carries the object's
+//! snapshots, their `created_at` in whole seconds as Incus's migration does; a refresh matches snapshots by name and that
+//! second, deletes on the target the ones the source no longer holds and sends only what was written
+//! ([`FakeIncus::write_data`]) since the newest snapshot both sides hold, or the whole object when they share none
+//! ([`FakeIncus::streams`]). A POST to an instance moves it to the project
 //! its body names: it must be stopped, the target project must exist, and, as on Incus 7.5, the move is a copy that gets a new
 //! `volatile.uuid`. When a PATCH or a move takes a device out of the expanded devices, or changes it in more than its addresses, the fake clears that device's `volatile.<dev>.*` keys as Incus's `deviceVolatileReset`
 //! does: every one when the device goes or changes type, and otherwise each one whose key the new device sets. A restricted
@@ -75,9 +79,9 @@
 //!
 //! The fake records each request, and each write with the names of the config keys it carried. It never records a value.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -207,19 +211,31 @@ pub struct FakeIncus {
 }
 
 /// What every connection shares: the objects, the logs and the switches.
+#[path = "fake_images.rs"]
+mod images;
+
 struct Shared {
     service: Mutex<ServiceFake>,
     store: Mutex<Store>,
     requests: Mutex<Vec<RecordedRequest>>,
     writes: Mutex<Vec<WriteRecord>>,
     reject_config: Mutex<Vec<String>>,
+    image_failure: Mutex<Option<String>>,
+    image_races: Mutex<Vec<images::PropertyRace>>,
+    reject_device_limits: AtomicBool,
     reject_patch: Mutex<Vec<String>>,
+    dropped_patches: Mutex<Vec<(String, bool)>>,
+    late_patches: Mutex<Vec<String>>,
+    racing_patches: Mutex<Vec<(String, String, String)>>,
+    pending_patches: Mutex<Vec<Request>>,
     reject_delete: Mutex<Vec<String>>,
     fail_create_start: AtomicBool,
     /// How the node's liblxc splits a container's command, which decides whether its entrypoint starts.
     lxc_split: Mutex<LxcSplit>,
     host_interfaces: Mutex<Vec<HostInterface>>,
     host_netmasks: Mutex<BTreeMap<IpAddr, u8>>,
+    /// What `/os/1.0/system/network` answers, as incus-osd does on IncusOS; `None` answers 404, as any other host does.
+    os_network: Mutex<Option<Value>>,
     operations_unreadable: AtomicBool,
     /// Reads the fake answers badly: each a path prefix, how many reads are left, and what happens to them.
     read_faults: Mutex<Vec<(String, u32, ReadFault)>>,
@@ -228,24 +244,39 @@ struct Shared {
     console: Mutex<BTreeMap<(String, String), String>>,
     /// What an instance's program does after each start, by project and name: how many reads of the instance it stays
     /// running for, and what it has written to its console when it exits by itself.
-    exit_plans: Mutex<BTreeMap<(String, String), (u32, String)>>,
+    exit_plans: Mutex<BTreeMap<(String, String), ExitPlan>>,
     /// The exits armed by a start that has not ended yet.
     exits: Mutex<BTreeMap<(String, String), (u32, String)>>,
+    /// Instances something outside the kernel starts, by project and name: how many reads of the instance it still
+    /// reads as it is before it reads Running.
+    outside_starts: Mutex<BTreeMap<(String, String), u32>>,
     /// The rebuilds each instance took, in order: `store` for the store's copy, `registry` for a registry's.
     rebuilds: Mutex<BTreeMap<(String, String), Vec<String>>>,
     /// The instances whose rebuild from the store's copy is refused, and whether one from a registry is refused too.
     rebuild_refusals: Mutex<BTreeMap<(String, String), bool>>,
     /// The snapshots each instance was restored to, in order.
     restores: Mutex<BTreeMap<(String, String), Vec<String>>>,
+    /// The snapshots each custom volume was restored to, in order, by project and `<pool>/<volume>`.
+    volume_restores: Mutex<BTreeMap<(String, String), Vec<String>>>,
+    /// The power changes each instance was asked for, in order: `start`, `stop` or `restart`, whatever Incus answered.
+    state_actions: Mutex<BTreeMap<(String, String), Vec<String>>>,
     counter: AtomicU64,
     /// The `/1.0/resources` document the fake serves, when a test sets one.
     resources: Mutex<Option<Value>>,
     /// The driver each pool's own document names, by pool, set by [`FakeIncus::set_pool_driver`].
     pool_drivers: Mutex<BTreeMap<String, String>>,
+    /// The config keys each pool's own document holds, by pool, set by [`FakeIncus::set_pool_config`].
+    pool_configs: Mutex<BTreeMap<String, Map<String, Value>>>,
     /// The migrations this fake receives and sends ([`FakeIncus::link_migration`]).
     migration: Mutex<MigrationFake>,
     /// The fake a push from this one lands on, as a target daemon on the network would take it.
     peer: Mutex<Option<Arc<Shared>>>,
+}
+
+struct ExitPlan {
+    reads: u32,
+    output: String,
+    once: bool,
 }
 
 /// The served state: the server document, the pools, every object and every operation.
@@ -258,6 +289,12 @@ struct Store {
     held: BTreeMap<String, Held>,
     /// Creates a test armed with [`FakeIncus::hold_create`] that have not arrived yet.
     armed: Vec<Armed>,
+    /// State changes a test armed with [`FakeIncus::hold_state`] that have not arrived yet: the operation id each runs as,
+    /// by project and instance name.
+    held_states: BTreeMap<(String, String), ArmedState>,
+    /// The starts that joined a held restart's pending start half, as Incus hands a start the restart's lock: by project
+    /// and instance name, how many.
+    joined: BTreeMap<(String, String), u32>,
     /// The DHCP lease table, one lease per MAC.
     leases: Vec<Lease>,
     /// The instances whose graceful stop outlasts its timeout, by name, and whether a forced stop fails too.
@@ -269,6 +306,24 @@ struct Store {
     live: BTreeMap<(String, String), Value>,
     /// The root disk usage, in bytes, an instance reports in its state, by project and name.
     disk_usage: BTreeMap<(String, String), u64>,
+    /// The instances, by project and name, whose guest has no Incus agent: a running one reports `processes: -1`.
+    agentless: BTreeSet<(String, String)>,
+    /// The virtual machines, by project and name, whose Incus agent answers: a running one reports one process. Every
+    /// other running virtual machine reports `processes: -1`, as Incus does without the agent.
+    agents: BTreeSet<(String, String)>,
+    /// What a container's image keeps under `/run`, put on its root at every create and rebuild: absolute paths, a
+    /// directory's ending in `/`. Empty unless a test sets it with [`FakeIncus::set_image_run`].
+    image_run: Vec<String>,
+    /// The owner of an entry of `image_run` that is not root's, by its path in the same form.
+    image_run_owners: BTreeMap<String, u32>,
+    /// What each container's root disk holds under `/run`, by project and name, in the same form.
+    run_disk: BTreeMap<(String, String), BTreeSet<String>>,
+    /// What each snapshot's root held under `/run`, by project, instance and snapshot: a restore puts it back, as
+    /// Incus restores the whole root.
+    run_snapshots: BTreeMap<(String, String, String), BTreeSet<String>>,
+    /// The running containers Incus gave a memory `/run`, by project and name: Incus mounts one on an OCI container's
+    /// `/run` only when the root holds nothing there at its start.
+    run_memory: BTreeSet<(String, String)>,
 }
 
 /// One DHCP lease: the network, the MAC that holds it and its address, and whether a device's `ipv4.address` pinned it.
@@ -287,7 +342,15 @@ struct Held {
     lands: Option<Stored>,
     reverts: Option<Place>,
     then: Option<Then>,
+    /// The instance, by project and name, a held restart starts when it succeeds: its start half, still pending.
+    starts: Option<(String, String)>,
+    /// When the operation ends by itself, and its `err` then (`None` for success).
+    ends: Option<(Instant, Option<String>)>,
 }
+
+/// A state change a test armed with [`FakeIncus::hold_state`]: the operation id it runs as, and when it ends by itself
+/// after it arrives, with what `err`.
+type ArmedState = (String, Option<(Duration, Option<String>)>);
 
 /// What else a held operation does when it ends, told whether it succeeded and given the operation to finish.
 type Then = Box<dyn FnOnce(bool, &mut Value) + Send>;
@@ -333,7 +396,12 @@ enum Route {
     Resources,
     ListProjects,
     ListImages(String),
+    ImageAliases(String, Option<String>),
     ListInstances,
+    /// Every network ACL of every project, each with its `project`: `/1.0/network-acls?all-projects=true&recursion=1`.
+    ListAcls,
+    /// Every managed network of every project, each with its `project`: `/1.0/networks?all-projects=true&recursion=1`.
+    ListNetworks,
     ListInstancesWithState,
     ProjectInstancesWithState(String),
     /// One project's instances without their state: the `recursion=1` listing with a `project`.
@@ -341,16 +409,22 @@ enum Route {
     ListPools,
     HostInterfaces,
     HostInterfaceState(String),
+    /// incus-osd's `/os/1.0/system/network`.
+    OsNetwork,
     PoolResources(String),
     PoolObject(String),
+    /// A virtual machine's volume state, by its instance: Incus answers its total from the root device's size, else its own
+    /// 10 GiB default, never from the pool's `volume.size`.
+    VmVolumeState(Address),
     NetworkLeases(String),
     InstanceState(Address),
     InstanceRebuild(Address),
     Console(Address),
     InstanceSnapshots(Address),
-    InstanceBackups(Address),
-    /// A custom volume's snapshots: its address is a `vsnapshot` whose parent is `<pool>/<volume>`.
+    /// One custom volume's snapshots: `/1.0/storage-pools/<pool>/volumes/custom/<volume>/snapshots`; its address is a
+    /// `volume-snapshot` whose parent is `<pool>/<volume>`.
     VolumeSnapshots(Address),
+    InstanceBackups(Address),
     ListOperations,
     Operation(String),
     OperationWait(String),
@@ -368,8 +442,11 @@ impl Route {
             Route::Object(address) if address.kind == "instance" => {
                 &["GET", "POST", "PUT", "PATCH", "DELETE"]
             }
+            Route::Object(address) if address.kind == "image" => &["GET", "PUT", "PATCH", "DELETE"],
+            Route::ImageAliases(_, None) => &["POST"],
+            Route::ImageAliases(_, Some(_)) => &["GET", "DELETE"],
             Route::Object(address) if address.kind == "volume" => {
-                &["GET", "POST", "PATCH", "DELETE"]
+                &["GET", "POST", "PUT", "PATCH", "DELETE"]
             }
             Route::Object(_) => &["GET", "PATCH", "DELETE"],
             Route::InstanceState(_) => &["GET", "PUT"],
@@ -427,12 +504,21 @@ impl Shared {
             objects,
             operations: BTreeMap::new(),
             held: BTreeMap::new(),
+            held_states: BTreeMap::new(),
+            joined: BTreeMap::new(),
             armed: Vec::new(),
             leases: Vec::new(),
             hung: BTreeMap::new(),
             usage: BTreeMap::new(),
             live: BTreeMap::new(),
             disk_usage: BTreeMap::new(),
+            agentless: BTreeSet::new(),
+            agents: BTreeSet::new(),
+            image_run: Vec::new(),
+            image_run_owners: BTreeMap::new(),
+            run_disk: BTreeMap::new(),
+            run_snapshots: BTreeMap::new(),
+            run_memory: BTreeSet::new(),
         };
         for index in 0..store.objects.len() {
             store.expand(index, false);
@@ -443,11 +529,19 @@ impl Shared {
             requests: Mutex::new(Vec::new()),
             writes: Mutex::new(Vec::new()),
             reject_config: Mutex::new(Vec::new()),
+            image_failure: Mutex::new(None),
+            image_races: Mutex::new(Vec::new()),
+            reject_device_limits: AtomicBool::new(false),
             reject_patch: Mutex::new(Vec::new()),
+            dropped_patches: Mutex::new(Vec::new()),
+            late_patches: Mutex::new(Vec::new()),
+            racing_patches: Mutex::new(Vec::new()),
+            pending_patches: Mutex::new(Vec::new()),
             reject_delete: Mutex::new(Vec::new()),
             fail_create_start: AtomicBool::new(false),
             lxc_split: Mutex::new(LxcSplit::default()),
             host_interfaces: Mutex::new(Vec::new()),
+            os_network: Mutex::new(None),
             host_netmasks: Mutex::new(BTreeMap::new()),
             operations_unreadable: AtomicBool::new(false),
             read_faults: Mutex::new(Vec::new()),
@@ -455,12 +549,16 @@ impl Shared {
             console: Mutex::new(BTreeMap::new()),
             exit_plans: Mutex::new(BTreeMap::new()),
             exits: Mutex::new(BTreeMap::new()),
+            outside_starts: Mutex::new(BTreeMap::new()),
             rebuilds: Mutex::new(BTreeMap::new()),
             rebuild_refusals: Mutex::new(BTreeMap::new()),
             restores: Mutex::new(BTreeMap::new()),
+            volume_restores: Mutex::new(BTreeMap::new()),
+            state_actions: Mutex::new(BTreeMap::new()),
             counter: AtomicU64::new(1),
             resources: Mutex::new(None),
             pool_drivers: Mutex::new(BTreeMap::new()),
+            pool_configs: Mutex::new(BTreeMap::new()),
             migration: Mutex::new(MigrationFake::default()),
             peer: Mutex::new(None),
         }
@@ -504,10 +602,10 @@ fn whole_second(created: &str) -> String {
 }
 
 /// Where the snapshots of an object are kept: an instance's as `snapshot`s under its name, a custom volume's as
-/// `vsnapshot`s under `<pool>/<volume>`.
+/// `volume-snapshot`s under `<pool>/<volume>`.
 fn snapshot_place(kind: &str, parent: &str, name: &str) -> (&'static str, String) {
     if kind == "volume" {
-        ("vsnapshot", format!("{parent}/{name}"))
+        ("volume-snapshot", format!("{parent}/{name}"))
     } else {
         ("snapshot", name.to_string())
     }
@@ -569,10 +667,29 @@ impl FakeIncus {
     /// running for `reads` reads of it, then it is stopped and its console log is `output`. It records no write. A
     /// stop sent before the exit ends the run, and the console keeps what a test set.
     pub fn exit_after_start(&self, project: &str, name: &str, reads: u32, output: &str) {
+        self.plan_exit(project, name, reads, output, false);
+    }
+
+    /// Like [`Self::exit_after_start`], but only for the next start or restart.
+    pub fn exit_after_next_start(&self, project: &str, name: &str, reads: u32, output: &str) {
+        self.plan_exit(project, name, reads, output, true);
+    }
+
+    fn plan_exit(&self, project: &str, name: &str, reads: u32, output: &str, once: bool) {
         lock(&self.shared.exit_plans).insert(
             (project.to_string(), name.to_string()),
-            (reads, output.to_string()),
+            ExitPlan {
+                reads,
+                output: output.to_string(),
+                once,
+            },
         );
+    }
+
+    /// Makes the instance `name` in `project` read Running from its `reads`-th read on (0: the next read), as an
+    /// owner's start from elsewhere does. It records no write.
+    pub fn started_after_reads(&self, project: &str, name: &str, reads: u32) {
+        lock(&self.shared.outside_starts).insert((project.to_string(), name.to_string()), reads);
     }
 
     /// Takes back [`FakeIncus::exit_after_start`]: the instance runs until it is stopped.
@@ -589,10 +706,28 @@ impl FakeIncus {
             .unwrap_or_default()
     }
 
-    /// The snapshots the instance `name` in `project` was restored to, in order. A restore changes nothing else in the
-    /// fake: it keeps no root, and its config and devices are what they were.
+    /// The snapshots the instance `name` in `project` was restored to, in order. A restore puts back its saved
+    /// config, devices, profiles and the root files the fake models.
     pub fn restores(&self, project: &str, name: &str) -> Vec<String> {
         lock(&self.shared.restores)
+            .get(&(project.to_string(), name.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The snapshots the custom volume `volume` of the pool `pool` in `project` was restored to, in order.
+    pub fn volume_restores(&self, project: &str, pool: &str, volume: &str) -> Vec<String> {
+        lock(&self.shared.volume_restores)
+            .get(&(project.to_string(), format!("{pool}/{volume}")))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The power changes the instance `name` in `project` was asked for through a PUT of its state, in order: `start`,
+    /// `stop` or `restart`, each as it was asked, whether or not it was done. Every interruption of a running
+    /// service is a `stop` or a `restart` here.
+    pub fn state_actions(&self, project: &str, name: &str) -> Vec<String> {
+        lock(&self.shared.state_actions)
             .get(&(project.to_string(), name.to_string()))
             .cloned()
             .unwrap_or_default()
@@ -613,6 +748,38 @@ impl FakeIncus {
     /// Takes back [`FakeIncus::lose_image`] and [`FakeIncus::refuse_rebuild`].
     pub fn allow_rebuild(&self, project: &str, name: &str) {
         lock(&self.shared.rebuild_refusals).remove(&(project.to_string(), name.to_string()));
+    }
+
+    /// What every container's image keeps under `/run` from now on: absolute paths under `/run`, a directory's ending
+    /// in `/` (`/run/lock/`). Each later create and rebuild puts them on the container's root, as a Debian image's
+    /// `/run/lock` is, and Incus then mounts no memory `/run` on it at its start.
+    pub fn set_image_run(&self, paths: &[&str]) {
+        lock(&self.shared.store).image_run = paths.iter().map(|path| path.to_string()).collect();
+    }
+
+    /// Makes one entry of the image's `/run` (a path in the form of [`FakeIncus::set_image_run`]) the user `uid`'s, as
+    /// a non-root image's own directory there is. Every other entry is root's.
+    pub fn set_image_run_owner(&self, path: &str, uid: u32) {
+        lock(&self.shared.store)
+            .image_run_owners
+            .insert(path.to_string(), uid);
+    }
+
+    /// What the root disk of the container `name` in `project` holds under `/run` now, in the form of
+    /// [`FakeIncus::set_image_run`].
+    pub fn run_on_disk(&self, project: &str, name: &str) -> Vec<String> {
+        lock(&self.shared.store)
+            .run_disk
+            .get(&(project.to_string(), name.to_string()))
+            .map(|paths| paths.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether the container `name` in `project` runs with a memory `/run`: Incus gave it one at its last start.
+    pub fn run_in_memory(&self, project: &str, name: &str) -> bool {
+        lock(&self.shared.store)
+            .run_memory
+            .contains(&(project.to_string(), name.to_string()))
     }
 
     /// Sets the raw console log a project's instance serves from `/console`.
@@ -637,6 +804,15 @@ impl FakeIncus {
         lock(&self.shared.pool_drivers).insert(pool.to_string(), driver.to_string());
     }
 
+    /// Sets the config key `key` to `value` in the pool `pool`'s own document, `GET /1.0/storage-pools/<pool>`, which
+    /// holds no key until a test sets one. It records no write.
+    pub fn set_pool_config(&self, pool: &str, key: &str, value: &str) {
+        lock(&self.shared.pool_configs)
+            .entry(pool.to_string())
+            .or_default()
+            .insert(key.to_string(), Value::String(value.to_string()));
+    }
+
     /// Puts a network ACL in `project`, as a create by hand would. It records no write.
     pub fn add_acl(&self, project: &str, body: Value) {
         let mut store = lock(&self.shared.store);
@@ -653,16 +829,63 @@ impl FakeIncus {
         });
     }
 
+    /// Puts a network in `project`, as a create by hand would. It records no write.
+    pub fn add_network(&self, project: &str, body: Value) {
+        let mut store = lock(&self.shared.store);
+        let name = text_of(&body, "name");
+        store.objects.retain(|object| {
+            !(object.kind == "network" && object.project == project && object.name == name)
+        });
+        store.objects.push(Stored {
+            kind: "network".to_string(),
+            project: project.to_string(),
+            name,
+            parent: String::new(),
+            body,
+        });
+    }
+
     /// Sets the host's own interfaces: each name with the addresses it holds. The fake answers the listing of
     /// `/1.0/networks?recursion=1` and each `/1.0/networks/<name>/state` from them, and nothing else reads them.
     pub fn set_host_interfaces(&self, interfaces: Vec<(String, Vec<IpAddr>)>) {
         *lock(&self.shared.host_interfaces) = interfaces;
     }
 
+    /// Makes the fake an IncusOS host: `/os/1.0/system/network` answers `body` (its `config` and `state`), as incus-osd
+    /// does, and the listing of `/1.0/networks?recursion=1` shows the interfaces of [`Self::set_host_interfaces`] as
+    /// managed bridges, the only networks IncusOS lists there. Without it that path answers 404.
+    pub fn set_os_network(&self, body: Value) {
+        *lock(&self.shared.os_network) = Some(body);
+    }
+
     /// Gives a host address its prefix length: the fake then answers it as `netmask` in the interface's state, as Incus
     /// does. An address without one is answered with no `netmask`.
     pub fn set_host_netmask(&self, address: IpAddr, length: u8) {
         lock(&self.shared.host_netmasks).insert(address, length);
+    }
+
+    /// Injects one image-copy (copy/copy_after) or alias POST failure, without changing other routes.
+    pub fn fail_image_import_at(&self, step: &str) {
+        *lock(&self.shared.image_failure) = Some(step.to_string());
+    }
+
+    /// Changes an image's properties just before the matching GET or PUT, after `skip` matching requests.
+    /// Models one out-of-band writer; it records no request of its own.
+    pub fn race_image_properties(
+        &self,
+        project: &str,
+        fingerprint: &str,
+        method: &str,
+        skip: usize,
+        properties: Value,
+    ) {
+        lock(&self.shared.image_races).push(images::PropertyRace {
+            project: project.into(),
+            fingerprint: fingerprint.into(),
+            method: method.into(),
+            skip,
+            properties,
+        });
     }
 
     /// Puts an image with the alias `alias` in the store `project` reads, as a copy by hand would, and returns its fingerprint.
@@ -686,6 +909,13 @@ impl FakeIncus {
     /// object is not created. A switch for the live probe's rejection case.
     pub fn set_reject_config_on_post(&self, kind_path_prefix: &str) {
         lock(&self.shared.reject_config).push(kind_path_prefix.to_string());
+    }
+
+    /// Accept disk/NIC limits at create, then refuse applying them at start, as an unsupported driver would.
+    pub fn reject_device_limits_on_start(&self) {
+        self.shared
+            .reject_device_limits
+            .store(true, Ordering::SeqCst);
     }
 
     /// Fail the start phase of create, leaving the new instance stopped.
@@ -713,6 +943,22 @@ impl FakeIncus {
 
     pub fn set_reject_patch(&self, path_prefix: &str) {
         lock(&self.shared.reject_patch).push(path_prefix.to_string());
+    }
+
+    /// Drops the next matching PATCH's answer, after applying it when `apply` is true. No retry is made by the fake.
+    pub fn drop_patch_answer(&self, path_prefix: &str, apply: bool) {
+        lock(&self.shared.dropped_patches).push((path_prefix.to_string(), apply));
+    }
+
+    /// Drops a PATCH answer and applies it only after computing the next GET of that object. That GET shows the old state.
+    pub fn patch_after_next_get(&self, path_prefix: &str) {
+        lock(&self.shared.late_patches).push(path_prefix.to_string());
+    }
+
+    /// Changes one config key immediately before the next matching PATCH checks its If-Match header.
+    /// Multiple armed changes run one per PATCH, to model bounded conflict retries deterministically.
+    pub fn race_patch_config(&self, path_prefix: &str, key: &str, value: &str) {
+        lock(&self.shared.racing_patches).push((path_prefix.into(), key.into(), value.into()));
     }
 
     /// Starts an operation that names `target` and runs until the test releases or fails it. It changes no object. It shows in
@@ -754,6 +1000,47 @@ impl FakeIncus {
         OpId(id)
     }
 
+    /// Makes the next graceful stop or restart of the instance `name` in `project` run as a held operation with the id
+    /// returned here, as one slower than the caller's wait. Its stop half is done when it arrives. A restart's start half
+    /// is then pending: the instance reads stopped, as Incus reports a restarting container whose start has not come up,
+    /// until the operation ends. Released, the start half runs and the instance is running; failed, it stays stopped. A
+    /// start sent while a restart's start half is pending joins it, as Incus hands it the restart's lock: it is counted
+    /// ([`FakeIncus::joined_starts`]), answered as done and changes nothing by itself.
+    pub fn hold_state(&self, project: &str, name: &str) -> OpId {
+        let id = self.shared.next_id();
+        lock(&self.shared.store)
+            .held_states
+            .insert((project.to_string(), name.to_string()), (id.clone(), None));
+        OpId(id)
+    }
+
+    /// [`FakeIncus::hold_state`], and the operation ends by itself `after` from when the change arrives: with success, or
+    /// with failure and `failure` as its `err`, as [`FakeIncus::release_operation`] and [`FakeIncus::fail_operation`] end
+    /// it. The end is seen by a wait on the operation, which is how a caller learns of it.
+    pub fn hold_state_ending(
+        &self,
+        project: &str,
+        name: &str,
+        after: Duration,
+        failure: Option<&str>,
+    ) -> OpId {
+        let id = self.shared.next_id();
+        lock(&self.shared.store).held_states.insert(
+            (project.to_string(), name.to_string()),
+            (id.clone(), Some((after, failure.map(str::to_string)))),
+        );
+        OpId(id)
+    }
+
+    /// How many starts of the instance `name` in `project` joined a held restart's pending start half.
+    pub fn joined_starts(&self, project: &str, name: &str) -> u32 {
+        lock(&self.shared.store)
+            .joined
+            .get(&(project.to_string(), name.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Ends a held operation with success. A create held until completion lands now. An id whose create has not arrived yet is
     /// disarmed, and that create then runs as any other does.
     pub fn release_operation(&self, id: &OpId) {
@@ -774,6 +1061,20 @@ impl FakeIncus {
             path_prefix.to_string(),
             times,
             ReadFault::Status(status),
+        ));
+    }
+
+    /// Serves the next matching GETs normally before subsequent scripted read faults.
+    pub fn pass_reads(&self, path_prefix: &str, times: u32) {
+        lock(&self.shared.read_faults).push((path_prefix.to_string(), times, ReadFault::Pass));
+    }
+
+    /// Answers the next matching GETs with a 200 success envelope containing `metadata`.
+    pub fn answer_reads(&self, path_prefix: &str, times: u32, metadata: Value) {
+        lock(&self.shared.read_faults).push((
+            path_prefix.to_string(),
+            times,
+            ReadFault::Metadata(metadata),
         ));
     }
 
@@ -799,6 +1100,16 @@ impl FakeIncus {
             times,
             ReadFault::Slow(delay),
         ));
+    }
+
+    /// Closes the next `times` GETs whose target starts with `path_prefix` without an answer, as a reset connection.
+    pub fn drop_reads(&self, path_prefix: &str, times: u32) {
+        lock(&self.shared.read_faults).push((path_prefix.to_string(), times, ReadFault::Dropped));
+    }
+
+    /// Cuts the next `times` GETs whose target starts with `path_prefix` half way through the answer's body.
+    pub fn cut_reads(&self, path_prefix: &str, times: u32) {
+        lock(&self.shared.read_faults).push((path_prefix.to_string(), times, ReadFault::Cut));
     }
 
     pub fn set_operations_unreadable(&self, unreadable: bool) {
@@ -886,6 +1197,27 @@ impl FakeIncus {
         store
             .disk_usage
             .insert((project.to_string(), name.to_string()), bytes);
+    }
+
+    /// The instance `name` in `project`, held now or made later (a move's copy), has no Incus agent in its guest: running,
+    /// its `state` reports `processes: -1`, as Incus does for a virtual machine whose agent does not answer, and each card
+    /// on a network also reports the address Incus derives from its MAC (EUI-64, in `fd42:4242:4242:4242::/64`), as it does
+    /// on a managed bridge with IPv6 whether or not the guest booted. A running virtual machine is so unless [`Self::agent`]
+    /// named it; a running container reports one process unless this names it. It records no write.
+    pub fn agentless(&self, project: &str, name: &str) {
+        let mut store = lock(&self.shared.store);
+        let key = (project.to_string(), name.to_string());
+        store.agents.remove(&key);
+        store.agentless.insert(key);
+    }
+
+    /// The virtual machine `name` in `project`, held now or made later (a move's copy), has an Incus agent that answers:
+    /// running, its `state` reports one process. It records no write.
+    pub fn agent(&self, project: &str, name: &str) {
+        let mut store = lock(&self.shared.store);
+        let key = (project.to_string(), name.to_string());
+        store.agentless.remove(&key);
+        store.agents.insert(key);
     }
 
     /// Sets the network cards the running instance `name` in `project` reports in its live state, as a guest's agent does:
@@ -991,39 +1323,52 @@ impl FakeIncus {
     }
 
     fn end_operation(&self, id: &OpId, failure: Option<&str>) {
-        let mut guard = lock(&self.shared.store);
-        let store: &mut Store = &mut guard;
-        store.armed.retain(|armed| armed.id != id.0);
-        let Some(held) = store.held.remove(&id.0) else {
-            return;
+        end_held(&self.shared, id, failure);
+    }
+}
+
+/// Ends a held operation, with success or with failure and `failure` as its `err`: a held create lands or goes, a held
+/// restart's start half runs on success, and what else the operation does then runs.
+fn end_held(shared: &Shared, id: &OpId, failure: Option<&str>) {
+    let mut guard = lock(&shared.store);
+    let store: &mut Store = &mut guard;
+    store.armed.retain(|armed| armed.id != id.0);
+    let Some(held) = store.held.remove(&id.0) else {
+        return;
+    };
+    if let Some(operation) = store.operations.get_mut(&id.0) {
+        let (status, code, err) = match failure {
+            None => ("Success", 200, ""),
+            Some(message) => ("Failure", 400, message),
         };
-        if let Some(operation) = store.operations.get_mut(&id.0) {
-            let (status, code, err) = match failure {
-                None => ("Success", 200, ""),
-                Some(message) => ("Failure", 400, message),
-            };
-            operation["status"] = json!(status);
-            operation["status_code"] = json!(code);
-            operation["err"] = json!(err);
-            if let Some(then) = held.then {
-                then(failure.is_none(), operation);
+        operation["status"] = json!(status);
+        operation["status_code"] = json!(code);
+        operation["err"] = json!(err);
+        if let Some(then) = held.then {
+            then(failure.is_none(), operation);
+        }
+    }
+    lock(&shared.migration)
+        .held_pushes
+        .retain(|held| *held != id.0);
+    match failure {
+        None => {
+            if let Some(object) = held.lands {
+                store.objects.push(object);
+            }
+            if let Some((project, name)) = held.starts
+                && let Some(index) = store.objects.iter().position(|object| {
+                    object.kind == "instance" && object.project == project && object.name == name
+                })
+            {
+                store.start(index, shared.counter.fetch_add(1, Ordering::SeqCst));
             }
         }
-        lock(&self.shared.migration)
-            .held_pushes
-            .retain(|held| *held != id.0);
-        match failure {
-            None => {
-                if let Some(object) = held.lands {
-                    store.objects.push(object);
-                }
-            }
-            Some(_) => {
-                if let Some(place) = held.reverts {
-                    store
-                        .objects
-                        .retain(|object| place_of_stored(object) != place);
-                }
+        Some(_) => {
+            if let Some(place) = held.reverts {
+                store
+                    .objects
+                    .retain(|object| place_of_stored(object) != place);
             }
         }
     }
@@ -1121,6 +1466,7 @@ fn accept_loop(listener: &UnixListener, shared: &Arc<Shared>, stop: &AtomicBool)
 }
 
 /// One request as the fake reads it. A head that does not parse has an empty method and is answered 400.
+#[derive(Clone)]
 struct Request {
     method: String,
     target: String,
@@ -1166,6 +1512,10 @@ fn serve(mut stream: UnixStream, shared: &Shared) {
     };
     if let Some((status, body)) = service_response(shared, &request) {
         record(shared, &request, status);
+        if std::mem::take(&mut lock(&shared.service).cut_answer) {
+            respond_cut(&mut stream, status, &body);
+            return;
+        }
         let extra = file_headers(shared, &request, status);
         let _ = respond(&mut stream, status, reason(status), &extra, &body);
         drain(&mut stream);
@@ -1188,7 +1538,63 @@ fn serve(mut stream: UnixStream, shared: &Shared) {
         hold_until_hung_up(&mut stream);
         return;
     }
+    if let Some(ReadFault::Dropped) = fault {
+        record(shared, &request, 0);
+        drain(&mut stream);
+        return;
+    }
+    if let Some(ReadFault::Cut) = fault {
+        let (status, _, envelope) = handle(shared, &request, None);
+        record(shared, &request, status);
+        respond_cut(
+            &mut stream,
+            status,
+            &serde_json::to_vec(&envelope).unwrap_or_default(),
+        );
+        return;
+    }
+    if request.method == "PATCH" {
+        let late = {
+            let mut paths = lock(&shared.late_patches);
+            paths
+                .iter()
+                .position(|prefix| request.target.starts_with(prefix))
+                .map(|index| paths.remove(index))
+                .is_some()
+        };
+        if late {
+            lock(&shared.pending_patches).push(request.clone());
+            record(shared, &request, 0);
+            return;
+        }
+        let apply = {
+            let mut faults = lock(&shared.dropped_patches);
+            faults
+                .iter()
+                .position(|(prefix, _)| request.target.starts_with(prefix))
+                .map(|index| faults.remove(index).1)
+        };
+        if let Some(apply) = apply {
+            if apply {
+                handle(shared, &request, None);
+            }
+            record(shared, &request, 0);
+            return;
+        }
+    }
     let (status, extra, envelope) = handle(shared, &request, fault);
+    if request.method == "GET" {
+        let pending = {
+            let mut pending = lock(&shared.pending_patches);
+            pending
+                .iter()
+                .position(|patch| patch.target == request.target)
+                .map(|index| pending.remove(index))
+        };
+        if let Some(patch) = pending {
+            handle(shared, &patch, None);
+        }
+    }
     record(shared, &request, status);
     let _ = respond(
         &mut stream,
@@ -1349,14 +1755,35 @@ fn console_body(shared: &Shared, request: &Request) -> Option<(u16, Vec<u8>)> {
 }
 
 /// What the fake does to a read it was told to answer badly.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum ReadFault {
+    /// A normal read, used to place later faults at a particular read boundary.
+    Pass,
+    /// A success envelope with the supplied metadata, including wrong-typed bodies.
+    Metadata(Value),
     /// It answers with this status and an error envelope.
     Status(u16),
     /// It never answers, and lets go of the request once the client has hung up.
     Unanswered,
     /// It waits this long, then answers as usual.
     Slow(Duration),
+    /// It closes the connection without an answer, as a connection that was reset.
+    Dropped,
+    /// It sends the head of its usual answer and half of the body, then closes the connection.
+    Cut,
+}
+
+/// Sends an answer's head, which names the whole body's length, and the first half of the body, then closes.
+fn respond_cut(stream: &mut UnixStream, status: u16, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        reason(status),
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&body[..body.len() / 2]);
+    let _ = stream.flush();
+    drain(stream);
 }
 
 /// The fault a GET of `target` meets, when one is left for it. One read is taken from the first fault that matches.
@@ -1366,7 +1793,7 @@ fn take_read_fault(shared: &Shared, target: &str) -> Option<ReadFault> {
         .iter()
         .position(|(prefix, left, _)| *left > 0 && target.starts_with(prefix.as_str()))?;
     faults[index].1 -= 1;
-    Some(faults[index].2)
+    Some(faults[index].2.clone())
 }
 
 /// Reads from the client until it hangs up, or for a minute at most, and answers nothing.
@@ -1403,8 +1830,10 @@ fn handle(shared: &Shared, request: &Request, fault: Option<ReadFault>) -> (u16,
                     error_envelope(status, "the fake was told to fail this read"),
                 );
             }
+            Some(ReadFault::Metadata(metadata)) => return sync(metadata),
             Some(ReadFault::Slow(delay)) => std::thread::sleep(delay),
-            Some(ReadFault::Unanswered) | None => {}
+            Some(ReadFault::Pass | ReadFault::Unanswered | ReadFault::Dropped | ReadFault::Cut)
+            | None => {}
         }
     }
     let route = parse(&request.target);
@@ -1439,6 +1868,16 @@ fn hold_wait(shared: &Shared, id: &str, target: &str) {
         });
     let started = Instant::now();
     loop {
+        // A held operation whose time has come ends now, as it would have by itself.
+        let due = lock(&shared.store)
+            .held
+            .get(id)
+            .and_then(|held| held.ends.as_ref())
+            .filter(|(at, _)| Instant::now() >= *at)
+            .map(|(_, failure)| failure.clone());
+        if let Some(failure) = due {
+            end_held(shared, &OpId(id.to_string()), failure.as_deref());
+        }
         let running = lock(&shared.store)
             .operations
             .get(id)
@@ -1455,6 +1894,9 @@ fn hold_wait(shared: &Shared, id: &str, target: &str) {
 /// The route for a target, or `None` when no route serves it.
 fn parse(target: &str) -> Option<Route> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if path == "/os/1.0/system/network" && query.is_empty() {
+        return Some(Route::OsNetwork);
+    }
     let rest = path.strip_prefix("/1.0")?;
     let segments: Vec<&str> = if rest.is_empty() {
         Vec::new()
@@ -1504,6 +1946,7 @@ fn parse(target: &str) -> Option<Route> {
         ["instances", name, "backups"] => Route::InstanceBackups(address("backup", name, "")),
         ["networks", name, "leases"] => Route::NetworkLeases((*name).to_string()),
         ["networks"] if query == "recursion=1" => Route::HostInterfaces,
+        ["networks"] if query == "all-projects=true&recursion=1" => Route::ListNetworks,
         ["networks"] => Route::Collection(address("network", "", "")),
         ["networks", name, "state"] if query.is_empty() => {
             Route::HostInterfaceState((*name).to_string())
@@ -1511,6 +1954,7 @@ fn parse(target: &str) -> Option<Route> {
         ["networks", name] => Route::Object(address("network", "", name)),
         ["networks", network, "forwards"] => Route::Collection(address("forward", network, "")),
         ["networks", network, "forwards", name] => Route::Object(address("forward", network, name)),
+        ["network-acls"] if query == "all-projects=true&recursion=1" => Route::ListAcls,
         ["network-acls"] => Route::Collection(address("acl", "", "")),
         ["network-acls", name] => Route::Object(address("acl", "", name)),
         ["profiles"] => Route::Collection(address("profile", "", "")),
@@ -1520,12 +1964,23 @@ fn parse(target: &str) -> Option<Route> {
         ["images"] if query_param(query, "recursion") == Some("1") => {
             Route::ListImages(project.to_string())
         }
+        ["images", "aliases"] => Route::ImageAliases(project.into(), None),
+        ["images", "aliases", name] => Route::ImageAliases(project.into(), Some((*name).into())),
         ["images", fingerprint] => Route::Object(address("image", "", fingerprint)),
+        ["images"] => Route::Collection(address("image", "", "")),
         ["storage-pools"] if query == "recursion=1" => Route::ListPools,
         ["storage-pools", pool] if query.is_empty() => Route::PoolObject((*pool).to_string()),
         ["storage-pools", pool, "resources"] if query.is_empty() => {
             Route::PoolResources((*pool).to_string())
         }
+        [
+            "storage-pools",
+            _,
+            "volumes",
+            "virtual-machine",
+            name,
+            "state",
+        ] => Route::VmVolumeState(address("instance", "", name)),
         ["storage-pools", pool, "volumes", "custom"] => {
             Route::Collection(address("volume", pool, ""))
         }
@@ -1539,7 +1994,7 @@ fn parse(target: &str) -> Option<Route> {
             "custom",
             name,
             "snapshots",
-        ] => Route::VolumeSnapshots(address("vsnapshot", &format!("{pool}/{name}"), "")),
+        ] => Route::VolumeSnapshots(address("volume-snapshot", &format!("{pool}/{name}"), "")),
         [
             "storage-pools",
             pool,
@@ -1548,7 +2003,11 @@ fn parse(target: &str) -> Option<Route> {
             name,
             "snapshots",
             snapshot,
-        ] => Route::Object(address("vsnapshot", &format!("{pool}/{name}"), snapshot)),
+        ] => Route::Object(address(
+            "volume-snapshot",
+            &format!("{pool}/{name}"),
+            snapshot,
+        )),
         ["storage-pools", pool, "buckets"] => Route::Collection(address("bucket", pool, "")),
         ["storage-pools", pool, "buckets", name] => Route::Object(address("bucket", pool, name)),
         ["operations"] if query == "all-projects=true&recursion=1" => Route::ListOperations,
@@ -1574,7 +2033,18 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
         Route::Object(address) => Route::Object(store.served_from(address)),
         other => other,
     };
+    if let Route::Object(address) = &route
+        && address.kind == "image"
+    {
+        images::race(shared, store, request, address);
+    }
     match (request.method.as_str(), route) {
+        (_, Route::ImageAliases(project, name)) => {
+            images::aliases(shared, store, request, &project, name.as_deref())
+        }
+        ("POST", Route::Collection(address)) if address.kind == "image" => {
+            images::copy(shared, store, request, &address)
+        }
         ("GET", Route::Server) => sync(store.server.clone()),
         ("GET", Route::Resources) => match lock(&shared.resources).clone() {
             Some(document) => sync(document),
@@ -1597,6 +2067,30 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
             ),
         },
         ("GET", Route::ListInstances) => sync(Value::Array(store.bodies("instance"))),
+        ("GET", Route::ListNetworks) => sync(Value::Array(
+            store
+                .objects
+                .iter()
+                .filter(|object| object.kind == "network")
+                .map(|object| {
+                    let mut body = object.body.clone();
+                    body["project"] = json!(object.project);
+                    body
+                })
+                .collect(),
+        )),
+        ("GET", Route::ListAcls) => sync(Value::Array(
+            store
+                .objects
+                .iter()
+                .filter(|object| object.kind == "acl")
+                .map(|object| {
+                    let mut body = object.body.clone();
+                    body["project"] = json!(object.project);
+                    body
+                })
+                .collect(),
+        )),
         ("GET", Route::ListInstancesWithState) => sync(Value::Array(store.instances_with_state())),
         ("GET", Route::ProjectInstancesWithState(project)) => {
             if project != "default"
@@ -1644,13 +2138,19 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
         }
         ("GET", Route::HostInterfaces) => {
             let interfaces = lock(&shared.host_interfaces);
+            // IncusOS lists only the networks Incus manages; any other host lists its own interfaces unmanaged.
+            let managed = lock(&shared.os_network).is_some();
             sync(Value::Array(
                 interfaces
                     .iter()
-                    .map(|(name, _)| json!({ "name": name, "managed": false, "type": "broadcast" }))
+                    .map(|(name, _)| json!({ "name": name, "managed": managed, "type": if managed { "bridge" } else { "broadcast" } }))
                     .collect(),
             ))
         }
+        ("GET", Route::OsNetwork) => match lock(&shared.os_network).clone() {
+            Some(body) => sync(body),
+            None => (404, String::new(), error_envelope(404, "not found")),
+        },
         ("GET", Route::HostInterfaceState(name)) => {
             let interfaces = lock(&shared.host_interfaces);
             match interfaces.iter().find(|(listed, _)| *listed == name) {
@@ -1682,6 +2182,25 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
                 .map(|(name, _)| json!({ "name": name }))
                 .collect(),
         )),
+        ("GET", Route::VmVolumeState(address)) => {
+            let Some(index) = store.find(&address) else {
+                return (404, String::new(), error_envelope(404, "not found"));
+            };
+            let body = &store.objects[index].body;
+            let root = body
+                .get("expanded_devices")
+                .or_else(|| body.get("devices"))
+                .and_then(Value::as_object)
+                .and_then(|devices| {
+                    devices.values().find(|device| {
+                        device.get("type").and_then(Value::as_str) == Some("disk")
+                            && device.get("path").and_then(Value::as_str) == Some("/")
+                    })
+                })
+                .and_then(|device| device.get("size")?.as_str())
+                .and_then(size_bytes);
+            sync(json!({ "usage": { "used": 0, "total": root.unwrap_or(10 << 30) } }))
+        }
         ("GET", Route::PoolResources(pool)) => {
             match store.pools.iter().find(|(name, _)| *name == pool) {
                 Some((_, resources)) => sync(resources.clone()),
@@ -1694,7 +2213,13 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
                     .get(&pool)
                     .cloned()
                     .unwrap_or_else(|| "dir".to_string());
-                sync(json!({ "name": pool, "driver": driver, "status": "Created", "config": {} }))
+                let config = lock(&shared.pool_configs)
+                    .get(&pool)
+                    .cloned()
+                    .unwrap_or_default();
+                sync(
+                    json!({ "name": pool, "driver": driver, "status": "Created", "config": config }),
+                )
             } else {
                 (404, String::new(), error_envelope(404, "not found"))
             }
@@ -1759,13 +2284,24 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
                     let left = exits.get(&key).map(|(reads, _)| *reads);
                     if left == Some(0) {
                         if let Some((_, output)) = exits.remove(&key) {
-                            lock(&shared.console).insert(key, output);
+                            lock(&shared.console).insert(key.clone(), output);
                         }
                         if let Some(body) = store.objects[index].body.as_object_mut() {
                             body.insert("status".to_string(), json!("Stopped"));
                         }
                     } else if let Some((reads, _)) = exits.get_mut(&key) {
                         *reads -= 1;
+                    }
+                    let mut starts = lock(&shared.outside_starts);
+                    match starts.get_mut(&key) {
+                        Some(0) => {
+                            starts.remove(&key);
+                            if let Some(body) = store.objects[index].body.as_object_mut() {
+                                body.insert("status".to_string(), json!("Running"));
+                            }
+                        }
+                        Some(reads) => *reads -= 1,
+                        None => {}
                     }
                 }
                 let mut body = store.objects[index].body.clone();
@@ -1821,12 +2357,39 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
         ("GET", Route::InstanceState(address)) => instance_state(store, &address),
         ("PUT", Route::InstanceState(address)) => change_state(shared, store, request, &address),
         ("POST", Route::InstanceRebuild(address)) => rebuild(shared, store, request, &address),
-        (
-            "GET",
-            Route::InstanceSnapshots(address)
-            | Route::InstanceBackups(address)
-            | Route::VolumeSnapshots(address),
-        ) => sync(Value::Array(
+        ("GET", Route::InstanceSnapshots(address) | Route::InstanceBackups(address)) => {
+            let recursion = request
+                .target
+                .split_once('?')
+                .and_then(|(_, query)| query_param(query, "recursion"))
+                .and_then(|level| level.parse::<u8>().ok())
+                .unwrap_or_default();
+            let names_only = address.kind == "snapshot" && recursion == 0;
+            sync(Value::Array(
+                store
+                    .objects
+                    .iter()
+                    .filter(|object| {
+                        object.kind == address.kind
+                            && object.project == address.project
+                            && object.parent == address.parent
+                    })
+                    .map(|object| {
+                        if !names_only {
+                            return object.body.clone();
+                        }
+                        let path =
+                            format!("/1.0/instances/{}/snapshots/{}", object.parent, object.name);
+                        if object.project == DEFAULT_PROJECT {
+                            json!(path)
+                        } else {
+                            json!(format!("{path}?project={}", object.project))
+                        }
+                    })
+                    .collect(),
+            ))
+        }
+        ("GET", Route::VolumeSnapshots(address)) => sync(Value::Array(
             store
                 .objects
                 .iter()
@@ -1846,6 +2409,9 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
         }
         ("POST", Route::VolumeSnapshots(address)) => {
             volume_snapshot(shared, store, request, &address)
+        }
+        ("PUT", Route::Object(address)) if address.kind == "volume" => {
+            restore_volume(shared, store, request, &address)
         }
         ("POST", Route::Object(address)) if address.kind == "volume" => {
             match serde_json::from_slice::<Value>(&request.body) {
@@ -2236,6 +2802,22 @@ fn lxc_split_cmd(cmd: &str, split: LxcSplit) -> Vec<String> {
     }
 }
 
+/// Driver/cgroup/tc rejection happens at start, after Incus has accepted the instance devices.
+fn device_limit_refusal(shared: &Shared, instance: &Value) -> Option<String> {
+    (shared.reject_device_limits.load(Ordering::SeqCst)
+        && instance
+            .get("devices")
+            .and_then(Value::as_object)
+            .is_some_and(|devices| {
+                devices.values().any(|device| {
+                    device
+                        .as_object()
+                        .is_some_and(|device| device.keys().any(|key| key.starts_with("limits.")))
+                })
+            }))
+    .then(|| "device I/O limits are not supported by this driver".to_string())
+}
+
 /// Why a container cannot start on a node whose liblxc splits as `split` says. Incus 7.6 refuses a line break or a
 /// carriage return in any LXC config value at start, so in an `environment.*` value too, which its create lets a
 /// carriage return through. Its `oci.entrypoint` may not split or encode, or init would get other arguments than it
@@ -2490,12 +3072,16 @@ fn create(
                     lands: None,
                     reverts: Some(place.clone()),
                     then: None,
+                    starts: None,
+                    ends: None,
                 }
             }
             Appears::OnCompletion => Held {
                 lands: Some(stored),
                 reverts: None,
                 then: None,
+                starts: None,
+                ends: None,
             },
         };
         let operation = running_operation(&armed.id, &place);
@@ -2506,6 +3092,13 @@ fn create(
     store.objects.push(stored);
     if kind == "instance" {
         let at = store.objects.len() - 1;
+        let key = (
+            store.objects[at].project.clone(),
+            store.objects[at].name.clone(),
+        );
+        let image_run = store.image_run.iter().cloned().collect();
+        store.run_memory.remove(&key);
+        store.run_disk.insert(key, image_run);
         if store.objects[at].body.get("start") == Some(&json!(true)) {
             if shared.fail_create_start.load(Ordering::SeqCst) {
                 store.objects[at].body["status"] = json!("Stopped");
@@ -2518,7 +3111,9 @@ fn create(
                     Err((400, "Failed starting instance".into())),
                 );
             }
-            if let Some(reason) = start_refusal(&store.objects[at].body, *lock(&shared.lxc_split)) {
+            if let Some(reason) = start_refusal(&store.objects[at].body, *lock(&shared.lxc_split))
+                .or_else(|| device_limit_refusal(shared, &store.objects[at].body))
+            {
                 store.objects[at].body["status"] = json!("Stopped");
                 store.expand(at, false);
                 return answered(shared, store, kind, "POST", Err((400, reason)));
@@ -2590,8 +3185,34 @@ fn put(
     if store.objects[index].kind == "project" {
         return write_project(shared, store, index, &body, true);
     }
+    if store.objects[index].kind == "image" {
+        if images::failure(shared, "properties") {
+            return (
+                500,
+                String::new(),
+                error_envelope(500, "property write failed"),
+            );
+        }
+        let properties = body.get("properties").cloned().unwrap_or(json!({}));
+        if !properties
+            .as_object()
+            .is_some_and(|p| p.values().all(Value::is_string))
+        {
+            return (
+                400,
+                String::new(),
+                error_envelope(400, "image properties must be strings"),
+            );
+        }
+        store.objects[index].body["properties"] = properties;
+        for key in ["public", "auto_update"] {
+            store.objects[index].body[key] = body.get(key).cloned().unwrap_or(json!(false));
+        }
+        store.objects[index].body["profiles"] = body.get("profiles").cloned().unwrap_or(json!([]));
+        return sync(Value::Null);
+    }
     let bad = |message: &str| (400, String::new(), error_envelope(400, message));
-    // A restore names a snapshot the instance holds and replaces nothing the fake keeps.
+    // As Incus Restore without diskOnly, restore the saved configuration as well as the root.
     if let Some(Value::String(snapshot)) = body.get("restore") {
         let held = Address {
             kind: "snapshot",
@@ -2599,16 +3220,35 @@ fn put(
             parent: address.name.clone(),
             name: snapshot.clone(),
         };
-        if store.find(&held).is_none() {
+        let Some(snapshot_index) = store.find(&held) else {
             return (
                 404,
                 String::new(),
                 error_envelope(404, "snapshot not found"),
             );
-        }
+        };
         if text_of(&store.objects[index].body, "status") != "Stopped" {
             return bad("the fake restores only a stopped instance");
         }
+        let saved = store.objects[snapshot_index].body.clone();
+        for key in ["config", "devices", "profiles"] {
+            if let Some(value) = saved.get(key) {
+                store.objects[index].body[key] = value.clone();
+            }
+        }
+        store.expand(index, false);
+        let run = store
+            .run_snapshots
+            .get(&(
+                address.project.clone(),
+                address.name.clone(),
+                snapshot.clone(),
+            ))
+            .cloned()
+            .unwrap_or_default();
+        store
+            .run_disk
+            .insert((address.project.clone(), address.name.clone()), run);
         lock(&shared.restores)
             .entry((address.project.clone(), address.name.clone()))
             .or_default()
@@ -2689,6 +3329,18 @@ fn patch(
             body.insert("auto_update".to_string(), json!(auto));
         }
         return (200, String::new(), sync_envelope(Value::Null));
+    }
+    let race = {
+        let mut races = lock(&shared.racing_patches);
+        races
+            .iter()
+            .position(|(path, _, _)| request.path().starts_with(path))
+            .map(|index| races.remove(index))
+    };
+    if let Some((_, key, value)) = race
+        && let Some(index) = store.find(address)
+    {
+        store.objects[index].body["config"][&key] = json!(value);
     }
     let (index, changes) = match written(store, request, address) {
         Ok(found) => found,
@@ -3012,7 +3664,7 @@ fn delete(shared: &Shared, store: &mut Store, address: &Address) -> (u16, String
     // Incus deletes an instance's snapshots with it, and a custom volume's.
     let (snapshot_kind, snapshot_parent) = match kind.as_str() {
         "instance" => ("snapshot", gone.name.clone()),
-        "volume" => ("vsnapshot", format!("{}/{}", gone.parent, gone.name)),
+        "volume" => ("volume-snapshot", format!("{}/{}", gone.parent, gone.name)),
         _ => ("", String::new()),
     };
     if !snapshot_kind.is_empty() {
@@ -3022,11 +3674,6 @@ fn delete(shared: &Shared, store: &mut Store, address: &Address) -> (u16, String
                 && object.parent == snapshot_parent)
         });
     }
-    let kind = if kind == "vsnapshot" {
-        "snapshot".to_string()
-    } else {
-        kind
-    };
     answered(shared, store, &kind, "DELETE", Ok(()))
 }
 
@@ -3035,7 +3682,7 @@ fn delete(shared: &Shared, store: &mut Store, address: &Address) -> (u16, String
 fn is_async(kind: &str, method: &str) -> bool {
     matches!(
         kind,
-        "instance" | "volume" | "image" | "snapshot" | "backup"
+        "instance" | "volume" | "image" | "snapshot" | "backup" | "volume-snapshot"
     ) && method != "PATCH"
 }
 
@@ -3295,6 +3942,26 @@ impl Store {
     /// Starts the instance at `index`. Each NIC on a network gets its MAC (a new one is kept in `volatile.<dev>.hwaddr`) and
     /// its IPv4: a device's `ipv4.address` pins its lease, and a MAC without a lease is leased a free address.
     fn start(&mut self, index: usize, seed: u64) {
+        // Incus records when the instance last started, at every start.
+        if let Some(body) = self.objects[index].body.as_object_mut() {
+            body.insert(
+                "last_used_at".to_string(),
+                json!(format!("2000-01-01T00:00:00.{seed:09}Z")),
+            );
+        }
+        // Incus mounts a memory `/run` on a container whose root holds nothing there at its start, and on no other.
+        let key = (
+            self.objects[index].project.clone(),
+            self.objects[index].name.clone(),
+        );
+        let container = self.objects[index].body["type"]
+            .as_str()
+            .is_none_or(|kind| kind == "container");
+        if container && self.run_disk.get(&key).is_none_or(BTreeSet::is_empty) {
+            self.run_memory.insert(key);
+        } else {
+            self.run_memory.remove(&key);
+        }
         // Incus records that the instance has run, as it does at every start.
         if let Some(config) = self.objects[index]
             .body
@@ -3615,6 +4282,55 @@ fn nic_mac(body: &Value, name: &str, device: &Map<String, Value>) -> Option<Stri
 }
 
 /// An instance's state: its status and, while it runs, each NIC's MAC and the IPv4 its device pins or its MAC leases.
+/// A size as Incus writes one: plain bytes, or a number with `B`, `KiB`, `MiB`, `GiB` or `TiB`.
+fn size_bytes(text: &str) -> Option<u64> {
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = &text[digits.len()..];
+    let shift = match unit {
+        "" | "B" => 0,
+        "KiB" => 10,
+        "MiB" => 20,
+        "GiB" => 30,
+        "TiB" => 40,
+        _ => return None,
+    };
+    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// The EUI-64 address of `mac` in the /64 `prefix` (four groups), as Incus derives it on a bridge with SLAAC.
+fn eui64(prefix: &str, mac: &str) -> Option<String> {
+    let bytes: Vec<u8> = mac
+        .split(':')
+        .map(|part| u8::from_str_radix(part, 16).ok())
+        .collect::<Option<_>>()?;
+    let [a, b, c, d, e, f] = bytes[..] else {
+        return None;
+    };
+    Some(format!(
+        "{prefix}:{:x}:{:x}:{:x}:{:x}",
+        u16::from_be_bytes([a ^ 0x02, b]),
+        u16::from_be_bytes([c, 0xff]),
+        u16::from_be_bytes([0xfe, d]),
+        u16::from_be_bytes([e, f])
+    ))
+}
+
+/// The processes a held instance's state counts: none when it is stopped; for a running virtual machine one when its agent
+/// answers ([`FakeIncus::agent`]), else `-1`; for a running container one, unless [`FakeIncus::agentless`] named it.
+fn processes_of(store: &Store, index: usize) -> i64 {
+    let object = &store.objects[index];
+    let key = (object.project.clone(), object.name.clone());
+    if text_of(&object.body, "status") != "Running" {
+        0
+    } else if text_of(&object.body, "type") == "virtual-machine" {
+        if store.agents.contains(&key) { 1 } else { -1 }
+    } else if store.agentless.contains(&key) {
+        -1
+    } else {
+        1
+    }
+}
+
 fn instance_state(store: &Store, address: &Address) -> Answer {
     let Some(index) = store.find(address) else {
         return (404, String::new(), error_envelope(404, "not found"));
@@ -3636,10 +4352,18 @@ fn instance_state(store: &Store, address: &Address) -> Answer {
                     .find(|lease| lease.hwaddr == mac)
                     .map(|lease| lease.address.clone())
             });
-        let addresses: Vec<Value> = address
+        let mut addresses: Vec<Value> = address
             .into_iter()
             .map(|address| json!({ "family": "inet", "address": address, "netmask": "24", "scope": "global" }))
             .collect();
+        // Without a guest agent Incus still lists, for a card on a managed bridge with IPv6, the address it derives from
+        // the card's MAC (EUI-64), whether or not the guest booted.
+        if processes_of(store, index) < 0
+            && device.contains_key("network")
+            && let Some(derived) = eui64("fd42:4242:4242:4242", &mac)
+        {
+            addresses.push(json!({ "family": "inet6", "address": derived, "netmask": "64", "scope": "global" }));
+        }
         network.insert(
             name,
             json!({ "hwaddr": mac, "addresses": addresses, "state": "up", "type": "broadcast" }),
@@ -3657,9 +4381,11 @@ fn instance_state(store: &Store, address: &Address) -> Answer {
         .copied()
         .filter(|_| running)
         .unwrap_or((0, 0));
+    let processes = processes_of(store, index);
     let mut state = json!({
         "status": status,
         "status_code": if running { 103 } else { 102 },
+        "processes": processes,
         "network": network,
         "cpu": { "usage": cpu_ns },
         "memory": { "usage": memory },
@@ -3674,8 +4400,8 @@ fn instance_state(store: &Store, address: &Address) -> Answer {
 }
 
 /// Rebuilds a stopped instance's root from an image, as an operation, and records which image the request named: the
-/// store's copy by fingerprint (`store`) or a registry's by alias (`registry`). A running instance is refused, and
-/// so is what a test set with [`FakeIncus::lose_image`] or [`FakeIncus::refuse_rebuild`]. The fake keeps no root; a
+/// store's copy by fingerprint (`store`) or a registry's by alias (`registry`). A running instance or an instance
+/// with snapshots is refused, as is what a test set with [`FakeIncus::lose_image`] or [`FakeIncus::refuse_rebuild`]. A
 /// rebuild from a registry leaves the image's record in the store, as a fetch does.
 fn rebuild(shared: &Shared, store: &mut Store, request: &Request, address: &Address) -> Answer {
     let bad = |message: &str| (400, String::new(), error_envelope(400, message));
@@ -3687,6 +4413,22 @@ fn rebuild(shared: &Shared, store: &mut Store, request: &Request, address: &Addr
     };
     if text_of(&store.objects[index].body, "status") != "Stopped" {
         return bad("Instance must be stopped to be rebuilt");
+    }
+    if store.objects.iter().any(|object| {
+        object.kind == "snapshot"
+            && object.project == address.project
+            && object.parent == address.name
+    }) {
+        return answered(
+            shared,
+            store,
+            "instance",
+            "POST",
+            Err((
+                400,
+                "Cannot remove an instance volume that has snapshots".to_string(),
+            )),
+        );
     }
     let key = (address.project.clone(), address.name.clone());
     let local = sent
@@ -3735,6 +4477,9 @@ fn rebuild(shared: &Shared, store: &mut Store, request: &Request, address: &Addr
             },
             |fingerprint| format!("store:{fingerprint}"),
         );
+    // The new root holds what the image keeps under `/run`, as a created one does.
+    let image_run = store.image_run.iter().cloned().collect();
+    store.run_disk.insert(key.clone(), image_run);
     lock(&shared.rebuilds).entry(key).or_default().push(named);
     // A rebuild takes away the id map the container would start with next, as Incus does: one that has run starts
     // from the map it last ran with, and one that never ran has none left.
@@ -3772,6 +4517,17 @@ fn rebuild(shared: &Shared, store: &mut Store, request: &Request, address: &Addr
     answered(shared, store, "instance", "PUT", Ok(()))
 }
 
+fn arm_exit(shared: &Shared, address: &Address) {
+    let key = (address.project.clone(), address.name.clone());
+    let mut plans = lock(&shared.exit_plans);
+    if let Some(plan) = plans.get(&key) {
+        lock(&shared.exits).insert(key.clone(), (plan.reads, plan.output.clone()));
+        if plan.once {
+            plans.remove(&key);
+        }
+    }
+}
+
 /// Starts, stops or restarts an instance from a PUT of its state, as an operation. A stop or a restart of a hung instance fails
 /// inside its operation and leaves it running, unless it is forced and only the graceful stop hangs.
 fn change_state(
@@ -3789,29 +4545,45 @@ fn change_state(
     };
     let force = sent.get("force").and_then(Value::as_bool) == Some(true);
     let running = text_of(&store.objects[index].body, "status") == "Running";
+    lock(&shared.state_actions)
+        .entry((address.project.clone(), address.name.clone()))
+        .or_default()
+        .push(text_in(&sent, "action"));
     match text_in(&sent, "action").as_str() {
         "start" if running => bad("The instance is already running"),
-        "start"
-            if lock(&shared.migration)
-                .refuse_start
-                .contains(&(address.project.clone(), address.name.clone())) =>
-        {
-            answered(
-                shared,
-                store,
-                "instance",
-                "PUT",
-                Err((
-                    400,
-                    "Failed to start the instance (refused by the test)".to_string(),
-                )),
-            )
+        // A held restart's start half is pending: the start gets the restart's lock and changes nothing by itself.
+        "start" if restart_pending(store, address) => {
+            *store
+                .joined
+                .entry((address.project.clone(), address.name.clone()))
+                .or_default() += 1;
+            answered(shared, store, "instance", "PUT", Ok(()))
         }
+        "start" if start_refused_by_test(shared, address) => answered(
+            shared,
+            store,
+            "instance",
+            "PUT",
+            Err((
+                400,
+                "Failed to start the instance (refused by the test)".to_string(),
+            )),
+        ),
         "start" => {
             if let Some(reason) =
                 start_refusal(&store.objects[index].body, *lock(&shared.lxc_split))
+                    .or_else(|| device_limit_refusal(shared, &store.objects[index].body))
             {
                 return answered(shared, store, "instance", "PUT", Err((400, reason)));
+            }
+            // A create's start fails too when the writer sends it as a state change right after the create: the first
+            // start of a container that empties its image's `/run` before it.
+            let config = &store.objects[index].body["config"];
+            let creates_start = config.get("volatile.last_state.power").is_none()
+                && config[arca_kernel::ownership::RUN_TMPFS_KEY] == "true";
+            if creates_start && shared.fail_create_start.load(Ordering::SeqCst) {
+                let failure = Err((400, "Failed starting instance".to_string()));
+                return answered(shared, store, "instance", "PUT", failure);
             }
             // A container the fake gave an id map starts from the next one, or from the one it last ran with. A
             // rebuild takes the next one away, so a container that was rebuilt before it ever started has neither:
@@ -3839,10 +4611,7 @@ fn change_state(
                 config.insert("volatile.last_state.power".to_string(), json!("RUNNING"));
             }
             store.start(index, shared.counter.fetch_add(1, Ordering::SeqCst));
-            let key = (address.project.clone(), address.name.clone());
-            if let Some(plan) = lock(&shared.exit_plans).get(&key).cloned() {
-                lock(&shared.exits).insert(key, plan);
-            }
+            arm_exit(shared, address);
             answered(shared, store, "instance", "PUT", Ok(()))
         }
         "stop" if !running => bad("The instance is already stopped"),
@@ -3852,18 +4621,10 @@ fn change_state(
                 let failure = Err((400, "Failed shutting down instance".to_string()));
                 return answered(shared, store, "instance", "PUT", failure);
             }
-            if let Some(body) = store.objects[index].body.as_object_mut() {
-                body.insert("status".to_string(), json!("Stopped"));
+            stop_half(shared, store, index, address);
+            if let Some(held) = held_state(store, address, false) {
+                return held;
             }
-            if let Some(config) = store.objects[index]
-                .body
-                .get_mut("config")
-                .and_then(Value::as_object_mut)
-                && config.contains_key("volatile.last_state.power")
-            {
-                config.insert("volatile.last_state.power".to_string(), json!("STOPPED"));
-            }
-            lock(&shared.exits).remove(&(address.project.clone(), address.name.clone()));
             answered(shared, store, "instance", "PUT", Ok(()))
         }
         "restart" if !running => bad("The instance is already stopped"),
@@ -3874,24 +4635,204 @@ fn change_state(
                 let failure = Err((400, "Failed shutting down instance".to_string()));
                 return answered(shared, store, "instance", "PUT", failure);
             }
-            // Its stop half is done when its start half cannot start the entrypoint: it ends stopped.
+            // A slow one has done its stop half and is still running when the caller looks.
+            if store
+                .held_states
+                .contains_key(&(address.project.clone(), address.name.clone()))
+            {
+                stop_half(shared, store, index, address);
+                if let Some(held) = held_state(store, address, true) {
+                    return held;
+                }
+            }
+            // Its stop half is done when its start half cannot start the entrypoint, or is refused: it ends stopped.
             if let Some(reason) =
                 start_refusal(&store.objects[index].body, *lock(&shared.lxc_split))
+                    .or_else(|| device_limit_refusal(shared, &store.objects[index].body))
+                    .or_else(|| {
+                        start_refused_by_test(shared, address).then(|| {
+                            "Failed to start the instance (refused by the test)".to_string()
+                        })
+                    })
             {
                 store.objects[index].body["status"] = json!("Stopped");
                 lock(&shared.exits).remove(&(address.project.clone(), address.name.clone()));
                 return answered(shared, store, "instance", "PUT", Err((400, reason)));
             }
             store.start(index, shared.counter.fetch_add(1, Ordering::SeqCst));
-            // The instance that exits after a start exits after a restart too.
-            let key = (address.project.clone(), address.name.clone());
-            if let Some(plan) = lock(&shared.exit_plans).get(&key).cloned() {
-                lock(&shared.exits).insert(key, plan);
-            }
+            arm_exit(shared, address);
             answered(shared, store, "instance", "PUT", Ok(()))
         }
         _ => bad("the fake takes only a start, a stop or a restart"),
     }
+}
+
+/// Whether a held restart of the instance at `address` has its start half still pending.
+fn restart_pending(store: &Store, address: &Address) -> bool {
+    store.held.values().any(|held| {
+        held.starts
+            .as_ref()
+            .is_some_and(|(project, name)| *project == address.project && *name == address.name)
+    })
+}
+
+/// Whether a test refused the next start of the instance at `address`: every start ([`FakeIncus::refuse_start`]), or this
+/// one alone ([`FakeIncus::refuse_start_once`]), which it uses up.
+fn start_refused_by_test(shared: &Shared, address: &Address) -> bool {
+    let key = (address.project.clone(), address.name.clone());
+    let mut migration = lock(&shared.migration);
+    migration.refuse_start.contains(&key) || migration.refuse_start_once.remove(&key)
+}
+
+/// A graceful stop's effect on the instance at `index`: it is stopped, its memory `/run` is gone and a planned exit with it.
+fn stop_half(shared: &Shared, store: &mut Store, index: usize, address: &Address) {
+    if let Some(body) = store.objects[index].body.as_object_mut() {
+        body.insert("status".to_string(), json!("Stopped"));
+    }
+    store
+        .run_memory
+        .remove(&(address.project.clone(), address.name.clone()));
+    if let Some(config) = store.objects[index]
+        .body
+        .get_mut("config")
+        .and_then(Value::as_object_mut)
+        && config.contains_key("volatile.last_state.power")
+    {
+        config.insert("volatile.last_state.power".to_string(), json!("STOPPED"));
+    }
+    lock(&shared.exits).remove(&(address.project.clone(), address.name.clone()));
+}
+
+/// The answer of a state change a test armed with [`FakeIncus::hold_state`]: its operation, running until the test ends it.
+fn held_state(store: &mut Store, address: &Address, restart: bool) -> Option<Answer> {
+    let (id, ending) = store
+        .held_states
+        .remove(&(address.project.clone(), address.name.clone()))?;
+    let place = Place {
+        kind: "instance".to_string(),
+        project: address.project.clone(),
+        parent: String::new(),
+        name: address.name.clone(),
+    };
+    let operation = running_operation(&id, &place);
+    store.operations.insert(id.clone(), operation.clone());
+    let held = Held {
+        starts: restart.then(|| (address.project.clone(), address.name.clone())),
+        ends: ending.map(|(after, failure)| (Instant::now() + after, failure)),
+        ..Held::default()
+    };
+    store.held.insert(id.clone(), held);
+    Some((202, String::new(), async_envelope(&id, operation)))
+}
+
+/// Takes a snapshot of one custom volume. Its body is exactly `{"name": <snapshot>}`, kept as sent with its creation time,
+/// as Incus gives one. A restricted project
+/// refuses it unless its `restricted.snapshots` is `allow`, as Incus refuses a volume snapshot there.
+fn volume_snapshot(
+    shared: &Shared,
+    store: &mut Store,
+    request: &Request,
+    address: &Address,
+) -> Answer {
+    let (pool, volume) = address.parent.split_once('/').unwrap_or_default();
+    let held = Address {
+        kind: "volume",
+        project: address.project.clone(),
+        parent: pool.to_string(),
+        name: volume.to_string(),
+    };
+    if store.find(&held).is_none() {
+        return (404, String::new(), error_envelope(404, "not found"));
+    }
+    if store.restricted(&address.project) && !store.allows(&address.project, "restricted.snapshots")
+    {
+        let message = format!(
+            "Project \"{}\" doesn't allow for snapshot creation",
+            address.project
+        );
+        return (500, String::new(), error_envelope(500, &message));
+    }
+    let sent = serde_json::from_slice::<Value>(&request.body).unwrap_or(Value::Null);
+    let name = sent["name"].as_str().unwrap_or_default().to_string();
+    if sent.as_object().is_none_or(|fields| fields.len() != 1)
+        || name.is_empty()
+        || name.contains('/')
+    {
+        return (
+            400,
+            String::new(),
+            error_envelope(
+                400,
+                "the fake takes a volume snapshot body of its name alone",
+            ),
+        );
+    }
+    let place = Address {
+        name: name.clone(),
+        ..address.clone()
+    };
+    if store.find(&place).is_some() {
+        return (
+            409,
+            String::new(),
+            error_envelope(409, "the snapshot already exists"),
+        );
+    }
+    let key = format!("volume:{}/{pool}/{volume}", address.project);
+    let mut body = sent;
+    body["created_at"] = json!(shared.snapshot_taken(&key));
+    store.objects.push(Stored {
+        kind: "volume-snapshot".to_string(),
+        project: address.project.clone(),
+        name,
+        parent: address.parent.clone(),
+        body,
+    });
+    answered(shared, store, "volume-snapshot", "POST", Ok(()))
+}
+
+/// Puts one custom volume back to a snapshot it holds, for a PUT whose body is exactly `{"restore": <snapshot>}`. Any
+/// other PUT of a volume is answered 405, as before.
+fn restore_volume(
+    shared: &Shared,
+    store: &mut Store,
+    request: &Request,
+    address: &Address,
+) -> Answer {
+    let sent = serde_json::from_slice::<Value>(&request.body).unwrap_or(Value::Null);
+    if sent.get("restore").is_none() {
+        return (
+            405,
+            String::new(),
+            error_envelope(405, "method not allowed"),
+        );
+    }
+    let snapshot = sent["restore"].as_str().unwrap_or_default().to_string();
+    if sent.as_object().is_none_or(|fields| fields.len() != 1) || snapshot.is_empty() {
+        return (
+            400,
+            String::new(),
+            error_envelope(
+                400,
+                "the fake restores a volume from a body of the snapshot's name alone",
+            ),
+        );
+    }
+    let parent = format!("{}/{}", address.parent, address.name);
+    let held = Address {
+        kind: "volume-snapshot",
+        project: address.project.clone(),
+        parent: parent.clone(),
+        name: snapshot.clone(),
+    };
+    if store.find(address).is_none() || store.find(&held).is_none() {
+        return (404, String::new(), error_envelope(404, "not found"));
+    }
+    lock(&shared.volume_restores)
+        .entry((address.project.clone(), parent))
+        .or_default()
+        .push(snapshot);
+    answered(shared, store, "volume", "PUT", Ok(()))
 }
 
 /// Takes a snapshot of an instance, or a backup, which the fake does not keep. A restricted project refuses either unless its
@@ -3968,9 +4909,30 @@ fn snapshot_or_backup(
             error_envelope(409, "the snapshot already exists"),
         );
     }
+    if kind == "snapshot" {
+        let held = store
+            .run_disk
+            .get(&(address.project.clone(), address.parent.clone()))
+            .cloned()
+            .unwrap_or_default();
+        store.run_snapshots.insert(
+            (
+                address.project.clone(),
+                address.parent.clone(),
+                name.clone(),
+            ),
+            held,
+        );
+    }
     let mut body =
         json!({ "name": name, "stateful": sent.get("stateful").cloned().unwrap_or(json!(false)) });
     if kind == "snapshot" {
+        let source = &store.objects[store.find(&instance).expect("instance exists")].body;
+        for key in ["config", "devices", "profiles"] {
+            if let Some(value) = source.get(key) {
+                body[key] = value.clone();
+            }
+        }
         let key = format!("instance:{}/{}", address.project, address.parent);
         body["created_at"] = json!(shared.snapshot_taken(&key));
     }
@@ -3982,57 +4944,6 @@ fn snapshot_or_backup(
         body,
     });
     answered(shared, store, kind, "POST", Ok(()))
-}
-
-/// Takes a snapshot of a custom volume (`parent` is `<pool>/<volume>`), with its creation time, as Incus does.
-fn volume_snapshot(
-    shared: &Shared,
-    store: &mut Store,
-    request: &Request,
-    address: &Address,
-) -> Answer {
-    let (pool, volume) = address.parent.split_once('/').unwrap_or_default();
-    let held = Address {
-        kind: "volume",
-        project: address.project.clone(),
-        parent: pool.to_string(),
-        name: volume.to_string(),
-    };
-    if store.find(&held).is_none() {
-        return (404, String::new(), error_envelope(404, "not found"));
-    }
-    let name = match serde_json::from_slice::<Value>(&request.body) {
-        Ok(Value::Object(sent)) => text_in(&sent, "name"),
-        _ => String::new(),
-    };
-    if name.is_empty() || name.contains('/') {
-        return (
-            400,
-            String::new(),
-            error_envelope(400, "the snapshot has no usable name"),
-        );
-    }
-    let place = Address {
-        name: name.clone(),
-        ..address.clone()
-    };
-    if store.find(&place).is_some() {
-        return (
-            409,
-            String::new(),
-            error_envelope(409, "the snapshot already exists"),
-        );
-    }
-    let key = format!("volume:{}/{pool}/{volume}", address.project);
-    let created = shared.snapshot_taken(&key);
-    store.objects.push(Stored {
-        kind: "vsnapshot".to_string(),
-        project: address.project.clone(),
-        name: name.clone(),
-        parent: address.parent.clone(),
-        body: json!({ "name": name, "created_at": created }),
-    });
-    answered(shared, store, "snapshot", "POST", Ok(()))
 }
 
 /// Moves a stopped instance to the project its POST names, under its own name, with its snapshots, as an operation. As Incus
@@ -4321,6 +5232,8 @@ struct ServiceFake {
     file_meta: BTreeMap<String, [String; 4]>,
     /// Whether a directory request for a path that exists is refused. Incus 7.6 answers it with success.
     refuse_existing_directory: bool,
+    /// Whether the answer to the exec just started is cut half way ([`ExecScript::cut_answer`]).
+    cut_answer: bool,
 }
 
 /// Request evidence for tests only; bodies may contain test secrets, so this has no Debug implementation.
@@ -4340,6 +5253,10 @@ pub struct ExecScript {
     pub held: bool,
     pub swap_uuid: bool,
     pub post_status: u16,
+    /// The command starts, but the answer to its request is cut half way.
+    pub cut_answer: bool,
+    /// The command's operation fails, as one whose program could not be run does.
+    pub op_failed: bool,
 }
 impl ExecScript {
     pub fn new(argv: Vec<String>, exit: i64, stdout: &str) -> Self {
@@ -4351,6 +5268,8 @@ impl ExecScript {
             held: false,
             swap_uuid: false,
             post_status: 200,
+            cut_answer: false,
+            op_failed: false,
         }
     }
 }
@@ -4366,6 +5285,13 @@ impl FakeIncus {
     }
     pub fn service_files(&self) -> BTreeMap<String, Vec<u8>> {
         lock(&self.shared.service).files.clone()
+    }
+    /// Puts `bytes` at `path` in the instance as its image put it there: what a rebuilt root holds, since the fake keeps
+    /// no root of its own.
+    pub fn set_service_file(&self, project: &str, instance: &str, path: &str, bytes: &[u8]) {
+        lock(&self.shared.service)
+            .files
+            .insert(format!("{project}/{instance}:{path}"), bytes.to_vec());
     }
     /// Makes the next `times` file requests to a virtual machine fail, as Incus fails them while the guest agent has
     /// not started yet.
@@ -4415,14 +5341,88 @@ fn file_headers(shared: &Shared, request: &Request, status: u16) -> String {
     let query = request.target.split_once('?').map_or("", |(_, q)| q);
     let project = query_param(query, "project").unwrap_or(DEFAULT_PROJECT);
     let path = crate::read::percent_decode(query_param(query, "path").unwrap_or(""));
-    match lock(&shared.service)
-        .file_meta
-        .get(&format!("{project}/{name}:{path}"))
-    {
+    let service = lock(&shared.service);
+    match service.file_meta.get(&format!("{project}/{name}:{path}")) {
         Some([kind, mode, uid, gid]) => format!(
             "X-Incus-type: {kind}\r\nX-Incus-mode: {mode}\r\nX-Incus-uid: {uid}\r\nX-Incus-gid: {gid}\r\n"
         ),
-        None => String::new(),
+        None => {
+            let store = lock(&shared.store);
+            let owner = |form: &str| store.image_run_owners.get(form).copied().unwrap_or(0);
+            match run_on_disk_entry(&store, &service, project, name, &path) {
+                Some(RunEntry::Directory(_)) => {
+                    let uid = owner(&format!("{path}/"));
+                    format!(
+                        "X-Incus-type: directory\r\nX-Incus-mode: 0755\r\nX-Incus-uid: {uid}\r\nX-Incus-gid: {uid}\r\n"
+                    )
+                }
+                Some(RunEntry::File) => {
+                    let uid = owner(&path);
+                    format!(
+                        "X-Incus-type: file\r\nX-Incus-mode: 0644\r\nX-Incus-uid: {uid}\r\nX-Incus-gid: {uid}\r\n"
+                    )
+                }
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// What is at `path` under `/run` on a container's root disk, when its `/run` is not a memory one: what its image put
+/// there and what was written since. `None` for a path elsewhere, one with nothing there, and any path of a container
+/// that runs with a memory `/run`.
+enum RunEntry {
+    /// A directory, with the names in it.
+    Directory(Vec<String>),
+    File,
+}
+
+fn run_on_disk_entry(
+    store: &Store,
+    service: &ServiceFake,
+    project: &str,
+    name: &str,
+    path: &str,
+) -> Option<RunEntry> {
+    let key = (project.to_string(), name.to_string());
+    if (path != "/run" && !path.starts_with("/run/")) || store.run_memory.contains(&key) {
+        return None;
+    }
+    let prefix = format!("{path}/");
+    let written = format!("{project}/{name}:");
+    let paths = store
+        .run_disk
+        .get(&key)
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .chain(
+            service
+                .files
+                .keys()
+                .filter_map(|file| file.strip_prefix(written.as_str())),
+        );
+    let mut names = BTreeSet::new();
+    let mut directory = path == "/run";
+    let mut file = false;
+    for found in paths {
+        if found == prefix {
+            directory = true;
+        } else if found == path {
+            file = true;
+        } else if let Some(rest) = found.strip_prefix(prefix.as_str()) {
+            directory = true;
+            if let Some(first) = rest.split('/').next().filter(|first| !first.is_empty()) {
+                names.insert(first.to_string());
+            }
+        }
+    }
+    if directory {
+        Some(RunEntry::Directory(names.into_iter().collect()))
+    } else if file {
+        Some(RunEntry::File)
+    } else {
+        None
     }
 }
 
@@ -4491,6 +5491,35 @@ fn service_response(shared: &Shared, request: &Request) -> Option<(u16, Vec<u8>)
                 return Some(encoded(500, "Failed to connect to the agent"));
             }
         }
+        // `/run` on the root disk: a directory reads as the list of its names, and only an empty one is removed.
+        if matches!(request.method.as_str(), "GET" | "DELETE")
+            && let Some(entry) = run_on_disk_entry(&store, &service, project, name, &path)
+        {
+            if request.method == "GET" {
+                if let RunEntry::Directory(names) = entry {
+                    let listing = json!({
+                        "type": "sync", "status": "Success", "status_code": 200,
+                        "operation": "", "error_code": 0, "error": "", "metadata": names,
+                    });
+                    return Some((200, serde_json::to_vec(&listing).unwrap()));
+                }
+                return Some((200, service.files.get(&key).cloned().unwrap_or_default()));
+            }
+            if matches!(&entry, RunEntry::Directory(names) if !names.is_empty()) {
+                return Some(encoded(
+                    500,
+                    &format!("remove {path}: sftp: \"remove {path}: directory not empty\""),
+                ));
+            }
+            let run_key = (project.to_string(), name.to_string());
+            if let Some(disk) = store.run_disk.get_mut(&run_key) {
+                disk.remove(&path);
+                disk.remove(&format!("{path}/"));
+            }
+            service.files.remove(&key);
+            service.file_meta.remove(&key);
+            return Some((200, b"{}".to_vec()));
+        }
         return Some(match request.method.as_str() {
             "POST" => {
                 let header = |name: &str| request.header(name).unwrap_or("").to_string();
@@ -4556,7 +5585,11 @@ fn service_response(shared: &Shared, request: &Request) -> Option<(u16, Vec<u8>)
     let mut op = running_operation(&id, &place_of_stored(&store.objects[index]));
     op["description"] = json!("Executing command");
     op["metadata"] = json!({"return":script.exit});
-    if !script.held {
+    if script.op_failed {
+        op["status"] = json!("Failure");
+        op["status_code"] = json!(400);
+        op["err"] = json!("the command could not be run");
+    } else if !script.held {
         op["status"] = json!("Success");
         op["status_code"] = json!(200);
     } else {
@@ -4580,6 +5613,7 @@ fn service_response(shared: &Shared, request: &Request) -> Option<(u16, Vec<u8>)
         );
     }
     store.operations.insert(id, op.clone());
+    service.cut_answer = script.cut_answer;
     Some((200, serde_json::to_vec(&op).unwrap()))
 }
 
@@ -4609,7 +5643,9 @@ struct MigrationFake {
     /// The held pushes still running, by operation id.
     held_pushes: Vec<String>,
     /// The instances whose start is refused, by project and name.
-    refuse_start: std::collections::BTreeSet<(String, String)>,
+    refuse_start: BTreeSet<(String, String)>,
+    /// The instances whose next start alone is refused, by project and name.
+    refuse_start_once: BTreeSet<(String, String)>,
     /// The `host:port` addresses this fake, as a target, does not answer a push on.
     unreachable: std::collections::BTreeSet<String>,
     /// Whether this fake's pushes leave the guest files behind (a copy whose files differ from the source's).
@@ -4715,10 +5751,18 @@ impl FakeIncus {
         });
     }
 
-    /// Refuses every start of the instance, as Incus refuses one that cannot start here.
+    /// Refuses every start of the instance, a restart's start half included, as Incus refuses one that cannot start here.
     pub fn refuse_start(&self, project: &str, name: &str) {
         lock(&self.shared.migration)
             .refuse_start
+            .insert((project.to_string(), name.to_string()));
+    }
+
+    /// Refuses the next start of the instance alone, a restart's start half included: a restart then ends stopped, as one
+    /// whose start half Incus failed after its stop half. The start after it is served as usual.
+    pub fn refuse_start_once(&self, project: &str, name: &str) {
+        lock(&self.shared.migration)
+            .refuse_start_once
             .insert((project.to_string(), name.to_string()));
     }
 

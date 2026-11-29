@@ -236,6 +236,7 @@ impl Rig {
                 token_id: "caller".into(),
                 scope,
                 tools: None,
+                limits: Default::default(),
             },
         )
     }
@@ -466,15 +467,28 @@ fn an_approved_import_writes_one_key_and_makes_the_adopted_record() {
         "ports": [5432], "links": [], "published": null, "lanPort": null
     });
     assert_eq!(result["service"], row);
-    assert_eq!(
-        rig.call("service_list", json!({})).expect("list")["services"],
-        json!([row])
-    );
-    assert_eq!(
-        rig.call("service_status", json!({"name":"db1"}))
-            .expect("status"),
-        row
-    );
+    let mut listed = rig.call("service_list", json!({})).expect("list");
+    let mut status = rig
+        .call("service_status", json!({"name":"db1"}))
+        .expect("status");
+    let id_pattern = regex::Regex::new("^svc_[0-9a-f]{32}$").unwrap();
+    for observed in [&mut listed["services"][0], &mut status] {
+        let fields = observed.as_object_mut().expect("a service row");
+        let id = fields.remove("id").expect("the service id");
+        assert!(id_pattern.is_match(id.as_str().expect("a string service id")));
+        assert_eq!(
+            fields.remove("createdAt"),
+            Some(json!(arca::handlers::iso_utc(NOW)))
+        );
+        assert_eq!(fields.remove("uuid"), Some(json!(UUID)));
+        for key in ["limits", "startedAt"] {
+            assert_eq!(fields.remove(key), Some(Value::Null), "{key}");
+        }
+        assert_eq!(fields.remove("data"), Some(json!({"volume": null})));
+        assert_eq!(fields.remove("labels"), Some(json!({})));
+    }
+    assert_eq!(listed["services"], json!([row]));
+    assert_eq!(status, row);
     assert_eq!(
         rig.call("service_logs", json!({"name":"db1","lines":2}))
             .expect("logs")["lines"],
@@ -910,6 +924,193 @@ fn a_release_refuses_in_plain_words_when_the_inverse_is_not_safe() {
     );
     assert!(rig.entry("service-db1").is_none());
     assert_eq!(rig.db1_writes().len(), 3, "the import and the two edits");
+}
+
+#[test]
+fn an_import_with_an_unreadable_candidate_reports_that_it_landed_and_retries_later() {
+    for wrong_type in [false, true] {
+        let rig = standard();
+        let proposal = rig.propose("service_import", "db1").unwrap();
+        let approval = rig.approval(&proposal);
+        // The import's plan and mark read-back succeed; only the adoption read is uncertain.
+        rig.fake.pass_reads(DB1, 2);
+        if wrong_type {
+            rig.fake.answer_reads(DB1, 1, json!([]));
+        } else {
+            rig.fake.fail_reads(DB1, 1, 503);
+        }
+        let (_, words) = refusal(rig.approve_with(&proposal, &approval));
+        assert!(words.ends_with("The instance carries Arca's mark already, and its record is made by the next service call that Incus answers: service_list shows it. Do not propose the import again."), "{words}");
+        assert!(
+            !words.contains("service_release"),
+            "a successful import must not be undone: {words}"
+        );
+        assert_eq!(rig.get(DB1).unwrap()["config"][KERNEL_ENTRY_KEY], MARK);
+        assert_eq!(rig.db1_writes(), one_patch());
+        assert!(rig.entry("service-db1").is_none());
+        rig.call("service_list", json!({}))
+            .expect("the next managed call makes the record");
+        assert_eq!(rig.entry("service-db1").unwrap()["adopted"], true);
+        assert_eq!(
+            rig.db1_writes(),
+            one_patch(),
+            "the import is not proposed or written again"
+        );
+    }
+}
+
+#[test]
+fn an_import_with_unreadable_service_keys_keeps_its_exact_release_advice() {
+    let rig = standard();
+    let mut invalid = rig.instance(DB1);
+    invalid["config"][KERNEL_ENTRY_KEY] = json!(MARK);
+    invalid["config"]["user.arca.ports"] = json!("invalid-port");
+    let proposal = rig.propose("service_import", "db1").unwrap();
+    let approval = rig.approval(&proposal);
+    rig.fake.pass_reads(DB1, 2);
+    rig.fake.answer_reads(DB1, 1, invalid);
+    let (_, words) = refusal(rig.approve_with(&proposal, &approval));
+    assert_eq!(
+        words,
+        "The approval was accepted, but service_import did not complete: import service db1: the instance is marked, but its keys no longer read as a service record; service_list shows it as failed, and service_release takes the mark off"
+    );
+    assert_eq!(rig.get(DB1).unwrap()["config"][KERNEL_ENTRY_KEY], MARK);
+    assert_eq!(rig.db1_writes(), one_patch());
+    assert!(rig.entry("service-db1").is_none());
+}
+
+#[test]
+fn release_forgets_a_missing_adopted_instance_without_an_allowlist_entry() {
+    let mut rig = standard();
+    rig.approved("service_import", "db1").unwrap();
+    rig.edit(
+        "PUT",
+        "/1.0/instances/db1/state?project=app1",
+        json!({"action":"stop"}),
+    );
+    rig.edit("DELETE", DB1, json!({}));
+    rig.close();
+    rig.open(json!([]));
+    let writes = rig.fake.writes();
+    let released = rig
+        .approved("service_release", "db1")
+        .expect("forget the missing instance");
+    assert_eq!(
+        released,
+        json!({"released":true,"restored":false,"preImage":null,"alreadyGone":true})
+    );
+    assert!(rig.entry("service-db1").is_none());
+    assert_eq!(
+        rig.fake.writes(),
+        writes,
+        "forgetting writes nothing to Incus"
+    );
+}
+
+#[test]
+fn release_forgets_a_missing_adopted_service_in_the_managed_project() {
+    let rig = Rig::new(
+        "release-managed-gone",
+        vec![foreign_service("db1", PROJECT, "192.0.2.10", UUID)],
+        json!([]),
+    );
+    rig.call("service_list", json!({})).unwrap();
+    assert_eq!(rig.entry("service-db1").unwrap()["adopted"], true);
+    let path = format!("/1.0/instances/db1?project={PROJECT}");
+    rig.edit(
+        "PUT",
+        &format!("/1.0/instances/db1/state?project={PROJECT}"),
+        json!({"action":"stop"}),
+    );
+    rig.edit("DELETE", &path, json!({}));
+    let writes = rig.fake.writes();
+    let result = rig
+        .approved("service_release", "db1")
+        .expect("forget without an import allowance");
+    assert_eq!(result["alreadyGone"], true);
+    assert!(rig.entry("service-db1").is_none());
+    assert_eq!(rig.fake.writes(), writes);
+}
+
+#[test]
+fn one_approved_release_clears_an_old_phantom_and_frees_its_name_and_address() {
+    let rig = Rig::new("release-phantom", vec![], json!([]));
+    fs::create_dir_all(rig.state_dir().join("templates")).unwrap();
+    fs::write(
+        rig.state_dir().join("templates/nats.json"),
+        json!({
+            "name":"nats", "kind":"oci", "image":"docker.io/library/nats",
+            "digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ports":[4222], "env":{}, "publishable":false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // A stopped fixture leaves no separate DHCP lease holding its address after deletion.
+    rig.call(
+        "service_create",
+        json!({"name":"nats","template":"nats","start":false}),
+    )
+    .unwrap();
+    assert!(rig.fake.leases().is_empty());
+    let mut phantom = rig
+        .node()
+        .kernel
+        .lock()
+        .unwrap()
+        .entries()
+        .iter()
+        .find(|entry| entry.id.0 == "service-nats")
+        .unwrap()
+        .clone();
+    let address = phantom.config["ipv4"].clone();
+    rig.approved("service_remove", "nats").unwrap();
+    // The record an older build made from the stale listing after its approved removal.
+    phantom.config["adopted"] = json!(true);
+    phantom.config["source"] = json!({});
+    phantom.config["start"] = json!(false);
+    phantom.config["pool"] = json!("");
+    phantom.config["bridge"] = json!("");
+    phantom.config["autostart"] = json!(false);
+    rig.node()
+        .kernel
+        .lock()
+        .unwrap()
+        .propose(vec![arca::desired_store::EntryChange::Put(phantom)], NOW)
+        .unwrap();
+    let writes = rig.fake.writes();
+    let released = rig
+        .approved("service_release", "nats")
+        .expect("one approved release forgets the old phantom");
+    assert_eq!(
+        released,
+        json!({"released":true,"restored":false,"preImage":null,"alreadyGone":true})
+    );
+    assert!(rig.entry("service-nats").is_none());
+    assert_eq!(
+        rig.fake.writes(),
+        writes,
+        "the release writes nothing to Incus"
+    );
+    rig.call("service_create", json!({"name":"nats","template":"nats"}))
+        .expect("the released name can be used again");
+    assert_eq!(rig.entry("service-nats").unwrap()["ipv4"], address);
+}
+
+#[test]
+fn release_of_a_present_unlisted_instance_keeps_the_exact_refusal() {
+    let mut rig = standard();
+    rig.approved("service_import", "db1").unwrap();
+    rig.close();
+    rig.open(json!([]));
+    let writes = rig.fake.writes();
+    let (_, words) = refusal(rig.approved("service_release", "db1"));
+    assert_eq!(
+        words,
+        "The approval was accepted, but service_release did not complete: release service db1: kernel.importServices no longer lists it, so Arca may not write to its instance; list it again with the same name, project and cidr, then release it. Nothing was written"
+    );
+    assert!(rig.entry("service-db1").is_some());
+    assert_eq!(rig.fake.writes(), writes);
 }
 
 #[test]

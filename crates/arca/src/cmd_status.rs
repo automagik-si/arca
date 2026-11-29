@@ -71,7 +71,7 @@ pub fn status(flags: &Flags) -> Result<Option<Value>, Failure> {
 /// is not there. A node installed before the installer named its token `assistant-1.secret` keeps its viewer token in
 /// that directory under another name (`viewer.secret`), so the first command after an upgrade finds that one instead of
 /// telling the owner to mint a token. It is the first `.secret` file there, by name, that is a private token file and
-/// that the node's own token directory holds as a viewer that may call `arca_status`; a token of a wider scope is never
+/// that the node's own token directory holds as a viewer that may call `arca_status` and is limited to no services; a token of a wider scope is never
 /// taken in its place. A file that is not such a token is passed over without a word, and none found keeps the refusal.
 /// The token is returned with the file it was read from.
 fn viewer_token_beside(
@@ -101,8 +101,11 @@ fn viewer_token_beside(
         };
         let token = read_token(&file, node).ok()?;
         let caller = store.lookup(&token)?;
-        (caller.scope == arca_api::Scope::Viewer && caller.allows_tool(VERB))
-            .then_some((token, file.path))
+        // A token limited to named services is refused arca_status, a node-wide verb, so it is passed over too.
+        (caller.scope == arca_api::Scope::Viewer
+            && caller.allows_tool(VERB)
+            && caller.limits.services.is_none())
+        .then_some((token, file.path))
     })
 }
 
@@ -111,6 +114,39 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// The console's token, counted among the tokens that only look: the viewer tokens of the token directory and the one
+/// the node makes at each start for the machine's own console.
+fn console_words(cfg: &NodeConfig, file: &Path) -> Vec<String> {
+    let count = match arca_mcp::TokenStore::load(&cfg.tokens.hash_dir) {
+        Ok(store) => {
+            let stored = store
+                .ids()
+                .into_iter()
+                .filter(|(_, scope, _)| *scope == arca_api::Scope::Viewer)
+                .count();
+            format!(
+                "Tokens that only look: {}, the console's among them.",
+                stored + 1
+            )
+        }
+        Err(_) => format!(
+            "Tokens that only look: the console's, and the viewer tokens in {}, which could not be read.",
+            cfg.tokens.hash_dir.display()
+        ),
+    };
+    vec![
+        count,
+        format!(
+            "  - The console's token ({}) is made at each start of the node, held in memory only and never stored, and written to {} at mode 0400 for the machine's own console. A restart replaces it, and a clean stop removes the file. It may call only {}.",
+            crate::console::CONSOLE_TOKEN_ID,
+            file.display(),
+            crate::console::CONSOLE_TOOLS.join(", ")
+        ),
+        "  - To turn it off: remove console.tokenFile from the config and restart the node."
+            .to_string(),
+    ]
 }
 
 /// `status --security`: what a person should know before sharing this machine, or a token of this node, with anyone
@@ -131,6 +167,10 @@ pub(crate) fn security(cfg: &NodeConfig, config: &Path, tokens: &DirectTokens) -
         "The unix socket {} answers only the user who runs the node. `arca call` and `arca status` use it, and it has no port for anyone to take.",
         cfg.listen.unix.display()
     ));
+    if let Some(console) = &cfg.console {
+        lines.push(String::new());
+        lines.extend(console_words(cfg, &console.token_file));
+    }
     match cfg.listen.loopback {
         Some(door) => {
             lines.push(String::new());

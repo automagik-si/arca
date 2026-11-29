@@ -29,6 +29,8 @@ macro_rules! shipped {
 /// Every file a shipped template needs on a node: each template's JSON and the script its entrypoint or first boot names. The image build
 /// inputs (`automagik.build.sh`, `automagik-dsh/`) are used from a checkout and are not installed.
 pub const SHIPPED: &[(&str, &str)] = shipped![
+    "arca-edge.json",
+    "arca-edge.sh",
     "automagik-server.json",
     "automagik-workspace.json",
     "automagik-workspace.sh",
@@ -39,6 +41,8 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
     "gitlab-runner-pool-large.json",
     "gitlab-runner-pool.json",
     "gitlab-runner-pool.sh",
+    "gitlab.json",
+    "gitlab.sh",
     "nats-primary.json",
     "nats-replica.json",
     "nats-replica.sh",
@@ -47,6 +51,8 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
     "omni-api.json",
     "postgres-autopg.json",
     "postgres-autopg.sh",
+    "tailscale.json",
+    "tailscale.sh",
     "workspace-vm.json",
 ];
 
@@ -57,6 +63,95 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
 /// v<previous>:templates/<name> | sha256sum`). A test checks the list against the release tags where the checkout has
 /// them. A hash is of a file exactly as a release shipped it, so an owner's edit never matches one.
 pub const EARLIER: &[(&str, &str)] = &[
+    // 0.39.0: before the keeper bounded its server lane checks (#299).
+    (
+        "automagik-workspace.sh",
+        "e28da005790e7a67aee85e0877a23162caca4edd7146ea55e2f629660af64591",
+    ),
+    // 0.37.0: before these templates named an image update health port.
+    (
+        "arca-edge.json",
+        "94c564d8aa5ba2b46282008c569b14d2f64096bf0f93bdd01129238db5f5fad0",
+    ),
+    (
+        "automagik-server.json",
+        "9bd4243feb2288ce6c86e1879b90fbf3deb8ba38dcf8fbfa2d90e92ed65473a8",
+    ),
+    (
+        "gitlab.json",
+        "b46c0a033f5e6be3dccf87a028ea49d1d3a7e522cc1f352f13cc636a37e48000",
+    ),
+    (
+        "nats-primary.json",
+        "730ced8304e539526427086a0c99ab599a101332dd9d5f9f310c23836c94af00",
+    ),
+    (
+        "nats-replica.json",
+        "936dedb2e6d5cc9ee68abaff90c676044492771d911f93371ff0171a99675f41",
+    ),
+    (
+        "nats.json",
+        "2d43456d23a03db5fe95a51fc85fcb14ed5cb294d892f0076be8d86ca132abd6",
+    ),
+    (
+        "omni-api.json",
+        "824e04ab5b3b71c4c75469ee842db093b4a5a0f470975401e0348a14d869d69e",
+    ),
+    (
+        "postgres-autopg.json",
+        "5371254f9b91dde56b9abce9594361036cb11b3201e1a644d6216e205a2916f0",
+    ),
+    // 0.34.0 to 0.35.0: before keyless Tailscale starts waited ten minutes for sign-in.
+    (
+        "tailscale.sh",
+        "21711cabba260ff9994d80164d3ee3d6cc626b3de101c0ee2b9f1c3730be76aa",
+    ),
+    // 0.35.0: before the workspace disabled memory hotplug.
+    (
+        "automagik-workspace.json",
+        "95e8ebc1b2fe4be6c7d5d42eae97d579ac2fbbc46840cac5c5200b65b827f1b8",
+    ),
+    // 0.32.0 to 0.33.0: before the edge provided its target and the Cloudflare template named its connector kind.
+    (
+        "arca-edge.json",
+        "56e40fd9a6d77b8c6c35fac7a61575488ef5db044a45177660c682af31ca8a71",
+    ),
+    (
+        "cloudflare-tunnel.json",
+        "ab2bbb77cd12d1b4c6fb0bd5a75ee2901552cdfbc01dedbc76b5c5b1ceb611e1",
+    ),
+    // 0.33.0: before linked targets and optional secrets.
+    (
+        "tailscale.json",
+        "6afdbdaf54a0f91590aa1f1e86cde5c1677a3f8447693e4c69296a28fd868145",
+    ),
+    (
+        "tailscale.sh",
+        "5cc08fec28a57c18c16a641239a7cfd98524beaa371da60bfdbc4cc7c87ba38f",
+    ),
+    // Before the keeper reported how to change settings in place.
+    (
+        "automagik-workspace.sh",
+        "6ac3761917b086391fdd24c6134d1de617c8447564ae7cd4014547758306618a",
+    ),
+    // Before repository checkout delivery.
+    (
+        "automagik-workspace.json",
+        "666f14f5b4aa401163d9129a5f03c2885aac1806cb567248251f22910f5946db",
+    ),
+    (
+        "automagik-workspace.sh",
+        "7bc571143a3c38a66a99be21e7d0bc2fbb874b71a05aa07d88440a53f93a06a9",
+    ),
+    // 0.33.0: before explicit persistent homes and the required baked pnpm path.
+    (
+        "automagik-workspace.json",
+        "c1a098c97ea945418f3113f4e6a87ff4a5b4c106226dc3d7d53adcb8a91e4bea",
+    ),
+    (
+        "automagik-workspace.sh",
+        "1cc3119c26c9a7b16c97cdf8be1f271494433229e582c0ffb87d00125e3c1cf5",
+    ),
     // 0.1.0-alpha.7 to 0.14.0: before its image's name carried the inputs it is built from.
     (
         "automagik.json",
@@ -81,6 +176,36 @@ pub const EARLIER: &[(&str, &str)] = &[
     (
         "automagik-workspace.json",
         "d30cf55d0c3de85be17a4e726aefd5018213d2bb4e5798b97837cbda826f22a9",
+    ),
+    // 0.32.0: before memberRunner.
+    (
+        "automagik-workspace.json",
+        "3c2fea0f86a274aba33ef9bddc9285523d6d515705f944ce5104527cdef492a4",
+    ),
+    // 0.32.0: before the member runner.
+    (
+        "automagik-workspace.sh",
+        "8cdcf3d1403c4c130edaf95efd7024a67dc8ca9ba9503d54b3c298ec4efc5b50",
+    ),
+    // 0.36.0 to 0.38.0: the workspace template pinned Automagik 3.146.5.
+    (
+        "automagik-workspace.json",
+        "81fbec6b91da5492de5b71357260a2a5314fb8d51d1bccc84a4e1e804816d883",
+    ),
+    // 0.35.0 to 0.38.0: before the keeper followed the server lane.
+    (
+        "automagik-workspace.sh",
+        "6ac3761917b086391fdd24c6134d1de617c8447564ae7cd4014547758306618a",
+    ),
+    // 0.17.0 to 0.30.0: Automagik's release 3.136.4, and accessEmails a list only.
+    (
+        "automagik-workspace.json",
+        "4ca51bf0d82dfc9e319fc63c43a863883cd9b273ae5e0e7deaec1941c73dedca",
+    ),
+    // 0.17.0 to 0.30.0: before it took accessEmails as text and checked the server image's build provenance.
+    (
+        "automagik-workspace.sh",
+        "f1d027aae081bed0f3c65089362f34fb80597a69b6b7c930a0af60400faa9189",
     ),
     // 0.14.0 to 0.16.0: before it said that the gate's files are the same in release 3.136.4.
     (
@@ -113,6 +238,24 @@ pub const EARLIER: &[(&str, &str)] = &[
         "gitlab-runner-pool.sh",
         "9792af0cb048e8efcce28859eb4e4063ba479d52675d6cd074bef7954ac5204f",
     ),
+    // 0.30.0 to 0.37.0: before fresh job stores, dedicated CPUs, LXCFS mounts and the memory ceiling setting.
+    (
+        "github-runner-pool.json",
+        "47cd6ead1a7fcdd907d188a932e07f4fbf44d79656798695d9365c0c17fd0684",
+    ),
+    (
+        "github-runner-pool.sh",
+        "7cc2cde111624ad8483546fc43a14b3b1f278a7d38e59a84d9bcd4a1b1cb902d",
+    ),
+    // 0.14.0 to 0.29.0: before the runner image was built with aptPackages added.
+    (
+        "github-runner-pool.json",
+        "abf7616b2aa1c1c6f6a0f4a293136c24679b4803c5cf2e5c07ec94e2221546d5",
+    ),
+    (
+        "github-runner-pool.sh",
+        "640b97d0bb914daf9ef2c8ea58276de6bd6bd71035d1f63a7057ba8843e1d7b0",
+    ),
     // 0.13.0: its controller took the stop signal in the process that ran the pool, where bash 5.2 can lose it.
     (
         "gitlab-runner-pool.sh",
@@ -137,6 +280,11 @@ pub const EARLIER: &[(&str, &str)] = &[
         "postgres-autopg.json",
         "c72e64e193b0cbd0c9e486e2b894f84da3515509e3e3c1ff0cd3dbb00d9e2a0d",
     ),
+    // 0.23.0 to 0.29.0: before it said runTmpfs: false, which keeps the socket directory its image makes in /run.
+    (
+        "postgres-autopg.json",
+        "94b4e58c4f37f4387a973257067268e28e7cb5e6a63cec9146a74938ebed8868",
+    ),
     // 0.1.0-alpha.7 to 0.22.0: before it kept JetStream's files on a data volume.
     (
         "nats.json",
@@ -151,6 +299,11 @@ pub const EARLIER: &[(&str, &str)] = &[
     (
         "omni-api.json",
         "f198fee6283e93753dfc140b788759bce8eb78bc417386c979d9445c8b4a45b3",
+    ),
+    // 0.23.0 to 0.29.0: before its description said that a create or an update may name any build of its image.
+    (
+        "omni-api.json",
+        "3e4c94586ec70774e27cb8b82254c491b40238f3bf749521975a8eafcab809a2",
     ),
     // 0.1.0-alpha.7 to 0.12.0.
     (

@@ -21,11 +21,15 @@
 //! mints the statement, the passkey signs it, and `POST /approve/requests/approve` takes the request id, that statement and
 //! the proof (see `crate::approval_requests`). `POST /approve/requests/deny` declines one without a passkey.
 //!
-//! With `approval.linkedHosts`, the page also lists the waiting action proposals of other kernels on this machine and relays
-//! the owner's signed approval or decline for one of them to that kernel over its own socket (see `crate::linked`). The page
-//! never checks or spends another kernel's approval, and never asks its own kernel about another kernel's id.
+//! With `approval.linkedHosts`, the page also lists waiting proposals, delete plans and owner requests of other kernels on this
+//! machine and relays the owner's signed approval (or an action's decline) for one of them to that kernel over its own
+//! socket (see `crate::linked`). The page never checks or spends another kernel's approval, and never asks its own kernel
+//! about another kernel's id.
+//!
+//! Every approval and decline from the page writes one log line on this host with its outcome code alone (`approved`,
+//! `refused <code>`, `unreachable`, `declined`), never the statement or the proof.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -52,12 +56,14 @@ use tokio::sync::Semaphore;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::approval_requests::{ApprovalRequests, PageRefusal, passkey_summary};
+use crate::approval_requests::{
+    ApprovalRequests, PageRefusal, linked_card_statement, passkey_summary,
+};
 use crate::canvas::{self, Canvas};
 use crate::config::LinkedHost;
 use crate::handlers::{
-    ActionExecutor, Clock, action_statement, approve_plan, decline_plan, fresh_nonce, list_plans,
-    run_approved_action,
+    ActionExecutor, Clock, action_statement, approve_plan, decline_plan, fresh_nonce, iso_utc,
+    list_plans, plan_statement, run_approved_action,
 };
 use crate::kernel::Kernel;
 use crate::linked::{self, RelayError};
@@ -66,6 +72,8 @@ use crate::peer_sync::PeerSyncer;
 
 /// The page's own body cap. `arca-mcp`'s 64 KiB layer is private and does not reach merged routes.
 const PAGE_BODY_BYTES: usize = 64 * 1024;
+/// The open connector route reuses its last read for fifteen seconds.
+const REACH_READ_WINDOW_MS: u64 = 15 * 1000;
 /// The refusal a linked-host name the page does not list gets, in the owner's words.
 const NOT_LINKED: &str = "this machine is not linked for approvals yet";
 /// A setup code lives for ten minutes.
@@ -135,11 +143,26 @@ struct PageState {
     chat_slots: Arc<Semaphore>,
     actions: ActionExecutor,
     linked: Arc<Vec<LinkedHost>>,
+    /// How long the relay waits for each linked action card's approval, by `host\nid`, as the last listing read its action
+    /// and arguments. A card not listed since this page started waits [`linked::APPROVAL_TIMEOUT`].
+    linked_waits: Arc<Mutex<HashMap<String, Duration>>>,
     peer_sync: Option<PeerSyncer>,
     requests: Option<Arc<ApprovalRequests>>,
     gate: Option<PageGate>,
     /// The line that prints the setup code on a terminal of this machine, for a machine with no screen.
     setup_command: String,
+    /// The GitHub signer, when the page serves `/approve/github` (see `crate::github_page`).
+    github: Option<crate::github_signer::Signer>,
+    /// The linked nodes the GitHub page connects (`approval.linkedHosts`), and the flows it began on them.
+    github_links: Arc<crate::github_page::Links>,
+    reach: Option<ReachReads>,
+    reach_cache: Arc<Mutex<Option<ReachSnapshot>>>,
+}
+
+/// An in-memory row read, including a failed read so failures cannot bypass the window.
+struct ReachSnapshot {
+    at: u64,
+    rows: Result<Vec<Value>, CallError>,
 }
 
 /// What the page shows for the terminal's command when `serve` gave it none: the command, with the config to fill in.
@@ -266,6 +289,34 @@ pub fn router_with(
     Page::new(origin, kernel, clock, state_dir, display).router(false)
 }
 
+/// The WebAuthn relying party of the page at `origin`: `localhost` for `http://localhost:<port>`, else the host.
+///
+/// # Panics
+///
+/// Panics when `origin` is not a validated approval origin.
+pub fn rp_id_of(origin: &str) -> String {
+    if arca_approval::localhost_origin_port(origin).is_some() {
+        arca_approval::LOCALHOST_RP.to_string()
+    } else {
+        origin
+            .strip_prefix("https://")
+            .and_then(|authority| authority.split(':').next())
+            .filter(|host| !host.is_empty())
+            .expect("approvalOrigin is validated before the page router is built")
+            .to_string()
+    }
+}
+
+/// The protected connector link read supplied by the service handlers.
+pub type ReachSignInRead = Arc<dyn Fn(&str) -> Result<Option<String>, CallError> + Send + Sync>;
+
+/// Connector reads supplied by the node's service handlers. Neither handle stores its answer.
+#[derive(Clone)]
+pub struct ReachReads {
+    pub rows: Arc<dyn Fn() -> Result<Vec<Value>, CallError> + Send + Sync>,
+    pub sign_in: ReachSignInRead,
+}
+
 /// One approval-page binding, shared by the direct and trusted-proxy routers.
 pub struct Page {
     state: PageState,
@@ -284,16 +335,7 @@ impl Page {
         state_dir: PathBuf,
         display: Arc<dyn SetupCodeDisplay>,
     ) -> Self {
-        let rp_id = if arca_approval::localhost_origin_port(&origin).is_some() {
-            arca_approval::LOCALHOST_RP.to_string()
-        } else {
-            origin
-                .strip_prefix("https://")
-                .and_then(|authority| authority.split(':').next())
-                .filter(|host| !host.is_empty())
-                .expect("approvalOrigin is validated before the page router is built")
-                .to_string()
-        };
+        let rp_id = rp_id_of(&origin);
         let base_passkeys = kernel
             .lock()
             .map(|kernel| kernel.owner_passkey_lines())
@@ -321,10 +363,15 @@ impl Page {
                 chat_slots: Arc::new(Semaphore::new(canvas::CHAT_CONCURRENCY)),
                 actions: ActionExecutor::default(),
                 linked: Arc::new(Vec::new()),
+                linked_waits: Arc::new(Mutex::new(HashMap::new())),
                 peer_sync: None,
                 requests: None,
                 gate: None,
                 setup_command: SETUP_COMMAND.to_string(),
+                github: None,
+                github_links: Arc::new(crate::github_page::Links::none()),
+                reach: None,
+                reach_cache: Arc::new(Mutex::new(None)),
             },
         }
     }
@@ -345,14 +392,29 @@ impl Page {
         self
     }
 
+    /// Serves the owner's GitHub page (`/approve/github`) for `signer`, behind the canvas passkey session.
+    pub fn with_github(mut self, signer: crate::github_signer::Signer) -> Self {
+        self.state.github = Some(signer);
+        self
+    }
+
+    /// Supplies the connector reads, sharing the service handlers' audited exec handle.
+    pub fn with_reach(mut self, reach: ReachReads) -> Self {
+        self.state.reach = Some(reach);
+        self
+    }
+
     pub fn with_actions(mut self, actions: ActionExecutor) -> Self {
         self.state.actions = actions;
         self
     }
 
-    /// The linked kernels on this machine whose waiting proposals the page lists, and to which it relays the owner's signed
-    /// approvals and declines. The page never approves for another host: the linked kernel checks every approval itself.
+    /// The linked kernels whose waiting cards the page lists and to which it relays passkey answers and declines.
     pub fn with_linked_hosts(mut self, hosts: Vec<LinkedHost>) -> Self {
+        self.state.github_links = Arc::new(
+            crate::github_page::Links::over(hosts.clone())
+                .kept_in(self.state.state_dir.join(GITHUB_LINKED_INDEX)),
+        );
         self.state.linked = Arc::new(hosts);
         self
     }
@@ -432,6 +494,8 @@ impl Page {
         for (path, route) in [
             ("/approve", get(page)),
             ("/approve/plans", get(plans)),
+            ("/approve/reach", get(reach)),
+            ("/approve/reach/sign-in", post(reach_sign_in)),
             ("/approve/approve", post(approve)),
             ("/approve/decline", post(decline)),
             ("/approve/requests/begin", post(request_begin)),
@@ -452,6 +516,25 @@ impl Page {
             (canvas::CHAT_HISTORY_PATH, get(canvas_history)),
         ] {
             router = both(router, path, route);
+        }
+        if state.github.is_some() {
+            use crate::github_page as gh;
+            for (path, route) in [
+                (gh::PAGE_PATH, get(github_view).post(canvas_sign_in)),
+                (gh::DEVICE_PATH, post(github_device)),
+                (gh::APP_PATH, post(github_app)),
+                (gh::PUSH_PATH, post(github_push)),
+                (gh::DISCONNECT_PATH, post(github_disconnect)),
+                (gh::PREPARE_PATH, post(github_prepare)),
+                (gh::CONNECTIONS_PATH, post(github_connections)),
+                (gh::CREATED_PATH, get(github_created)),
+                (
+                    gh::INSTALLED_PATH,
+                    get(github_installed).post(canvas_sign_in),
+                ),
+            ] {
+                router = both(router, path, route);
+            }
         }
         router
             .route("/approve/{*rest}", any(not_found))
@@ -509,36 +592,90 @@ fn page_closed(why: String) -> Response {
         .into_response()
 }
 
+/// The GitHub page's forms that a browser posts itself, as a navigation, rather than the page's script by `fetch`.
+const NAVIGATION_FORMS: [&str; 5] = [
+    crate::github_page::APP_PATH,
+    crate::github_page::PUSH_PATH,
+    crate::github_page::DEVICE_PATH,
+    crate::github_page::DISCONNECT_PATH,
+    crate::github_page::CONNECTIONS_PATH,
+];
+
 /// The page's Origin rule, before any body is read: a POST needs the exact configured Origin; a GET needs none or the exact
 /// one. The canvas chat POST also accepts a browser's `Sec-Fetch-Site: same-origin` when no Origin is sent. A present but
 /// non-text Origin is never treated as missing, and a foreign Origin is always 403.
+///
+/// One more POST passes, on the GitHub page's own forms ([`NAVIGATION_FORMS`]) only: `Origin: null` together with
+/// `Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document` (issue 325). Every page here
+/// sends `Referrer-Policy: no-referrer`, and under it a browser sends `Origin: null` on a form post even to its own origin,
+/// so the page's own forms were refused. The browser sets the Fetch Metadata headers and no page script can: a page of
+/// another origin, of the same site on another port, a sandboxed frame and a `data:` or `file:` page (an opaque origin)
+/// are `same-site` or `cross-site`, and a redirect through another origin makes the post `cross-site`. A form in a frame
+/// that posts into its own frame is an `iframe`, not a `document`; one that posts to the top window is a `document`, but
+/// its frame is `same-site` or `cross-site` all the same, and no page here can frame or be framed. A browser that sends no
+/// Fetch Metadata is still refused, and told that it is too old for the page. The session cookie stays `SameSite=Strict`,
+/// and a linked node's form still carries the owner's passkey approval, which that node checks.
+///
+/// The exception trusts every document of this origin: a form injected into one of its pages would pass, as it would
+/// under `Referrer-Policy: same-origin`. No page here writes HTML it did not make (no HTML sink, and every value the
+/// GitHub page shows is escaped), and the CSP lets no frame in.
 async fn origin_rule(
     State(state): State<Arc<PageState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let origin = request
-        .headers()
-        .get(header::ORIGIN)
-        .map(|value| value.to_str().ok());
+    let headers = request.headers();
+    let origin = headers.get(header::ORIGIN).map(|value| value.to_str().ok());
     let origin_present = origin.is_some();
     let origin_valid = origin.is_some_and(|value| value.is_some_and(|value| value == state.origin));
-    let same_origin_fetch = request
-        .headers()
-        .get("sec-fetch-site")
-        .and_then(|value| value.to_str().ok())
-        == Some("same-origin");
+    let fetch = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let same_origin_fetch = fetch("sec-fetch-site") == Some("same-origin");
     let path = request.uri().path();
-    let chat = path.strip_suffix('/').unwrap_or(path) == canvas::CHAT_PATH;
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let chat = path == canvas::CHAT_PATH;
+    let page_form = state.github.is_some()
+        && NAVIGATION_FORMS.contains(&path)
+        && origin == Some(Some("null"))
+        && same_origin_fetch
+        && fetch("sec-fetch-mode") == Some("navigate")
+        && fetch("sec-fetch-dest") == Some("document");
     let allowed = if request.method() == Method::POST {
-        origin_valid || (chat && !origin_present && same_origin_fetch)
+        origin_valid || (chat && !origin_present && same_origin_fetch) || page_form
     } else {
         origin_valid || !origin_present
     };
     if !allowed {
-        return StatusCode::FORBIDDEN.into_response();
+        let fetch_metadata = ["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"]
+            .iter()
+            .any(|name| headers.contains_key(*name));
+        return not_from_this_page(fetch_metadata);
     }
     next.run(request).await
+}
+
+/// The Origin rule's refusal: what the person does next, and nothing of the rule. A request that carries no Fetch Metadata
+/// header (`fetch_metadata` false) comes from a browser too old for the page's forms, or from no browser: pressing the
+/// button again would end here again, so the page says to use a current browser.
+fn not_from_this_page(fetch_metadata: bool) -> Response {
+    let words = if fetch_metadata {
+        "This request did not come from this page. Open the page again and press the button there."
+    } else {
+        "This browser is too old for this page. Open the page again in a current browser and press the button there."
+    };
+    let mut response = (
+        StatusCode::FORBIDDEN,
+        format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Arca</title></head>\
+             <body><p>{words}</p></body></html>"
+        ),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    response
 }
 
 /// Headers on every `/approve` response, including the existing approval page, refusals and the proxied canvas. No response,
@@ -546,10 +683,13 @@ async fn origin_rule(
 async fn security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    headers.insert(
-        HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static(canvas::csp()),
-    );
+    // A response that set its own policy keeps it: the GitHub page's one form that goes to GitHub does.
+    if !headers.contains_key("content-security-policy") {
+        headers.insert(
+            HeaderName::from_static("content-security-policy"),
+            HeaderValue::from_static(canvas::csp()),
+        );
+    }
     headers.insert(
         HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
@@ -582,6 +722,249 @@ async fn page(State(state): State<Arc<PageState>>) -> Response {
 
 async fn not_found() -> StatusCode {
     StatusCode::NOT_FOUND
+}
+
+/// Who acts on the GitHub page, for the signer's audit log: the passkey the session was signed in with.
+fn github_caller(credential: &str) -> String {
+    format!("page:{}", credential.chars().take(24).collect::<String>())
+}
+
+/// The file in the state directory where the GitHub page keeps which linked node holds which App and installation. No
+/// secret is in it.
+const GITHUB_LINKED_INDEX: &str = "github-linked-apps.json";
+
+fn github_ctx<'a>(
+    state: &'a PageState,
+    signer: &'a crate::github_signer::Signer,
+    caller: &'a str,
+    here: &'a str,
+    credentials: &'a [String],
+) -> crate::github_page::Ctx<'a> {
+    crate::github_page::Ctx {
+        signer,
+        origin: &state.origin,
+        caller,
+        here,
+        links: &state.github_links,
+        credentials,
+    }
+}
+
+/// This node's own name on the GitHub page: the host its approval statements name.
+fn github_here(state: &PageState) -> String {
+    state
+        .kernel
+        .lock()
+        .map(|kernel| kernel.host().to_string())
+        .unwrap_or_default()
+}
+
+async fn github_view(
+    State(state): State<Arc<PageState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    let Some(signer) = &state.github else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let now = (state.clock)();
+    let Some(credential) = state.canvas.session(&headers, now) else {
+        return github_sign_in(&state);
+    };
+    let caller = github_caller(&credential);
+    let query = crate::github_page::parse_form(uri.query().unwrap_or(""));
+    let here = github_here(&state);
+    let ids = trusted_credential_ids(&state);
+    crate::github_page::view(&github_ctx(&state, signer, &caller, &here, &ids), &query).await
+}
+
+/// The GitHub page's passkey sign-in. Its script signs in at the address it is on and loads it again, so a return from
+/// GitHub that needs the session goes on after it.
+fn github_sign_in(state: &PageState) -> Response {
+    let ids = trusted_credential_ids(state);
+    canvas_html(
+        render_credentials(canvas::SIGN_IN_PAGE, &ids)
+            .replace("<title>Automagik Arca canvas</title>", "<title>Arca: GitHub runners</title>")
+            .replace("<h1>Arca canvas</h1>", "<h1>GitHub runners</h1>")
+            .replace(
+                "<p>Sign in with the passkey you use for Arca. It views the canvas; it approves nothing.</p>",
+                "<p>Sign in with the passkey you use for Arca to connect GitHub runners and see their connections.</p>",
+            ),
+    )
+}
+
+/// The signed-in caller and the form of a GitHub page POST; `None` when no passkey session came with it.
+fn github_form(
+    state: &PageState,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Option<(String, HashMap<String, String>)> {
+    let credential = state.canvas.session(headers, (state.clock)())?;
+    let text = String::from_utf8_lossy(body);
+    Some((
+        github_caller(&credential),
+        crate::github_page::parse_form(&text),
+    ))
+}
+
+/// The answer to a GitHub page POST that came without a passkey session.
+fn github_signed_out() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        "Sign in on the GitHub page with your passkey first.",
+    )
+        .into_response()
+}
+
+async fn github_device(
+    State(state): State<Arc<PageState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(signer) = &state.github else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match github_form(&state, &headers, &body) {
+        Some((caller, form)) => {
+            let here = github_here(&state);
+            let ids = trusted_credential_ids(&state);
+            crate::github_page::device(&github_ctx(&state, signer, &caller, &here, &ids), &form)
+                .await
+        }
+        None => github_signed_out(),
+    }
+}
+
+async fn github_app(
+    State(state): State<Arc<PageState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(signer) = &state.github else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match github_form(&state, &headers, &body) {
+        Some((caller, form)) => {
+            let here = github_here(&state);
+            let ids = trusted_credential_ids(&state);
+            crate::github_page::app_start(&github_ctx(&state, signer, &caller, &here, &ids), &form)
+                .await
+        }
+        None => github_signed_out(),
+    }
+}
+
+async fn github_push(
+    State(state): State<Arc<PageState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(signer) = &state.github else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match github_form(&state, &headers, &body) {
+        Some((caller, form)) => {
+            let here = github_here(&state);
+            let ids = trusted_credential_ids(&state);
+            crate::github_page::push(&github_ctx(&state, signer, &caller, &here, &ids), &form)
+        }
+        None => github_signed_out(),
+    }
+}
+
+async fn github_disconnect(
+    State(state): State<Arc<PageState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(signer) = &state.github else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match github_form(&state, &headers, &body) {
+        Some((caller, form)) => {
+            let here = github_here(&state);
+            let ids = trusted_credential_ids(&state);
+            crate::github_page::disconnect(&github_ctx(&state, signer, &caller, &here, &ids), &form)
+                .await
+        }
+        None => github_signed_out(),
+    }
+}
+
+async fn github_prepare(
+    State(state): State<Arc<PageState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(signer) = &state.github else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match github_form(&state, &headers, &body) {
+        Some((caller, form)) => {
+            let here = github_here(&state);
+            let ids = trusted_credential_ids(&state);
+            crate::github_page::prepare(&github_ctx(&state, signer, &caller, &here, &ids), &form)
+                .await
+        }
+        None => github_signed_out(),
+    }
+}
+
+async fn github_connections(
+    State(state): State<Arc<PageState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(signer) = &state.github else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match github_form(&state, &headers, &body) {
+        Some((caller, form)) => {
+            let here = github_here(&state);
+            let ids = trusted_credential_ids(&state);
+            crate::github_page::connections(
+                &github_ctx(&state, signer, &caller, &here, &ids),
+                &form,
+            )
+            .await
+        }
+        None => github_signed_out(),
+    }
+}
+
+async fn github_created(State(state): State<Arc<PageState>>, uri: axum::http::Uri) -> Response {
+    let Some(signer) = &state.github else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let query = crate::github_page::parse_form(uri.query().unwrap_or(""));
+    let here = github_here(&state);
+    let ids = trusted_credential_ids(&state);
+    crate::github_page::created(&github_ctx(&state, signer, "github", &here, &ids), &query).await
+}
+
+/// GitHub's return after Install. A return of a live flow this page began acts on its own; any other (a change of
+/// repositories, an install finished after the hour, or anyone at all) acts only for the owner's signed-in session, and
+/// without one the GitHub page's sign-in comes first and the return goes on after it.
+async fn github_installed(
+    State(state): State<Arc<PageState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    let Some(signer) = &state.github else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let query = crate::github_page::parse_form(uri.query().unwrap_or(""));
+    let here = github_here(&state);
+    let ids = trusted_credential_ids(&state);
+    let credential = state.canvas.session(&headers, (state.clock)());
+    let caller = credential
+        .as_deref()
+        .map_or_else(|| "github".to_string(), github_caller);
+    let ctx = github_ctx(&state, signer, &caller, &here, &ids);
+    if credential.is_none() && !crate::github_page::live_return(&ctx, &query) {
+        return github_sign_in(&state);
+    }
+    crate::github_page::installed(&ctx, &query, credential.is_some()).await
 }
 
 async fn canvas_page(State(state): State<Arc<PageState>>, headers: HeaderMap) -> Response {
@@ -904,15 +1287,68 @@ async fn plans(State(state): State<Arc<PageState>>) -> Response {
         return Json(body).into_response();
     }
     let linked = Arc::clone(&state.linked);
-    let Ok(listed) = tokio::task::spawn_blocking(move || linked_plans(&linked, now)).await else {
+    let Ok(listed) = tokio::task::spawn_blocking(move || linked_cards(&linked, now)).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let (rows, hosts) = listed;
-    if let Some(plans) = body["plans"].as_array_mut() {
-        plans.extend(rows);
+    if let Ok(mut waits) = state.linked_waits.lock() {
+        keep_waits(&mut waits, &listed.plans, &listed.hosts);
     }
-    body["linkedHosts"] = json!(hosts);
+    if let Some(plans) = body["plans"].as_array_mut() {
+        plans.extend(listed.plans);
+    }
+    if let Some(requests) = body["approvalRequests"].as_array_mut() {
+        requests.extend(listed.requests);
+    } else {
+        body["approvalRequests"] = json!(listed.requests);
+    }
+    body["linkedHosts"] = json!(listed.hosts);
     Json(body).into_response()
+}
+
+/// Records how long an approval of each listed linked action may wait (`host\nid`). A host read just now replaces its
+/// waits; one that could not be read keeps the waits it was last listed with.
+fn keep_waits(waits: &mut HashMap<String, Duration>, rows: &[Value], hosts: &[Value]) {
+    let read: HashSet<&str> = hosts
+        .iter()
+        .filter(|host| host["read"] == json!(true))
+        .filter_map(|host| host["name"].as_str())
+        .collect();
+    waits.retain(|key, _| {
+        key.split_once('\n')
+            .is_some_and(|(host, _)| !read.contains(host))
+    });
+    for row in rows.iter().filter(|row| row["kind"] == json!("action")) {
+        if let (Some(host), Some(id), Some(action)) = (
+            row["linkedHost"].as_str(),
+            row["id"].as_str(),
+            row["action"].as_str(),
+        ) {
+            waits.insert(
+                format!("{host}\n{id}"),
+                linked::approval_wait(action, &row["args"]),
+            );
+        }
+    }
+}
+
+/// Where a linked approval of `id` goes on `host`, and how long it waits: an action to `action_approve`, as long as the
+/// card was listed to take; a delete plan's digest to `approval_submit`. `None` for any other id.
+fn relay_route(
+    waits: &HashMap<String, Duration>,
+    host: &str,
+    id: &str,
+) -> Option<(&'static str, Duration)> {
+    if id.starts_with("act-") {
+        let wait = waits
+            .get(&format!("{host}\n{id}"))
+            .copied()
+            .unwrap_or(linked::APPROVAL_TIMEOUT);
+        Some(("action_approve", wait))
+    } else if is_plan_digest(id) {
+        Some(("approval_submit", linked::APPROVAL_TIMEOUT))
+    } else {
+        None
+    }
 }
 
 /// The changed passkey lists waiting for the owner, one card per linked host: the host, the statement it issued, how many
@@ -935,6 +1371,104 @@ fn peer_cards(syncer: &PeerSyncer) -> Value {
         })
         .collect();
     json!(cards)
+}
+
+/// Connector state is a separate read: the waiting cards and their challenges are untouched.
+async fn reach(State(state): State<Arc<PageState>>) -> Response {
+    let Some(reads) = state.reach.clone() else {
+        return canvas_json(StatusCode::OK, json!({"connectors":[]}));
+    };
+    match tokio::task::spawn_blocking(move || {
+        // Keep the lock through the read: concurrent GETs share its result, as peer-key sync does.
+        let mut last = state
+            .reach_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(snapshot) = last.as_ref()
+            && (state.clock)().saturating_sub(snapshot.at) < REACH_READ_WINDOW_MS
+        {
+            return snapshot.rows.clone();
+        }
+        let rows = (reads.rows)().map(|rows| {
+            rows.into_iter()
+                .map(|row| {
+                    // Cache only the fields the open page displays, including for future row additions.
+                    Value::Object(
+                        ["name", "kind", "state", "tailnetName"]
+                            .into_iter()
+                            .filter_map(|key| {
+                                row.get(key).map(|value| (key.to_string(), value.clone()))
+                            })
+                            .collect(),
+                    )
+                })
+                .collect()
+        });
+        *last = Some(ReachSnapshot {
+            at: (state.clock)(),
+            rows: rows.clone(),
+        });
+        rows
+    })
+    .await
+    {
+        Ok(Ok(rows)) => canvas_json(StatusCode::OK, json!({"connectors":rows})),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn reach_sign_in(State(state): State<Arc<PageState>>, body: Bytes) -> Response {
+    let Ok(args) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(name) = args["name"]
+        .as_str()
+        .filter(|name| crate::service::service_name_ok(name))
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let name = name.to_string();
+    let Some(reads) = state.reach.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, Box<Response>> {
+        let now = (state.clock)();
+        // A begin holds no secret and persists nothing. The verifier binds host, action, target, args and expiry.
+        if args.get("proof").is_none() && args.get("statement").is_none() {
+            let nonce = fresh_nonce().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+            let kernel = state.kernel.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+            let statement = canonical_json(&json!({
+                "host":kernel.host(), "action":ArcaAction::ReachSignIn.as_str(), "target":name,
+                "paramsDigest":arca_kernel::canon::params_digest(&json!({})).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?,
+                "issuedAt":crate::handlers::iso_utc(now),
+                "expiresAt":crate::handlers::iso_utc(now.saturating_add(arca_approval::TTL_MAX_MS.min(240_000))),
+                "nonce":nonce,
+            })).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+            return Ok(json!({"statement":statement, "nonce":nonce}));
+        }
+        let statement = args["statement"].as_str().ok_or_else(|| change_refused(arca_approval::ApprovalRefusal::NoVerifier))?;
+        let proof = args.get("proof").and_then(|proof| canonical_json(proof).ok())
+            .filter(|proof| arca_approval::parse_proof(proof.as_bytes()).is_ok())
+            .ok_or_else(|| change_refused(arca_approval::ApprovalRefusal::NoVerifier))?;
+        let approval = format!("{}.{}", STANDARD.encode(statement), STANDARD.encode(proof));
+        state.kernel.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+            .check_approval(ArcaAction::ReachSignIn, &name, &json!({}), &approval, now)
+            .map_err(change_refused)?;
+        match (reads.sign_in)(&name) {
+            Ok(Some(url)) => {
+                // Clear after any in-flight row read finishes, so it cannot put stale rows back after this proof.
+                *state.reach_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                Ok(json!({"signInUrl":url}))
+            },
+            Ok(None) => Err(Box::new(canvas_json(StatusCode::CONFLICT, json!({"refusal":"not_waiting", "message":"This connector is not waiting for sign-in."})))),
+            Err(_) => Err(Box::new(canvas_json(StatusCode::NOT_FOUND, json!({"refusal":"not_found", "message":"Tailscale connector not found."})))),
+        }
+    }).await;
+    match result {
+        Ok(Ok(body)) => canvas_json(StatusCode::OK, body),
+        Ok(Err(response)) => *response,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 /// `POST /approve/peer-keys/sync`: syncs this host's passkey list with every linked host now (at most once per thirty
@@ -1007,25 +1541,56 @@ async fn peer_keys_trust(State(state): State<Arc<PageState>>, body: Bytes) -> Re
             value["host"] = json!(name);
             Json(value).into_response()
         }
-        Ok(Err(error)) => relay_error_response(&name, error),
+        Ok(Err(error)) => relay_error_response(&name, "peer_keys_sync", error),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
-/// The waiting action proposals of every linked kernel, each with `linkedHost` naming it and a fresh statement that names
-/// the host the linked kernel says its statements carry, and one `{name, read}` per linked kernel. A kernel that does not
-/// answer adds no row. A linked kernel's delete plans are not listed: the page relays only action proposals.
-fn linked_plans(linked: &[LinkedHost], now: u64) -> (Vec<Value>, Vec<Value>) {
-    let mut rows = Vec::new();
-    let mut hosts = Vec::new();
+#[derive(Default)]
+struct LinkedCards {
+    plans: Vec<Value>,
+    requests: Vec<Value>,
+    hosts: Vec<Value>,
+}
+
+/// The waiting action proposals and delete plans of every linked kernel, each with `linkedHost` naming it and a fresh
+/// statement that names the host the linked kernel says its statements carry, and one `{name, read}` per linked kernel. A
+/// kernel that does not answer adds no row. A delete plan is approved there with `approval_submit`: when the token this
+/// page holds for that kernel does not admit it, the plan's row says so in `relayNote`, with what the owner changes.
+/// Request cards get their statement on Approve, from their own kernel.
+fn linked_cards(linked: &[LinkedHost], now: u64) -> LinkedCards {
+    let mut cards = LinkedCards::default();
     for host in linked {
         let listed = linked::call(host, "plan_list", json!({}));
-        hosts.push(json!({ "name": host.name, "read": listed.is_ok() }));
+        cards
+            .hosts
+            .push(json!({ "name": host.name, "read": listed.is_ok() }));
+        if let Ok(requests) = linked::call(host, "owner_approval_list", json!({})) {
+            cards.requests.extend(
+                requests["requests"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|row| row["state"] == "pending")
+                    .cloned()
+                    .map(|mut row| {
+                        row["linkedHost"] = json!(host.name);
+                        row
+                    }),
+            );
+        }
         let Ok(listed) = listed else {
             continue;
         };
+        let mut deletes = Vec::new();
         for row in listed["plans"].as_array().into_iter().flatten() {
+            let Ok(nonce) = fresh_nonce() else {
+                continue;
+            };
             if row["kind"] != json!("action") {
+                if let Some(row) = linked_delete_row(row, now, &nonce) {
+                    deletes.push(row);
+                }
                 continue;
             }
             let (Some(target), Some(id), Some(action), Some(digest)) = (
@@ -1036,19 +1601,63 @@ fn linked_plans(linked: &[LinkedHost], now: u64) -> (Vec<Value>, Vec<Value>) {
             ) else {
                 continue;
             };
-            let Ok(nonce) = fresh_nonce() else {
-                continue;
-            };
             let Ok(statement) = action_statement(target, id, action, digest, now, &nonce) else {
                 continue;
             };
             let mut row = row.clone();
             row["linkedHost"] = json!(host.name);
             row["statement"] = json!(statement);
-            rows.push(row);
+            cards.plans.push(row);
+        }
+        if deletes.is_empty() {
+            continue;
+        }
+        // Read only when there is a delete plan to approve: the relay token is often minted for the action verbs alone.
+        let note = match linked::admits(host, "approval_submit") {
+            Some(false) => Some(token_words(&host.name, "approval_submit")),
+            _ => None,
+        };
+        for mut row in deletes {
+            row["linkedHost"] = json!(host.name);
+            if let Some(note) = &note {
+                row["relayNote"] = json!(note);
+            }
+            cards.plans.push(row);
         }
     }
-    (rows, hosts)
+    cards
+}
+
+/// A linked kernel's delete plan as the page lists it: its row with a fresh statement minted here, for the host its own
+/// statement names. `None` for a row that is not a delete plan, or one whose statement names no host.
+fn linked_delete_row(row: &Value, now: u64, nonce: &str) -> Option<Value> {
+    let plan = row["plan"].as_str().filter(|plan| is_plan_digest(plan))?;
+    let target = serde_json::from_str::<Value>(row["statement"].as_str()?)
+        .ok()?
+        .get("host")?
+        .as_str()?
+        .to_string();
+    let statement = plan_statement(&target, plan, now, nonce).ok()?;
+    let mut row = row.clone();
+    row["statement"] = json!(statement);
+    Some(row)
+}
+
+/// A delete plan's id: 64 lowercase hexadecimal digits.
+fn is_plan_digest(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+/// What the owner reads when the token this page holds for linked host `name` does not admit `verb` there: what to change.
+fn token_words(name: &str, verb: &str) -> String {
+    format!(
+        "{name} does not accept this page's token for {verb}. On {name}, mint the token this page holds for it again with \
+         scope doctor and {verb} on its list of tools (beside plan_list, action_approve and plan_decline), and put it in \
+         the token file approval.linkedHosts names for {name}."
+    )
 }
 
 /// The linked host a request names, when it names one. `Ok(None)` is this page's own kernel; a name the page does not
@@ -1084,27 +1693,50 @@ impl IntoResponse for HostRefusal {
     }
 }
 
-/// Relays one call to a linked kernel and answers with what it said: its result with `host` added, its exact refusal, or
-/// a plain reason when it could not be asked.
-async fn relay(host: LinkedHost, verb: &'static str, arguments: Value) -> Response {
+/// Relays one call to a linked kernel, waiting up to `wait`, and returns what it said: its result with `host` added, or
+/// why it did not answer one.
+async fn relay(
+    host: LinkedHost,
+    verb: &'static str,
+    arguments: Value,
+    wait: Duration,
+) -> Result<Value, RelayError> {
     let name = host.name.clone();
-    let outcome = tokio::task::spawn_blocking(move || linked::call(&host, verb, arguments)).await;
+    let outcome =
+        tokio::task::spawn_blocking(move || linked::call_within(&host, verb, arguments, wait))
+            .await;
     match outcome {
         Ok(Ok(mut value)) => {
             if let Some(object) = value.as_object_mut() {
                 object.remove("truncated");
             }
             value["host"] = json!(name);
-            Json(value).into_response()
+            Ok(value)
         }
-        Ok(Err(error)) => relay_error_response(&name, error),
-        Err(_) => relay_error_response(&name, RelayError::Unreachable),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(RelayError::Unreachable),
+    }
+}
+
+/// A relayed call's answer as the page sends it, and its log outcome.
+fn relay_answer(name: &str, verb: &str, answer: Result<Value, RelayError>) -> (Outcome, Response) {
+    match answer {
+        Ok(value) => (Outcome::Approved, Json(value).into_response()),
+        Err(error) => {
+            let outcome = match &error {
+                RelayError::Refused { code, message } => refusal_outcome(code, message),
+                RelayError::Failed(message) => refusal_outcome("Failed", message),
+                RelayError::Token => Outcome::Refused("LinkToken".to_string()),
+                RelayError::Unreachable => Outcome::Unreachable,
+            };
+            (outcome, relay_error_response(name, verb, error))
+        }
     }
 }
 
 /// A relayed call's failure as the page answers it: the linked kernel's exact refusal, or a plain reason when it could not
-/// be asked.
-fn relay_error_response(name: &str, error: RelayError) -> Response {
+/// be asked. A token the linked kernel does not take for `verb` is told with what the owner changes.
+fn relay_error_response(name: &str, verb: &str, error: RelayError) -> Response {
     match error {
         RelayError::Refused { code, message } => refused(&code, &message),
         RelayError::Failed(message) => (
@@ -1116,7 +1748,7 @@ fn relay_error_response(name: &str, error: RelayError) -> Response {
             StatusCode::BAD_GATEWAY,
             Json(json!({
                 "refusal": "LinkToken",
-                "message": format!("{name} does not accept this page's token"),
+                "message": token_words(name, verb),
             })),
         )
             .into_response(),
@@ -1129,6 +1761,77 @@ fn relay_error_response(name: &str, error: RelayError) -> Response {
         )
             .into_response(),
     }
+}
+
+/// What became of one approval or decline from the page, for its log line.
+enum Outcome {
+    Approved,
+    /// The approval was accepted and spent, and the action then failed with this code.
+    ApprovedThenFailed(String),
+    Declined,
+    Refused(String),
+    Unreachable,
+}
+
+/// A refusal's outcome: an approval that was accepted and whose action then failed says so, not `refused`. Only the
+/// message's opening words are read; the message never reaches the log.
+fn refusal_outcome(code: &str, message: &str) -> Outcome {
+    if message.starts_with(crate::handlers::APPROVED_BUT_FAILED) {
+        Outcome::ApprovedThenFailed(code.to_string())
+    } else {
+        Outcome::Refused(code.to_string())
+    }
+}
+
+/// The one log line of an approval or decline from the page: the id, the host and the outcome code. Never the statement,
+/// the proof or a message; an id of any other shape is written as `-`.
+fn log_outcome(state: &PageState, id: &str, host: &str, outcome: &Outcome) {
+    write_outcome(&state.log, id, host, outcome);
+}
+
+/// [`log_outcome`] to the log `log`.
+fn write_outcome(log: &Arc<dyn Fn(&str) + Send + Sync>, id: &str, host: &str, outcome: &Outcome) {
+    let shaped = |text: &str| {
+        !text.is_empty()
+            && text.len() <= 80
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    };
+    let id = if shaped(id) { id } else { "-" };
+    let host = if shaped(host) { host } else { "-" };
+    let said = match outcome {
+        Outcome::Approved => "approved".to_string(),
+        Outcome::ApprovedThenFailed(code) if shaped(code) => {
+            format!("approved, then failed {code}")
+        }
+        Outcome::ApprovedThenFailed(_) => "approved, then failed -".to_string(),
+        Outcome::Declined => "declined".to_string(),
+        Outcome::Refused(code) if shaped(code) => format!("refused {code}"),
+        Outcome::Refused(_) => "refused -".to_string(),
+        Outcome::Unreachable => "unreachable".to_string(),
+    };
+    log(&format!("arca: approval of {id} on {host}: {said}"));
+}
+
+/// A local call's failure as its log outcome.
+fn call_outcome(error: &CallError) -> Outcome {
+    match error {
+        CallError::Refused { code, message }
+        | CallError::UntrustedRefused { code, message }
+        | CallError::RefusedWith { code, message, .. } => refusal_outcome(code, message),
+        CallError::Invalid(message) => refusal_outcome("Invalid", message),
+        _ => Outcome::Refused("Internal".to_string()),
+    }
+}
+
+/// The host name this page's own kernel puts in its statements, for a log line.
+fn own_host(state: &PageState) -> String {
+    state
+        .kernel
+        .lock()
+        .map(|kernel| kernel.host().to_string())
+        .unwrap_or_default()
 }
 
 fn refused(code: &str, message: &str) -> Response {
@@ -1151,45 +1854,66 @@ async fn approve(State(state): State<Arc<PageState>>, body: Bytes) -> Response {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let now = (state.clock)();
-    let action = plan_id(&args).is_some_and(|id| id.starts_with("act-"));
+    let id = plan_id(&args).unwrap_or_default().to_string();
+    let action = id.starts_with("act-");
     match linked_host(&state, &args) {
         Err(refusal) => return refusal.into_response(),
         Ok(Some(host)) => {
-            // Another host's approval is never checked here: its bytes go to that kernel's own verifier.
-            let (Some(id), Some(approval)) = (
-                plan_id(&args).filter(|_| action),
-                args.get("approval").and_then(Value::as_str),
-            ) else {
+            // Another host's approval is never checked here: its bytes go to that kernel's own verifier. An action goes to
+            // its `action_approve`, waiting as long as the action can run; a delete plan to its `approval_submit`.
+            let Some(approval) = args.get("approval").and_then(Value::as_str) else {
                 return StatusCode::BAD_REQUEST.into_response();
             };
-            return relay(
+            let route = state
+                .linked_waits
+                .lock()
+                .ok()
+                .and_then(|waits| relay_route(&waits, &host.name, &id));
+            let Some((verb, wait)) = route else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            let name = host.name.clone();
+            let answer = relay(
                 host,
-                "action_approve",
+                verb,
                 json!({ "plan": id, "approval": approval }),
+                wait,
             )
             .await;
+            let (outcome, response) = relay_answer(&name, verb, answer);
+            log_outcome(&state, &id, &name, &outcome);
+            return response;
         }
         Ok(None) => {}
     }
-    if action {
+    let here = own_host(&state);
+    let outcome = if action {
         let kernel = Arc::clone(&state.kernel);
         let actions = state.actions.clone();
-        let outcome =
-            tokio::task::spawn_blocking(move || run_approved_action(&kernel, &actions, &args, now))
-                .await;
-        return match outcome {
-            Ok(Ok(result)) => Json(result).into_response(),
-            Ok(Err(error)) => call_error_response(error),
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        match tokio::task::spawn_blocking(move || {
+            run_approved_action(&kernel, &actions, &args, now)
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else {
+        let mut kernel = match state.kernel.lock() {
+            Ok(kernel) => kernel,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-    }
-    let mut kernel = match state.kernel.lock() {
-        Ok(kernel) => kernel,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        approve_plan(&mut kernel, &args, now)
     };
-    match approve_plan(&mut kernel, &args, now) {
-        Ok(result) => Json(result).into_response(),
-        Err(error) => call_error_response(error),
+    match outcome {
+        Ok(result) => {
+            log_outcome(&state, &id, &here, &Outcome::Approved);
+            Json(result).into_response()
+        }
+        Err(error) => {
+            log_outcome(&state, &id, &here, &call_outcome(&error));
+            call_error_response(error)
+        }
     }
 }
 
@@ -1205,21 +1929,44 @@ async fn decline(State(state): State<Arc<PageState>>, body: Bytes) -> Response {
                 .to_string(),
         });
     }
+    let id = plan_id(&args).unwrap_or_default().to_string();
     match linked_host(&state, &args) {
         Err(refusal) => return refusal.into_response(),
         Ok(Some(host)) => {
-            let id = plan_id(&args).unwrap_or_default().to_string();
-            return relay(host, "plan_decline", json!({ "plan": id })).await;
+            let name = host.name.clone();
+            let answer = relay(
+                host,
+                "plan_decline",
+                json!({ "plan": id }),
+                linked::timeout_for("plan_decline"),
+            )
+            .await;
+            let (outcome, response) = relay_answer(&name, "plan_decline", answer);
+            let outcome = match outcome {
+                Outcome::Approved => Outcome::Declined,
+                other => other,
+            };
+            log_outcome(&state, &id, &name, &outcome);
+            return response;
         }
         Ok(None) => {}
     }
+    let here = own_host(&state);
     let mut kernel = match state.kernel.lock() {
         Ok(kernel) => kernel,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    match decline_plan(&mut kernel, &args) {
-        Ok(result) => Json(result).into_response(),
-        Err(error) => call_error_response(error),
+    let outcome = decline_plan(&mut kernel, &args);
+    drop(kernel);
+    match outcome {
+        Ok(result) => {
+            log_outcome(&state, &id, &here, &Outcome::Declined);
+            Json(result).into_response()
+        }
+        Err(error) => {
+            log_outcome(&state, &id, &here, &call_outcome(&error));
+            call_error_response(error)
+        }
     }
 }
 
@@ -1229,6 +1976,16 @@ enum RequestStep {
     Begin,
     Approve,
     Deny,
+}
+
+impl RequestStep {
+    fn relay_verb(self) -> &'static str {
+        match self {
+            Self::Begin => "owner_approval_begin",
+            Self::Approve => "owner_approval_approve",
+            Self::Deny => "owner_approval_deny",
+        }
+    }
 }
 
 async fn request_begin(
@@ -1256,16 +2013,16 @@ async fn request_deny(
 }
 
 /// One step of an owner approval request: `{id}` to begin or deny, `{id, statement, proof}` to approve, as
-/// `application/json`. Nothing the body holds is echoed back.
+/// `application/json`. An optional `host` sends the step to that linked kernel. A linked begin also takes the displayed card.
 async fn request_step(
     state: Arc<PageState>,
     headers: &HeaderMap,
     body: Bytes,
     step: RequestStep,
 ) -> Response {
-    let Some(requests) = state.requests.clone() else {
+    if state.requests.is_none() && state.linked.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
-    };
+    }
     // As droidd's: a step is a JSON body, so a form or a text/plain post (which a page elsewhere could send) is refused.
     if !is_json_content_type(headers) {
         return page_refusal(PageRefusal {
@@ -1283,7 +2040,7 @@ async fn request_step(
             extra: serde_json::Map::new(),
         })
     };
-    let args: Value = if body.is_empty() {
+    let mut args: Value = if body.is_empty() {
         json!({})
     } else {
         match serde_json::from_slice(&body) {
@@ -1293,6 +2050,27 @@ async fn request_step(
     };
     let Some(id) = args.get("id").and_then(Value::as_str).map(str::to_string) else {
         return invalid();
+    };
+    match linked_host(&state, &args) {
+        Err(refusal) => return refusal.into_response(),
+        Ok(Some(host)) => {
+            if matches!(step, RequestStep::Begin) {
+                return relay_request_begin(&state, host, &id, &args["card"]).await;
+            }
+            let name = host.name.clone();
+            let verb = step.relay_verb();
+            args.as_object_mut()
+                .expect("request object with an id")
+                .remove("host");
+            return match relay(host, verb, args, linked::timeout_for(verb)).await {
+                Ok(value) => canvas_json(StatusCode::OK, value),
+                Err(error) => relay_error_response(&name, verb, error),
+            };
+        }
+        Ok(None) => {}
+    }
+    let Some(requests) = state.requests.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     let now = (state.clock)();
     let kernel = Arc::clone(&state.kernel);
@@ -1328,6 +2106,40 @@ async fn request_step(
         Ok(Ok(value)) => canvas_json(StatusCode::OK, value),
         Ok(Err(refusal)) => page_refusal(refusal),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn relay_request_begin(
+    state: &PageState,
+    host: LinkedHost,
+    id: &str,
+    card: &Value,
+) -> Response {
+    let Ok(entropy) = fresh_nonce() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let now = (state.clock)();
+    let name = host.name.clone();
+    let Some(expected) =
+        linked_card_statement(card, id, &entropy, now).filter(|_| card["linkedHost"] == name)
+    else {
+        return canvas_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "refusal": "invalid", "message": "the request card could not be checked; reload the page" }),
+        );
+    };
+    let verb = RequestStep::Begin.relay_verb();
+    let args = json!({ "id": id, "nonce": entropy, "issuedAt": iso_utc(now) });
+    match relay(host, verb, args, linked::timeout_for(verb)).await {
+        Ok(value) if value["statement"] == expected => canvas_json(
+            StatusCode::OK,
+            json!({ "statement": expected, "host": name }),
+        ),
+        Ok(_) => canvas_json(
+            StatusCode::BAD_GATEWAY,
+            json!({ "refusal": "InvalidStatement", "message": "the linked machine returned a statement that does not match this request card" }),
+        ),
+        Err(error) => relay_error_response(&name, verb, error),
     }
 }
 
@@ -1607,7 +2419,7 @@ const LOCAL_PROOF_FRESH: Duration = Duration::from_secs(60);
 /// [`LOCAL_PROOF_FRESH`], and the file was removed. A link, a directory, another user's file, a file that is not there,
 /// an old file, a file that cannot be removed, and a state directory that was opened up since `serve` checked it at
 /// start are all no proof.
-fn take_local_proof(state_dir: &Path, proof: &str) -> bool {
+pub(crate) fn take_local_proof(state_dir: &Path, proof: &str) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let Ok(uid) = arca_approval::effective_uid() else {
         return false;
@@ -1953,6 +2765,112 @@ mod test_passkey;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linked_approval_waits_as_long_as_its_card_was_listed_to_take_and_an_unread_host_keeps_its_waits()
+     {
+        let row = |host: &str, id: &str, action: &str, args: Value| json!({ "kind": "action", "linkedHost": host, "id": id, "action": action, "args": args });
+        let update = linked::approval_wait("service_update", &json!({ "timeoutSeconds": 300 }));
+        assert!(update > linked::APPROVAL_TIMEOUT);
+        let mut waits = HashMap::new();
+        keep_waits(
+            &mut waits,
+            &[
+                row(
+                    "beta",
+                    "act-1",
+                    "service_update",
+                    json!({ "timeoutSeconds": 300 }),
+                ),
+                row(
+                    "gamma",
+                    "act-2",
+                    "service_update",
+                    json!({ "timeoutSeconds": 300 }),
+                ),
+                row("beta", "act-3", "instance_stop", json!({})),
+            ],
+            &[
+                json!({ "name": "beta", "read": true }),
+                json!({ "name": "gamma", "read": true }),
+            ],
+        );
+        assert_eq!(
+            relay_route(&waits, "beta", "act-1"),
+            Some(("action_approve", update))
+        );
+        assert_eq!(
+            relay_route(&waits, "beta", "act-3"),
+            Some(("action_approve", linked::APPROVAL_TIMEOUT))
+        );
+        // The wait is the card's own host's: the same id on another host is not that card.
+        assert_eq!(
+            relay_route(&waits, "delta", "act-1"),
+            Some(("action_approve", linked::APPROVAL_TIMEOUT))
+        );
+        // beta is read again without act-1; gamma cannot be read and keeps act-2's wait.
+        keep_waits(
+            &mut waits,
+            &[],
+            &[
+                json!({ "name": "beta", "read": true }),
+                json!({ "name": "gamma", "read": false }),
+            ],
+        );
+        assert_eq!(
+            relay_route(&waits, "beta", "act-1"),
+            Some(("action_approve", linked::APPROVAL_TIMEOUT))
+        );
+        assert_eq!(
+            relay_route(&waits, "gamma", "act-2"),
+            Some(("action_approve", update))
+        );
+        // A delete plan's digest goes to approval_submit; any other id goes nowhere.
+        let digest = "a".repeat(64);
+        assert_eq!(
+            relay_route(&waits, "beta", &digest),
+            Some(("approval_submit", linked::APPROVAL_TIMEOUT))
+        );
+        assert_eq!(relay_route(&waits, "beta", "plan-1"), None);
+    }
+
+    #[test]
+    fn an_approval_accepted_whose_action_then_failed_is_logged_as_approved_then_failed() {
+        let failed = format!(
+            "{} service_update did not complete: no room",
+            crate::handlers::APPROVED_BUT_FAILED
+        );
+        let said = |outcome: Outcome| {
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let kept = Arc::clone(&lines);
+            let log: Arc<dyn Fn(&str) + Send + Sync> =
+                Arc::new(move |line: &str| kept.lock().expect("the log").push(line.to_string()));
+            write_outcome(&log, "act-1", "beta", &outcome);
+            let said = lines.lock().expect("the log").first().cloned();
+            said.expect("one line")
+        };
+        assert_eq!(
+            said(refusal_outcome("NoRoom", &failed)),
+            "arca: approval of act-1 on beta: approved, then failed NoRoom"
+        );
+        assert_eq!(
+            said(refusal_outcome("Expired", "the approval has expired")),
+            "arca: approval of act-1 on beta: refused Expired"
+        );
+        assert_eq!(
+            said(call_outcome(&CallError::Refused {
+                code: "NoRoom".to_string(),
+                message: failed.clone()
+            })),
+            "arca: approval of act-1 on beta: approved, then failed NoRoom"
+        );
+        assert_eq!(
+            said(call_outcome(&CallError::Invalid("bad".to_string()))),
+            "arca: approval of act-1 on beta: refused Invalid"
+        );
+        // The message never reaches the line.
+        assert!(!said(refusal_outcome("NoRoom", &failed)).contains("no room"));
+    }
 
     #[test]
     fn state_line_append_is_idempotent_by_credential_or_fingerprint() {

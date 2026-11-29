@@ -3,7 +3,7 @@
 //! instance's `devices` map, only for a kernel-family instance after the owner approved an action proposal; it is not part
 //! of the desired-state journal. The import writer sets or clears one key, the kernel's entry mark, on an instance the
 //! configuration allowlists in another manager's project, and sends nothing else. The state changer starts, gracefully stops or gracefully restarts one existing kernel-family
-//! instance and writes nothing else. The snapshot writer adds snapshot pools and copies apps and data volumes into its own
+//! instance, and takes, restores and removes the Incus snapshots of a service's instance and of its custom volumes. The snapshot writer adds snapshot pools and copies apps and data volumes into its own
 //! `arcak-snapshots` project after the owner approved it (a host folder through a short-lived copy helper container
 //! there), and writes nowhere else. The
 //! service exec module adds only closed commands, fixed file destinations and exact recording cleanup; it is called by
@@ -24,6 +24,8 @@ pub mod folder;
 #[cfg(feature = "write")]
 pub mod function_run;
 #[cfg(feature = "write")]
+pub mod image;
+#[cfg(feature = "write")]
 pub mod import;
 #[cfg(feature = "write")]
 pub mod lifecycle;
@@ -31,9 +33,18 @@ pub mod lifecycle;
 #[cfg(feature = "write")]
 pub mod migrate;
 pub mod read;
+/// A container service's `/run` in memory: the image's `/run` emptied on the root disk, and the mount read back.
+#[cfg(feature = "write")]
+pub mod run_dir;
+/// The per-job runner machines of a CI runner pool: created, written into, run and deleted, only with the pool's mark.
+#[cfg(feature = "write")]
+pub mod runner_vm;
 pub mod shim;
 #[cfg(feature = "write")]
 pub mod snapshot;
+/// The writer of an instance import: one virtual machine moved in from an outside hypervisor, with its volumes and ACLs.
+#[cfg(feature = "write")]
+pub mod vm_import;
 #[cfg(feature = "write")]
 pub mod write;
 
@@ -54,7 +65,9 @@ pub use fake::{
 pub use import::{ImportRead, ImportTarget, ImportWriter, import_allowance};
 #[cfg(feature = "write")]
 pub use lifecycle::{
-    CALL_BUDGET, FetchedImage, GRACE_SECONDS, InstanceState, StateAction, StateChanger,
+    CALL_BUDGET, ChangeFailure, FetchedImage, GRACE_SECONDS, InstanceSnapshot, InstanceState,
+    NotTaken, OperationEnd, PartFailure, SnapshotPart, StateAction, StateChanger, TakenPart,
+    Unfinished,
 };
 #[cfg(feature = "write")]
 pub use migrate::{MOVE_SNAPSHOT_PREFIX, MoveWriter, OpState, PushTarget, Receive, Snapshot};
@@ -69,6 +82,8 @@ pub use snapshot::{
     FS_UUID_KEY, LateReport, PoolSource, Progress, SNAPSHOT_POOL_DESCRIPTION, SNAPSHOT_PROJECT,
     SNAPSHOT_STORAGE_KEY, SnapshotWriter, VERIFIED_KEY,
 };
+#[cfg(feature = "write")]
+pub use vm_import::{IMPORT_ACL_PREFIX, IMPORT_KEY, VmImportWriter, import_marked};
 #[cfg(feature = "write")]
 pub use write::{
     Owned, ProjectFamily, Reading, RegistryCredential, UnixIncusWriter, acl_rules_match,

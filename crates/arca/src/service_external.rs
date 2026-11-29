@@ -38,6 +38,7 @@ pub(super) fn recorded_refusal(cfg: &NodeConfig, verb: &str, args: &Value) -> Op
             verb,
             "service_create"
                 | "service_update"
+                | "service_reconfigure"
                 | "service_remove"
                 | "service_import"
                 | "service_release"
@@ -46,6 +47,7 @@ pub(super) fn recorded_refusal(cfg: &NodeConfig, verb: &str, args: &Value) -> Op
                 | "service_connect"
                 | "service_disconnect"
                 | "service_secret_set"
+                | "service_labels_set"
                 | "service_logs"
                 | "function_create"
         )

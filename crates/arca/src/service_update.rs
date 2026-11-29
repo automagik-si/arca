@@ -1,33 +1,39 @@
 //! `service_update`: a running service made from an image by digest, or from a local image pinned by fingerprint,
-//! moves to another image in one call.
+//! moves to another image in one call. Before any write, an unreadable list of instance snapshots or any existing
+//! instance snapshot blocks the update.
 //!
 //! The steps, each journalled in [`SERVICE_UPDATES_FILE`] (an append-only file of JSON lines in the state directory,
-//! one `begin` line before anything is sent to Incus, one line per step and one `end` line; no line holds a secret):
+//! one `begin` line before the first Incus write, one line per step and one `end` line; no line holds a secret):
 //!
-//! 1. the instance is stopped, when it runs, and a snapshot of it is taken where the project allows one (an Arca
-//!    project never does, so on a node as Arca makes it there is none);
+//! 1. the instance is stopped, when it runs;
 //! 2. its root is rebuilt from the new digest, or, for a local image, from the project's own copy of the new
 //!    fingerprint. Incus keeps the config, the devices (the data volume among them), the uuid, the secrets and the
 //!    firewall rules; only the root is the new image's;
 //! 3. it is started;
-//! 4. the health check, within a timeout: a service with a host port (`lan`) is tried through that port's proxy, a
-//!    service whose first port is its droidd port is tried at its address, and any other must stay running for a few
-//!    seconds, since the node may reach nothing else of it;
+//! 4. the health check, within a timeout: try the template's TCP port or HTTP path when set. Otherwise use the
+//!    service's existing proxy or droidd check where applicable, or check that the instance stays running;
 //! 5. the new digest is recorded in the service's desired state, so a restart keeps it.
 //!
 //! A service whose template declares a data volume that its instance has not keeps its data on the root, which the
 //! rebuild replaces: it is refused before anything is written, unless the call states `eraseData`, which only an
 //! approved proposal may (see [`ServiceHandler::call_update`]).
 //!
-//! A failure at any step puts the old version back: the snapshot is restored (or, in a project that does not allow
-//! snapshots, the root is rebuilt from the old digest), the old version is started when it was running, and the answer
-//! is the error and the words "rolled back". Nothing is asked of the owner: the verb is a doctor's, and works in a
-//! tenant as it does outside one. The snapshot holds the root, the config and the devices of the instance; the data
-//! volume is the service's own and is not snapshotted, so what the new version wrote there stays.
+//! With `withTemplate`, which only an approved proposal may state, the same run also makes the service what its
+//! CURRENT template says, as `service_reconfigure` would (environment, links' values, declared secrets, ports,
+//! `rawLxc`, no-new-privileges, entrypoint): the difference is worked out when the proposal is made and recorded in
+//! it as `changes`, so the card shows it and the approval binds it; the run works it out again and changes nothing
+//! unless it is still that difference. The record is written after the rebuild, while the instance is stopped, so the
+//! node writes its config before the one start: one interruption for the image and the settings. A failure after that
+//! write puts the old record back too, before the old version is started.
+//!
+//! Rollback rebuilds the root from the old image and starts the old version when it was running. The answer names the
+//! error and says "rolled back" when that succeeds. Writes the new version made to the data volume stay there.
+use super::service_reconfigure::{self, Doing, Ready, Written};
 use super::*;
-use crate::service::ServiceConfig;
+use crate::service::{PortHealth, ServiceConfig};
 use arca_incus::{IncusError, InstanceState, StateAction, StateChanger};
 use arca_kernel::desired::Entry;
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -37,23 +43,23 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 pub const SERVICE_UPDATES_FILE: &str = "service-updates.jsonl";
 /// A journal past this size is set aside as `<name>.1`, replacing the one set aside before, and a new one is begun.
 const MAX_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
-/// How long the first port has to answer, when the call states no timeout.
+/// How long health has to come, when the call states no timeout.
 pub const DEFAULT_HEALTH_SECONDS: u64 = 120;
 /// The longest timeout a call may state.
 pub const MAX_HEALTH_SECONDS: u64 = 900;
 /// One TCP attempt of the health check gives up after this long.
 const CONNECT_WAIT: Duration = Duration::from_secs(2);
 /// How long Incus may take over one step, a registry pull included: what a create allows for its fetch.
-const STEP_DEADLINE: Duration = Duration::from_secs(600);
+pub const STEP_DEADLINE: Duration = Duration::from_secs(600);
 /// A service the node cannot reach has to stay running this long (at most the call's timeout).
 const STAY_RUNNING_SECONDS: u64 = 10;
 /// The old version, started again after a rollback, is given this long to answer.
-const OLD_ANSWERS_SECONDS: u64 = 30;
+pub const OLD_ANSWERS_SECONDS: u64 = 30;
 
-/// One attempt of the health check: whether `address` answers on `port` now.
+/// One attempt of the health check: whether `address` answers on `port` now, within the time left.
 /// `forwarded` is true when the address is the node's own side of a proxy: the proxy takes the connection before it dials
 /// the service, so an answer is a connection that is not closed at once.
-pub type Probe = Arc<dyn Fn(&str, u16, bool) -> bool + Send + Sync>;
+pub type Probe = Arc<dyn Fn(&str, u16, bool, Option<&str>, Duration) -> bool + Send + Sync>;
 
 /// What a node's `service_update` does at its edges: how a port is tried and how long is waited between two tries.
 #[derive(Clone)]
@@ -65,32 +71,91 @@ pub struct UpdateOptions {
 impl Default for UpdateOptions {
     fn default() -> Self {
         Self {
-            probe: Arc::new(|address, port, forwarded| {
-                let Ok(ip) = address.parse::<std::net::IpAddr>() else {
-                    return false;
-                };
-                let Ok(mut stream) =
-                    TcpStream::connect_timeout(&SocketAddr::new(ip, port), CONNECT_WAIT)
-                else {
-                    return false;
-                };
-                if !forwarded {
-                    return true;
-                }
-                // The proxy closes a connection whose target does not answer; a service that waits for the client
-                // to speak first leaves it open.
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                match stream.read(&mut [0u8; 1]) {
-                    Ok(read) => read > 0,
-                    Err(error) => matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ),
-                }
-            }),
+            probe: Arc::new(probe_port),
             pace: Duration::from_secs(1),
         }
     }
+}
+
+fn probe_port(
+    address: &str,
+    port: u16,
+    forwarded: bool,
+    http_path: Option<&str>,
+    remaining: Duration,
+) -> bool {
+    let Ok(ip) = address.parse() else {
+        return false;
+    };
+    let deadline = Instant::now() + remaining.min(CONNECT_WAIT);
+    let socket = SocketAddr::new(ip, port);
+    let Ok(mut stream) = TcpStream::connect_timeout(&socket, remaining.min(CONNECT_WAIT)) else {
+        return false;
+    };
+    if let Some(path) = http_path {
+        return http_answers(&mut stream, socket, path, deadline).unwrap_or(false);
+    }
+    if !forwarded {
+        return true;
+    }
+    // The proxy closes the connection if its target does not answer. A service waiting for the client leaves it open.
+    let wait = deadline.saturating_duration_since(Instant::now());
+    let settle = Duration::from_millis(500);
+    if stream.set_read_timeout(Some(wait.min(settle))).is_err() {
+        return false;
+    }
+    match stream.read(&mut [0; 1]) {
+        Ok(read) => read > 0,
+        Err(error) => {
+            wait >= settle
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+        }
+    }
+}
+
+/// Read only the HTTP status. A successful response is 2xx, and redirects are never followed.
+fn http_answers(
+    stream: &mut TcpStream,
+    socket: SocketAddr,
+    path: &str,
+    deadline: Instant,
+) -> std::io::Result<bool> {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {socket}\r\nConnection: close\r\n\r\n");
+    let mut request = request.as_bytes();
+    while !request.is_empty() {
+        stream.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+        let written = stream.write(request)?;
+        if written == 0 {
+            return Ok(false);
+        }
+        request = &request[written..];
+    }
+    let mut status = [0; 1024];
+    let mut used = 0;
+    while used < status.len() {
+        stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+        let read = stream.read(&mut status[used..])?;
+        if read == 0 {
+            break;
+        }
+        if let Some(newline) = status[used..used + read]
+            .iter()
+            .position(|byte| *byte == b'\n')
+        {
+            let end = used + newline;
+            return Ok(end >= 13
+                && status[end - 1] == b'\r'
+                && matches!(&status[..9], b"HTTP/1.0 " | b"HTTP/1.1 ")
+                && status[9] == b'2'
+                && status[10..12].iter().all(u8::is_ascii_digit)
+                && matches!(status[12], b' ' | b'\r'));
+        }
+        used += read;
+    }
+    Ok(false)
 }
 
 /// The services being updated now, so one service is never moved by two calls at once.
@@ -99,10 +164,10 @@ fn updating() -> &'static Mutex<BTreeSet<String>> {
     SET.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
-struct Claim(String);
+pub(super) struct Claim(String);
 
 impl Claim {
-    fn take(id: &str) -> Option<Claim> {
+    pub(super) fn take(id: &str) -> Option<Claim> {
         let mut set = updating().lock().unwrap_or_else(PoisonError::into_inner);
         set.insert(id.to_string()).then(|| Claim(id.to_string()))
     }
@@ -125,6 +190,35 @@ pub fn digest_ok(text: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
+}
+
+pub(super) fn health_seconds(args: &Value) -> Result<u64, CallError> {
+    match args.get("timeoutSeconds") {
+        None => Ok(DEFAULT_HEALTH_SECONDS),
+        Some(value) => value
+            .as_u64()
+            .filter(|seconds| (1..=MAX_HEALTH_SECONDS).contains(seconds))
+            .ok_or_else(|| {
+                CallError::Invalid(format!(
+                    "timeoutSeconds: expected a whole number from 1 to {MAX_HEALTH_SECONDS}"
+                ))
+            }),
+    }
+}
+
+pub(super) fn stays_running(seconds: u64, pace: Duration, running: impl Fn() -> bool) -> bool {
+    // Look over a few seconds: one look at the first moment says little.
+    let deadline = Instant::now() + Duration::from_secs(seconds.min(STAY_RUNNING_SECONDS));
+    loop {
+        if !running() {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        thread::sleep(pace.min(remaining));
+    }
 }
 
 /// `source` with its image replaced by `digest`: `<repository>@sha256:<new>` for an OCI image by digest on a registry,
@@ -166,6 +260,64 @@ pub fn source_with(source: &Value, digest: &str, pinned_alias: Option<&str>) -> 
         .or_else(|| source["alias"].as_str())
         .filter(|alias| !alias.is_empty())?;
     Some(json!({ "type": "image", "alias": alias, "fingerprint": hex }))
+}
+
+/// The template a `service_create` makes its service from when the call names `digest`: the same template at that
+/// digest of its own repository, by the very rule an update moves a service by ([`source_with`] over the template's
+/// own source, after [`digest_ok`]), so a create can only name another build of the template's image. The digest is
+/// passed to Incus untouched: a multi-arch index digest stays the index's, and each node pulls its own architecture.
+/// Without `digest`, the template as it is. A digest of any other shape, or one given with a template that is not an
+/// OCI image, is an invalid argument.
+pub(super) fn template_at(
+    template: &crate::service::Template,
+    digest: Option<&Value>,
+) -> Result<crate::service::Template, CallError> {
+    let Some(digest) = digest else {
+        return Ok(template.clone());
+    };
+    if template.kind != "oci" {
+        return Err(CallError::Invalid(format!(
+            "digest: template {} is not an OCI image by digest, so a create from it names no digest",
+            template.name
+        )));
+    }
+    let moved = digest
+        .as_str()
+        .filter(|digest| digest_ok(digest))
+        .and_then(|digest| {
+            let source = crate::service::source(template).ok()?;
+            source_with(&source, digest, None).map(|_| digest)
+        })
+        .ok_or_else(|| {
+            CallError::Invalid(
+                "digest: expected sha256: and 64 lower-case hex digits, the digest of another build of the template's own image"
+                    .into(),
+            )
+        })?;
+    let mut at = template.clone();
+    at.digest = Some(moved.to_string());
+    Ok(at)
+}
+
+/// The image (`<registry>/<repository>`) of the OCI service a `service_update` proposal names, for the card's version
+/// lookup. `None` for any other service, or a name no service has.
+pub(super) fn proposed_image(
+    cfg: &NodeConfig,
+    entries: &[Entry],
+    payload: &Value,
+) -> Option<String> {
+    let name = payload["name"].as_str()?;
+    let scope = tenants::tenant_arg(cfg, payload, entries).ok()?;
+    let scoped = tenants::scoped_entries(entries, scope.as_ref());
+    let (_, config) = service_entries(&scoped)
+        .into_iter()
+        .find(|(_, config)| config.name == name)?;
+    if config.source["protocol"] != "oci" {
+        return None;
+    }
+    let host = config.source["server"].as_str()?.strip_prefix("https://")?;
+    let (repository, _) = config.source["alias"].as_str()?.rsplit_once("@sha256:")?;
+    Some(format!("{host}/{repository}"))
 }
 
 /// The source an update to `digest` gives the service `config`: the OCI source with its digest replaced, or the local
@@ -251,7 +403,7 @@ pub(super) struct Journal {
 }
 
 impl Journal {
-    fn line(&self, step: &str, ok: bool, detail: Value) -> std::io::Result<()> {
+    pub(super) fn line(&self, step: &str, ok: bool, detail: Value) -> std::io::Result<()> {
         let row = json!({
             "update": self.id,
             "at": (self.clock)(),
@@ -296,7 +448,10 @@ impl Journal {
 }
 
 /// The writer of the power state and of the root of the instance `config` names.
-fn state_changer_for(cfg: &NodeConfig, config: &ServiceConfig) -> Result<StateChanger, CallError> {
+pub(super) fn state_changer_for(
+    cfg: &NodeConfig,
+    config: &ServiceConfig,
+) -> Result<StateChanger, CallError> {
     let family = arca_incus::ProjectFamily::new(
         [arca_netproject::PROJECT],
         cfg.kernel.droidd_projects.iter().map(String::as_str),
@@ -310,6 +465,27 @@ fn state_changer_for(cfg: &NodeConfig, config: &ServiceConfig) -> Result<StateCh
             .map_err(|_| internal())?;
     }
     Ok(changer)
+}
+
+/// Why a service that keeps `/run` in memory has it on its disk, as its answer says it.
+pub(super) const RUN_ON_DISK: &str = "/run stays on the container's disk, as its image has it: an entry there is not root's (a directory a non-root image keeps for its own user, which it needs), or Arca could not remove what the image keeps there, and Incus mounts a memory /run only on an empty one. A secret staged under /run touches the disk";
+
+/// Says in the answer of a service that keeps `/run` in memory where its container's `/run` is, read from Incus:
+/// `run: "memory"` (for a stopped one, from its next start), or `run: "disk"` with `runNote` saying why, or
+/// `run: "unknown"` when it could not be read.
+pub(super) fn say_run(cfg: &NodeConfig, config: &ServiceConfig, answer: &mut Value) {
+    let place = state_changer_for(cfg, config).ok().and_then(|changer| {
+        let seen = changer.read(&config.project, &config.instance).ok()?;
+        changer.run_in_memory(&seen).ok()
+    });
+    match place {
+        Some(true) => answer["run"] = json!("memory"),
+        Some(false) => {
+            answer["run"] = json!("disk");
+            answer["runNote"] = json!(RUN_ON_DISK);
+        }
+        None => answer["run"] = json!("unknown"),
+    }
 }
 
 /// Where the service's template declares a data volume while its instance has no `data` device: the path its data is
@@ -375,6 +551,43 @@ fn key_first(name: &str, wanted: bool) -> CallError {
     ))
 }
 
+/// Whether the call states `withTemplate: true`.
+fn with_template(args: &Value) -> Result<bool, CallError> {
+    match args.get("withTemplate") {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| CallError::Invalid("withTemplate: expected true or false".into())),
+    }
+}
+
+/// What `withTemplate` does not go with, and what does not go without it.
+fn template_conflicts(args: &Value, with: bool) -> Result<(), CallError> {
+    if with && args.get("digest").is_none() {
+        return Err(CallError::Invalid(
+            "withTemplate: give it with the digest the service moves to".into(),
+        ));
+    }
+    if with && args.get("noNewPrivileges").is_some() {
+        return Err(CallError::Invalid(
+            "noNewPrivileges: with withTemplate the template's setting is among the changes the card shows".into(),
+        ));
+    }
+    if !with && args.get("changes").is_some() {
+        return Err(CallError::Invalid(
+            "changes: it is the template's difference that a proposal with withTemplate fills in; give withTemplate: true".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The refusal of `withTemplate` for the digest the service already runs: there is no rebuild to ride on.
+fn same_digest_with_template(name: &str) -> CallError {
+    refused(format!(
+        "update service {name}: the service already runs this digest, so there is no new image for withTemplate to go in with: service_reconfigure applies its template alone. Nothing was changed"
+    ))
+}
+
 /// What a proposal of `service_update` is held to when it is made, so the owner is never shown a card for an update
 /// the node would refuse: one that mixes `follow` with what it does not go with, or that would erase the service's
 /// data without `eraseData`. Answers the arguments to record. A card that states `eraseData` for a service that has
@@ -385,10 +598,23 @@ pub(super) fn check_proposal(
     entries: &[Entry],
     payload: &Value,
 ) -> Result<Value, CallError> {
+    if payload.get("settings").is_some() {
+        let mut bound = payload.clone();
+        bound["changes"] = service_vm_settings::plan(cfg, entries, payload)?.changes;
+        return Ok(bound);
+    }
+    // The template's difference is the node's to work out: what a caller sent there is never kept.
+    let mut payload = payload.clone();
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("changes");
+    }
+    let payload = &payload;
     if payload.get("follow").is_some() {
         conflicts(payload)?;
         return Ok(payload.clone());
     }
+    let with = with_template(payload)?;
+    template_conflicts(payload, with)?;
     let erase = payload.get("eraseData").and_then(Value::as_bool) == Some(true);
     let Some(name) = payload["name"].as_str() else {
         return Ok(payload.clone());
@@ -404,15 +630,29 @@ pub(super) fn check_proposal(
     if config.adopted || config.function.is_some() || config.vm.is_some() {
         return Ok(payload.clone());
     }
+    let moves = payload["digest"]
+        .as_str()
+        .and_then(|digest| next_source(cfg, &config, digest))
+        .is_some_and(|source| !same_image(&source, &config.source));
+    // With the template: the difference the run would apply, worked out now as `service_reconfigure` works it out,
+    // so the card shows it and the approval binds it. No-new-privileges is among it, so the key's own path is not
+    // taken.
+    let mut payload = payload.clone();
+    if with {
+        if !moves {
+            return Err(same_digest_with_template(name));
+        }
+        payload["changes"] =
+            service_reconfigure::plan(Doing::Update, cfg, &scoped, &config, &BTreeSet::new())?
+                .changes;
+        return data_check(cfg, &config, payload, erase);
+    }
+    let payload = &payload;
     // The key change the run will make, worked out as the run works it out. A same-digest proposal is that change
     // alone, with a card of its own: it restarts the service and erases nothing, so it needs no `eraseData`, and a
     // card that states it is refused. A digest move while the key differs is refused, so the owner never sees a card
     // the run would refuse.
     let wanted = key_change(cfg, &config);
-    let moves = payload["digest"]
-        .as_str()
-        .and_then(|digest| next_source(cfg, &config, digest))
-        .is_some_and(|source| !same_image(&source, &config.source));
     match (
         wanted,
         payload.get("noNewPrivileges").and_then(Value::as_bool),
@@ -446,22 +686,33 @@ pub(super) fn check_proposal(
         }
         (None, None) => {}
     }
-    let Ok(changer) = state_changer_for(cfg, &config) else {
-        return Ok(payload.clone());
+    data_check(cfg, &config, payload.clone(), erase)
+}
+
+/// The data part of [`check_proposal`]: an update that would erase the service's data without `eraseData` is refused,
+/// and `eraseData` is left out for a service that has its volume. What cannot be read now is left to the run.
+fn data_check(
+    cfg: &NodeConfig,
+    config: &ServiceConfig,
+    payload: Value,
+    erase: bool,
+) -> Result<Value, CallError> {
+    let Ok(changer) = state_changer_for(cfg, config) else {
+        return Ok(payload);
     };
     let Ok(seen) = changer.read(&config.project, &config.instance) else {
-        return Ok(payload.clone());
+        return Ok(payload);
     };
-    match (data_on_the_root(cfg, &config, &seen), erase) {
-        (Some(path), false) => Err(erasing(&config, &path)),
+    match (data_on_the_root(cfg, config, &seen), erase) {
+        (Some(path), false) => Err(erasing(config, &path)),
         (None, true) => {
-            let mut plain = payload.clone();
+            let mut plain = payload;
             if let Some(object) = plain.as_object_mut() {
                 object.remove("eraseData");
             }
             Ok(plain)
         }
-        _ => Ok(payload.clone()),
+        _ => Ok(payload),
     }
 }
 
@@ -483,15 +734,12 @@ fn conflicts(args: &Value) -> Result<(), CallError> {
                 .into(),
         ));
     }
+    if args.get("withTemplate").is_some() || args.get("changes").is_some() {
+        return Err(CallError::Invalid(
+            "withTemplate: give it with a digest, not with follow".into(),
+        ));
+    }
     Ok(())
-}
-
-/// How an update puts the old version back.
-enum Back {
-    /// The snapshot taken before the rebuild.
-    Snapshot(String),
-    /// A project that does not allow snapshots: the root is rebuilt from the old image.
-    OldImage,
 }
 
 impl ServiceHandler {
@@ -601,6 +849,18 @@ impl ServiceHandler {
                 "update service {name}: eraseData erases the service's data, so it needs the owner's approval: propose the update with action_propose, and the card says in words that the data is erased. Nothing was changed"
             )));
         }
+        let with = if args.get("follow").is_some() {
+            false
+        } else {
+            let with = with_template(args)?;
+            template_conflicts(args, with)?;
+            with
+        };
+        if with && !approved {
+            return Err(refused(format!(
+                "update service {name}: withTemplate also makes the service what its template says now, which runs only from a card the owner approved: propose it with action_propose, and the card shows every change it makes. Nothing was changed"
+            )));
+        }
         if let Some(follow) = args.get("follow") {
             if args.get("digest").is_some() || args.get("timeoutSeconds").is_some() {
                 return Err(CallError::Invalid(
@@ -612,6 +872,18 @@ impl ServiceHandler {
                 .ok_or_else(|| CallError::Invalid("follow: expected true or false".into()))?;
             return self.set_follow(&name, follow, entries);
         }
+        let service = service_entries(entries)
+            .into_iter()
+            .find(|(_, config)| config.name == name);
+        if !with
+            && !erase
+            && args.get("noNewPrivileges").is_none()
+            && let Some((entry, config)) = &service
+            && config.vm.is_some()
+            && !config.adopted
+        {
+            return self.update_vm_pin(entry, &name, args);
+        }
         let digest = args["digest"]
             .as_str()
             .filter(|digest| digest_ok(digest))
@@ -619,21 +891,8 @@ impl ServiceHandler {
                 CallError::Invalid("digest: expected sha256: and 64 lower-case hex digits".into())
             })?
             .to_string();
-        let seconds = match args.get("timeoutSeconds") {
-            None => DEFAULT_HEALTH_SECONDS,
-            Some(value) => value
-                .as_u64()
-                .filter(|seconds| (1..=MAX_HEALTH_SECONDS).contains(seconds))
-                .ok_or_else(|| {
-                    CallError::Invalid(format!(
-                        "timeoutSeconds: expected a whole number from 1 to {MAX_HEALTH_SECONDS}"
-                    ))
-                })?,
-        };
-        let Some((entry, config)) = service_entries(entries)
-            .into_iter()
-            .find(|(_, config)| config.name == name)
-        else {
+        let seconds = health_seconds(args)?;
+        let Some((entry, config)) = service else {
             return Err(service_not_found(format!("service {name}: not found")));
         };
         let said =
@@ -651,30 +910,25 @@ impl ServiceHandler {
                 "the service is not made from an OCI image by digest on a registry, nor from a local image pinned by fingerprint",
             ));
         };
-        let Some(port) = config.ports.first().copied() else {
+        let installed =
+            crate::service::load_template(&self.cfg.state_dir.join("templates"), &config.template);
+        let health = installed
+            .as_ref()
+            .map_or(config.health.as_ref(), |template| template.health.as_ref());
+        if health.is_none() && config.ports.is_empty() {
             return Err(said(
                 "its template declares no port, so there is nothing to check after the start",
             ));
-        };
-        // How the node can tell that it answers: the host port's proxy, the droidd port, or only that it runs.
-        let reach = if let Some(lan) = &config.lan {
-            Reach::Lan(lan.port)
-        } else if let Some((address, port)) = config
-            .private_port
-            .as_ref()
-            .and_then(|private| Some((private.address.parse().ok()?, private.port)))
-        {
-            Reach::Private(address, port)
-        } else if config.droidd_port == Some(port) {
-            Reach::Direct(port)
-        } else {
-            Reach::Running
-        };
+        }
         // What the template says now about no-new-privileges, against what the service has. A difference is applied
         // as a config write and a restart, never a rebuild, so the data stays where it is. It is its own step: an
         // update that also moves the digest is refused, so no answer mixes the two and a failure of one never
         // leaves the other half done.
-        let wanted = key_change(&self.cfg, &config);
+        let wanted = if with {
+            None
+        } else {
+            key_change(&self.cfg, &config)
+        };
         if let Some(wanted) = wanted {
             if !same_image(&new_source, &config.source) {
                 return Err(key_first(&name, wanted));
@@ -687,17 +941,16 @@ impl ServiceHandler {
                     "noNewPrivileges is not what the template says now. Nothing was changed",
                 ));
             }
-            let key = KeyUpdate {
-                port,
-                reach,
-                seconds,
-            };
+            let key = KeyUpdate { health, seconds };
             return self.change_no_new_privileges(&entry, &config, wanted, &digest, key);
         }
         if args.get("noNewPrivileges").is_some() {
             return Err(said(
                 "noNewPrivileges: the service's template says what the service already has. Nothing was changed",
             ));
+        }
+        if with && same_image(&new_source, &config.source) {
+            return Err(same_digest_with_template(&name));
         }
         if same_image(&new_source, &config.source) {
             return Ok(json!({
@@ -758,6 +1011,44 @@ impl ServiceHandler {
                 "the service has never been started, and a rebuild would leave it unable to start: start it with instance_start first",
             ));
         }
+        // The template's difference, worked out again: the run changes nothing unless it is the one on the card.
+        let first = if with {
+            let first = service_reconfigure::plan(
+                Doing::Update,
+                &self.cfg,
+                entries,
+                &config,
+                &BTreeSet::new(),
+            )?;
+            if args.get("changes") != Some(&first.changes) {
+                return Err(said(
+                    "the service or its template changed since the owner's card was made, so the card no longer says what would be applied: propose it again",
+                ));
+            }
+            Some(first)
+        } else {
+            None
+        };
+        // The new version listens where its template says now, so the health check looks there, never at the old port.
+        let target = first.as_ref().map_or(&config, |first| &first.next);
+        if health.is_none() && target.ports.is_empty() {
+            return Err(said(
+                "its template now declares no port, so there is nothing to check after the start",
+            ));
+        }
+        let reach = Reach::of(target, health);
+        let snapshots = changer.instance_snapshots(&seen).map_err(|error| {
+            said(&format!(
+                "the update was not done because Arca could not read the instance's snapshots ({})",
+                incus_words(&error)
+            ))
+        })?;
+        if !snapshots.is_empty() {
+            return Err(said(&format!(
+                "the update was not done because the instance holds these snapshots: {}. Removing them is a separate plan for the owner's passkey card, which Arca does not offer yet",
+                snapshots.join(", ")
+            )));
+        }
         let journal = Journal {
             path: self.cfg.state_dir.join(SERVICE_UPDATES_FILE),
             id: format!("{}-{}", entry.id.0, (self.clock)()),
@@ -775,9 +1066,30 @@ impl ServiceHandler {
         if let Some(fingerprint) = config.source["fingerprint"].as_str() {
             begin["fromFingerprint"] = json!(fingerprint);
         }
+        if let Some(first) = &first {
+            begin["template"] = service_reconfigure::names_of(&first.changes);
+        }
         journal
             .line("begin", true, begin)
             .map_err(|_| said("the update journal could not be written"))?;
+        // The secrets the template makes are made now, and each hidden value put behind a reference, before anything
+        // is stopped: a plan that moved meanwhile is refused with nothing changed.
+        let template = match &first {
+            Some(first) => {
+                let ready = if first.writes {
+                    Some(self.ready_plan(Doing::Update, entries, &config, first, &journal)?)
+                } else {
+                    None
+                };
+                Some(TemplateStep {
+                    changes: first.changes.clone(),
+                    ready,
+                    old: config.clone(),
+                    written: Cell::new(false),
+                })
+            }
+            None => None,
+        };
         // Nothing in a tenant's project is fetched with the node's credential.
         let registry = if config.tenant.is_some() {
             None
@@ -793,12 +1105,14 @@ impl ServiceHandler {
             entry: &entry,
             new_source: &new_source,
             digest: &digest,
-            port,
             reach,
+            health,
+            health_written: Cell::new(false),
             seconds,
             registry: registry.as_ref(),
             journal: &journal,
             was_running: seen.is_running(),
+            template: template.as_ref(),
         };
         let outcome = run.go(seen);
         drop(claim);
@@ -817,7 +1131,7 @@ impl ServiceHandler {
         config: &ServiceConfig,
         wanted: bool,
         digest: &str,
-        key: KeyUpdate,
+        key: KeyUpdate<'_>,
     ) -> Result<Value, CallError> {
         let name = &config.name;
         let said = |why: &str| refused(format!("update service {name}: {why}"));
@@ -866,14 +1180,19 @@ impl ServiceHandler {
             .map_err(|_| said("the update journal could not be written. Nothing was changed"))?;
         // The node saves the record before it writes the instance, so a refused write leaves the new value saved:
         // it is put back here, and the answer says whether that worked.
+        let was_running = seen.is_running();
         let put_back = || {
             self.amend(&entry.id.0, name, |record| {
-                record.no_new_privileges = !wanted
+                record.no_new_privileges = !wanted;
+                record.health.clone_from(&config.health);
             })
             .is_ok()
         };
         if let Err(error) = self.amend(&entry.id.0, name, |record| {
-            record.no_new_privileges = wanted
+            record.no_new_privileges = wanted;
+            if was_running {
+                record.health = key.health.cloned();
+            }
         }) {
             let said_so = match &error {
                 CallError::Refused { message, .. } | CallError::Invalid(message) => message.clone(),
@@ -891,7 +1210,6 @@ impl ServiceHandler {
             )));
         }
         journal.step("apply", true, json!({}));
-        let was_running = seen.is_running();
         if was_running && let Err(error) = changer.change(&seen, StateAction::Restart) {
             let restored = put_back();
             let running = changer
@@ -924,8 +1242,14 @@ impl ServiceHandler {
             )));
         }
         journal.step("restart", true, json!({ "restarted": was_running }));
+        // A restart stops the instance: a command that did not answer in it has ended (Rule 82).
+        if was_running {
+            self.exec
+                .clear_hung_seen_stopped(&seen.name, seen.uuid.as_deref());
+        }
         // The same health check a digest update runs, within the call's timeout: a service that does not come back
         // (an image whose setuid helper breaks under the key, say) gets the old setting back and a restart.
+        let reach = Reach::of(config, key.health);
         if was_running {
             let run = Run {
                 handler: self,
@@ -934,12 +1258,14 @@ impl ServiceHandler {
                 entry,
                 new_source: &config.source,
                 digest,
-                port: key.port,
-                reach: key.reach,
+                reach,
+                health: key.health,
+                health_written: Cell::new(false),
                 seconds: key.seconds,
                 registry: None,
                 journal: &journal,
                 was_running,
+                template: None,
             };
             if let Err(failure) = run.healthy() {
                 journal.step("health", false, json!({ "why": failure.why }));
@@ -956,7 +1282,9 @@ impl ServiceHandler {
                         changer.change(&state, action)
                     })
                     .is_ok();
-                let answers = restarted && run.answers_within(key.seconds.min(OLD_ANSWERS_SECONDS));
+                let old_reach = run.old_reach();
+                let old_seconds = key.seconds.min(OLD_ANSWERS_SECONDS);
+                let answers = restarted && run.answers_within(old_reach, old_seconds);
                 journal.step(
                     "end",
                     false,
@@ -974,16 +1302,22 @@ impl ServiceHandler {
                             "The old setting could not be put back in its record: service_status shows what it says."
                         },
                         if !restarted {
-                            "It could not be restarted again: instance_start starts it."
+                            "It could not be restarted again: instance_start starts it.".to_string()
                         } else if answers {
-                            "It was restarted again and its port answers."
+                            format!(
+                                "It was restarted again and {}.",
+                                old_reach.success(old_seconds)
+                            )
                         } else {
-                            "It was restarted again, but its port did not answer yet: service_status and service_logs show how it is."
+                            format!(
+                                "It was restarted again, but {}: service_status and service_logs show how it is.",
+                                old_reach.failure(old_seconds)
+                            )
                         },
                     ),
                 });
             }
-            journal.step("health", true, json!({ "port": key.port }));
+            journal.step("health", true, reach.detail(key.seconds));
         }
         journal.step("end", true, json!({ "noNewPrivileges": wanted }));
         Ok(json!({
@@ -995,30 +1329,115 @@ impl ServiceHandler {
             "message": format!(
                 "the service now runs {} no-new-privileges, as its template says{}; its image and data were not touched",
                 if wanted { "with" } else { "without" },
-                if was_running { ", and was restarted for it (the restart interrupts it) and answered its health check" } else { ", from its next start" },
+                if was_running {
+                    format!(", and was restarted for it (the restart interrupts it) and {}", reach.success(key.seconds))
+                } else {
+                    ", from its next start".to_string()
+                },
             ),
         }))
     }
 }
 
-/// What the health check after a key update needs: the port it tries, how it reaches it, and how long it waits.
-struct KeyUpdate {
-    port: u16,
-    reach: Reach,
+struct KeyUpdate<'a> {
+    health: Option<&'a PortHealth>,
     seconds: u64,
 }
 
 /// How the node tells that a service answers.
 #[derive(Clone, Copy)]
-enum Reach {
-    /// Through the proxy of the service's host port: the node's own loopback, this port.
-    Lan(u16),
-    /// Through the proxy of the service's private port: its one host address, which is the only one it listens on.
-    Private(std::net::Ipv4Addr, u16),
-    /// At the service's address, on a port its firewall opens to the node.
-    Direct(u16),
-    /// The node can reach nothing of it: the instance must stay running.
+enum Reach<'a> {
+    Port {
+        address: &'a str,
+        port: u16,
+        forwarded: bool,
+        http_path: Option<&'a str>,
+    },
     Running,
+}
+
+impl<'a> Reach<'a> {
+    fn of(config: &'a ServiceConfig, health: Option<&'a PortHealth>) -> Self {
+        // A named port uses a proxy for that port if there is one. The legacy check uses any existing proxy.
+        let matches = |port| health.is_none_or(|health| health.port == port);
+        let (address, port, forwarded) =
+            if let Some(lan) = config.lan.as_ref().filter(|lan| matches(lan.port)) {
+                ("127.0.0.1", lan.port, true)
+            } else if let Some(private) = config
+                .private_port
+                .as_ref()
+                .filter(|private| matches(private.port))
+            {
+                (private.address.as_str(), private.port, true)
+            } else if let Some(port) = health.map(|health| health.port).or(config
+                .droidd_port
+                .filter(|port| config.ports.first() == Some(port)))
+            {
+                (config.ipv4.as_str(), port, false)
+            } else {
+                return Self::Running;
+            };
+        Self::Port {
+            address,
+            port,
+            forwarded,
+            http_path: health.and_then(|health| health.http_path.as_deref()),
+        }
+    }
+
+    fn success(self, seconds: u64) -> String {
+        match self {
+            Self::Port {
+                port,
+                http_path: Some(path),
+                ..
+            } => format!("HTTP {path} on port {port} answered"),
+            Self::Port { port, .. } => format!("port {port} answered"),
+            Self::Running => format!("kept running for {} s", seconds.min(STAY_RUNNING_SECONDS)),
+        }
+    }
+
+    fn failure(self, seconds: u64) -> String {
+        match self {
+            Self::Port {
+                port,
+                http_path: Some(path),
+                ..
+            } => {
+                format!("HTTP {path} on port {port} did not answer successfully within {seconds} s")
+            }
+            Self::Port { port, .. } => format!("port {port} did not answer within {seconds} s"),
+            Self::Running => format!(
+                "the instance did not stay running for {} s",
+                seconds.min(STAY_RUNNING_SECONDS)
+            ),
+        }
+    }
+
+    fn detail(self, seconds: u64) -> Value {
+        match self {
+            Self::Port {
+                port,
+                http_path: Some(path),
+                ..
+            } => json!({ "port": port, "httpPath": path }),
+            Self::Port { port, .. } => json!({ "port": port }),
+            Self::Running => json!({ "runningSeconds": seconds.min(STAY_RUNNING_SECONDS) }),
+        }
+    }
+}
+
+/// The template's part of an update with `withTemplate`.
+struct TemplateStep {
+    /// The difference the card showed and the run applies.
+    changes: Value,
+    /// The record to write, or `None` when the difference writes nothing (a secret whose value is set separately).
+    ready: Option<Ready>,
+    /// The record a rollback puts back, exactly: one that named no entrypoint names none again, and the node takes
+    /// the template's off the instance.
+    old: ServiceConfig,
+    /// Whether the new record may be saved, so a rollback must put the old one back.
+    written: Cell<bool>,
 }
 
 struct Run<'a> {
@@ -1028,33 +1447,70 @@ struct Run<'a> {
     entry: &'a Entry,
     new_source: &'a Value,
     digest: &'a str,
-    port: u16,
-    reach: Reach,
+    reach: Reach<'a>,
+    health: Option<&'a PortHealth>,
+    health_written: Cell<bool>,
     seconds: u64,
     registry: Option<&'a arca_incus::RegistryCredential>,
     journal: &'a Journal,
     was_running: bool,
+    template: Option<&'a TemplateStep>,
 }
 
 impl Run<'_> {
     fn go(&self, seen: InstanceState) -> Result<Value, CallError> {
         let name = &self.config.name;
         let mut instance = seen;
-        let mut back: Option<Back> = None;
-        let failure = match self.forward(&mut instance, &mut back) {
-            Ok(snapshot) => {
+        let mut rebuild_attempted = false;
+        let failure = match self.forward(&mut instance, &mut rebuild_attempted) {
+            Ok(()) => {
+                let Some(template) = self.template else {
+                    self.journal
+                        .step("end", true, json!({ "digest": self.digest }));
+                    let mut answer = json!({
+                        "updated": true,
+                        "service": name,
+                        "digest": self.digest,
+                        "snapshot": null,
+                        "message": format!(
+                            "service {name} runs {} and {}",
+                            self.digest, self.reach.success(self.seconds),
+                        ),
+                    });
+                    if self.config.run_tmpfs {
+                        say_run(&self.handler.cfg, self.config, &mut answer);
+                    }
+                    return Ok(answer);
+                };
+                let differs = self.read_back(template);
                 self.journal
-                    .step("end", true, json!({ "digest": self.digest }));
-                return Ok(json!({
+                    .step("end", differs.is_empty(), json!({ "digest": self.digest }));
+                let mut answer = json!({
                     "updated": true,
                     "service": name,
                     "digest": self.digest,
-                    "snapshot": snapshot,
+                    "snapshot": null,
+                    "changes": template.changes,
+                    "readBack": { "matches": differs.is_empty(), "differs": differs },
                     "message": format!(
-                        "service {name} runs {} and its port {} answered",
-                        self.digest, self.port,
+                        "service {name} runs {} and what its template says now, started once for both, and {}; {}",
+                        self.digest,
+                        self.reach.success(self.seconds),
+                        if differs.is_empty() {
+                            "its config read back as applied".to_string()
+                        } else {
+                            format!("its config read back differs at {}: service_status shows how it is", differs.join(", "))
+                        },
                     ),
-                }));
+                });
+                let record = template
+                    .ready
+                    .as_ref()
+                    .map_or(self.config, |ready| &ready.next);
+                if record.run_tmpfs {
+                    say_run(&self.handler.cfg, record, &mut answer);
+                }
+                return Ok(answer);
             }
             Err(failure) => failure,
         };
@@ -1074,7 +1530,7 @@ impl Run<'_> {
                 ),
             });
         }
-        let Some(back) = back else {
+        if !rebuild_attempted {
             // Nothing was changed but the power state: the old version is started again when it ran.
             let restarted = self.start_again(&mut instance);
             self.journal.step(
@@ -1092,18 +1548,18 @@ impl Run<'_> {
                     ", but the service could not be started again: instance_start starts it"
                 },
             )));
-        };
-        match self.roll_back(&mut instance, &back, failure.step) {
+        }
+        match self.roll_back(&mut instance, failure.step) {
             Ok(back) => {
-                self.journal.step(
-                    "end",
-                    false,
-                    json!({ "rolledBack": true, "rootKept": back.root_kept, "oldAnswers": back.answers }),
-                );
+                let mut end = json!({ "rolledBack": true, "rootKept": back.root_kept, "oldAnswers": back.answers });
+                if let Some(restored) = back.record {
+                    end["recordRestored"] = json!(restored);
+                }
+                self.journal.step("end", false, end);
                 Err(CallError::Refused {
                     code: "rolled_back".into(),
                     message: format!(
-                        "update service {name} to {}: {} failed: {}. The update was rolled back: {}the old version is {}{}",
+                        "update service {name} to {}: {} failed: {}. The update was rolled back: {}{}the old version is {}{}",
                         self.digest,
                         failure.step,
                         failure.why,
@@ -1112,33 +1568,96 @@ impl Run<'_> {
                         } else {
                             ""
                         },
-                        if self.was_running {
+                        self.record_words(back.record)
+                            .map(|words| format!("{words}; "))
+                            .unwrap_or_default(),
+                        if self.was_running && back.answers {
                             "running again"
+                        } else if self.was_running {
+                            "back and was started again"
                         } else {
                             "in place, and the service is stopped as it was"
                         },
                         if self.was_running && !back.answers {
-                            ", but its port did not answer yet: service_status and service_logs show how it is"
+                            format!(
+                                ", but {}: service_status and service_logs show how it is",
+                                self.old_reach()
+                                    .failure(self.seconds.min(OLD_ANSWERS_SECONDS))
+                            )
                         } else {
-                            ""
+                            String::new()
                         },
                     ),
                 })
             }
-            Err(second) => {
-                self.journal.step(
-                    "end",
-                    false,
-                    json!({ "rolledBack": false, "why": second.why }),
-                );
+            Err((second, record)) => {
+                let mut end = json!({ "rolledBack": false, "why": second.why });
+                if let Some(restored) = record {
+                    end["recordRestored"] = json!(restored);
+                }
+                self.journal.step("end", false, end);
                 Err(CallError::Refused {
                     code: "rollback_failed".into(),
                     message: format!(
-                        "update service {name} to {}: {} failed: {}. It was NOT rolled back: {} failed: {}. The service is stopped; service_status shows what is there",
-                        self.digest, failure.step, failure.why, second.step, second.why,
+                        "update service {name} to {}: {} failed: {}. It was NOT rolled back: {} failed: {}. {}The service is stopped; service_status shows what is there",
+                        self.digest,
+                        failure.step,
+                        failure.why,
+                        second.step,
+                        second.why,
+                        self.record_words(record)
+                            .map(|words| format!("{}. ", sentence(words)))
+                            .unwrap_or_default(),
                     ),
                 })
             }
+        }
+    }
+
+    /// An edge's rebuilt root holds the image's own Caddyfile: the render of its route record goes there before it
+    /// starts. A write Incus does not take is journalled and the update goes on: the entrypoint then puts the copy on
+    /// the data volume back, which holds the routes as they were at the edge's last start.
+    fn edge_root(&self) {
+        if self.config.edge.is_some() {
+            // The record as the kernel holds it now, as `record` reads it: a route changed since the call began is in
+            // the render too. The lock is let go before the write, which takes it again.
+            let now = self.handler.kernel.lock().ok().and_then(|kernel| {
+                service_entries(kernel.entries())
+                    .into_iter()
+                    .find(|(entry, _)| entry.id == self.entry.id)
+                    .map(|(_, config)| config)
+            });
+            let config = now
+                .filter(|config| config.edge.is_some())
+                .unwrap_or_else(|| self.config.clone());
+            let written = self.handler.write_edge_root(self.entry, &config);
+            self.journal.step(
+                "edge config",
+                written.is_ok(),
+                match written {
+                    Ok(()) => json!({}),
+                    Err(why) => json!({ "why": why }),
+                },
+            );
+        }
+    }
+
+    /// A rebuilt root may hold files under `/run`. For a service that keeps `/run` in memory, they are removed while
+    /// the instance is stopped, so its start mounts a memory `/run`. A
+    /// removal Incus does not take is journalled and the update goes on, with `/run` on the disk as before.
+    /// `memory` is whether the record the instance starts with says so: the template's, when this update writes it, so
+    /// a service whose template now keeps `/run` in memory has it from the one start, as a reconfigure gives it.
+    fn run_emptied(&self, instance: &InstanceState, memory: bool) {
+        if memory {
+            let emptied = self.changer.empty_run(instance);
+            self.journal.step(
+                "empty /run",
+                emptied.is_ok(),
+                match emptied {
+                    Ok(removed) => json!({ "removed": removed }),
+                    Err(error) => json!({ "why": incus_words(&error) }),
+                },
+            );
         }
     }
 
@@ -1156,124 +1675,93 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Stops the instance, or finds it stopped. Either way it runs nothing now, so its hung mark goes (Rule 82).
     fn stopped(&self, instance: &mut InstanceState) -> Result<(), Failure> {
-        if instance.is_stopped() {
-            return Ok(());
+        if !instance.is_stopped() {
+            self.changer
+                .change(instance, StateAction::Stop)
+                .map(|state| *instance = state)
+                .map_err(|error| Failure::of("stop", &error))?;
         }
-        self.changer
-            .change(instance, StateAction::Stop)
-            .map(|state| *instance = state)
-            .map_err(|error| Failure::of("stop", &error))
+        self.handler
+            .exec
+            .clear_hung_seen_stopped(&instance.name, instance.uuid.as_deref());
+        Ok(())
     }
 
-    /// Steps 1 to 5. `back` is set as soon as something that must be undone is about to be done.
+    /// Steps 1 to 5. A failed rebuild can still require putting the old root back.
     fn forward(
         &self,
         instance: &mut InstanceState,
-        back: &mut Option<Back>,
-    ) -> Result<Option<String>, Failure> {
+        rebuild_attempted: &mut bool,
+    ) -> Result<(), Failure> {
         self.stopped(instance)?;
         self.journal.step("stop", true, json!({}));
-        let snapshot = format!("pre-update-{}", (self.journal.clock)());
-        let held = match self.changer.snapshot_instance(instance, &snapshot) {
-            Ok(()) => {
-                self.journal
-                    .step("snapshot", true, json!({ "snapshot": snapshot }));
-                Some(snapshot)
-            }
-            // A project that forbids snapshots (every project Arca makes does, and Incus answers 500 or 403): the old version is put back by a rebuild from its
-            // own digest instead.
-            Err(IncusError::Status { code, message })
-                if code == 403 || message.contains("snapshot creation") =>
-            {
-                self.journal.step(
-                    "snapshot",
-                    false,
-                    json!({ "skipped": "the project does not allow snapshots", "incus": message }),
-                );
-                None
-            }
-            Err(error) => {
-                return Err(Failure::of("snapshot", &error));
-            }
-        };
-        *back = Some(match &held {
-            Some(name) => Back::Snapshot(name.clone()),
-            None => Back::OldImage,
-        });
+        *rebuild_attempted = true;
         self.rebuild_from(instance, self.new_source)
             .map_err(|error| Failure::of("rebuild", &error))?;
         self.journal
             .step("rebuild", true, json!({ "digest": self.digest }));
+        self.edge_root();
+        // The template's record goes in first: whether `/run` is memory from this start is what it says.
+        self.apply_template()?;
+        self.apply_health()?;
+        self.run_emptied(instance, self.memory_run());
         self.started(instance)?;
         self.journal.step("start", true, json!({}));
         self.healthy()?;
         self.journal
-            .step("health", true, json!({ "port": self.port }));
+            .step("health", true, self.reach.detail(self.seconds));
         self.record()?;
         self.journal.step("record", true, json!({}));
-        Ok(held)
+        Ok(())
     }
 
     /// The service answers within the timeout, as its reach lets the node tell.
     fn healthy(&self) -> Result<(), Failure> {
-        if self.answers_within(self.seconds) {
+        if self.answers_within(self.reach, self.seconds) {
             Ok(())
         } else {
             Err(Failure::said(
                 "health check",
-                match self.reach {
-                    Reach::Running => "the instance did not stay running".to_string(),
-                    _ => format!(
-                        "port {} did not answer within {} second{}",
-                        match self.reach {
-                            Reach::Lan(port) | Reach::Private(_, port) | Reach::Direct(port) =>
-                                port,
-                            Reach::Running => self.port,
-                        },
-                        self.seconds,
-                        if self.seconds == 1 { "" } else { "s" }
-                    ),
-                },
+                self.reach.failure(self.seconds),
             ))
         }
     }
 
-    fn answers_within(&self, seconds: u64) -> bool {
+    fn old_reach(&self) -> Reach<'_> {
+        Reach::of(self.config, self.config.health.as_ref())
+    }
+
+    fn answers_within(&self, reach: Reach<'_>, seconds: u64) -> bool {
         let options = &self.handler.update;
-        let begun = Instant::now();
-        if let Reach::Running = self.reach {
-            // Looked at over a few seconds: one look at the first moment says little.
-            let limit = Duration::from_secs(seconds.min(STAY_RUNNING_SECONDS));
-            loop {
-                let up = self
-                    .changer
+        let Reach::Port {
+            address,
+            port,
+            forwarded,
+            http_path,
+        } = reach
+        else {
+            return stays_running(seconds, options.pace, || {
+                self.changer
                     .read(&self.config.project, &self.config.instance)
-                    .is_ok_and(|state| state.is_running());
-                if !up {
-                    return false;
-                }
-                if begun.elapsed() >= limit {
-                    return true;
-                }
-                std::thread::sleep(options.pace);
-            }
-        }
-        let limit = Duration::from_secs(seconds);
+                    .is_ok_and(|state| state.is_running())
+            });
+        };
+        let deadline = Instant::now() + Duration::from_secs(seconds);
         loop {
-            let up = match self.reach {
-                Reach::Lan(port) => (options.probe)("127.0.0.1", port, true),
-                Reach::Private(address, port) => (options.probe)(&address.to_string(), port, true),
-                Reach::Direct(port) => (options.probe)(&self.config.ipv4, port, false),
-                Reach::Running => true,
-            };
-            if up {
-                return true;
-            }
-            if begun.elapsed() >= limit {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return false;
             }
-            std::thread::sleep(options.pace);
+            if (options.probe)(address, port, forwarded, http_path, remaining) {
+                return Instant::now() <= deadline;
+            }
+            std::thread::sleep(
+                options
+                    .pace
+                    .min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
     }
 
@@ -1326,35 +1814,46 @@ impl Run<'_> {
         }
     }
 
-    /// Puts the old version back, and starts it when it ran before the update. The record was never changed before
-    /// the health check passed, so it still names the old image. A failed rebuild from the old image after a failed
+    /// Puts the old version back, and starts it when it ran before the update. The record still names the old
+    /// image. A failed rebuild from the old image after a failed
     /// rebuild from the new one leaves the old root as it was (Incus resolves the image before it takes the root
     /// away), so the old version is simply started.
     fn roll_back(
         &self,
         instance: &mut InstanceState,
-        back: &Back,
         after: &str,
+    ) -> Result<Rolled, (Failure, Option<bool>)> {
+        // The template's settings go back first, whatever happens to the root after: the node writes the old config
+        // while the instance is still stopped (or running, which takes it at its next start).
+        let template = self.put_template_back();
+        let health = self.put_health_back();
+        let record = template
+            .or(health)
+            .map(|_| template != Some(false) && health != Some(false));
+        self.root_back(instance, after, record)
+            .map_err(|failure| (failure, record))
+    }
+
+    fn root_back(
+        &self,
+        instance: &mut InstanceState,
+        after: &str,
+        record: Option<bool>,
     ) -> Result<Rolled, Failure> {
         self.stopped(instance)?;
         let mut root_kept = false;
-        match back {
-            Back::Snapshot(snapshot) => {
-                self.changer
-                    .restore_snapshot(instance, snapshot)
-                    .map_err(|error| Failure::of("restore", &error))?;
-                self.journal
-                    .step("restore", true, json!({ "snapshot": snapshot }));
+        match self.rebuild_from(instance, &self.config.source) {
+            Ok(()) => {
+                self.journal.step("rebuild back", true, json!({}));
+                self.edge_root();
+                self.run_emptied(instance, self.config.run_tmpfs);
             }
-            Back::OldImage => match self.rebuild_from(instance, &self.config.source) {
-                Ok(()) => self.journal.step("rebuild back", true, json!({})),
-                Err(error) if after == "rebuild" && !matches!(error, IncusError::Timeout) => {
-                    root_kept = true;
-                    self.journal
-                        .step("rebuild back", false, json!({ "why": incus_words(&error) }));
-                }
-                Err(error) => return Err(Failure::of("rebuild back", &error)),
-            },
+            Err(error) if after == "rebuild" && !matches!(error, IncusError::Timeout) => {
+                root_kept = true;
+                self.journal
+                    .step("rebuild back", false, json!({ "why": incus_words(&error) }));
+            }
+            Err(error) => return Err(Failure::of("rebuild back", &error)),
         }
         *instance = self
             .changer
@@ -1364,11 +1863,150 @@ impl Run<'_> {
         let mut answers = true;
         if self.was_running {
             self.journal.step("start", true, json!({ "old": true }));
-            answers = self.answers_within(self.seconds.min(OLD_ANSWERS_SECONDS));
+            answers = self.answers_within(self.old_reach(), self.seconds.min(OLD_ANSWERS_SECONDS));
             self.journal.step("old answers", answers, json!({}));
         }
-        Ok(Rolled { root_kept, answers })
+        Ok(Rolled {
+            root_kept,
+            answers,
+            record,
+        })
     }
+
+    /// With the template: its record is written, under the node's write gate and only while the record is the one the
+    /// card was made from. The node writes the instance's config from it while the instance is stopped, so the one
+    /// start that follows takes the new image and the new settings together.
+    fn apply_template(&self) -> Result<(), Failure> {
+        let Some(ready) = self.template.and_then(|step| step.ready.as_ref()) else {
+            return Ok(());
+        };
+        let step = self.template.expect("a template step");
+        match self
+            .handler
+            .write_plan(&self.entry.id.0, self.config, &ready.next)
+        {
+            Written::Done => {
+                step.written.set(true);
+                self.journal.step("apply", true, json!({}));
+                Ok(())
+            }
+            Written::Stale { .. } => Err(Failure::said(
+                "apply",
+                "the service's record changed since the card was made (a link or a secret was set meanwhile), so its template's settings were not written: propose it again".to_string(),
+            )),
+            Written::Refused(why) => {
+                step.written.set(true);
+                Err(Failure::said(
+                    "apply",
+                    format!("the node did not apply the template's settings: {why}"),
+                ))
+            }
+        }
+    }
+
+    /// Apply the installed template's health check, including its host-only ACL rule, before starting the new image.
+    fn apply_health(&self) -> Result<(), Failure> {
+        if self.health == self.config.health.as_ref() {
+            return Ok(());
+        }
+        // The record is saved before its effects are applied. Restore it even if an effect is refused.
+        self.health_written.set(true);
+        self.handler
+            .amend(&self.entry.id.0, &self.config.name, |record| {
+                record.health = self.health.cloned();
+            })
+            .map_err(|_| {
+                Failure::said(
+                    "apply health",
+                    "the node did not apply its template's health check".into(),
+                )
+            })?;
+        self.journal.step("apply health", true, json!({}));
+        Ok(())
+    }
+
+    fn put_health_back(&self) -> Option<bool> {
+        if !self.health_written.get() {
+            return None;
+        }
+        let restored = self
+            .handler
+            .amend(&self.entry.id.0, &self.config.name, |record| {
+                record.health.clone_from(&self.config.health);
+            })
+            .is_ok();
+        self.journal.step("put health back", restored, json!({}));
+        Some(restored)
+    }
+
+    /// Whether the instance keeps `/run` in memory from the start this update gives it: as the template's record says
+    /// when this update writes one, else as the service's record does.
+    fn memory_run(&self) -> bool {
+        self.template
+            .and_then(|step| step.ready.as_ref())
+            .map_or(self.config.run_tmpfs, |ready| ready.next.run_tmpfs)
+    }
+
+    /// Puts the old record back when the template's was written: `None` when there was nothing to put back, else whether
+    /// it worked.
+    fn put_template_back(&self) -> Option<bool> {
+        let step = self.template.filter(|step| step.written.get())?;
+        let restored = self
+            .handler
+            .put_plan_back(&self.entry.id.0, &step.old, true);
+        self.journal.step("put back", restored, json!({}));
+        Some(restored)
+    }
+
+    /// What a refusal says of the record a rollback put back, or `None` when there was nothing to put back.
+    fn record_words(&self, record: Option<bool>) -> Option<&'static str> {
+        record.map(|restored| {
+            if restored {
+                if self.template.is_some_and(|step| step.written.get()) {
+                    "its old settings are back in its record and its instance's config, its entrypoint among them"
+                } else {
+                    "its old health check is back"
+                }
+            } else {
+                "its old settings could not be put back in its record (service_status shows what it says)"
+            }
+        })
+    }
+
+    /// The config read back after the start, against the template's settings that were applied: the keys that differ,
+    /// never a value. Journalled.
+    fn read_back(&self, template: &TemplateStep) -> Vec<String> {
+        let Some(ready) = &template.ready else {
+            return Vec::new();
+        };
+        let differs = match self
+            .changer
+            .read(&self.config.project, &self.config.instance)
+        {
+            Ok(state) => service_reconfigure::read_back_differs(
+                &state,
+                &ready.applied,
+                self.config,
+                &ready.next,
+            ),
+            Err(_) => vec!["(the instance could not be read)".to_string()],
+        };
+        self.journal.step(
+            "read back",
+            differs.is_empty(),
+            json!({ "differs": differs }),
+        );
+        differs
+    }
+}
+
+/// `words` with its first letter in upper case, to begin a sentence.
+fn sentence(words: &str) -> String {
+    let mut letters = words.chars();
+    letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default()
 }
 
 /// What a rollback did.
@@ -1377,4 +2015,50 @@ struct Rolled {
     root_kept: bool,
     /// The old version answered after it was started.
     answers: bool,
+    /// Whether the old template settings or health check were put back, if either was written.
+    record: Option<bool>,
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::{CONNECT_WAIT, probe_port};
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    #[test]
+    fn http_health_requests_the_path_and_requires_a_successful_status() {
+        for (status, healthy) in [
+            ("204 No Content", true),
+            ("302 Found", false),
+            ("503 Unavailable", false),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(CONNECT_WAIT)).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line, "GET /ready?mode=full HTTP/1.1\r\n");
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+            });
+            let answered = probe_port(
+                &addr.ip().to_string(),
+                addr.port(),
+                false,
+                Some("/ready?mode=full"),
+                CONNECT_WAIT,
+            );
+            server.join().unwrap();
+            assert_eq!(answered, healthy, "{status}");
+        }
+    }
 }

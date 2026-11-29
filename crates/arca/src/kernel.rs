@@ -2,7 +2,7 @@
 //! method takes `&mut self`, so the verbs reach the kernel through one lock, and no two calls run at once.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -19,7 +19,7 @@ use arca_kernel::journal::{DeletePlan, FileJournal, Journal};
 use arca_kernel::ownership::ObjectRef;
 use arca_kernel::plugin::Provider;
 use arca_providers::incus::{RetainedSet, TenantProjects};
-use arca_reconcile::{Outcome, PlanRun, PluginSet, Reconciler};
+use arca_reconcile::{Outcome, PlanRun, PluginSet, Reconciler, Renewal};
 use serde_json::{Value, json};
 
 use crate::action_proposal::{
@@ -47,9 +47,15 @@ impl AppliedSeq {
     }
 }
 
+pub(crate) enum BindingCommitFailure {
+    NotAppended,
+    Unconfirmed,
+}
+
 /// The kernel of one node: its desired-state store, its reconciler, the approval verifier for delete plans, and the inert
 /// action proposals an owner may approve with a passkey.
 pub struct Kernel {
+    state_dir: PathBuf,
     store: DesiredStore,
     applied_seq: AppliedSeq,
     reconciler: Reconciler<FileJournal>,
@@ -63,6 +69,9 @@ pub struct Kernel {
     host: String,
     action_proposals: ActionProposalStore,
     action_grants: Vec<ActionGrant>,
+    /// Until when (unix ms) the owner's signed-in session, an app connected with the approvals scope, holds the waiting
+    /// proposals open. Zero when none is connected. The MCP authorization server keeps it current.
+    owner_session: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A one-shot permission to run an already approved action through its gated verb. The token is random, not the owner's
@@ -111,9 +120,16 @@ pub struct ServiceRemoval {
     pub run: Result<Option<PlanRun>, ApprovalRefusal>,
 }
 
-/// A consumed approval, held across logout and consumed once by the proposal/run operation.
+/// A removal authorized by an approval or by rollback of a guarded fresh create.
 pub struct SpentServiceRemoval {
     entry: EntryId,
+}
+
+/// One fresh capped create, captured before effects and consumed only if its initial start fails.
+/// No record or live effects may precede it, so rollback cannot delete an earlier attempt's data.
+pub(crate) struct CappedServiceCreate {
+    entry: EntryId,
+    config: Value,
 }
 
 /// Whether removal stopped before approval was spent or during the proposal afterward.
@@ -176,6 +192,7 @@ impl Kernel {
         let retained = RetainedSet::new(store.retained().clone());
         let provider = provider(retained.clone())?;
         let journal = Journal::open(FileJournal::open(&state_dir.join(JOURNAL_FILE))?)?;
+        store.recover_bindings(&journal.bindings().cloned().collect::<Vec<_>>(), now_ms)?;
         {
             let mut held: BTreeSet<EntryId> = journal.live_entries().into_iter().collect();
             held.extend(
@@ -212,6 +229,7 @@ impl Kernel {
         let applied_seq = AppliedSeq::default();
         applied_seq.publish(store.applied().map(|applied| applied.seq));
         Ok(Kernel {
+            state_dir: state_dir.to_path_buf(),
             store,
             applied_seq,
             reconciler,
@@ -222,6 +240,7 @@ impl Kernel {
             host,
             action_proposals,
             action_grants: Vec::new(),
+            owner_session: Arc::default(),
         })
     }
 
@@ -248,6 +267,41 @@ impl Kernel {
             .and_then(|object| object.uuid)
     }
 
+    fn service_id(&self, entry: &EntryId, config: &crate::service::ServiceConfig) -> String {
+        config.id.clone().unwrap_or_else(|| {
+            crate::service::legacy_id(&self.store.signer(), &entry.0, config.created)
+        })
+    }
+
+    /// Status observations join the service record to journal identity and the already-read Incus row.
+    pub fn service_view(
+        &self,
+        entry: &EntryId,
+        config: &crate::service::ServiceConfig,
+        live: Option<&Value>,
+    ) -> Value {
+        let mut view = crate::service::view(config, live);
+        view["id"] = json!(self.service_id(entry, config));
+        let uuid = self.service_uuid(entry, &config.instance).or_else(|| {
+            if !config.adopted || config.instance != config.name {
+                return None;
+            }
+            // Imports create no class-B effect. Use their recorded identity in this same project, never the listing.
+            crate::adoptions::AdoptionRecord::open(&self.state_dir)
+                .ok()?
+                .imported(&config.name)
+                .filter(|import| import.project == config.project)
+                .map(|import| import.uuid)
+        });
+        view["uuid"] = json!(uuid);
+        view["createdAt"] = json!(crate::handlers::iso_utc(config.created));
+        view["startedAt"] = json!(live.and_then(crate::service::started_at));
+        view["labels"] = crate::handlers::service_labels::view(live);
+        view["limits"] = json!(config.limits);
+        view["data"] = json!({"volume": config.data.as_ref().map(|_| config.data_locator().name)});
+        view
+    }
+
     /// The instance `instance` that `entry` created, as the effect journal records it: its project and its uuid. This
     /// is Arca's own record of where the instance is; a caller's word for the project is never used in its place.
     pub fn service_object(
@@ -268,6 +322,123 @@ impl Kernel {
                     && (o.project == arca_netproject::PROJECT
                         || arca_kernel::ownership::tenant_of_project(&o.project).is_some())
             })
+    }
+
+    pub(crate) fn service_has_binding(&self, entry: &EntryId) -> bool {
+        self.reconciler
+            .journal()
+            .bindings()
+            .any(|event| &event.entry == entry)
+    }
+
+    pub(crate) fn binding_projects(
+        &self,
+        projects: &[String],
+    ) -> Result<BTreeSet<String>, KernelError> {
+        let mut family = self
+            .tenants
+            .snapshot()
+            .map_err(|_| KernelError::Journal("project family is unreadable".into()))?;
+        family.extend(projects.iter().cloned());
+        Ok(family)
+    }
+
+    pub(crate) fn binding_source(
+        &self,
+        entry: &arca_kernel::desired::Entry,
+        cfg: &crate::service::ServiceConfig,
+    ) -> Result<arca_kernel::journal::BindingState, KernelError> {
+        use arca_kernel::{
+            journal::{BindingState, EffectClass, Inverse},
+            ownership::IncusKind,
+        };
+        if self.store.binding_unsaved(&entry.id) {
+            return Err(KernelError::Journal("the previous binding is journalled but its service record is not saved; restore state-directory writes and restart Arca, or complete a successful state save, before another re-bind".into()));
+        }
+        let journal = self.reconciler.journal();
+        let refuse =
+            || KernelError::Journal("the service has no current, converged binding".into());
+        if journal.poisoned().is_some()
+            || !journal.unresolved().is_empty()
+            || self
+                .retained
+                .entries()
+                .map_err(retained_failure)?
+                .contains_key(&entry.id)
+            || !self.reconciler.converged().contains(entry)
+        {
+            return Err(refuse());
+        }
+        let creates: Vec<_> = journal
+            .live(&entry.id)
+            .into_iter()
+            .filter(|record| record.class == EffectClass::B)
+            .filter_map(|record| match record.inverse {
+                Some(Inverse::IncusDelete { object }) => Some(object),
+                _ => None,
+            })
+            .collect();
+        let instances: Vec<_> = creates
+            .iter()
+            .filter(|object| object.kind == IncusKind::Instance)
+            .collect();
+        let [instance] = instances.as_slice() else {
+            return Err(refuse());
+        };
+        if instance.name != cfg.instance
+            || instance.project != cfg.project
+            || instance.uuid.as_ref().is_none_or(String::is_empty)
+            || cfg.pool.is_empty()
+        {
+            return Err(refuse());
+        }
+        let expected = cfg.data.as_ref().map(|_| cfg.data_locator().object());
+        let volumes: Vec<_> = creates
+            .iter()
+            .filter(|object| object.kind == IncusKind::Volume)
+            .collect();
+        if volumes != expected.iter().collect::<Vec<_>>() {
+            return Err(refuse());
+        }
+        Ok(BindingState {
+            instance: (*instance).clone(),
+            root_pool: cfg.pool.clone(),
+            data_volume: expected,
+        })
+    }
+
+    pub(crate) fn commit_binding(
+        &mut self,
+        event: arca_kernel::journal::BindingEvent,
+        now_ms: u64,
+    ) -> Result<(), BindingCommitFailure> {
+        let entry_id = event.entry.clone();
+        if self.reconciler.bind(event.clone()).is_err() {
+            return Err(if self.reconciler.journal().poisoned().is_none() {
+                BindingCommitFailure::NotAppended
+            } else {
+                BindingCommitFailure::Unconfirmed
+            });
+        }
+        (|| -> Result<(), KernelError> {
+            let persisted = self.store.recover_bindings(&[event], now_ms);
+            // Even a failed cache write leaves the in-memory storage on the durable
+            // binding. Ordinary actions cannot fall back to the backup's pool.
+            let signed =
+                self.store.current().cloned().ok_or_else(|| {
+                    KernelError::Journal("bound service document disappeared".into())
+                })?;
+            let entry = signed
+                .document
+                .entries
+                .iter()
+                .find(|entry| entry.id == entry_id)
+                .ok_or_else(|| KernelError::Journal("bound service record disappeared".into()))?;
+            self.reconciler.resume_binding(&signed, entry, now_ms)?;
+            self.applied_seq.publish(Some(signed.document.seq));
+            persisted
+        })()
+        .map_err(|_| BindingCommitFailure::Unconfirmed)
     }
 
     pub fn retained_entries(
@@ -292,6 +463,31 @@ impl Kernel {
     /// The delete plans waiting for an owner's approval, in the order the reconciler holds them.
     pub fn pending_plans(&self) -> Vec<DeletePlan> {
         self.reconciler.pending_plans()
+    }
+
+    /// Shares `until` with the MCP authorization server: while it is ahead of the clock, the owner's signed-in session is
+    /// connected, and the waiting proposals stay open ([`Kernel::hold_proposals`]).
+    pub fn set_owner_session(&mut self, until: Arc<std::sync::atomic::AtomicU64>) {
+        self.owner_session = until;
+    }
+
+    /// Whether the owner's signed-in session is connected at `now_ms`.
+    pub fn owner_session_live(&self, now_ms: u64) -> bool {
+        now_ms < self.owner_session.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// While the owner's signed-in session is connected, moves the expiry of every waiting proposal it may approve forward so it stays open
+    /// for that session to be asked. With none connected, nothing moves and a proposal lapses after its fifteen minutes.
+    pub fn hold_proposals(&mut self, now_ms: u64) {
+        if self.owner_session_live(now_ms) {
+            self.action_proposals.hold(now_ms);
+        }
+    }
+
+    /// Writes each waiting import's `Ceph` row again from the node's import config: see
+    /// [`ActionProposalStore::reword_imports`].
+    pub fn reword_import_cards(&mut self, row_of: impl Fn(&Value, Option<&str>) -> Option<String>) {
+        self.action_proposals.reword_imports(row_of);
     }
 
     /// The action proposals still on disk. Callers leave out the lapsed ones.
@@ -324,10 +520,50 @@ impl Kernel {
             .propose_using(action, args, now_ms, gpu_product, uses)
     }
 
+    /// The same, with the card's `Version` row ([`ActionProposalStore::propose_labelled`]).
+    pub fn propose_action_labelled(
+        &mut self,
+        action: ActionKind,
+        args: Value,
+        now_ms: u64,
+        gpu_product: Option<&str>,
+        uses: Option<String>,
+        version: Option<crate::action_proposal::ActionDetail>,
+    ) -> Result<ActionProposal, ProposeError> {
+        self.action_proposals
+            .propose_labelled(action, args, now_ms, gpu_product, uses, version)
+    }
+
     /// Declines one waiting action proposal, whatever its age. Returns whether one waited under `id`.
     pub fn decline_action(&mut self, id: &str) -> Result<bool, KernelError> {
         self.action_proposals
             .decline(id)
+            .map(|proposal| proposal.is_some())
+            .map_err(|error| KernelError::Io {
+                path: ACTION_PROPOSALS_FILE.to_string(),
+                why: error.to_string(),
+            })
+    }
+
+    /// Declines the waiting action proposal `id` made at `created_ms` because the owner's signed-in session said no;
+    /// `by` (the session and its passkey) is journalled. Only a plan that session may approve
+    /// ([`ActionProposal::for_session`]) is declined here: one that erases keeps its card. Answers whether one was.
+    pub fn decline_action_in_session(
+        &mut self,
+        id: &str,
+        by: &str,
+        created_ms: u64,
+    ) -> Result<bool, KernelError> {
+        if !self.action_proposals.waiting().iter().any(|proposal| {
+            proposal.id == id && proposal.created_ms == created_ms && proposal.for_session()
+        }) {
+            return Ok(false);
+        }
+        self.action_proposals
+            .decline_noting(
+                id,
+                &format!("declined in the owner's signed-in session {by}"),
+            )
             .map(|proposal| proposal.is_some())
             .map_err(|error| KernelError::Io {
                 path: ACTION_PROPOSALS_FILE.to_string(),
@@ -346,7 +582,8 @@ impl Kernel {
         self.approve_action_proved(id, Some(approval), None, now_ms)
     }
 
-    /// Approves the action proposal `id` in the terminal of the admin token `token`, with no passkey proof: the same checks
+    /// Approves the action proposal `id` in the terminal of the admin token `token`, or of the owner's signed-in session
+    /// (`token` begins `oauth:` and names the passkey that last confirmed it), with no passkey proof here: the same checks
     /// as [`Kernel::approve_action`] but the owner verifier's, and the journal says who approved it and where. That is a
     /// client's answer, never the owner's passkey, and the journal never says "by the owner".
     ///
@@ -370,6 +607,7 @@ impl Kernel {
         terminal: Option<(&str, u64)>,
         now_ms: u64,
     ) -> Result<ApprovedAction, ActionApprovalError> {
+        self.hold_proposals(now_ms);
         let proposal = self
             .action_proposals
             .get(id)
@@ -424,8 +662,13 @@ impl Kernel {
                 .check(statement_action, id, &payload, approval, now_ms)
                 .map_err(ActionApprovalError::Approval)?;
         }
-        let by =
-            terminal.map(|(token, _)| format!("approved in the terminal by admin token {token}"));
+        let by = terminal.map(|(token, _)| {
+            if token.starts_with(arca_mcp::ISSUED_PREFIX) {
+                format!("approved in the owner's signed-in session {token}")
+            } else {
+                format!("approved in the terminal by admin token {token}")
+            }
+        });
         self.action_proposals
             .approve_noting(id, by.as_deref())
             .map_err(|error| {
@@ -802,9 +1045,32 @@ impl Kernel {
     /// reconciled, and the converged and retained sets are persisted after.
     pub fn propose(
         &mut self,
-        changes: Vec<EntryChange>,
+        mut changes: Vec<EntryChange>,
         now_ms: u64,
     ) -> Result<Vec<Outcome>, KernelError> {
+        // Migrate only the service record this normal write already changes. Reads and unrelated writes do nothing.
+        for change in &mut changes {
+            if let EntryChange::Put(entry) = change
+                && entry.plugin.0 == "arca.service"
+                && let Ok(config) =
+                    serde_json::from_value::<crate::service::ServiceConfig>(entry.config.clone())
+                && config.function.is_none()
+                && config.id.is_none()
+            {
+                let previous = self
+                    .entries()
+                    .iter()
+                    .find(|held| held.id == entry.id)
+                    .and_then(|held| {
+                        serde_json::from_value::<crate::service::ServiceConfig>(held.config.clone())
+                            .ok()
+                    });
+                entry.config["id"] =
+                    json!(self.service_id(&entry.id, previous.as_ref().unwrap_or(&config)));
+                entry.digest =
+                    Digest::of(arca_kernel::canon::canonical_json(&entry.config)?.as_bytes());
+            }
+        }
         let signed = self.store.propose(changes, now_ms)?;
         self.applied_seq.publish(Some(signed.document.seq));
         // A tenant the document adds is in the family before its entry applies; one it removes stays until its removal
@@ -832,6 +1098,14 @@ impl Kernel {
         }
         self.save()?;
         Ok(Some(objects))
+    }
+
+    /// Makes again each waiting delete plan older than fifteen minutes whose entry is still being removed, so the owner can be
+    /// asked again without a restart or an unrelated change (see [`Reconciler::renew_lapsed`]). It is called under the
+    /// kernel's own lock, as [`Kernel::decline`] and [`Kernel::approve`] are. Nothing is written to Incus, the journal or the
+    /// desired state, and the pending plans are in memory only, so nothing is saved.
+    pub fn renew_lapsed(&mut self, now_ms: u64) -> Renewal {
+        self.reconciler.renew_lapsed(now_ms)
     }
 
     /// Checks an owner approval for a service action without a delete plan and spends it.
@@ -870,6 +1144,56 @@ impl Kernel {
     /// Whether an approval's nonce is spent.
     pub fn approval_nonce_spent(&self, nonce: &str) -> bool {
         self.verifier.nonce_spent(nonce)
+    }
+
+    /// Capture the rollback scope before a capped create writes anything to Incus. The caller holds the write gate
+    /// through the create and its settlement; this token is never stored, cloned or exposed through a tool.
+    pub(crate) fn prepare_capped_service_create(
+        &self,
+        config: &crate::service::ServiceConfig,
+    ) -> Option<CappedServiceCreate> {
+        let entry = EntryId(config.entry_id());
+        if config.adopted
+            || config.function.is_some()
+            || !config.start
+            || !config
+                .limits
+                .as_ref()
+                .is_some_and(crate::service::Limits::has_io_limits)
+            || self.entries().iter().any(|found| found.id == entry)
+            || !self.reconciler.journal().live(&entry).is_empty()
+        {
+            return None;
+        }
+        Some(CappedServiceCreate {
+            entry,
+            config: json!(config),
+        })
+    }
+
+    /// Undo only the fresh service whose initial start just failed. Its create authorizes this compensation, not an
+    /// ordinary deletion: the token proves the entry had no prior objects, and its exact record must still match.
+    /// Retirement still uses the journal's plan, UUID, drift and unresolved-effect checks.
+    pub(crate) fn rollback_capped_service_create(
+        &mut self,
+        attempt: CappedServiceCreate,
+        now_ms: u64,
+    ) -> Result<ServiceRemoval, ServiceRemovalError> {
+        if !self.entries().iter().any(|entry| {
+            entry.id == attempt.entry
+                && entry.plugin.0 == "arca.service"
+                && entry.config == attempt.config
+        }) {
+            return Err(ServiceRemovalError::Proposal(KernelError::Journal(
+                "the fresh service record changed before rollback".into(),
+            )));
+        }
+        self.remove_service_spent(
+            SpentServiceRemoval {
+                entry: attempt.entry,
+            },
+            now_ms,
+        )
     }
 
     /// Spends one service-action approval, removes its entry and runs its pending plan under the caller's one kernel lock.
@@ -1035,7 +1359,7 @@ impl Kernel {
         })
     }
 
-    /// Runs a delete plan whose owner approval was checked and spent by the caller.
+    /// Runs a delete plan authorized by a spent owner approval or a guarded fresh-create rollback.
     pub fn run_plan_authorized(
         &mut self,
         plan: &Digest,

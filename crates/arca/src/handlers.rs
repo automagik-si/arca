@@ -21,12 +21,12 @@ use arca_incus::{IncusRead, UnixIncus};
 use arca_kernel::canon::{Digest, params_digest};
 use arca_kernel::desired::EntryId;
 use arca_kernel::journal::DeletePlan;
-use arca_kernel::journal::read_journal;
+use arca_kernel::journal::{JournalRecord, read_journal_records};
 use arca_kernel::ownership::ObjectRef;
 use arca_kernel::plugin::EffectRefusal;
 use arca_mcp::{CallError, Caller, GetHandler, GetReply, TokenStore, ToolHandler};
 use arca_metrics::{
-    DEFAULT_MINUTES, HostModeChoice, HostSample, MODE_PROBE_TIMEOUT, ModeRetry, Sampler,
+    DEFAULT_MINUTES, HostModeChoice, HostSample, MODE_PROBE_TIMEOUT, ModeRetry, OsUpdate, Sampler,
     SamplerConfig, choose_host_mode, mean,
 };
 use arca_providers::ReadOnlyIncusProvider;
@@ -318,6 +318,25 @@ impl Published {
     }
 }
 
+/// The update state the sampler's newest incus-osd read gave, swapped in by each tick as [`Published`] swaps its samples, so
+/// `os_update` answers from the ~5 min reading and never sends a GET of its own. `None` before the first read.
+#[derive(Clone, Default)]
+pub struct OsUpdatePublished(Arc<RwLock<Option<Arc<OsUpdate>>>>);
+
+impl OsUpdatePublished {
+    pub fn publish(&self, state: OsUpdate) {
+        let next = Some(Arc::new(state));
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = next;
+    }
+
+    pub fn current(&self) -> Option<Arc<OsUpdate>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// The alert snapshot the sampler's tick last published, swapped in as [`Published`] swaps its samples. Before the first
 /// tick it is empty.
 #[derive(Clone, Default)]
@@ -344,6 +363,9 @@ pub struct Ticker<S: TickStore> {
     checks: Option<CheckTargets>,
     watch: Option<Arc<WatchHandler>>,
     host_network: Option<std::path::PathBuf>,
+    os_update: Option<OsUpdatePublished>,
+    runners: Option<arca_runners::SignInBoard>,
+    kernel_update: Option<std::path::PathBuf>,
 }
 
 impl<S: TickStore> Ticker<S> {
@@ -361,7 +383,29 @@ impl<S: TickStore> Ticker<S> {
             checks: None,
             watch: None,
             host_network: None,
+            os_update: None,
+            runners: None,
+            kernel_update: None,
         }
+    }
+
+    /// The same ticker, which reads the kernel updater's last result in the state directory `dir` on each tick for the
+    /// `kernel-update-failed` rule.
+    pub fn with_kernel_update(mut self, dir: std::path::PathBuf) -> Self {
+        self.kernel_update = Some(dir);
+        self
+    }
+
+    /// The same ticker, which publishes the sampler's newest update state to `cell` on each tick, for `os_update`.
+    pub fn with_os_update(mut self, cell: OsUpdatePublished) -> Self {
+        self.os_update = Some(cell);
+        self
+    }
+
+    /// The same ticker, which reads the runner pools' sign-in board on each tick for the `runner-signin` rule.
+    pub fn with_runners(mut self, board: arca_runners::SignInBoard) -> Self {
+        self.runners = Some(board);
+        self
     }
 
     /// The same ticker, which reads the root part's status file at `path` on each tick and fills `Inputs.host_network` with
@@ -391,6 +435,9 @@ impl<S: TickStore> Ticker<S> {
         self.sampler.sample(now_ms);
         self.published
             .publish(self.sampler.history(HISTORY_MINUTES));
+        if let (Some(cell), Some(state)) = (&self.os_update, self.sampler.os_update()) {
+            cell.publish(state.clone());
+        }
         let mut inputs = inputs::from_sampler(&self.sampler);
         let swept = self.watch.as_ref().and_then(|handler| handler.newest());
         if let Some(targets) = &self.checks {
@@ -405,6 +452,11 @@ impl<S: TickStore> Ticker<S> {
         }
         if let Some(path) = &self.host_network {
             inputs.host_network = crate::host_network::alert_input(path);
+        }
+        // A node without pools has a known, empty list: the rule is never unknown there.
+        inputs.runner_signin = Some(crate::runners::alert_input(self.runners.as_ref(), now_ms));
+        if let Some(dir) = &self.kernel_update {
+            inputs.kernel_update = Some(crate::self_update::alert_input(dir, now_ms));
         }
         let points = export::points(&self.sampler, &inputs);
         let mut snapshot = self.engine.tick(&inputs, points, now_ms);
@@ -452,6 +504,8 @@ pub fn run_row<R: IncusRead>(sampler: &Sampler<R>, now: u64) -> Value {
 
 /// `arca_status`: the node, whether Incus answers now, and how long the server has run.
 pub struct StatusHandler {
+    /// The kernel updater's settings and the state directory its last result is in, for `update`.
+    pub update: Option<(crate::config::UpdateConfig, PathBuf)>,
     pub node: String,
     pub mode: &'static str,
     pub applied_seq: AppliedSeq,
@@ -814,6 +868,9 @@ impl ToolHandler for StatusHandler {
         if let Some(page) = &self.page {
             status["approvalPage"] = page.json();
         }
+        if let Some((update, dir)) = &self.update {
+            status["update"] = crate::self_update::status_json(update, dir);
+        }
         Ok(status)
     }
 }
@@ -838,6 +895,24 @@ impl ToolHandler for MetricsHandler {
             minutes,
             now_ms(),
         ))
+    }
+}
+
+/// `os_update`: the node's OS update state, from the sampler's newest incus-osd read (every ~5 min). `node_metrics` is the host
+/// metrics domain, and its incus-osd reading is not part of the serialized sample; the update state changes on a slower cadence
+/// and has its own contract here. A node that is not Arca OS, a failed read, and the time before the first read are all
+/// `known: false`, never an error: the verb refuses nothing.
+pub struct OsUpdateHandler {
+    pub published: OsUpdatePublished,
+}
+
+impl ToolHandler for OsUpdateHandler {
+    fn call(&self, _args: Value, _caller: &Caller) -> Result<Value, CallError> {
+        let state = match self.published.current() {
+            Some(state) => serde_json::to_value(&*state),
+            None => serde_json::to_value(OsUpdate::unknown(now_ms())),
+        };
+        state.map_err(|_| CallError::Internal("the update state could not be written".to_string()))
     }
 }
 
@@ -952,7 +1027,7 @@ impl GetHandler for AlertsExport {
 }
 
 /// The `after` of a query string: the value of its first `after=` pair, or 0 when there is none.
-fn after_of(query: Option<&str>) -> Result<u64, CallError> {
+pub(crate) fn after_of(query: Option<&str>) -> Result<u64, CallError> {
     let value = query
         .unwrap_or("")
         .split('&')
@@ -1151,13 +1226,31 @@ impl ToolHandler for JournalListHandler {
             .and_then(Value::as_u64)
             .unwrap_or(100)
             .min(500);
-        let (records, _) = read_journal(&self.state_dir.join(JOURNAL_FILE))
+        let (records, _) = read_journal_records(&self.state_dir.join(JOURNAL_FILE))
             .map_err(|_| CallError::Internal("the journal could not be read".to_string()))?;
         // The journal's own view is the newest record for each effect id. Each state change appends a full copy, so a
         // listing that returned every line would repeat an effect and could skip a later state when paging by id.
         let mut latest = BTreeMap::new();
+        let mut bindings = std::collections::VecDeque::new();
+        let mut after_effect = None;
+        let mut truncated = false;
         for record in records {
-            latest.insert(record.id, record);
+            match record {
+                JournalRecord::Effect(record) => {
+                    after_effect = Some(record.id);
+                    latest.insert(record.id, record);
+                }
+                JournalRecord::Binding { kind, binding } => {
+                    bindings.push_back(json!({
+                        "kind": kind, "entry": binding.entry, "from": binding.from,
+                        "to": binding.to, "at_ms": binding.at_ms, "afterEffect": after_effect,
+                    }));
+                    if bindings.len() > arca_api::verbs::JOURNAL_BINDINGS_MAX {
+                        bindings.pop_front();
+                        truncated = true;
+                    }
+                }
+            }
         }
         let records: Vec<Value> = latest
             .into_values()
@@ -1184,22 +1277,37 @@ impl ToolHandler for JournalListHandler {
                 value
             })
             .collect();
-        Ok(json!({ "records": records }))
+        let mut answer = json!({ "records": records });
+        if !bindings.is_empty() {
+            answer["bindings"] = json!(bindings);
+        }
+        if truncated {
+            answer["bindingsTruncated"] = json!(true);
+        }
+        Ok(answer)
     }
 }
 
-/// `token_list`: the id, scope and optional tool list of each live token. No secret and no digest.
+/// `token_list`: the id, scope and optional tool list of each live token. No secret and no digest. The stored tokens come
+/// first, by id, then the ones the node holds in memory only, each with `stored: false`; the console's says `console: true`.
 pub struct TokenListHandler {
     pub tokens: TokenStore,
 }
 
 impl ToolHandler for TokenListHandler {
     fn call(&self, _args: Value, _caller: &Caller) -> Result<Value, CallError> {
+        let held = self
+            .tokens
+            .held_ids()
+            .into_iter()
+            .map(|token| (token, false));
         let tokens: Vec<Value> = self
             .tokens
             .ids()
             .into_iter()
-            .map(|(id, scope, tools)| {
+            .map(|token| (token, true))
+            .chain(held)
+            .map(|((id, scope, tools), stored)| {
                 // An admin token lists as the operator it is above, and says so: the scope enum is a released result.
                 let shown = scope.min(Scope::Operator);
                 let mut token = json!({ "id": id, "scope": shown.as_str() });
@@ -1208,6 +1316,12 @@ impl ToolHandler for TokenListHandler {
                 }
                 if let Some(tools) = tools {
                     token["tools"] = json!(tools);
+                }
+                if !stored {
+                    token["stored"] = json!(false);
+                    if id == crate::console::CONSOLE_TOKEN_ID {
+                        token["console"] = json!(true);
+                    }
                 }
                 token
             })
@@ -1289,6 +1403,32 @@ pub fn plan_handlers_served(
     actions: ActionSlot,
     node: Option<Arc<NodeConfig>>,
 ) -> Vec<(&'static str, Arc<dyn ToolHandler>)> {
+    plan_handlers_versioned(
+        kernel,
+        clock,
+        postgres_image,
+        gpu,
+        storage,
+        lifecycle,
+        actions,
+        node,
+        Arc::new(crate::image_version::VersionLookup::ghcr()),
+    )
+}
+
+/// The plan handlers of [`plan_handlers_served`], whose proposals look image versions up through `versions`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_handlers_versioned(
+    kernel: Arc<Mutex<Kernel>>,
+    clock: Clock,
+    postgres_image: Option<String>,
+    gpu: Option<Arc<dyn GpuBackend>>,
+    storage: Option<Arc<crate::storage::Storage>>,
+    lifecycle: Option<Arc<crate::lifecycle::InstanceLifecycle>>,
+    actions: ActionSlot,
+    node: Option<Arc<NodeConfig>>,
+    versions: Arc<crate::image_version::VersionLookup>,
+) -> Vec<(&'static str, Arc<dyn ToolHandler>)> {
     let rate = Arc::new(ProposalRateLimiter::default());
     let instance_handlers =
         crate::lifecycle::handlers(Arc::clone(&kernel), Arc::clone(&clock), lifecycle.clone());
@@ -1303,6 +1443,14 @@ pub fn plan_handlers_served(
     let storage_add = storage_handler(ActionKind::StorageAdd);
     let snapshot_create = storage_handler(ActionKind::SnapshotCreate);
     let snapshot_delete = storage_handler(ActionKind::SnapshotDelete);
+    let import_handlers = crate::vm_import::handlers(
+        Arc::clone(&kernel),
+        node.as_deref()
+            .and_then(crate::vm_import::ImportBackend::from_node)
+            .map(Arc::new),
+    );
+    // Making the handlers never takes the kernel lock: `serve` writes a waiting import's card again from this config
+    // once the kernel opens, before it is shared ([`crate::vm_import::reword_waiting_imports`]).
     let host_network_socket = node.as_ref().map_or_else(
         || std::path::PathBuf::from(arca_hostnet::SOCKET_FILE),
         |node| node.host_network.socket.clone(),
@@ -1333,6 +1481,7 @@ pub fn plan_handlers_served(
                 storage: storage.clone(),
                 node,
                 lifecycle,
+                versions,
             }) as Arc<dyn ToolHandler>,
         ),
         ("storage_add", storage_add),
@@ -1361,6 +1510,13 @@ pub fn plan_handlers_served(
             }) as Arc<dyn ToolHandler>,
         ),
         (
+            "plan_renew",
+            Arc::new(PlanRenew {
+                kernel: Arc::clone(&kernel),
+                clock: Arc::clone(&clock),
+            }) as Arc<dyn ToolHandler>,
+        ),
+        (
             "approval_submit",
             Arc::new(ApprovalSubmit {
                 kernel: Arc::clone(&kernel),
@@ -1382,6 +1538,7 @@ pub fn plan_handlers_served(
     ]
     .into_iter()
     .chain(instance_handlers)
+    .chain(import_handlers)
     .collect()
 }
 
@@ -1470,12 +1627,12 @@ pub(crate) fn list_plans(
         .iter()
         .filter(|proposal| !proposal.expired(now))
     {
-        plans.push(action_json(
-            kernel.host(),
-            proposal,
-            now,
-            action_statements,
-        )?);
+        let mut plan = action_json(kernel.host(), proposal, now, action_statements)?;
+        // The card says it stays open while the owner's signed-in session is connected, instead of lapsing.
+        if proposal.held(now) && kernel.owner_session_live(now) {
+            plan["heldForSession"] = json!(true);
+        }
+        plans.push(plan);
     }
     Ok(json!({ "plans": plans }))
 }
@@ -1504,7 +1661,7 @@ fn action_json(
         "action": proposal.action,
         "summary": proposal.summary,
         "details": proposal.details,
-        "args": proposal.args,
+        "args": crate::vm_import::shown_args(&proposal.action, &proposal.args),
         "argsDigest": proposal.args_digest,
         "createdAt": proposal.created_ms,
         "expiresAt": proposal.expires_at,
@@ -1535,6 +1692,8 @@ struct ActionPropose {
     storage: Option<Arc<crate::storage::Storage>>,
     node: Option<Arc<NodeConfig>>,
     lifecycle: Option<Arc<crate::lifecycle::InstanceLifecycle>>,
+    /// The version lookup the cards of a create or an update at a digest share ([`crate::image_version`]).
+    versions: Arc<crate::image_version::VersionLookup>,
 }
 
 impl ActionPropose {
@@ -1660,6 +1819,10 @@ impl ToolHandler for ActionPropose {
             enrich_gpu(gpu.as_ref(), &payload)?
         } else if let Some(storage) = storage {
             crate::storage::enrich(storage, action, &payload, now)?
+        } else if action == ActionKind::ServiceRebind {
+            let node = self.node.as_deref().ok_or_else(import_not_approved)?;
+            let kernel = lock(&self.kernel)?;
+            crate::service_rebind::enrich(node, &kernel, &payload)?
         } else if let (ActionKind::ServiceCreate, Some(node)) = (action, &self.node) {
             // The arguments are held to the verb's schema first, so a proposal with a bad name is told about the
             // name and not about what the node holds. What the node fills in below is checked again after it.
@@ -1675,6 +1838,37 @@ impl ToolHandler for ActionPropose {
                 &mut card_uses,
                 now,
             )?
+        } else if let (ActionKind::ReachConnect, Some(node)) = (action, &self.node) {
+            action.prepare(&payload, None).map_err(CallError::Invalid)?;
+            let kernel = lock(&self.kernel)?;
+            let entries = kernel.entries().to_vec();
+            let name = service_reach::connect_name(&payload, kernel.host())?;
+            drop(kernel);
+            if let Some(refusal) =
+                service_external::recorded_refusal(node, "service_create", &json!({"name":name}))
+            {
+                return Err(refusal);
+            }
+            service_reach::edge_name(&entries)?;
+            let mut create = json!({"name":name, "template":"tailscale", "start":false});
+            for key in ["image", "templateDigest"] {
+                if let Some(value) = payload.get(key) {
+                    create[key] = value.clone();
+                }
+            }
+            let bound = enrich_service_create(
+                node,
+                &entries,
+                &create,
+                &mut card_fact,
+                &mut card_uses,
+                now,
+            )?;
+            let mut payload = payload.clone();
+            payload["name"] = json!(name);
+            payload["image"] = bound["image"].clone();
+            payload["templateDigest"] = bound["templateDigest"].clone();
+            payload
         } else if let (ActionKind::PostgresCreate, Some(node)) = (action, &self.node) {
             let entries = lock(&self.kernel)?.entries().to_vec();
             enrich_postgres_create(node, &entries, &payload, &mut card_fact, &mut card_uses)?
@@ -1689,6 +1883,10 @@ impl ToolHandler for ActionPropose {
                 "args/template: the kernel names the template and the image it pins when the proposal is made; a caller names neither"
                     .to_string(),
             ));
+        } else if action == ActionKind::TenantImageImport {
+            let node = self.node.as_deref().ok_or_else(tenants::no_tenants)?;
+            let entries = lock(&self.kernel)?.entries().to_vec();
+            tenant_images::enrich(node, &entries, &payload)?
         } else if let (ActionKind::TenantCreate | ActionKind::TenantRemove, Some(node)) =
             (action, &self.node)
         {
@@ -1716,16 +1914,54 @@ impl ToolHandler for ActionPropose {
                 return Err(refusal);
             }
             payload
-        } else if let (ActionKind::ServiceUpdate, Some(node)) = (action, &self.node) {
+        } else if action == ActionKind::ServiceUpdate {
             // An update that would erase what the service keeps inside its container is refused now, so the owner is
-            // never asked to approve it.
-            let entries = lock(&self.kernel)?.entries().to_vec();
-            service_update::check_proposal(node, &entries, &payload)?
+            // never asked to approve it. With withTemplate, the template's difference is worked out now and recorded,
+            // so the card shows it and the approval binds it; what a caller sent there is never kept.
+            match &self.node {
+                Some(node) => {
+                    let entries = lock(&self.kernel)?.entries().to_vec();
+                    service_update::check_proposal(node, &entries, &payload)?
+                }
+                None if payload.get("settings").is_some() => {
+                    return Err(service_refused(
+                        "the node must read the VM settings for the owner's card",
+                    ));
+                }
+                None => {
+                    let mut payload = payload;
+                    if let Some(object) = payload.as_object_mut() {
+                        object.remove("changes");
+                    }
+                    payload
+                }
+            }
+        } else if action == ActionKind::ServiceReconfigure {
+            // The difference the run would apply is worked out now and recorded, so the card shows it and the
+            // approval binds it. What a caller sent there is never kept.
+            match &self.node {
+                Some(node) => {
+                    let entries = lock(&self.kernel)?.entries().to_vec();
+                    service_reconfigure::check_proposal(node, &entries, &payload)?
+                }
+                None => {
+                    let mut payload = payload;
+                    if let Some(object) = payload.as_object_mut() {
+                        object.remove("changes");
+                    }
+                    payload
+                }
+            }
         } else if let (ActionKind::FunctionCreate, Some(node)) = (action, &self.node) {
             // The proposal names every default and every private destination, so the card shows them and the
             // approval binds them. A create the node would refuse is refused now.
             let entries = lock(&self.kernel)?.entries().to_vec();
             function_handlers::enrich_function_create(node, &entries, &payload)?
+        } else if let (ActionKind::InstanceImport, Some(node)) = (action, &self.node) {
+            // A node that names no source pool, or a source whose disks are elsewhere, is refused now, so the owner is
+            // never asked to approve an import this node cannot run.
+            card_fact = Some(crate::vm_import::check_proposal(node, &payload)?);
+            payload
         } else if let (ActionKind::FunctionRemove, Some(_)) = (action, &self.node) {
             let entries = lock(&self.kernel)?.entries().to_vec();
             function_handlers::check_function_remove(&entries, &payload)?;
@@ -1788,6 +2024,8 @@ impl ToolHandler for ActionPropose {
             // only when it does, and otherwise why the database is created stopped. Both were read when the
             // proposal was given its template's fingerprint, from that one read of the template.
             ActionKind::ServiceCreate | ActionKind::PostgresCreate => card_fact.take(),
+            // The card of an import names the Ceph cluster its disks are read from and the one they are written to.
+            ActionKind::InstanceImport => card_fact.take(),
             // The card of a host restore says what the host has drifted from, read live from the root part now.
             ActionKind::HostNetworkRestore => Some(crate::host_network::proposal_fact(
                 &self.host_network_socket(),
@@ -1813,6 +2051,29 @@ impl ToolHandler for ActionPropose {
                 let entries = lock(&self.kernel)?.entries().to_vec();
                 tenants::tenant_held(&entries, &payload, now)
             }
+            // The card of a route names the edge that serves it and where a person reaches that edge, as it is now.
+            ActionKind::RouteAdd | ActionKind::RouteRemove => {
+                let entries = lock(&self.kernel)?.entries().to_vec();
+                Some(service_routes::edge_fact(&entries))
+            }
+            _ => None,
+        };
+        // The version the digest of a create or an update is, as its registry's tags name it, for the card's `Version`
+        // row: a label, read now and never again, with no lock held. It never refuses: a miss is "version unknown". A
+        // create is at the digest its image names: the one it asks for, or else its template's pin.
+        let version = match (action, &self.node, payload["digest"].as_str()) {
+            (ActionKind::ServiceCreate, Some(_), _) => payload["image"]
+                .as_str()
+                .and_then(|image| image.split_once('@'))
+                .filter(|(_, digest)| service_update::digest_ok(digest))
+                .and_then(|(image, digest)| self.versions.row(image, digest)),
+            (ActionKind::ServiceUpdate, Some(node), Some(digest)) => {
+                let image = {
+                    let entries = lock(&self.kernel)?.entries().to_vec();
+                    service_update::proposed_image(node, &entries, &payload)
+                };
+                image.and_then(|image| self.versions.row(&image, digest))
+            }
             _ => None,
         };
         let mut kernel = lock(&self.kernel)?;
@@ -1837,12 +2098,13 @@ impl ToolHandler for ActionPropose {
                 fields: retry_after(wait),
             });
         }
-        let proposal = match kernel.propose_action_using(
+        let proposal = match kernel.propose_action_labelled(
             action,
             payload,
             now,
             gpu_product.as_deref(),
             card_uses,
+            version,
         ) {
             Ok(proposal) => proposal,
             Err(error) => {
@@ -1872,7 +2134,7 @@ impl ToolHandler for ActionPropose {
             "action": proposal.action,
             "summary": proposal.summary,
             "details": proposal.details,
-            "args": proposal.args,
+            "args": crate::vm_import::shown_args(&proposal.action, &proposal.args),
             "argsDigest": proposal.args_digest,
             "createdAt": proposal.created_ms,
             "expiresAt": proposal.expires_at,
@@ -2160,6 +2422,46 @@ pub(crate) fn decline_plan(kernel: &mut Kernel, args: &Value) -> Result<Value, C
     }
 }
 
+/// `plan_renew`: makes again each waiting delete plan whose fifteen minutes ran out, so `plan_list` shows it again. It takes no
+/// argument, and it writes nothing to Incus, the journal or the desired state.
+struct PlanRenew {
+    kernel: Arc<Mutex<Kernel>>,
+    clock: Clock,
+}
+
+impl ToolHandler for PlanRenew {
+    fn call(&self, _args: Value, _caller: &Caller) -> Result<Value, CallError> {
+        let now = (self.clock)();
+        let mut kernel = lock(&self.kernel)?;
+        let renewal = kernel.renew_lapsed(now);
+        let renewed = renewal
+            .renewed
+            .iter()
+            .map(|plan| {
+                Ok(json!({
+                    "plan": plan.digest.to_hex(),
+                    "entry": plan.entry.0,
+                    "objects": objects_json(&plan.objects)?,
+                    "createdAt": plan.created_ms,
+                    "expiresAt": plan.created_ms.saturating_add(PLAN_TTL_MS),
+                }))
+            })
+            .collect::<Result<Vec<Value>, CallError>>()?;
+        let not_renewed: Vec<Value> = renewal
+            .not_renewed
+            .iter()
+            .map(|lapsed| {
+                json!({
+                    "plan": lapsed.plan.digest.to_hex(),
+                    "entry": lapsed.plan.entry.0,
+                    "why": lapsed.why,
+                })
+            })
+            .collect();
+        Ok(json!({ "renewed": renewed, "notRenewed": not_renewed }))
+    }
+}
+
 /// `approval_submit`: checks an owner's approval for one waiting delete plan and, when it holds, runs the plan's delete.
 /// An action proposal is approved by the owner on the approval page, which can also run its verb; this door refuses it.
 struct ApprovalSubmit {
@@ -2309,46 +2611,195 @@ fn run_approved(
     })
 }
 
-/// Approval from the terminal of the admin token (see `arca_mcp::elicit`): what is asked, and what an accept runs.
+/// Approval from the terminal (see `arca_mcp::elicit`): of the admin token, and of the owner's signed-in session, an app
+/// the owner connected with the `approvals` scope ([`crate::mcp_oauth`]). What is asked, and what an accept runs.
 pub struct TerminalApproval {
     pub kernel: Arc<Mutex<Kernel>>,
     pub clock: Clock,
     pub actions: ActionExecutor,
+    /// The MCP authorization server, which says whether a caller is the owner's signed-in session.
+    pub oauth: Option<Arc<crate::mcp_oauth::OAuth>>,
+}
+
+impl TerminalApproval {
+    /// Whether `caller` approves as the owner's signed-in session, and the words its approvals are journalled under.
+    fn session(&self, caller: &Caller) -> crate::mcp_oauth::Session {
+        match &self.oauth {
+            Some(oauth) if caller.is_issued() => oauth.session(caller),
+            _ => crate::mcp_oauth::Session::None,
+        }
+    }
+}
+
+/// Whether a listed or proposed action deletes or erases: such a plan keeps the owner's passkey card.
+fn erases(action: &Value, args: &Value) -> bool {
+    action
+        .as_str()
+        .and_then(ActionKind::from_name)
+        .is_none_or(|kind| kind.erases(args))
 }
 
 impl arca_mcp::TerminalApprover for TerminalApproval {
-    fn pending(&self, verb: &str, result: &Value) -> Option<arca_mcp::PendingPlan> {
+    fn may_ask(&self, caller: &Caller) -> arca_mcp::Asking {
+        if caller.scope == Scope::Admin && !caller.is_issued() {
+            return arca_mcp::Asking::Yes;
+        }
+        match self.session(caller) {
+            crate::mcp_oauth::Session::Ready { .. } => arca_mcp::Asking::Yes,
+            crate::mcp_oauth::Session::StepUp { url } => arca_mcp::Asking::StepUp { url },
+            crate::mcp_oauth::Session::None => arca_mcp::Asking::No,
+        }
+    }
+
+    fn pending(
+        &self,
+        verb: &str,
+        result: &Value,
+        caller: &Caller,
+    ) -> Option<arca_mcp::PendingPlan> {
         if verb != "action_propose" || result["kind"] != "action" {
+            return None;
+        }
+        // The owner's signed-in session is never asked about a plan that deletes or erases: it keeps its passkey card.
+        if caller.is_issued() && erases(&result["action"], &result["args"]) {
             return None;
         }
         let id = result["id"].as_str().filter(|id| id.starts_with("act-"))?;
         Some(arca_mcp::PendingPlan {
             id: id.to_string(),
-            message: terminal_question(result),
+            message: terminal_question(result, caller.is_issued()),
+            created_at: result["createdAt"].as_u64().unwrap_or_default(),
+        })
+    }
+
+    fn waiting(&self, verb: &str, result: &Value, caller: &Caller) -> Vec<arca_mcp::PendingPlan> {
+        if verb != OWNER_APPROVAL_PENDING {
+            return Vec::new();
+        }
+        result["plans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|plan| plan["askedHere"] == true && plan["kind"] == "action")
+            .filter_map(|plan| {
+                Some(arca_mcp::PendingPlan {
+                    id: plan["id"]
+                        .as_str()
+                        .filter(|id| id.starts_with("act-"))?
+                        .to_string(),
+                    message: terminal_question(plan, caller.is_issued()),
+                    created_at: plan["createdAt"].as_u64()?,
+                })
+            })
+            .collect()
+    }
+
+    fn waiting_now(&self, caller: &Caller) -> Vec<arca_mcp::PendingPlan> {
+        let now = (self.clock)();
+        let session = caller.is_issued();
+        let Ok(kernel) = self.kernel.lock() else {
+            return Vec::new();
+        };
+        kernel
+            .action_proposals()
+            .iter()
+            .filter(|proposal| !proposal.expired(now) && proposal.id.starts_with("act-"))
+            // The stream never carries a plan that deletes or erases, for any caller, the admin token included: such a
+            // plan keeps its passkey card. The admin token's own calls still ask it, as they always did.
+            .filter(|proposal| !erases(&json!(proposal.action), &proposal.args))
+            .map(|proposal| arca_mcp::PendingPlan {
+                id: proposal.id.clone(),
+                message: terminal_question(
+                    &json!({
+                        "summary": proposal.summary,
+                        "details": proposal.details,
+                        "expiresAt": proposal.expires_at,
+                    }),
+                    session,
+                ),
+                created_at: proposal.created_ms,
+            })
+            .collect()
+    }
+
+    fn approvable_on_stream(&self, plan: &str, created_at: u64) -> bool {
+        let now = (self.clock)();
+        let Ok(kernel) = self.kernel.lock() else {
+            return false;
+        };
+        kernel.action_proposals().iter().any(|proposal| {
+            proposal.id == plan
+                && proposal.created_ms == created_at
+                && !proposal.expired(now)
+                && !erases(&json!(proposal.action), &proposal.args)
         })
     }
 
     fn approve(&self, plan: &str, created_at: u64, caller: &Caller) -> Result<Value, CallError> {
-        // Only the admin token approves here, whoever else reaches this.
-        if caller.scope != Scope::Admin {
-            return Err(CallError::Forbidden {
-                verb: "action_propose".to_string(),
-            });
+        let forbidden = || CallError::Forbidden {
+            verb: "action_propose".to_string(),
+        };
+        // Only the admin token, or the owner's signed-in session whose passkey still counts, approves here, whoever else
+        // reaches this.
+        let by = if caller.scope == Scope::Admin && !caller.is_issued() {
+            caller.token_id.clone()
+        } else {
+            match self.session(caller) {
+                crate::mcp_oauth::Session::Ready { key } => {
+                    format!("{} (passkey {key})", caller.token_id)
+                }
+                _ => return Err(forbidden()),
+            }
+        };
+        if caller.is_issued() {
+            let kernel = self.kernel.lock().map_err(|_| internal())?;
+            let proposal = kernel
+                .action_proposals()
+                .iter()
+                .find(|proposal| proposal.id == plan)
+                .cloned();
+            drop(kernel);
+            if let Some(proposal) = proposal
+                && erases(&json!(proposal.action), &proposal.args)
+            {
+                return Err(CallError::Refused {
+                    code: "PasskeyOnly".to_string(),
+                    message: "this plan deletes or erases: it waits for the owner's passkey on the approval page".to_string(),
+                });
+            }
         }
         let now = (self.clock)();
         // The run is made under a caller of its own, so every journal it writes says terminal approval, never the owner's.
-        // No token id holds a colon, so no token is ever this caller.
+        // No stored token id holds a colon, so no stored token is ever this caller.
         let run_as = format!("{TERMINAL_CALLER}{}", caller.token_id);
         run_approved(&self.kernel, &self.actions, &run_as, |kernel| {
             kernel
-                .approve_action_in_terminal(plan, &caller.token_id, created_at, now)
+                .approve_action_in_terminal(plan, &by, created_at, now)
                 .map_err(action_approval_failure)
         })
+    }
+
+    fn decline(&self, plan: &str, created_at: u64, caller: &Caller) -> bool {
+        // Only the owner's signed-in session, whose passkey still counts, declines with a no; the admin token's no leaves
+        // the plan waiting, as it always did.
+        if !caller.is_issued() {
+            return false;
+        }
+        let crate::mcp_oauth::Session::Ready { key } = self.session(caller) else {
+            return false;
+        };
+        let by = format!("{} (passkey {key})", caller.token_id);
+        let Ok(mut kernel) = self.kernel.lock() else {
+            return false;
+        };
+        kernel
+            .decline_action_in_session(plan, &by, created_at)
+            .unwrap_or(false)
     }
 }
 
 /// The question the terminal is asked for a waiting proposal, in the card's words: what it does, where, and until when.
-fn terminal_question(proposal: &Value) -> String {
+fn terminal_question(proposal: &Value, session: bool) -> String {
     let mut text = format!(
         "Approve this plan? {}\n",
         proposal["summary"].as_str().unwrap_or("(no summary)")
@@ -2366,10 +2817,177 @@ fn terminal_question(proposal: &Value) -> String {
             seconds / 60 % 60
         ));
     }
-    text.push_str(
-        "Approving here is recorded as approved in the terminal by the admin token, not by the owner's passkey.",
-    );
+    text.push_str(if session {
+        "Approving here is recorded as approved in your signed-in session, which your passkey confirmed. No declines it."
+    } else {
+        "Approving here is recorded as approved in the terminal by the admin token, not by the owner's passkey."
+    });
     text
+}
+
+/// How many cards wait for the owner now: the rows `owner_approval_pending` lists (action plans that have not lapsed,
+/// delete plans within their time, and pending owner approval requests), counted. `None` when the requests cannot be
+/// read. The kernel updater waits while it is above zero.
+pub fn waiting_cards(
+    kernel: &Mutex<Kernel>,
+    requests: &crate::approval_requests::ApprovalRequests,
+    now: u64,
+) -> Option<usize> {
+    let kernel = kernel.lock().ok()?;
+    let actions = kernel
+        .action_proposals()
+        .iter()
+        .filter(|proposal| !proposal.expired(now))
+        .count();
+    let plans = kernel
+        .pending_plans()
+        .iter()
+        .filter(|plan| now.saturating_sub(plan.created_ms) <= PLAN_TTL_MS)
+        .count();
+    let requests = requests
+        .list(&kernel, now)
+        .ok()?
+        .iter()
+        .filter(|request| request["state"] == "pending")
+        .count();
+    Some(actions + plans + requests)
+}
+
+/// The verb that lists everything waiting for the owner and asks the owner's signed-in session about each plan.
+pub const OWNER_APPROVAL_PENDING: &str = "owner_approval_pending";
+
+/// `owner_approval_pending`: every action plan, delete plan and owner approval request that waits for the owner,
+/// whoever made it, with whether this caller's session is asked about it. The asking itself is the door's
+/// ([`arca_mcp::TerminalApprover::waiting`]).
+pub struct OwnerApprovalPending {
+    pub kernel: Arc<Mutex<Kernel>>,
+    pub clock: Clock,
+    pub requests: Arc<crate::approval_requests::ApprovalRequests>,
+    pub oauth: Option<Arc<crate::mcp_oauth::OAuth>>,
+    /// The approval page, where every card waits.
+    pub page: Option<String>,
+}
+
+/// The most rows `owner_approval_pending` answers with.
+const PENDING_MAX: usize = 100;
+
+impl ToolHandler for OwnerApprovalPending {
+    fn call(&self, _args: Value, caller: &Caller) -> Result<Value, CallError> {
+        let now = (self.clock)();
+        let (session, step_up) = match (&self.oauth, caller.is_issued()) {
+            (Some(oauth), true) => match oauth.session(caller) {
+                crate::mcp_oauth::Session::Ready { .. } => ("asks", None),
+                crate::mcp_oauth::Session::StepUp { url } => ("step-up", Some(url)),
+                crate::mcp_oauth::Session::None => ("none", None),
+            },
+            _ if caller.scope == Scope::Admin => ("asks", None),
+            _ => ("none", None),
+        };
+        let asks = session != "none";
+        let mut plans = Vec::new();
+        let mut kernel = self.kernel.lock().map_err(|_| internal())?;
+        kernel.hold_proposals(now);
+        let held = kernel.owner_session_live(now);
+        for proposal in kernel
+            .action_proposals()
+            .iter()
+            .filter(|proposal| !proposal.expired(now))
+        {
+            let passkey_only =
+                caller.is_issued() && erases(&json!(proposal.action), &proposal.args);
+            let mut row = json!({
+                "id": proposal.id,
+                "kind": "action",
+                "action": proposal.action,
+                "summary": proposal.summary,
+                "details": proposal.details,
+                "createdAt": proposal.created_ms,
+                "expiresAt": proposal.expires_at,
+                "askedHere": asks && !passkey_only,
+                "heldForSession": held && proposal.held(now),
+            });
+            if passkey_only {
+                row["why"] = json!(
+                    "it deletes or erases: it waits for the owner's passkey on the approval page"
+                );
+            } else if !asks {
+                row["why"] = json!(
+                    "this session is not the owner's signed-in session: approve it on the approval page"
+                );
+            }
+            plans.push(row);
+        }
+        for plan in kernel
+            .pending_plans()
+            .iter()
+            .filter(|plan| now.saturating_sub(plan.created_ms) <= PLAN_TTL_MS)
+        {
+            plans.push(json!({
+                "id": format!("plan-{}", plan.digest.to_hex()),
+                "kind": "delete",
+                "summary": format!("Delete {} object(s) the desired state no longer names", plan.objects.len()),
+                "createdAt": plan.created_ms,
+                "expiresAt": plan.created_ms.saturating_add(PLAN_TTL_MS),
+                "askedHere": false,
+                "why": "a delete plan waits for the owner's passkey on the approval page",
+            }));
+        }
+        let requests = self.requests.list(&kernel, now)?;
+        drop(kernel);
+        for request in requests
+            .iter()
+            .filter(|request| request["state"] == "pending")
+        {
+            let fields = &request["fields"];
+            plans.push(json!({
+                "id": request["id"],
+                "kind": "request",
+                "action": fields["action"].as_str().unwrap_or_default().chars().take(64).collect::<String>(),
+                "summary": format!(
+                    "{} asks the owner to approve {} on {}",
+                    request["requester"]["name"].as_str().unwrap_or("someone"),
+                    fields["action"].as_str().unwrap_or("an action"),
+                    fields["target"].as_str().unwrap_or("this node"),
+                ).chars().take(2000).collect::<String>(),
+                "createdAt": iso_ms(request["createdAt"].as_str()).unwrap_or_default(),
+                "expiresAt": request["expiresAt"],
+                "askedHere": false,
+                "why": "an approval request hands its requester a passkey-signed approval: it waits on the approval page",
+            }));
+        }
+        plans.truncate(PENDING_MAX);
+        let mut answer = json!({ "plans": plans, "session": session });
+        if let Some(url) = step_up {
+            answer["stepUp"] = json!(url);
+        }
+        if let Some(page) = &self.page {
+            answer["page"] = json!(page);
+        }
+        Ok(answer)
+    }
+}
+
+/// The unix milliseconds of a time [`iso_utc`] wrote (`YYYY-MM-DDTHH:MM:SS.sssZ`).
+fn iso_ms(text: Option<&str>) -> Option<u64> {
+    let text = text?.strip_suffix('Z')?;
+    let (date, time) = text.split_once('T')?;
+    let mut date = date.splitn(3, '-').map(str::parse::<i64>);
+    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    let (time, millis) = time.split_once('.').unwrap_or((time, "0"));
+    let mut time = time.splitn(3, ':').map(str::parse::<u64>);
+    let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
+    // Howard Hinnant's days_from_civil, the inverse of `civil_from_days`.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = u64::try_from(era * 146_097 + doe - 719_468).ok()?;
+    Some(
+        ((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000)
+            + millis.parse::<u64>().ok()?,
+    )
 }
 
 /// How the message of an approved action that failed begins. The approval page shows a message that begins so in full,
@@ -2412,8 +3030,8 @@ fn action_approval_failure(error: ActionApprovalError) -> CallError {
     }
 }
 
-/// Runs one already approved action through the same handler its gated verb uses. `service_create` gets the random
-/// grant too: a template with kernel access is created only from an approved proposal. The verbs that take an inline approval
+/// Runs one already approved action through the same handler its gated verb uses. `service_create` and `postgres_create`
+/// get the random grant too: a template with kernel access is created only from an approved proposal. The verbs that take an inline approval
 /// (`service_remove`, `service_publish`, the GPU, storage and snapshot verbs, `instance_stop` and `instance_restart`) get
 /// the random grant in that field, and the
 /// handler consumes it, so the owner's real approval is never stored or replayed.
@@ -2449,10 +3067,15 @@ impl ActionExecutor {
         if matches!(
             action,
             "service_create"
+                | "postgres_create"
                 | "service_remove"
                 | "service_update"
+                | "service_reconfigure"
                 | "service_publish"
                 | "service_import"
+                | "service_rebind"
+                | "reach_connect"
+                | "reach_disconnect"
                 | "service_release"
                 | "gpu_attach"
                 | "gpu_detach"
@@ -2463,12 +3086,16 @@ impl ActionExecutor {
                 | "instance_restart"
                 | "tenant_create"
                 | "tenant_remove"
+                | "tenant_image_import"
                 | "deploy_remove"
                 | "function_create"
                 | "function_remove"
                 | "host_network_restore"
+                | "instance_import"
+                | "instance_import_undo"
                 | "instance_move"
                 | "instance_move_finish"
+                | "github_link"
         ) {
             call["approval"] = json!(grant);
         }
@@ -2477,7 +3104,10 @@ impl ActionExecutor {
             &Caller {
                 token_id: caller_id.to_string(),
                 scope: Scope::Operator,
-                tools: None,
+                // A tenant start needs the verb named explicitly. This caller belongs to this approved run only;
+                // no token's allowlist is changed, and the handler's direct-call check stays in force.
+                tools: (action == "instance_start").then(|| vec![action.to_string()]),
+                limits: Default::default(),
             },
         )
     }
@@ -2680,11 +3310,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adoption_observations_leave_identity_for_the_new_record_write() {
+        let row = json!({
+            "name": "sample", "project": arca_netproject::PROJECT,
+            "config": {
+                "user.arca.template": "app", "user.arca.address": "192.0.2.10",
+                "user.arca.ports": ""
+            },
+            "devices": {"eth0": {"ipv4.address": "192.0.2.10"}}
+        });
+        for now in [1, 2] {
+            let config = adopted_config(&row, &[], "192.0.2.0/24", "192.0.2.1", now)
+                .expect("an adoptable row");
+            assert!(
+                config.id.is_none(),
+                "observing a row needs no fresh identity"
+            );
+        }
+    }
+
+    #[test]
     fn ontology_direct_calls_validate_id_by_character_count() {
         let caller = Caller {
             token_id: "viewer".to_string(),
             scope: Scope::Viewer,
             tools: None,
+            limits: Default::default(),
         };
         for args in [
             json!({}),
@@ -2955,6 +3606,51 @@ mod tests {
             assert_eq!(from_snapshot, node_metrics(&sampler, Some(minutes), 9));
         }
     }
+
+    #[test]
+    fn os_update_answers_known_false_before_a_read_and_the_published_state_after() {
+        let caller = Caller {
+            token_id: "viewer".to_string(),
+            scope: Scope::Viewer,
+            tools: None,
+            limits: Default::default(),
+        };
+        let verb = arca_api::verb("os_update").expect("the verb is in the table");
+        assert_eq!(verb.min_scope, Scope::Viewer);
+        assert!(!verb.writes);
+        let schema = (verb.result)();
+        let published = OsUpdatePublished::default();
+        let handler = OsUpdateHandler {
+            published: published.clone(),
+        };
+        let before = handler.call(json!({}), &caller).expect("never a refusal");
+        assert_eq!(before["known"], json!(false));
+        assert_eq!(before["version"], Value::Null);
+        arca_api::conforms(&schema, &before).expect("the answer conforms");
+
+        let mut state = OsUpdate::unknown(42);
+        state.known = true;
+        state.version = Some("202611010000".to_string());
+        state.channel = Some("stable".to_string());
+        state.check_frequency = Some("6h".to_string());
+        state.automatic = Some(true);
+        state.last_error_kind = Some("trust".to_string());
+        state.trust = Some(arca_metrics::UpdateTrust {
+            embedded_ca_fingerprint: Some("AA:BB".to_string()),
+            presented_ca_fingerprint: Some("CC:DD".to_string()),
+            failures: Some(2),
+            escalated: Some(false),
+        });
+        published.publish(state);
+        let after = handler.call(json!({}), &caller).expect("never a refusal");
+        assert_eq!(after["known"], json!(true));
+        assert_eq!(after["asOf"], json!(42));
+        assert_eq!(after["version"], json!("202611010000"));
+        assert_eq!(after["lastErrorKind"], json!("trust"));
+        assert_eq!(after["trust"]["presentedCaFingerprint"], json!("CC:DD"));
+        assert_eq!(after["trust"]["failures"], json!(2));
+        arca_api::conforms(&schema, &after).expect("the answer conforms");
+    }
 }
 
 #[cfg(test)]
@@ -3008,6 +3704,7 @@ mod watch_newest_tests {
             token_id: "viewer-1".to_string(),
             scope: Scope::Viewer,
             tools: None,
+            limits: Default::default(),
         }
     }
 
@@ -3232,6 +3929,8 @@ pub struct ProjectNeeds {
     pub vm: bool,
     /// A NIC on a host bridge.
     pub host_bridge: bool,
+    /// Incus snapshots in the project: its owner's `snapshots` step (Rule 55). The project must exist already.
+    pub snapshots: bool,
 }
 
 /// The shared network is the first change when absent, in the caller's one document.
@@ -3267,6 +3966,11 @@ pub fn project_changes(
     cfg: &NodeConfig,
     needs: ProjectNeeds,
 ) -> Result<Vec<crate::desired_store::EntryChange>, CallError> {
+    if needs.snapshots && project_owner(entries).is_none() {
+        return Err(CallError::Invalid(
+            "the node has no service project to hold snapshots".into(),
+        ));
+    }
     let cidr = if needs.managed {
         let cidr = cfg
             .kernel
@@ -3329,6 +4033,9 @@ pub fn project_changes(
                 if needs.managed {
                     config["managed"] = json!(true);
                 }
+                if needs.snapshots {
+                    config["snapshots"] = json!(true);
+                }
                 // The caps Incus holds follow the node's config: whenever the owner's entry is written, for a virtual
                 // machine or for the widening alike, it carries the configured caps, never the ones it held. The
                 // plugin writes the count on every apply, so an entry whose caps were stale (one an earlier release
@@ -3383,6 +4090,9 @@ pub fn project_changes(
             if needs.host_bridge && config["hostBridges"] != json!(true) {
                 config["hostBridges"] = json!(true);
             }
+            if needs.snapshots {
+                config["snapshots"] = json!(true);
+            }
             if config != entry.config {
                 if needs.vm {
                     count_fits(cfg, entries)?;
@@ -3392,6 +4102,36 @@ pub fn project_changes(
         }
     }
     Ok(changes)
+}
+
+/// Lets the node's service project hold Incus snapshots: its owner's entry gains the `snapshots` step of Rule 55, in a
+/// document of its own, applied at once, with no card. An owner entry that has the step already is not written again, and
+/// the answer is then `false`. The first snapshot of a service's instance with its volumes needs it; no verb calls it yet,
+/// so no node writes it before such a snapshot is asked for.
+pub fn allow_service_snapshots(
+    kernel: &Mutex<Kernel>,
+    cfg: &NodeConfig,
+    now: u64,
+) -> Result<bool, CallError> {
+    let mut kernel = lock(kernel)?;
+    let needs = ProjectNeeds {
+        snapshots: true,
+        ..ProjectNeeds::default()
+    };
+    let changes = project_changes(kernel.entries(), cfg, needs)?;
+    if changes.is_empty() {
+        return Ok(false);
+    }
+    let owner = project_owner(kernel.entries()).ok_or_else(internal)?;
+    let outcomes = kernel.propose(changes, now).map_err(|_| internal())?;
+    if service_wiring::failed_for(&outcomes, &[owner]) {
+        let why = service_wiring::failure_reason(&outcomes, &[owner])
+            .unwrap_or_else(|| "the kernel recorded no reason".to_string());
+        return Err(service_refused(format!(
+            "the service project could not be set to hold snapshots ({why})"
+        )));
+    }
+    Ok(true)
 }
 
 /// Refuses, in words and before any write, a write of the project owner's entry whose configured virtual-machine count is
@@ -3817,7 +4557,10 @@ fn enrich_service_create(
     // What the owner is shown is what is created: the proposal is given the image the template names and the
     // fingerprint of the template's content as this node holds it now, so the card shows the image and the approval
     // binds both. A caller that states either is only compared with the node's own.
-    let image = crate::service::template_image(&content.template);
+    // A create that names a digest is made from another build of the template's own image: the card shows that
+    // image by its digest and the approval binds it.
+    let at = service_update::template_at(&content.template, payload.get("digest"))?;
+    let image = crate::service::template_image(&at);
     let digest = content.bound().map_err(service_template_error)?.to_string();
     if payload
         .get("image")
@@ -3845,7 +4588,7 @@ fn enrich_service_create(
         }
         payload
     };
-    let template = content.template;
+    let template = at;
     *card_uses = Some(crate::action_proposal::uses_words(
         &template,
         tenant.is_some(),
@@ -3891,16 +4634,17 @@ fn enrich_service_create(
         if tenant.is_some() && (template.lan.is_some() || template.publishable) {
             return Err(service_refused(tenant_host_port(&template.name)));
         }
-        // A tenant's project refuses `raw.lxc`, the only way Incus 7.5 sets no-new-privileges: refused before any write.
-        if tenant.is_some() && template.no_new_privileges {
-            return Err(service_refused(tenant_no_new_privileges(&template.name)));
+        // A tenant's project refuses `raw.lxc`, the only way Incus 7.5 sets no-new-privileges or a template's
+        // `rawLxc` lines: refused before any write.
+        if tenant.is_some() && needs_low_level(&template) {
+            return Err(service_refused(tenant_low_level(&template)));
         }
         // The owner is never shown a card for a create the node would refuse: the service project must allow
         // low-level container config for this template.
         if tenant.is_none()
-            && template.no_new_privileges
+            && needs_low_level(&template)
             && let Some(why) =
-                no_new_privileges_refusal(&UnixIncus::new(cfg.incus.socket.clone()), &template.name)
+                low_level_refusal(&UnixIncus::new(cfg.incus.socket.clone()), &template)
         {
             return Err(service_refused(why));
         }
@@ -3926,6 +4670,14 @@ fn enrich_service_create(
         if let (Some(private), Some(object)) = (&private, payload.as_object_mut()) {
             object.insert("privatePort".to_string(), private_port_arg(private));
         }
+        // The `raw.lxc` the container gets, whole, so the owner's card shows it and the approval binds it.
+        let raw = crate::service::template_raw_lxc(&template);
+        if let Some(object) = payload.as_object_mut() {
+            object.remove("rawLxc");
+            if !raw.is_empty() {
+                object.insert("rawLxc".to_string(), json!(raw));
+            }
+        }
         return Ok(payload);
     }
     // The settings a create gives are checked now, so the owner's card never shows a value the create would refuse.
@@ -3938,6 +4690,10 @@ fn enrich_service_create(
         return Err(service_refused(why));
     }
     let mut payload = payload.clone();
+    // A virtual machine has no raw.lxc, so a stated one is never shown on its card.
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("rawLxc");
+    }
     // A tenant's machine joins the managed service network and nothing else.
     if tenant.is_some() && payload.get("bridge").is_some() {
         return Err(service_refused(TENANT_BRIDGE));
@@ -3999,6 +4755,7 @@ fn enrich_service_create(
                 managed: matches!(network, VmNetwork::Managed),
                 vm: true,
                 host_bridge: matches!(network, VmNetwork::Host(_)),
+                snapshots: false,
             },
         )
         .map_err(no_service_project)?;
@@ -4113,6 +4870,36 @@ pub(crate) fn no_new_privileges_refusal(read: &UnixIncus, template: &str) -> Opt
     Some(format!(
         "template {template}: noNewPrivileges needs the LXC config raw.lxc, and the Incus project {project} {why} (restricted.containers.lowlevel is not allow). Nothing was created"
     ))
+}
+
+/// Whether a container template needs low-level container config: it sets `noNewPrivileges` or declares `rawLxc`.
+fn needs_low_level(template: &crate::service::Template) -> bool {
+    template.no_new_privileges || !template.raw_lxc.is_empty()
+}
+
+/// What a template that needs low-level container config is said to need it for, in its own keys.
+fn low_level_subject(template: &crate::service::Template) -> &'static str {
+    match (template.no_new_privileges, template.raw_lxc.is_empty()) {
+        (true, true) => "noNewPrivileges needs",
+        (false, _) => "rawLxc needs",
+        (true, false) => "noNewPrivileges and rawLxc need",
+    }
+}
+
+/// [`no_new_privileges_refusal`], said of what `template` sets.
+fn low_level_refusal(read: &UnixIncus, template: &crate::service::Template) -> Option<String> {
+    no_new_privileges_refusal(read, &template.name)
+        .map(|why| why.replacen("noNewPrivileges needs", low_level_subject(template), 1))
+}
+
+/// [`tenant_no_new_privileges`], said of what `template` sets.
+fn tenant_low_level(template: &crate::service::Template) -> String {
+    let words = tenant_no_new_privileges(&template.name);
+    match low_level_subject(template) {
+        "noNewPrivileges needs" => words,
+        "rawLxc needs" => words.replacen("noNewPrivileges is", "rawLxc is", 1),
+        _ => words.replacen("noNewPrivileges is", "noNewPrivileges and rawLxc are", 1),
+    }
 }
 
 /// Why a tenant's service is not made from a template that sets `noNewPrivileges`.
@@ -4518,6 +5305,7 @@ fn private_port_arg(listen: &crate::service::PrivateListen) -> Value {
 /// Why the private port a service's record names does not stand as recorded: the device on its instance, then the
 /// address on this host (`hosts`, when it could be read). `None` when both are as the record says.
 fn private_port_problem(
+    config: &crate::service::ServiceConfig,
     private: &crate::service::PrivateListen,
     live: Option<&Value>,
     hosts: Option<&Value>,
@@ -4525,7 +5313,9 @@ fn private_port_problem(
     let Some(live) = live else {
         return Some("its instance is gone".to_string());
     };
-    if live["devices"][crate::service::PRIVATE_DEVICE] != crate::service::private_device(private) {
+    if live["devices"][crate::service::PRIVATE_DEVICE]
+        != crate::service::private_device_of(config, private)
+    {
         return Some(format!(
             "its instance does not carry the device {} as Arca made it",
             crate::service::PRIVATE_DEVICE
@@ -4666,15 +5456,87 @@ fn stopped_because(start: bool, template: Option<String>) -> String {
 /// Why a fixed MAC is refused on the managed service network.
 const MANAGED_MAC: &str = "mac: a virtual machine on the managed service network has its address reserved by Arca, so it takes no fixed MAC; mac is for a host bridge";
 
-/// The `service_create` handler among `handlers`, as [`postgres_handlers`] takes it.
-pub fn service_create_handler(
-    handlers: &[(&'static str, Arc<dyn ToolHandler>)],
-) -> Option<Arc<dyn ToolHandler>> {
-    handlers
-        .iter()
-        .find(|(verb, _)| *verb == "service_create")
-        .map(|(_, handler)| Arc::clone(handler))
+/// The service handlers and their typed create entry. Only the ordinary `ToolHandler` entries are registered on
+/// the wire; the typed entry stays in the node's database handler.
+pub struct ServiceHandlers {
+    handlers: Vec<(&'static str, Arc<dyn ToolHandler>)>,
+    create: ServiceCreateHandler,
 }
+
+impl std::ops::Deref for ServiceHandlers {
+    type Target = [(&'static str, Arc<dyn ToolHandler>)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.handlers
+    }
+}
+
+impl IntoIterator for ServiceHandlers {
+    type Item = (&'static str, Arc<dyn ToolHandler>);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.handlers.into_iter()
+    }
+}
+
+/// An opaque handle to this node's service create. Its approved entry is private and takes a spent database grant's
+/// proof, never an argument or a property of the caller. It is not a tool and cannot be registered as one.
+#[derive(Clone)]
+pub struct ServiceCreateHandler(Arc<ServiceHandler>);
+
+/// The typed `service_create` entry made with these handlers, as [`postgres_handlers`] takes it.
+pub fn service_create_handler(handlers: &ServiceHandlers) -> ServiceCreateHandler {
+    handlers.create.clone()
+}
+
+/// The exec handle these handlers share: its hung marks are the ones `service_logs` and every other verb here obey.
+/// A served node gives it to the instance lifecycle, so an instance seen stopped there loses its mark here (Rule 82).
+pub fn service_exec(handlers: &ServiceHandlers) -> Arc<crate::service_exec::ServiceExec> {
+    handlers.create.0.exec.clone()
+}
+
+// This module's private field prevents even the other handlers from constructing the proof. The only constructor
+// consumes a grant for postgres_create and its exact arguments. There is no Clone, Default or deserialization path.
+mod approved_database {
+    use super::*;
+
+    pub(super) struct ApprovedDatabase {
+        args: Value,
+    }
+
+    impl ApprovedDatabase {
+        pub(super) fn consume(
+            kernel: &Mutex<Kernel>,
+            args: &Value,
+        ) -> Result<Option<Self>, CallError> {
+            let Some(grant) = args.get("approval") else {
+                return Ok(None);
+            };
+            let spent = grant.as_str().is_some_and(|grant| {
+                lock(kernel)
+                    .map(|mut kernel| kernel.consume_action_grant("postgres_create", args, grant))
+                    .unwrap_or(false)
+            });
+            if !spent {
+                return Err(CallError::Refused {
+                    code: "NotApproved".into(),
+                    message: "this action runs only from an approved proposal".into(),
+                });
+            }
+            let mut args = args.clone();
+            args.as_object_mut()
+                .ok_or_else(internal)?
+                .remove("approval");
+            Ok(Some(Self { args }))
+        }
+
+        pub(super) fn args(&self) -> &Value {
+            &self.args
+        }
+    }
+}
+use approved_database::ApprovedDatabase;
 
 /// The database verbs. `service_create` is the node's own `service_create` handler ([`service_handlers`]): on a node
 /// whose config names no `kernel.postgresImage`, `postgres_create` makes the service that handler makes from the
@@ -4683,7 +5545,7 @@ pub fn postgres_handlers(
     kernel: Arc<Mutex<Kernel>>,
     clock: Clock,
     cfg: Arc<NodeConfig>,
-    service_create: Arc<dyn ToolHandler>,
+    service_create: ServiceCreateHandler,
 ) -> Vec<(&'static str, Arc<dyn ToolHandler>)> {
     // Serialize secret/document transactions without blocking other kernel users during I/O.
     // One gate for every handler that picks an address or a block: the kernel's own.
@@ -4717,7 +5579,13 @@ struct PostgresHandler {
     clock: Clock,
     cfg: Arc<NodeConfig>,
     writes: Arc<Mutex<()>>,
-    service_create: Arc<dyn ToolHandler>,
+    service_create: ServiceCreateHandler,
+}
+
+/// A direct call's checked image and content, or the one-shot proof of the owner's database card.
+enum DatabaseCreate<'a> {
+    Direct { image: &'a str, digest: &'a str },
+    Approved(ApprovedDatabase),
 }
 
 /// Where a new database's image comes from. It is never the call's to choose.
@@ -4775,19 +5643,9 @@ fn database_source(cfg: &NodeConfig, args: &Value) -> Result<DatabaseSource, Cal
     }
     // A database is a container on the managed service network: a node that runs no services refuses in those words.
     service_project(cfg)?;
-    let content = crate::service::load_template_content(
-        &cfg.state_dir.join("templates"),
-        template_name,
-    )
-    .map_err(|error| {
-            if error.not_found {
-                service_refused(format!(
-                    "this node has no {template_name} template (templates/{template_name}.json in its state directory), and its config names no kernel.postgresImage: a database is made from one of the two. `arca templates install` puts the template Arca ships there"
-                ))
-            } else {
-                service_template_error(error)
-            }
-        })?;
+    let content =
+        crate::service::load_template_content(&cfg.state_dir.join("templates"), template_name)
+            .map_err(database_template_error)?;
     let template = &content.template;
     let pin = crate::service::template_pin(template)
         .filter(|_| template.kind == "oci")
@@ -4813,6 +5671,18 @@ fn database_source(cfg: &NodeConfig, args: &Value) -> Result<DatabaseSource, Cal
         digest,
         template: Box::new(content.template),
     })
+}
+
+/// The database's installation guidance applies to direct creates, proposals and approved runs alike.
+fn database_template_error(error: crate::service::TemplateError) -> CallError {
+    if error.not_found {
+        let name = crate::service::DATABASE_TEMPLATE;
+        service_refused(format!(
+            "this node has no {name} template (templates/{name}.json in its state directory), and its config names no kernel.postgresImage: a database is made from one of the two. `arca templates install` puts the template Arca ships there"
+        ))
+    } else {
+        service_template_error(error)
+    }
 }
 
 /// The refusal for an image that is not the one the node's database template names now, `pin`.
@@ -4909,10 +5779,55 @@ fn enrich_postgres_create(
         &template,
         payload.get("tenant").is_some(),
     ));
+    let destinations = destinations_for(
+        cfg,
+        payload["name"].as_str().unwrap_or_default(),
+        false,
+        None,
+    )?;
+    if payload
+        .get("destinations")
+        .is_some_and(|given| destinations.is_empty() || *given != json!(destinations))
+    {
+        return Err(destinations_mismatch(
+            payload["name"].as_str().unwrap_or_default(),
+            &destinations,
+            false,
+        ));
+    }
+    let access =
+        kernel_access_for(cfg, &template, false, None)?.map(|(port, _)| kernel_access_arg(port));
+    if payload
+        .get("kernelAccess")
+        .is_some_and(|given| Some(given) != access.as_ref())
+    {
+        return Err(kernel_access_mismatch(&template));
+    }
+    let hosts = template
+        .private_port
+        .as_ref()
+        .and_then(|_| host_observation(&UnixIncus::new(cfg.incus.socket.clone())).ok());
+    let private = private_port_for(
+        cfg,
+        &template,
+        false,
+        payload.get("privatePort"),
+        hosts.as_ref(),
+        None,
+    )?;
     let mut payload = payload.clone();
     payload["template"] = json!(crate::service::DATABASE_TEMPLATE);
     payload["image"] = json!(image);
     payload["templateDigest"] = json!(digest);
+    if !destinations.is_empty() {
+        payload["destinations"] = json!(destinations);
+    }
+    if let Some(access) = access {
+        payload["kernelAccess"] = access;
+    }
+    if let Some(private) = private {
+        payload["privatePort"] = private_port_arg(&private);
+    }
     Ok(payload)
 }
 
@@ -4956,8 +5871,7 @@ impl PostgresHandler {
         &self,
         args: &Value,
         caller: &Caller,
-        image: &str,
-        digest: &str,
+        source: DatabaseCreate<'_>,
     ) -> Result<Value, CallError> {
         if !caller.allows_tool("service_create") {
             return Err(service_refused(format!(
@@ -4970,15 +5884,21 @@ impl PostgresHandler {
             return Err(pg_invalid("invalid database or consumer name"));
         }
         database_name_free(lock(&self.kernel)?.entries(), &name)?;
-        let made = self.service_create.call(
-            json!({
-                "name": name,
-                "template": crate::service::DATABASE_TEMPLATE,
-                "image": image,
-                "templateDigest": digest
-            }),
-            caller,
-        )?;
+        let made = match source {
+            DatabaseCreate::Approved(proof) => self
+                .service_create
+                .0
+                .create_approved_database(proof, caller)?,
+            DatabaseCreate::Direct { image, digest } => self.service_create.0.call(
+                json!({
+                    "name": name,
+                    "template": crate::service::DATABASE_TEMPLATE,
+                    "image": image,
+                    "templateDigest": digest
+                }),
+                caller,
+            )?,
+        };
         let mut answer = json!({
             "name": name,
             "entry": crate::service::entry_id(None, &name),
@@ -5140,10 +6060,29 @@ impl ToolHandler for PostgresHandler {
         }
         // The image is the node's, never the call's: the one its config names, or else its database template, whose
         // create is the service handler's own and takes the write gate itself.
+        // As for the other approved verbs, spend before work: a later refusal never re-arms this grant. Calls
+        // without one keep their old behavior, including the configured-image create below.
+        let approved = if self.verb == "postgres_create" {
+            ApprovedDatabase::consume(&self.kernel, &args)?
+        } else {
+            None
+        };
+        if self.cfg.kernel.postgres_image.is_none()
+            && let Some(proof) = approved
+        {
+            return self.create_from_template(&args, caller, DatabaseCreate::Approved(proof));
+        }
         let configured_image = if self.verb == "postgres_create" {
             match database_source(&self.cfg, &args)? {
                 DatabaseSource::Template { image, digest, .. } => {
-                    return self.create_from_template(&args, caller, &image, &digest);
+                    return self.create_from_template(
+                        &args,
+                        caller,
+                        DatabaseCreate::Direct {
+                            image: &image,
+                            digest: &digest,
+                        },
+                    );
                 }
                 DatabaseSource::Configured(image) => Some(image),
             }
@@ -5397,12 +6336,29 @@ mod service_external;
 mod service_follow;
 #[path = "service_omni.rs"]
 mod service_omni;
-pub use service_follow::{Attestation, FollowEdges, Followed, Follower, spawn_follower};
+#[path = "service_reach.rs"]
+mod service_reach;
+#[path = "service_routes.rs"]
+mod service_routes;
+pub use service_follow::{
+    Attestation, FollowEdges, Followed, Follower, Version as ReleaseVersion, spawn_follower,
+};
+#[path = "service_labels.rs"]
+pub(crate) mod service_labels;
+#[path = "service_reconfigure.rs"]
+mod service_reconfigure;
 #[path = "service_update.rs"]
 mod service_update;
+#[path = "service_vm_settings.rs"]
+mod service_vm_settings;
 #[path = "service_wiring.rs"]
 mod service_wiring;
-pub use service_update::{Probe as UpdateProbe, UpdateOptions};
+pub use service_update::{
+    DEFAULT_HEALTH_SECONDS, MAX_HEALTH_SECONDS, OLD_ANSWERS_SECONDS, Probe as UpdateProbe,
+    STEP_DEADLINE, UpdateOptions, digest_ok as service_digest_ok,
+};
+#[path = "tenant_images.rs"]
+mod tenant_images;
 #[path = "tenants.rs"]
 mod tenants;
 pub use tenants::{SnapshotListInTenant, spawn_front_sync, sync_front, tenant_handlers};
@@ -5413,7 +6369,7 @@ pub fn service_handlers(
     kernel: Arc<Mutex<Kernel>>,
     clock: Clock,
     cfg: Arc<NodeConfig>,
-) -> Vec<(&'static str, Arc<dyn ToolHandler>)> {
+) -> ServiceHandlers {
     service_handlers_with(kernel, clock, cfg, None)
 }
 
@@ -5434,7 +6390,7 @@ pub fn service_handlers_with(
     clock: Clock,
     cfg: Arc<NodeConfig>,
     functions: Option<Arc<crate::function_run::FunctionRunner>>,
-) -> Vec<(&'static str, Arc<dyn ToolHandler>)> {
+) -> ServiceHandlers {
     service_handlers_updating(
         kernel,
         clock,
@@ -5452,19 +6408,47 @@ pub fn service_handlers_updating(
     cfg: Arc<NodeConfig>,
     functions: Option<Arc<crate::function_run::FunctionRunner>>,
     update: service_update::UpdateOptions,
-) -> Vec<(&'static str, Arc<dyn ToolHandler>)> {
+) -> ServiceHandlers {
+    service_handlers_with_reach(kernel, clock, cfg, functions, update).0
+}
+
+/// The served handlers and the page reads sharing their exec handle.
+pub type ServiceHandlersWithReach = (ServiceHandlers, crate::approve_page::ReachReads);
+
+/// Service handlers and the page's reads, using the same exec audit writer and operation ids.
+pub fn service_handlers_with_reach(
+    kernel: Arc<Mutex<Kernel>>,
+    clock: Clock,
+    cfg: Arc<NodeConfig>,
+    functions: Option<Arc<crate::function_run::FunctionRunner>>,
+    update: service_update::UpdateOptions,
+) -> ServiceHandlersWithReach {
     // One gate for every handler that picks an address or a block: the kernel's own.
     let writes = write_gate(&kernel);
-    let exec = Arc::new(crate::service_exec::ServiceExec::new(cfg.clone()));
+    // The node's clock ages a hung mark: after a while a journal read may try the instance again (Rule 82).
+    let exec =
+        Arc::new(crate::service_exec::ServiceExec::new(cfg.clone()).with_clock(clock.clone()));
+    let reach = crate::reach::page_reads(kernel.clone(), cfg.clone(), exec.clone());
     let function_verbs: &[&'static str] = if functions.is_some() {
         &FUNCTION_VERBS
     } else {
         &[]
     };
-    [
+    let create = Arc::new(ServiceHandler {
+        verb: "service_create",
+        kernel: kernel.clone(),
+        clock: clock.clone(),
+        cfg: cfg.clone(),
+        writes: writes.clone(),
+        exec: exec.clone(),
+        functions: functions.clone(),
+        update: update.clone(),
+    });
+    let handlers = [
         "service_connect",
         "service_disconnect",
         "service_secret_set",
+        "service_labels_set",
         "service_publish",
         "service_unpublish",
         "service_create",
@@ -5473,24 +6457,36 @@ pub fn service_handlers_updating(
         "service_logs",
         "service_remove",
         "service_update",
+        "service_reconfigure",
         "service_import",
+        "service_rebind",
         "service_release",
+        "route_add",
+        "route_remove",
+        "route_list",
+        "reach_connect",
+        "reach_disconnect",
+        "reach_list",
     ]
     .into_iter()
     .chain(function_verbs.iter().copied())
     .map(|verb| {
         (
             verb,
-            Arc::new(ServiceHandler {
-                verb,
-                kernel: kernel.clone(),
-                clock: clock.clone(),
-                cfg: cfg.clone(),
-                writes: writes.clone(),
-                exec: exec.clone(),
-                functions: functions.clone(),
-                update: update.clone(),
-            }) as Arc<dyn ToolHandler>,
+            if verb == "service_create" {
+                create.clone() as Arc<dyn ToolHandler>
+            } else {
+                Arc::new(ServiceHandler {
+                    verb,
+                    kernel: kernel.clone(),
+                    clock: clock.clone(),
+                    cfg: cfg.clone(),
+                    writes: writes.clone(),
+                    exec: exec.clone(),
+                    functions: functions.clone(),
+                    update: update.clone(),
+                }) as Arc<dyn ToolHandler>
+            },
         )
     })
     .chain(["external_add", "external_remove"].into_iter().map(|verb| {
@@ -5511,7 +6507,14 @@ pub fn service_handlers_updating(
         cfg.clone(),
         crate::omni::OmniOptions::default(),
     ))
-    .collect()
+    .collect();
+    (
+        ServiceHandlers {
+            handlers,
+            create: ServiceCreateHandler(create),
+        },
+        reach,
+    )
 }
 
 /// The three Omni verbs over the service model (`crate::omni`). `options` is the default in a served node; a test
@@ -5675,7 +6678,12 @@ fn read_subject(verb: &str, args: &Value) -> String {
 fn nothing_changed(verb: &str, approved: bool) -> &'static str {
     if matches!(
         verb,
-        "service_list" | "service_status" | "service_logs" | "function_list" | "function_runs"
+        "service_list"
+            | "service_status"
+            | "service_logs"
+            | "function_list"
+            | "function_runs"
+            | "route_list"
     ) {
         ""
     } else if approved {
@@ -5713,6 +6721,27 @@ fn service_update(
             crate::service::load_template(&cfg.state_dir.join("templates"), &service.template)
         });
     crate::service::update_view(service, template.as_ref())
+}
+
+/// What a service's view says under `appUpdate` ([`crate::service::app_update_view`]), from the template installed on
+/// this node, read once per call through `templates`. An adopted instance's template is not read at all.
+fn service_app_update(
+    cfg: &NodeConfig,
+    templates: &mut BTreeMap<
+        String,
+        Result<crate::service::Template, crate::service::TemplateError>,
+    >,
+    service: &crate::service::ServiceConfig,
+) -> Option<Value> {
+    if service.adopted {
+        return None;
+    }
+    let template = templates
+        .entry(service.template.clone())
+        .or_insert_with(|| {
+            crate::service::load_template(&cfg.state_dir.join("templates"), &service.template)
+        });
+    crate::service::app_update_view(service, template.as_ref().ok())
 }
 
 fn service_template_error(error: crate::service::TemplateError) -> CallError {
@@ -5814,6 +6843,56 @@ pub(crate) fn no_service_project_asked(cfg: &NodeConfig) -> bool {
 }
 
 /// What a log answer of a node that only looks says about its lines.
+/// Why a node that only looks reads no journal, as `service_logs` says it in `journalNotRead`.
+const JOURNAL_WATCH_ONLY: &str =
+    "this node only looks, and the journal is read by running a command inside the instance";
+
+/// Why `service_logs` did not read the journal, in plain words, when the exec seam refused or failed the read.
+/// `retry` is how long until the journal is tried again in an instance marked hung: zero while a try runs.
+fn journal_not_read(error: &crate::service_exec::ExecError, retry: Option<Duration>) -> String {
+    use crate::service_exec::ExecError;
+    match error {
+        ExecError::Refused("hung") => {
+            let then = match retry {
+                Some(left) if left.is_zero() => {
+                    "; one try of the journal is running now".to_string()
+                }
+                Some(left) => format!(
+                    ", or for {} more, after which service_logs tries the journal once more",
+                    wait_words(left)
+                ),
+                None => String::new(),
+            };
+            format!(
+                "an earlier command inside the instance did not answer, so Arca marked it hung and runs nothing more in it until it sees it stopped{then}: instance_stop then instance_start, or instance_restart, clears the mark now"
+            )
+        }
+        ExecError::Refused("stopped") => "the instance is not running".into(),
+        ExecError::Refused(code) => format!("Arca refused to run the journal read ({code})"),
+        ExecError::Failed(text) if text.contains("marked hung") => format!(
+            "the journal read did not answer in time, so Arca marked the instance hung: {text}"
+        ),
+        ExecError::Failed(text) if text.contains(" exited ") => {
+            format!("the journal read ran and failed: {text}")
+        }
+        ExecError::Failed(text) => format!("the journal read failed: {text}"),
+        ExecError::Audit => {
+            "the exec audit could not be written, so no command ran inside the instance".into()
+        }
+    }
+}
+
+/// A wait in words, rounded up: seconds under a minute, minutes after.
+fn wait_words(wait: Duration) -> String {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    let (count, unit) = if seconds < 60 {
+        (seconds, "second")
+    } else {
+        (seconds.div_ceil(60), "minute")
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
 pub const CONSOLE_LOG_NOTE: &str = "these lines are the instance's console log, not the service's journal: the journal is read by running a command inside the instance, and this node only looks";
 
 /// What marks an instance of the service project that this node holds no record of.
@@ -5996,36 +7075,183 @@ fn read_again_once(read: &UnixIncus, path: &str) -> Result<Value, arca_incus::In
     read.get_within(path, left)
 }
 
-/// The instances of `project`, or of every project. `with_state` asks Incus for each one's live state too, which for a
-/// running virtual machine it takes from the guest's agent and can take seconds for one machine: only a call that
-/// picks an address or a MAC for a new instance asks for it, since a live address or interface is in no record. Every
-/// other call reads the listing without state, which holds each instance's status, config and devices and is answered
-/// at once. `subject` and `changed` are for the refusal when Incus does not answer ([`incus_read_refused`]).
+/// The instances of `project`, or of every project, as Incus lists them without their live state: each one's status,
+/// config and devices, answered at once. A running virtual machine's live state comes from its guest's agent and can
+/// take seconds for one machine, and a listing with every instance's state is as slow as the slowest of them, so no call
+/// asks for that listing. A call that needs a live address or interface reads the state of the instances its check is
+/// about ([`with_live_state`]). `subject` and `changed` are for the refusal when Incus does not answer
+/// ([`incus_read_refused`]).
 fn service_listing(
     read: &UnixIncus,
     project: Option<&str>,
-    with_state: bool,
     subject: &str,
     changed: &str,
 ) -> Result<Vec<Value>, CallError> {
-    let recursion = if with_state { 2 } else { 1 };
     let path = project
-        .map(|project| format!("/1.0/instances?project={project}&recursion={recursion}"))
-        .unwrap_or_else(|| format!("/1.0/instances?all-projects=true&recursion={recursion}"));
+        .map(|project| format!("/1.0/instances?project={project}&recursion=1"))
+        .unwrap_or_else(|| "/1.0/instances?all-projects=true&recursion=1".to_string());
     match read_again_once(read, &path) {
         Ok(rows) => Ok(rows.as_array().cloned().unwrap_or_default()),
         Err(arca_incus::IncusError::Status { code: 404, .. }) => Ok(Vec::new()),
         Err(error) => Err(incus_read_refused(
             &error,
-            if with_state {
-                "the instances and their live state"
-            } else {
-                "the instances"
-            },
+            "the instances",
             subject,
             changed,
         )),
     }
+}
+
+/// Whether the instance `row` may have live state: Incus lists it in any status but `Stopped` (`Running`, `Frozen`,
+/// `Ready` that a guest sets while it runs, `Error`). A stopped instance holds no live address or interface, and Incus
+/// can still take seconds to say so for a virtual machine.
+fn has_live_state(row: &Value) -> bool {
+    row["status"]
+        .as_str()
+        .is_some_and(|status| status != "Stopped")
+}
+
+/// Whether the instance `row` has a network card that `on` picks, among its own devices or those its profiles give it.
+fn holds_a_card(row: &Value, on: impl Fn(&Value) -> bool) -> bool {
+    ["devices", "expanded_devices"].iter().any(|key| {
+        row[*key].as_object().is_some_and(|devices| {
+            devices
+                .values()
+                .any(|device| device["type"] == "nic" && on(device))
+        })
+    })
+}
+
+/// Whether the instance `row` can hold an address of the managed service network live: it has live state and a card on
+/// the managed bridge, named as its network or as a bridged card's parent. An instance on a host bridge, or on no
+/// network, cannot, so a create's address check does not wait for its state.
+fn on_service_network(row: &Value) -> bool {
+    has_live_state(row)
+        && holds_a_card(row, |card| {
+            card["network"] == arca_netproject::BRIDGE || card["parent"] == arca_netproject::BRIDGE
+        })
+}
+
+/// Whether the instance `row` can hold a MAC live: it has live state and any network card.
+fn holds_a_live_card(row: &Value) -> bool {
+    has_live_state(row) && holds_a_card(row, |_| true)
+}
+
+/// The whole time a create waits for the live state of the instances its checks are about: the time one read is given.
+const LIVE_STATE_BUDGET: Duration = arca_incus::read::TIMEOUT;
+/// How many of those reads are made at the same time.
+const STATE_READS_AT_ONCE: usize = 8;
+
+/// An instance whose live state a create did not read, and why.
+#[derive(Debug, Clone)]
+struct Unread {
+    name: String,
+    project: String,
+    why: String,
+}
+
+/// One state read of [`with_live_state`]: the index of the instance it picked, and the answer, or `None` when the budget
+/// had run out before the read was made.
+type StateAnswer = (usize, Option<Result<Value, arca_incus::IncusError>>);
+
+/// Rows with the live state that was read, and the instances whose state was not.
+struct LiveRows {
+    rows: Vec<Value>,
+    unread: Vec<Unread>,
+}
+
+/// `rows`, with the live state of each row `wanted` picks read from its own `/state` and set as its `state`, as the
+/// listing with state holds it. The other rows are as they were. The reads run side by side, a few at a time, and all of
+/// them together have [`LIVE_STATE_BUDGET`], so a create waits for the state of the instances its checks are about,
+/// never for that of every instance on the node, and never longer than one read is given while it holds the write gate.
+/// An instance gone since the listing is left without state. An instance whose read failed, or was not made before the
+/// budget ran out, is left without state too and named in `unread`: its records, leases and devices still count, and
+/// the call carries on ([`state_problem`] says so in its answer).
+fn with_live_state(read: &UnixIncus, rows: &[Value], wanted: impl Fn(&Value) -> bool) -> LiveRows {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut rows = rows.to_vec();
+    let picked: Vec<(usize, String, String)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| wanted(row))
+        .filter_map(|(at, row)| {
+            let name = row["name"].as_str()?.to_string();
+            let project = row["project"].as_str().unwrap_or("default").to_string();
+            Some((at, name, project))
+        })
+        .collect();
+    let budgeted = read.clone().with_total_budget(LIVE_STATE_BUDGET);
+    let next = AtomicUsize::new(0);
+    let answers: Mutex<Vec<StateAnswer>> = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        for _ in 0..picked.len().min(STATE_READS_AT_ONCE) {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    let Some((_, name, project)) = picked.get(index) else {
+                        break;
+                    };
+                    let path = format!("/1.0/instances/{name}/state?project={project}");
+                    let spent = budgeted
+                        .remaining_budget()
+                        .is_some_and(|left| left.is_zero());
+                    let answer = (!spent).then(|| read_again_once(&budgeted, &path));
+                    answers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((index, answer));
+                }
+            });
+        }
+    });
+    let mut answers = answers.into_inner().unwrap_or_else(PoisonError::into_inner);
+    answers.sort_by_key(|(index, _)| *index);
+    let mut unread = Vec::new();
+    for (index, answer) in answers {
+        let (at, name, project) = &picked[index];
+        let why = match answer {
+            Some(Ok(state)) => {
+                rows[*at]["state"] = state;
+                continue;
+            }
+            Some(Err(arca_incus::IncusError::Status { code: 404, .. })) => continue,
+            Some(Err(arca_incus::IncusError::Timeout)) => format!(
+                "Incus did not answer within the {} seconds a create gives these reads",
+                LIVE_STATE_BUDGET.as_secs()
+            ),
+            Some(Err(error)) => incus_read_cause(&error).1,
+            None => format!(
+                "it was not read: the {} seconds a create gives these reads had run out",
+                LIVE_STATE_BUDGET.as_secs()
+            ),
+        };
+        eprintln!(
+            "arca: the live state of the instance {name} in project {project} was not read: {why}"
+        );
+        unread.push(Unread {
+            name: name.clone(),
+            project: project.clone(),
+            why,
+        });
+    }
+    LiveRows { rows, unread }
+}
+
+/// What a create's answer says when the live state of some instances was not read, or `None` when every one was. The
+/// create still picked its address (or checked its MAC) against those instances' records, leases and devices: only an
+/// address or a MAC that such a guest set by itself, which no record holds, could not be seen.
+fn state_problem(unread: &[Unread]) -> Option<String> {
+    if unread.is_empty() {
+        return None;
+    }
+    let each = unread
+        .iter()
+        .map(|one| format!("{} in project {} ({})", one.name, one.project, one.why))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(format!(
+        "the live state of these instances was not read: {each}. The create went on and counted their records, leases and devices, so only an address or a MAC that one of their guests set by itself could be missed"
+    ))
 }
 
 fn service_leases(read: &UnixIncus, subject: &str) -> Result<Vec<String>, CallError> {
@@ -6117,7 +7343,7 @@ fn service_live_in<'a>(rows: &'a [Value], project: &str, name: &str) -> Option<&
         .find(|row| row["name"].as_str() == Some(name) && row["project"].as_str() == Some(project))
 }
 
-fn service_entries(
+pub(crate) fn service_entries(
     entries: &[arca_kernel::desired::Entry],
 ) -> Vec<(arca_kernel::desired::Entry, crate::service::ServiceConfig)> {
     entries
@@ -6245,6 +7471,7 @@ pub(crate) fn adopted_config(
         });
     }
     Some(crate::service::ServiceConfig {
+        id: None,
         name: name.to_string(),
         template: template.to_string(),
         instance: name.to_string(),
@@ -6264,9 +7491,13 @@ pub(crate) fn adopted_config(
         entrypoint: None,
         environment: BTreeMap::new(),
         droidd_port: None,
+        health: None,
+        root_size: None,
+        port_isolation: false,
         limits: None,
         autostart: false,
         data: None,
+        data_volume: None,
         lan: None,
         private_port: None,
         start: false,
@@ -6285,6 +7516,10 @@ pub(crate) fn adopted_config(
         follow: None,
         follow_version: None,
         no_new_privileges: false,
+        raw_lxc: Vec::new(),
+        run_tmpfs: false,
+        edge: None,
+        connector: None,
     })
 }
 
@@ -6320,16 +7555,22 @@ fn adoption_subnet(cfg: &NodeConfig, row: &Value, cidr: &str, gateway: &str) -> 
 
 /// Adds a record for every kernel-owned marked instance without one, and keeps the kernel access of a record made this
 /// way the same as the instance's device. Nothing on the instance is read into a secret or re-rendered.
+/// Returns project/name pairs skipped for an uncertain read or a non-object response.
 fn adopt_services(
     kernel: &Mutex<Kernel>,
     cfg: &NodeConfig,
-    entries: &[arca_kernel::desired::Entry],
     rows: &[Value],
     cidr: &str,
     gateway: &str,
     now: u64,
-) -> Result<(), CallError> {
+) -> Result<BTreeSet<(String, String)>, CallError> {
+    // Writing callers already hold the write gate. Never acquire it after the kernel lock.
+    // Removal owns this same lock through its instance deletion and journal settlement.
+    let mut kernel = lock(kernel)?;
+    let read = UnixIncus::new(cfg.incus.socket.clone());
+    let entries = kernel.entries().to_vec();
     let mut changes = Vec::new();
+    let mut skipped = BTreeSet::new();
     for row in rows {
         if !service_owned(row) {
             continue;
@@ -6372,6 +7613,41 @@ fn adopt_services(
             }
             continue;
         }
+        // The listing may precede a completed removal. Re-read only a valid candidate without
+        // a record, and build its record from the fresh answer while the lock is still held.
+        let path = format!(
+            "/1.0/instances/{}?project={}",
+            config.instance, config.project
+        );
+        let mut row = match read.get(&path) {
+            Ok(row) if row.is_object() => row,
+            Err(arca_incus::IncusError::Status { code: 404, .. }) => continue,
+            _ => {
+                // Never log the error body: the instance's response may contain secrets.
+                eprintln!(
+                    "arca: skipped adoption of {}/{}: instance read failed; a later service call will retry",
+                    config.project, config.instance
+                );
+                skipped.insert((config.project, config.instance));
+                continue;
+            }
+        };
+        // A single-instance response need not carry the project, unlike the all-projects listing.
+        row["project"] = json!(config.project);
+        if !service_owned(&row) {
+            continue;
+        }
+        let (cidr, gateway) = adoption_subnet(cfg, &row, &cidr, &gateway);
+        let Some(mut config) = adopted_config(&row, rows, &cidr, &gateway, now) else {
+            continue;
+        };
+        config.kernel_access = config
+            .kernel_access
+            .filter(|link| cfg.kernel_access().as_deref() == Some(link.connect.as_str()));
+        let Ok(identity) = crate::service::fresh_id() else {
+            continue;
+        };
+        config.id = Some(identity);
         changes.push(crate::desired_store::EntryChange::Put(service_entry(
             &id,
             "arca.service",
@@ -6379,11 +7655,9 @@ fn adopt_services(
         )));
     }
     if !changes.is_empty() {
-        lock(kernel)?
-            .propose(changes, now)
-            .map_err(|_| internal())?;
+        kernel.propose(changes, now).map_err(|_| internal())?;
     }
-    Ok(())
+    Ok(skipped)
 }
 
 pub(crate) fn service_secret_values(dir: &std::path::Path) -> Vec<String> {
@@ -6447,6 +7721,111 @@ fn service_removal_refused(
     ))
 }
 
+/// A re-bound service can leave its ACL referenced by the untouched backup.
+fn rebound_service_removal_refused(
+    read: &impl IncusRead,
+    config: &crate::service::ServiceConfig,
+    record_removed: bool,
+) -> CallError {
+    let state = |path: String, label: &str| match read.get(&path) {
+        Ok(body) => (format!("{label} remains"), false, Some(body)),
+        Err(arca_incus::IncusError::Status { code: 404, .. }) => {
+            (format!("{label} removed"), true, None)
+        }
+        Err(_) => (format!("{label} state unknown"), false, None),
+    };
+    let instance = state(
+        format!(
+            "/1.0/instances/{}?project={}",
+            config.instance, config.project
+        ),
+        "instance",
+    );
+    let mut objects = vec![format!("{} ({})", instance.0, config.instance)];
+    let data_removed = if config.data.is_some() {
+        let volume = config.data_locator();
+        let data = state(
+            format!(
+                "/1.0/storage-pools/{}/volumes/custom/{}?project={}",
+                volume.pool, volume.name, volume.project
+            ),
+            "data volume",
+        );
+        objects.push(format!(
+            "{} ({}/{}/{})",
+            data.0, volume.project, volume.pool, volume.name
+        ));
+        data.1
+    } else {
+        true
+    };
+    let mut referenced = false;
+    let mut acl_exists = false;
+    if !config.on_host_bridge() {
+        let acl = state(
+            format!("/1.0/network-acls/{}?project=default", config.acl()),
+            "ACL",
+        );
+        acl_exists = acl.2.is_some();
+        referenced = acl
+            .2
+            .as_ref()
+            .and_then(|body| body["used_by"].as_array())
+            .is_some_and(|uses| {
+                uses.iter().filter_map(Value::as_str).any(|reference| {
+                    let (path, query) = reference.split_once('?').unwrap_or((reference, ""));
+                    let Some(name) = path.strip_prefix("/1.0/instances/") else {
+                        return false;
+                    };
+                    let project = query
+                        .split('&')
+                        .find_map(|field| field.strip_prefix("project="))
+                        .unwrap_or("default");
+                    name != config.instance || project != config.project
+                })
+            });
+        objects.push(format!("{} ({})", acl.0, config.acl()));
+    }
+    if acl_exists && !referenced {
+        // Some readers omit used_by. A kept instance's own NIC still supplies
+        // positive evidence for why this service's ACL cannot be removed.
+        referenced = read
+            .get("/1.0/instances?all-projects=true&recursion=1")
+            .ok()
+            .and_then(|rows| rows.as_array().cloned())
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["project"].as_str() == Some(config.project.as_str())
+                        && row["name"]
+                            .as_str()
+                            .is_some_and(|name| name != config.instance)
+                        && row["devices"].as_object().is_some_and(|devices| {
+                            devices.values().any(|device| {
+                                device["security.acls"].as_str().is_some_and(|acls| {
+                                    acls.split(',').any(|acl| acl.trim() == config.acl())
+                                })
+                            })
+                        })
+                })
+            });
+    }
+    if !referenced {
+        return service_removal_refused(read, config);
+    }
+    let why = "; the ACL remains because another instance still references it";
+    let next = if record_removed && instance.1 && data_removed && referenced {
+        "the service record is removed and the approval is spent; remove the old instance or its ACL reference, then normal reconciliation (including a restart) can finish the remaining ACL. A second service_remove cannot find the removed record"
+    } else {
+        "the owner's approval is spent, so another try needs a new one"
+    };
+    service_refused(format!(
+        "remove service {}: partial removal ({}{}); {next}",
+        config.name,
+        objects.join("; "),
+        why
+    ))
+}
+
 fn service_config(parts: ServiceParts<'_>) -> Result<crate::service::ServiceConfig, CallError> {
     let source = crate::service::source(parts.template).map_err(service_template_error)?;
     let entrypoint = parts.content.entrypoint().map_err(service_template_error)?;
@@ -6460,6 +7839,7 @@ fn service_config(parts: ServiceParts<'_>) -> Result<crate::service::ServiceConf
     )
     .map_err(service_template_error)?;
     Ok(crate::service::ServiceConfig {
+        id: Some(crate::service::fresh_id().map_err(|_| internal())?),
         name: parts.name.to_string(),
         template: parts.template.name.clone(),
         instance: parts.name.to_string(),
@@ -6479,9 +7859,13 @@ fn service_config(parts: ServiceParts<'_>) -> Result<crate::service::ServiceConf
         entrypoint,
         environment,
         droidd_port: parts.template.droidd_port,
+        health: parts.template.health.clone(),
+        root_size: parts.template.root_size.clone(),
+        port_isolation: parts.template.port_isolation,
         limits: parts.template.limits.clone(),
         autostart: parts.template.autostart,
         data: parts.template.data.clone(),
+        data_volume: None,
         lan: parts.template.lan.clone(),
         private_port: parts.private_port,
         start,
@@ -6495,6 +7879,10 @@ fn service_config(parts: ServiceParts<'_>) -> Result<crate::service::ServiceConf
         follow: None,
         follow_version: None,
         no_new_privileges: parts.template.no_new_privileges,
+        raw_lxc: parts.template.raw_lxc.clone(),
+        run_tmpfs: parts.template.memory_run(),
+        edge: parts.template.edge.then(crate::route::EdgeRecord::default),
+        connector: parts.template.connector.clone(),
     })
 }
 
@@ -6539,6 +7927,7 @@ fn vm_service_config(
         ),
     };
     Ok(crate::service::ServiceConfig {
+        id: Some(crate::service::fresh_id().map_err(|_| internal())?),
         name: name.to_string(),
         template: template.name.clone(),
         instance: name.to_string(),
@@ -6558,9 +7947,11 @@ fn vm_service_config(
         entrypoint: None,
         environment: BTreeMap::new(),
         droidd_port: None,
+        health: None,
         limits: template.limits.clone(),
         autostart: template.autostart,
         data: None,
+        data_volume: None,
         lan: None,
         private_port: None,
         start: template.secrets.is_empty(),
@@ -6580,6 +7971,12 @@ fn vm_service_config(
         follow: None,
         follow_version: None,
         no_new_privileges: false,
+        raw_lxc: Vec::new(),
+        run_tmpfs: false,
+        root_size: None,
+        port_isolation: false,
+        edge: None,
+        connector: None,
     })
 }
 
@@ -6604,7 +8001,8 @@ struct ServiceParts<'a> {
 impl ServiceHandler {
     /// The address a new service takes: in a tenant, the lowest free address of the tenant's block; in the node's own
     /// project, the lowest free address of the plan that no tenant's block holds. Every instance, lease and record on
-    /// the node counts as in use.
+    /// the node counts as in use, and so does every address a running instance on the service network holds live. With
+    /// the address comes what the answer says about the instances whose live state was not read ([`state_problem`]).
     fn free_address(
         &self,
         read: &UnixIncus,
@@ -6613,12 +8011,15 @@ impl ServiceHandler {
         entries: &[arca_kernel::desired::Entry],
         tenant: Option<&tenants::TenantScope>,
         subject: &str,
-    ) -> Result<String, CallError> {
+    ) -> Result<(String, Option<String>), CallError> {
         let candidates = crate::service::candidates(cidr).map_err(service_template_error)?;
         let leases = service_leases(read, subject)?;
-        let used = service_used(rows, &leases, entries);
+        // A live address no record holds can only be on the service network: only those instances' state is read.
+        let live = with_live_state(read, rows, on_service_network);
+        let problem = state_problem(&live.unread);
+        let used = service_used(&live.rows, &leases, entries);
         if let Some(scope) = tenant {
-            return tenants::free_address(scope, &used);
+            return tenants::free_address(scope, &used).map(|ipv4| (ipv4, problem));
         }
         let blocks = tenants::held_blocks(&self.cfg, entries);
         let candidates = if blocks.is_empty() {
@@ -6630,7 +8031,7 @@ impl ServiceHandler {
         candidates
             .iter()
             .find(|ip| !used.contains(ip))
-            .map(|ip| ip.to_string())
+            .map(|ip| (ip.to_string(), problem))
             .ok_or_else(|| {
                 CallError::capacity(
                     format!("the service subnet {cidr} has no free address (.10-.239)"),
@@ -6663,8 +8064,8 @@ impl ServiceHandler {
         }
     }
 
-    /// Proposes a create's changes and answers the new service's view. A create that left no instance is undone: its
-    /// record goes and the secret files it made (`made`) are removed.
+    /// Proposes a create's changes and answers the new service's view. A create that left no instance is undone.
+    /// A fresh capped create whose initial start failed also rolls back its instance and other new service objects.
     #[allow(clippy::too_many_arguments)]
     fn settle_create(
         &self,
@@ -6677,9 +8078,30 @@ impl ServiceHandler {
         now: u64,
     ) -> Result<Value, CallError> {
         let id = config.entry_id();
-        let outcomes = {
+        let (outcomes, attempt) = {
             let mut kernel = lock(&self.kernel)?;
-            kernel.propose(changes, now).map_err(|_| internal())?
+            let attempt = if config.start
+                && config.function.is_none()
+                && config
+                    .limits
+                    .as_ref()
+                    .is_some_and(crate::service::Limits::has_io_limits)
+            {
+                Some(kernel.prepare_capped_service_create(config).ok_or_else(|| {
+                    if let Some((secrets, seeded)) = made {
+                        cleanup_service_secrets(secrets, seeded);
+                    }
+                    service_refused(format!(
+                        "service {name} has previous objects from an earlier attempt: resolve their cleanup or retention before a fresh capped create"
+                    ))
+                })?)
+            } else {
+                None
+            };
+            (
+                kernel.propose(changes, now).map_err(|_| internal())?,
+                attempt,
+            )
         };
         let failed = service_wiring::failed_for(&outcomes, &[id.as_str()]);
         if failed {
@@ -6688,14 +8110,46 @@ impl ServiceHandler {
                 config.instance, config.project
             )) {
                 Ok(found) => {
-                    // The instance exists, so its record stays: the effect journal holds the create as applied, never
-                    // as an open intent, and the owner is told what is there and what to do next.
+                    // The create is journalled as applied. A fresh capped create is compensated if its start failed;
+                    // other failures keep the existing stopped-instance recovery path.
                     let why = service_wiring::failure_reason(&outcomes, &[id.as_str()])
                         .unwrap_or_else(|| "the kernel recorded no reason".to_string());
                     let why = crate::service::redact_log(
                         &why,
                         &service_secret_values(&self.cfg.state_dir.join("secrets")),
                     );
+                    if found["status"].as_str() == Some("Stopped")
+                        && let Some(attempt) = attempt
+                    {
+                        let removal =
+                            lock(&self.kernel)?.rollback_capped_service_create(attempt, now);
+                        let cleaned = removal.as_ref().is_ok_and(|removal| {
+                            let changed = removal
+                                .changed
+                                .iter()
+                                .map(|entry| entry.0.as_str())
+                                .collect::<Vec<_>>();
+                            !service_wiring::failed_for(&removal.outcomes, &changed)
+                                && removal
+                                    .run
+                                    .as_ref()
+                                    .is_ok_and(|run| run.as_ref().is_none_or(|run| !run.partial))
+                        });
+                        let cleaned = cleaned
+                            && made.is_none_or(|(secrets, seeded)| {
+                                cleanup_service_secrets(secrets, seeded);
+                                service_secret_names(secrets)
+                                    .is_ok_and(|names| names.is_subset(seeded))
+                            });
+                        let left = if cleaned {
+                            "nothing was left behind"
+                        } else {
+                            "the cleanup did not complete; check service_list and plan_list before retrying"
+                        };
+                        return Err(service_refused(format!(
+                            "create service {name} from template {template_name}: {why}; {left}"
+                        )));
+                    }
                     // Only a state that was read is stated.
                     let left = match found["status"].as_str() {
                         Some("Stopped") => {
@@ -6823,6 +8277,12 @@ fn service_name(args: &Value) -> Result<String, CallError> {
         .ok_or_else(|| CallError::Invalid("name: expected a service name".into()))
 }
 
+/// The approved entry carries its own bound arguments: no internal call can pair the proof with other arguments.
+enum ServiceCall {
+    Direct(Value),
+    ApprovedDatabase(ApprovedDatabase),
+}
+
 impl ToolHandler for ServiceHandler {
     fn call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
         // A program this node only records is the node's own row, read from its record before Incus is asked, and
@@ -6836,12 +8296,34 @@ impl ToolHandler for ServiceHandler {
             && let Ok(Some(record)) = crate::external::find(&self.cfg.state_dir, name)
         {
             let up = crate::external::reachable(&record.address);
-            return Ok(crate::external::view(
+            return Ok(crate::service::without_record(crate::external::view(
                 &record,
                 if up { "up" } else { "down" },
-            ));
+            )));
         }
-        let mut answer = self.call_service(args.clone(), caller)?;
+        if self.verb == "reach_list" {
+            if caller.scope < Scope::Doctor {
+                return Err(CallError::Forbidden {
+                    verb: self.verb.into(),
+                });
+            }
+            arca_api::conforms(
+                &(arca_api::verb("reach_list")
+                    .expect("registered verb")
+                    .params)(),
+                &args,
+            )
+            .map_err(CallError::Invalid)?;
+            return Ok(
+                json!({"connectors":crate::reach::reach_rows(&self.kernel, &self.cfg, &self.exec, caller)?}),
+            );
+        }
+        let direction = match self.verb {
+            "reach_connect" => "service_create",
+            "reach_disconnect" => "service_remove",
+            verb => verb,
+        };
+        let mut answer = self.call_service(ServiceCall::Direct(args.clone()), caller, direction)?;
         // The list shows each recorded program as a row of its own kind, beside the services.
         if self.verb == "service_list"
             && args.get("tenant").is_none()
@@ -6849,10 +8331,9 @@ impl ToolHandler for ServiceHandler {
             && let Ok(held) = crate::external::read(&self.cfg.state_dir)
             && !held.is_empty()
         {
-            rows.extend(
-                held.iter()
-                    .map(|record| crate::external::view(record, "recorded")),
-            );
+            rows.extend(held.iter().map(|record| {
+                crate::service::without_record(crate::external::view(record, "recorded"))
+            }));
             rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         }
         Ok(answer)
@@ -6860,8 +8341,33 @@ impl ToolHandler for ServiceHandler {
 }
 
 impl ServiceHandler {
-    fn call_service(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
+    /// Only a consumed postgres_create grant produces this proof. The arguments come from the proof itself,
+    /// with no remapping of the verb's grant to a service grant and no caller-controlled approval flag.
+    fn create_approved_database(
+        &self,
+        proof: ApprovedDatabase,
+        caller: &Caller,
+    ) -> Result<Value, CallError> {
+        if let Some(refusal) =
+            service_external::recorded_refusal(&self.cfg, self.verb, proof.args())
+        {
+            return Err(refusal);
+        }
+        self.call_service(ServiceCall::ApprovedDatabase(proof), caller, self.verb)
+    }
+
+    fn call_service(
+        &self,
+        call: ServiceCall,
+        caller: &Caller,
+        direction: &str,
+    ) -> Result<Value, CallError> {
+        let (mut args, database_approval) = match call {
+            ServiceCall::Direct(args) => (args, None),
+            ServiceCall::ApprovedDatabase(proof) => (proof.args().clone(), Some(proof)),
+        };
         let allowed: &[&str] = match self.verb {
+            "reach_connect" => &["kind", "name", "approval", "image", "templateDigest"],
             "service_create" => &[
                 "name",
                 "template",
@@ -6874,6 +8380,8 @@ impl ServiceHandler {
                 "privatePort",
                 "destinations",
                 "settings",
+                // Another build of the template's own image, by digest (`service_update::template_at`).
+                "digest",
                 // Only an approved proposal carries it: the one-shot grant of its approval.
                 "approval",
                 // What a proposal is given when it is made: the image the template names and the fingerprint of
@@ -6881,23 +8389,41 @@ impl ServiceHandler {
                 // reads, and refused when they differ: they can only refuse, never widen.
                 "image",
                 "templateDigest",
+                // What a proposal is given when it is made: the `raw.lxc` lines the template gives, for the card.
+                "rawLxc",
             ],
             "service_status" => &["name"],
             "service_logs" => &["name", "lines"],
             "service_update" => &[
                 "name",
+                "settings",
                 "digest",
                 "timeoutSeconds",
                 "follow",
                 "eraseData",
                 // What an update of the service's no-new-privileges sets, so its card says it.
                 "noNewPrivileges",
+                // The same rebuild also makes the service what its template says now; only an approved card runs it.
+                "withTemplate",
+                // What a proposal with withTemplate is given when it is made: the template's difference, for the card.
+                "changes",
                 // Only an approved proposal carries it: the one-shot grant of its approval.
                 "approval",
             ],
-            "service_remove" | "service_import" | "service_release" => &["name", "approval"],
+            "service_reconfigure" => &[
+                "name",
+                // What a proposal is given when it is made: the difference from the template, which the card shows.
+                "changes",
+                // Only an approved proposal carries it: the one-shot grant of its approval.
+                "approval",
+            ],
+            "service_rebind" => &["name", "binding", "approval"],
+            "service_remove" | "service_import" | "service_release" | "reach_disconnect" => {
+                &["name", "approval"]
+            }
             "service_connect" | "service_disconnect" => &["from", "to"],
             "service_secret_set" => &["name", "key", "value"],
+            "service_labels_set" => &["name", "labels"],
             "service_publish" => &["name", "reach", "approval"],
             "service_unpublish" => &["name"],
             "function_create" => &[
@@ -6910,6 +8436,7 @@ impl ServiceHandler {
                 "secrets",
                 "links",
                 "destinations",
+                "internet",
                 "triggers",
                 "limits",
                 "concurrency",
@@ -6921,6 +8448,7 @@ impl ServiceHandler {
             "function_secret_set" => &["name", "key", "value"],
             "function_run" => &["name"],
             "function_runs" => &["name", "limit", "run"],
+            "route_add" | "route_remove" | "route_list" => service_routes::allowed(self.verb),
             _ => &[],
         };
         let object = args
@@ -6929,8 +8457,15 @@ impl ServiceHandler {
         // A publication, an import and a release act on the node and take no tenant: the field is not theirs.
         let takes_tenant = !matches!(
             self.verb,
-            "service_publish" | "service_unpublish" | "service_import" | "service_release"
-        ) && !self.verb.starts_with("function_");
+            "service_publish"
+                | "service_unpublish"
+                | "service_import"
+                | "service_rebind"
+                | "service_release"
+                | "reach_connect"
+                | "reach_disconnect"
+        ) && !self.verb.starts_with("function_")
+            && !self.verb.starts_with("route_");
         if let Some(key) = object
             .keys()
             .find(|key| !(takes_tenant && *key == "tenant") && !allowed.contains(&key.as_str()))
@@ -6943,7 +8478,14 @@ impl ServiceHandler {
         }
         if matches!(
             self.verb,
-            "service_create" | "service_update" | "service_import" | "service_release"
+            "service_create"
+                | "service_update"
+                | "service_reconfigure"
+                | "service_import"
+                | "service_rebind"
+                | "reach_connect"
+                | "reach_disconnect"
+                | "service_release"
         ) && caller.scope < Scope::Doctor
         {
             return Err(CallError::Forbidden {
@@ -6955,12 +8497,15 @@ impl ServiceHandler {
             "service_connect"
                 | "service_disconnect"
                 | "service_secret_set"
+                | "service_labels_set"
                 | "service_publish"
                 | "service_unpublish"
                 | "function_create"
                 | "function_remove"
                 | "function_secret_set"
                 | "function_run"
+                | "route_add"
+                | "route_remove"
         ) && caller.scope < Scope::Doctor
         {
             return Err(CallError::Forbidden {
@@ -6973,32 +8518,60 @@ impl ServiceHandler {
         if node_only_looks(&self.cfg)
             && !matches!(
                 self.verb,
-                "service_list" | "service_status" | "service_logs"
+                "service_list" | "service_status" | "service_logs" | "route_list"
             )
         {
             return Err(only_looks());
         }
-        let preapproved = matches!(
-            self.verb,
-            "service_create"
-                | "service_remove"
-                | "service_update"
-                | "service_publish"
-                | "service_import"
-                | "service_release"
-                | "function_create"
-                | "function_remove"
-        ) && args
-            .get("approval")
-            .and_then(Value::as_str)
-            .is_some_and(|grant| {
-                lock(&self.kernel)
-                    .map(|mut kernel| kernel.consume_action_grant(self.verb, &args, grant))
-                    .unwrap_or(false)
-            });
+        let preapproved = database_approval.is_some()
+            || matches!(
+                self.verb,
+                "service_create"
+                    | "service_remove"
+                    | "service_update"
+                    | "service_reconfigure"
+                    | "service_publish"
+                    | "service_import"
+                    | "service_rebind"
+                    | "reach_connect"
+                    | "reach_disconnect"
+                    | "service_release"
+                    | "function_create"
+                    | "function_remove"
+            ) && args
+                .get("approval")
+                .and_then(Value::as_str)
+                .is_some_and(|grant| {
+                    lock(&self.kernel)
+                        .map(|mut kernel| kernel.consume_action_grant(self.verb, &args, grant))
+                        .unwrap_or(false)
+                });
+        if self.verb == "service_rebind" && !preapproved {
+            return Err(import_not_approved());
+        }
+        if self.verb == "reach_disconnect" && !preapproved {
+            return Err(import_not_approved());
+        }
+        if self.verb == "reach_connect" {
+            if !preapproved {
+                return Err(import_not_approved());
+            }
+            if args["kind"] != "tailscale" {
+                return Err(CallError::Invalid("kind: expected tailscale".into()));
+            }
+            // Consume the grant against the original reach arguments before reusing the create path.
+            let name = service_reach::connect_name(&args, lock(&self.kernel)?.host())?;
+            args.as_object_mut().expect("checked object").remove("kind");
+            args["name"] = json!(name);
+            args["template"] = json!("tailscale");
+            args["start"] = json!(false);
+            if let Some(refusal) = service_external::recorded_refusal(&self.cfg, direction, &args) {
+                return Err(refusal);
+            }
+        }
         let _publish = matches!(
             self.verb,
-            "service_publish" | "service_unpublish" | "service_remove"
+            "service_publish" | "service_unpublish" | "service_remove" | "reach_disconnect"
         )
         .then(|| self.exec.publish_gate.blocking_lock());
         let _write = if matches!(
@@ -7007,12 +8580,73 @@ impl ServiceHandler {
                 | "service_connect"
                 | "service_disconnect"
                 | "service_secret_set"
+                | "service_labels_set"
                 | "service_import"
+                | "service_rebind"
+                | "reach_connect"
                 | "service_release"
                 | "function_create"
                 | "function_secret_set"
+                | "route_add"
+                | "route_remove"
         ) {
             Some(self.writes.lock().map_err(|_| internal())?)
+        } else {
+            None
+        };
+        // Compare every bound fact before even adoption can write a record. Keep this content for the create below:
+        // a concurrent template edit cannot change what is created after this comparison. The normal service guards
+        // still run, using the same functions and refusals, and no token or wire call can select this branch.
+        let database_content = if database_approval.is_some() {
+            let template_name = crate::service::DATABASE_TEMPLATE;
+            let content = crate::service::load_template_content(
+                &self.cfg.state_dir.join("templates"),
+                template_name,
+            )
+            .map_err(database_template_error)?;
+            let template = &content.template;
+            kernel_access_for(
+                &self.cfg,
+                template,
+                false,
+                Some(KernelAccessCall {
+                    stated: args.get("kernelAccess"),
+                    approved: true,
+                }),
+            )?;
+            let hosts = template.private_port.as_ref().and_then(|_| {
+                host_observation(&UnixIncus::new(self.cfg.incus.socket.clone())).ok()
+            });
+            private_port_for(
+                &self.cfg,
+                template,
+                false,
+                args.get("privatePort"),
+                hosts.as_ref(),
+                Some(PrivatePortCall {
+                    stated: args.get("privatePort"),
+                    approved: true,
+                }),
+            )?;
+            if args["template"].as_str() != Some(template_name)
+                || args["image"].as_str() != Some(crate::service::template_image(template).as_str())
+                || args["templateDigest"].as_str() != content.digest.as_deref()
+            {
+                return Err(template_not_the_one_stated(template_name));
+            }
+            if args.get("templateDigest").is_none() {
+                return Err(template_not_bound(template_name));
+            }
+            destinations_for(
+                &self.cfg,
+                args["name"].as_str().unwrap_or_default(),
+                false,
+                Some(DestinationsCall {
+                    stated: args.get("destinations"),
+                    approved: true,
+                }),
+            )?;
+            Some(content)
         } else {
             None
         };
@@ -7040,7 +8674,7 @@ impl ServiceHandler {
         let only_looks = node_only_looks(&self.cfg);
         let reading = matches!(
             self.verb,
-            "service_list" | "service_status" | "service_logs"
+            "service_list" | "service_status" | "service_logs" | "route_list"
         );
         let mut reads_as_it_is = only_looks && reading && tenant.is_none();
         if tenant.is_none() && no_service_project_asked(&self.cfg) {
@@ -7066,14 +8700,22 @@ impl ServiceHandler {
             }
             _ => service_project(&self.cfg)?,
         };
+        if self.verb == "service_update" && args.get("settings").is_some() {
+            if !preapproved {
+                return Err(service_refused(
+                    "VM settings require an owner-approved action_propose card",
+                ));
+            }
+            let _write = self.writes.lock().map_err(|_| internal())?;
+            return self.update_vm_settings(&args);
+        }
         let read = UnixIncus::new(self.cfg.incus.socket.clone());
         let subject = read_subject(self.verb, &args);
-        // Only a create needs an instance's live state: the addresses and the interfaces that are in no record.
-        let picks_an_address = matches!(self.verb, "service_create" | "function_create");
+        // No call waits for every instance's live state: a create reads that of the instances its address or MAC check
+        // is about, when it makes that check.
         let rows = service_listing(
             &read,
             None,
-            picks_an_address,
             &subject,
             nothing_changed(self.verb, preapproved),
         )?;
@@ -7084,15 +8726,7 @@ impl ServiceHandler {
         // Adopting writes a record into the desired state, which a node that only looks never does: an instance it holds
         // no record of is shown as it is, and marked.
         if managed && tenant.is_none() && !only_looks {
-            adopt_services(
-                &self.kernel,
-                &self.cfg,
-                &entries,
-                &rows,
-                &cidr,
-                &gateway,
-                now,
-            )?;
+            adopt_services(&self.kernel, &self.cfg, &rows, &cidr, &gateway, now)?;
             entries = {
                 let kernel = lock(&self.kernel)?;
                 kernel.entries().to_vec()
@@ -7125,6 +8759,12 @@ impl ServiceHandler {
         if let Some(refusal) = function_handlers::kind_refusal(self.verb, &args, &all_entries) {
             return Err(refusal);
         }
+        if self.verb == "service_labels_set" {
+            return self.call_labels(&args, &entries);
+        }
+        if self.verb.starts_with("route_") {
+            return self.call_routes(&args, caller, &entries, now);
+        }
         if matches!(
             self.verb,
             "service_connect"
@@ -7141,6 +8781,7 @@ impl ServiceHandler {
             // going has been stopped; a run and the two reads take none.
             return self.call_function(
                 &args,
+                caller,
                 &read,
                 &all_entries,
                 &all_rows,
@@ -7150,7 +8791,7 @@ impl ServiceHandler {
                 preapproved,
             );
         }
-        match self.verb {
+        match direction {
             "service_list" => {
                 let mut views = Vec::new();
                 let records = service_entries(&entries);
@@ -7159,14 +8800,14 @@ impl ServiceHandler {
                     .map(|(_, config)| config.instance.clone())
                     .collect();
                 let mut templates = BTreeMap::new();
-                for (_, config) in &records {
+                for (entry, config) in &records {
                     // A function is not a service: function_list shows it. Its instance's name stays known, so the
                     // rows below never show it as an instance nobody recorded.
                     if config.function.is_some() {
                         continue;
                     }
                     let live = service_live_in(&rows, &config.project, &config.instance);
-                    let mut view = crate::service::view(config, live);
+                    let mut view = lock(&self.kernel)?.service_view(&entry.id, config, live);
                     // A machine on a host bridge takes its address from that network: it is in no record, and the
                     // list reads no live state. Said so, so an empty address is not read as "has none".
                     if config.on_host_bridge() {
@@ -7212,9 +8853,9 @@ impl ServiceHandler {
                 let record = service_entries(&entries)
                     .into_iter()
                     .find(|(_, config)| config.name == name);
-                if let Some((_, config)) = record {
+                if let Some((entry, config)) = record {
                     let live = service_live_in(&rows, &config.project, &config.instance);
-                    let mut view = crate::service::view(&config, live);
+                    let mut view = lock(&self.kernel)?.service_view(&entry.id, &config, live);
                     // A machine on a host bridge has its address only in its live state, so this one call reads the
                     // state of this one instance, when it runs. A service on the service network has its address
                     // in its record, and nothing is read for it. A read that fails still answers: the address is
@@ -7251,12 +8892,31 @@ impl ServiceHandler {
                     if let Some(settings) = config.vm.as_ref().and_then(|vm| vm.guest_settings()) {
                         view["settings"] = settings;
                     }
+                    if let Some(limits) = config
+                        .limits
+                        .as_ref()
+                        .filter(|limits| limits.has_io_limits())
+                    {
+                        if !view["settings"].is_object() {
+                            view["settings"] = json!({});
+                        }
+                        view["settings"]["limits"] = json!(limits);
+                        if let Some(configured) = view["settings"]["limits"].as_object_mut() {
+                            configured.retain(|_, value| !value.is_null());
+                        }
+                    }
                     if config.can_follow_automagik() {
                         view["follow"] = json!(config.follows_automagik());
                     }
                     // The version it was created with beside the one its installed template names now.
-                    if let Some(update) = service_update(&self.cfg, &mut BTreeMap::new(), &config) {
+                    let mut templates = BTreeMap::new();
+                    if let Some(update) = service_update(&self.cfg, &mut templates, &config) {
                         view["update"] = update;
+                    }
+                    // That it has a formula to update its app, and where the formula comes from: its installed
+                    // template. A service without one answers as it always did.
+                    if let Some(formula) = service_app_update(&self.cfg, &mut templates, &config) {
+                        view["appUpdate"] = formula;
                     }
                     // Whether the access its record names is the one that stands: the device on the instance, and
                     // the listener of this server.
@@ -7271,7 +8931,7 @@ impl ServiceHandler {
                     // address on this host. An address that cannot be read now is not called missing.
                     if let Some(private) = &config.private_port {
                         let hosts = host_observation(&read).ok();
-                        let problem = private_port_problem(private, live, hosts.as_ref());
+                        let problem = private_port_problem(&config, private, live, hosts.as_ref());
                         view["privatePort"]["ready"] = json!(problem.is_none());
                         if let Some(problem) = problem {
                             view["privatePort"]["problem"] = json!(problem);
@@ -7334,48 +8994,59 @@ impl ServiceHandler {
                 );
                 // A virtual machine's log is its console: an exec needs a guest agent the image may not run.
                 // A node that only looks runs no command inside an instance, so it reads the console log, and says so.
-                let journal = if !reads_as_it_is
-                    && !config.adopted
-                    && config.vm.is_none()
-                    && config.tenant.is_none()
-                    && config.source["protocol"] != "oci"
-                {
-                    if let Some(_permit) = self.exec.journal_permit() {
-                        let target = self.exec_target(&entry, &config)?;
-                        // A window of the lines asked for can start inside a key: `redact_blocks` hides a text
-                        // from its start to an END line no BEGIN line comes before. Reading more lines than asked
-                        // would push a busy service's journal over the exec cap, and its log to the console's.
-                        let cmd = arca_incus::exec::ExecCommand::Journal(
-                            arca_incus::exec::JournalLines::new(lines).map_err(|_| {
-                                CallError::Invalid("lines: expected 1 to 200".into())
-                            })?,
-                        );
-                        match self.exec.run(
-                            &target,
-                            &caller.token_id,
-                            self.verb,
-                            &cmd,
-                            &service_secret_values(&self.cfg.state_dir.join("secrets")),
-                            None,
-                        ) {
-                            Ok(text) => String::from_utf8(text).ok(),
-                            Err(error) if error.ownership() => return Err(error.call_error()),
-                            Err(_) => None,
+                // When the journal is not read, the answer says why in plain words, so an empty answer is never silent.
+                let journal: Result<String, String> = if reads_as_it_is {
+                    Err(JOURNAL_WATCH_ONLY.into())
+                } else if config.adopted {
+                    Err("the service is adopted, and Arca runs no command inside an adopted instance".into())
+                } else if config.vm.is_some() {
+                    Err("a virtual machine's log is its console: reading its journal needs a guest agent its image may not run".into())
+                } else if config.tenant.is_some() {
+                    Err(
+                        "the service is a tenant's, and a tenant's log is read from its console"
+                            .into(),
+                    )
+                } else if config.source["protocol"] == "oci" {
+                    Err("an OCI container's log is its console".into())
+                } else if let Some(_permit) = self.exec.journal_permit() {
+                    let target = self.exec_target(&entry, &config)?;
+                    // A window of the lines asked for can start inside a key: `redact_blocks` hides a text
+                    // from its start to an END line no BEGIN line comes before. Reading more lines than asked
+                    // would push a busy service's journal over the exec cap, and its log to the console's.
+                    let cmd = arca_incus::exec::ExecCommand::Journal(
+                        arca_incus::exec::JournalLines::new(lines)
+                            .map_err(|_| CallError::Invalid("lines: expected 1 to 200".into()))?,
+                    );
+                    match self.exec.run(
+                        &target,
+                        &caller.token_id,
+                        self.verb,
+                        &cmd,
+                        &service_secret_values(&self.cfg.state_dir.join("secrets")),
+                        None,
+                    ) {
+                        Ok(text) => String::from_utf8(text)
+                            .map_err(|_| "the journal's answer was not text".to_string()),
+                        Err(error) if error.ownership() => return Err(error.call_error()),
+                        Err(error) => {
+                            Err(journal_not_read(&error, self.exec.hung_retry_in(&target)))
                         }
-                    } else {
-                        None
                     }
                 } else {
-                    None
+                    Err("four journal reads were already running on this node; ask again in a moment".into())
                 };
-                let text = match journal {
-                    Some(text) => text,
-                    None => read.get_text(&path).map_err(|error| match error {
-                        arca_incus::IncusError::Status { code: 404, .. } => {
-                            service_not_found(format!("service {name}: no log"))
-                        }
-                        _ => service_refused(format!("read service {name}'s log")),
-                    })?,
+                let (text, source, not_read) = match journal {
+                    Ok(text) => (text, "journal", None),
+                    Err(why) => (
+                        read.get_text(&path).map_err(|error| match error {
+                            arca_incus::IncusError::Status { code: 404, .. } => {
+                                service_not_found(format!("service {name}: no log"))
+                            }
+                            _ => service_refused(format!("read service {name}'s log")),
+                        })?,
+                        "console",
+                        Some(why),
+                    ),
                 };
                 let mut secrets = service_secret_values(&self.cfg.state_dir.join("secrets"));
                 let envkeys = row["config"][crate::service::ENVKEYS_KEY]
@@ -7390,8 +9061,20 @@ impl ServiceHandler {
                 }
                 // A PEM block is hidden whole before the log is cut into lines: cut first, its lines are no longer
                 // one block. Each line is then cleaned and hidden again, a secret of several lines line by line.
-                let text = crate::service::redact_blocks(&text);
-                let hidden = crate::service::values_to_hide(&secrets);
+                let connector = crate::reach::kind(&self.cfg, &config).is_some();
+                let identifiers = if connector {
+                    crate::reach::connector_log_identifiers(&text)
+                } else {
+                    Vec::new()
+                };
+                let (text, hidden) = if connector {
+                    crate::reach::connector_log(&text, &secrets)
+                } else {
+                    (
+                        crate::service::redact_blocks(&text),
+                        crate::service::values_to_hide(&secrets),
+                    )
+                };
                 let mut lines_out = Vec::new();
                 for line in text.split(['\n', '\r']) {
                     if line.trim().is_empty() {
@@ -7399,17 +9082,27 @@ impl ServiceHandler {
                     }
                     let clean = crate::service::clean_log(line);
                     if !clean.is_empty() {
-                        lines_out.push(json!(crate::service::redact_hidden(&clean, &hidden)));
+                        let hidden = crate::service::redact_hidden(&clean, &hidden);
+                        lines_out.push(json!(if connector {
+                            let finished = crate::reach::finish_connector_log(&hidden);
+                            crate::reach::redact_connector_identifiers(&finished, &identifiers)
+                        } else {
+                            hidden
+                        }));
                     }
                 }
                 let start = lines_out.len().saturating_sub(lines as usize);
-                let mut answer = json!({ "lines": &lines_out[start..] });
+                let mut answer = json!({ "lines": &lines_out[start..], "source": source });
+                if let Some(why) = not_read {
+                    answer["journalNotRead"] = json!(why);
+                }
                 if reads_as_it_is {
                     answer["note"] = json!(CONSOLE_LOG_NOTE);
                 }
                 Ok(answer)
             }
             "service_update" => self.call_update(&args, &entries, preapproved),
+            "service_reconfigure" => self.call_reconfigure(&args, &entries, preapproved),
             "service_remove" => {
                 let name = service_name(&args)?;
                 let approval = args["approval"]
@@ -7433,7 +9126,20 @@ impl ServiceHandler {
                 {
                     return Err(refusal);
                 }
+                let reach_edge = if self.verb == "reach_disconnect" {
+                    Some(self.disconnect_reach(&name, caller, &entries, now)?)
+                } else {
+                    None
+                };
                 let id = entry.id.clone();
+                let rebound = lock(&self.kernel)?.service_has_binding(&id);
+                let removal_refused = |record_removed| {
+                    if rebound {
+                        rebound_service_removal_refused(&read, &config, record_removed)
+                    } else {
+                        service_removal_refused(&read, &config)
+                    }
+                };
                 let spent = if preapproved {
                     lock(&self.kernel)?.spend_service_removal_authorized(&id)
                 } else {
@@ -7458,6 +9164,18 @@ impl ServiceHandler {
                         })?
                 };
                 self.logout_before_remove(&entry, &config, caller);
+                // The edges this service is linked to, with the addresses they allow the PROXY header from now: the
+                // removal takes its grant off each, and its Caddyfile is written again once the removal ran.
+                let edges = service_entries(&entries)
+                    .into_iter()
+                    .filter(|(_, other)| {
+                        reach_edge.as_ref().and_then(|edge| edge["name"].as_str())
+                            != Some(other.name.as_str())
+                            && other.edge.is_some()
+                            && other.incoming.iter().any(|grant| grant.consumer == name)
+                    })
+                    .map(|(edge, cfg)| (edge.id, crate::route::linked(&cfg.incoming)))
+                    .collect::<Vec<_>>();
                 let _write = self.writes.lock().map_err(|_| internal())?;
                 let removal = lock(&self.kernel)?
                     .remove_service_spent(spent, now)
@@ -7468,9 +9186,7 @@ impl ServiceHandler {
                                 message: refusal.to_string(),
                             }
                         }
-                        crate::kernel::ServiceRemovalError::Proposal(_) => {
-                            service_removal_refused(&read, &config)
-                        }
+                        crate::kernel::ServiceRemovalError::Proposal(_) => removal_refused(false),
                         // A function came to link to it after the check above: the kernel refused under its own
                         // lock, and the approval this removal ran on is spent.
                         crate::kernel::ServiceRemovalError::LinkedFunctions(functions) => {
@@ -7488,7 +9204,7 @@ impl ServiceHandler {
                         .as_ref()
                         .map_or(true, |run| run.as_ref().is_some_and(|run| run.partial))
                 {
-                    return Err(service_removal_refused(&read, &config));
+                    return Err(removal_refused(true));
                 }
                 let secrets = self.cfg.state_dir.join("secrets").join(&id.0);
                 let _ = std::fs::remove_dir_all(secrets);
@@ -7496,7 +9212,21 @@ impl ServiceHandler {
                 if tenant.is_none() {
                     self.drop_fetched_images(&read, &config);
                 }
-                Ok(json!({ "removed": true }))
+                let edges = edges
+                    .iter()
+                    .filter_map(|(edge, before)| self.edge_relinked(edge, before, caller))
+                    .collect::<Vec<_>>();
+                if let Some(edge) = reach_edge {
+                    Ok(json!({ "removed": true, "edge": edge }))
+                } else if edges.is_empty() {
+                    Ok(json!({ "removed": true }))
+                } else {
+                    Ok(json!({ "removed": true, "edges": edges }))
+                }
+            }
+            "service_rebind" => {
+                let mut kernel = lock(&self.kernel)?;
+                crate::service_rebind::execute(&self.cfg, &mut kernel, &args, now)
             }
             "service_import" => {
                 let name = service_name(&args)?;
@@ -7506,35 +9236,40 @@ impl ServiceHandler {
                 let done = crate::service_import::import(&self.cfg, &name, &entries, now)?;
                 // The mark is on the instance now. Its record is made from it, exactly as a restart reads it.
                 // The import landed and its approval is used: the caller is told to look, never to ask for it again.
-                let rows = match read_again_once(
-                    &read,
-                    "/1.0/instances?all-projects=true&recursion=1",
-                ) {
-                    Ok(rows) => rows.as_array().cloned().unwrap_or_default(),
-                    Err(arca_incus::IncusError::Status { code: 404, .. }) => Vec::new(),
-                    Err(error) => {
-                        return Err(incus_read_told(
-                            &error,
-                            "the instances",
-                            &subject,
-                            "The instance carries Arca's mark already, and its record is made by the next service call that Incus answers: service_list shows it. Do not propose the import again.",
-                        ));
-                    }
-                };
-                adopt_services(
-                    &self.kernel,
-                    &self.cfg,
-                    &entries,
-                    &rows,
-                    &cidr,
-                    &gateway,
-                    now,
-                )?;
+                let record_pending = "The instance carries Arca's mark already, and its record is made by the next service call that Incus answers: service_list shows it. Do not propose the import again.";
+                let rows =
+                    match read_again_once(&read, "/1.0/instances?all-projects=true&recursion=1") {
+                        Ok(rows) => rows.as_array().cloned().unwrap_or_default(),
+                        Err(arca_incus::IncusError::Status { code: 404, .. }) => Vec::new(),
+                        Err(error) => {
+                            return Err(incus_read_told(
+                                &error,
+                                "the instances",
+                                &subject,
+                                record_pending,
+                            ));
+                        }
+                    };
+                let skipped = adopt_services(&self.kernel, &self.cfg, &rows, &cidr, &gateway, now)?;
                 let entries = lock(&self.kernel)?.entries().to_vec();
                 let Some((_, config)) = service_entries(&entries)
                     .into_iter()
                     .find(|(_, config)| config.name == name && config.adopted)
                 else {
+                    if self
+                        .cfg
+                        .kernel
+                        .import_services
+                        .iter()
+                        .find(|listed| listed.name == name)
+                        .is_some_and(|listed| {
+                            skipped.contains(&(listed.project.clone(), name.clone()))
+                        })
+                    {
+                        return Err(service_refused(format!(
+                            "import service {name}: {record_pending}"
+                        )));
+                    }
                     return Err(service_refused(format!(
                         "import service {name}: the instance is marked, but its keys no longer read as a service record; service_list shows it as failed, and service_release takes the mark off"
                     )));
@@ -7553,7 +9288,8 @@ impl ServiceHandler {
                 if !preapproved {
                     return Err(import_not_approved());
                 }
-                let record = service_entries(&entries)
+                let mut kernel = lock(&self.kernel)?;
+                let record = service_entries(kernel.entries())
                     .into_iter()
                     .find(|(_, config)| config.name == name);
                 let Some((entry, config)) = record else {
@@ -7565,8 +9301,14 @@ impl ServiceHandler {
                     )));
                 }
                 // The key goes first: while the instance carries it, the next call would make the record again.
+                // Keep the absence read and record removal under the same lock as service removal.
+                let unlisted = self
+                    .cfg
+                    .kernel
+                    .import_service(&name, &config.project)
+                    .is_none();
                 let done = crate::service_import::release(&self.cfg, &name, &config.project)?;
-                let outcomes = lock(&self.kernel)?
+                let outcomes = kernel
                     .propose(
                         vec![crate::desired_store::EntryChange::Remove(entry.id.clone())],
                         now,
@@ -7577,13 +9319,20 @@ impl ServiceHandler {
                         "release service {name}: the instance is released, but Arca's record of it could not be removed"
                     )));
                 }
-                Ok(json!({
+                let mut result = json!({
                     "released": true,
                     "restored": done.restored,
                     "preImage": done.image,
-                }))
+                });
+                if unlisted {
+                    result["alreadyGone"] = json!(true);
+                }
+                Ok(result)
             }
             "service_create" => {
+                if self.verb == "reach_connect" {
+                    service_reach::edge_name(&entries)?;
+                }
                 let name = service_name(&args)?;
                 let template_name = args["template"]
                     .as_str()
@@ -7621,9 +9370,25 @@ impl ServiceHandler {
                 let templates_dir = self.cfg.state_dir.join("templates");
                 // The template's file and the scripts it names are read once, here. What the call states of them
                 // is compared with this read, and the service is made from this read and no other.
-                let content = crate::service::load_template_content(&templates_dir, template_name)
-                    .map_err(service_template_error)?;
-                let template = content.template.clone();
+                let content = match database_content {
+                    Some(content) => content,
+                    None => crate::service::load_template_content(&templates_dir, template_name)
+                        .map_err(service_template_error)?,
+                };
+                // A call that names a digest makes the service from that build of the template's own image, by the
+                // rule service_update moves one by: the source, the record and the image the call is held to are
+                // all at that digest.
+                let template = service_update::template_at(&content.template, args.get("digest"))?;
+                // A call that states the `raw.lxc` lines (a proposal fills them in for the card) states exactly the
+                // template's: it can only refuse, never widen.
+                if let Some(stated) = args.get("rawLxc")
+                    && *stated != json!(crate::service::template_raw_lxc(&template))
+                {
+                    return Err(CallError::Invalid(format!(
+                        "rawLxc: template {} gives its container other raw.lxc lines than the call states: the template changed after it was proposed. Propose the create again, so the owner's card says them",
+                        template.name
+                    )));
+                }
                 // Read before the create makes any secret: why this template is created stopped whatever `start` says.
                 let forced = crate::service::template_stopped_reason(
                     &template,
@@ -7750,11 +9515,19 @@ impl ServiceHandler {
                         }
                         VmNetwork::Managed => {}
                     }
-                    if let Some(mac) = &mac
-                        && (record_holds_mac(&entries, mac)
-                            || rows.iter().any(|row| instance_holds_mac(row, mac)))
-                    {
-                        return Err(service_refused(mac_held(mac)));
+                    // What the answer says about instances whose live state was not read.
+                    let mut problem = None;
+                    if let Some(mac) = &mac {
+                        // A MAC a guest set on a card of its own is only in its live state: the state of each running
+                        // instance with a card is read for it, and no other.
+                        if record_holds_mac(&entries, mac) {
+                            return Err(service_refused(mac_held(mac)));
+                        }
+                        let live = with_live_state(&read, &rows, holds_a_live_card);
+                        if live.rows.iter().any(|row| instance_holds_mac(row, mac)) {
+                            return Err(service_refused(mac_held(mac)));
+                        }
+                        problem = state_problem(&live.unread);
                     }
                     if let Some(refusal) = create_room_refusal(
                         &self.cfg,
@@ -7810,6 +9583,7 @@ impl ServiceHandler {
                         managed: matches!(network, VmNetwork::Managed),
                         vm: true,
                         host_bridge: matches!(network, VmNetwork::Host(_)),
+                        snapshots: false,
                     };
                     let pool = match bridged {
                         Some(bridged) => bridged.pool.clone(),
@@ -7820,7 +9594,8 @@ impl ServiceHandler {
                     let place = match network {
                         VmNetwork::Host(bridge) => VmPlace::Host { bridge, mac },
                         VmNetwork::Managed => {
-                            let ipv4 = self.free_address(
+                            let ipv4;
+                            (ipv4, problem) = self.free_address(
                                 &read,
                                 &cidr,
                                 &all_rows,
@@ -7871,6 +9646,9 @@ impl ServiceHandler {
                     if !config.start {
                         made["stoppedBecause"] = json!(stopped_because(start, forced));
                     }
+                    if let Some(problem) = problem {
+                        made["stateProblem"] = json!(problem);
+                    }
                     return Ok(made);
                 }
                 if bridged.is_some() && !managed {
@@ -7903,8 +9681,8 @@ impl ServiceHandler {
                     if template.lan.is_some() || template.publishable {
                         return Err(service_refused(tenant_host_port(template_name)));
                     }
-                    if template.no_new_privileges {
-                        return Err(service_refused(tenant_no_new_privileges(template_name)));
+                    if needs_low_level(&template) {
+                        return Err(service_refused(tenant_low_level(&template)));
                     }
                     if let Some(refusal) =
                         create_room_refusal(&self.cfg, &all_entries, Some(scope), &name, &template)
@@ -7912,13 +9690,13 @@ impl ServiceHandler {
                         return Err(refusal);
                     }
                 }
-                if template.no_new_privileges
+                if needs_low_level(&template)
                     && tenant.is_none()
-                    && let Some(why) = no_new_privileges_refusal(&read, template_name)
+                    && let Some(why) = low_level_refusal(&read, &template)
                 {
                     return Err(service_refused(why));
                 }
-                let ipv4 = self.free_address(
+                let (ipv4, problem) = self.free_address(
                     &read,
                     &cidr,
                     &all_rows,
@@ -7981,6 +9759,12 @@ impl ServiceHandler {
                 if !config.start {
                     made["stoppedBecause"] = json!(stopped_because(start, forced));
                 }
+                if config.run_tmpfs {
+                    service_update::say_run(&self.cfg, &config, &mut made);
+                }
+                if let Some(problem) = problem {
+                    made["stateProblem"] = json!(problem);
+                }
                 // The node's front was made, or made again at another address: every tenant service's ACL follows now.
                 let front = self
                     .cfg
@@ -7991,6 +9775,9 @@ impl ServiceHandler {
                 if tenant.is_none() && front == Some(name.as_str()) {
                     // This create holds the write gate already.
                     let _ = tenants::sync_front_held(&self.kernel, &self.cfg, now);
+                }
+                if self.verb == "reach_connect" {
+                    return self.finish_reach(&name, caller, now, template.autostart);
                 }
                 Ok(made)
             }

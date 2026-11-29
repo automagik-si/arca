@@ -11,7 +11,9 @@
 //! every proposed record against its action's own validation and the kernel's configured image, keeps only the waiting,
 //! unexpired proposals and rewrites it atomically. A file that cannot be read, holds a line that fails validation, or is too
 //! large is quarantined as `<name>.bad-<ts>` and the kernel starts with no proposals: this file can never stop a start. The
-//! file holds no approval string, proof or secret.
+//! file holds no approval string or proof. It holds what a proposal binds, and one action binds a secret: an
+//! `instance_import` keeps the source's cloud-init user data, which the run puts in the VM's seed. It stays in this file,
+//! which is mode 0600, until the next compaction after the proposal is run, declined or lapses. No listing shows it.
 //!
 //! Appending keeps the journal bounded as well: once the file passes [`MAX_COMPACT_BYTES`] it is compacted to the waiting set
 //! before the call returns. A stale temporary file from a compaction that a crash interrupted is removed when the kernel next
@@ -34,6 +36,10 @@ use serde_json::{Value, json};
 pub const ACTION_PROPOSALS_FILE: &str = "action-proposals.jsonl";
 /// How many unexpired action proposals may wait at once. A ninth is refused.
 pub const MAX_WAITING: usize = 8;
+
+/// How long after it was made a proposal may be held open for the owner's signed-in session: a day. A held proposal lapses
+/// a day after it was made at the latest, so undecided plans never keep the queue full for good.
+pub const HOLD_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 /// How many accepted proposals one token may make in [`PROPOSAL_RATE_WINDOW_MS`].
 pub const PROPOSAL_RATE_MAX: usize = 30;
 /// The per-token proposal window: ten minutes.
@@ -51,7 +57,9 @@ pub enum ActionKind {
     ServiceCreate,
     ServiceRemove,
     ServiceUpdate,
+    ServiceReconfigure,
     ServiceImport,
+    ServiceRebind,
     ServiceRelease,
     ServicePublish,
     ServiceUnpublish,
@@ -68,12 +76,20 @@ pub enum ActionKind {
     InstanceRestart,
     TenantCreate,
     TenantRemove,
+    TenantImageImport,
     DeployRemove,
     FunctionCreate,
     FunctionRemove,
     HostNetworkRestore,
     InstanceMove,
     InstanceMoveFinish,
+    ReachConnect,
+    ReachDisconnect,
+    RouteAdd,
+    RouteRemove,
+    InstanceImport,
+    InstanceImportUndo,
+    GithubLink,
 }
 
 /// `text` as one line of a card: control characters become spaces, and past `max` characters it ends in an ellipsis.
@@ -133,11 +149,13 @@ fn setting_words(value: &Value) -> String {
 
 impl ActionKind {
     /// Every allowed action, in the order the table documents them.
-    pub const ALL: [ActionKind; 26] = [
+    pub const ALL: [ActionKind; 36] = [
         Self::ServiceCreate,
         Self::ServiceRemove,
         Self::ServiceUpdate,
+        Self::ServiceReconfigure,
         Self::ServiceImport,
+        Self::ServiceRebind,
         Self::ServiceRelease,
         Self::ServicePublish,
         Self::ServiceUnpublish,
@@ -154,12 +172,20 @@ impl ActionKind {
         Self::InstanceRestart,
         Self::TenantCreate,
         Self::TenantRemove,
+        Self::TenantImageImport,
         Self::DeployRemove,
         Self::FunctionCreate,
         Self::FunctionRemove,
         Self::HostNetworkRestore,
         Self::InstanceMove,
         Self::InstanceMoveFinish,
+        Self::ReachConnect,
+        Self::ReachDisconnect,
+        Self::RouteAdd,
+        Self::RouteRemove,
+        Self::InstanceImport,
+        Self::InstanceImportUndo,
+        Self::GithubLink,
     ];
 
     /// How the owner undoes this action once it has run, in the owner's words: the card says it beside what the action
@@ -175,6 +201,12 @@ impl ActionKind {
             Self::ServiceRemove => "It cannot be undone: the service is deleted with its data.",
             Self::ServiceUpdate => {
                 "If the new version's port does not answer, Arca puts the old version back by itself. To go back after a good update, ask your assistant to update to the old digest."
+            }
+            Self::ServiceReconfigure => {
+                "Change the template back and ask your assistant to reconfigure the service again: the card then shows the way back. If the node refuses the change or the restart fails, Arca puts the old settings back by itself."
+            }
+            Self::ServiceRebind => {
+                "The old instance and volume stay unchanged. Swap back to a previous copy and propose another re-bind to follow it."
             }
             Self::ServiceImport => {
                 "Ask your assistant to release it. The service itself is not changed either way."
@@ -197,6 +229,9 @@ impl ActionKind {
             Self::InstanceStop => "Ask your assistant to start it again.",
             Self::InstanceRestart => "There is nothing to undo: it runs again once it is back.",
             Self::TenantCreate => "Ask your assistant to remove the tenant.",
+            Self::TenantImageImport => {
+                "There is no automatic rollback: completed steps stay in the tenant's store. A new approved card can complete the import. Removing the tenant removes its images."
+            }
             Self::TenantRemove => {
                 "It cannot be undone: the tenant is deleted with every service in it and their data."
             }
@@ -216,16 +251,42 @@ impl ActionKind {
             Self::InstanceMoveFinish => {
                 "It cannot be undone: the source instances and their custom volumes are deleted from this host; the moved copies on the target stay."
             }
+            Self::ReachConnect => "Ask your assistant to disconnect and remove the connector.",
+            Self::ReachDisconnect => {
+                "It cannot be undone: the connector and its state volume are erased. Remove the machine's remaining entry in Tailscale's admin page yourself."
+            }
+            Self::RouteAdd => "Ask your assistant to stop serving the address.",
+            Self::RouteRemove => "Ask your assistant to serve the address again.",
+            Self::InstanceImport => {
+                "Ask your assistant to undo the import: the VM is stopped and removed with its disks and rules. Then power the source on again in the outside hypervisor: it was never written."
+            }
+            Self::InstanceImportUndo => {
+                "It cannot be undone: the imported VM's disks are deleted, with anything written to them since the import. The source in the outside hypervisor is untouched; power it on there to go back, or import it again."
+            }
+            Self::GithubLink => {
+                "Nothing is made until you create the App on GitHub. Once it is, disconnect it on Arca's GitHub page, and delete the App in the organisation's settings on GitHub."
+            }
         }
     }
 
     /// [`Self::undo_words`] for these arguments: an update that states `eraseData` cannot be undone, since the data is
     /// gone.
     pub fn undo_words_for(self, args: &Value) -> &'static str {
+        if self == Self::GithubLink && args["step"] == "disconnect" {
+            return "It cannot be undone: this node deletes the connection's key and forgets its runners. To connect the organisation again, start again from Arca's GitHub page.";
+        }
+        if self == Self::ServiceUpdate && args.get("settings").is_some() {
+            return "Propose another settings update to restore previous values or choose a different supported value for a newly added setting.";
+        }
         if self == Self::ServiceUpdate
             && args.get("eraseData").and_then(Value::as_bool) == Some(true)
         {
             return "It cannot be undone: the service's data is erased and cannot be brought back.";
+        }
+        if self == Self::ServiceUpdate
+            && args.get("withTemplate").and_then(Value::as_bool) == Some(true)
+        {
+            return "If the new version's port does not answer, Arca puts the old image and the old settings back by itself. To go back after a good update, change the template back and ask your assistant to update the service to the old digest with its template.";
         }
         if self == Self::ServiceUpdate && args.get("noNewPrivileges").is_some() {
             return "If the service does not come back healthy, Arca puts the old setting back by itself. To go back after a good change, change the setting in the template and ask your assistant to update the service to the digest it already runs.";
@@ -233,9 +294,30 @@ impl ActionKind {
         self.undo_words()
     }
 
+    /// Whether the action deletes or erases something that cannot be brought back. Such a plan keeps the owner's passkey
+    /// card: the owner's signed-in session lists it but never approves it.
+    pub fn erases(self, args: &Value) -> bool {
+        match self {
+            Self::ServiceRemove
+            | Self::ReachDisconnect
+            | Self::SnapshotDelete
+            | Self::TenantRemove
+            | Self::DeployRemove
+            | Self::FunctionRemove
+            | Self::InstanceImportUndo
+            | Self::StorageAdd => true,
+            Self::ServiceUpdate => args.get("eraseData").and_then(Value::as_bool) == Some(true),
+            Self::GithubLink => args["step"] == "disconnect",
+            _ => false,
+        }
+    }
+
     /// Whether the card says what the action takes of the node: a create from a template does.
     pub fn says_uses(self) -> bool {
-        matches!(self, Self::ServiceCreate | Self::PostgresCreate)
+        matches!(
+            self,
+            Self::ServiceCreate | Self::PostgresCreate | Self::ReachConnect
+        )
     }
 
     /// The verb name this action runs.
@@ -244,7 +326,9 @@ impl ActionKind {
             Self::ServiceCreate => "service_create",
             Self::ServiceRemove => "service_remove",
             Self::ServiceUpdate => "service_update",
+            Self::ServiceReconfigure => "service_reconfigure",
             Self::ServiceImport => "service_import",
+            Self::ServiceRebind => "service_rebind",
             Self::ServiceRelease => "service_release",
             Self::ServicePublish => "service_publish",
             Self::ServiceUnpublish => "service_unpublish",
@@ -261,12 +345,20 @@ impl ActionKind {
             Self::InstanceRestart => "instance_restart",
             Self::TenantCreate => "tenant_create",
             Self::TenantRemove => "tenant_remove",
+            Self::TenantImageImport => "tenant_image_import",
             Self::DeployRemove => "deploy_remove",
             Self::FunctionCreate => "function_create",
             Self::FunctionRemove => "function_remove",
             Self::HostNetworkRestore => "host_network_restore",
             Self::InstanceMove => "instance_move",
             Self::InstanceMoveFinish => "instance_move_finish",
+            Self::ReachConnect => "reach_connect",
+            Self::ReachDisconnect => "reach_disconnect",
+            Self::RouteAdd => "route_add",
+            Self::RouteRemove => "route_remove",
+            Self::InstanceImport => "instance_import",
+            Self::InstanceImportUndo => "instance_import_undo",
+            Self::GithubLink => "github_link",
         }
     }
 
@@ -312,9 +404,14 @@ impl ActionKind {
     /// was given no node). Such a proposal is never approved: what its card showed cannot be held to. `None` for
     /// every other action, and for a database of the old kind, which is made from no template.
     pub fn unbound_template(self, args: &Value) -> Option<&str> {
+        if self == Self::ReachConnect {
+            return args.get("templateDigest").is_none().then_some("tailscale");
+        }
         let template = args.get("template")?.as_str()?;
-        (matches!(self, Self::ServiceCreate | Self::PostgresCreate)
-            && args.get("templateDigest").is_none())
+        (matches!(
+            self,
+            Self::ServiceCreate | Self::PostgresCreate | Self::ReachConnect
+        ) && args.get("templateDigest").is_none())
         .then_some(template)
     }
 
@@ -400,6 +497,13 @@ impl ActionKind {
             }
         })?;
         match self {
+            Self::ServiceRebind => {
+                if args.get("binding").is_none() {
+                    return Err(
+                        "args/binding: the kernel resolves it when the proposal is made".into(),
+                    );
+                }
+            }
             Self::ServiceCreate => {
                 // The digest the owner approves covers the MAC in the one form the record keeps.
                 if let Some(mac) = args.get("mac") {
@@ -463,6 +567,25 @@ impl ActionKind {
             Self::FunctionCreate => {
                 args = crate::function::prepare(&args)?;
             }
+            // The description is cut down to what the plan reads, so the proposal file, the propose answer and
+            // plan_list never hold a context password or start script; the cut is the same on the stored args, so the
+            // approved run binds the same text. The whole plan is made now, so a source Arca cannot move is refused
+            // before the owner is asked, and the card shows what the run will do.
+            Self::InstanceImport => {
+                if let Some(source) = args.get("source").and_then(Value::as_str) {
+                    let reduced = arca_vmimport::reduce(source)
+                        .map_err(|error| format!("args/source: {error}"))?;
+                    args["source"] = Value::String(reduced);
+                }
+                arca_vmimport::plan_of(&args)?;
+            }
+            Self::InstanceImportUndo => {
+                let name = args["name"].as_str().unwrap_or_default();
+                if !arca_vmimport::plan::instance_name_ok(name) {
+                    return Err("args/name: expected an instance name".to_string());
+                }
+            }
+            Self::GithubLink => args = crate::github_handlers::prepare_link(args)?,
             _ => {}
         }
         Ok(args)
@@ -489,6 +612,10 @@ impl ActionKind {
         let rows = match self {
             Self::ServiceCreate => {
                 let mut rows = vec![row("Name", text("name")), row("Template", text("template"))];
+                // A create at another build of the template's own image names its digest, as an update does.
+                if args.get("digest").is_some() {
+                    rows.push(row("Digest", text("digest")));
+                }
                 // Only a virtual machine on a host bridge names these.
                 if args.get("bridge").is_some() {
                     rows.push(row("Host bridge", text("bridge")));
@@ -496,26 +623,12 @@ impl ActionKind {
                 if args.get("mac").is_some() {
                     rows.push(row("MAC address", text("mac")));
                 }
-                // The template gives this service access to the kernel. The proposal names it (it is filled in from
-                // the template when the proposal is made), so the approval binds it and the card says it in words.
-                if let Some(port) = args["kernelAccess"]["port"].as_u64() {
-                    rows.push(row("Kernel access", &kernel_access_words(port)));
-                }
-                // The template publishes a port on one host address of this node. The proposal names it (it is filled
-                // in when the proposal is made), so the approval binds it and the card says it.
-                if let (Some(address), Some(port)) = (
-                    args["privatePort"]["address"].as_str(),
-                    args["privatePort"]["port"].as_u64(),
-                ) {
-                    rows.push(row("Private port", &private_port_words(address, port)));
-                }
-                // This node's config lets the service reach a private address. The proposal names it (it is filled
-                // in from the config when the proposal is made), so the approval binds it and the card says it.
-                if args.get("destinations").is_some() {
-                    rows.push(row(
-                        "Private network",
-                        &destinations_words(&args["destinations"]),
-                    ));
+                rows.extend(service_access_rows(args));
+                // The container's `raw.lxc`, whole (filled in from the template when the proposal is made), and a
+                // plain-words row for each line that may loosen its isolation.
+                if let Some(lines) = args.get("rawLxc") {
+                    rows.push(row(RAW_LXC_LABEL, &list_words(lines)));
+                    rows.extend(loosening_rows(lines));
                 }
                 // The image is on a registry this node holds a credential for: the proposal names the registry (it
                 // is filled in when the proposal is made), and the card says where that credential then rests.
@@ -545,7 +658,19 @@ impl ActionKind {
                 }
                 rows
             }
-            Self::ServiceRemove | Self::ServiceUnpublish => vec![row("Name", text("name"))],
+            Self::ServiceRemove | Self::ServiceUnpublish | Self::ReachDisconnect => {
+                vec![row("Name", text("name"))]
+            }
+            Self::ServiceUpdate if args.get("settings").is_some() => {
+                let mut rows = vec![row("Name", text("name"))];
+                for (key, change) in args["changes"]["settings"].as_object().into_iter().flatten() {
+                    let old = change.get("old").map(Value::to_string).unwrap_or_else(|| "(unset)".into());
+                    rows.push(row(&format!("Previous {key}"), &old));
+                    rows.push(row(&format!("New {key}"), &change["new"].to_string()));
+                }
+                rows.push(row("Effect", "A running VM restarts after its settings change. A stopped VM stays stopped if it has never booted, or starts briefly for delivery and stops again."));
+                rows
+            }
             Self::ServiceUpdate => {
                 let mut rows = vec![row("Name", text("name"))];
                 if let Some(follow) = args.get("follow").and_then(Value::as_bool) {
@@ -577,8 +702,70 @@ impl ActionKind {
                 if args.get("eraseData").and_then(Value::as_bool) == Some(true) {
                     rows.push(row("Erase data", ERASE_DATA_WORDS));
                 }
+                if args.get("withTemplate").and_then(Value::as_bool) == Some(true) {
+                    rows.extend(template_rows("Template changes", &args["changes"]));
+                    rows.push(row(
+                        "Effect",
+                        "Arca stops the service, rebuilds it from the new image, writes these settings into it and starts it once: one interruption for both. If its port does not answer, Arca puts back the old image and the old settings by itself. No secret value is shown here.",
+                    ));
+                }
                 rows
             }
+            Self::ServiceReconfigure => reconfigure_rows(args),
+            Self::ServiceRebind => {
+                let mut rows = vec![row("Name", text("name"))];
+                for (label, key) in [("Old binding", "from"), ("Replacement", "to")] {
+                    let state = &args["binding"][key];
+                    rows.push(row(
+                        label,
+                        &format!(
+                            "{}/{} UUID {}",
+                            state["instance"]["project"].as_str().unwrap_or_default(),
+                            state["instance"]["name"].as_str().unwrap_or_default(),
+                            state["instance"]["uuid"].as_str().unwrap_or_default()
+                        ),
+                    ));
+                    rows.push(row(
+                        "Root pool",
+                        state["root_pool"].as_str().unwrap_or_default(),
+                    ));
+                    let volume = &state["data_volume"];
+                    rows.push(row(
+                        "Data volume",
+                        &if volume.is_null() {
+                            "none".into()
+                        } else {
+                            format!(
+                                "{}/{}/{}",
+                                volume["project"].as_str().unwrap_or_default(),
+                                volume["parent"].as_str().unwrap_or_default(),
+                                volume["name"].as_str().unwrap_or_default()
+                            )
+                        },
+                    ));
+                }
+                rows.push(row("Effect","Arca follows the replacement. No instance or volume is changed or deleted; the old backup stays unchanged."));
+                rows
+            }
+            Self::TenantImageImport => vec![
+                row("Fingerprint", text("fingerprint")),
+                row("Project", text("project")),
+                row("Tenant incarnation", text("tenantIncarnation")),
+                row("Alias", text("alias")),
+                row("Source properties", &args["properties"].to_string()),
+                row("Destination image", &match args["destination"]["kind"].as_str() {
+                    Some("absent") => "The tenant does not have this image yet. Copy it with the approved source properties.".into(),
+                    Some("sameProperties") => "The tenant already has this image with the same properties. No image write; only add the alias if needed.".into(),
+                    Some("differentProperties") => format!("The tenant already has this image with different properties; approving replaces them with: {}. Current properties: {}.", args["properties"], args["destination"]["properties"]),
+                    _ => "The destination was not bound; make a new proposal.".into(),
+                }),
+                row("Destination alias", &args["destination"]["aliasTarget"].as_str().map_or_else(
+                    || "The alias is absent.".into(), |target| format!("The alias already points at {target}; it is not replaced."))),
+                row(
+                    "Effect",
+                    "Use this exact image from the node owner's image store in this tenant, with these source properties. Only the destination changes shown here are approved. No image or alias is deleted, even if a later step fails.",
+                ),
+            ],
             Self::ServiceImport => vec![
                 row("Name", text("name")),
                 row(
@@ -606,6 +793,7 @@ impl ActionKind {
                 // kernel fills it in when the proposal is made), so the card says what the owner gets.
                 if args.get("template").is_some() {
                     rows.push(row("Template", text("template")));
+                    rows.extend(service_access_rows(args));
                     // What the node read from its template when the proposal was made: that it generates the
                     // password, or why the database is created stopped. The card claims neither without it.
                     let generated = gpu_product == Some(DATABASE_PASSWORD_GENERATED);
@@ -615,6 +803,41 @@ impl ActionKind {
                     ));
                     if let Some(reason) = gpu_product.filter(|_| !generated) {
                         rows.push(row("Start", &stopped_words(reason)));
+                    }
+                } else {
+                    let port_words = |value: &Value| {
+                        let port = u16::try_from(value["port"].as_u64()?).ok()?;
+                        (port != 0).then(|| format!("port {port}"))
+                    };
+                    let address_words = |value: &Value| {
+                        let address = value["address"].as_str()?;
+                        address.parse::<std::net::IpAddr>().ok()?;
+                        Some(format!("{address} {}", port_words(value)?))
+                    };
+                    for (field, label) in [
+                        ("destinations", "Private network"),
+                        ("kernelAccess", "Kernel access"),
+                        ("privatePort", "Private port"),
+                    ] {
+                        if let Some(value) = args.get(field) {
+                            let asked = match field {
+                                "destinations" => value.as_array().and_then(|values| {
+                                    values
+                                        .iter()
+                                        .map(address_words)
+                                        .collect::<Option<Vec<_>>>()
+                                        .filter(|parts| !parts.is_empty())
+                                        .map(|parts| parts.join(", "))
+                                }),
+                                "kernelAccess" => port_words(value),
+                                _ if value.get("address").is_none() => port_words(value),
+                                _ => address_words(value),
+                            };
+                            rows.push(row(label, &format!(
+                                "Asked for: {}. Not used: this node makes its database from its configured image.",
+                                asked.as_deref().unwrap_or("a value this card cannot show")
+                            )));
+                        }
                     }
                 }
                 rows
@@ -768,6 +991,85 @@ impl ActionKind {
                 }
                 rows
             }
+            Self::ReachConnect => vec![
+                row("Name", text("name")),
+                row("Connector", "Tailscale"),
+                row(
+                    "Effect",
+                    "Create the connector, link it to this node's edge and start it. Sign in as the owner after approving; the sign-in link is never shown to an assistant. The connector gives up after 10 minutes without sign-in; restart it to try again.",
+                ),
+            ],
+            Self::RouteAdd => {
+                let reach = args["reach"]
+                    .as_str()
+                    .and_then(crate::route::Reach::parse)
+                    .unwrap_or(crate::route::Reach::Private);
+                let project = match text("project") {
+                    "" => arca_netproject::PROJECT,
+                    project => project,
+                };
+                vec![
+                    row(
+                        "Address",
+                        &format!("https://{}", text("hostname").to_ascii_lowercase()),
+                    ),
+                    row("Instance", text("instance")),
+                    row("Project", project),
+                    row("Port", &args["port"].to_string()),
+                    row("Reach", reach.words()),
+                    row(
+                        "Edge",
+                        gpu_product.unwrap_or("read when the route is added"),
+                    ),
+                    row(
+                        "Effect",
+                        "The edge serves this address with a certificate of its own and passes each request to the instance on this port, and its firewall lets it reach that port. An address that already has a route is pointed here instead.",
+                    ),
+                ]
+            }
+            Self::RouteRemove => vec![
+                row(
+                    "Address",
+                    &format!("https://{}", text("hostname").to_ascii_lowercase()),
+                ),
+                row(
+                    "Edge",
+                    gpu_product.unwrap_or("read when the route is removed"),
+                ),
+                row(
+                    "Effect",
+                    "The edge stops serving this address and no longer opens its instance's port for it. The instance itself is not touched.",
+                ),
+            ],
+            // The plan's rows, with the node's fact (the `Ceph` row: the source's cluster and the target's) after the
+            // last disk.
+            Self::InstanceImport => match arca_vmimport::plan_of(args) {
+                Ok(plan) => {
+                    let mut rows = plan.card();
+                    let at = rows
+                        .iter()
+                        .rposition(|(label, _)| label.starts_with("Disk"))
+                        .map_or(rows.len(), |last| last + 1);
+                    let fact = crate::instance_move::fact_rows(gpu_product).unwrap_or_default();
+                    rows.splice(at..at, fact);
+                    rows.into_iter()
+                        .map(|(label, value)| row(&label, &shown(&value, 1200)))
+                        .collect()
+                }
+                Err(why) => vec![row("Source", &shown(&why, 400))],
+            },
+            Self::GithubLink => crate::github_handlers::link_rows(args)
+                .into_iter()
+                .map(|(label, value)| row(label, &shown(&value, 400)))
+                .collect(),
+            Self::InstanceImportUndo => vec![
+                row("Instance", text("name")),
+                row("Project", text("project")),
+                row(
+                    "Effect",
+                    "Stops the imported VM at once and deletes it, with the volumes and the network ACLs it names that an import made. Only a VM that carries the import mark is touched. The source in the outside hypervisor is not touched.",
+                ),
+            ],
             Self::DeployRemove => vec![
                 row("Deploy", text("deploy")),
                 // What the deploy holds as the proposal is made: the owner sees each part he approves the removal of.
@@ -794,13 +1096,15 @@ impl ActionKind {
         // What the node read from the template when a create was proposed, and filled in. They close the card: the
         // image, the row a person reads (a database's card has it second already), and last the fingerprint of the
         // template's content, which the create is held to.
-        if self == Self::ServiceCreate
+        if matches!(self, Self::ServiceCreate | Self::ReachConnect)
             && let Some(image) = args["image"].as_str()
         {
             rows.push(row("Image", &image_words(image)));
         }
-        if matches!(self, Self::ServiceCreate | Self::PostgresCreate)
-            && let Some(digest) = args["templateDigest"].as_str()
+        if matches!(
+            self,
+            Self::ServiceCreate | Self::PostgresCreate | Self::ReachConnect
+        ) && let Some(digest) = args["templateDigest"].as_str()
         {
             rows.push(row("Template content", &template_content_words(digest)));
         }
@@ -842,6 +1146,9 @@ impl ActionKind {
                 text("template")
             ),
             Self::ServiceRemove => format!("Remove the service {}", text("name")),
+            Self::ServiceUpdate if args.get("settings").is_some() => {
+                format!("Update settings of the VM service {}", text("name"))
+            }
             Self::ServiceUpdate if args.get("eraseData").and_then(Value::as_bool) == Some(true) => {
                 format!(
                     "Update the service {} and ERASE ALL OF ITS DATA",
@@ -865,7 +1172,25 @@ impl ActionKind {
                     text("name")
                 )
             }
+            Self::ServiceUpdate
+                if args.get("withTemplate").and_then(Value::as_bool) == Some(true) =>
+            {
+                format!(
+                    "Update the service {} to a new image and make it what its template says now: {} (one restart)",
+                    text("name"),
+                    reconfigure_count(&args["changes"])
+                )
+            }
             Self::ServiceUpdate => format!("Update the service {} to a new image", text("name")),
+            Self::ServiceReconfigure => format!(
+                "Reconfigure the service {} as its template says now: {} (restarting it once if it runs)",
+                text("name"),
+                reconfigure_count(&args["changes"])
+            ),
+            Self::ServiceRebind => format!(
+                "Re-bind service {} to its observed replacement and storage",
+                text("name")
+            ),
             Self::ServiceImport => format!(
                 "Import the service {}, which another manager created, where it stands",
                 text("name")
@@ -932,6 +1257,9 @@ impl ActionKind {
                 "Create a tenant with caps above this node's defaults".to_string()
             }
             Self::TenantCreate => "Create a tenant".to_string(),
+            Self::TenantImageImport => {
+                format!("Import image {} as {}", text("fingerprint"), text("alias"))
+            }
             Self::TenantRemove => format!("Remove the tenant {} and everything in it", text("id")),
             Self::DeployRemove => {
                 format!("Remove everything the deploy {} created", text("deploy"))
@@ -959,21 +1287,52 @@ impl ActionKind {
                 "Finish the move {}: delete its sources on this host",
                 text("move")
             ),
+            Self::ReachConnect => format!("Connect this node to Tailscale with {}", text("name")),
+            Self::ReachDisconnect => format!(
+                "Disconnect and erase the connector {}. Remove the machine's remaining entry in Tailscale's admin page yourself",
+                text("name")
+            ),
+            Self::RouteAdd => format!(
+                "Serve https://{} from the instance {} on port {}",
+                text("hostname").to_ascii_lowercase(),
+                text("instance"),
+                args["port"]
+            ),
+            Self::RouteRemove => format!(
+                "Stop serving https://{}",
+                text("hostname").to_ascii_lowercase()
+            ),
+            Self::InstanceImport => match arca_vmimport::plan_of(args) {
+                Ok(plan) => plan.summary(),
+                Err(_) => format!(
+                    "Move a VM from an outside hypervisor into the instance {} in project {}",
+                    text("name"),
+                    text("project")
+                ),
+            },
+            Self::InstanceImportUndo => format!(
+                "Undo the import of the instance {} in project {}: stop and remove it",
+                text("name"),
+                text("project")
+            ),
+            Self::GithubLink => crate::github_handlers::link_summary(args),
         };
+        let says_service_access = self == Self::ServiceCreate
+            || (self == Self::PostgresCreate && args.get("template").is_some());
         // A service that can call the kernel is named as one.
-        let sentence = if self == Self::ServiceCreate && args.get("kernelAccess").is_some() {
+        let sentence = if says_service_access && args.get("kernelAccess").is_some() {
             format!("{sentence} with access to this node's kernel")
         } else {
             sentence
         };
         // A service with a port on one host address is named as one.
-        let sentence = if self == Self::ServiceCreate && args.get("privatePort").is_some() {
+        let sentence = if says_service_access && args.get("privatePort").is_some() {
             format!("{sentence}, with a port on one of this node's private addresses")
         } else {
             sentence
         };
         // A service that may reach a private address through the node is named as one.
-        let sentence = if self == Self::ServiceCreate && args.get("destinations").is_some() {
+        let sentence = if says_service_access && args.get("destinations").is_some() {
             format!("{sentence}, with a way through this node to a private address")
         } else {
             sentence
@@ -1087,6 +1446,37 @@ fn made_words(ms: u64) -> String {
     format!("{} {} UTC", &iso[..10], &iso[11..16])
 }
 
+/// The access rows shared by service and template-database cards. No facts means no extra row.
+fn service_access_rows(args: &Value) -> Vec<ActionDetail> {
+    let row = |label: &str, value: &str| ActionDetail {
+        label: label.into(),
+        value: value.into(),
+    };
+    let mut rows = Vec::new();
+    // The template gives this service access to the kernel. The proposal names it (it is filled in from
+    // the template when the proposal is made), so the approval binds it and the card says it in words.
+    if let Some(port) = args["kernelAccess"]["port"].as_u64() {
+        rows.push(row("Kernel access", &kernel_access_words(port)));
+    }
+    // The template publishes a port on one host address of this node. The proposal names it (it is filled
+    // in when the proposal is made), so the approval binds it and the card says it.
+    if let (Some(address), Some(port)) = (
+        args["privatePort"]["address"].as_str(),
+        args["privatePort"]["port"].as_u64(),
+    ) {
+        rows.push(row("Private port", &private_port_words(address, port)));
+    }
+    // This node's config lets the service reach a private address. The proposal names it (it is filled
+    // in from the config when the proposal is made), so the approval binds it and the card says it.
+    if args.get("destinations").is_some() {
+        rows.push(row(
+            "Private network",
+            &destinations_words(&args["destinations"]),
+        ));
+    }
+    rows
+}
+
 /// The `Kernel access` row of a `service_create` whose template declares `kernelAccess`, in the owner's words.
 pub fn kernel_access_words(port: u64) -> String {
     format!(
@@ -1158,7 +1548,8 @@ const USES_MAX: usize = 512;
 /// The card's `Uses` line for a create from `template`: what the new service takes of this node, read from the template
 /// the proposal's fingerprint binds. A container runs at Arca's service profile's share of CPUs and memory where its
 /// template sets no limit of its own, so the line names that share and says it is the default. A container's root disk
-/// has no size of its own on the node; in a tenant (`in_tenant`) it has the tenant profile's fixed size.
+/// uses the template's root size when set. Otherwise it has the tenant profile's fixed size in a tenant (`in_tenant`),
+/// or takes the disk its files need on the node.
 pub fn uses_words(template: &crate::service::Template, in_tenant: bool) -> String {
     use arca_netproject::tenant::{CONTAINER_ROOT_SIZE, PROFILE_CPU, PROFILE_MEMORY};
     let limits = template.limits.as_ref();
@@ -1204,7 +1595,9 @@ pub fn uses_words(template: &crate::service::Template, in_tenant: bool) -> Strin
         cpus(cpu.unwrap_or(&default_cpu)),
         memory.unwrap_or(PROFILE_MEMORY)
     );
-    let root = if in_tenant {
+    let root = if let Some(size) = template.root_size.as_deref() {
+        format!("a {size} disk")
+    } else if in_tenant {
         format!("a {CONTAINER_ROOT_SIZE} disk")
     } else {
         "the disk its files take".to_string()
@@ -1264,6 +1657,226 @@ const STOPPED_THEN: &str = "; it can be started later";
 /// How every [`stopped_words`] row begins.
 const STOPPED_BECAUSE: &str = "No: it is created stopped because ";
 
+/// The longest environment value a reconfigure card shows in one row. A longer one ends in an ellipsis; the approval
+/// binds the whole value all the same.
+pub const ENV_ROW_MAX: usize = 1024;
+
+/// How many changes a reconfigure's `changes` holds, in words: `3 environment values added, 1 changed, 1 removed; 2
+/// secrets; the ports; the low-level container settings`, or `no change`.
+fn reconfigure_count(changes: &Value) -> String {
+    let rows = |section: &str| changes[section].as_array().cloned().unwrap_or_default();
+    let count =
+        |rows: &[Value], change: &str| rows.iter().filter(|row| row["change"] == change).count();
+    let mut parts = Vec::new();
+    let environment = rows("environment");
+    if !environment.is_empty() {
+        let mut said = Vec::new();
+        for change in ["added", "changed", "removed"] {
+            let n = count(&environment, change);
+            if n > 0 {
+                said.push(format!("{n} {change}"));
+            }
+        }
+        parts.push(format!(
+            "environment value{} {}",
+            if environment.len() == 1 { "" } else { "s" },
+            said.join(", ")
+        ));
+    }
+    let secrets = rows("secrets");
+    if !secrets.is_empty() {
+        parts.push(format!(
+            "{} secret{}",
+            secrets.len(),
+            if secrets.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if changes.get("ports").is_some() {
+        parts.push("its ports".to_string());
+    }
+    if changes.get("rawLxc").is_some() || changes.get("noNewPrivileges").is_some() {
+        parts.push("its low-level container settings".to_string());
+    }
+    if changes.get("entrypoint").is_some() {
+        parts.push("its entrypoint".to_string());
+    }
+    if changes.get("runTmpfs").is_some() {
+        parts.push("its /run".to_string());
+    }
+    if parts.is_empty() {
+        "no change".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// The label of the card row that says a container's `/run` changes.
+pub const RUN_TMPFS_LABEL: &str = "/run";
+/// What a reconfigure's card says when a container's `/run` becomes memory.
+pub const RUN_TO_MEMORY: &str = "/run becomes memory, restart once: a secret staged there never touches the disk. What the image keeps in /run is read first and removed from the container's disk (a running service is stopped and started for it, a stopped one has it from its next start), unless an entry there is not root's: a non-root image keeps its own directory there and needs it, so /run is then left on the disk as it is, and the answer says run: disk. Other images may need their files in /run too: the template says runTmpfs: false for one. It holds what the service writes there, counted in the service's memory limit when the template sets one";
+/// What a reconfigure's card says when a container's `/run` goes back to its disk.
+pub const RUN_TO_DISK: &str = "Arca no longer keeps /run in memory (the template says runTmpfs: false), restart once. The files the image kept in /run come back with the next service_update to a new digest, which gives the container a new root (an update with withTemplate gives it in the same restart); until then Incus still mounts a memory /run, since the disk holds nothing there";
+
+/// The label of the card row that shows a container's `raw.lxc` lines.
+pub const RAW_LXC_LABEL: &str = "Low-level container settings (raw.lxc)";
+
+/// One `Isolation` row, in plain words and naming the line, for each `raw.lxc` line in `lines` that may loosen the
+/// container's isolation: every line but the few Arca knows are harmless.
+fn loosening_rows(lines: &Value) -> Vec<ActionDetail> {
+    lines
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|line| crate::service::raw_lxc_may_loosen(line))
+        .map(|line| ActionDetail {
+            label: "Isolation".to_string(),
+            value: format!("This line may loosen the container's isolation: {line}"),
+        })
+        .collect()
+}
+
+/// A list of names or numbers in words, or `none`.
+fn list_words(list: &Value) -> String {
+    let items: Vec<String> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| match item {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        })
+        .collect();
+    if items.is_empty() {
+        "none".to_string()
+    } else {
+        items.join(", ")
+    }
+}
+
+/// The rows of a reconfigure's card: the service, how many changes, then one row for each environment key, each
+/// secret, the ports and the low-level container settings that change. A value that holds a secret, or that a link
+/// gives, is never shown: its row names the secrets or the link. A secret is named, never shown.
+fn reconfigure_rows(args: &Value) -> Vec<ActionDetail> {
+    let row = |label: String, value: String| ActionDetail { label, value };
+    let mut rows = vec![row(
+        "Name".into(),
+        args["name"].as_str().unwrap_or_default().to_string(),
+    )];
+    rows.extend(template_rows("Changes", &args["changes"]));
+    rows.push(row(
+        "Effect".into(),
+        "Arca writes these into the service and restarts it once if it runs, which interrupts it; a stopped service takes them at its next start. Then it reads the service's settings back. Its image and its data are not touched, and no secret value is shown here.".to_string(),
+    ));
+    rows
+}
+
+/// The rows of a template's difference, as a reconfigure and an update with its template show it: a row counting the
+/// changes under `label`, then one row for each environment key, each secret, the ports, the low-level container
+/// settings and the entrypoint that change.
+fn template_rows(label: &str, changes: &Value) -> Vec<ActionDetail> {
+    let row = |label: String, value: String| ActionDetail { label, value };
+    let mut rows = vec![row(label.into(), reconfigure_count(changes))];
+    for item in changes["environment"].as_array().into_iter().flatten() {
+        let key = shown(item["key"].as_str().unwrap_or_default(), 64);
+        let change = item["change"].as_str().unwrap_or_default();
+        let words = if change == "removed" {
+            match item.get("needs") {
+                Some(names) => format!(
+                    "removed: it needs {}, not set yet; it comes back once the value is set",
+                    list_words(names)
+                ),
+                None => "removed".to_string(),
+            }
+        } else if let Some(value) = item["value"].as_str() {
+            match item["was"].as_str() {
+                Some(was) => format!(
+                    "{change}: {} (was: {})",
+                    shown(value, ENV_ROW_MAX),
+                    shown(was, ENV_ROW_MAX)
+                ),
+                None => format!("{change}: {}", shown(value, ENV_ROW_MAX)),
+            }
+        } else if let Some(names) = item.get("secrets") {
+            format!(
+                "{change}: holds the secret {} (value not shown)",
+                list_words(names)
+            )
+        } else {
+            format!(
+                "{change}: from the link to {} (value not shown)",
+                item["link"].as_str().unwrap_or_default()
+            )
+        };
+        rows.push(row(format!("Env {key}"), words));
+    }
+    for item in changes["secrets"].as_array().into_iter().flatten() {
+        let name = shown(item["name"].as_str().unwrap_or_default(), 64);
+        let words = match item["change"].as_str().unwrap_or_default() {
+            "generated" => "added: secret, Arca makes its value now (never shown)",
+            "removed" => "removed: the template no longer declares it",
+            _ => "added: secret, value set separately",
+        };
+        rows.push(row(format!("Secret {name}"), words.to_string()));
+    }
+    if let Some(ports) = changes.get("ports") {
+        rows.push(row(
+            "Ports".into(),
+            format!(
+                "{} (was: {})",
+                list_words(&ports["to"]),
+                list_words(&ports["from"])
+            ),
+        ));
+    }
+    if let Some(raw) = changes.get("rawLxc") {
+        rows.push(row(
+            RAW_LXC_LABEL.into(),
+            format!(
+                "{} (was: {})",
+                list_words(&raw["to"]),
+                list_words(&raw["from"])
+            ),
+        ));
+        rows.extend(loosening_rows(&raw["to"]));
+    }
+    if let Some(on) = changes["noNewPrivileges"]["to"].as_bool() {
+        rows.push(row(
+            "No-new-privileges".into(),
+            format!(
+                "turned {}: a setuid or setcap binary inside it {} raise privileges",
+                if on { "on" } else { "off" },
+                if on { "can no longer" } else { "can again" }
+            ),
+        ));
+    }
+    if let Some(on) = changes["runTmpfs"]["to"].as_bool() {
+        rows.push(row(
+            RUN_TMPFS_LABEL.into(),
+            if on {
+                RUN_TO_MEMORY.to_string()
+            } else {
+                RUN_TO_DISK.to_string()
+            },
+        ));
+    }
+    if let Some(entrypoint) = changes.get("entrypoint") {
+        let scripts = match entrypoint.get("scripts") {
+            Some(names) => format!(", with the template's script {}", list_words(names)),
+            None => String::new(),
+        };
+        rows.push(row(
+            "Entrypoint".into(),
+            format!(
+                "{}{scripts} (was: {})",
+                shown(entrypoint["to"].as_str().unwrap_or_default(), 200),
+                shown(entrypoint["from"].as_str().unwrap_or_default(), 200)
+            ),
+        ));
+    }
+    rows
+}
+
 /// One argument the owner is shown, as a label and its exact value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionDetail {
@@ -1301,7 +1914,20 @@ pub struct ActionProposal {
 }
 
 impl ActionProposal {
-    /// Whether the proposal's fifteen minutes have run.
+    /// Whether the owner's signed-in session may approve it: an action that deletes or erases keeps the passkey card, so
+    /// it is neither asked there nor held open for it.
+    pub fn for_session(&self) -> bool {
+        ActionKind::from_name(&self.action).is_some_and(|kind| !kind.erases(&self.args))
+    }
+
+    /// Whether the owner's signed-in session still holds it open at `now`: one it may approve, less than
+    /// [`HOLD_MAX_MS`] old once another [`PLAN_TTL_MS`] is counted.
+    pub fn held(&self, now: u64) -> bool {
+        self.for_session()
+            && now.saturating_add(PLAN_TTL_MS) < self.created_ms.saturating_add(HOLD_MAX_MS)
+    }
+
+    /// Whether the proposal's fifteen minutes have run (moved forward while the owner's signed-in session is connected).
     pub fn expired(&self, now: u64) -> bool {
         now > self.expires_at
     }
@@ -1314,6 +1940,43 @@ impl ActionProposal {
 /// what the node read from its database template are kept the same way. Every other action is rebuilt from its
 /// arguments.
 fn loaded_words(
+    action: ActionKind,
+    args: &Value,
+    stored_summary: &str,
+    stored_details: &[ActionDetail],
+) -> (String, Vec<ActionDetail>) {
+    // The card's `Version` row closes it when the proposal named one: a label read from the registry when it was made,
+    // kept when it is a row [`crate::image_version`] writes for this proposal's digest, and dropped otherwise.
+    if let Some((last, rest)) = stored_details.split_last()
+        && last.label == crate::image_version::ROW_LABEL
+    {
+        let (summary, mut details) = loaded_rows(action, args, stored_summary, rest);
+        if version_row_fits(action, args, last) {
+            details.push(last.clone());
+        }
+        return (summary, details);
+    }
+    loaded_rows(action, args, stored_summary, stored_details)
+}
+
+/// Whether `row` is a `Version` row for this proposal, with the words [`crate::image_version`] writes for its digest: a
+/// create's is the one its image names (asked for, or its template's pin) or else the one it asks for, an update's the
+/// one it names.
+fn version_row_fits(action: ActionKind, args: &Value, row: &ActionDetail) -> bool {
+    let digest = match action {
+        ActionKind::ServiceCreate => args["image"]
+            .as_str()
+            .and_then(|image| image.split_once('@'))
+            .map(|(_, digest)| digest)
+            .or_else(|| args["digest"].as_str()),
+        ActionKind::ServiceUpdate => args["digest"].as_str(),
+        _ => None,
+    };
+    row.label == crate::image_version::ROW_LABEL
+        && digest.is_some_and(|digest| crate::image_version::row_fits(&row.value, digest))
+}
+
+fn loaded_rows(
     action: ActionKind,
     args: &Value,
     stored_summary: &str,
@@ -1398,6 +2061,31 @@ fn loaded_words(
                 stored_details.to_vec()
             } else {
                 rebuilt
+            },
+        );
+    }
+    // An import's `Ceph` row was read from the node's config and from Incus when it was proposed, and is not in its
+    // arguments either: the journal's rows are kept when they are, row for row, the card this action writes for these
+    // arguments with one `Ceph` row of the shape the kernel writes, after the last disk. Anything else is rebuilt, which
+    // drops the row rather than show one the kernel did not write.
+    if action == ActionKind::InstanceImport {
+        let ceph: Vec<&ActionDetail> = stored_details
+            .iter()
+            .filter(|row| row.label == "Ceph")
+            .collect();
+        let fits = match ceph.as_slice() {
+            [row] if row.value.starts_with(crate::vm_import::CEPH_ROW_START) => {
+                let fact = crate::vm_import::ceph_fact(&row.value);
+                stored_details == action.details_with_gpu(args, Some(&fact)).as_slice()
+            }
+            _ => false,
+        };
+        return (
+            action.summary(args),
+            if fits {
+                stored_details.to_vec()
+            } else {
+                action.details(args)
             },
         );
     }
@@ -1514,6 +2202,37 @@ impl ActionProposalStore {
         store
     }
 
+    /// Writes each waiting import's `Ceph` row again as `row_of` gives it for the import's arguments and the row it shows
+    /// now (`None`: no row), and rewrites the journal when a card changed. The row was read from the node's config when
+    /// the import was proposed; `serve` calls this with the config it runs with, so a card never names a source cluster
+    /// the run would not read. The arguments, their digest and every other row stay as they are.
+    pub fn reword_imports(&mut self, row_of: impl Fn(&Value, Option<&str>) -> Option<String>) {
+        let action = ActionKind::InstanceImport;
+        let mut changed = false;
+        for proposal in &mut self.waiting {
+            if proposal.action != action.as_str() {
+                continue;
+            }
+            let stored = proposal
+                .details
+                .iter()
+                .find(|row| row.label == "Ceph")
+                .map(|row| row.value.as_str());
+            let details = match row_of(&proposal.args, stored) {
+                Some(row) => action
+                    .details_with_gpu(&proposal.args, Some(&crate::vm_import::ceph_fact(&row))),
+                None => action.details(&proposal.args),
+            };
+            if details != proposal.details {
+                proposal.details = details;
+                changed = true;
+            }
+        }
+        if changed {
+            self.compact();
+        }
+    }
+
     /// The waiting proposals, in the order they were made.
     pub fn waiting(&self) -> &[ActionProposal] {
         &self.waiting
@@ -1545,6 +2264,20 @@ impl ActionProposalStore {
         gpu_product: Option<&str>,
         uses: Option<String>,
     ) -> Result<ActionProposal, ProposeError> {
+        self.propose_labelled(action, args, now, gpu_product, uses, None)
+    }
+
+    /// The same, with the card's `Version` row for a create or an update at a digest ([`crate::image_version`]): a label read when the proposal is made, kept with the proposal's rows and no part of
+    /// its arguments, so the args digest the owner signs is the same with it or without it.
+    pub fn propose_labelled(
+        &mut self,
+        action: ActionKind,
+        args: Value,
+        now: u64,
+        gpu_product: Option<&str>,
+        uses: Option<String>,
+        version: Option<ActionDetail>,
+    ) -> Result<ActionProposal, ProposeError> {
         self.waiting.retain(|proposal| !proposal.expired(now));
         let digest = action_args_digest(action.as_str(), &args).ok_or_else(|| {
             ProposeError::Store(io::Error::other("arguments do not canonicalize"))
@@ -1567,7 +2300,11 @@ impl ActionProposalStore {
             id,
             action: action.as_str().to_string(),
             summary: action.summary_with(&args, gpu_product),
-            details: action.details_with_gpu(&args, gpu_product),
+            details: {
+                let mut details = action.details_with_gpu(&args, gpu_product);
+                details.extend(version.filter(|row| version_row_fits(action, &args, row)));
+                details
+            },
             uses: uses
                 .filter(|_| action.says_uses())
                 .map(|words| shown(&words, USES_MAX)),
@@ -1591,6 +2328,30 @@ impl ActionProposalStore {
         Ok(proposal)
     }
 
+    /// Keeps every waiting proposal the owner's signed-in session may approve ([`ActionProposal::for_session`]) open for
+    /// another [`PLAN_TTL_MS`] from `now` once less than half of it is left, never past [`HOLD_MAX_MS`] after it was made:
+    /// that session is connected and will be asked. The move is kept in memory alone: the journal is not rewritten, so
+    /// its approved, declined and result lines stay until the journal is compacted at open or past [`MAX_COMPACT_BYTES`].
+    /// After a restart, a held proposal counts from the expiry it was journalled with. Answers how many moved.
+    pub fn hold(&mut self, now: u64) -> usize {
+        let mut moved = 0;
+        for proposal in &mut self.waiting {
+            // Never past a day after it was made: then it lapses as any other.
+            let until = now
+                .saturating_add(PLAN_TTL_MS)
+                .min(proposal.created_ms.saturating_add(HOLD_MAX_MS));
+            if proposal.for_session()
+                && !proposal.expired(now)
+                && proposal.expires_at.saturating_sub(now) < PLAN_TTL_MS / 2
+                && until > proposal.expires_at
+            {
+                proposal.expires_at = until;
+                moved += 1;
+            }
+        }
+        moved
+    }
+
     /// Journals an approval and retires the proposal. The caller has already checked its proof.
     pub fn approve(&mut self, id: &str) -> io::Result<Option<ActionProposal>> {
         self.approve_noting(id, None)
@@ -1609,6 +2370,11 @@ impl ActionProposalStore {
     /// Journals a decline and retires the proposal.
     pub fn decline(&mut self, id: &str) -> io::Result<Option<ActionProposal>> {
         self.retire(id, "declined")
+    }
+
+    /// [`ActionProposalStore::decline`], with `note` kept in the journal line: who declined it, when not on the page.
+    pub fn decline_noting(&mut self, id: &str, note: &str) -> io::Result<Option<ActionProposal>> {
+        self.retire_noting(id, "declined", Some(note))
     }
 
     fn retire(&mut self, id: &str, event: &str) -> io::Result<Option<ActionProposal>> {
@@ -2234,6 +3000,33 @@ mod tests {
     }
 
     #[test]
+    fn a_decline_line_survives_a_hold_tick() {
+        let dir = Temp::new("hold-keeps-lines");
+        let mut store = ActionProposalStore::open(&dir.0, 1_000, None);
+        let declined = store
+            .propose(ActionKind::ServiceCreate, create_args("no"), 1_000, None)
+            .expect("the declined proposal");
+        let held = store
+            .propose(ActionKind::ServiceCreate, create_args("held"), 1_000, None)
+            .expect("the held proposal");
+        store
+            .decline_noting(&declined.id, "in the owner's signed-in session")
+            .expect("the decline")
+            .expect("it was waiting");
+        // Less than half of the fifteen minutes is left: the session's hold moves the other one forward.
+        let now = 1_000 + PLAN_TTL_MS / 2 + 1;
+        assert_eq!(store.hold(now), 1);
+        assert_eq!(store.waiting()[0].id, held.id);
+        assert!(store.waiting()[0].expires_at > held.expires_at);
+        let text = fs::read_to_string(dir.0.join(ACTION_PROPOSALS_FILE)).expect("the journal");
+        assert!(
+            text.lines()
+                .any(|line| line.contains("\"declined\"") && line.contains(&declined.id)),
+            "the decline is still journalled after the hold tick: {text}"
+        );
+    }
+
+    #[test]
     fn opening_compacts_to_waiting_unexpired_proposals() {
         let dir = Temp::new("compact");
         let mut store = ActionProposalStore::open(&dir.0, 1_000, None);
@@ -2355,6 +3148,170 @@ mod tests {
         assert_eq!(store.waiting()[0].details, proposed.details);
         assert_eq!(store.waiting()[0].summary, proposed.summary);
         assert!(store.waiting()[0].details[3].value.contains("shared"));
+    }
+
+    fn import_args() -> Value {
+        ActionKind::InstanceImport
+            .prepare(
+                &json!({
+                    "name": "web-1", "project": "people", "pool": "remote", "bridge": "br-lan",
+                    "source": include_str!("../../arca-vmimport/tests/fixtures/uefi-two-disks-sg.xml"),
+                }),
+                None,
+            )
+            .expect("valid import arguments")
+    }
+
+    const IMPORT_CEPH_ROW: &str = "Arca reads the source pool src-pool on the Ceph cluster source-b as client.arca-import, set up to only read, and never writes it. It copies to the Ceph cluster ceph, writing only the images Incus made in the Incus pool remote";
+
+    fn labels(details: &[ActionDetail]) -> Vec<&str> {
+        details.iter().map(|row| row.label.as_str()).collect()
+    }
+
+    #[test]
+    fn an_import_card_keeps_its_ceph_row_across_a_restart() {
+        let dir = Temp::new("import-ceph");
+        let mut store = ActionProposalStore::open(&dir.0, 1_000, None);
+        let fact = crate::vm_import::ceph_fact(IMPORT_CEPH_ROW);
+        let proposed = store
+            .propose(
+                ActionKind::InstanceImport,
+                import_args(),
+                1_000,
+                Some(&fact),
+            )
+            .expect("an import proposal");
+        let at = labels(&proposed.details)
+            .iter()
+            .position(|label| *label == "Ceph")
+            .expect("a Ceph row");
+        assert_eq!(proposed.details[at - 1].label, "Disk 2");
+        assert_eq!(proposed.details[at].value, IMPORT_CEPH_ROW);
+        drop(store);
+
+        // A restart shows the card the owner was shown: the row is not in the arguments, the journal is the kernel's.
+        let store = ActionProposalStore::open(&dir.0, 2_000, None);
+        assert_eq!(store.waiting().len(), 1);
+        assert_eq!(store.waiting()[0].details, proposed.details);
+        assert_eq!(store.waiting()[0].summary, proposed.summary);
+    }
+
+    #[test]
+    fn an_import_card_names_the_source_cluster_of_the_config_serve_starts_with() {
+        let dir = Temp::new("import-reword");
+        let mut store = ActionProposalStore::open(&dir.0, 1_000, None);
+        let fact = crate::vm_import::ceph_fact(IMPORT_CEPH_ROW);
+        let proposed = store
+            .propose(
+                ActionKind::InstanceImport,
+                import_args(),
+                1_000,
+                Some(&fact),
+            )
+            .expect("an import proposal");
+        drop(store);
+        let config = |cluster: &str| -> crate::config::InstanceImportConfig {
+            serde_json::from_value(json!({ "sourcePool": "src-pool", "cephCluster": cluster }))
+                .expect("an import config")
+        };
+        let reopened = |import: Option<&crate::config::InstanceImportConfig>| {
+            let mut store = ActionProposalStore::open(&dir.0, 2_000, None);
+            store.reword_imports(|args, stored| {
+                crate::vm_import::row_after_restart(import, args, stored)
+            });
+            let details = store.waiting()[0].details.clone();
+            drop(store);
+            // The journal holds the card as it was written again.
+            assert_eq!(
+                ActionProposalStore::open(&dir.0, 2_000, None).waiting()[0].details,
+                details
+            );
+            details
+        };
+        let ceph = |details: &[ActionDetail]| -> Option<String> {
+            details
+                .iter()
+                .find(|row| row.label == "Ceph")
+                .map(|row| row.value.clone())
+        };
+
+        // The config the card was proposed under: the card stays as it was.
+        assert_eq!(reopened(Some(&config("source-b"))), proposed.details);
+        // Another source cluster: the row names it, and the target's cluster is left to Incus.
+        let other = reopened(Some(&config("source-c")));
+        assert_eq!(
+            ceph(&other).as_deref(),
+            Some(
+                "Arca reads the source pool src-pool on the Ceph cluster source-c as client.arca-import, set up to only read, and never writes it. It writes only the images Incus makes in the Incus pool remote, on the cluster Incus names for it when the import runs"
+            )
+        );
+        assert_eq!(labels(&other), labels(&proposed.details));
+        // A source pool that does not hold the disks: the run refuses, and the card has no row.
+        let elsewhere: crate::config::InstanceImportConfig =
+            serde_json::from_value(json!({ "sourcePool": "one", "cephCluster": "source-c" }))
+                .expect("an import config");
+        assert_eq!(ceph(&reopened(Some(&elsewhere))), None);
+        // No import config: no row, and every other row as it was.
+        let none = reopened(None);
+        assert_eq!(ceph(&none), None);
+        assert_eq!(none, ActionKind::InstanceImport.details(&import_args()));
+        assert_eq!(
+            ActionProposalStore::open(&dir.0, 2_000, None).waiting()[0].args_digest,
+            proposed.args_digest
+        );
+    }
+
+    #[test]
+    fn an_import_card_with_a_row_the_kernel_did_not_write_is_rebuilt() {
+        let args = import_args();
+        let line = |details: Vec<ActionDetail>| -> String {
+            let mut line: Value =
+                serde_json::from_str(&proposed_line("instance_import", &args, 1_000))
+                    .expect("a journal line");
+            line["proposal"]["details"] = serde_json::to_value(details).expect("rows");
+            line.to_string()
+        };
+        let row = |value: &str| ActionDetail {
+            label: "Ceph".to_string(),
+            value: value.to_string(),
+        };
+        let plain = ActionKind::InstanceImport.details(&args);
+        let at = labels(&plain)
+            .iter()
+            .rposition(|label| label.starts_with("Disk"))
+            .expect("a disk row")
+            + 1;
+        let with = |rows: &[ActionDetail], at: usize| {
+            let mut details = plain.clone();
+            details.splice(at..at, rows.iter().cloned());
+            details
+        };
+        for forged in [
+            // Not a row the kernel writes.
+            with(&[row("Writes nothing anywhere")], at),
+            // Two rows.
+            with(&[row(IMPORT_CEPH_ROW), row(IMPORT_CEPH_ROW)], at),
+            // In the wrong place.
+            with(&[row(IMPORT_CEPH_ROW)], 0),
+        ] {
+            let dir = Temp::new("import-forged");
+            write_journal(&dir.0, &format!("{}\n", line(forged)));
+            let store = ActionProposalStore::open(&dir.0, 2_000, None);
+            assert_eq!(store.waiting().len(), 1);
+            assert_eq!(store.waiting()[0].details, plain);
+        }
+        // Another row changed beside a good Ceph row is rebuilt too.
+        let mut changed = with(&[row(IMPORT_CEPH_ROW)], at);
+        changed[0].value = "a VM the owner did not see".to_string();
+        let dir = Temp::new("import-changed");
+        write_journal(&dir.0, &format!("{}\n", line(changed)));
+        let store = ActionProposalStore::open(&dir.0, 2_000, None);
+        assert_eq!(store.waiting()[0].details, plain);
+        // A card without the row stays without it.
+        let dir = Temp::new("import-plain");
+        write_journal(&dir.0, &format!("{}\n", line(plain.clone())));
+        let store = ActionProposalStore::open(&dir.0, 2_000, None);
+        assert_eq!(store.waiting()[0].details, plain);
     }
 
     #[test]
@@ -2771,7 +3728,7 @@ mod tests {
 
     /// Issue 117: what a create from a template takes of the node, read from the template its fingerprint is of. A
     /// container whose template sets no limit runs at the share of Arca's service profile, so the card names that share;
-    /// a container in a tenant also has a root disk of a fixed size.
+    /// a container with no root size in its template takes the tenant profile's root size in a tenant.
     #[test]
     fn a_create_says_what_it_uses_of_the_node() {
         let template = |extra: Value| -> crate::service::Template {
@@ -2833,6 +3790,28 @@ mod tests {
         assert_eq!(arca_netproject::tenant::CONTAINER_ROOT_SIZE, "16GiB");
     }
 
+    #[test]
+    fn container_options_card_names_the_root_size_on_the_node_and_in_a_tenant() {
+        for kind in ["oci", "system"] {
+            for root in ["30GiB", "500GiB"] {
+                let template: crate::service::Template = serde_json::from_value(json!({
+                    "name": "app", "kind": kind, "image": "local:app", "rootSize": root,
+                    "data": { "path": "/data", "size": "10GiB" }
+                }))
+                .unwrap();
+                for in_tenant in [false, true] {
+                    assert_eq!(
+                        uses_words(&template, in_tenant),
+                        format!(
+                            "Up to 2 CPUs and 2GiB of memory (Arca's default for a service), a {root} disk, and a 10GiB disk for its data."
+                        ),
+                        "{kind}, tenant={in_tenant}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Only a create says what it uses: a proposal of another action is given no `uses`, and a journal line that
     /// carries one for such an action loads without it.
     #[test]
@@ -2867,6 +3846,124 @@ mod tests {
         let undo = ActionKind::StorageAdd.undo_words();
         assert!(!undo.contains("A disk that was erased"), "{undo}");
         assert!(undo.starts_with("If a disk was erased for it"), "{undo}");
+    }
+
+    /// The card's `Version` row is a label kept with the proposal: it survives the journal when it is the row Arca writes
+    /// for the proposal's digest, a planted one is dropped, and the args digest is the same with it or without it.
+    #[test]
+    fn a_version_row_is_kept_through_the_journal_and_a_planted_one_is_dropped() {
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let mut args = create_args("omni");
+        args["digest"] = json!(digest);
+        let row = ActionDetail {
+            label: crate::image_version::ROW_LABEL.to_string(),
+            value: crate::image_version::version_words(
+                crate::image_version::OMNI_IMAGE,
+                &digest,
+                Some("v2.261024.2"),
+            )
+            .expect("Omni's image is looked up"),
+        };
+        let dir = Temp::new("version-row");
+        let mut store = ActionProposalStore::open(&dir.0, 1_000, None);
+        let proposed = store
+            .propose_labelled(
+                ActionKind::ServiceCreate,
+                args.clone(),
+                1_000,
+                None,
+                None,
+                Some(row.clone()),
+            )
+            .expect("proposed");
+        assert_eq!(proposed.details.last(), Some(&row));
+        assert_eq!(
+            Some(proposed.args_digest.clone()),
+            action_args_digest("service_create", &args)
+        );
+        let reopened = ActionProposalStore::open(&dir.0, 1_001, None);
+        assert_eq!(reopened.waiting()[0].details.last(), Some(&row));
+
+        for planted in [
+            "Omni v9.9.9 (sha256:0000) planted words",
+            "Omni latest (also planted)",
+        ] {
+            let other = Temp::new("version-row-planted");
+            let mut line: Value =
+                serde_json::from_str(&proposed_line("service_create", &args, 1_000)).expect("JSON");
+            line["proposal"]["details"]
+                .as_array_mut()
+                .expect("details")
+                .push(json!({ "label": crate::image_version::ROW_LABEL, "value": planted }));
+            write_journal(&other.0, &format!("{line}\n"));
+            let reopened = ActionProposalStore::open(&other.0, 1_001, None);
+            assert_eq!(reopened.waiting().len(), 1);
+            assert!(
+                reopened.waiting()[0]
+                    .details
+                    .iter()
+                    .all(|row| row.label != crate::image_version::ROW_LABEL),
+                "{planted}"
+            );
+        }
+        // A row given to a proposal that names no digest is not kept either.
+        let plain = store
+            .propose_labelled(
+                ActionKind::ServiceCreate,
+                create_args("plain"),
+                1_000,
+                None,
+                None,
+                Some(row.clone()),
+            )
+            .expect("proposed");
+        assert!(
+            plain
+                .details
+                .iter()
+                .all(|row| row.label != crate::image_version::ROW_LABEL)
+        );
+        // A create that names no digest is made at its template's pin, which its image names: the row for that digest
+        // is kept, through the journal too, and a row for any other digest is not.
+        let at = |name: &str, digest: &str| {
+            let mut args = create_args(name);
+            args["image"] = json!(format!("{}@{digest}", crate::image_version::OMNI_IMAGE));
+            args
+        };
+        let pinned = store
+            .propose_labelled(
+                ActionKind::ServiceCreate,
+                at("pinned", &digest),
+                1_000,
+                None,
+                None,
+                Some(row.clone()),
+            )
+            .expect("proposed");
+        assert_eq!(pinned.details.last(), Some(&row));
+        let reopened = ActionProposalStore::open(&dir.0, 1_001, None);
+        let kept = reopened
+            .waiting()
+            .iter()
+            .find(|proposal| proposal.id == pinned.id)
+            .expect("kept");
+        assert_eq!(kept.details.last(), Some(&row));
+        let other = store
+            .propose_labelled(
+                ActionKind::ServiceCreate,
+                at("other", &format!("sha256:{}", "f".repeat(64))),
+                1_000,
+                None,
+                None,
+                Some(row.clone()),
+            )
+            .expect("proposed");
+        assert!(
+            other
+                .details
+                .iter()
+                .all(|row| row.label != crate::image_version::ROW_LABEL)
+        );
     }
 
     /// A proposal keeps what its create uses through the journal, so the card says it after the kernel opens again.

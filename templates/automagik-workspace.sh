@@ -50,12 +50,36 @@
 #   code and never prints it; it looks only at whether the file is there. read_claim_code below is the one place
 #   that reads it, and nothing in this script calls it.
 #
+# The member runner (settings.memberRunner, off unless a create turns it on). A member of the workspace is someone the
+# owner lets in, and Automagik runs that member's commands under a host uid of the member's own, so a member cannot
+# read the owner's files. DSH's container cannot make a user namespace, so the runner does it, OUTSIDE the container:
+# Automagik's member-runner.mjs, run by Node 22 as a user of its own (automagik-runner) as a systemd service. It holds
+# one /etc/subuid and one /etc/subgid range and maps each member, for good, to one uid of that range through
+# newuidmap and newgidmap. It is rootless, needs no daemon, and is not in the docker group. DSH reaches it over one
+# unix socket in a folder only DSH's own uid and group may enter; DSH itself holds no privilege. With the runner on:
+#   - DSH's uid on the machine (the server image's own user, WS_DATA_OWNER) is a service uid and nothing else: a
+#     cloud image gives that uid to its login user (Debian's "debian", in sudo with NOPASSWD). The first boot takes
+#     its sudo rules, its supplementary groups, its password and its shell away. Nothing of Arca's logs in as that
+#     user: Arca reaches the machine as root, through the Incus agent.
+#   - The workspace DSH works in, /data/workspace in DSH's container, is a folder of the machine at that same path,
+#     mounted over the server's /data, so a path names one place for DSH and for the runner. It is never all of
+#     /data: that holds DSH's own state and its launch token.
+#   - Every run of every member is in the runner's service, whose memory and task count are bounded (MemoryMax,
+#     TasksMax). Delegate=yes lets the runner give each run a bound of its own.
+#   - The runner's file is Automagik's release, fetched by URL and kept only when its sha256 is the one fixed here.
+#     THE PAIR BELOW IS A PLACEHOLDER: Automagik has not released the runner yet. Its URL is empty and its sha256 is
+#     that of the M1 spike's member-runner.mjs, for tests only. A create that turns the runner on before the release is
+#     refused at the first boot, in words, unless the file is on the machine already.
+#
 # What it reads:
-# - /etc/arca/settings.json: the service's settings, written by cloud-init at the first boot and fixed from then on.
+# - /etc/arca/settings.json: the service's settings, written at first boot and updated in place by service_update.
 #   Those a service_create gave (the template lists which it may) stand in place of the template's own.
 #   publicUrl is the workspace's exact public origin (https://<host>, no path); empty, as the template ships it,
 #   means "not set". accessTeamDomain, accessAudience and accessEmails are the owner's Cloudflare Access application for
-#   that address (none of them a secret): all three are set, or none. serverImage is the server's image by digest.
+#   that address (none of them a secret): all three are set, or none. accessEmails is text, one address or several
+#   separated by commas, which the gate gets unchanged; a list with one address in each entry, as workspaces made
+#   before took it, is taken too. serverImage is the server's image by digest. automagikPnpm is the absolute path
+#   of pnpm 10 baked into that image, supplied by its owner; an empty or missing setting refuses the server start.
 #   reach is "cloudflare" (also when it is left out) or "tailnet"; with "tailnet" publicUrl is the node's own
 #   https://<machine>.<tailnet>.ts.net and the Access settings are refused.
 # - /etc/arca-secrets/TUNNEL_TOKEN (reach "cloudflare") or /etc/arca-secrets/TAILSCALE_AUTHKEY (reach "tailnet"):
@@ -72,6 +96,16 @@
 # Docker's record of the container either. The keeper keeps only its digest, to see when it changes. The keeper never reads the server's or
 # the gate's data, and it never copies their output to the console: the server's sign-in link is in both.
 #
+# The server's image is pulled only once its GitHub build provenance verifies: the attestation Automagik's release
+# workflow makes for that digest, in the automagik-si/automagik repository, checked by cosign (Sigstore's own release,
+# at the version and checksum fixed below, which the first boot downloads and checks). An image that does not verify
+# is not pulled, and the server does not start; the keeper says why and tries again after a pause. Every container
+# made from the server's image is started with `--pull never`, so Docker never pulls it by itself.
+#
+# After the install image is healthy, the keeper follows Automagik's stable server lane. A newer digest must match
+# its fixed release record and pass the same provenance check before the pull. The server and gate restart on their
+# existing data mounts. If either fails its health check, the keeper restarts them from the previous digest.
+#
 # Every path, pause and external program below can be replaced through the environment, which is how the test in
 # crates/arca/tests/automagik_workspace.rs drives the keeper against a fake docker.
 set -u
@@ -82,11 +116,24 @@ set -u
 : "${WS_GATE_DATA:=/var/lib/automagik-workspace/gate}"
 : "${WS_TAILNET_STATE:=/var/lib/automagik-workspace/tailnet}"
 : "${WS_RUN:=/run/automagik-workspace}"
+: "${WS_FOLLOW_STATE:=${WS_DATA%/*}/follow.json}"  # root's record beside the data, across keeper and VM restarts
+: "${WS_FOLLOW_EVERY:=3600}"   # seconds between lane checks, starting when the install image is healthy
+: "${WS_FOLLOW_TIMEOUT:=300}"  # seconds before stopping each lane provenance check or pull
+: "${WS_FOLLOW_HEALTH:=300}"   # seconds for an update to become healthy before restoring the previous image
 : "${WS_CONSOLE:=/dev/console}"
 : "${WS_INSTALLED:=/usr/local/sbin/arca-automagik-workspace}"
 : "${WS_UNIT:=/etc/systemd/system/arca-automagik-workspace.service}"
 : "${WS_DOCKER_ETC:=/etc/docker}"
 : "${WS_DATA_OWNER:=1000:1000}"      # the server image's own user, which the gate runs as too
+# Automagik image contract: numeric uid 1000 (no /home entry); the image's entrypoint runs unchanged.
+# All paths are inside the EXISTING WS_DATA bind at /data. Keep this layout together for image review.
+NATIVE_HOME=/data
+AUTOMAGIK_HOME=/data
+AUTOMAGIK_BOTS_HOME=/data/bots
+DSH_HOME=/data/dsh
+AUTOMAGIK_WORKSPACE=/data/workspace
+HERDR_APP_HOME=/data/herdr-app                         # PROPOSED: the image owner is adding this
+HC_TERMINAL_SOCKET=/data/run/herdr-core/default.sock   # PROPOSED: supervised by the image entrypoint
 : "${WS_TUNNEL_OWNER:=65532:65532}"  # the user the tunnel is run as; it alone reads the token's copy
 : "${WS_TAILNET_OWNER:=0:0}"         # the tailnet image's own user; it alone reads the auth key's copy
 : "${WS_CLAIM_MINUTES:=15}"          # how long the gate's claim code is good for, as the gate fixes it
@@ -95,6 +142,18 @@ set -u
 : "${WS_REFUSE_EVERY:=300}"   # seconds between two tellings of why the workspace does not start
 : "${WS_BACKOFF_MAX:=300}"    # the longest pause before a part that keeps failing is started again, in seconds
 : "${WS_APT_PAUSE:=20}"       # seconds between two tries of the first boot's package install
+: "${WS_COSIGN:=/usr/local/lib/arca-automagik-workspace/cosign}"  # the provenance verifier, as the first boot installs it
+: "${WS_PROC:=/proc}"          # where the kernel shows each process, for the namespace a container is in
+: "${WS_COSIGN_SHA256:=}"     # the verifier's checksum; empty is the one fixed below for this machine's architecture
+: "${WS_WORKSPACE:=/data/workspace}"                         # DSH's workspace, at the same path in its container
+: "${WS_RUNNER_HOME:=/var/lib/automagik-member-runner}"      # the runner user's home: its state, members.json
+: "${WS_RUNNER_PROGRAM:=/usr/local/lib/automagik-member-runner}"  # Node 22 and member-runner.mjs, root's
+: "${WS_RUNNER_SOCKETS:=/run/automagik-member-runner}"       # the socket's folder, mounted into DSH's container
+: "${WS_RUNNER_UNIT:=/etc/systemd/system/automagik-member-runner.service}"
+: "${WS_RUNNER_TMPFILES:=/etc/tmpfiles.d/automagik-member-runner.conf}"
+: "${WS_SUDOERS:=/etc/sudoers.d}"
+: "${WS_RUNNER_SHA256:=}"     # the runner file's checksum; empty is the one fixed below
+: "${WS_NODE_SHA256:=}"       # Node's checksum; empty is the one fixed below for this machine's architecture
 
 SERVER=automagik-server
 GATE=automagik-gate
@@ -103,10 +162,8 @@ TAILNET=automagik-tailnet
 RELAY=automagik-relay
 RELAY_NET=automagik-relay
 
-# What this script takes from the Automagik server image, each in this one place, as the Automagik repository has
-# them at commit 5fe0be6 (server/compose.gate.yml, server/gate-entrypoint.mjs, server/gate-access.mjs,
-# server/gate-claim.mjs). Those four files are the same at 7aaa512, the commit of release 3.136.4, the build the
-# shipped template pins. A later build that changes one of them changes one line here.
+# The Automagik server image's contract for the keeper (server/compose.gate.yml, server/gate-entrypoint.mjs,
+# server/gate-access.mjs, server/gate-claim.mjs, and server/healthcheck.mjs at release 3.160.2).
 SERVER_PORT=3081                                  # the server's own port, fixed in the image
 GATE_PORT=3082                                    # the gate's port, the one upstream's compose file fixes
 IMAGE_NODE=/nodejs/bin/node                       # the image's node
@@ -133,6 +190,37 @@ TAILNET_IMAGE=docker.io/tailscale/tailscale@sha256:ed6480b33c6eb67c9cbd203ed42b9
 TAILNET_STATE_DIR=/var/lib/tailscale
 TAILNET_SOCKET=/tmp/tailscaled.sock
 
+# The provenance verifier: cosign v3.1.4, Sigstore's own release on GitHub, one binary for each architecture, by its
+# sha256 (the release's cosign_checksums.txt). It trusts what it carries itself, Sigstore's public root, and nothing
+# else: no key, no account and no token. The server's image verifies when it has a build-provenance attestation
+# (SLSA v1) whose signing certificate GitHub Actions issued to a workflow of PROVENANCE_REPO.
+COSIGN_RELEASE=https://github.com/sigstore/cosign/releases/download/v3.1.4
+COSIGN_AMD64=424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa
+COSIGN_ARM64=ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2
+PROVENANCE_REPO=automagik-si/automagik
+PROVENANCE_ISSUER=https://token.actions.githubusercontent.com
+LANE_IMAGE=ghcr.io/automagik-si/automagik-server
+SERVER_RELEASES=https://github.com/automagik-si/automagik/releases/download
+VERSION_PATTERN='\A(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z'
+
+# The member runner (see the head of this file). Its user, its uid and gid range (one /etc/subuid and one /etc/subgid
+# line; far above the ranges useradd hands out from 100000), and the Node it runs on: Node 22.23.5, the Node.js
+# project's own release, one tarball for each architecture, by its sha256 (the release's SHASUMS256.txt).
+RUNNER_USER=automagik-runner
+RUNNER_RANGE_START=1000000
+RUNNER_RANGE_COUNT=65536
+NODE_RELEASE=https://nodejs.org/dist/v22.23.5
+NODE_VERSION=v22.23.5
+NODE_AMD64=c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1
+NODE_ARM64=8bd3dc69eee8f3f226315a80d7d1d4faccf217a4c8fae500168ac2e38f3bdba3
+# PLACEHOLDER, one pair: Automagik's release of member-runner.mjs. There is no release yet, so the URL is empty, and the
+# sha256 is the M1 spike's file (automagik-member-runner-spike, 2026-11-15), for tests only. Never ship this pair
+# turned on: replace both with the release's URL and sha256 when Automagik publishes it.
+RUNNER_URL=''
+RUNNER_SHA256=0b6f3e4ac3800eb55f8365a5282c96c6a3e64adc4754f332c6517d5bc913d55c
+# The packages only the member runner needs: newuidmap and newgidmap (setuid, so they are installed only with it).
+RUNNER_PACKAGES='uidmap'
+
 # The relay's whole program, for the server image's node: it listens on the one address and port it is given and
 # copies bytes to and from the same port on loopback. Bytes only: the visitor's Host header reaches the gate as the
 # node sent it.
@@ -141,13 +229,13 @@ RELAY_PROGRAM='const net=require("net");const [ip,port]=process.argv.slice(1);ne
 # Every program this script starts that bash does not have built in. The first boot refuses to go on while one of
 # them is missing, and names it.
 WS_PROGRAMS='docker jq systemctl apt-get hostname sha256sum install tr cut date sleep cat chmod chown mv rm grep
-tail mkdir stat'
+tail mkdir stat curl uname readlink git setpriv find rmdir timeout'
 
 # The Debian packages the first boot installs. Recommended packages are not installed, so every package that is needed
 # is named here. docker.io is the daemon alone: on Debian 13 the `docker` command is a package of its own, docker-cli,
 # which docker.io only recommends. The ones the image already carries are named too, so the list says what the script
 # stands on.
-WS_PACKAGES='docker.io docker-cli jq ca-certificates coreutils'
+WS_PACKAGES='docker.io docker-cli jq ca-certificates coreutils curl git util-linux findutils'
 
 say() { printf 'arca-automagik-workspace: %s\n' "$*"; }
 now() { date +%s; }
@@ -179,21 +267,33 @@ missing_programs() {
   printf '%s' "${missing# }"
 }
 
-install_workspace() {
-  export DEBIAN_FRONTEND=noninteractive
-  local try missing
-  boot_say "first boot: installing $WS_PACKAGES"
+# Installs these packages from the distribution, without the ones they only recommend, in up to six tries. Whether
+# they are there is for the caller to look at, by the commands it needs.
+apt_install() {
+  local try
+  boot_say "first boot: installing $1"
   for try in 1 2 3 4 5 6; do
     # shellcheck disable=SC2086
-    if apt-get update -q && apt-get install -y -q --no-install-recommends $WS_PACKAGES; then
-      break
+    if apt-get update -q && apt-get install -y -q --no-install-recommends $1; then
+      return 0
     fi
     boot_say "first boot: the packages could not be installed (try $try of 6); trying again in $WS_APT_PAUSE seconds"
     sleep "$WS_APT_PAUSE"
   done
+  return 1
+}
+
+install_workspace() {
+  export DEBIAN_FRONTEND=noninteractive
+  local missing
+  apt_install "$WS_PACKAGES"
   missing=$(missing_programs)
   if [ -n "$missing" ]; then
     boot_say "first boot failed: these commands are missing after the install: $missing. The packages asked for were: $WS_PACKAGES. The package manager's own words are in /var/log/cloud-init-output.log inside the machine. The machine has no workspace; service_remove it and create it again once it can reach its package mirror"
+    exit 1
+  fi
+  if ! install_verifier; then
+    boot_say "first boot failed: $REFUSAL. The machine has no workspace; service_remove it and create it again once it can reach github.com and release-assets.githubusercontent.com"
     exit 1
   fi
   mkdir -p "$WS_DOCKER_ETC"
@@ -202,11 +302,14 @@ install_workspace() {
     printf '%s\n' '{ "log-driver": "local", "log-opts": { "max-size": "20m", "max-file": "2" } }' \
       >"$WS_DOCKER_ETC/daemon.json"
   fi
-  # Settings that cannot be used never change: they are part of the machine. That is said now, on the console, and
-  # the keeper is installed all the same, so that every later look at service_logs finds the reason again.
-  load_settings || boot_say "first boot: the settings cannot be used: $REFUSAL. The workspace will not start; service_remove it and create it again with settings that are right"
+  # Install the keeper even when the initial settings need an owner-approved correction.
+  load_settings || boot_say "first boot: the settings cannot be used: $REFUSAL. Propose corrected settings with service_update"
   if ! data_directories; then
     boot_say "first boot failed: the data directories $WS_DATA and $WS_GATE_DATA could not be made for the server's user ($WS_DATA_OWNER). The machine has no workspace"
+    exit 1
+  fi
+  if [ "${MEMBER_RUNNER:-false}" = true ] && ! install_member_runner; then
+    boot_say "first boot failed: the member runner could not be set up: $REFUSAL. The machine has no workspace; service_remove it and create it again, or create it with settings.memberRunner false"
     exit 1
   fi
   install -m 0755 "$0" "$WS_INSTALLED"
@@ -235,10 +338,222 @@ UNIT
   boot_say "first boot done: the keeper is installed and started"
 }
 
+# The provenance verifier: Sigstore's release of cosign for this machine's architecture, downloaded and kept only
+# when its sha256 is the one fixed above. A download that fails is tried again, as the package install is.
+install_verifier() {
+  local arch sum got try fetched part="$WS_COSIGN.part"
+  case $(uname -m) in
+    x86_64) arch=amd64 sum=$COSIGN_AMD64 ;;
+    aarch64) arch=arm64 sum=$COSIGN_ARM64 ;;
+    *)
+      refuse "the provenance verifier (cosign) has no build fixed here for this machine's architecture, $(uname -m)"
+      return
+      ;;
+  esac
+  sum=${WS_COSIGN_SHA256:-$sum}
+  boot_say "first boot: installing the provenance verifier, cosign-linux-$arch from $COSIGN_RELEASE"
+  if ! mkdir -p "${WS_COSIGN%/*}"; then
+    refuse "the provenance verifier's directory ${WS_COSIGN%/*} could not be made"
+    return
+  fi
+  # GitHub answers the release's address with a redirect to release-assets.githubusercontent.com, which serves the
+  # file: the machine needs https to both. Each try has a bound, so a transfer that stalls is a failed try.
+  fetched=''
+  for try in 1 2 3 4 5 6; do
+    if curl -fsSL --proto '=https' --connect-timeout 30 --max-time 600 -o "$part" "$COSIGN_RELEASE/cosign-linux-$arch"; then
+      fetched=1
+      break
+    fi
+    boot_say "first boot: the provenance verifier could not be downloaded from github.com and release-assets.githubusercontent.com within 600 seconds (try $try of 6); trying again in $WS_APT_PAUSE seconds"
+    sleep "$WS_APT_PAUSE"
+  done
+  if [ -z "$fetched" ]; then
+    rm -f "$part"
+    refuse "the provenance verifier could not be downloaded from $COSIGN_RELEASE/cosign-linux-$arch in 6 tries of at most 600 seconds each: the machine needs https to github.com and release-assets.githubusercontent.com"
+    return
+  fi
+  got=$(sha256sum "$part" 2>/dev/null | cut -d' ' -f1)
+  if [ "$got" != "$sum" ]; then
+    rm -f "$part"
+    refuse "the provenance verifier from $COSIGN_RELEASE/cosign-linux-$arch is not the one this script fixes (sha256 $got, where $sum was expected)"
+    return
+  fi
+  if ! { chmod 0755 "$part" && mv -f "$part" "$WS_COSIGN"; }; then
+    refuse "the provenance verifier could not be put at $WS_COSIGN"
+  fi
+}
+
+# Downloads $1 to the file $3 and keeps it only when its sha256 is $2, in up to six tries of at most 600 seconds.
+fetch_pinned() {
+  local try got part="$3.part"
+  for try in 1 2 3 4 5 6; do
+    if curl -fsSL --proto '=https' --connect-timeout 30 --max-time 600 -o "$part" "$1"; then
+      got=$(sha256sum "$part" 2>/dev/null | cut -d' ' -f1)
+      if [ "$got" != "$2" ]; then
+        rm -f "$part"
+        refuse "$1 is not the file this script fixes (sha256 $got, where $2 was expected)"
+        return 1
+      fi
+      mv -f "$part" "$3" && return 0
+      rm -f "$part"
+      refuse "$1 was downloaded and checked, but could not be put at $3"
+      return 1
+    fi
+    boot_say "first boot: $1 could not be downloaded within 600 seconds (try $try of 6); trying again in $WS_APT_PAUSE seconds"
+    sleep "$WS_APT_PAUSE"
+  done
+  rm -f "$part"
+  refuse "$1 could not be downloaded in 6 tries of at most 600 seconds each"
+}
+
+# The member runner, as the head of this file says: its packages, Node, Automagik's file, DSH's uid made a service
+# uid, the runner's user and range, the workspace folder, the socket's folder and the runner's service. Each step that
+# fails says why in REFUSAL.
+install_member_runner() {
+  local dsh_uid=${WS_DATA_OWNER%%:*} dsh_gid=${WS_DATA_OWNER##*:} arch sum dsh_name dsh_home file line who start count
+  local runner=$WS_RUNNER_PROGRAM/member-runner.mjs node=$WS_RUNNER_PROGRAM/node/bin/node
+  local want=${WS_RUNNER_SHA256:-$RUNNER_SHA256} got
+  boot_say "first boot: setting up the member runner"
+  apt_install "$RUNNER_PACKAGES" || true
+  for file in newuidmap newgidmap unshare setpriv getent useradd usermod systemd-tmpfiles tar sed; do
+    command -v "$file" >/dev/null 2>&1 || {
+      refuse "the command $file is missing after installing $RUNNER_PACKAGES"
+      return 1
+    }
+  done
+  mkdir -p "$WS_RUNNER_PROGRAM" || {
+    refuse "the folder $WS_RUNNER_PROGRAM could not be made"
+    return 1
+  }
+
+  # Automagik's file before Node and the users: a release that is not there yet is said before any user is changed.
+  # uidmap and the runner's folder are in place by then; a first boot that ends here leaves no keeper and no runner.
+  got=$(sha256sum "$runner" 2>/dev/null | cut -d' ' -f1)
+  if [ "$got" != "$want" ]; then
+    if [ -z "$RUNNER_URL" ]; then
+      refuse "Automagik has not released the member runner yet: this template's runner URL is a placeholder"
+      return 1
+    fi
+    fetch_pinned "$RUNNER_URL" "$want" "$runner" || return 1
+  fi
+  chmod 0644 "$runner"
+
+  case $(uname -m) in
+    x86_64) arch=x64 sum=$NODE_AMD64 ;;
+    aarch64) arch=arm64 sum=$NODE_ARM64 ;;
+    *)
+      refuse "Node has no build fixed here for this machine's architecture, $(uname -m)"
+      return 1
+      ;;
+  esac
+  sum=${WS_NODE_SHA256:-$sum}
+  if [ "$("$node" --version 2>/dev/null)" != "$NODE_VERSION" ]; then
+    fetch_pinned "$NODE_RELEASE/node-$NODE_VERSION-linux-$arch.tar.gz" "$sum" "$WS_RUNNER_PROGRAM/node.tar.gz" || return 1
+    rm -rf "$WS_RUNNER_PROGRAM/node" && mkdir -p "$WS_RUNNER_PROGRAM/node" &&
+      tar -xzf "$WS_RUNNER_PROGRAM/node.tar.gz" -C "$WS_RUNNER_PROGRAM/node" --strip-components=1 --no-same-owner
+    rm -f "$WS_RUNNER_PROGRAM/node.tar.gz"
+    if [ "$("$node" --version 2>/dev/null)" != "$NODE_VERSION" ]; then
+      refuse "Node $NODE_VERSION did not unpack to $WS_RUNNER_PROGRAM/node"
+      return 1
+    fi
+  fi
+
+  # DSH's uid is a service uid only: whoever the image gave it to loses sudo, its groups, its password and its shell.
+  dsh_name=$(getent passwd "$dsh_uid" | cut -d: -f1)
+  if [ -n "$dsh_name" ]; then
+    if ! [[ $dsh_name =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+      refuse "the user with DSH's uid $dsh_uid has a name this script does not take apart safely: $dsh_name"
+      return 1
+    fi
+    dsh_home=$(getent passwd "$dsh_uid" | cut -d: -f6)
+    for file in "$WS_SUDOERS"/*; do
+      [ -f "$file" ] && grep -q "^[[:space:]]*${dsh_name}[[:space:]]" "$file" && sed -i "/^[[:space:]]*${dsh_name}[[:space:]]/d" "$file"
+    done
+    if ! usermod --lock --shell /usr/sbin/nologin -G '' "$dsh_name"; then
+      refuse "the user $dsh_name, who has DSH's uid $dsh_uid, could not be made a service user"
+      return 1
+    fi
+    [ -z "$dsh_home" ] || rm -f "$dsh_home/.ssh/authorized_keys"
+    boot_say "first boot: uid $dsh_uid ($dsh_name) is DSH's service uid now: no sudo, no groups, no password, no shell"
+  fi
+
+  if ! getent passwd "$RUNNER_USER" >/dev/null; then
+    useradd --system --user-group --home-dir "$WS_RUNNER_HOME" --create-home --shell /usr/sbin/nologin "$RUNNER_USER" || {
+      refuse "the runner's user $RUNNER_USER could not be made"
+      return 1
+    }
+  fi
+  chmod 0700 "$WS_RUNNER_HOME"
+  # One line in each of /etc/subuid and /etc/subgid, and no other line that overlaps it.
+  for file in /etc/subuid /etc/subgid; do
+    while IFS=: read -r who start count; do
+      [[ $start =~ ^[0-9]+$ && $count =~ ^[0-9]+$ ]] || continue
+      [ "$who" = "$RUNNER_USER" ] && [ "$start" = "$RUNNER_RANGE_START" ] && [ "$count" = "$RUNNER_RANGE_COUNT" ] && continue
+      if [ "$start" -lt $((RUNNER_RANGE_START + RUNNER_RANGE_COUNT)) ] && [ $((start + count)) -gt "$RUNNER_RANGE_START" ]; then
+        refuse "$file gives $who ids $start to $((start + count - 1)), inside the runner's range $RUNNER_RANGE_START to $((RUNNER_RANGE_START + RUNNER_RANGE_COUNT - 1))"
+        return 1
+      fi
+    done <"$file"
+  done 2>/dev/null
+  line="$RUNNER_USER:$RUNNER_RANGE_START:$RUNNER_RANGE_COUNT"
+  if ! grep -qx "$line" /etc/subuid 2>/dev/null || ! grep -qx "$line" /etc/subgid 2>/dev/null; then
+    usermod --add-subuids "$RUNNER_RANGE_START-$((RUNNER_RANGE_START + RUNNER_RANGE_COUNT - 1))" \
+      --add-subgids "$RUNNER_RANGE_START-$((RUNNER_RANGE_START + RUNNER_RANGE_COUNT - 1))" "$RUNNER_USER" || {
+      refuse "the runner's range could not be written to /etc/subuid and /etc/subgid"
+      return 1
+    }
+  fi
+
+  # The workspace: DSH's, and others may pass through it to a member's own folder but not list it. The socket's
+  # folder: the runner's, in DSH's group, setgid so the socket is DSH's group's too; nobody else enters it.
+  if ! { install -d -m 0711 -o "$dsh_uid" -g "$dsh_gid" "$WS_WORKSPACE" &&
+    printf 'd %s 2750 %s %s -\n' "$WS_RUNNER_SOCKETS" "$RUNNER_USER" "$dsh_gid" >"$WS_RUNNER_TMPFILES" &&
+    systemd-tmpfiles --create "$WS_RUNNER_TMPFILES"; }; then
+    refuse "the folders $WS_WORKSPACE and $WS_RUNNER_SOCKETS could not be made"
+    return 1
+  fi
+
+  cat >"$WS_RUNNER_UNIT" <<UNIT
+[Unit]
+Description=Automagik member runner: members' commands under uids of their own
+After=local-fs.target systemd-tmpfiles-setup.service
+
+[Service]
+User=$RUNNER_USER
+Group=$RUNNER_USER
+ExecStart=$node $runner --socket $WS_RUNNER_SOCKETS/runner.sock --socket-mode 660 --state $WS_RUNNER_HOME/members.json --workspace-root $WS_WORKSPACE --refuse-uid $dsh_uid
+Restart=always
+RestartSec=5
+# Every run of every member is in this service: these bound them all together. Delegate lets the runner bound each.
+MemoryMax=50%
+TasksMax=1024
+Delegate=yes
+# NoNewPrivileges must stay off: newuidmap and newgidmap are setuid, and the runner needs them for every run.
+StandardOutput=journal
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  if ! { systemctl daemon-reload && systemctl enable --now automagik-member-runner.service; }; then
+    refuse "its service did not start; inside the machine, 'systemctl status automagik-member-runner' says why"
+    return 1
+  fi
+  boot_say "first boot: the member runner is started as $RUNNER_USER, ids $RUNNER_RANGE_START to $((RUNNER_RANGE_START + RUNNER_RANGE_COUNT - 1)), socket $WS_RUNNER_SOCKETS/runner.sock"
+}
+
 # The server's /data and the gate's /data: two directories on the machine's own disk, the server user's. Only the
-# directories themselves are touched; what the server and the gate keep in them is never read or changed.
+# directories and the server's explicit homes are prepared; existing file contents are never read or changed.
 data_directories() {
-  install -d -m 0750 -o "${WS_DATA_OWNER%%:*}" -g "${WS_DATA_OWNER##*:}" "$WS_DATA" "$WS_GATE_DATA" || return 1
+  install -d -m 0750 -o "${WS_DATA_OWNER%%:*}" -g "${WS_DATA_OWNER##*:}" "$WS_GATE_DATA" || return 1
+  # The image seeds directories, but this bind hides them. Prepare them for uid 1000 before the entrypoint runs.
+  # No extra volume, no recursive ownership changes and NO .herdr/bots.json or roster: the image seeds those.
+  local workspace_path
+  for workspace_path in "$NATIVE_HOME" "$AUTOMAGIK_HOME" "$AUTOMAGIK_BOTS_HOME" "$DSH_HOME" "$HERDR_APP_HOME" \
+    "$AUTOMAGIK_WORKSPACE" "$AUTOMAGIK_HOME/acp" "$AUTOMAGIK_HOME/acp/clis" /data/secrets /data/run \
+    "${HC_TERMINAL_SOCKET%/*}"; do
+    install -d -m 0700 -o "${WS_DATA_OWNER%%:*}" -g "${WS_DATA_OWNER##*:}" "$WS_DATA${workspace_path#/data}" || return 1
+  done
   # The tailnet node's state: its identity on the tailnet. Made only for the reach that has a node.
   [ "${REACH:-cloudflare}" != tailnet ] ||
     install -d -m 0700 -o "${WS_TAILNET_OWNER%%:*}" -g "${WS_TAILNET_OWNER##*:}" "$WS_TAILNET_STATE"
@@ -268,20 +583,47 @@ load_settings() {
   url=$(jq -r '.publicUrl | if . == null then "" elif type == "string" then . else "!" end' "$WS_SETTINGS")
   REACH=$(jq -r '.reach | if . == null then "cloudflare" elif type == "string" then . else "!" end' "$WS_SETTINGS")
   SERVER_IMAGE=$(jq -r '.serverImage | if type == "string" then . else "" end' "$WS_SETTINGS")
-  # A missing key is an empty one, and so is an empty list. A value of the wrong kind becomes "!", which no rule
-  # below takes. Each entry of the list is one whole address: an entry that holds a comma, a space or a line break
-  # is not one, so the comma-separated value the gate gets has exactly as many addresses as the list has entries.
+  AUTOMAGIK_PNPM=$(jq -r '.automagikPnpm | if type == "string" then . else "" end' "$WS_SETTINGS")
+  MEMBER_RUNNER=$(jq -r '.memberRunner | if . == null then "false" elif type == "boolean" then tostring else "!" end' "$WS_SETTINGS")
+  # A missing key is an empty one, and so is an empty list or text of spaces alone. A value of the wrong kind
+  # becomes "!", which no rule below takes. accessEmails is text the gate gets unchanged: one address or several,
+  # separated by commas, spaces around each allowed (the gate trims each one and compares them without regard to
+  # case). The list form, one whole address in each entry, is joined with commas: an entry that holds a comma, a
+  # space or a line break is not one address, so the value the gate gets has as many addresses as the list entries.
   ACCESS_TEAM=$(jq -r '.accessTeamDomain | if . == null then "" elif type == "string" then . else "!" end' "$WS_SETTINGS")
   ACCESS_AUDIENCE=$(jq -r '.accessAudience | if . == null then "" elif type == "string" then . else "!" end' "$WS_SETTINGS")
-  ACCESS_EMAILS=$(jq -r --arg address "\\A$address\\z" '.accessEmails | if . == null or . == [] then "" elif type == "array" and length <= 16 and all(.[]; type == "string" and test($address)) then join(",") else "!" end' "$WS_SETTINGS" 2>/dev/null) || ACCESS_EMAILS='!'
+  ACCESS_EMAILS=$(jq -r --arg address "\\A$address\\z" '.accessEmails | if . == null or . == [] then "" elif type == "string" then (if test("\\A *\\z") then "" else . end) elif type == "array" and length <= 16 and all(.[]; type == "string" and test($address)) then join(",") else "!" end' "$WS_SETTINGS" 2>/dev/null) || ACCESS_EMAILS='!'
   ACCESS_COUNT=0
   if [ "$REACH" != cloudflare ] && [ "$REACH" != tailnet ]; then
     REACH=cloudflare
     refuse "settings.reach is how the workspace is reached: \"cloudflare\" (a Cloudflare Tunnel; also when it is left out) or \"tailnet\" (a node on your tailnet)"
     return
   fi
+  if [ "$MEMBER_RUNNER" != true ] && [ "$MEMBER_RUNNER" != false ]; then
+    MEMBER_RUNNER=false
+    refuse "settings.memberRunner is true (members' commands run under uids of their own, through the member runner) or false (no member runner; also when it is left out)"
+    return
+  fi
   if ! pinned "$SERVER_IMAGE"; then
     refuse "settings.serverImage is an image by digest: <registry>/<name>@sha256:<64 hex digits>"
+    return
+  fi
+  # There is deliberately no fallback to PATH or AUTOMAGIK_APP_BROWSER: the store needs the image's pinned pnpm 10.
+  if ! [[ $AUTOMAGIK_PNPM =~ ^/([A-Za-z0-9._+-]+/)*[A-Za-z0-9._+-]+$ ]] ||
+    [[ $AUTOMAGIK_PNPM =~ /\.\.?(/|$) ]]; then
+    refuse "settings.automagikPnpm must name the absolute path of pnpm 10 baked into the image; AUTOMAGIK_PNPM is required to start the CLI store"
+    return
+  fi
+  REPO_URL=$(jq -r '.repoUrl | if type == "string" then . else "" end' "$WS_SETTINGS")
+  REPO_REF=$(jq -r '.repoRef | if . == null then "" elif type == "string" then . else "!" end' "$WS_SETTINGS")
+  if ! [[ $REPO_URL =~ ^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] ||
+    ! REPO_IDENTITY=$(github_identity "$REPO_URL"); then
+    refuse "settings.repoUrl is required: https://github.com/<owner>/<repo>[.git], with no credentials or other host"
+    return
+  fi
+  if [ -n "$REPO_REF" ] && { ! [[ $REPO_REF =~ ^[A-Za-z0-9._/-]+$ ]] ||
+    ! git check-ref-format --branch "$REPO_REF" >/dev/null 2>&1; }; then
+    refuse "settings.repoRef must be a plain Git ref name; empty selects the remote default branch"
     return
   fi
   # The gate takes its origin exactly as a browser writes it, and stops when it is written another way: no path, no
@@ -328,15 +670,269 @@ load_settings() {
     refuse "settings.accessAudience is the Access application's audience tag: 32 to 128 letters and digits"
     return
   fi
-  if ! [[ $ACCESS_EMAILS =~ ^$address(,$address){0,15}$ ]]; then
-    refuse "settings.accessEmails is a list of 1 to 16 e-mail addresses, one in each entry"
+  if ! [[ $ACCESS_EMAILS =~ ^\ *$address\ *(,\ *$address\ *){0,15}$ ]]; then
+    refuse "settings.accessEmails is 1 to 16 e-mail addresses: one, or several separated by commas (owner@example.com, second@example.com), or a list with one address in each entry"
     return
   fi
-  ACCESS_COUNT=$(jq -r '.accessEmails | length' "$WS_SETTINGS")
+  # One address for each comma, and one more.
+  local commas=${ACCESS_EMAILS//[^,]/}
+  ACCESS_COUNT=$((${#commas} + 1))
 }
 
 pinned() {
   [[ $1 =~ ^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$ ]]
+}
+
+# Git always runs as the image user, with the same HOME as its agents. No secret is in argv or the environment.
+checkout_git() {
+  HOME=$WS_DATA setpriv --reuid "${WS_DATA_OWNER%%:*}" --regid "${WS_DATA_OWNER##*:}" --clear-groups -- git "$@"
+}
+
+# Accept only GitHub HTTPS identities. Userinfo in an existing origin is discarded before any log is made.
+github_identity() {
+  local value=${1,,} path
+  [[ $value =~ ^https://([^/@]+@)?github\.com/([a-z0-9-]+)/([a-z0-9._-]+)$ ]] || return 1
+  path=${BASH_REMATCH[2]}/${BASH_REMATCH[3]}
+  path=${path%.git}
+  [ "${path#*/}" != . ] && [ "${path#*/}" != .. ] && [ -n "${path#*/}" ] || return 1
+  printf 'github.com/%s' "$path"
+}
+
+checkout_wait() {
+  CHECKOUT_READY=false
+  if [ "$CHECKOUT_REASON" != "$*" ]; then
+    say "checkout not ready: $*"
+    CHECKOUT_REASON=$*
+  fi
+  return 1
+}
+
+# A copied value is used only as file contents. Digest changes bypass the clone's existing backoff.
+checkout_token() {
+  local digest
+  [ -s "$WS_SECRETS/GITHUB_TOKEN" ] || return 0
+  digest=$(sha256sum <"$WS_SECRETS/GITHUB_TOKEN" | cut -d' ' -f1)
+  [ "$digest" != "$CHECKOUT_TOKEN_DIGEST" ] || return 0
+  install -d -m 0700 -o "${WS_DATA_OWNER%%:*}" -g "${WS_DATA_OWNER##*:}" "$WS_RUN-github" || return 1
+  install -m 0600 -o "${WS_DATA_OWNER%%:*}" -g "${WS_DATA_OWNER##*:}" \
+    "$WS_SECRETS/GITHUB_TOKEN" "$WS_RUN-github/token.new" || return 1
+  mv "$WS_RUN-github/token.new" "$WS_RUN-github/token" || return 1
+  install -m 0600 -o "${WS_DATA_OWNER%%:*}" -g "${WS_DATA_OWNER##*:}" \
+    "$WS_RUN-github/token" "$WS_DATA/secrets/github-token.new" || return 1
+  mv "$WS_DATA/secrets/github-token.new" "$WS_DATA/secrets/github-token" || return 1
+  CHECKOUT_TOKEN_DIGEST=$digest
+  proven checkout
+}
+
+# The API's diagnostics and body never reach logs. A failure means offline, not an identity match.
+checkout_repo_id() {
+  local token answer
+  CHECKOUT_REMOTE_ID=null
+  [ -s "$WS_RUN-github/token" ] || return 1
+  token=$(cat "$WS_RUN-github/token")
+  [[ $token =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
+  answer=$(curl --silent --fail --connect-timeout 5 --max-time 15 --config - \
+    "https://api.github.com/repos/${REPO_IDENTITY#github.com/}" 2>/dev/null <<EOF
+header = "Authorization: Bearer $token"
+header = "Accept: application/vnd.github+json"
+header = "X-GitHub-Api-Version: 2022-11-28"
+EOF
+  ) || return 1
+  CHECKOUT_REMOTE_ID=$(jq -er '.id | select(type == "number" and . > 0 and floor == .)' <<<"$answer" 2>/dev/null) || { CHECKOUT_REMOTE_ID=null; return 1; }
+}
+
+checkout_marker_valid() {
+  jq -e --arg repo "$REPO_IDENTITY" '
+    type == "object" and .repo == $repo and
+    (.repoId == null or (.repoId | type == "number" and . > 0 and floor == .)) and
+    (.clonedAt | type == "number" and . > 0) and
+    (.rosterTrackedAtClone | type == "boolean") and
+    (.rosterBeforeSeed == null or (.rosterBeforeSeed | type == "boolean")) and
+    (.seedStartedAt == null or (.seedStartedAt | type == "number" and . > 0)) and
+    (if .seedStartedAt != null then .rosterBeforeSeed == false else true end)
+  ' "$1" >/dev/null 2>&1
+}
+
+checkout_tracked_roster() {
+  checkout_git -C "$1" ls-files --error-unmatch .herdr/bots.json >/dev/null 2>&1 ||
+    checkout_git -C "$1" ls-files --error-unmatch .automagik/bots/bots.json >/dev/null 2>&1
+}
+checkout_current_roster_tracked() {
+  checkout_git -C "$CHECKOUT_TARGET" cat-file -e HEAD:.herdr/bots.json >/dev/null 2>&1 ||
+    checkout_git -C "$CHECKOUT_TARGET" cat-file -e HEAD:.automagik/bots/bots.json >/dev/null 2>&1
+}
+checkout_has_roster() {
+  local path
+  for path in .herdr/bots.json .automagik/bots/bots.json; do
+    [ ! -e "$CHECKOUT_TARGET/$path" ] && [ ! -L "$CHECKOUT_TARGET/$path" ] || return 0
+  done
+  return 1
+}
+checkout_roster_valid() {
+  # Automagik's file contracts: .herdr is v1; .automagik/bots is the repository's v2 registry.
+  # The separate /data/bots/bots.json is the home's registry, never checkout provenance.
+  if [ -e "$CHECKOUT_TARGET/.herdr/bots.json" ] || [ -L "$CHECKOUT_TARGET/.herdr/bots.json" ]; then
+    jq -e 'type == "object" and .version == 1 and (.bots | type == "array")' \
+      "$CHECKOUT_TARGET/.herdr/bots.json" >/dev/null 2>&1 || return 1
+  fi
+  if [ -e "$CHECKOUT_TARGET/.automagik/bots/bots.json" ] || [ -L "$CHECKOUT_TARGET/.automagik/bots/bots.json" ]; then
+    jq -e 'type == "object" and .version == 2 and (.bots | type == "array") and
+      (has("projects") or has("shown") | not) and
+      ([.. | objects | has("sessionId") or has("sessions") or has("segments")] | any | not)' \
+      "$CHECKOUT_TARGET/.automagik/bots/bots.json" >/dev/null 2>&1 || return 1
+  fi
+}
+
+# Marker writes are root 0600 in a root-only directory outside /data and outside the checkout.
+checkout_marker_new() {
+  local tracked=$1
+  (umask 077; jq -n --arg repo "$REPO_IDENTITY" --argjson id "$CHECKOUT_REMOTE_ID" \
+    --argjson at "$(now)" --argjson tracked "$tracked" \
+    '{repo:$repo,repoId:$id,clonedAt:$at,rosterTrackedAtClone:$tracked,rosterBeforeSeed:null,seedStartedAt:null}' >"$CHECKOUT_MARKER.new")
+}
+
+checkout_authorship() {
+  local helper name email
+  helper=$(checkout_git config --file "$WS_DATA/.gitconfig" --get credential.https://github.com.helper 2>/dev/null) || helper=''
+  # Presence, even an empty helper, belongs to the owner.
+  if ! checkout_git config --file "$WS_DATA/.gitconfig" --get credential.https://github.com.helper >/dev/null 2>&1; then
+    # Expanded by Git's helper shell, never by this keeper.
+    # shellcheck disable=SC2016
+    helper='!f() { if [ "$1" = get ]; then printf "username=x-access-token\\npassword="; cat /data/secrets/github-token; printf "\\n"; fi; }; f'
+    checkout_git config --file "$WS_DATA/.gitconfig" credential.https://github.com.helper "$helper" || return 1
+  fi
+  name=$(checkout_git -C "$CHECKOUT_TARGET" config --get user.name 2>/dev/null) || name=''
+  email=$(checkout_git -C "$CHECKOUT_TARGET" config --get user.email 2>/dev/null) || email=''
+  if [ -z "$name$email" ]; then
+    # GitHub's verified bot identity is delivered with the credential; never infer its user ID from an App ID.
+    [ -s "$WS_SECRETS/GITHUB_BOT_IDENTITY" ] || return 0
+    local identity bot_id bot_login
+    # Read the verified ID and login as one bundle; separate file updates must not mix two identities.
+    identity=$(cat "$WS_SECRETS/GITHUB_BOT_IDENTITY") || return 1
+    bot_id=$(jq -er '.id | select(type == "string" and test("^[1-9][0-9]*$"))' <<<"$identity" 2>/dev/null) || return 1
+    bot_login=$(jq -er '.login | select(type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_.-]*\\[bot\\]$"))' <<<"$identity" 2>/dev/null) || return 1
+    checkout_git config --file "$WS_DATA/.gitconfig" user.name "$bot_login" &&
+      checkout_git config --file "$WS_DATA/.gitconfig" user.email "$bot_id+$bot_login@users.noreply.github.com" || return 1
+  fi
+}
+
+CHECKOUT_READY=false CHECKOUT_REASON='' CHECKOUT_TOKEN_DIGEST='' CHECKOUT_ID_CHECKED=false
+keep_checkout() {
+  local origin tracked=false temp marker_id clone_mode=0700
+  CHECKOUT_READY=false
+  CHECKOUT_TARGET=$WS_DATA/workspace
+  if [ "$MEMBER_RUNNER" = true ]; then
+    CHECKOUT_TARGET=$WS_WORKSPACE
+    clone_mode=0711
+  fi
+  CHECKOUT_MARKER=${WS_DATA%/*}/checkout.json
+  temp=$CHECKOUT_TARGET.arca-clone
+  checkout_token || { checkout_wait 'the credential copy failed; it will be tried again'; return; }
+  if [ ! -e "$CHECKOUT_TARGET/.git" ]; then
+    # Only the reserved, disposable clone is removed. Other target contents are never touched.
+    if [ -d "$CHECKOUT_TARGET" ]; then
+      local entries
+      entries=$(find "$CHECKOUT_TARGET" -mindepth 1 -maxdepth 1 -print -quit)
+      [ -z "$entries" ] || { checkout_wait 'the target is not empty and has no .git; keep its data and choose an empty checkout'; return; }
+    elif [ -e "$CHECKOUT_TARGET" ] || [ -L "$CHECKOUT_TARGET" ]; then
+      checkout_wait 'the target is not a directory; keep its data and choose an empty checkout'; return
+    fi
+    due checkout || return 0
+    rm -rf -- "$temp"
+    rm -f -- "$CHECKOUT_MARKER.new"
+    [ -s "$WS_RUN-github/token" ] || { failed checkout; checkout_wait 'checkout waits for GITHUB_TOKEN; Arca must mint a repository token'; return; }
+    install -d -m "$clone_mode" -o "${WS_DATA_OWNER%%:*}" -g "${WS_DATA_OWNER##*:}" "$temp" || return 1
+    local helper
+    # Path is configuration, never the credential. A single-quoted shell word protects it in Git's helper shell.
+    helper="!f() { if [ \"\$1\" = get ]; then printf 'username=x-access-token\\npassword='; cat '${WS_RUN//\'/\'\\\'\'}-github/token'; printf '\\n'; fi; }; f"
+    local ref=()
+    [ -z "$REPO_REF" ] || ref=(--branch "$REPO_REF")
+    if ! checkout_git -c credential.helper= -c "credential.helper=$helper" clone "${ref[@]}" -- "$REPO_URL" "$temp" >/dev/null 2>&1; then
+      rm -rf -- "$temp"; rm -f -- "$CHECKOUT_MARKER.new"
+      failed checkout
+      checkout_wait 'clone failed (credential, permission or network); Arca must supply a token with repository access; retrying after a pause'
+      return
+    fi
+    checkout_tracked_roster "$temp" && tracked=true
+    checkout_repo_id || CHECKOUT_REMOTE_ID=null
+    if ! checkout_marker_new "$tracked"; then rm -rf -- "$temp"; return 1; fi
+    # rmdir is the final empty-target check: no file that arrived while cloning can be replaced.
+    if { [ ! -d "$CHECKOUT_TARGET" ] || rmdir -- "$CHECKOUT_TARGET"; } && mv -- "$temp" "$CHECKOUT_TARGET"; then
+      mv -- "$CHECKOUT_MARKER.new" "$CHECKOUT_MARKER" || return 1
+    else
+      rm -rf -- "$temp"; rm -f -- "$CHECKOUT_MARKER.new"
+      checkout_wait 'the target changed during clone; its data is kept; retry with an empty target'; return
+    fi
+  fi
+  origin=$(checkout_git -C "$CHECKOUT_TARGET" config --get remote.origin.url 2>/dev/null) || origin=''
+  origin=$(github_identity "$origin") || { checkout_wait 'origin is not a GitHub URL; set the intended origin before starting'; return; }
+  [ "$origin" = "$REPO_IDENTITY" ] || { checkout_wait "origin is $origin, repoUrl is $REPO_IDENTITY; choose the intended repository before starting"; return; }
+  if [ ! -e "$CHECKOUT_MARKER" ] && checkout_marker_valid "$CHECKOUT_MARKER.new"; then
+    mv -- "$CHECKOUT_MARKER.new" "$CHECKOUT_MARKER" || return 1
+  fi
+  if [ -e "$CHECKOUT_MARKER" ] && ! checkout_marker_valid "$CHECKOUT_MARKER"; then
+    # Never overwrite an earlier corrupt marker: it may be needed for owner recovery.
+    [ ! -e "$CHECKOUT_MARKER.corrupt" ] || { checkout_wait 'checkout marker is corrupt; the earlier corrupt marker is kept for the owner'; return; }
+    mv -- "$CHECKOUT_MARKER" "$CHECKOUT_MARKER.corrupt" || return 1
+  fi
+  if [ ! -e "$CHECKOUT_MARKER" ]; then
+    if checkout_has_roster; then
+      if checkout_current_roster_tracked; then
+        checkout_wait 'foreign roster tracked in the checkout; the roster is kept and the seed is blocked'
+      else
+        checkout_wait 'roster provenance unknown: marker missing; the roster is kept'
+      fi
+      # Receipt verification and the owner's recovery screen are UNAVAILABLE. Never infer provenance.
+      return
+    fi
+    checkout_repo_id || CHECKOUT_REMOTE_ID=null
+    checkout_marker_new false && mv -- "$CHECKOUT_MARKER.new" "$CHECKOUT_MARKER" || return 1
+  fi
+  if [ "$CHECKOUT_ID_CHECKED" != true ]; then
+    if checkout_repo_id; then
+      marker_id=$(jq -r '.repoId' "$CHECKOUT_MARKER")
+      if [ "$marker_id" != null ] && [ "$marker_id" != "$CHECKOUT_REMOTE_ID" ]; then
+        checkout_wait 'repository id changed; keep this checkout and ask the owner to select the intended repository'; return
+      fi
+      if [ "$marker_id" = null ]; then
+        (umask 077; jq --argjson id "$CHECKOUT_REMOTE_ID" '.repoId=$id' "$CHECKOUT_MARKER" >"$CHECKOUT_MARKER.new") &&
+          mv -- "$CHECKOUT_MARKER.new" "$CHECKOUT_MARKER" || return 1
+      fi
+    else
+      say 'checkout repository id check skipped: GitHub is unavailable; the origin matches; checked again at the next boot'
+    fi
+    CHECKOUT_ID_CHECKED=true
+  fi
+  if [ "$(jq -r '.rosterTrackedAtClone' "$CHECKOUT_MARKER")" = true ] ||
+    [ "$(jq -r '.rosterBeforeSeed' "$CHECKOUT_MARKER")" = true ]; then
+    checkout_wait 'foreign roster predates this seed; the roster is kept and the seed is blocked'; return
+  fi
+  if checkout_has_roster; then
+    if [ "$(jq -r '.seedStartedAt' "$CHECKOUT_MARKER")" = null ]; then
+      (umask 077; jq '.rosterBeforeSeed=true' "$CHECKOUT_MARKER" >"$CHECKOUT_MARKER.new") &&
+        mv -- "$CHECKOUT_MARKER.new" "$CHECKOUT_MARKER" || return 1
+      checkout_wait 'foreign roster is present before seed; the roster is kept and the seed is blocked'; return
+    fi
+    if ! checkout_roster_valid; then
+      checkout_wait 'foreign roster is not the expected roster format; the roster is kept and the seed is blocked'; return
+    fi
+  fi
+  checkout_authorship || { checkout_wait 'Git authentication or authorship could not be configured; retry after fixing the configuration'; return; }
+  CHECKOUT_READY=true CHECKOUT_REASON=''
+  proven checkout
+}
+
+# Persist provenance BEFORE docker run: the entrypoint may seed before docker returns.
+checkout_before_seed() {
+  local before=false
+  [ "$CHECKOUT_READY" = true ] || return 1
+  if [ "$(jq -r '.seedStartedAt' "$CHECKOUT_MARKER")" = null ]; then
+    checkout_has_roster && before=true
+    (umask 077; jq --argjson before "$before" --argjson at "$(now)" \
+      '.rosterBeforeSeed=$before | .seedStartedAt=(if $before then null else $at end)' \
+      "$CHECKOUT_MARKER" >"$CHECKOUT_MARKER.new") && mv -- "$CHECKOUT_MARKER.new" "$CHECKOUT_MARKER" || return 1
+    [ "$before" = false ] || { checkout_wait 'foreign roster present before the first server start; the roster is kept'; return; }
+  fi
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -391,40 +987,148 @@ running() {
   [ "$(state_of "$1")" = running ]
 }
 
+image_of() {
+  docker inspect --type container -f '{{.Config.Image}}' "$1" 2>/dev/null
+}
+
 # The last line of what docker said, on one line and bounded. No secret is on a docker command line here, so none is
 # in its answer.
 last_line() {
   printf '%s\n' "$1" | tail -n 1 | tr -d '\000-\037' | cut -c1-300
 }
 
-# The gate and the tunnel live in the server's network namespace. A server container that stopped or is gone took
-# the namespace with it, so both are removed with it and start again beside the new one. The server is given no
-# public name: see the head of this file.
-keep_server() {
-  local state out
-  state=$(state_of "$SERVER")
-  case $state in
-    running | unknown) return 0 ;;
-  esac
+# The parts that follow the server: the gate, the tunnel and the relay live in its network namespace, and the tailnet
+# node reaches the gate through the relay. They are removed, and start again beside the server.
+leave_server_parts() {
   docker rm -f "$GATE" "$TUNNEL" "$RELAY" "$TAILNET" >/dev/null 2>&1
   rm -f "$WS_RUN/tunnel-token.sha256" "$WS_RUN/tailnet-key.sha256"
   REGISTERED=''
   RELAY_IP=''
+}
+
+# The network namespace a running container is in, as the kernel names it (net:[<number>]), from its first process.
+# Nothing when Docker or /proc cannot say: then nothing is done about it.
+netns_of() {
+  local pid
+  pid=$(docker inspect --type container -f '{{.State.Pid}}' "$1" 2>/dev/null) || return 0
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 0
+  readlink "$WS_PROC/$pid/ns/net" 2>/dev/null
+  return 0
+}
+
+# A part that joins the server's namespace keeps the namespace the server had when the part started. A server that
+# Docker started again in place (`docker restart`, or a start after a stop the keeper did not see) has a new one,
+# and the part runs on in the old one: healthy on its own loopback, and reaching nothing (the gate answers HTTP 502,
+# "DSH unavailable"). A part found so is removed with the others, and they start again beside the server.
+leave_stale_namespace() {
+  local server part ns
+  server=$(netns_of "$SERVER")
+  [ -n "$server" ] || return 0
+  for part in "$GATE" "$TUNNEL" "$RELAY"; do
+    running "$part" || continue
+    ns=$(netns_of "$part")
+    if [ -n "$ns" ] && [ "$ns" != "$server" ]; then
+      say "$part is not in the server's network namespace: the server was started again beside it, so it reaches nothing. The gate and the $(reach_part) are started again beside the server"
+      leave_server_parts
+      return 0
+    fi
+  done
+}
+
+# The gate and the tunnel live in the server's network namespace. A server container that stopped or is gone took
+# the namespace with it, so both are removed with it and start again beside the new one. The server is given no
+# public name: see the head of this file.
+keep_server() {
+  local state out image
+  state=$(state_of "$SERVER")
+  case $state in
+    running)
+      leave_stale_namespace
+      # In the rare case that the checkout is unavailable through the move window, rollback is safe because the old
+      # server is still running.
+      if [ "$CHECKOUT_READY" = true ] && [ -n "$FOLLOW_STATE" ] &&
+        image=$(image_of "$SERVER") && [ -n "$image" ] && [ "$image" != "$SERVER_IMAGE" ]; then
+        leave_server_parts
+        if docker rm -f "$SERVER" >/dev/null 2>&1; then
+          proven server
+          proven gate
+        fi
+      fi
+      return 0
+      ;;
+    unknown) return 0 ;;
+  esac
+  leave_server_parts
   if [ "$state" != absent ]; then
     say "the server stopped (exit code ${state#exited }); it is started again after a pause, and the gate and the $(reach_part) with it"
     docker rm -f "$SERVER" >/dev/null 2>&1
     failed server
     return 0
   fi
+  [ "$CHECKOUT_READY" = true ] || return 0
   due server || return 0
-  say "starting the server (Docker downloads its image first when it is not on this machine yet)"
-  if out=$(docker run -d --name "$SERVER" --restart no -v "$WS_DATA:/data" "$SERVER_IMAGE" 2>&1 >/dev/null); then
+  server_image_here || return 0
+  say "starting the server"
+  local mounts=(-v "$WS_DATA:/data")
+  # With the member runner: the workspace, at the same path as on the machine, over /data's own workspace folder, and
+  # the runner's socket folder. --mount, not -v: a folder that is missing stops the start instead of being made, as
+  # root's, by Docker.
+  [ "${MEMBER_RUNNER:-false}" != true ] ||
+    mounts+=(--mount "type=bind,source=$WS_WORKSPACE,target=$WS_WORKSPACE"
+      --mount "type=bind,source=$WS_RUNNER_SOCKETS,target=$WS_RUNNER_SOCKETS")
+  checkout_before_seed || return 0
+  if out=$(docker run -d --name "$SERVER" --pull never --restart no "${mounts[@]}" \
+    --user "$WS_DATA_OWNER" -e "HOME=$NATIVE_HOME" \
+    -e "AUTOMAGIK_HOME=$AUTOMAGIK_HOME" -e "AUTOMAGIK_BOTS_HOME=$AUTOMAGIK_BOTS_HOME" \
+    -e "DSH_HOME=$DSH_HOME" -e "HERDR_APP_HOME=$HERDR_APP_HOME" \
+    -e "AUTOMAGIK_WORKSPACE=$AUTOMAGIK_WORKSPACE" -e "HC_TERMINAL_SOCKET=$HC_TERMINAL_SOCKET" \
+    -e "AUTOMAGIK_PNPM=$AUTOMAGIK_PNPM" "$SERVER_IMAGE" 2>&1 >/dev/null); then
     say "the server is started from $SERVER_IMAGE"
   else
     docker rm -f "$SERVER" >/dev/null 2>&1
     failed server
     say "the server did not start: $(last_line "$out")"
   fi
+}
+
+# The server's image on this machine, pulled only once its build provenance verifies. An image that is here already
+# was pulled that way: every container made from it is started with --pull never. When it does not verify or cannot be
+# pulled, that is said, the server waits a pause, and the status line says why the server is not started.
+server_image_here() {
+  local out why=''
+  docker image inspect "$SERVER_IMAGE" >/dev/null 2>&1 && return 0
+  say "verifying the server image's build provenance before pulling it: $SERVER_IMAGE, built on GitHub by a workflow of $PROVENANCE_REPO"
+  if [ ! -x "$WS_COSIGN" ]; then
+    why="the verifier $WS_COSIGN is not on this machine: the first boot did not finish"
+  elif ! out=$(verify_provenance "$SERVER_IMAGE" 2>&1 >/dev/null); then
+    out=$(last_line "$out")
+    why="cosign says: ${out:-nothing}"
+  fi
+  if [ -n "$why" ]; then
+    failed server
+    UNVERIFIED="the server is not started: its image's build provenance did not verify, so the image is not pulled ($why)"
+    say "$UNVERIFIED. It is tried again after a pause; when it keeps failing, the image is not one Automagik's release workflow built"
+    return 1
+  fi
+  UNVERIFIED=''
+  say "the server image's build provenance verifies: built on GitHub by a workflow of $PROVENANCE_REPO; pulling it"
+  if ! out=$(docker pull -q "$SERVER_IMAGE" 2>&1 >/dev/null); then
+    failed server
+    say "the server's image could not be pulled: $(last_line "$out")"
+    return 1
+  fi
+}
+
+# cosign's check of the server's image, with a home of its own on the machine's memory for Sigstore's root, which it
+# refreshes from Sigstore's own address. It needs no account: the image and its attestation are public.
+verify_provenance() {
+  local digest_ref=$1
+  shift
+  mkdir -p "$WS_RUN/cosign" &&
+    HOME="$WS_RUN/cosign" "$@" "$WS_COSIGN" verify-attestation --type slsaprovenance1 \
+      --certificate-oidc-issuer "$PROVENANCE_ISSUER" \
+      --certificate-identity-regexp "^https://github\\.com/$PROVENANCE_REPO/" \
+      --certificate-github-workflow-repository "$PROVENANCE_REPO" "$digest_ref"
 }
 
 # The gate: the same image and digest as the server, the gate's entrypoint, the server's namespace, a file system it
@@ -445,7 +1149,7 @@ keep_gate() {
       ;;
   esac
   due gate || return 0
-  local args=(run -d --name "$GATE" --network "container:$SERVER" --restart no --read-only --cap-drop ALL
+  local args=(run -d --name "$GATE" --pull never --network "container:$SERVER" --restart no --read-only --cap-drop ALL
     --security-opt no-new-privileges:true --entrypoint "$IMAGE_NODE"
     -e "$GATE_ENABLED_ENV=1" -e "$GATE_ORIGIN_ENV=$PUBLIC_URL" -e "$GATE_PORT_ENV=$GATE_PORT")
   [ "$ACCESS_COUNT" -eq 0 ] || args+=(-e "$ACCESS_TEAM_ENV=$ACCESS_TEAM" -e "$ACCESS_AUDIENCE_ENV=$ACCESS_AUDIENCE"
@@ -607,7 +1311,7 @@ keep_relay() {
     return 0
   fi
   say "starting the relay to the gate"
-  if out=$(docker run -d --name "$RELAY" --network "container:$SERVER" --restart no --read-only --cap-drop ALL \
+  if out=$(docker run -d --name "$RELAY" --pull never --network "container:$SERVER" --restart no --read-only --cap-drop ALL \
     --security-opt no-new-privileges:true --entrypoint "$IMAGE_NODE" "$SERVER_IMAGE" \
     -e "$RELAY_PROGRAM" "$address" "$GATE_PORT" 2>&1 >/dev/null); then
     RELAY_IP=$address
@@ -747,6 +1451,7 @@ health_words() {
 look_at_server() {
   health_words server "$SERVER" "$SERVER_PORT"
   SERVER_STATE=$WORDS
+  [ -z "$UNVERIFIED" ] || [ "$WORDS" != "the server is not running" ] || SERVER_STATE=$UNVERIFIED
 }
 
 look_at_gate() {
@@ -882,8 +1587,181 @@ KEEPING=''
 KEEPER=''
 WORDS=''
 SERVER_STATE=''
+UNVERIFIED=''
 GATE_STATE=''
 TUNNEL_STATE=''
+
+# Follow state lives beside the data mounts and is written before containers are replaced. After a restart, a move
+# or rollback still being checked gets a fresh health window. Retired images are removed after the check settles.
+FOLLOW_STATE='' FOLLOW_CHECKING='' FOLLOW_DEADLINE=0 FOLLOW_NEXT=0 SERVER_VERSION=''
+
+follow_use() {
+  local fields
+  fields=$(jq -r '[.current.ref, .current.version, (.checking // "")] | join("|")' <<<"$1") || return 1
+  IFS='|' read -r SERVER_IMAGE SERVER_VERSION FOLLOW_CHECKING <<<"$fields"
+  FOLLOW_STATE=$1
+  FOLLOW_DEADLINE=$(($(now) + WS_FOLLOW_HEALTH))
+}
+
+follow_read() {
+  local state version
+  if [ ! -e "$WS_FOLLOW_STATE" ]; then
+    [ "${SERVER_IMAGE%@sha256:*}" = "$LANE_IMAGE" ] || return 0
+    # Settings from before lane following have no install version to compare with.
+    if ! version=$(jq -er --arg version "$VERSION_PATTERN" '.serverVersion | select(type == "string" and test($version))' "$WS_SETTINGS"); then
+      return 0
+    fi
+    state=$(jq -cn --arg ref "$SERVER_IMAGE" --arg version "$version" \
+      '{schema: 1, current: {ref: $ref, version: $version}}') || return 1
+  else
+    state=$(jq -ces --arg image "$LANE_IMAGE" --arg version "$VERSION_PATTERN" '
+      def digest: type == "string" and startswith($image + "@") and
+        (ltrimstr($image + "@") | test("\\Asha256:[0-9a-f]{64}\\z"));
+      def release: type == "object" and (.ref | digest) and (.version | type == "string" and test($version));
+      select(length == 1) | .[0] |
+      select(.schema == 1 and (.current | release) and (.previous == null or (.previous | release)) and
+        (.retired == null or (.retired | release)) and (.refused == null or (.refused | digest)) and
+        (.checking == null or (.checking == "move" and .previous != null) or .checking == "back"))
+      ' "$WS_FOLLOW_STATE" 2>/dev/null) || return 1
+  fi
+  follow_use "$state"
+}
+
+follow_write() {
+  if (umask 077 && printf '%s\n' "$1" >"$WS_FOLLOW_STATE.new" && mv -f "$WS_FOLLOW_STATE.new" "$WS_FOLLOW_STATE"); then
+    follow_use "$1"
+  else
+    rm -f "$WS_FOLLOW_STATE.new"
+    say "follow: could not save $WS_FOLLOW_STATE; keeping $SERVER_VERSION"
+    return 1
+  fi
+}
+
+# Print the digest ref and version of a single, bounded release record. Callers report any failure on one line.
+follow_record() {
+  local out
+  if ! out=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 60 \
+    --max-filesize 65536 "$1" 2>&1); then
+    last_line "$out" >&2
+    return 1
+  fi
+  jq -ers --arg image "$LANE_IMAGE" --arg version "$VERSION_PATTERN" '
+    select(length == 1) | .[0] |
+    select(.schema == 1 and .image == $image and
+      (.digest | type == "string" and test("\\Asha256:[0-9a-f]{64}\\z")) and
+      .ref == (.image + "@" + .digest) and (.version | type == "string" and test($version)))
+    | .ref + " " + .version' <<<"$out" 2>/dev/null || {
+    printf '%s\n' 'invalid server-image.json record' >&2
+    return 1
+  }
+}
+
+follow_above() {
+  local a b part
+  IFS=. read -r -a a <<<"$1"
+  IFS=. read -r -a b <<<"$2"
+  for part in 0 1 2; do
+    if [ "${a[part]}" -ne "${b[part]}" ]; then
+      [ "${a[part]}" -gt "${b[part]}" ]
+      return
+    fi
+  done
+  return 1
+}
+
+follow_error() {
+  case $1 in
+    124 | 137) printf 'timed out after %s seconds' "$WS_FOLLOW_TIMEOUT" ;;
+    *) last_line "$2" ;;
+  esac
+}
+
+follow_step() {
+  local lane fixed ref version out state before=$SERVER_VERSION
+  local -a limit=(timeout -k 5 "$WS_FOLLOW_TIMEOUT")
+  if ! lane=$(follow_record "$SERVER_RELEASES/server-lane/server-image.json" 2>&1); then
+    say "follow: the server lane could not be read: $lane"
+    return
+  fi
+  read -r ref version <<<"$lane"
+  if [ "$ref" = "$SERVER_IMAGE" ]; then
+    say "follow: the server lane names $version, which already runs"
+    return
+  fi
+  if ! follow_above "$version" "$SERVER_VERSION"; then
+    say "follow: the server lane names $version; keeping $SERVER_VERSION"
+    return
+  fi
+  if [ "$(jq -r '.refused // ""' <<<"$FOLLOW_STATE")" = "$ref" ]; then
+    say "follow: $version ($ref) was already rolled back"
+    return
+  fi
+  if ! fixed=$(follow_record "$SERVER_RELEASES/v$version/server-image.json" 2>&1); then
+    say "follow: the fixed release record for $version could not be read: $fixed"
+    return
+  fi
+  if [ "$fixed" != "$lane" ]; then
+    say "follow: the fixed release record disagrees with the server lane for $version; keeping $SERVER_VERSION"
+    return
+  fi
+  out=$(verify_provenance "$ref" "${limit[@]}" 2>&1 >/dev/null) 2>/dev/null || {
+    say "follow: build provenance for $version failed; leaving the image unpulled: $(follow_error "$?" "$out")"
+    return
+  }
+  out=$("${limit[@]}" docker pull -q "$ref" 2>&1 >/dev/null) 2>/dev/null || {
+    say "follow: the verified image for $version could not be pulled: $(follow_error "$?" "$out")"
+    return
+  }
+  state=$(jq -c --arg ref "$ref" --arg version "$version" '
+    .retired = .previous | .previous = .current | .current = {ref: $ref, version: $version} | .checking = "move"
+    ' <<<"$FOLLOW_STATE") || return 1
+  follow_write "$state" &&
+    say "follow: verified and pulled $version; moving from $before on the same data, with $WS_FOLLOW_HEALTH seconds to become healthy"
+}
+
+follow_healthy() {
+  [[ $SERVER_STATE = 'the server is healthy '* ]] && [ "$(image_of "$SERVER")" = "$SERVER_IMAGE" ] || return 1
+  [ -z "$PUBLIC_URL" ] ||
+    { [[ $GATE_STATE = 'the gate is healthy '* ]] && [ "$(image_of "$GATE")" = "$SERVER_IMAGE" ]; }
+}
+
+follow_settle() {
+  local state retired out cleanup='' version=$SERVER_VERSION phase=$FOLLOW_CHECKING
+  if [ "$phase:$1" = move:unhealthy ]; then
+    state=$(jq -c '
+      .current as $failed | .current = .previous | .previous = .retired |
+      .retired = $failed | .refused = $failed.ref | .checking = "back"' <<<"$FOLLOW_STATE") || return 1
+    follow_write "$state" &&
+      say "follow: $version was not healthy ($SERVER_STATE; $GATE_STATE); rolling back to $SERVER_VERSION on the same data"
+    return
+  fi
+  retired=$(jq -r 'if .retired.ref != .current.ref and .retired.ref != .previous.ref then .retired.ref // "" else "" end' \
+    <<<"$FOLLOW_STATE")
+  if [ -n "$retired" ] && ! out=$(docker image rm "$retired" 2>&1 >/dev/null); then
+    cleanup="; could not remove $retired: $(last_line "$out")"
+  fi
+  state=$(jq -c 'del(.retired, .checking)' <<<"$FOLLOW_STATE") || return 1
+  follow_write "$state" || return 1
+  case $phase:$1 in
+    move:healthy) say "follow: $version is healthy on the same data; the previous image stays available for rollback$cleanup" ;;
+    back:healthy) say "follow: back on $version, healthy$cleanup" ;;
+    back:unhealthy) say "follow: back on $version, still unhealthy ($SERVER_STATE; $GATE_STATE)$cleanup" ;;
+  esac
+}
+
+keep_follow() {
+  [ -n "$FOLLOW_STATE" ] || return 0
+  if [ -n "$FOLLOW_CHECKING" ]; then
+    if follow_healthy; then
+      follow_settle healthy
+    elif [ "$(now)" -ge "$FOLLOW_DEADLINE" ]; then
+      follow_settle unhealthy
+    fi
+  elif [ "$CHECKOUT_READY" = true ] && [ "$(now)" -ge "$FOLLOW_NEXT" ] && follow_healthy; then
+    follow_step
+    FOLLOW_NEXT=$(($(now) + WS_FOLLOW_EVERY))
+  fi
+}
 
 # The keeping itself. It runs as a child of the keeper and takes no signal: the keeper ends it. It tells the keeper,
 # once, that nothing keeps the workspace from starting any more.
@@ -897,11 +1775,15 @@ keep_workspace() {
     nap "$WS_REFUSE_EVERY"
   done
   until load_settings; do
-    say "workspace $WS_NAME does not start: its settings cannot be used: $REFUSAL. They are fixed when the machine is created: service_remove it and create it again with settings that are right"
+    say "workspace $WS_NAME does not start: its settings cannot be used: $REFUSAL. Propose corrected settings with service_update"
     nap "$WS_REFUSE_EVERY"
   done
   until mkdir -p "$WS_RUN" && chmod 0700 "$WS_RUN" && data_directories; do
     say "workspace $WS_NAME does not start: $WS_RUN or one of its data directories under ${WS_DATA%/*} could not be made"
+    nap "$WS_REFUSE_EVERY"
+  done
+  until follow_read; do
+    say "workspace $WS_NAME does not start: the follow state $WS_FOLLOW_STATE cannot be read. Removing this file starts again from settings.serverImage"
     nap "$WS_REFUSE_EVERY"
   done
   kill -USR1 "$$"
@@ -911,6 +1793,9 @@ keep_workspace() {
     say "workspace $WS_NAME: the server, the gate on loopback port $GATE_PORT and the tunnel, in one network namespace; $(public_state)"
   fi
   while :; do
+    if ! keep_checkout && [ -z "$CHECKOUT_REASON" ]; then
+      checkout_wait 'checkout files could not be prepared; fix disk space and directory permissions before retrying'
+    fi
     keep_server
     keep_gate
     keep_relay
@@ -925,6 +1810,7 @@ keep_workspace() {
       last=$state
       said=$(now)
     fi
+    keep_follow
     nap "$WS_TICK"
   done
 }

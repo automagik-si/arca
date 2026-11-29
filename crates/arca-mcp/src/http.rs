@@ -3,7 +3,15 @@
 //!
 //! `POST /mcp` answers `200` with a JSON-RPC result or error, `202` to a notification, and to a request that declares
 //! protocol version `2026-07-28`: `400` when its headers and its body disagree or lack what that version requires, and
-//! `404` for a method the server does not have. A `GET` on `/mcp` is `405`, and no session id is ever issued or read.
+//! `404` for a method the server does not have.
+//!
+//! A caller whose terminal may be asked to approve ([`crate::elicit`]) is given an `Mcp-Session-Id` at `initialize`; a
+//! later request that carries a session id the server did not give that token, or has forgotten, is `404`, and
+//! `DELETE /mcp` with its id ends it (`204`). Such a caller, once its client declared elicitation, may open the server's
+//! own stream with `GET /mcp` (`text/event-stream`, [`crate::listen`]), where every plan that starts waiting and that does
+//! not delete or erase is put to it. A `GET` or `DELETE` on `/mcp` without a bearer is `401`; one by any other caller is
+//! `405` with `Allow: POST`, as the transport allows a server that offers that caller no stream. Every event of every
+//! stream carries an id of its own.
 //!
 //! A request carrying any `Origin` header is refused `403` before its body is read, whatever its method or path: a browser
 //! page is never a client. The unix socket is bound inside a fresh private directory, chmodded 0600 and renamed into place,
@@ -41,6 +49,9 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+
+/// The header that carries a session id (Streamable HTTP, "Session Management").
+const SESSION_HEADER: &str = "mcp-session-id";
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
@@ -50,11 +61,11 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::StreamExt as _;
 
-use crate::auth::{Caller, TokenStore};
+use crate::auth::{Caller, IssuedTokens, TokenStore};
 use crate::elicit::TerminalApprover;
 use crate::fresh::{fresh_dir, process_uid};
 use crate::jsonrpc;
-use crate::tools::{CallError, ToolHandler};
+use crate::tools::{CallError, LinkedNodes, ToolHandler};
 use crate::version::{Mirrored, Mirrors};
 
 /// The most body bytes one request may carry.
@@ -88,6 +99,8 @@ pub struct Server {
     pub(crate) handlers: HashMap<&'static str, Arc<dyn ToolHandler>>,
     /// Each GET route: its path, the verb whose scope and tool list admit a caller to it, and its handler.
     gets: Vec<(&'static str, &'static str, Arc<dyn GetHandler>)>,
+    /// Each POST route other than `/mcp`: its path pattern, the verb that admits a caller to it, and its handler.
+    posts: Vec<(&'static str, &'static str, Arc<dyn PostHandler>)>,
     /// Whether the node only looks: it reads and answers, and changes nothing. Every answer of such a node says so.
     pub(crate) only_looks: bool,
     /// Where the line for an answer of "internal" goes: the process's standard error, unless a test collects it.
@@ -97,6 +110,12 @@ pub struct Server {
     terminal_timeout: Duration,
     /// Built by [`Server::router`] from the two above.
     pub(crate) terminal: Option<crate::elicit::Terminal>,
+    /// The authorization server's tokens and the URL of this server's protected resource metadata ([`Server::oauth`]).
+    oauth: Option<(Arc<dyn IssuedTokens>, String)>,
+    /// The linked nodes a call may name with `node` ([`Server::linked_nodes`]).
+    pub(crate) linked: Option<Arc<dyn LinkedNodes>>,
+    /// The read-only tool runs in flight: an identical call joins one instead of starting another (issue 303).
+    pub(crate) reads: Arc<crate::flight::Flights>,
 }
 
 /// Answers one GET route with a body. The server runs it on a blocking thread, after the bearer check.
@@ -105,7 +124,15 @@ pub trait GetHandler: Send + Sync {
     fn get(&self, query: Option<&str>, caller: &Caller) -> Result<GetReply, CallError>;
 }
 
-/// A GET route's reply: its content type and its body.
+/// Answers one POST route other than `/mcp`. The server runs it on a blocking thread, after the bearer check; the request's
+/// body is never read, so everything the route acts on is in its path.
+pub trait PostHandler: Send + Sync {
+    /// The reply to a POST of `path` (the request's whole path, matched by the route's pattern) by `caller`.
+    /// `CallError::Invalid` is answered 400 and `CallError::NotFound` 404.
+    fn post(&self, path: &str, caller: &Caller) -> Result<GetReply, CallError>;
+}
+
+/// A GET or POST route's reply: its content type and its body.
 pub struct GetReply {
     pub content_type: &'static str,
     pub body: Vec<u8>,
@@ -131,12 +158,123 @@ impl Server {
             tokens,
             handlers: HashMap::new(),
             gets: Vec::new(),
+            posts: Vec::new(),
             only_looks: false,
             log: Arc::new(|line| eprintln!("{line}")),
             approver: None,
             terminal_timeout: crate::elicit::DEFAULT_TIMEOUT,
             terminal: None,
+            oauth: None,
+            linked: None,
+            reads: Arc::default(),
         }
+    }
+
+    /// Relays a call that names a linked node with `node` to `nodes`, after the caller's own scope and tool list are
+    /// checked here. Without it a call that names a node is refused as an invalid argument: this kernel has none.
+    pub fn linked_nodes(mut self, nodes: Arc<dyn LinkedNodes>) -> Self {
+        self.linked = Some(nodes);
+        self
+    }
+
+    /// Accepts the tokens an OAuth authorization server issued for this server, besides the stored ones, and names
+    /// `resource_metadata`, the URL of this server's protected resource metadata (RFC 9728), in every `401`:
+    /// `WWW-Authenticate: Bearer resource_metadata="<url>", scope="viewer"`, so an MCP client given only this server's URL
+    /// finds where to ask. A caller with an issued token refused a verb for its scope gets `403` with
+    /// `error="insufficient_scope"` and the scope the verb needs, so its client can ask the owner again. A stored token is
+    /// checked first and answered exactly as without this.
+    pub fn oauth(mut self, issued: Arc<dyn IssuedTokens>, resource_metadata: String) -> Self {
+        self.oauth = Some((issued, resource_metadata));
+        self
+    }
+
+    /// The caller of a request: a stored token first, then one the authorization server issued.
+    fn authenticate(&self, headers: &HeaderMap) -> Option<Caller> {
+        let token = bearer(headers)?;
+        self.tokens.lookup(token).or_else(|| {
+            self.oauth
+                .as_ref()
+                .and_then(|(issued, _)| issued.lookup(token))
+                .filter(Caller::is_issued)
+        })
+    }
+
+    /// `401`, naming the protected resource metadata when there is an authorization server. A request that presented a
+    /// token this server does not take (unknown, expired or revoked) is also told `invalid_token` (RFC 6750 3.1).
+    fn unauthorized(&self, headers: &HeaderMap) -> Response {
+        match &self.oauth {
+            Some((_, metadata)) => {
+                let error = if bearer(headers).is_some() {
+                    "error=\"invalid_token\", "
+                } else {
+                    ""
+                };
+                challenge(
+                    StatusCode::UNAUTHORIZED,
+                    &format!("Bearer {error}resource_metadata=\"{metadata}\", scope=\"viewer\""),
+                )
+            }
+            None => unauthorized(),
+        }
+    }
+
+    /// `403` for a caller the verb `name` does not admit: with `insufficient_scope` and the verb's scope for an issued
+    /// token. For a stored or held one, a `tools/call` on `/mcp` (`say_verb`) gets a one-line plain-text body that names
+    /// the verb (a name from the verb table, never the request's own text) and never the token; a GET route's refusal
+    /// stays bare, so it says nothing of the query the route would have read.
+    fn forbidden(&self, caller: &Caller, name: &str, say_verb: bool) -> Response {
+        let Some(verb) = self.verbs.iter().find(|verb| verb.name == name) else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let (Some((_, metadata)), true) = (&self.oauth, caller.is_issued()) else {
+            if !say_verb {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let why = if !caller.allows_tool(verb.name) {
+                format!(
+                    "forbidden: {} is not on this token's list of tools\n",
+                    verb.name
+                )
+            } else if !may_call(caller.scope, verb) {
+                format!(
+                    "forbidden: {} needs a token of scope {} or higher\n",
+                    verb.name,
+                    verb.min_scope.as_str()
+                )
+            } else if !caller.admits(verb) {
+                format!(
+                    "forbidden: {} needs an operator token, or a token whose list of tools names it\n",
+                    verb.name
+                )
+            } else {
+                format!("forbidden: {} refused this token\n", verb.name)
+            };
+            return (
+                StatusCode::FORBIDDEN,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                why,
+            )
+                .into_response();
+        };
+        let mut scope = verb.min_scope.max(caller.scope).as_str().to_string();
+        if let Some(tools) = &caller.tools {
+            for tool in tools.iter().map(String::as_str).chain([verb.name]) {
+                scope.push_str(" tool:");
+                scope.push_str(tool);
+            }
+        } else if arca_api::verbs::NAMED_ONLY.contains(&verb.name) && caller.scope < Scope::Operator
+        {
+            // A verb reached only by naming it: the scope the token holds is not enough, and asking the owner for it again
+            // changes nothing, so the challenge names the tool.
+            scope.push_str(" tool:");
+            scope.push_str(verb.name);
+        }
+        challenge(
+            StatusCode::FORBIDDEN,
+            &format!(
+                "Bearer error=\"insufficient_scope\", scope=\"{scope}\", resource_metadata=\"{metadata}\""
+            ),
+        )
     }
 
     /// Lets the node's one `admin` token approve a waiting plan from the terminal of a client that declared MCP
@@ -211,6 +349,35 @@ impl Server {
         self
     }
 
+    /// Answers `POST <path>` with `h`, behind the same bearer check and `Origin` refusal as `/mcp`, for a caller who may
+    /// call the verb `tool`: the route does what that verb does, so a token is admitted to it exactly as to the verb. A
+    /// request without a valid bearer is 401, one with an `Origin` is 403, and one from a token the verb does not admit is
+    /// 403. `path` is an axum pattern, so a segment such as `{id}` matches any one segment.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `path` is `/mcp`, does not start with `/`, or already has a POST route, and when the table has no verb
+    /// named `tool`: a wiring error, found at start.
+    pub fn post_route(
+        mut self,
+        path: &'static str,
+        tool: &'static str,
+        h: Arc<dyn PostHandler>,
+    ) -> Self {
+        assert!(
+            path.starts_with('/')
+                && path != "/mcp"
+                && self.posts.iter().all(|(p, _, _)| *p != path),
+            "the POST route {path} is not a new path"
+        );
+        assert!(
+            self.verbs.iter().any(|v| v.name == tool),
+            "the verb table has no verb named {tool}"
+        );
+        self.posts.push((path, tool, h));
+        self
+    }
+
     /// The router: `POST /mcp`, with the body limit, and the GET routes. Any request with an `Origin` is refused before the
     /// body is read.
     pub fn router(mut self) -> Router {
@@ -218,13 +385,23 @@ impl Server {
             .approver
             .take()
             .map(|approver| crate::elicit::Terminal::new(approver, self.terminal_timeout));
-        let mut router = Router::new().route("/mcp", post(mcp));
+        let mut router = Router::new().route("/mcp", post(mcp).get(listen).delete(end_session));
         for (path, tool, handler) in std::mem::take(&mut self.gets) {
             router = router.route(
                 path,
                 get(
                     move |state: State<Arc<Server>>, uri: Uri, headers: HeaderMap| {
                         serve_get(state, handler, tool, uri, headers)
+                    },
+                ),
+            );
+        }
+        for (path, tool, handler) in std::mem::take(&mut self.posts) {
+            router = router.route(
+                path,
+                post(
+                    move |state: State<Arc<Server>>, uri: Uri, headers: HeaderMap| {
+                        serve_post(state, handler, tool, uri, headers)
                     },
                 ),
             );
@@ -250,14 +427,17 @@ async fn not_found() -> StatusCode {
 }
 
 async fn mcp(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
-    let Some(caller) = bearer(&headers).and_then(|token| server.tokens.lookup(token)) else {
-        return unauthorized();
+    let Some(caller) = server.authenticate(&headers) else {
+        return server.unauthorized(&headers);
     };
     let mirrors = Mirrors {
         version: mirrored(&headers, "mcp-protocol-version"),
         method: mirrored(&headers, "mcp-method"),
         name: mirrored(&headers, "mcp-name"),
     };
+    if let Some(refused) = server.unknown_session(&caller, &headers, &body) {
+        return refused;
+    }
     // A client's answer to an elicitation request this server sent is not a request: it is handed to the call that asked,
     // and answered 202 (Streamable HTTP, "Sending Messages to the Server"). Any other body is dispatched as ever.
     if let Some(terminal) = &server.terminal
@@ -271,21 +451,123 @@ async fn mcp(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes)
     }
     match jsonrpc::dispatch(&server, &caller, &mirrors, &body).await {
         Ok(Some(answer)) if answer.stream.is_some() => sse(answer),
-        Ok(Some(answer)) => (answer.status, Json(answer.body)).into_response(),
+        Ok(Some(answer)) => {
+            let session = answer.session.clone();
+            let mut response = (answer.status, Json(answer.body)).into_response();
+            if let Some(value) = session.and_then(|id| header::HeaderValue::from_str(&id).ok()) {
+                response.headers_mut().insert(SESSION_HEADER, value);
+            }
+            response
+        }
         Ok(None) => StatusCode::ACCEPTED.into_response(),
-        Err(CallError::Forbidden { .. }) => StatusCode::FORBIDDEN.into_response(),
-        Err(CallError::Unauthenticated) => unauthorized(),
+        Err(CallError::Forbidden { verb }) => server.forbidden(&caller, &verb, true),
+        Err(CallError::Unauthenticated) => server.unauthorized(&headers),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
-/// An answer that streams: `200` with `text/event-stream`. The first event carries an id and an empty `data`, to prime the
-/// client's reconnect (the transport's SHOULD), then each message is one `data` event, and the stream ends after the last.
+impl Server {
+    /// `404` for a request that carries a session id this server did not give `caller`'s token or no longer knows, so its
+    /// client initializes again (Streamable HTTP, "Session Management"). An `initialize` starts a new session whatever it
+    /// carries. Only a caller the server may ask is given a session, so only its session id is read.
+    fn unknown_session(
+        &self,
+        caller: &Caller,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<Response> {
+        let terminal = self.terminal.as_ref()?;
+        let id = headers.get(SESSION_HEADER)?.to_str().unwrap_or_default();
+        if terminal.approver.may_ask(caller) == crate::elicit::Asking::No {
+            return None;
+        }
+        if terminal.has_session(id, &caller.token_id) {
+            return None;
+        }
+        let initialize = serde_json::from_slice::<Value>(body)
+            .is_ok_and(|value| value.get("method").and_then(Value::as_str) == Some("initialize"));
+        (!initialize).then(|| StatusCode::NOT_FOUND.into_response())
+    }
+}
+
+/// `405` with `Allow: POST`: `/mcp` offers this caller no stream and no session to end.
+fn post_only() -> Response {
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
+}
+
+/// A priming event id no other stream of the session has: random, as [`crate::listen`]'s are.
+fn prime_event() -> Bytes {
+    let mut raw = [0u8; 16];
+    let _ = getrandom::fill(&mut raw);
+    Bytes::from(format!(
+        "id: {}.0\ndata:\n\n",
+        base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, raw)
+    ))
+}
+
+/// `GET /mcp`: the server's own stream, for a caller whose terminal may be asked and whose client declared elicitation
+/// ([`crate::listen`]); `Last-Event-ID` resumes one the client lost. Anyone else is `405`.
+async fn listen(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
+    let Some(caller) = server.authenticate(&headers) else {
+        return server.unauthorized(&headers);
+    };
+    if let Some(refused) = server.unknown_session(&caller, &headers, b"") {
+        return refused;
+    }
+    let streams = headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.contains("text/event-stream"));
+    let last_event = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok());
+    let Some(events) = streams
+        .then(|| crate::listen::open(&server, &caller, last_event))
+        .flatten()
+    else {
+        return post_only();
+    };
+    let events = tokio_stream::wrappers::ReceiverStream::new(events).map(Ok::<_, io::Error>);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        axum::body::Body::from_stream(events),
+    )
+        .into_response()
+}
+
+/// `DELETE /mcp`: the client ends its session. `204` when it was one this server gave the caller, `404` for one it did
+/// not, and `405` without a session id or for a caller the server gives none.
+async fn end_session(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
+    let Some(caller) = server.authenticate(&headers) else {
+        return server.unauthorized(&headers);
+    };
+    let (Some(terminal), Some(id)) = (server.terminal.as_ref(), headers.get(SESSION_HEADER)) else {
+        return post_only();
+    };
+    if terminal.approver.may_ask(&caller) == crate::elicit::Asking::No {
+        return post_only();
+    }
+    if terminal.close_session(id.to_str().unwrap_or_default(), &caller.token_id) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+/// An answer that streams: `200` with `text/event-stream`. The first event carries an id of its own and an empty `data`, to
+/// prime the client's reconnect (the transport's SHOULD), then each message is one `data` event, and the stream ends after
+/// the last.
 fn sse(answer: jsonrpc::Answer) -> Response {
     let Some(messages) = answer.stream else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let prime = tokio_stream::once(Ok::<_, io::Error>(Bytes::from_static(b"id: 0\ndata:\n\n")));
+    let prime = tokio_stream::once(Ok::<_, io::Error>(prime_event()));
     let events = tokio_stream::wrappers::ReceiverStream::new(messages)
         .map(|message| Ok::<_, io::Error>(Bytes::from(format!("data: {message}\n\n"))));
     (
@@ -307,26 +589,66 @@ async fn serve_get(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let Some(caller) = bearer(&headers).and_then(|token| server.tokens.lookup(token)) else {
-        return unauthorized();
+    let Some(caller) = server.authenticate(&headers) else {
+        return server.unauthorized(&headers);
     };
     // The route is its verb's reading over GET: a token the verb does not admit, by scope or by tool list, is refused
-    // here as a `tools/call` of the verb is.
-    let admitted = server
-        .verbs
-        .iter()
-        .find(|verb| verb.name == tool)
-        .is_some_and(|verb| may_call(caller.scope, verb) && caller.allows_tool(verb.name));
+    // here as a `tools/call` of the verb is. A route's answer has no cut to a token's services, so a token limited to
+    // named services or bound to a tenant is refused every route.
+    let admitted = caller.limits.tenant.is_none()
+        && caller.limits.services.is_none()
+        && server
+            .verbs
+            .iter()
+            .find(|verb| verb.name == tool)
+            .is_some_and(|verb| caller.admits(verb));
     if !admitted {
-        return StatusCode::FORBIDDEN.into_response();
+        return server.forbidden(&caller, tool, false);
     }
     let query = uri.query().map(str::to_string);
     let outcome = tokio::task::spawn_blocking(move || handler.get(query.as_deref(), &caller)).await;
+    route_reply(&server, &headers, outcome)
+}
+
+async fn serve_post(
+    State(server): State<Arc<Server>>,
+    handler: Arc<dyn PostHandler>,
+    tool: &'static str,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let Some(caller) = server.authenticate(&headers) else {
+        return server.unauthorized(&headers);
+    };
+    // The route is its verb's action over POST: a token the verb does not admit is refused here as a `tools/call` of the
+    // verb is, before the handler reads the path. A route names no service, so a token limited to named services is
+    // refused every route, as is a tenant-bound token: routes do not resolve or filter a tenant.
+    let admitted = caller.limits.tenant.is_none()
+        && caller.limits.services.is_none()
+        && server
+            .verbs
+            .iter()
+            .find(|verb| verb.name == tool)
+            .is_some_and(|verb| caller.admits(verb));
+    if !admitted {
+        return server.forbidden(&caller, tool, false);
+    }
+    let path = uri.path().to_string();
+    let outcome = tokio::task::spawn_blocking(move || handler.post(&path, &caller)).await;
+    route_reply(&server, &headers, outcome)
+}
+
+/// The HTTP answer of a GET or POST route's handler.
+fn route_reply(
+    server: &Server,
+    headers: &HeaderMap,
+    outcome: Result<Result<GetReply, CallError>, tokio::task::JoinError>,
+) -> Response {
     match outcome {
         Ok(Ok(reply)) => ([(header::CONTENT_TYPE, reply.content_type)], reply.body).into_response(),
         Ok(Err(CallError::Invalid(_))) => StatusCode::BAD_REQUEST.into_response(),
         Ok(Err(CallError::Forbidden { .. })) => StatusCode::FORBIDDEN.into_response(),
-        Ok(Err(CallError::Unauthenticated)) => unauthorized(),
+        Ok(Err(CallError::Unauthenticated)) => server.unauthorized(headers),
         Ok(Err(CallError::NotFound)) => StatusCode::NOT_FOUND.into_response(),
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -338,6 +660,13 @@ fn unauthorized() -> Response {
         [(header::WWW_AUTHENTICATE, "Bearer")],
     )
         .into_response()
+}
+
+/// `status` with one `WWW-Authenticate` challenge. A value that is no header falls back to the bare scheme.
+fn challenge(status: StatusCode, value: &str) -> Response {
+    let value = header::HeaderValue::from_str(value)
+        .unwrap_or_else(|_| header::HeaderValue::from_static("Bearer"));
+    (status, [(header::WWW_AUTHENTICATE, value)]).into_response()
 }
 
 /// The header `name` of a request, which mirrors a field of its body. A header sent twice has no one value.
@@ -366,16 +695,21 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// directory or symlink at `path` is refused and left alone. A socket that answers is a live server and is refused; a
 /// socket that refuses connections is stale and is replaced; any other connect error fails the start.
 pub async fn serve_unix(router: Router, path: &Path) -> io::Result<()> {
-    serve_unix_bound(router, path, || {}).await
+    serve_unix_bound(router, path, || Ok(())).await
 }
 
 /// [`serve_unix`], calling `bound` once: after this process holds the socket at `path`, and before it serves a request.
 /// A start that is refused (a live server on the path, something other than a socket there) never calls it, so what
-/// `bound` publishes is true of this process's own listener.
-pub async fn serve_unix_bound(router: Router, path: &Path, bound: impl FnOnce()) -> io::Result<()> {
+/// `bound` publishes is true of this process's own listener. An error from `bound` stops the start with that error, and
+/// nothing is served on the socket.
+pub async fn serve_unix_bound(
+    router: Router,
+    path: &Path,
+    bound: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     clear_stale_socket(path)?;
     let (listener, uid) = bind_staged(path)?;
-    bound();
+    bound()?;
     let listener = OwnerListener {
         listener,
         uid,

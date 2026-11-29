@@ -15,6 +15,8 @@
 //!
 //! The tests need `bash`, `jq` and the usual core utilities on the machine that runs them. The token is made here.
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -27,6 +29,13 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 const SERVER_IMAGE: &str = "registry.example/server@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+const LANE_IMAGE: &str = "ghcr.io/automagik-si/automagik-server";
+const INSTALL_VERSION: &str = "3.160.2";
+const INSTALL_DIGEST: &str =
+    "sha256:1b8fd1667accfc8d3e08b9646cc0b9a97d83b4021ecea40bde1c2787694ec2d7";
+const NEXT_VERSION: &str = "3.161.0";
+const NEXT_DIGEST: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+const PNPM: &str = "/usr/local/bin/pnpm";
 const TOKEN: &str = "eyJzeW50aGV0aWMiOiJ0dW5uZWwtdG9rZW4tZm9yLXRlc3RzLW9ubHkifQ";
 const OTHER_TOKEN: &str = "eyJzeW50aGV0aWMiOiJhLXNlY29uZC10dW5uZWwtdG9rZW4ifQ";
 const URL: &str = "https://team.example.org";
@@ -107,9 +116,35 @@ fn tailnet_image() -> String {
         .to_string()
 }
 
+/// The stand-in for cosign: it writes its call into docker's call log, so that the order of the check and the pull
+/// shows, and the home it was given beside it. While `docker/cosign-fail` is there it says that file's words on its
+/// standard error and fails, as cosign does for an image without a matching attestation.
+fn fake_cosign() -> String {
+    format!(
+        "#!{}\nprintf 'cosign %s\\n' \"$*\" >>\"$FAKE_DOCKER_DIR/calls.log\"\nprintf '%s\\n' \"$HOME\" >\"$FAKE_DOCKER_DIR/cosign-home\"\nimage=${{*: -1}}\nhang=\"$FAKE_DOCKER_DIR/cosign-hang-${{image##*@}}\"\nif [ -p \"$hang\" ]; then\n  : >\"$hang.started\"\n  read -r <\"$hang\"\nfi\nfor fail in \"$FAKE_DOCKER_DIR/cosign-fail\" \"$FAKE_DOCKER_DIR/cosign-fail-${{image##*@}}\"; do\n  if [ -e \"$fail\" ]; then\n    cat \"$fail\" >&2\n    exit 1\n  fi\ndone\necho '{{\"payloadType\":\"application/vnd.in-toto+json\"}}'\n",
+        which("bash").display()
+    )
+}
+
+/// The name Sigstore's release gives this machine's architecture, as the first boot picks it.
+fn cosign_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        _ => "amd64",
+    }
+}
+
+/// The cosign arguments the keeper must give: SLSA v1 provenance, a certificate GitHub Actions issued to a workflow
+/// of Automagik's repository, and the image by digest.
+fn cosign_call(image: &str) -> String {
+    format!(
+        "cosign verify-attestation --type slsaprovenance1 --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp ^https://github\\.com/automagik-si/automagik/ --certificate-github-workflow-repository automagik-si/automagik {image}"
+    )
+}
+
 /// A workspace reached on a tailnet, under the machine's own tailnet name.
 fn tailnet_settings() -> Value {
-    json!({ "reach": "tailnet", "publicUrl": TAILNET_URL, "serverImage": SERVER_IMAGE })
+    json!({ "reach": "tailnet", "publicUrl": TAILNET_URL, "serverImage": SERVER_IMAGE, "automagikPnpm": PNPM, "repoUrl": "https://github.com/example/project", "repoRef": "" })
 }
 
 /// What `tailscale status --json` says, as far as the keeper reads it.
@@ -125,7 +160,15 @@ fn tailnet_status(workspace: &Workspace, backend: &str, name: &str) {
 
 /// A workspace's settings with a public address and no Cloudflare Access application.
 fn settings(public_url: &str) -> Value {
-    json!({ "publicUrl": public_url, "serverImage": SERVER_IMAGE })
+    json!({ "publicUrl": public_url, "serverImage": SERVER_IMAGE, "automagikPnpm": PNPM, "repoUrl": "https://github.com/example/project", "repoRef": "" })
+}
+
+/// The server's explicit image-user environment, with all homes on its one /data mount.
+fn server_environment() -> String {
+    format!(
+        "--user {} -e HOME=/data -e AUTOMAGIK_HOME=/data -e AUTOMAGIK_BOTS_HOME=/data/bots -e DSH_HOME=/data/dsh -e HERDR_APP_HOME=/data/herdr-app -e AUTOMAGIK_WORKSPACE=/data/workspace -e HC_TERMINAL_SOCKET=/data/run/herdr-core/default.sock -e AUTOMAGIK_PNPM={PNPM}",
+        me()
+    )
 }
 
 /// The same, with the owner's Cloudflare Access application for that address.
@@ -156,6 +199,10 @@ impl Workspace {
         for sub in ["bin", "secrets", "docker", "etc"] {
             fs::create_dir_all(dir.join(sub)).expect("scratch");
         }
+        let mut settings = settings.clone();
+        if settings.get("repoUrl").is_none() {
+            settings["repoUrl"] = json!("https://github.com/example/project");
+        }
         fs::write(dir.join("etc/settings.json"), settings.to_string()).expect("settings");
         let workspace = Workspace {
             dir,
@@ -175,12 +222,75 @@ impl Workspace {
         for (tool, code) in [("systemctl", 0), ("apt-get", 0)] {
             workspace.stand_in(tool, code);
         }
+        // The verifier as the first boot leaves it, and Sigstore's release as the stand-in curl serves it: the same
+        // stand-in, whose sha256 the test gives the script in place of the real binary's.
+        fs::create_dir_all(workspace.dir.join("verifier")).expect("scratch");
+        executable(&workspace.dir.join("verifier/cosign"), &fake_cosign());
+        fs::write(workspace.dir.join("cosign-release"), fake_cosign()).expect("the release");
+        executable(
+            &workspace.dir.join("bin/curl"),
+            &format!(
+                "#!{bash}\ncase \"$*\" in *api.github.com/repos/*) [ ! -e '{api_fail}' ] || exit 22; cat '{api}'; exit ;; esac\nprintf '%s\\n' \"$*\" >>'{log}'\n[ ! -e '{fail}' ] || exit 22\nwhile [ $# -gt 0 ]; do\n  case $1 in\n    -o) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncat '{release}' >\"$out\"\n",
+                api_fail = workspace.dir.join("api-fail").display(),
+                api = workspace.dir.join("api.json").display(),
+                bash = which("bash").display(),
+                log = workspace.dir.join("curl.log").display(),
+                fail = workspace.dir.join("curl-fail").display(),
+                release = workspace.dir.join("cosign-release").display(),
+            ),
+        );
+        fs::write(workspace.dir.join("api.json"), r#"{"id":42}"#).expect("API");
         for program in listed_programs() {
             let link = workspace.dir.join("bin").join(&program);
             if !link.exists() {
                 std::os::unix::fs::symlink(which(&program), link).expect("a link");
             }
         }
+        // Real Git, with HTTPS transport redirected only in this test process to a local repository.
+        let source = workspace.dir.join("source");
+        fs::create_dir(&source).expect("source");
+        git_at(&source, &["init", "-b", "main"]);
+        git_at(&source, &["config", "user.name", "Fixture"]);
+        git_at(&source, &["config", "user.email", "fixture@example.org"]);
+        fs::write(source.join("README"), "project\n").expect("source file");
+        git_at(&source, &["add", "."]);
+        git_at(&source, &["commit", "-m", "fixture"]);
+        fs::write(
+            workspace.dir.join("git-global"),
+            format!(
+                "[url \"{}\"]\n    insteadOf = https://github.com/example/project\n",
+                source.display()
+            ),
+        )
+        .expect("test Git transport");
+        workspace.secret_named("GITHUB_TOKEN", "synthetic-repository-credential");
+        workspace.secret_named("GITHUB_BOT_ID", "42");
+        workspace.secret_named(
+            "GITHUB_BOT_IDENTITY",
+            r#"{"id":"42","login":"arca-repositories[bot]"}"#,
+        );
+        // Privilege switching is the only fake: CI runs unprivileged, already as the target uid.
+        // Remove the listed-program symlink before installing a stand-in.
+        let _ = fs::remove_file(workspace.dir.join("bin/setpriv"));
+        executable(
+            &workspace.dir.join("bin/setpriv"),
+            &format!(
+                "#!{}\n[ \"$1 $2 $3 $4 $5 $6\" = \"--reuid {} --regid {} --clear-groups --\" ] || exit 98\nshift 6\nexec \"$@\"\n",
+                which("bash").display(),
+                me().split(':').next().unwrap(),
+                me().split(':').nth(1).unwrap()
+            ),
+        );
+        let _ = fs::remove_file(workspace.dir.join("bin/git"));
+        executable(
+            &workspace.dir.join("bin/git"),
+            &format!(
+                "#!{}\nprintf '%s\\n' \"$*\" >>'{}'\nexec '{}' \"$@\"\n",
+                which("bash").display(),
+                workspace.dir.join("git-argv.log").display(),
+                which("git").display()
+            ),
+        );
         workspace
     }
 
@@ -219,12 +329,17 @@ impl Workspace {
         command
             .env_clear()
             .env("PATH", self.dir.join("bin"))
+            .env("GIT_CONFIG_GLOBAL", self.dir.join("git-global"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("WS_NAME", "team1")
             .env("WS_SETTINGS", self.dir.join("etc/settings.json"))
             .env("WS_SECRETS", self.dir.join("secrets"))
             .env("WS_DATA", self.dir.join("data"))
             .env("WS_GATE_DATA", self.dir.join("gate"))
             .env("WS_RUN", self.dir.join("run"))
+            .env("WS_FOLLOW_EVERY", "1")
+            .env("WS_FOLLOW_TIMEOUT", "2")
+            .env("WS_FOLLOW_HEALTH", "2")
             .env("WS_CONSOLE", self.dir.join("console.log"))
             .env("WS_INSTALLED", self.dir.join("installed"))
             .env("WS_UNIT", self.dir.join("unit.service"))
@@ -238,6 +353,18 @@ impl Workspace {
             .env("WS_REFUSE_EVERY", "1")
             .env("WS_BACKOFF_MAX", "1")
             .env("WS_APT_PAUSE", "0")
+            .env("WS_COSIGN", self.dir.join("verifier/cosign"))
+            .env("WS_COSIGN_SHA256", sha256_hex(fake_cosign().as_bytes()))
+            .env("WS_WORKSPACE", self.dir.join("workspace"))
+            .env("WS_RUNNER_HOME", self.dir.join("runner-home"))
+            .env("WS_RUNNER_PROGRAM", self.dir.join("runner-program"))
+            .env("WS_RUNNER_SOCKETS", self.dir.join("runner-sockets"))
+            .env("WS_RUNNER_UNIT", self.dir.join("runner.service"))
+            .env("WS_RUNNER_TMPFILES", self.dir.join("runner-tmpfiles.conf"))
+            .env("WS_SUDOERS", self.dir.join("sudoers.d"))
+            .env("WS_PROC", self.dir.join("docker/proc"))
+            .env("FAKE_CHECKOUT_MARKER", self.dir.join("checkout.json"))
+            .env("FAKE_CHECKOUT_TARGET", self.dir.join("data/workspace"))
             .env("FAKE_DOCKER_DIR", self.dir.join("docker"));
         command
     }
@@ -340,7 +467,11 @@ impl Workspace {
         fn walk(dir: &Path, out: &mut String) {
             for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
                 let path = entry.path();
-                if path.ends_with("secrets") || path.ends_with("run") || path.ends_with("bin") {
+                if path.ends_with("secrets")
+                    || path.ends_with("run")
+                    || path.ends_with("run-github")
+                    || path.ends_with("bin")
+                {
                     continue;
                 }
                 if path.is_dir() {
@@ -410,6 +541,124 @@ fn says(workspace: &Workspace, words: &str) {
 }
 
 #[test]
+fn project_homes_and_native_home_match_the_image_contract_and_persist_in_the_existing_data_mount() {
+    let mut value = settings(URL);
+    value["automagikPnpm"] = json!(PNPM);
+    let mut workspace = Workspace::new(&value);
+    workspace.start();
+    says(&workspace, "the server is started from");
+    let run = &workspace.runs("automagik-server")[0];
+    for (name, path) in [
+        ("HOME", ""),
+        ("AUTOMAGIK_HOME", ""),
+        ("AUTOMAGIK_BOTS_HOME", "bots"),
+        ("DSH_HOME", "dsh"),
+        ("HERDR_APP_HOME", "herdr-app"),
+        ("AUTOMAGIK_WORKSPACE", "workspace"),
+    ] {
+        let container_path = if path.is_empty() {
+            "/data".to_string()
+        } else {
+            format!("/data/{path}")
+        };
+        assert!(
+            run.contains(&format!(" -e {name}={container_path} ")),
+            "{run}"
+        );
+        let directory = workspace.dir.join("data").join(path);
+        let metadata = fs::metadata(&directory).expect("a persistent home");
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        use std::os::unix::fs::MetadataExt;
+        let data = fs::metadata(workspace.dir.join("data")).expect("data");
+        assert_eq!((metadata.uid(), metadata.gid()), (data.uid(), data.gid()));
+    }
+    assert!(run.contains(&format!(" --user {} ", me())), "{run}");
+    assert!(
+        run.contains(&format!(" -e AUTOMAGIK_PNPM={PNPM} ")),
+        "{run}"
+    );
+    assert_eq!(run.matches(" -v ").count(), 1, "one existing data mount");
+    assert!(
+        run.contains(" -e HC_TERMINAL_SOCKET=/data/run/herdr-core/default.sock "),
+        "{run}"
+    );
+    assert!(
+        !run.contains("--entrypoint"),
+        "the image keeps its own launcher"
+    );
+    for path in ["secrets", "run", "run/herdr-core", "acp", "acp/clis"] {
+        let directory = workspace.dir.join("data").join(path);
+        let metadata = fs::metadata(&directory).expect("an image-user directory");
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        use std::os::unix::fs::MetadataExt;
+        let data = fs::metadata(workspace.dir.join("data")).unwrap();
+        assert_eq!((metadata.uid(), metadata.gid()), (data.uid(), data.gid()));
+        assert_eq!(metadata.permissions().mode() & 0o200, 0o200);
+    }
+    assert!(!workspace.dir.join("data/.herdr/bots.json").exists());
+    assert!(
+        !workspace
+            .dir
+            .join("data/workspace/.herdr/bots.json")
+            .exists()
+    );
+    let clis = workspace.dir.join("data/acp/clis");
+    assert!(clis.is_dir());
+    fs::write(clis.join("installed"), "persistent CLI state").expect("CLI state");
+    assert_eq!(workspace.stop(), Some(0));
+    workspace.end("automagik-server", 0);
+    workspace.start();
+    wait_for(&workspace, "a fresh server", || {
+        workspace.started("automagik-server", 2)
+    });
+    assert_eq!(
+        fs::read_to_string(clis.join("installed")).unwrap(),
+        "persistent CLI state"
+    );
+    assert_eq!(workspace.stop(), Some(0));
+}
+
+#[test]
+fn the_cli_store_does_not_start_without_an_explicit_absolute_baked_pnpm_path() {
+    for pnpm in [
+        None,
+        Some(json!("")),
+        Some(json!(null)),
+        Some(json!(10)),
+        Some(json!("pnpm")),
+        Some(json!("/opt/../pnpm")),
+        Some(json!("/opt/pnpm\nextra")),
+    ] {
+        let mut value = settings(URL);
+        if let Some(pnpm) = pnpm {
+            value["automagikPnpm"] = pnpm;
+        } else {
+            value.as_object_mut().unwrap().remove("automagikPnpm");
+        }
+        let mut workspace = Workspace::new(&value);
+        workspace.start();
+        wait_for(&workspace, "a refusal or a server start", || {
+            workspace.output().contains("settings.automagikPnpm")
+                || !workspace.runs("automagik-server").is_empty()
+        });
+        assert!(
+            workspace
+                .output()
+                .lines()
+                .any(|line| line.contains("settings.automagikPnpm")
+                    && line.contains("pnpm 10")
+                    && line.contains("AUTOMAGIK_PNPM")),
+            "{}",
+            workspace.output()
+        );
+        assert!(workspace.read("docker/calls.log").is_empty());
+        assert_eq!(workspace.stop(), Some(0));
+    }
+}
+
+#[test]
 fn the_shipped_template_is_a_virtual_machine_with_its_script_its_secrets_and_pins() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
     let template =
@@ -419,6 +668,7 @@ fn the_shipped_template_is_a_virtual_machine_with_its_script_its_secrets_and_pin
     assert_eq!(template.image, "images:debian/13/cloud");
     assert_eq!(template.digest, None);
     let limits = template.limits.as_ref().expect("limits");
+    assert_eq!(limits.memory_hotplug, Some(false));
     assert_eq!(
         (
             limits.cpu.as_deref(),
@@ -429,7 +679,10 @@ fn the_shipped_template_is_a_virtual_machine_with_its_script_its_secrets_and_pin
     );
     // One secret for each reach: the tunnel's token, under the name the cloudflare-tunnel template uses, and the
     // tailnet node's auth key.
-    assert_eq!(template.secrets, ["TUNNEL_TOKEN", "TAILSCALE_AUTHKEY"]);
+    assert_eq!(
+        template.secrets,
+        ["TUNNEL_TOKEN", "TAILSCALE_AUTHKEY", "GITHUB_TOKEN"]
+    );
     let tunnel = arca::service::load_template(&dir, "cloudflare-tunnel").expect("the tunnel");
     assert_eq!(tunnel.secrets, template.secrets[..1]);
     // Nothing of it is offered to the service network or to the host: no port, no link, no host listener.
@@ -446,10 +699,7 @@ fn the_shipped_template_is_a_virtual_machine_with_its_script_its_secrets_and_pin
                 .any(|(shipped, _)| *shipped == name)
         );
     }
-    // The server's image is one value in settings, by digest: this template's own to move (the gate runs from the
-    // same value), since a workspace needs a server that has the gate. The connector is no setting: the script
-    // fixes it, at the cloudflare-tunnel template's pin, digest and all. The settings are only what a workspace's
-    // owner decides.
+    // The template supplies the install digest and its version, and Arca reports the digest as its update pin.
     let settings = template.settings.as_ref().expect("settings");
     let mut keys: Vec<&str> = settings
         .as_object()
@@ -464,9 +714,14 @@ fn the_shipped_template_is_a_virtual_machine_with_its_script_its_secrets_and_pin
             "accessAudience",
             "accessEmails",
             "accessTeamDomain",
+            "automagikPnpm",
+            "memberRunner",
             "publicUrl",
             "reach",
-            "serverImage"
+            "repoRef",
+            "repoUrl",
+            "serverImage",
+            "serverVersion"
         ]
     );
     // The reach it ships with is the Cloudflare Tunnel. The tailnet node is no setting either: the script fixes it,
@@ -483,6 +738,8 @@ fn the_shipped_template_is_a_virtual_machine_with_its_script_its_secrets_and_pin
             .is_some_and(|text| text.contains("Tailscale 1.104.4"))
     );
     let image = settings["serverImage"].as_str().expect("an image");
+    assert_eq!(image, format!("{LANE_IMAGE}@{INSTALL_DIGEST}"));
+    assert_eq!(settings["serverVersion"], INSTALL_VERSION);
     let (repository, digest) = image.split_once("@sha256:").expect("a digest");
     assert!(repository.ends_with("/automagik-server"));
     assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -514,15 +771,29 @@ fn the_shipped_template_is_a_virtual_machine_with_its_script_its_secrets_and_pin
             "publicUrl",
             "accessTeamDomain",
             "accessAudience",
-            "accessEmails"
+            "accessEmails",
+            "memberRunner",
+            "automagikPnpm",
+            "repoUrl",
+            "repoRef"
         ]
+    );
+    // The member runner ships off; a create turns it on with true, and nothing else.
+    assert_eq!(settings["memberRunner"], json!(false));
+    let on = arca::service::create_settings(&template, Some(&json!({ "memberRunner": true })))
+        .expect("a create may turn the runner on")
+        .merged
+        .expect("the merged settings");
+    assert_eq!(on["memberRunner"], json!(true));
+    assert!(
+        arca::service::create_settings(&template, Some(&json!({ "memberRunner": "yes" }))).is_err()
     );
     let created = arca::service::create_settings(
         &template,
         Some(&json!({
             "reach": "tailnet",
             "publicUrl": TAILNET_URL,
-            "accessEmails": ["owner@example.com"]
+            "accessEmails": "owner@example.com, second@example.org"
         })),
     )
     .expect("a create may give these")
@@ -537,16 +808,43 @@ fn the_shipped_template_is_a_virtual_machine_with_its_script_its_secrets_and_pin
         (
             &json!("tailnet"),
             &json!(TAILNET_URL),
-            &json!(["owner@example.com"])
+            &json!("owner@example.com, second@example.org")
         )
     );
     assert_eq!(created["serverImage"], settings["serverImage"]);
+    // The default is text, so a create that gives the list form of before is refused: only a workspace made before
+    // keeps a list, which its own keeper reads.
+    let refused = arca::service::create_settings(
+        &template,
+        Some(&json!({ "accessEmails": ["owner@example.com"] })),
+    )
+    .expect_err("a list is refused at create");
+    assert!(
+        format!("{refused:?}").contains(
+            "settings.accessEmails: expected a string, the type of the template's default"
+        ),
+        "{refused:?}"
+    );
     assert!(
         arca::service::create_settings(&template, Some(&json!({ "serverImage": SERVER_IMAGE })))
             .is_err()
     );
-    // The address and the Access settings ship empty. The same settings start the keeper, which starts the server
-    // alone, with nothing of them in its environment, and says that no gate is started.
+    // The supplied image contract pins pnpm explicitly. An empty override refuses any Docker call.
+    assert_eq!(settings["automagikPnpm"], PNPM);
+    let mut missing = settings.clone();
+    missing["automagikPnpm"] = json!("");
+    let mut unset = Workspace::new(&missing);
+    unset.start();
+    says(&unset, "AUTOMAGIK_PNPM is required to start the CLI store");
+    assert!(unset.read("docker/calls.log").is_empty());
+    assert_eq!(unset.stop(), Some(0));
+    let configured =
+        arca::service::create_settings(&template, Some(&json!({ "automagikPnpm": PNPM, "repoUrl": "https://github.com/example/project", "repoRef": "" })))
+            .expect("the image owner's explicit pnpm path")
+            .merged
+            .expect("settings");
+    // With pnpm supplied, the empty public address starts only the server, with its private environment.
+    // Neither the address nor the Access settings goes into its environment.
     assert_eq!(settings["publicUrl"], "");
     assert_eq!(
         (
@@ -554,9 +852,9 @@ fn the_shipped_template_is_a_virtual_machine_with_its_script_its_secrets_and_pin
             &settings["accessAudience"],
             &settings["accessEmails"]
         ),
-        (&json!(""), &json!(""), &json!([]))
+        (&json!(""), &json!(""), &json!(""))
     );
-    let mut workspace = Workspace::new(settings);
+    let mut workspace = Workspace::new(&configured);
     workspace.start();
     says(
         &workspace,
@@ -565,8 +863,9 @@ fn the_shipped_template_is_a_virtual_machine_with_its_script_its_secrets_and_pin
     assert_eq!(
         workspace.runs("automagik-server"),
         [format!(
-            "run -d --name automagik-server --restart no -v {}:/data {}",
+            "run -d --name automagik-server --pull never --restart no -v {}:/data {} {}",
             workspace.dir.join("data").display(),
+            server_environment(),
             settings["serverImage"].as_str().expect("an image")
         )]
     );
@@ -587,15 +886,16 @@ fn the_keeper_starts_the_three_parts_in_one_namespace_and_never_shows_the_token(
         "status: the server is healthy (HTTP 401 on its loopback port 3081); the gate is healthy (HTTP 401 on its loopback port 3082); the tunnel waits for TUNNEL_TOKEN (service_secret_set, then instance_start); reach cloudflare: public address",
     );
     // The server: a network namespace of its own, no published port and no host network, its data on the machine's
-    // disk, and nothing in its environment. It is never told its public name, so it does not trust a request
-    // that comes under one: a route that names its port instead of the gate's gives nobody the workspace.
+    // disk, with private homes and pinned pnpm in its environment. It is never told its public name, so it does not
+    // trust a request that comes under one: a route that names its port instead of the gate's gives nobody the workspace.
     let data = workspace.dir.join("data");
     let gate_data = workspace.dir.join("gate");
     assert_eq!(
         workspace.runs("automagik-server"),
         [format!(
-            "run -d --name automagik-server --restart no -v {}:/data {SERVER_IMAGE}",
-            data.display()
+            "run -d --name automagik-server --pull never --restart no -v {}:/data {} {SERVER_IMAGE}",
+            data.display(),
+            server_environment()
         )]
     );
     // The gate: the same image by the same digest with the gate's entrypoint, in the server's namespace, with a
@@ -604,13 +904,40 @@ fn the_keeper_starts_the_three_parts_in_one_namespace_and_never_shows_the_token(
     assert_eq!(
         workspace.runs("automagik-gate"),
         [format!(
-            "run -d --name automagik-gate --network container:automagik-server --restart no --read-only --cap-drop ALL --security-opt no-new-privileges:true --entrypoint /nodejs/bin/node -e AUTOMAGIK_GATE_ENABLED=1 -e AUTOMAGIK_GATE_ORIGIN={URL} -e AUTOMAGIK_GATE_PORT=3082 -e AUTOMAGIK_GATE_ACCESS_TEAM_DOMAIN={ACCESS_TEAM} -e AUTOMAGIK_GATE_ACCESS_AUD={ACCESS_AUDIENCE} -e AUTOMAGIK_GATE_ACCESS_EMAILS=owner@example.com,second.owner+ws@example.org -v {}:/data -v {}:/dsh:ro {SERVER_IMAGE} /opt/automagik/gate-entrypoint.mjs",
+            "run -d --name automagik-gate --pull never --network container:automagik-server --restart no --read-only --cap-drop ALL --security-opt no-new-privileges:true --entrypoint /nodejs/bin/node -e AUTOMAGIK_GATE_ENABLED=1 -e AUTOMAGIK_GATE_ORIGIN={URL} -e AUTOMAGIK_GATE_PORT=3082 -e AUTOMAGIK_GATE_ACCESS_TEAM_DOMAIN={ACCESS_TEAM} -e AUTOMAGIK_GATE_ACCESS_AUD={ACCESS_AUDIENCE} -e AUTOMAGIK_GATE_ACCESS_EMAILS=owner@example.com,second.owner+ws@example.org -v {}:/data -v {}:/dsh:ro {SERVER_IMAGE} /opt/automagik/gate-entrypoint.mjs",
             gate_data.display(),
             data.display()
         )]
     );
     assert!(data.is_dir() && gate_data.is_dir());
     assert!(workspace.runs("automagik-tunnel").is_empty());
+    // The server's image is pulled once, after its GitHub build provenance verified, and the server and the gate
+    // are started from it with --pull never, so Docker pulls it nowhere else. cosign's home is on the machine's
+    // memory.
+    says(
+        &workspace,
+        "the server image's build provenance verifies: built on GitHub by a workflow of automagik-si/automagik; pulling it",
+    );
+    let calls = workspace.read("docker/calls.log");
+    let at = |what: &str| {
+        calls
+            .find(what)
+            .unwrap_or_else(|| panic!("{what} is not in:\n{calls}"))
+    };
+    assert!(at(&format!("image inspect {SERVER_IMAGE}\n")) < at(&cosign_call(SERVER_IMAGE)));
+    assert!(at(&cosign_call(SERVER_IMAGE)) < at(&format!("pull -q {SERVER_IMAGE}\n")));
+    assert!(at(&format!("pull -q {SERVER_IMAGE}\n")) < at("run -d --name automagik-server "));
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("pull "))
+            .count(),
+        1
+    );
+    assert_eq!(
+        workspace.read("docker/cosign-home").trim(),
+        workspace.dir.join("run/cosign").display().to_string()
+    );
     // Health is the image's own check, run inside each container.
     let calls = workspace.read("docker/calls.log");
     for name in ["automagik-server", "automagik-gate"] {
@@ -1150,8 +1477,413 @@ fn a_new_token_replaces_the_tunnel_only_and_the_others_follow_the_server() {
     assert!(at("run -d --name automagik-server") < at("run -d --name automagik-tunnel"));
     assert!(!calls.contains("cannot join"));
     assert!(!workspace.output().contains("cannot join"));
+    // The new server comes from the image already here, verified when it was pulled: no second check, no pull.
+    assert_eq!(calls.matches("cosign verify-attestation").count(), 1);
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("pull "))
+            .count(),
+        1
+    );
     let written = workspace.everything_written();
     assert!(!written.contains(TOKEN) && !written.contains(OTHER_TOKEN));
+    assert_eq!(workspace.stop(), Some(0));
+}
+
+/// accessEmails as text, one address or several separated by commas, reaches the gate unchanged, as one argument:
+/// the gate trims each address and compares them without regard to case. The list form is
+/// `the_keeper_starts_the_three_parts_in_one_namespace_and_never_shows_the_token`'s.
+#[test]
+fn access_emails_as_text_reach_the_gate_unchanged() {
+    for (emails, count) in [
+        ("Owner@Example.com", 1),
+        (" owner@example.com , second.owner+ws@example.org", 2),
+    ] {
+        let mut value = settings_with_access(URL);
+        value["accessEmails"] = json!(emails);
+        let mut workspace = Workspace::new(&value);
+        workspace.start();
+        says(
+            &workspace,
+            &format!(
+                "sign-in by Cloudflare Access (team {ACCESS_TEAM}, {count} e-mail address(es))"
+            ),
+        );
+        says(&workspace, "the gate is started from");
+        let gate = workspace.runs("automagik-gate");
+        assert_eq!(gate.len(), 1);
+        assert!(
+            gate[0].contains(&format!(
+                " -e AUTOMAGIK_GATE_ACCESS_AUD={ACCESS_AUDIENCE} -e AUTOMAGIK_GATE_ACCESS_EMAILS={emails} -v "
+            )),
+            "{}",
+            gate[0]
+        );
+        // One argument: the fake docker found the image where it follows the options.
+        assert_eq!(
+            workspace
+                .read("docker/containers/automagik-gate/image")
+                .trim(),
+            SERVER_IMAGE
+        );
+        assert_eq!(workspace.stop(), Some(0));
+    }
+}
+
+/// The server's image is pulled only once its build provenance verifies. One that does not verify is never pulled
+/// and nothing is started from it; the keeper says why, in the status line too, and tries again after a pause.
+#[test]
+fn a_server_image_whose_provenance_does_not_verify_is_not_pulled_and_nothing_starts() {
+    let mut workspace = Workspace::new(&settings_with_access(URL));
+    fs::write(
+        workspace.dir.join("docker/cosign-fail"),
+        "Error: no matching attestations: \nerror during command execution: no matching attestations: \n",
+    )
+    .expect("the failure");
+    workspace.secret(TOKEN);
+    workspace.start();
+    let words = "the server is not started: its image's build provenance did not verify, so the image is not pulled (cosign says: error during command execution: no matching attestations: )";
+    says(
+        &workspace,
+        &format!("{words}. It is tried again after a pause"),
+    );
+    says(
+        &workspace,
+        &format!("status: {words}; the gate is not running"),
+    );
+    wait_for(&workspace, "a second check", || {
+        workspace
+            .read("docker/calls.log")
+            .matches(&cosign_call(SERVER_IMAGE))
+            .count()
+            >= 2
+    });
+    let calls = workspace.read("docker/calls.log");
+    assert!(
+        !calls
+            .lines()
+            .any(|line| line.starts_with("pull ") || line.starts_with("run ")),
+        "{calls}"
+    );
+    // Once it verifies, it is pulled and everything starts.
+    fs::remove_file(workspace.dir.join("docker/cosign-fail")).expect("mended");
+    says(&workspace, "the gate is healthy (HTTP 401");
+    assert_eq!(workspace.stop(), Some(0));
+
+    // A pull that fails after the check: said, and nothing is started.
+    let mut workspace = Workspace::new(&settings(URL));
+    fs::write(
+        workspace.dir.join("docker/fail-pull"),
+        "Error response from daemon: manifest unknown\n",
+    )
+    .expect("the failure");
+    workspace.start();
+    says(
+        &workspace,
+        "the server's image could not be pulled: Error response from daemon: manifest unknown",
+    );
+    assert!(workspace.runs("automagik-server").is_empty());
+    assert_eq!(workspace.stop(), Some(0));
+
+    // No verifier on the machine: said, and nothing is pulled or started.
+    let mut workspace = Workspace::new(&settings(URL));
+    fs::remove_file(workspace.dir.join("verifier/cosign")).expect("no verifier");
+    workspace.start();
+    says(
+        &workspace,
+        &format!(
+            "(the verifier {} is not on this machine: the first boot did not finish)",
+            workspace.dir.join("verifier/cosign").display()
+        ),
+    );
+    let calls = workspace.read("docker/calls.log");
+    assert!(
+        !calls.contains("pull ") && !calls.contains("run "),
+        "{calls}"
+    );
+    assert_eq!(workspace.stop(), Some(0));
+}
+
+fn lane_workspace(failure: Option<&str>) -> Workspace {
+    let mut settings = settings_with_access(URL);
+    settings["serverImage"] = json!(format!("{LANE_IMAGE}@{INSTALL_DIGEST}"));
+    settings["serverVersion"] = json!(INSTALL_VERSION);
+    let workspace = Workspace::new(&settings);
+    let record = |digest: &str| {
+        json!({"schema":1, "image":LANE_IMAGE, "digest":digest,
+               "ref":format!("{LANE_IMAGE}@{digest}"), "version":NEXT_VERSION})
+        .to_string()
+    };
+    fs::write(workspace.dir.join("lane.json"), record(NEXT_DIGEST)).unwrap();
+    let fixed_digest = if failure == Some("record") {
+        INSTALL_DIGEST
+    } else {
+        NEXT_DIGEST
+    };
+    fs::write(workspace.dir.join("release.json"), record(fixed_digest)).unwrap();
+    executable(
+        &workspace.dir.join("bin/curl"),
+        &format!(
+            "#!{}\ncase ${{*: -1}} in\n */server-lane/server-image.json) record=lane.json ;;\n */v{NEXT_VERSION}/server-image.json) record=release.json ;;\n *api.github.com/repos/*) echo '{{\"id\":42}}'; exit ;;\n *) exit 22 ;;\nesac\ncat '{}/'\"$record\"\n",
+            which("bash").display(),
+            workspace.dir.display()
+        ),
+    );
+    if failure == Some("provenance") {
+        fs::write(
+            workspace
+                .dir
+                .join(format!("docker/cosign-fail-{NEXT_DIGEST}")),
+            "no matching attestation\n",
+        )
+        .unwrap();
+    }
+    if failure == Some("health") {
+        fs::write(
+            workspace
+                .dir
+                .join(format!("docker/health-automagik-gate-{NEXT_DIGEST}")),
+            "502\n",
+        )
+        .unwrap();
+    }
+    for mount in ["data", "gate"] {
+        fs::create_dir(workspace.dir.join(mount)).unwrap();
+        fs::write(workspace.dir.join(mount).join("retained"), mount).unwrap();
+    }
+    workspace
+}
+
+fn lane_image_file(workspace: &Workspace, digest: &str) -> PathBuf {
+    let image_file = format!("{LANE_IMAGE}@{digest}").replace(['/', ':', '@'], "_");
+    workspace.dir.join("docker/images").join(image_file)
+}
+
+fn assert_lane_runs(workspace: &Workspace, digests: &[&str]) {
+    for (name, mount) in [("automagik-server", "data"), ("automagik-gate", "gate")] {
+        let runs = workspace.runs(name);
+        assert_eq!(runs.len(), digests.len(), "{runs:?}");
+        for (run, digest) in runs.iter().zip(digests) {
+            assert!(run.contains("--pull never"), "{run}");
+            let image = format!("{LANE_IMAGE}@{digest}");
+            assert!(run.split_whitespace().any(|word| word == image), "{run}");
+            let source = workspace.dir.join(mount);
+            assert!(
+                run.contains(&format!("-v {}:/data ", source.display())),
+                "{run}"
+            );
+        }
+        assert_eq!(workspace.read(&format!("{mount}/retained")), mount);
+    }
+    let install = workspace.read("etc/settings.json");
+    assert_eq!(
+        serde_json::from_str::<Value>(&install).unwrap()["serverImage"],
+        format!("{LANE_IMAGE}@{INSTALL_DIGEST}")
+    );
+}
+
+fn assert_keeper_recovers_from_a_hung_follow_command(command: &str, message: &str) {
+    let mut workspace = lane_workspace(None);
+    workspace.secret(TOKEN);
+    let hang = workspace
+        .dir
+        .join(format!("docker/{command}-hang-{NEXT_DIGEST}"));
+    assert!(
+        Command::new(which("mkfifo"))
+            .arg(&hang)
+            .status()
+            .unwrap()
+            .success()
+    );
+    workspace.start();
+    wait_for(&workspace, "the lane command to hang", || {
+        hang.with_extension("started").exists()
+    });
+    workspace.end("automagik-gate", 1);
+    workspace.end("automagik-tunnel", 1);
+    let timeout = format!("follow: {message}: timed out after 2 seconds");
+    says(&workspace, &timeout);
+    wait_for(&workspace, "the gate and tunnel to restart", || {
+        workspace.started("automagik-gate", 2) && workspace.started("automagik-tunnel", 2)
+    });
+    wait_for(&workspace, "a status line after the timeout", || {
+        workspace
+            .output()
+            .split_once(&timeout)
+            .is_some_and(|(_, after)| {
+                after.lines().any(|line| {
+                    line.contains("status:")
+                        && line.contains("the gate is healthy")
+                        && line.contains("the tunnel is running")
+                })
+            })
+    });
+    assert!(!lane_image_file(&workspace, NEXT_DIGEST).exists());
+    assert!(!workspace.dir.join("follow.json").exists());
+    assert_eq!(workspace.runs("automagik-server").len(), 1);
+    if command == "cosign" {
+        let calls = workspace.read("docker/calls.log");
+        assert!(!calls.contains(&format!("pull -q {LANE_IMAGE}@{NEXT_DIGEST}")));
+    }
+    fs::remove_file(hang).unwrap();
+    says(&workspace, "follow: 3.161.0 is healthy");
+    assert!(!workspace.output().contains("Killed"));
+    assert_eq!(workspace.stop(), Some(0));
+}
+
+#[test]
+fn the_keeper_supervises_and_retries_after_a_lane_provenance_timeout() {
+    assert_keeper_recovers_from_a_hung_follow_command(
+        "cosign",
+        "build provenance for 3.161.0 failed; leaving the image unpulled",
+    );
+}
+
+#[test]
+fn the_keeper_supervises_and_retries_after_a_lane_pull_timeout() {
+    assert_keeper_recovers_from_a_hung_follow_command(
+        "pull",
+        "the verified image for 3.161.0 could not be pulled",
+    );
+}
+
+#[test]
+fn the_workspace_follows_a_verified_newer_server_lane_and_keeps_its_data() {
+    let mut workspace = lane_workspace(None);
+    workspace.start();
+    says(&workspace, "follow: 3.161.0 is healthy");
+    assert_lane_runs(&workspace, &[INSTALL_DIGEST, NEXT_DIGEST]);
+    let calls = workspace.read("docker/calls.log");
+    let next = format!("{LANE_IMAGE}@{NEXT_DIGEST}");
+    let verified = calls.find(&cosign_call(&next)).expect("provenance checked");
+    let pulled = calls
+        .find(&format!("pull -q {next}"))
+        .expect("new digest pulled");
+    assert!(verified < pulled, "{calls}");
+    assert_eq!(workspace.stop(), Some(0));
+    workspace.start();
+    says(&workspace, "the server is healthy");
+    assert_lane_runs(&workspace, &[INSTALL_DIGEST, NEXT_DIGEST]);
+    assert_eq!(workspace.stop(), Some(0));
+}
+
+#[test]
+fn the_workspace_does_not_pull_a_mismatched_or_unverified_lane_digest() {
+    for (failure, reason) in [
+        ("record", "fixed release record disagrees"),
+        ("provenance", "no matching attestation"),
+    ] {
+        let mut workspace = lane_workspace(Some(failure));
+        workspace.start();
+        says(&workspace, reason);
+        assert_lane_runs(&workspace, &[INSTALL_DIGEST]);
+        let calls = workspace.read("docker/calls.log");
+        let next = format!("{LANE_IMAGE}@{NEXT_DIGEST}");
+        assert!(!calls.contains(&format!("pull -q {next}")), "{calls}");
+        assert_eq!(calls.contains(&cosign_call(&next)), failure == "provenance");
+        assert_eq!(workspace.stop(), Some(0));
+    }
+}
+
+#[test]
+fn the_workspace_ignores_older_and_equal_lane_versions_even_with_another_digest() {
+    for version in ["3.159.9", INSTALL_VERSION] {
+        let mut workspace = lane_workspace(None);
+        let mut lane: Value = serde_json::from_str(&workspace.read("lane.json")).unwrap();
+        lane["version"] = json!(version);
+        fs::write(workspace.dir.join("lane.json"), lane.to_string()).unwrap();
+        workspace.start();
+        says(
+            &workspace,
+            &format!("follow: the server lane names {version}; keeping {INSTALL_VERSION}"),
+        );
+        assert_lane_runs(&workspace, &[INSTALL_DIGEST]);
+        assert!(!workspace.read("docker/calls.log").contains(NEXT_DIGEST));
+        assert!(!workspace.dir.join("follow.json").exists());
+        assert_eq!(workspace.stop(), Some(0));
+    }
+}
+
+#[test]
+fn restarting_the_keeper_resumes_a_recorded_move() {
+    let mut workspace = lane_workspace(None);
+    fs::remove_file(workspace.dir.join("lane.json")).unwrap();
+    workspace.start();
+    says(&workspace, "follow: the server lane could not be read");
+    assert_lane_runs(&workspace, &[INSTALL_DIGEST]);
+    assert_eq!(workspace.stop(), Some(0));
+
+    // Model a stop after the verified pull and the state write, before the old containers were removed.
+    fs::write(lane_image_file(&workspace, NEXT_DIGEST), "").unwrap();
+    let state = json!({
+        "schema": 1,
+        "checking": "move",
+        "current": { "ref": format!("{LANE_IMAGE}@{NEXT_DIGEST}"), "version": NEXT_VERSION },
+        "previous": { "ref": format!("{LANE_IMAGE}@{INSTALL_DIGEST}"), "version": INSTALL_VERSION },
+    });
+    fs::write(workspace.dir.join("follow.json"), state.to_string()).unwrap();
+    workspace.start();
+    says(&workspace, "follow: 3.161.0 is healthy");
+    assert_lane_runs(&workspace, &[INSTALL_DIGEST, NEXT_DIGEST]);
+    let settled: Value = serde_json::from_str(&workspace.read("follow.json")).unwrap();
+    assert!(settled.get("checking").is_none());
+    assert_eq!(settled["current"], state["current"]);
+    assert_eq!(settled["previous"], state["previous"]);
+    assert_eq!(workspace.stop(), Some(0));
+}
+
+#[test]
+fn the_workspace_rolls_back_when_the_new_gate_is_unhealthy_and_keeps_its_data() {
+    let mut workspace = lane_workspace(Some("health"));
+    workspace.start();
+    says(&workspace, "follow: back on 3.160.2, healthy");
+    says(&workspace, "was already rolled back");
+    assert_lane_runs(&workspace, &[INSTALL_DIGEST, NEXT_DIGEST, INSTALL_DIGEST]);
+    let calls = workspace.read("docker/calls.log");
+    assert_eq!(
+        calls
+            .matches(&format!("pull -q {LANE_IMAGE}@{INSTALL_DIGEST}"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .matches(&format!("pull -q {LANE_IMAGE}@{NEXT_DIGEST}"))
+            .count(),
+        1
+    );
+    assert!(calls.contains(&format!("image rm {LANE_IMAGE}@{NEXT_DIGEST}\n")));
+    assert!(!lane_image_file(&workspace, NEXT_DIGEST).exists());
+    assert!(lane_image_file(&workspace, INSTALL_DIGEST).exists());
+    assert_eq!(workspace.stop(), Some(0));
+}
+
+#[test]
+fn a_corrupt_follow_state_reports_how_to_restart_from_the_install_image() {
+    let mut workspace = lane_workspace(None);
+    fs::remove_file(workspace.dir.join("lane.json")).unwrap();
+    let path = workspace.dir.join("follow.json");
+    let corrupt = "{ broken";
+    fs::write(&path, corrupt).unwrap();
+    workspace.start();
+    says(
+        &workspace,
+        &format!(
+            "the follow state {} cannot be read. Removing this file starts again from settings.serverImage",
+            path.display()
+        ),
+    );
+    let calls = workspace.read("docker/calls.log");
+    assert!(
+        !calls.contains("pull ") && !calls.contains("run "),
+        "{calls}"
+    );
+    assert_eq!(workspace.read("follow.json"), corrupt);
+
+    fs::remove_file(path).unwrap();
+    says(&workspace, "follow: the server lane could not be read");
+    assert_lane_runs(&workspace, &[INSTALL_DIGEST]);
     assert_eq!(workspace.stop(), Some(0));
 }
 
@@ -1215,7 +1947,7 @@ fn a_part_that_is_not_healthy_and_a_start_that_fails_are_said_in_words() {
 #[test]
 fn settings_that_cannot_be_used_are_said_in_words_and_nothing_is_started() {
     let access = |team: &str, audience: &str, emails: Value| json!({ "accessTeamDomain": team, "accessAudience": audience, "accessEmails": emails });
-    let cases: [(Value, &str); 25] = [
+    let cases: [(Value, &str); 31] = [
         (
             json!({ "serverImage": "registry.example/server:latest" }),
             "settings.serverImage is an image by digest",
@@ -1295,7 +2027,7 @@ fn settings_that_cannot_be_used_are_said_in_words_and_nothing_is_started() {
                 ACCESS_AUDIENCE,
                 json!(["owner@example.com,other@example.org"]),
             ),
-            "settings.accessEmails is a list of 1 to 16 e-mail addresses, one in each entry",
+            "settings.accessEmails is 1 to 16 e-mail addresses: one, or several separated by commas (owner@example.com, second@example.com), or a list with one address in each entry",
         ),
         (
             access(
@@ -1303,7 +2035,46 @@ fn settings_that_cannot_be_used_are_said_in_words_and_nothing_is_started() {
                 ACCESS_AUDIENCE,
                 json!(["owner@example.com\nother@example.org"]),
             ),
-            "settings.accessEmails is a list of 1 to 16 e-mail addresses, one in each entry",
+            "settings.accessEmails is 1 to 16 e-mail addresses: one, or several separated by commas (owner@example.com, second@example.com), or a list with one address in each entry",
+        ),
+        // As text, every piece between two commas is one address: one that is not, or nothing between two commas,
+        // would stop the gate, so the keeper refuses it first. Seventeen are too many, as in a list.
+        (
+            access(
+                ACCESS_TEAM,
+                ACCESS_AUDIENCE,
+                json!("owner@example.com, not-an-address"),
+            ),
+            "settings.accessEmails is 1 to 16 e-mail addresses: one, or several separated by commas",
+        ),
+        (
+            access(
+                ACCESS_TEAM,
+                ACCESS_AUDIENCE,
+                json!("owner@example.com,,other@example.org"),
+            ),
+            "settings.accessEmails is 1 to 16 e-mail addresses",
+        ),
+        (
+            access(
+                ACCESS_TEAM,
+                ACCESS_AUDIENCE,
+                json!("owner@example.com; other@example.org"),
+            ),
+            "settings.accessEmails is 1 to 16 e-mail addresses",
+        ),
+        (
+            access(
+                ACCESS_TEAM,
+                ACCESS_AUDIENCE,
+                json!(vec!["owner@example.com"; 17].join(",")),
+            ),
+            "settings.accessEmails is 1 to 16 e-mail addresses",
+        ),
+        // Text of spaces alone is not set, as an empty list is.
+        (
+            access(ACCESS_TEAM, ACCESS_AUDIENCE, json!("   ")),
+            "go together: set all three, or none",
         ),
         (
             {
@@ -1322,6 +2093,11 @@ fn settings_that_cannot_be_used_are_said_in_words_and_nothing_is_started() {
         (
             json!({ "publicUrl": "https://192.0.2.10" }),
             "settings.publicUrl is a name, not an IP address",
+        ),
+        // The member runner is on or off, and nothing else.
+        (
+            json!({ "memberRunner": "yes" }),
+            "settings.memberRunner is true (members' commands run under uids of their own, through the member runner) or false",
         ),
         // The reach is one of two words.
         (
@@ -1366,7 +2142,7 @@ fn settings_that_cannot_be_used_are_said_in_words_and_nothing_is_started() {
             &workspace,
             "workspace team1 does not start: its settings cannot be used: ",
         );
-        says(&workspace, "They are fixed when the machine is created");
+        says(&workspace, "Propose corrected settings with service_update");
         assert_eq!(workspace.stop(), Some(0));
         assert_eq!(workspace.read("docker/calls.log"), "", "{words}");
 
@@ -1408,21 +2184,22 @@ fn with_reach_tailnet_the_node_takes_the_tunnels_place_and_the_gate_takes_its_fi
         &workspace,
         "the tailnet node waits for TAILSCALE_AUTHKEY (service_secret_set, then instance_start)",
     );
-    // The server gets no environment. The gate gets its origin, its port and the remote claim, and none of the
-    // three Access settings.
+    // The server gets its private homes and pinned pnpm. The gate gets its origin, port and remote claim,
+    // and none of the three Access settings.
     let data = workspace.dir.join("data");
     let gate_data = workspace.dir.join("gate");
     assert_eq!(
         workspace.runs("automagik-server"),
         [format!(
-            "run -d --name automagik-server --restart no -v {}:/data {SERVER_IMAGE}",
-            data.display()
+            "run -d --name automagik-server --pull never --restart no -v {}:/data {} {SERVER_IMAGE}",
+            data.display(),
+            server_environment()
         )]
     );
     assert_eq!(
         workspace.runs("automagik-gate"),
         [format!(
-            "run -d --name automagik-gate --network container:automagik-server --restart no --read-only --cap-drop ALL --security-opt no-new-privileges:true --entrypoint /nodejs/bin/node -e AUTOMAGIK_GATE_ENABLED=1 -e AUTOMAGIK_GATE_ORIGIN={TAILNET_URL} -e AUTOMAGIK_GATE_PORT=3082 -e AUTOMAGIK_GATE_CLAIM=remote -v {}:/data -v {}:/dsh:ro {SERVER_IMAGE} /opt/automagik/gate-entrypoint.mjs",
+            "run -d --name automagik-gate --pull never --network container:automagik-server --restart no --read-only --cap-drop ALL --security-opt no-new-privileges:true --entrypoint /nodejs/bin/node -e AUTOMAGIK_GATE_ENABLED=1 -e AUTOMAGIK_GATE_ORIGIN={TAILNET_URL} -e AUTOMAGIK_GATE_PORT=3082 -e AUTOMAGIK_GATE_CLAIM=remote -v {}:/data -v {}:/dsh:ro {SERVER_IMAGE} /opt/automagik/gate-entrypoint.mjs",
             gate_data.display(),
             data.display()
         )]
@@ -1439,7 +2216,7 @@ fn with_reach_tailnet_the_node_takes_the_tunnels_place_and_the_gate_takes_its_fi
     let relay = workspace.runs("automagik-relay");
     assert_eq!(relay.len(), 1);
     assert!(relay[0].starts_with(&format!(
-        "run -d --name automagik-relay --network container:automagik-server --restart no --read-only --cap-drop ALL --security-opt no-new-privileges:true --entrypoint /nodejs/bin/node {SERVER_IMAGE} -e const net=require(\"net\");"
+        "run -d --name automagik-relay --pull never --network container:automagik-server --restart no --read-only --cap-drop ALL --security-opt no-new-privileges:true --entrypoint /nodejs/bin/node {SERVER_IMAGE} -e const net=require(\"net\");"
     )));
     assert!(relay[0].ends_with(".listen(Number(port),ip) 10.88.0.2 3082"));
     assert!(relay[0].contains("net.connect(Number(port),\"127.0.0.1\")"));
@@ -1779,6 +2556,123 @@ fn a_tailnet_node_outside_a_namespace_of_its_own_is_removed_and_never_called_ser
     assert_eq!(workspace.stop(), Some(0));
 }
 
+/// With the member runner on, the server gets DSH's workspace and the runner's socket folder, each at its own path on
+/// the machine and in the container, by --mount: a folder that is missing stops the start, in words, and is never made
+/// by Docker. With it off, the server gets neither.
+#[test]
+fn with_the_member_runner_the_server_gets_the_workspace_and_the_socket_folder_at_their_own_paths() {
+    let mut value = settings(URL);
+    value["memberRunner"] = json!(true);
+    let mut workspace = Workspace::new(&value);
+    let (data, folder, sockets) = (
+        workspace.dir.join("data"),
+        workspace.dir.join("workspace"),
+        workspace.dir.join("runner-sockets"),
+    );
+    fs::create_dir_all(&folder).expect("the workspace");
+    workspace.start();
+    says(
+        &workspace,
+        "the server did not start: docker: Error response from daemon: invalid mount config for type \"bind\": bind source path does not exist: ",
+    );
+    assert!(!sockets.exists(), "Docker made no folder in its place");
+    fs::create_dir_all(&sockets).expect("the socket folder");
+    says(&workspace, "the server is started from");
+    let runs = workspace.runs("automagik-server");
+    assert_eq!(
+        runs.last().expect("a run"),
+        &format!(
+            "run -d --name automagik-server --pull never --restart no -v {data}:/data --mount type=bind,source={folder},target={folder} --mount type=bind,source={sockets},target={sockets} {} {SERVER_IMAGE}",
+            server_environment(),
+            data = data.display(),
+            folder = folder.display(),
+            sockets = sockets.display(),
+        )
+    );
+    assert_eq!(workspace.stop(), Some(0));
+
+    let mut off = Workspace::new(&settings(URL));
+    off.start();
+    says(&off, "the server is started from");
+    assert!(!off.runs("automagik-server")[0].contains("--mount"));
+    assert_eq!(off.stop(), Some(0));
+}
+
+/// The runner's file is pinned by URL and sha256, and the pair the template ships is a placeholder until Automagik
+/// releases the runner: a first boot with the runner on says so and changes nothing of the machine's users.
+#[test]
+fn before_automagiks_release_the_first_boot_refuses_the_member_runner_and_changes_no_user() {
+    let mut value = settings(URL);
+    value["memberRunner"] = json!(true);
+    let workspace = Workspace::new(&value);
+    for tool in [
+        "newuidmap",
+        "newgidmap",
+        "unshare",
+        "setpriv",
+        "getent",
+        "useradd",
+        "usermod",
+        "systemd-tmpfiles",
+        "tar",
+        "sed",
+    ] {
+        workspace.stand_in(tool, 0);
+    }
+    let output = workspace.command(None).output().expect("the first boot");
+    assert_eq!(output.status.code(), Some(1));
+    let console = workspace.read("console.log");
+    assert!(
+        console.contains("first boot failed: the member runner could not be set up: Automagik has not released the member runner yet: this template's runner URL is a placeholder"),
+        "{console}"
+    );
+    assert!(
+        workspace
+            .read("apt-get.log")
+            .contains("install -y -q --no-install-recommends uidmap")
+    );
+    for tool in ["getent", "useradd", "usermod", "systemd-tmpfiles", "sed"] {
+        assert_eq!(workspace.read(&format!("{tool}.log")), "", "{tool} ran");
+    }
+    assert!(!workspace.dir.join("installed").exists());
+    assert!(!workspace.dir.join("runner.service").exists());
+}
+
+/// A server that Docker starts again in place (`docker restart`) has a new network namespace, and the gate stays in the
+/// old one: healthy on its own loopback and reaching nothing. The keeper finds it by the namespaces themselves, not
+/// by each part's own health, and starts the gate again beside the server, which it leaves as it is.
+#[test]
+fn a_gate_left_in_the_namespace_of_a_server_restarted_in_place_is_started_again_beside_it() {
+    let mut workspace = Workspace::new(&settings(URL));
+    workspace.start();
+    wait_for(&workspace, "the gate", || {
+        workspace.started("automagik-gate", 1)
+    });
+    says(&workspace, "status: the server is healthy");
+    let restarted = Command::new(workspace.dir.join("bin/docker"))
+        .args(["restart", "automagik-server"])
+        .env("FAKE_DOCKER_DIR", workspace.dir.join("docker"))
+        .output()
+        .expect("docker restart");
+    assert!(restarted.status.success());
+    says(
+        &workspace,
+        "automagik-gate is not in the server's network namespace: the server was started again beside it, so it reaches nothing",
+    );
+    wait_for(&workspace, "the gate again", || {
+        workspace.started("automagik-gate", 2)
+    });
+    assert_eq!(
+        workspace.runs("automagik-server").len(),
+        1,
+        "the server is left as it is"
+    );
+    let netns = |name: &str| workspace.read(&format!("docker/containers/{name}/netns"));
+    assert_eq!(netns("automagik-gate"), netns("automagik-server"));
+    assert!(!netns("automagik-server").is_empty());
+    assert_eq!(workspace.stop(), Some(0));
+}
+
 #[test]
 fn a_port_in_the_public_origin_is_taken_when_it_is_not_443() {
     let mut workspace = Workspace::new(&settings("https://team.example.org:8443"));
@@ -1894,8 +2788,20 @@ fn the_first_boot_installs_what_it_names_and_speaks_on_the_console() {
     // Compose is not needed: the keeper starts the containers itself.
     assert_eq!(
         workspace.read("apt-get.log"),
-        "update -q\ninstall -y -q --no-install-recommends docker.io docker-cli jq ca-certificates coreutils\n"
+        "update -q\ninstall -y -q --no-install-recommends docker.io docker-cli jq ca-certificates coreutils curl git util-linux findutils\n"
     );
+    // The provenance verifier: Sigstore's release for this machine's architecture, over https only, kept at its
+    // place once its sha256 is the one fixed (here the stand-in's).
+    let arch = cosign_arch();
+    assert_eq!(
+        workspace.read("curl.log"),
+        format!(
+            "-fsSL --proto =https --connect-timeout 30 --max-time 600 -o {}.part https://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-linux-{arch}\n",
+            workspace.dir.join("verifier/cosign").display()
+        )
+    );
+    assert_eq!(workspace.read("verifier/cosign"), fake_cosign());
+    assert!(!workspace.dir.join("verifier/cosign.part").exists());
     // The keeper is this script, installed, and a service that speaks on the console.
     assert_eq!(
         fs::read(workspace.dir.join("installed")).expect("installed"),
@@ -1922,6 +2828,7 @@ fn the_first_boot_installs_what_it_names_and_speaks_on_the_console() {
     let console = workspace.read("console.log");
     for words in [
         "arca-automagik-workspace: first boot: installing docker.io docker-cli",
+        "arca-automagik-workspace: first boot: installing the provenance verifier, cosign-linux-",
         "arca-automagik-workspace: first boot done: the keeper is installed and started",
     ] {
         assert!(console.contains(words) && said.contains(words), "{words}");
@@ -1941,7 +2848,7 @@ fn a_first_boot_that_fails_says_on_the_console_what_is_missing_or_did_not_start(
     let console = workspace.read("console.log");
     assert!(
         console.contains(
-            "first boot failed: these commands are missing after the install: docker. The packages asked for were: docker.io docker-cli jq ca-certificates coreutils."
+            "first boot failed: these commands are missing after the install: docker. The packages asked for were: docker.io docker-cli jq ca-certificates coreutils curl git util-linux findutils."
         ),
         "{console}"
     );
@@ -1973,4 +2880,169 @@ fn a_first_boot_that_fails_says_on_the_console_what_is_missing_or_did_not_start(
         "{console}"
     );
     assert!(!console.contains("first boot done"));
+
+    // The verifier that arrives is not the one the script fixes: said, with both sums, and nothing is kept.
+    let arch = cosign_arch();
+    let workspace = Workspace::new(&settings(URL));
+    fs::remove_file(workspace.dir.join("verifier/cosign")).expect("none yet");
+    fs::write(workspace.dir.join("cosign-release"), "not cosign\n").expect("another file");
+    let output = workspace.command(None).output().expect("the first boot");
+    assert_eq!(output.status.code(), Some(1));
+    let console = workspace.read("console.log");
+    assert!(
+        console.contains(&format!(
+            "first boot failed: the provenance verifier from https://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-linux-{arch} is not the one this script fixes (sha256 {}, where {} was expected). The machine has no workspace",
+            sha256_hex(b"not cosign\n"),
+            sha256_hex(fake_cosign().as_bytes())
+        )),
+        "{console}"
+    );
+    assert!(!workspace.dir.join("verifier/cosign").exists());
+    assert!(!workspace.dir.join("verifier/cosign.part").exists());
+    assert!(!workspace.dir.join("installed").exists());
+
+    // It cannot be downloaded: each try is said, then the failure.
+    let workspace = Workspace::new(&settings(URL));
+    fs::write(workspace.dir.join("curl-fail"), "").expect("no network");
+    let output = workspace.command(None).output().expect("the first boot");
+    assert_eq!(output.status.code(), Some(1));
+    let console = workspace.read("console.log");
+    assert!(console.contains(
+        "the provenance verifier could not be downloaded from github.com and release-assets.githubusercontent.com within 600 seconds (try 6 of 6)"
+    ));
+    assert!(
+        console.contains(&format!(
+            "first boot failed: the provenance verifier could not be downloaded from https://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-linux-{} in 6 tries of at most 600 seconds each: the machine needs https to github.com and release-assets.githubusercontent.com. The machine has no workspace; service_remove it and create it again once it can reach github.com and release-assets.githubusercontent.com",
+            cosign_arch()
+        )),
+        "{console}"
+    );
+    assert!(!workspace.dir.join("verifier/cosign.part").exists());
+    assert!(!workspace.dir.join("installed").exists());
+}
+
+fn git_at(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new(which("git"))
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[path = "automagik_workspace/checkout.rs"]
+mod checkout;
+
+#[test]
+fn the_shipped_automagik_workspace_create_pins_memory() {
+    use arca::{config::NodeConfig, handlers::service_handlers, kernel::Kernel, service::Service};
+    use arca_incus::{FakeIncus, FakeState};
+    use arca_netproject::PROJECT;
+    use arca_providers::incus::{Family, IncusProvider};
+    use arca_reconcile::PluginSet;
+    use std::sync::{Arc, Mutex};
+
+    for bridged in [false, true] {
+        let scratch = common::Scratch::new("ws");
+        let fake = FakeIncus::start(
+            &scratch.dir,
+            FakeState {
+                server: json!({}),
+                projects: vec![],
+                instances: vec![],
+                networks: vec![],
+                pools: vec![],
+            },
+        )
+        .unwrap();
+        fake.add_profile(
+            "default",
+            json!({"name":"default","config":{},"devices":{
+                "root":{"type":"disk","pool":"pool1","path":"/"}
+            }}),
+        );
+        let limits = json!({"virtualMachines":4,"cpu":8,"memory":"16GiB","disk":"80GiB"});
+        let mut kernel_config = json!({"projects":[PROJECT],"droiddProjects":["other"]});
+        if bridged {
+            kernel_config["bridged"] = json!({"bridges":["br0"],"pool":"vmpool","limits":limits});
+        } else {
+            kernel_config["serviceCidr"] = json!("192.0.2.0/24");
+            kernel_config["vmLimits"] = limits;
+        }
+        let cfg: NodeConfig = serde_json::from_value(json!({
+            "stateDir":scratch.dir,"incus":{"socket":fake.socket()},
+            "listen":{"unix":scratch.path("arca.sock")},
+            "tokens":{"hashDir":scratch.path("tokens")},"kernel":kernel_config
+        }))
+        .unwrap();
+        arca::config::check(&cfg).unwrap();
+        let mut plugins = PluginSet::new();
+        plugins.add::<arca_netproject::NetProject>().unwrap();
+        plugins.add::<arca_netproject::BridgedProject>().unwrap();
+        plugins.add::<Service>().unwrap();
+        let socket = fake.socket().to_path_buf();
+        let secrets = scratch.path("secrets");
+        let key = common::SkKey::from_seed(9);
+        let kernel = Arc::new(Mutex::new(
+            Kernel::open(
+                &scratch.dir,
+                common::node_key_at(&scratch.dir),
+                plugins,
+                common::verifier_for(&scratch, &[&key], "service"),
+                common::HOST.into(),
+                None,
+                move |retained| {
+                    Ok(Box::new(
+                        IncusProvider::new(
+                            socket,
+                            Family {
+                                projects: vec![PROJECT.into()],
+                                scratch: false,
+                                droidd_projects: vec!["other".into()],
+                                reserved_cidrs: vec![],
+                            },
+                            secrets,
+                            retained,
+                        )
+                        .unwrap(),
+                    ))
+                },
+                common::NOW,
+            )
+            .unwrap(),
+        ));
+        let templates = scratch.path("templates");
+        fs::create_dir(&templates).unwrap();
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+        for name in ["automagik-workspace.json", "automagik-workspace.sh"] {
+            fs::copy(shipped.join(name), templates.join(name)).unwrap();
+        }
+        let handlers = service_handlers(kernel, Arc::new(|| common::NOW), Arc::new(cfg));
+        let create = &handlers
+            .iter()
+            .find(|(verb, _)| *verb == "service_create")
+            .unwrap()
+            .1;
+        create.call(json!({"name":"ws1","template":"automagik-workspace",
+            "settings":{"publicUrl":"https://workspace.example.org","repoUrl":"https://github.com/example/project"}}),
+            &common::caller(arca_api::Scope::Doctor)).expect("the workspace is created stopped");
+        let instance =
+            common::get(&fake, &format!("/1.0/instances/ws1?project={PROJECT}")).unwrap();
+        assert_eq!(instance["config"]["limits.memory.hotplug"], "false");
+        let request: Value = fake
+            .service_requests()
+            .into_iter()
+            .find(|request| request.method == "POST" && request.path.starts_with("/1.0/instances?"))
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .unwrap();
+        assert_eq!(request["config"]["limits.memory.hotplug"], "false");
+    }
 }

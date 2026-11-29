@@ -289,6 +289,7 @@ fn function_view(config: &ServiceConfig, runner: &crate::function_run::FunctionR
             "set": function::secret_set(config, secret),
         })).collect::<Vec<_>>(),
         "links": config.links.iter().map(|link| json!({ "to": link.to, "port": link.port })).collect::<Vec<_>>(),
+        "internet": function.internet,
         "triggers": [{ "timer": { "everySeconds": function.every_seconds } }],
         "limits": {
             "seconds": function.seconds,
@@ -378,6 +379,7 @@ impl ServiceHandler {
     pub(super) fn call_function(
         &self,
         args: &Value,
+        caller: &Caller,
         read: &UnixIncus,
         entries: &[Entry],
         rows: &[Value],
@@ -478,6 +480,16 @@ impl ServiceHandler {
                     )));
                 }
                 let id = entry.id.clone();
+                // The edges this function is linked to, with the addresses they allow the PROXY header from now: the
+                // removal takes its grant off each, and each one's Caddyfile is written again once it ran.
+                let edges = service_entries(entries)
+                    .into_iter()
+                    .filter(|(_, other)| {
+                        other.edge.is_some()
+                            && other.incoming.iter().any(|grant| grant.consumer == name)
+                    })
+                    .map(|(edge, cfg)| (edge.id, crate::route::linked(&cfg.incoming)))
+                    .collect::<Vec<_>>();
                 let removal = {
                     let _write = self.writes.lock().map_err(|_| internal())?;
                     let mut kernel = lock(&self.kernel)?;
@@ -513,6 +525,10 @@ impl ServiceHandler {
                 runner.forget(&name);
                 // The image it was fetched from with a registry's credential goes with its last user.
                 self.drop_fetched_images(read, &config);
+                // What the edge did is not part of this answer: a write it did not take is made by its next change.
+                for (edge, before) in &edges {
+                    let _ = self.edge_relinked(edge, before, caller);
+                }
                 Ok(json!({ "removed": true }))
             }
             "function_create" => {
@@ -520,7 +536,7 @@ impl ServiceHandler {
                 if !preapproved {
                     return Err(import_not_approved());
                 }
-                self.create_function(args, read, entries, rows, cidr, gateway, now)
+                self.create_function(args, caller, read, entries, rows, cidr, gateway, now)
             }
             _ => Err(service_not_found("unknown function verb")),
         }
@@ -532,6 +548,7 @@ impl ServiceHandler {
     fn create_function(
         &self,
         args: &Value,
+        caller: &Caller,
         read: &UnixIncus,
         entries: &[Entry],
         rows: &[Value],
@@ -604,12 +621,13 @@ impl ServiceHandler {
             return Err(internal());
         }
         let id = crate::service::entry_id(None, &name);
-        let ipv4 =
+        let (ipv4, problem) =
             self.free_address(read, cidr, rows, entries, None, &format!("function {name}"))?;
         let pool = service_pool(&self.cfg)
             .map_err(|_| service_refused("the default profile does not name a storage pool"))?;
         let mut changes = ensure_netproject(entries, &self.cfg).map_err(no_service_project)?;
         let mut config = ServiceConfig {
+            id: None,
             name: name.clone(),
             template: function::TEMPLATE.to_string(),
             instance: name.clone(),
@@ -638,9 +656,13 @@ impl ServiceHandler {
             // The plain values. A secret's value joins them when it is set, as a reference to its file.
             environment: function.env.clone(),
             droidd_port: None,
+            health: None,
+            root_size: None,
+            port_isolation: false,
             limits: Some(definition.limits.clone()),
             autostart: false,
             data: None,
+            data_volume: None,
             lan: None,
             private_port: None,
             start: false,
@@ -654,6 +676,10 @@ impl ServiceHandler {
             follow: None,
             follow_version: None,
             no_new_privileges: false,
+            raw_lxc: Vec::new(),
+            run_tmpfs: false,
+            edge: None,
+            connector: None,
         };
         let template = function::template(&config).ok_or_else(internal)?;
         config.source = crate::service::source(&template).map_err(service_template_error)?;
@@ -697,6 +723,8 @@ impl ServiceHandler {
         else {
             return Err(internal());
         };
+        // The edges among the linked services, with the addresses they allowed the PROXY header from before this one.
+        let mut edges = Vec::new();
         let opened: Result<(), CallError> = (|| {
             if linked.is_empty() {
                 return Ok(());
@@ -709,6 +737,12 @@ impl ServiceHandler {
                 else {
                     return Err(service_refused("a linked service is gone"));
                 };
+                if provider.edge.is_some() {
+                    edges.push((
+                        provider_entry.id.clone(),
+                        crate::route::linked(&provider.incoming),
+                    ));
+                }
                 provider.environment_patch = Some(BTreeSet::new());
                 provider.incoming.retain(|grant| grant.consumer != name);
                 provider.incoming.push(ServiceGrant {
@@ -731,7 +765,16 @@ impl ServiceHandler {
                 "create function {name}: the function was created, but a linked service could not be opened to it ({why}). Its runs cannot reach that service: function_remove removes it, and the create is proposed again"
             )));
         }
+        // Each linked edge allows the PROXY header from the function's address too. What the edge did is not part of the
+        // function's answer: a write it did not take is made by its next change.
+        for (edge, before) in &edges {
+            let _ = self.edge_relinked(edge, before, caller);
+        }
         let runner = self.runner()?;
-        Ok(function_view(&config, runner))
+        let mut view = function_view(&config, runner);
+        if let Some(problem) = problem {
+            view["stateProblem"] = json!(problem);
+        }
+        Ok(view)
     }
 }

@@ -74,6 +74,142 @@ pub struct NodeConfig {
     /// places the install writes.
     #[serde(default)]
     pub host_network: HostNetworkConfig,
+    /// The GitHub Actions runner pools this node runs: one fresh virtual machine per job (`docs/RUNNERS.md`). Absent,
+    /// none. Served only by a kernel-mode node.
+    #[serde(default)]
+    pub runners: Option<RunnersConfig>,
+    /// The machine's own console (Arca OS's screen): the file `serve` writes the console's token to. Absent, no such token
+    /// is made.
+    #[serde(default)]
+    pub console: Option<ConsoleConfig>,
+    /// The kernel's own update: how often the node looks for a newer Arca release, in which channel, and when it may
+    /// install one. Absent, it looks every six hours, for releases only, and installs at any hour.
+    #[serde(default)]
+    pub update: UpdateConfig,
+}
+
+/// The `update` key: the kernel updater (`crate::self_update`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateConfig {
+    /// Whether the node looks and installs on its own. `true` when absent; `false` leaves `arca update run` by hand.
+    #[serde(default = "default_true")]
+    pub automatic: bool,
+    /// `stable` (releases only, the default) or `prerelease` (pre-releases too).
+    #[serde(default)]
+    pub channel: UpdateChannel,
+    /// Seconds between two looks, 600 to 604800. 21600 (six hours) when absent.
+    #[serde(default = "default_update_seconds")]
+    pub check_every_seconds: u64,
+    /// When an install may start, `HH:MM-HH:MM` in UTC; the end may be before the start, for a window over midnight. A
+    /// look outside it still looks and says what is available. Absent, at any hour.
+    #[serde(default)]
+    pub window: Option<String>,
+    /// The releases API of the repository: `https://api.github.com/repos/automagik-si/arca` when absent. Another `https`
+    /// address is a mirror; `http` only for a loopback address (a test's release server).
+    #[serde(default = "default_update_source")]
+    pub source: String,
+    /// How long a restarted unit has to come back and stay up before the update is rolled back, 5 to 600 seconds. 30 when
+    /// absent.
+    #[serde(default = "default_update_health_seconds")]
+    pub health_seconds: u64,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            automatic: true,
+            channel: UpdateChannel::default(),
+            check_every_seconds: default_update_seconds(),
+            window: None,
+            source: default_update_source(),
+            health_seconds: default_update_health_seconds(),
+        }
+    }
+}
+
+/// Which releases the kernel updater installs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    /// Releases only.
+    #[default]
+    Stable,
+    /// Pre-releases too.
+    Prerelease,
+}
+
+impl UpdateChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Prerelease => "prerelease",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_update_seconds() -> u64 {
+    21_600
+}
+
+fn default_update_source() -> String {
+    "https://api.github.com/repos/automagik-si/arca".to_string()
+}
+
+fn default_update_health_seconds() -> u64 {
+    30
+}
+
+/// A window `HH:MM-HH:MM` as its two minutes of the day, in UTC.
+pub fn update_window(text: &str) -> Option<(u32, u32)> {
+    let minute = |part: &str| -> Option<u32> {
+        let (hours, minutes) = part.split_once(':')?;
+        if hours.len() != 2 || minutes.len() != 2 {
+            return None;
+        }
+        let (hours, minutes): (u32, u32) = (hours.parse().ok()?, minutes.parse().ok()?);
+        (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+    };
+    let (start, end) = text.split_once('-')?;
+    let (start, end) = (minute(start)?, minute(end)?);
+    (start != end).then_some((start, end))
+}
+
+/// Whether the releases address may be used: `https://` and a host, or `http://` and a loopback host.
+pub fn update_source_ok(source: &str) -> bool {
+    if source.chars().any(|c| c.is_whitespace() || c.is_control()) || source.ends_with('/') {
+        return false;
+    }
+    if let Some(rest) = source.strip_prefix("https://") {
+        return !rest.is_empty() && !rest.starts_with('/');
+    }
+    let Some(rest) = source.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or_default();
+    let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// The `runners` key.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunnersConfig {
+    /// The pools. Each signs in with the GitHub signer's connection its `binding` names.
+    pub pools: Vec<arca_runners::PoolConfig>,
+}
+
+/// The `console` key. `tokenFile` is an absolute path to a file in a directory only the node's user enters: at each start
+/// `serve` makes one viewer token limited to [`crate::console::CONSOLE_TOOLS`], holds it in memory only and writes it
+/// there at mode 0400; a clean stop removes the file. The read list is fixed in code, not here.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConsoleConfig {
+    pub token_file: PathBuf,
 }
 
 /// The `hostNetwork` key: the socket and the status file of the root part (`arca host-network run`).
@@ -137,12 +273,12 @@ pub struct ApprovalConfig {
     /// The page origins a passkey from those files may answer from. Required when `trustOwnerKeysFrom` names a file.
     #[serde(default)]
     pub origins: Vec<String>,
-    /// The kernels whose waiting proposals this kernel's approval page lists and relays approvals to: on this machine, or on
+    /// The kernels whose waiting cards this kernel's approval page lists and relays approvals to: on this machine, or on
     /// another machine whose MCP socket is forwarded to a path here.
     #[serde(default)]
     pub linked_hosts: Vec<LinkedHost>,
     /// The page hosts on other machines whose owner passkeys this kernel keeps in sync (`peer_keys_sync`) and trusts for
-    /// action approvals: one source as an object, or a list of sources. Absent, `peer_keys_sync` is not served and no peer
+    /// approvals: one source as an object, or a list of sources. Absent, `peer_keys_sync` is not served and no peer
     /// passkey is trusted.
     #[serde(default)]
     pub peer_keys: Option<PeerKeys>,
@@ -204,8 +340,9 @@ pub struct PeerKeysConfig {
     pub origins: Vec<String>,
 }
 
-/// One linked kernel: the name the canvas knows it by, its MCP unix socket, and the file holding the token the page relays
-/// with (scope `doctor`, and ideally limited to `plan_list`, `action_approve` and `plan_decline`). `incusSocket`, when set,
+/// One linked kernel: the name the canvas knows it by, its MCP unix socket, and the file holding the token this kernel relays
+/// with: the approval page and the MCP door's calls that name it with
+/// `node` (the reads and `action_propose`). Scope `doctor`, limited to the verbs relayed with it. `incusSocket`, when set,
 /// is that machine's Incus socket on this one (local, or forwarded to a path here): `instance_move_preflight` reads the
 /// linked host's facts through it, with GETs only.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -216,6 +353,25 @@ pub struct LinkedHost {
     pub token_file: PathBuf,
     #[serde(default)]
     pub incus_socket: Option<PathBuf>,
+    /// The linked host's Ceph cluster, as this node reaches it. Set, a stopped virtual machine on a Ceph pool here moves to
+    /// a Ceph pool there by `rbd` from this node, not by an Incus push (see [`LinkedCeph`]).
+    #[serde(default)]
+    pub ceph: Option<LinkedCeph>,
+}
+
+/// The `ceph` key of a linked host. `cluster` is the linked host's Ceph cluster by the name of its config file on this node
+/// (`/etc/ceph/<cluster>.conf`); it may be another cluster than this node's, or the same. `client` (default: the target
+/// pool's `ceph.user.name`) is the Ceph client, without its `client.` prefix, that writes the target pool there, its keyring
+/// at `/etc/ceph/<cluster>.client.<client>.keyring`. `readClient` (default: this node's pool's `ceph.user.name`) is the
+/// client that reads the source pool here, on this node's own cluster (the source pool's `ceph.cluster_name`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinkedCeph {
+    pub cluster: String,
+    #[serde(default)]
+    pub client: Option<String>,
+    #[serde(default)]
+    pub read_client: Option<String>,
 }
 
 /// Where Incus listens, and which storage pools the sampler reports. The pools come from Incus's own pool list. `pools` is an
@@ -346,6 +502,33 @@ pub struct KernelConfig {
     /// the address and the port.
     #[serde(default)]
     pub service_listen_addresses: Vec<String>,
+    /// Moving virtual machines in from an outside hypervisor (`instance_import`): the Ceph pool their disks are in and the
+    /// Ceph client that reads it. Absent, the node refuses `instance_import` when it is proposed.
+    #[serde(default)]
+    pub instance_import: Option<InstanceImportConfig>,
+}
+
+/// The `kernel.instanceImport` key. `sourcePool` is the one Ceph pool an import reads disks from; `cephClient` (default
+/// `arca-import`) is the Ceph client, without its `client.` prefix, that reads it, read-only; `cephCluster` (default
+/// `ceph`) is the cluster the source pool is on, by the name of its config file on this node,
+/// `/etc/ceph/<cephCluster>.conf`. It may be the cluster of the node's Incus Ceph pool or another one. The client's keyring
+/// is at `/etc/ceph/<cephCluster>.client.<cephClient>.keyring`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstanceImportConfig {
+    pub source_pool: String,
+    #[serde(default = "default_import_client")]
+    pub ceph_client: String,
+    #[serde(default = "default_import_cluster")]
+    pub ceph_cluster: String,
+}
+
+fn default_import_client() -> String {
+    "arca-import".to_string()
+}
+
+fn default_import_cluster() -> String {
+    "ceph".to_string()
 }
 
 impl KernelConfig {
@@ -503,6 +686,12 @@ pub enum ConfigError {
     FollowInterval,
     /// `hostNetwork.socket` or `hostNetwork.status` is not an absolute path.
     HostNetworkPath,
+    /// A value of `update` breaks its rule; the key is named.
+    Update(&'static str),
+    /// A runner pool breaks a rule; the rule is named.
+    Runners(String),
+    /// `console.tokenFile` is not an absolute path that names a file in a directory.
+    ConsoleTokenFile,
     /// The approval origin is not an https origin with a host name and at most a non-443 port, nor the localhost origin.
     /// The value is left out.
     ApprovalOrigin,
@@ -528,6 +717,8 @@ pub enum ConfigError {
     ImportServices(&'static str),
     /// The `kernel.tenants` key breaks a rule. The text names the rule, never a value.
     Tenants(&'static str),
+    /// The `kernel.instanceImport` key breaks a rule. The text names the rule, never a value.
+    InstanceImport(&'static str),
     /// The `kernel.serviceDestinations` list breaks a rule. The text names the rule, never a value.
     ServiceDestinations(&'static str),
     /// The `kernel.serviceListenAddresses` list breaks a rule. The text names the rule, never a value.
@@ -574,6 +765,7 @@ impl fmt::Display for ConfigError {
             Self::Approval(why) => write!(f, "approval is refused: {why}"),
             Self::Bridged(why) => write!(f, "kernel.bridged is refused: {why}"),
             Self::ImportServices(why) => write!(f, "kernel.importServices is refused: {why}"),
+            Self::InstanceImport(why) => write!(f, "kernel.instanceImport is refused: {why}"),
             Self::Tenants(why) => write!(f, "kernel.tenants is refused: {why}"),
             Self::ServiceDestinations(why) => {
                 write!(f, "kernel.serviceDestinations is refused: {why}")
@@ -593,9 +785,15 @@ impl fmt::Display for ConfigError {
                 f,
                 "follow.intervalSeconds is refused: it must be a whole number of seconds from 60 to 86400"
             ),
+            Self::Runners(rule) => write!(f, "runners is refused: {rule}"),
+            Self::Update(rule) => write!(f, "update is refused: {rule}"),
             Self::HostNetworkPath => write!(
                 f,
                 "hostNetwork.socket and hostNetwork.status are refused: each must be an absolute path"
+            ),
+            Self::ConsoleTokenFile => write!(
+                f,
+                "console.tokenFile is refused: it must be an absolute path that names a file, such as /run/arca/console.token"
             ),
             Self::ApprovalOrigin => write!(
                 f,
@@ -644,6 +842,35 @@ fn parse(text: &str) -> Result<NodeConfig, String> {
         )
     })?;
     Ok(config)
+}
+
+/// The rules of the `update` key.
+fn check_update(update: &UpdateConfig) -> Result<(), ConfigError> {
+    if !(600..=604_800).contains(&update.check_every_seconds) {
+        return Err(ConfigError::Update(
+            "update.checkEverySeconds must be a whole number of seconds from 600 to 604800",
+        ));
+    }
+    if !(5..=600).contains(&update.health_seconds) {
+        return Err(ConfigError::Update(
+            "update.healthSeconds must be a whole number of seconds from 5 to 600",
+        ));
+    }
+    if update
+        .window
+        .as_deref()
+        .is_some_and(|window| update_window(window).is_none())
+    {
+        return Err(ConfigError::Update(
+            "update.window must be HH:MM-HH:MM in UTC, two different times",
+        ));
+    }
+    if !update_source_ok(&update.source) {
+        return Err(ConfigError::Update(
+            "update.source must be an https address with no trailing slash, or http on a loopback address",
+        ));
+    }
+    Ok(())
 }
 
 /// The rules a parsed config must meet.
@@ -701,6 +928,7 @@ pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
     check_adopt(kernel)?;
     check_bridged(kernel)?;
     check_import_services(kernel)?;
+    check_instance_import(kernel)?;
     check_tenants(kernel)?;
     check_service_destinations(kernel)?;
     check_service_listen_addresses(kernel)?;
@@ -716,6 +944,21 @@ pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
     }
     if !config.host_network.socket.is_absolute() || !config.host_network.status.is_absolute() {
         return Err(ConfigError::HostNetworkPath);
+    }
+    check_update(&config.update)?;
+    if let Some(runners) = &config.runners {
+        let mut names = std::collections::BTreeSet::new();
+        for pool in &runners.pools {
+            pool.check().map_err(ConfigError::Runners)?;
+            if !names.insert(pool.name.as_str()) {
+                return Err(ConfigError::Runners("two pools share a name".to_string()));
+            }
+        }
+    }
+    if let Some(console) = &config.console
+        && !console_file_ok(&console.token_file)
+    {
+        return Err(ConfigError::ConsoleTokenFile);
     }
     if let Some(host) = &config.approval_host
         && !host_name_ok(host)
@@ -746,6 +989,18 @@ pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
         check_approval(approval)?;
     }
     Ok(())
+}
+
+/// An absolute path whose last part is a plain file name (not `..`, not `.`, no trailing slash) under a parent directory.
+fn console_file_ok(path: &Path) -> bool {
+    let text = path.as_os_str().as_encoded_bytes();
+    path.is_absolute()
+        && !text.ends_with(b"/")
+        && matches!(
+            path.components().next_back(),
+            Some(std::path::Component::Normal(_))
+        )
+        && path.parent().is_some_and(|parent| parent != Path::new(""))
 }
 
 /// The `approval` rules: absolute trusted file paths with at least one origin, each origin an approval origin, and linked
@@ -825,6 +1080,19 @@ fn check_approval(approval: &ApprovalConfig) -> Result<(), ConfigError> {
             return Err(ConfigError::Approval(
                 "each linked host's socket and tokenFile must be absolute paths",
             ));
+        }
+        if let Some(ceph) = &host.ceph {
+            let names = std::iter::once(&ceph.cluster)
+                .chain(ceph.client.iter())
+                .chain(ceph.read_client.iter());
+            if !names
+                .into_iter()
+                .all(|name| arca_vmimport::source::ceph_name_ok(name))
+            {
+                return Err(ConfigError::Approval(
+                    "a linked host's ceph cluster, client and readClient are plain Ceph names: letters, digits, dots, underscores and hyphens",
+                ));
+            }
         }
     }
     Ok(())
@@ -965,6 +1233,31 @@ fn check_bridged(kernel: &KernelConfig) -> Result<(), ConfigError> {
     if !limits_ok(&bridged.limits) {
         return Err(ConfigError::Bridged(
             "limits must set virtualMachines and cpu of at least 1, and memory and disk as sizes such as 64GiB",
+        ));
+    }
+    Ok(())
+}
+
+/// The `kernel.instanceImport` rules: the source pool, the Ceph client (without its `client.` prefix) and the cluster are
+/// each a plain Ceph name, as `rbd` takes them.
+fn check_instance_import(kernel: &KernelConfig) -> Result<(), ConfigError> {
+    let Some(import) = &kernel.instance_import else {
+        return Ok(());
+    };
+    let ceph = |name: &str| arca_vmimport::source::ceph_name_ok(name);
+    if !ceph(&import.source_pool) {
+        return Err(ConfigError::InstanceImport(
+            "sourcePool is not a Ceph pool name",
+        ));
+    }
+    if !ceph(&import.ceph_client) || import.ceph_client.starts_with("client.") {
+        return Err(ConfigError::InstanceImport(
+            "cephClient is not a Ceph client name without its client. prefix",
+        ));
+    }
+    if !ceph(&import.ceph_cluster) {
+        return Err(ConfigError::InstanceImport(
+            "cephCluster is not a Ceph cluster name",
         ));
     }
     Ok(())
@@ -1442,6 +1735,41 @@ mod tests {
     }
 
     #[test]
+    fn the_consoles_token_file_is_absent_by_default_and_must_be_an_absolute_file_path() {
+        assert_eq!(config_with(None).console, None, "absent by default");
+        let with = |file: &str| {
+            let mut value = serde_json::to_value(serde_json::json!({
+                "stateDir": "/nonexistent/state",
+                "incus": { "socket": "/nonexistent/incus.sock" },
+                "listen": { "unix": "/nonexistent/arca.sock" },
+                "tokens": { "hashDir": "/nonexistent/tokens" },
+                "kernel": { "droiddProjects": ["droid"] }
+            }))
+            .expect("json");
+            value["console"] = serde_json::json!({ "tokenFile": file });
+            let config: NodeConfig = serde_json::from_value(value).expect("parses");
+            check(&config)
+        };
+        assert_eq!(with("/run/arca/console.token"), Ok(()));
+        for bad in ["run/arca/console.token", "/", "/run/arca/", "/run/arca/.."] {
+            let refused = with(bad).expect_err(bad);
+            assert!(
+                refused.to_string().contains("console.tokenFile"),
+                "{bad}: {refused}"
+            );
+        }
+        let unknown: Result<NodeConfig, _> = serde_json::from_value(serde_json::json!({
+            "stateDir": "/s", "incus": { "socket": "/i" }, "listen": { "unix": "/u" },
+            "tokens": { "hashDir": "/t" }, "kernel": { "droiddProjects": ["d"] },
+            "console": { "tokenFile": "/run/arca/console.token", "tools": ["token_list"] }
+        }));
+        assert!(
+            unknown.is_err(),
+            "the read list is not the config's to widen"
+        );
+    }
+
+    #[test]
     fn the_loopback_listener_takes_a_loopback_address_and_no_other() {
         let with = |addr: &str| {
             let mut config = config_with(None);
@@ -1838,6 +2166,37 @@ mod tests {
             serde_json::from_value(value).map_err(|e| ConfigError::Parse(e.to_string()))?;
         check(&config)?;
         Ok(config)
+    }
+
+    #[test]
+    fn the_instance_import_key_is_absent_by_default_and_has_defaults() {
+        use serde_json::json;
+        assert!(
+            importing(json!({}))
+                .expect("no key")
+                .kernel
+                .instance_import
+                .is_none()
+        );
+        let set =
+            importing(json!({ "instanceImport": { "sourcePool": "src-pool" } })).expect("a pool");
+        let import = set.kernel.instance_import.expect("the key");
+        assert_eq!(
+            (
+                import.source_pool.as_str(),
+                import.ceph_client.as_str(),
+                import.ceph_cluster.as_str()
+            ),
+            ("src-pool", "arca-import", "ceph")
+        );
+        for bad in [
+            json!({ "sourcePool": "src pool" }),
+            json!({ "sourcePool": "src-pool", "cephClient": "client.arca" }),
+            json!({ "sourcePool": "src-pool", "cephCluster": "--id" }),
+            json!({ "sourcePool": "src-pool", "unknown": 1 }),
+        ] {
+            assert!(importing(json!({ "instanceImport": bad })).is_err());
+        }
     }
 
     #[test]
@@ -2437,5 +2796,107 @@ mod tests {
                 "{good:?} is a loopback canvas origin"
             );
         }
+    }
+
+    #[test]
+    fn the_update_key_has_safe_defaults_and_its_rules_refuse_what_would_misbehave() {
+        let config =
+            load(&ConfigFile::new("update-default", &plain()).0).expect("the default loads");
+        assert!(config.update.automatic);
+        assert_eq!(config.update.channel, UpdateChannel::Stable);
+        assert_eq!(config.update.check_every_seconds, 21_600);
+        assert_eq!(config.update.health_seconds, 30);
+        assert_eq!(config.update.window, None);
+        assert_eq!(
+            config.update.source,
+            "https://api.github.com/repos/automagik-si/arca"
+        );
+
+        let with = |update: serde_json::Value| {
+            let mut value = plain();
+            value["update"] = update;
+            value
+        };
+        let fine = with(serde_json::json!({
+            "automatic": false, "channel": "prerelease", "checkEverySeconds": 600, "healthSeconds": 600,
+            "window": "23:00-01:30", "source": "http://127.0.0.1:8080/repos/x/y"
+        }));
+        let config = load(&ConfigFile::new("update-fine", &fine).0).expect("the edges load");
+        assert!(!config.update.automatic);
+        assert_eq!(config.update.channel, UpdateChannel::Prerelease);
+        assert_eq!(update_window("23:00-01:30"), Some((23 * 60, 90)));
+
+        for (tag, update, words) in [
+            (
+                "often",
+                serde_json::json!({ "checkEverySeconds": 599 }),
+                "update.checkEverySeconds",
+            ),
+            (
+                "seldom",
+                serde_json::json!({ "checkEverySeconds": 604_801 }),
+                "update.checkEverySeconds",
+            ),
+            (
+                "short",
+                serde_json::json!({ "healthSeconds": 4 }),
+                "update.healthSeconds",
+            ),
+            (
+                "long",
+                serde_json::json!({ "healthSeconds": 601 }),
+                "update.healthSeconds",
+            ),
+            (
+                "window",
+                serde_json::json!({ "window": "2:00-04:00" }),
+                "update.window",
+            ),
+            (
+                "same",
+                serde_json::json!({ "window": "02:00-02:00" }),
+                "update.window",
+            ),
+            (
+                "hour",
+                serde_json::json!({ "window": "24:00-01:00" }),
+                "update.window",
+            ),
+            (
+                "plain",
+                serde_json::json!({ "source": "http://example.com/repos/x/y" }),
+                "update.source",
+            ),
+            (
+                "slash",
+                serde_json::json!({ "source": "https://example.com/repos/x/y/" }),
+                "update.source",
+            ),
+            (
+                "space",
+                serde_json::json!({ "source": "https://example.com/a b" }),
+                "update.source",
+            ),
+            (
+                "nohost",
+                serde_json::json!({ "source": "https:///repos" }),
+                "update.source",
+            ),
+            (
+                "scheme",
+                serde_json::json!({ "source": "ftp://127.0.0.1/x" }),
+                "update.source",
+            ),
+        ] {
+            let refusal = ConfigFile::new(&format!("update-{tag}"), &with(update)).refusal();
+            assert!(
+                refusal.contains("update is refused") && refusal.contains(words),
+                "{tag}: {refusal}"
+            );
+        }
+        assert!(update_source_ok("http://localhost:9/x"));
+        assert!(update_source_ok("http://[::1]:9/x"));
+        assert!(!update_source_ok("http://127.0.0.1.example.com/x"));
+        assert!(update_source_ok("https://example.com"));
     }
 }

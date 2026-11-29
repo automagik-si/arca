@@ -105,15 +105,32 @@ fn create_bodies(rig: &Rig, instance: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Sorts each run of reads of an instance's `/state` that follow one another: a create reads them side by side.
+fn sort_state_reads(lines: &mut [String]) {
+    let state_read =
+        |line: &String| line.starts_with("GET /1.0/instances/") && line.contains("/state?");
+    let mut at = 0;
+    while at < lines.len() {
+        let run = lines[at..]
+            .iter()
+            .take_while(|line| state_read(line))
+            .count();
+        lines[at..at + run].sort();
+        at += run.max(1);
+    }
+}
+
 /// Everything a rig sent Incus and wrote down: each request with its status, each write with its config keys, each
-/// request's body, and the effect journal.
+/// request's body, and the effect journal. A create reads the live state of several instances side by side, so each run
+/// of reads of an instance's `/state` that follow one another is sorted.
 fn everything(rig: &Rig) -> (Vec<String>, Vec<String>, Vec<String>, String) {
-    let requests = rig
+    let mut requests: Vec<String> = rig
         .fake()
         .requests()
         .iter()
         .map(|request| format!("{} {} {}", request.method, request.path, request.status))
         .collect();
+    sort_state_reads(&mut requests);
     let writes = rig
         .fake()
         .writes()
@@ -128,7 +145,7 @@ fn everything(rig: &Rig) -> (Vec<String>, Vec<String>, Vec<String>, String) {
             )
         })
         .collect();
-    let bodies = rig
+    let mut bodies: Vec<String> = rig
         .fake()
         .service_requests()
         .iter()
@@ -141,6 +158,7 @@ fn everything(rig: &Rig) -> (Vec<String>, Vec<String>, Vec<String>, String) {
             )
         })
         .collect();
+    sort_state_reads(&mut bodies);
     let journal = fs::read_to_string(rig.dir.join("journal.jsonl")).expect("the effect journal");
     (requests, writes, bodies, journal)
 }
@@ -379,7 +397,7 @@ fn assert_first_start_held_everything(rig: &Rig, tenant: Option<&str>, started: 
 fn started_and_template_stopped_creates_are_the_same_with_start_left_out_or_true() {
     // The same creates on two nodes, one naming `start: true` and one leaving it out: a container and a virtual
     // machine that start, a container and a virtual machine their template stops, and a container in a tenant's
-    // deploy. None of them makes a secret, so the two nodes hold the same bytes.
+    // deploy. Apart from independently issued service IDs, the two nodes hold the same bytes.
     let run = |start: Option<bool>| {
         let rig = rig();
         let mut answers = Vec::new();
@@ -412,7 +430,13 @@ fn started_and_template_stopped_creates_are_the_same_with_start_left_out_or_true
             let bodies = create_bodies(&rig, &instance);
             assert_eq!(bodies.len(), 1, "{name}");
             assert_eq!(bodies[0]["config"]["boot.autostart"], "true", "{name}");
-            assert_eq!(bodies[0]["start"], state == "running", "{name}");
+            // Every container is created stopped, so its image's `/run` is emptied before its first start; one that
+            // starts is then started by a state change. A virtual machine has no memory `/run` and starts at its create.
+            assert_eq!(
+                bodies[0]["start"],
+                template == "vm" && state == "running",
+                "{name}"
+            );
             assert_eq!(
                 incus(&rig, tenant, name)["config"]["boot.autostart"],
                 "true",
@@ -443,7 +467,16 @@ fn started_and_template_stopped_creates_are_the_same_with_start_left_out_or_true
     assert_eq!(left_out.1.1, named.1.1, "every write and its config keys");
     assert_eq!(left_out.1.2, named.1.2, "every request's body");
     assert_eq!(left_out.1.3, named.1.3, "the effect journal");
-    assert_eq!(left_out.2, named.2, "the records");
+    assert_eq!(left_out.2.len(), named.2.len());
+    for (left, right) in left_out.2.iter().zip(&named.2) {
+        assert_ne!(
+            left["id"], right["id"],
+            "independent creates have distinct IDs"
+        );
+        let mut expected = left.clone();
+        expected["id"] = right["id"].clone();
+        assert_eq!(&expected, right, "every other record field");
+    }
     assert_eq!(left_out.3, named.3, "the deploy journal");
 }
 
@@ -587,7 +620,7 @@ fn only_an_explicit_start_false_leaves_boot_autostart_out_and_a_create_made_agai
                 .get("boot.autostart")
                 .is_none()
         );
-        // Nothing else differs: the same requests, the same bodies but for that key, the same record but for that field.
+        // Apart from independently issued IDs, only autostart differs in these records and create bodies.
         let mut without_key = forced.3.clone();
         without_key["config"]
             .as_object_mut()
@@ -595,6 +628,11 @@ fn only_an_explicit_start_false_leaves_boot_autostart_out_and_a_create_made_agai
             .remove("boot.autostart");
         assert_eq!(without_key, asked.3, "{name}: the create body");
         let mut record = forced.2.clone();
+        assert_ne!(
+            record["id"], asked.2["id"],
+            "independent creates have distinct IDs"
+        );
+        record["id"] = asked.2["id"].clone();
         record["autostart"] = json!(false);
         assert_eq!(record, asked.2, "{name}: the record");
         let (forced_log, asked_log) = (everything(&forced.0), everything(&asked.0));

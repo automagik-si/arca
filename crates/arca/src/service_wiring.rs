@@ -206,8 +206,14 @@ impl ServiceHandler {
             .map(ServiceConfig::entry_id)
             .collect::<Vec<_>>();
         let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
-        if failed_for(&outcomes, &ids) {
-            return Err(service_refused("service config or ACL update failed"));
+        if let Some(why) = failure_reason(&outcomes, &ids) {
+            let message = format!("service config or ACL update failed: {why}");
+            eprintln!(
+                "arca: {}: {}",
+                self.verb,
+                message.replace(['\n', '\r'], " ")
+            );
+            return Err(service_refused(message));
         }
         Ok(())
     }
@@ -279,7 +285,7 @@ impl ServiceHandler {
         Ok(values)
     }
     /// Stores `value` as a file of the service whose entry is `owner`, and answers its reference.
-    fn store_value(&self, owner: &str, value: &str) -> Result<String, CallError> {
+    pub(super) fn store_value(&self, owner: &str, value: &str) -> Result<String, CallError> {
         let file = format!("v-{}", Digest::of(value.as_bytes()).to_hex());
         let path = self.cfg.state_dir.join("secrets").join(owner).join(&file);
         if !path.exists() {
@@ -333,7 +339,13 @@ impl ServiceHandler {
         preapproved: bool,
     ) -> Result<Value, CallError> {
         if matches!(self.verb, "service_connect" | "service_disconnect") {
-            return self.link(args, entries, now);
+            return self.link(
+                args,
+                caller,
+                entries,
+                now,
+                self.verb == "service_disconnect",
+            );
         }
         let name = service_name(args)?;
         let (entry, mut cfg) = record(entries, &name)?;
@@ -365,6 +377,11 @@ impl ServiceHandler {
             let key = args["key"]
                 .as_str()
                 .ok_or_else(|| CallError::Invalid("key: expected a secret name".into()))?;
+            if cfg.template == "automagik-workspace" && key == "GITHUB_TOKEN" {
+                return Err(service_refused(
+                    "GITHUB_TOKEN is minted by the repository App and cannot be set by hand",
+                ));
+            }
             if caller.scope == Scope::Doctor
                 && [
                     "OMNI_API_KEY",
@@ -466,7 +483,16 @@ impl ServiceHandler {
         }
         self.publication(args, caller, &entry, &mut cfg, now, preapproved)
     }
-    fn link(&self, args: &Value, entries: &[Entry], now: u64) -> Result<Value, CallError> {
+    /// `service_connect` and `service_disconnect`. When the provider is an edge, its Caddyfile is written again after
+    /// the link changed, so it allows the PROXY header from the services linked to it ([`crate::route::caddyfile`]).
+    pub(super) fn link(
+        &self,
+        args: &Value,
+        caller: &Caller,
+        entries: &[Entry],
+        now: u64,
+        disconnect: bool,
+    ) -> Result<Value, CallError> {
         let from = arg_name(args, "from")?;
         let to = arg_name(args, "to")?;
         if from == to {
@@ -500,7 +526,15 @@ impl ServiceHandler {
         let po = self.live_owned(&pe, &provider)?;
         let original_consumer = consumer.clone();
         let original_provider = provider.clone();
-        if self.verb == "service_disconnect" {
+        let edge_linked = crate::route::linked(&provider.incoming);
+        let to_edge = provider.edge.is_some();
+        let edge = |mut answer: Value| {
+            if to_edge && let Some(view) = self.edge_relinked(&pe.id, &edge_linked, caller) {
+                answer["edge"] = view;
+            }
+            answer
+        };
+        if disconnect {
             let names = consumer
                 .links
                 .iter()
@@ -514,7 +548,10 @@ impl ServiceHandler {
             let template = self.template(&consumer)?;
             let values = self.values(&consumer, &template)?;
             let mut remaining = BTreeMap::new();
-            for (key, pattern) in &template.env {
+            // Only a name the link gave is rebuilt, from the consumer's own template where it names it too. A plain value
+            // is never stored as one of the consumer's secret files: the provider hides a stored value wherever it reads
+            // it back, and a value such as `true` would hide the ACL's own mark, so no later reconcile could apply.
+            for (key, pattern) in template.env.iter().filter(|(key, _)| names.contains(key)) {
                 if let Some(value) = service::render(
                     pattern,
                     &consumer.name,
@@ -543,7 +580,7 @@ impl ServiceHandler {
                 }
             }
             self.put(&[consumer], now)?;
-            return Ok(json!({"env":names}));
+            return Ok(edge(json!({"env":names})));
         }
         let t = self.template(&provider)?;
         let port = t
@@ -579,7 +616,7 @@ impl ServiceHandler {
         consumer.environment_patch = Some(env.keys().cloned().collect());
         consumer.environment.extend(env);
         self.put(&[consumer], now)?;
-        Ok(json!({"env":names}))
+        Ok(edge(json!({"env":names})))
     }
 }
 

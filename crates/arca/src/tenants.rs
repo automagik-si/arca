@@ -510,7 +510,11 @@ fn bytes(text: &str) -> u128 {
 }
 
 /// What a container counts: its template's limits, or the tenant profile's, and its root disk with its data volume.
-fn container_use(limits: &Option<crate::service::Limits>, data: Option<&str>) -> Use {
+fn container_use(
+    limits: &Option<crate::service::Limits>,
+    root: Option<&str>,
+    data: Option<&str>,
+) -> Use {
     let cpu = limits
         .as_ref()
         .and_then(|limits| limits.cpu.as_deref())
@@ -526,7 +530,7 @@ fn container_use(limits: &Option<crate::service::Limits>, data: Option<&str>) ->
         virtual_machines: 0,
         cpu,
         memory,
-        disk: bytes(CONTAINER_ROOT_SIZE).saturating_add(data.map_or(0, bytes)),
+        disk: bytes(root.unwrap_or(CONTAINER_ROOT_SIZE)).saturating_add(data.map_or(0, bytes)),
     }
 }
 
@@ -552,6 +556,7 @@ fn used(scope: &TenantScope, entries: &[Entry]) -> Use {
             Some(vm) => vm_use(&record.limits, &vm.root_size),
             None => container_use(
                 &record.limits,
+                record.root_size.as_deref(),
                 record.data.as_ref().and_then(|data| data.size.as_deref()),
             ),
         });
@@ -684,6 +689,7 @@ pub(super) fn service_caps_refusal(
         }
         container_use(
             &template.limits,
+            template.root_size.as_deref(),
             template.data.as_ref().and_then(|data| data.size.as_deref()),
         )
     };
@@ -1102,6 +1108,14 @@ pub fn tenant_handlers(
             }) as Arc<dyn ToolHandler>,
         )
     })
+    .chain(std::iter::once((
+        "tenant_image_import",
+        Arc::new(super::tenant_images::Handler {
+            kernel: kernel.clone(),
+            cfg: cfg.clone(),
+            writes: writes.clone(),
+        }) as Arc<dyn ToolHandler>,
+    )))
     .collect()
 }
 
@@ -1117,7 +1131,6 @@ fn tenant_rows(read: &UnixIncus, scope: &TenantScope) -> Result<Vec<Value>, Call
     service_listing(
         read,
         Some(&scope.project),
-        false,
         &format!("tenant {}", scope.id),
         "",
     )
@@ -1568,8 +1581,12 @@ impl TenantHandler {
         }
         // The block: the highest one of the tenant's size that overlaps no tenant's and holds no address in use.
         let subject = format!("tenant {id}");
-        // A new tenant's block holds no address in use, and a live address is in no record: this one reads the state.
-        let rows = service_listing(read, None, true, &subject, "Nothing was created.")?;
+        // A new tenant's block holds no address in use, and a live address is in no record: the state of each running
+        // instance on the service network is read, and no other.
+        let rows = service_listing(read, None, &subject, "Nothing was created.")?;
+        let live = with_live_state(read, &rows, on_service_network);
+        let problem = state_problem(&live.unread);
+        let rows = live.rows;
         let leases = service_leases(read, &subject)?;
         let in_use = service_used(&rows, &leases, entries);
         let held = held_blocks(&self.cfg, entries);
@@ -1617,6 +1634,7 @@ impl TenantHandler {
             pool,
             caps,
             created: now,
+            snapshots: false,
         };
         changes.push(crate::desired_store::EntryChange::Put(service_entry(
             &entry_id,
@@ -1646,7 +1664,11 @@ impl TenantHandler {
         }
         let entries = lock(&self.kernel)?.entries().to_vec();
         let scope = scope_of(&self.cfg, &id, &entries)?;
-        Ok(status_json(&scope, &entries, Some(0)))
+        let mut status = status_json(&scope, &entries, Some(0));
+        if let Some(problem) = problem {
+            status["stateProblem"] = json!(problem);
+        }
+        Ok(status)
     }
 
     /// Removes a tenant in the one order Incus accepts: each instance is deleted and read back absent before its NIC

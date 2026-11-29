@@ -200,6 +200,7 @@ fn a_viewer_may_propose_and_nothing_changes() {
         token_id: "viewer".to_string(),
         scope: Scope::Viewer,
         tools: None,
+        limits: Default::default(),
     };
     let proposed = rig.handlers["action_propose"]
         .call(
@@ -282,6 +283,7 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
         match action {
             ActionKind::ServiceCreate => json!({
                 "name": "nats", "template": "nats", "bridge": "br0", "mac": "02:aa:bb:00:00:01",
+                "digest": format!("sha256:{}", "3".repeat(64)),
                 "tenant": "abcdefgh", "deploy": "d1", "start": false,
                 "settings": { "url": "https://git.example/example-org" },
                 "kernelAccess": { "port": 7461 },
@@ -292,12 +294,32 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 "image": format!("images:debian/13 running {TEST_PG_IMAGE}"),
                 "templateDigest": "ab".repeat(32),
                 "registry": "https://registry.example",
+                "rawLxc": ["lxc.no_new_privs=1", "lxc.mount.entry=/srv srv none bind 0 0"],
             }),
             ActionKind::ServiceRemove => json!({ "name": "nats", "tenant": "abcdefgh" }),
             ActionKind::ServiceUpdate => json!({
                 "name": "nats", "tenant": "abcdefgh", "timeoutSeconds": 120, "eraseData": true,
                 "digest": format!("sha256:{}", "2".repeat(64)),
             }),
+            ActionKind::ServiceReconfigure => json!({
+                "name": "nats", "tenant": "abcdefgh",
+                "changes": {
+                    "environment": [
+                        { "key": "OLD", "change": "removed" },
+                        { "key": "MODE", "change": "changed", "value": "two", "was": "one" },
+                        { "key": "TOKEN", "change": "added", "secrets": ["TOKEN"] },
+                        { "key": "DATABASE_URL", "change": "changed", "link": "pg" }
+                    ],
+                    "secrets": [{ "name": "TOKEN", "change": "declared" }],
+                    "ports": { "from": [4222], "to": [4222, 8222] },
+                    "rawLxc": { "from": [], "to": ["lxc.sched.core=0"] }
+                },
+            }),
+            ActionKind::ServiceRebind => json!({"name":"nats","binding":{
+                "from":{"instance":{"kind":"instance","project":"arcak-svc","name":"nats","uuid":"old"},"root_pool":"pool1","data_volume":null},
+                "to":{"instance":{"kind":"instance","project":"arcak-svc","name":"nats","uuid":"new"},"root_pool":"pool2","data_volume":null},
+                "recordDigest":"1".repeat(64),"evidenceDigest":"2".repeat(64)
+            }}),
             ActionKind::ServiceUnpublish
             | ActionKind::ServiceImport
             | ActionKind::ServiceRelease => json!({ "name": "nats" }),
@@ -305,12 +327,24 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 "instances": 4, "containers": 4, "virtualMachines": 1, "cpu": 8,
                 "memory": "16GiB", "disk": "100GiB" } }),
             ActionKind::TenantRemove => json!({ "id": "abcdefgh" }),
+            ActionKind::TenantImageImport => {
+                json!({ "tenant": "abcdefgh", "project": "arcak-t-abcdefgh",
+                "fingerprint": "c".repeat(64), "alias": "app", "tenantIncarnation": "3",
+                "properties": { "type": "app", "architecture": "x86_64" },
+                "destination": { "kind": "absent", "properties": null, "aliasTarget": null } })
+            }
             ActionKind::DeployRemove => json!({ "tenant": "abcdefgh", "deploy": "d1" }),
             ActionKind::ServicePublish => json!({ "name": "nats", "reach": "tailnet" }),
             ActionKind::ServiceConnect | ActionKind::ServiceDisconnect => {
                 json!({ "from": "api", "to": "nats", "tenant": "abcdefgh" })
             }
             ActionKind::PostgresCreate => json!({ "name": "orders" }),
+            ActionKind::ReachDisconnect => json!({"name":"node-ts"}),
+            ActionKind::ReachConnect => json!({
+                "kind": "tailscale", "name": "node-ts",
+                "image": format!("ghcr.io/tailscale/tailscale@sha256:{}", "a".repeat(64)),
+                "templateDigest": "ab".repeat(32),
+            }),
             ActionKind::GpuAttach | ActionKind::GpuDetach => json!({
                 "project": "arcak-gpu",
                 "instance": "alpha",
@@ -344,17 +378,33 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 "links": [{ "to": "nats", "port": 4222 }],
                 "destinations": [{ "address": "10.20.30.40", "port": 443 }],
                 "registry": "https://registry.example",
+                "internet": true,
                 "triggers": [{ "timer": { "everySeconds": 30 } }],
                 "limits": { "seconds": 60, "memory": "128MiB", "cpu": 1 },
             }),
             ActionKind::FunctionRemove => json!({ "name": "relay" }),
             ActionKind::HostNetworkRestore => json!({}),
+            ActionKind::RouteAdd => json!({
+                "hostname": "app.example.com", "instance": "web", "project": "default",
+                "port": 8080, "reach": "private",
+            }),
+            ActionKind::RouteRemove => json!({ "hostname": "app.example.com" }),
+            ActionKind::InstanceImport => json!({
+                "name": "web-1", "project": "people", "pool": "remote", "bridge": "br-lan",
+                "cpu": 2, "memoryMib": 8192, "userData": false, "start": true,
+                "source": include_str!("../../arca-vmimport/tests/fixtures/uefi-two-disks-sg.xml"),
+            }),
+            ActionKind::InstanceImportUndo => json!({ "project": "people", "name": "web-1" }),
             ActionKind::InstanceMove => json!({
                 "plan": "ab".repeat(32),
                 "instances": [{ "project": "shop", "name": "web" }],
                 "target": "node-b",
             }),
             ActionKind::InstanceMoveFinish => json!({ "move": "mv-0123456789ab" }),
+            ActionKind::GithubLink => json!({
+                "step": "begin", "origin": "https://page.example.com", "org": "acme",
+                "purpose": "runners", "labelSets": [["self-hosted", "linux"], ["gpu"]],
+            }),
         }
     }
 
@@ -369,7 +419,10 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 .prepare(
                     &json!({
                         "name": "orders", "template": "postgres-autopg", "image": TEST_PG_IMAGE,
-                        "templateDigest": "ab".repeat(32)
+                        "templateDigest": "ab".repeat(32),
+                        "kernelAccess": { "port": 7461 },
+                        "privatePort": { "address": "198.51.100.7", "port": 7422 },
+                        "destinations": [{ "address": "10.20.30.40", "port": 443 }]
                     }),
                     None,
                 )
@@ -378,6 +431,23 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             prepared
         };
         let details = action.details(&prepared);
+        if action == ActionKind::ReachConnect {
+            let labels: Vec<&str> = details.iter().map(|row| row.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                ["Name", "Connector", "Effect", "Image", "Template content"]
+            );
+            assert_eq!(details[0].value, "node-ts");
+            assert_eq!(details[1].value, "Tailscale");
+            assert!(
+                details[2]
+                    .value
+                    .contains("link it to this node's edge and start it")
+            );
+            assert_eq!(details[3].value, prepared["image"].as_str().unwrap());
+            assert!(details[4].value.contains(&"ab".repeat(32)));
+            continue;
+        }
         if matches!(action, ActionKind::GpuAttach | ActionKind::GpuDetach) {
             let labels: Vec<&str> = details.iter().map(|row| row.label.as_str()).collect();
             assert_eq!(labels, ["Project", "Instance", "GPU", "Effect"]);
@@ -394,6 +464,27 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             );
             continue;
         }
+        if action == ActionKind::ServiceRebind {
+            let shown = details
+                .iter()
+                .map(|row| row.value.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            for value in [
+                "nats",
+                "arcak-svc",
+                "old",
+                "new",
+                "pool1",
+                "pool2",
+                "unchanged",
+            ] {
+                assert!(shown.contains(value), "re-bind card lacks {value}: {shown}");
+            }
+            // Fingerprints bind config without displaying secret config values.
+            continue;
+        }
+
         if action.is_storage() {
             // Every value the owner approves is on the card in plain words; the kernel-read facts are bound in args.
             let shown: String = details
@@ -494,6 +585,10 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                     "secrets" => ("Secrets", "DATABASE_URL: each run is given these by name"),
                     "links" => ("Services on this node", "nats on tcp port 4222"),
                     "destinations" => ("Private network", "10.20.30.40 on tcp port 443"),
+                    "internet" => (
+                        "Internet",
+                        "Yes: it can open connections to any public address",
+                    ),
                     "triggers" => ("Runs", "every 30 seconds"),
                     "concurrency" => ("Runs", "one run at a time"),
                     "limits" => ("Limits", "at most 60 seconds, 128MiB of memory and 1 CPU"),
@@ -506,7 +601,6 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 assert!(row(label).contains(holds), "{label}: {}", row(label));
             }
             assert_eq!(row("Command argument 1"), "--once");
-            assert!(row("Internet").starts_with("No:"));
             continue;
         }
         if action == ActionKind::ServiceUpdate {
@@ -524,6 +618,18 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             );
             assert_eq!(shown[4], ("Tenant", "abcdefgh"));
             assert_eq!(shown.len(), 5);
+            let vm = action.details(&json!({
+                "name": "workspace", "settings": {"members":true},
+                "changes":{"settings":{"members":{"old":false,"new":true}}}
+            }));
+            assert!(
+                vm.iter()
+                    .any(|r| r.label == "Previous members" && r.value == "false")
+            );
+            assert!(
+                vm.iter()
+                    .any(|r| r.label == "New members" && r.value == "true")
+            );
             let schema = action.params_schema();
             assert!(
                 schema["properties"]
@@ -537,11 +643,98 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                         "timeoutSeconds",
                         "eraseData",
                         "noNewPrivileges",
+                        "withTemplate",
+                        "settings",
+                        "changes",
                         "tenant"
                     ]
                     .contains(&field.as_str())),
                 "the schema has a field the card does not show"
             );
+            // With its template, the card also shows every template change and the one interruption.
+            let mut with = prepared.clone();
+            with["withTemplate"] = json!(true);
+            with["changes"] = json!({
+                "environment": [{ "key": "MODE", "change": "added", "value": "two" }],
+                "entrypoint": { "to": "/bin/sh -ec 'cd \"$HOME\"'", "from": "" }
+            });
+            let rows = action.details(&with);
+            let shown: Vec<(&str, &str)> = rows
+                .iter()
+                .map(|row| (row.label.as_str(), row.value.as_str()))
+                .collect();
+            assert_eq!(shown.len(), 9, "{shown:?}");
+            let value = |label: &str| {
+                shown
+                    .iter()
+                    .find(|row| row.0 == label)
+                    .unwrap_or_else(|| panic!("the card lacks {label}: {shown:?}"))
+                    .1
+            };
+            assert!(value("Template changes").contains("its entrypoint"));
+            assert_eq!(value("Env MODE"), "added: two");
+            assert!(value("Entrypoint").contains("cd \"$HOME\""));
+            assert!(value("Effect").contains("starts it once"));
+            continue;
+        }
+        if action == ActionKind::InstanceImport {
+            // Every argument is on the card in words: the name, the project, the size given, the pool, the bridge,
+            // the user data left out, the start and its read-back, and what the source description says.
+            let shown: String = details
+                .iter()
+                .map(|row| format!("{}={};", row.label, row.value))
+                .collect();
+            for words in [
+                "Instance=web-1;",
+                "Project=people;",
+                "Size=2 CPUs, 8 GiB memory; the source has 4 CPUs and 24 GiB;",
+                "Incus pool remote",
+                "host bridge br-lan",
+                "not the source's user data (userData is false)",
+                "then starts it and reads it back",
+                "build & test (id 21)",
+                "arca-import-web-1",
+                "Power the source off",
+            ] {
+                assert!(shown.contains(words), "{words} is not on the card: {shown}");
+            }
+            continue;
+        }
+        if action == ActionKind::InstanceImportUndo {
+            let labels: Vec<&str> = details.iter().map(|row| row.label.as_str()).collect();
+            assert_eq!(labels, ["Instance", "Project", "Effect"]);
+            assert!(details[2].value.contains("import mark"));
+            continue;
+        }
+        if matches!(action, ActionKind::RouteAdd | ActionKind::RouteRemove) {
+            // Every argument is on the card, with the edge that serves it and the reach in words.
+            let shown: Vec<(&str, &str)> = details
+                .iter()
+                .map(|row| (row.label.as_str(), row.value.as_str()))
+                .collect();
+            assert_eq!(shown[0], ("Address", "https://app.example.com"));
+            if action == ActionKind::RouteAdd {
+                assert_eq!(shown[1], ("Instance", "web"));
+                assert_eq!(shown[2], ("Project", "default"));
+                assert_eq!(shown[3], ("Port", "8080"));
+                assert_eq!(shown[4].0, "Reach");
+                assert!(shown[4].1.contains("tailnet") && shown[4].1.contains("403"));
+                assert_eq!(shown[5].0, "Edge");
+                for field in action.params_schema()["properties"]
+                    .as_object()
+                    .expect("properties")
+                    .keys()
+                {
+                    assert!(
+                        ["hostname", "instance", "project", "port", "reach"]
+                            .contains(&field.as_str()),
+                        "route_add field {field} is not on the card"
+                    );
+                }
+            } else {
+                assert_eq!(shown[1].0, "Edge");
+                assert!(shown[2].1.contains("not touched"));
+            }
             continue;
         }
         if action == ActionKind::FunctionRemove {
@@ -549,6 +742,51 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             assert_eq!(labels, ["Function", "Effect"]);
             assert_eq!(details[0].value, "relay");
             assert!(details[1].value.contains("run log are kept"));
+            continue;
+        }
+        if action == ActionKind::TenantImageImport {
+            let labels: Vec<&str> = details.iter().map(|row| row.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                [
+                    "Fingerprint",
+                    "Project",
+                    "Tenant incarnation",
+                    "Alias",
+                    "Source properties",
+                    "Destination image",
+                    "Destination alias",
+                    "Effect",
+                    "Tenant"
+                ]
+            );
+            assert_eq!(details[0].value, "c".repeat(64));
+            assert_eq!(details[1].value, "arcak-t-abcdefgh");
+            assert_eq!(details[2].value, "3");
+            assert_eq!(details[3].value, "app");
+            assert_eq!(
+                serde_json::from_str::<Value>(&details[4].value).unwrap(),
+                prepared["properties"]
+            );
+            assert!(details[5].value.contains("does not have this image"));
+            assert!(details[6].value.contains("alias is absent"));
+            assert_eq!(details[8].value, "abcdefgh");
+            assert!(
+                action.params_schema()["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|field| [
+                        "tenant",
+                        "project",
+                        "fingerprint",
+                        "alias",
+                        "tenantIncarnation",
+                        "properties",
+                        "destination"
+                    ]
+                    .contains(&field.as_str()))
+            );
             continue;
         }
         if action == ActionKind::TenantCreate {
@@ -569,6 +807,43 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                     ("Disk", "100GiB"),
                 ]
             );
+            continue;
+        }
+        if action == ActionKind::ServiceReconfigure {
+            // Every change the approval binds has its row; a secret and a link's value by name only.
+            let shown: Vec<(&str, &str)> = details
+                .iter()
+                .map(|row| (row.label.as_str(), row.value.as_str()))
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    ("Name", "nats"),
+                    (
+                        "Changes",
+                        "environment values 1 added, 2 changed, 1 removed; 1 secret; its ports; its low-level container settings"
+                    ),
+                    ("Env OLD", "removed"),
+                    ("Env MODE", "changed: two (was: one)"),
+                    (
+                        "Env TOKEN",
+                        "added: holds the secret TOKEN (value not shown)"
+                    ),
+                    (
+                        "Env DATABASE_URL",
+                        "changed: from the link to pg (value not shown)"
+                    ),
+                    ("Secret TOKEN", "added: secret, value set separately"),
+                    ("Ports", "4222, 8222 (was: 4222)"),
+                    (
+                        "Low-level container settings (raw.lxc)",
+                        "lxc.sched.core=0 (was: none)"
+                    ),
+                    ("Effect", shown[9].1),
+                    ("Tenant", "abcdefgh"),
+                ]
+            );
+            assert!(shown[9].1.contains("restarts it once"));
             continue;
         }
         // With no plan read from the move journal, a move's card names the plan, the target and each instance.
@@ -622,6 +897,25 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             assert_eq!(shown.len(), 4);
             continue;
         }
+        // A GitHub connection's card names the organisation, the kind of App, the label sets and the page GitHub returns
+        // to; the steps that ride the approval (GitHub's code, the install) are never proposed, so never shown.
+        if action == ActionKind::GithubLink {
+            let shown: Vec<(&str, &str)> = details
+                .iter()
+                .map(|row| (row.label.as_str(), row.value.as_str()))
+                .collect();
+            assert_eq!(shown[0], ("Organisation", "acme"));
+            assert_eq!(shown[1].0, "Kind");
+            assert_eq!(shown[2], ("Labels", "self-hosted, linux | gpu"));
+            assert_eq!(shown[3], ("Page", "https://page.example.com"));
+            assert_eq!(shown[4].0, "Effect");
+            assert_eq!(shown.len(), 5);
+            assert_eq!(
+                action.summary(&prepared),
+                "Connect the GitHub organisation acme's Actions runners to this node with Arca's App"
+            );
+            continue;
+        }
         // With nothing read from the node, a tenant's removal says what it holds is read when the removal runs.
         if action == ActionKind::TenantRemove {
             let labels: Vec<&str> = details.iter().map(|row| row.label.as_str()).collect();
@@ -665,11 +959,19 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 (_, "bridge") => "Host bridge",
                 (_, "mac") => "MAC address",
                 (ActionKind::ServiceCreate, "start") => "Start",
-                (ActionKind::ServiceCreate, "kernelAccess") => "Kernel access",
-                (ActionKind::ServiceCreate, "privatePort") => "Private port",
-                (ActionKind::ServiceCreate, "destinations") => "Private network",
+                (ActionKind::ServiceCreate | ActionKind::PostgresCreate, "kernelAccess") => {
+                    "Kernel access"
+                }
+                (ActionKind::ServiceCreate | ActionKind::PostgresCreate, "privatePort") => {
+                    "Private port"
+                }
+                (ActionKind::ServiceCreate | ActionKind::PostgresCreate, "destinations") => {
+                    "Private network"
+                }
                 (_, "templateDigest") => "Template content",
                 (ActionKind::ServiceCreate, "registry") => "Registry",
+                (ActionKind::ServiceCreate, "digest") => "Digest",
+                (ActionKind::ServiceCreate, "rawLxc") => arca::action_proposal::RAW_LXC_LABEL,
                 _ => panic!("{action:?} field {field} has no owner label"),
             };
             let row = details
@@ -688,6 +990,26 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                     row.value
                 );
                 seen += 1;
+                continue;
+            }
+            // The container's raw.lxc is shown whole, and a line that may loosen its isolation says so in words.
+            if field == "rawLxc" {
+                assert_eq!(
+                    row.value,
+                    "lxc.no_new_privs=1, lxc.mount.entry=/srv srv none bind 0 0"
+                );
+                let isolation: Vec<&str> = details
+                    .iter()
+                    .filter(|row| row.label == "Isolation")
+                    .map(|row| row.value.as_str())
+                    .collect();
+                assert_eq!(
+                    isolation,
+                    [
+                        "This line may loosen the container's isolation: lxc.mount.entry=/srv srv none bind 0 0"
+                    ]
+                );
+                seen += 1 + isolation.len();
                 continue;
             }
             // The fields that are not strings are shown in words.
@@ -764,6 +1086,117 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
         traversal.is_err(),
         "the template field is constrained to the catalog's name grammar"
     );
+}
+
+#[test]
+fn every_argument_of_a_configured_image_database_is_in_details() {
+    let key = SkKey::from_seed(1);
+    let rig = Rig::new("proposal-configured-fields", &key);
+    let fields = [
+        (
+            "destinations",
+            "Private network",
+            json!([{ "address": "198.51.100.8", "port": 5432 }]),
+            "Asked for: 198.51.100.8 port 5432. Not used: this node makes its database from its configured image.",
+        ),
+        (
+            "kernelAccess",
+            "Kernel access",
+            json!({ "port": 7461 }),
+            "Asked for: port 7461. Not used: this node makes its database from its configured image.",
+        ),
+        (
+            "privatePort",
+            "Private port",
+            json!({ "address": "198.51.100.7", "port": 7422 }),
+            "Asked for: 198.51.100.7 port 7422. Not used: this node makes its database from its configured image.",
+        ),
+    ];
+    for mask in 0..8 {
+        let mut args = json!({ "name": "orders" });
+        let mut expected = json!([
+            { "label": "Database", "value": "orders" },
+            { "label": "Image", "value": TEST_PG_IMAGE }
+        ]);
+        for (index, (field, label, value, words)) in fields.iter().enumerate() {
+            if mask & (1 << index) != 0 {
+                args[field] = value.clone();
+                expected.as_array_mut().unwrap().push(json!({
+                    "label": label,
+                    "value": words
+                }));
+            }
+        }
+        let proposed = rig
+            .propose("postgres_create", args.clone())
+            .expect("proposal");
+        args["image"] = json!(TEST_PG_IMAGE);
+        assert_eq!(proposed["args"], args);
+        assert_eq!(proposed["details"], expected, "combination {mask}");
+        assert_eq!(
+            proposed["summary"],
+            "Create a Postgres database called orders"
+        );
+    }
+}
+
+#[test]
+fn configured_image_database_details_show_plain_requests_or_a_fallback() {
+    let action = ActionKind::PostgresCreate;
+    let args = json!({
+        "name": "orders", "image": TEST_PG_IMAGE,
+        "destinations": [
+            { "address": "198.51.100.8", "port": 5432 },
+            { "address": "198.51.100.9", "port": 5433 }
+        ]
+    });
+    let details = action.details(&args);
+    assert_eq!(details[2].label, "Private network");
+    assert_eq!(
+        details[2].value,
+        "Asked for: 198.51.100.8 port 5432, 198.51.100.9 port 5433. Not used: this node makes its database from its configured image."
+    );
+    let details = action.details(&json!({
+        "name": "orders", "image": TEST_PG_IMAGE, "privatePort": { "port": 7422 }
+    }));
+    assert_eq!(details[2].label, "Private port");
+    assert_eq!(
+        details[2].value,
+        "Asked for: port 7422. Not used: this node makes its database from its configured image."
+    );
+    for (field, label) in [
+        ("destinations", "Private network"),
+        ("kernelAccess", "Kernel access"),
+        ("privatePort", "Private port"),
+    ] {
+        for value in [
+            Value::Null,
+            json!("synthetic-unreadable"),
+            json!(42),
+            json!([]),
+            json!({}),
+            json!({ "port": "synthetic-unreadable" }),
+            json!({ "address": "198.51.100.8" }),
+            json!({ "address": "synthetic-unreadable", "port": 7461 }),
+            json!({ "address": "198.51.100.8", "port": 0 }),
+            json!({ "address": "198.51.100.8", "port": 65536 }),
+            json!([{ "address": "198.51.100.8", "port": 5432 }, {}]),
+        ] {
+            // An unreadable address still leaves the kernel's port readable.
+            if field == "kernelAccess" && value["port"].as_u64() == Some(7461) {
+                continue;
+            }
+            let mut args = json!({ "name": "orders", "image": TEST_PG_IMAGE });
+            args[field] = value;
+            let details = action.details(&args);
+            assert_eq!(details.len(), 3);
+            assert_eq!(details[2].label, label);
+            assert_eq!(
+                details[2].value,
+                "Asked for: a value this card cannot show. Not used: this node makes its database from its configured image."
+            );
+        }
+    }
 }
 
 #[test]
@@ -987,6 +1420,7 @@ fn a_proposal_says_where_to_approve_it_when_it_expires_and_how_to_enrol_a_passke
         token_id: "viewer".to_string(),
         scope: Scope::Viewer,
         tools: None,
+        limits: Default::default(),
     };
     // A removal: a create on a node with a config reads its template from the node's state, which this one has none of.
     let remove = |name: &str| json!({ "action": "service_remove", "args": { "name": name } });
@@ -1029,6 +1463,7 @@ fn a_proposal_on_a_node_that_trusts_another_page_hosts_keys_says_it_is_approved_
         token_id: "viewer".to_string(),
         scope: Scope::Viewer,
         tools: None,
+        limits: Default::default(),
     };
     let remove = |name: &str| json!({ "action": "service_remove", "args": { "name": name } });
     let linked = |origin: Option<&str>| {
@@ -1082,6 +1517,7 @@ fn a_proposal_on_a_public_page_with_no_passkey_says_to_enrol_one_without_an_ssh_
         token_id: "viewer".to_string(),
         scope: Scope::Viewer,
         tools: None,
+        limits: Default::default(),
     };
     let answer = served_propose(&rig, node_with_page(Some("https://arca.example.org")))
         .call(
@@ -2097,7 +2533,7 @@ fn arguments_the_action_does_not_take_are_an_is_error_result_in_words_with_the_n
         .iter()
         .map(|action| action.as_str().expect("a name"))
         .collect();
-    assert_eq!(all.len(), 26);
+    assert_eq!(all.len(), 36);
     assert_eq!(
         failure(json!({ "action": "postgres_creat", "args": { "name": "orders" } })),
         format!(
@@ -2167,5 +2603,22 @@ fn a_field_the_kernel_fills_in_passes_the_door_with_any_value() {
     passes(
         "snapshot_delete",
         json!({ "name": "shop--web--20261030T1200", "pool": "usb1", "kind": "container" }),
+    );
+}
+
+#[test]
+fn reach_disconnect_erases_and_sign_in_is_not_proposable() {
+    assert!(ActionKind::ReachDisconnect.erases(&json!({"name":"node-ts"})));
+    assert!(ActionKind::from_name("reach_sign_in").is_none());
+    let key = SkKey::from_seed(1);
+    let rig = Rig::new("reach-sign-in-not-card", &key);
+    assert!(
+        rig.propose("reach_sign_in", json!({"name":"node-ts"}))
+            .is_err()
+    );
+    assert!(
+        ActionKind::ReachDisconnect
+            .undo_words()
+            .contains("Tailscale's admin page")
     );
 }

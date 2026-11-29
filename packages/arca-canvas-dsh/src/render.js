@@ -1,4 +1,5 @@
 import { approvalUrl } from './approval.js';
+import { buildFleet } from './fleet.js';
 import { OPEN_INTELLIGENCE_TAG } from './open-intelligence.js';
 import {
   buildDashboard, formatCelsius, formatGb, formatMhz, formatWatts, humanize, parseProjectHash,
@@ -28,9 +29,10 @@ function normalizePci(value) {
   return match ? `${match[1] ?? '0000'}:${match[2]}` : '';
 }
 const APPROVAL_TIMEOUT_MS = 30_000;
-// A stop or a restart is graceful: the kernel gives the instance 60 seconds and one call takes at most 150,
-// so these cards wait as long as the approval page waits for a linked kernel before they offer a retry.
-const INSTANCE_APPROVAL_TIMEOUT_MS = 180_000;
+// A stop or a restart is graceful: the kernel gives the instance 60 seconds and one call takes at most 280
+// (a failed restart's separate start included), so these cards wait as long as the approval page waits for a
+// linked kernel before they offer a retry.
+const INSTANCE_APPROVAL_TIMEOUT_MS = 310_000;
 const NO_SUCH_PLAN = 'This proposal is no longer waiting. It may have been approved or declined elsewhere. Check Steps.';
 const MISSING_PROPOSAL = 'The proposal is not waiting any more.';
 // An approval refusal names the approval itself, so it gets a plain sentence. A handler refusal after
@@ -387,6 +389,68 @@ function gpuFailureLine(doc, reason) {
   head.append(el(doc, 'span', 'arca-gpu-label', 'GPU'));
   row.append(head, el(doc, 'span', 'arca-gpu-reason', reason));
   return row;
+}
+
+const FLEET_HASH = '#fleet';
+const FLEET_COLUMNS = ['Node', 'OS version', 'Channel', 'Automatic updates', 'Last successful check', 'Last update', 'Last error'];
+
+function fleetTime(at) {
+  if (!Number.isFinite(at)) return '';
+  try {
+    return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(at));
+  } catch { return ''; }
+}
+
+// The Fleet updates table: one row per host and, under it, the row's one warning. Read only: nothing here changes a node.
+function fleetTable(doc, fleet) {
+  const card = el(doc, 'div', 'arca-fleet-card');
+  const table = el(doc, 'table', 'arca-fleet-table');
+  const head = el(doc, 'thead');
+  const headRow = el(doc, 'tr');
+  for (const name of FLEET_COLUMNS) {
+    const cell = el(doc, 'th', 'arca-cap', name);
+    cell.scope = 'col';
+    headRow.append(cell);
+  }
+  head.append(headRow);
+  const body = el(doc, 'tbody');
+  for (const row of fleet.rows) {
+    const line = el(doc, 'tr', 'arca-fleet-row');
+    line.dataset.node = row.name;
+    line.dataset.read = row.read;
+    line.dataset.warning = row.warning?.kind ?? '';
+    const name = el(doc, 'th', 'arca-fleet-node', row.name);
+    name.scope = 'row';
+    const lastCheck = el(doc, 'td', 'arca-fleet-check', row.lastCheck);
+    if (row.lastCheckStale) lastCheck.dataset.stale = 'true';
+    line.append(
+      name,
+      el(doc, 'td', 'arca-fleet-version mono', row.version),
+      el(doc, 'td', 'arca-fleet-channel', row.channel),
+      el(doc, 'td', 'arca-fleet-automatic', row.automatic),
+      lastCheck,
+      el(doc, 'td', 'arca-fleet-update', row.lastUpdate),
+      el(doc, 'td', 'arca-fleet-error', row.lastError),
+    );
+    body.append(line);
+    if (row.warning) {
+      const note = el(doc, 'tr', 'arca-fleet-note');
+      note.dataset.tone = row.warning.tone;
+      note.dataset.kind = row.warning.kind;
+      const cell = el(doc, 'td');
+      cell.colSpan = FLEET_COLUMNS.length;
+      if (row.warning.detail) cell.title = row.warning.detail;
+      const text = el(doc, 'span', 'arca-fleet-warning');
+      text.append(dot(doc, row.warning.tone), el(doc, 'span', '', row.warning.text));
+      cell.append(text);
+      if (row.warning.detail) cell.append(el(doc, 'span', 'arca-fleet-detail mono', row.warning.detail));
+      note.append(cell);
+      body.append(note);
+    }
+  }
+  table.append(head, body);
+  card.append(table);
+  return card;
 }
 
 function machineCard(doc, machine) {
@@ -765,6 +829,12 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
   chevron.setAttribute('aria-hidden', 'true');
   pickerWrap.append(chevron);
   brand.append(pickerWrap);
+  // The Fleet view: every machine's OS version and last update in one place. A plain link, so the browser keeps the
+  // history and Back returns to the project shown before.
+  const fleetLink = el(doc, 'a', 'arca-fleet-link', 'Fleet');
+  fleetLink.href = FLEET_HASH;
+  fleetLink.title = 'Every machine\'s OS version and last update';
+  brand.append(fleetLink);
 
   const modes = el(doc, 'div', 'arca-modes');
   modes.setAttribute('role', 'group');
@@ -806,7 +876,9 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
   const scroller = el(doc, 'div', 'arca-scroller');
   const worldHost = el(doc, 'div', 'arca-world-host');
   scroller.append(worldHost);
-  stage.append(canvasHead, scroller);
+  const fleetHost = el(doc, 'div', 'arca-fleet');
+  fleetHost.hidden = true;
+  stage.append(canvasHead, scroller, fleetHost);
   left.append(machines, stage);
 
   const panel = el(doc, 'aside', 'arca-panel');
@@ -909,8 +981,8 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
   root.replaceChildren(shell);
 
   const state = {
-    envelope: {}, dashboard: null, project: null, tab: 'chat', plans: 0, approvalUrl: '', detailHost: '',
-    signatures: { machines: '', canvas: '', panel: '', picker: '' },
+    envelope: {}, dashboard: null, project: null, view: 'project', tab: 'chat', plans: 0, approvalUrl: '', detailHost: '',
+    signatures: { machines: '', canvas: '', panel: '', picker: '', fleet: '' },
   };
   const chat = {
     messages: [], streaming: false, error: '', loaded: false, controller: null, sessionId: null,
@@ -953,6 +1025,11 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
   chatTab.addEventListener('click', () => setTab('chat'));
   stepsTab.addEventListener('click', () => setTab('steps'));
 
+  const fleetOption = doc.createElement('option');
+  fleetOption.value = '';
+  fleetOption.textContent = 'Fleet';
+  fleetOption.disabled = true;
+  fleetOption.hidden = true;
   const updatePicker = () => {
     const projects = state.dashboard?.projects ?? [];
     const signature = projects.map((project) => `${project.name}\u0000${project.kind}`).join('\u0001');
@@ -974,7 +1051,15 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
       }
       picker.replaceChildren(fragment);
     }
-    picker.value = state.project?.name ?? '';
+    // In the Fleet view the picker shows "Fleet", not a project, so choosing any project (the one shown before
+    // included) is a change that leaves the view. The placeholder is hidden from the list and cannot be chosen.
+    if (state.view === 'fleet') {
+      if (fleetOption.parentNode !== picker) picker.prepend(fleetOption);
+      picker.value = '';
+    } else {
+      fleetOption.remove();
+      picker.value = state.project?.name ?? '';
+    }
   };
 
   const updateSummary = () => {
@@ -1150,7 +1235,36 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
     if (state.detailHost && !detailBackdrop.hidden) renderMachineDetail();
   };
 
+  const updateFleet = () => {
+    const fleet = buildFleet(state.envelope.hosts ?? [], { now: Date.now() });
+    canvasTitle.textContent = 'Fleet updates';
+    const chips = [];
+    const at = fleetTime(fleet.asOf);
+    if (at) chips.push(`as of ${at}`);
+    chips.push(fleet.count);
+    canvasChips.replaceChildren(...chips.map((value) => el(doc, 'span', 'arca-chip', value)));
+    const signature = JSON.stringify(fleet);
+    if (signature === state.signatures.fleet) return;
+    state.signatures.fleet = signature;
+    const scrollTop = fleetHost.scrollTop;
+    fleetHost.replaceChildren(fleetTable(doc, fleet));
+    fleetHost.scrollTop = scrollTop;
+  };
+
   const updateCanvas = () => {
+    const fleet = state.view === 'fleet';
+    stage.dataset.view = state.view;
+    scroller.hidden = fleet;
+    fleetHost.hidden = !fleet;
+    if (fleet) fleetLink.setAttribute('aria-current', 'page');
+    else fleetLink.removeAttribute('aria-current');
+    if (fleet) {
+      // The project canvas is rebuilt in full when the view returns to it.
+      state.signatures.canvas = '';
+      updateFleet();
+      return;
+    }
+    state.signatures.fleet = '';
     const project = state.project;
     if (!project) {
       canvasTitle.textContent = 'No projects';
@@ -1349,7 +1463,13 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
       credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' },
     });
     if (!response.ok) throw new Error(`The approval list answered ${response.status}.`);
-    return parseApprovalPlans(await response.json());
+    const parsed = parseApprovalPlans(await response.json());
+    // Each card's challenge is computed now, so a tap goes straight to the passkey: Safari carries the tap into the
+    // passkey prompt only when nothing is awaited before it.
+    await Promise.all([...parsed.plans.values()].map(async (plan) => {
+      try { plan.challenge = await approvalChallenge(plan.statement); } catch { /* computed at the tap instead */ }
+    }));
+    return parsed;
   }
 
   async function refreshApprovals() {
@@ -1368,6 +1488,10 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
       approvals.fetchStartedAt = Date.now();
       try {
         const next = await readApprovalPlans();
+        // The trusted passkeys are read with the list, and not at the tap: again whenever their count changed, and until
+        // there is one.
+        if (next.passkeysTrusted !== approvals.passkeysTrusted) approvals.credentialIds = null;
+        if (!approvals.credentialIds && next.passkeysTrusted > 0) loadCredentialIds().catch(() => {});
         const now = Date.now();
         for (const [id, plan] of next.plans) {
           const card = approvals.cards.get(id);
@@ -1567,6 +1691,7 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
     return article;
   }
 
+  // The passkeys the approval page trusts. A list with none is not kept: the next list or tap reads it again.
   async function loadCredentialIds() {
     if (approvals.credentialIds) return approvals.credentialIds;
     const response = await fetch('/approve', {
@@ -1578,28 +1703,35 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
     let ids = [];
     try { ids = JSON.parse(parsed.body?.dataset?.credentialIds || '[]'); } catch { ids = []; }
     if (!Array.isArray(ids)) ids = [];
-    approvals.credentialIds = ids
+    const trusted = ids
       .filter((value) => typeof value === 'string' && value)
       .map((value) => ({ type: 'public-key', id: fromB64url(value) }));
-    return approvals.credentialIds;
+    approvals.credentialIds = trusted.length ? trusted : null;
+    return trusted;
   }
 
-  async function passkeyProof(statement) {
+  // The challenge the passkey signs for `statement`.
+  async function approvalChallenge(statement) {
+    return new Uint8Array(await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(`${APPROVAL_DOMAIN}\n${APPROVAL_NAMESPACE}\n${statement}`),
+    ));
+  }
+
+  // The passkey's proof over `statement`. With the passkeys read at startup and the card's `challenge` computed when the
+  // list loaded, nothing is awaited before credentials.get.
+  async function passkeyProof(statement, challenge) {
     if (!navigator.credentials || typeof navigator.credentials.get !== 'function') {
       throw new Error('This browser cannot use passkeys.');
     }
     if (typeof crypto?.subtle?.digest !== 'function') {
       throw new Error("Passkeys can't be used at this page's address.");
     }
-    const allowCredentials = await loadCredentialIds();
+    const allowCredentials = approvals.credentialIds || await loadCredentialIds();
     if (!allowCredentials.length) throw new Error('No passkey is set up for this Arca.');
-    const challenge = new Uint8Array(await crypto.subtle.digest(
-      'SHA-256',
-      new TextEncoder().encode(`${APPROVAL_DOMAIN}\n${APPROVAL_NAMESPACE}\n${statement}`),
-    ));
     const credential = await navigator.credentials.get({
       publicKey: {
-        challenge,
+        challenge: challenge || await approvalChallenge(statement),
         rpId: location.hostname,
         userVerification: 'required',
         timeout: 60000,
@@ -1640,7 +1772,7 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
     card.note = '';
     updatePanel();
     try {
-      const proof = await passkeyProof(plan.statement);
+      const proof = await passkeyProof(plan.statement, plan.challenge);
       const statementBytes = new TextEncoder().encode(plan.statement);
       const proofBytes = new TextEncoder().encode(JSON.stringify(proof));
       const approval = `${b64(statementBytes)}.${b64(proofBytes)}`;
@@ -2016,6 +2148,7 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
 
   const selectProject = (project, { updateHash = true } = {}) => {
     state.project = project;
+    state.view = 'project';
     if (updateHash) {
       const hash = projectHash(project);
       if (location.hash !== hash) location.hash = hash;
@@ -2034,6 +2167,12 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
 
   const onHash = () => {
     if (!state.dashboard) return;
+    if (location.hash === FLEET_HASH) {
+      state.view = 'fleet';
+      updatePicker();
+      updateCanvas();
+      return;
+    }
     const name = parseProjectHash(location.hash);
     const project = name ? selectDashboardProject(name) : null;
     if (project) selectProject(project, { updateHash: false });
@@ -2041,6 +2180,7 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
       const fallback = state.dashboard.defaultProject ?? state.dashboard.projects[0];
       if (fallback) {
         state.project = fallback;
+        state.view = 'project';
         history.replaceState(null, '', projectHash(fallback));
         updatePicker();
         updateCanvas();
@@ -2062,7 +2202,9 @@ export function createCanvas(root, { base = '/arca-canvas' } = {}) {
     const shown = hashedName && !hashed ? null : previous;
     const project = hashed ?? shown ?? state.dashboard.defaultProject ?? state.dashboard.projects[0] ?? null;
     state.project = project;
-    if (project) {
+    // #fleet keeps the Fleet view across snapshots; the project behind it is still chosen, for Back and the picker.
+    state.view = location.hash === FLEET_HASH ? 'fleet' : 'project';
+    if (project && state.view === 'project') {
       const hash = projectHash(project);
       if (location.hash !== hash) history.replaceState(null, '', hash);
     }

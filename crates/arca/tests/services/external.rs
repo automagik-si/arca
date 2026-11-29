@@ -234,6 +234,7 @@ fn an_add_is_held_to_the_service_name_rule_the_kind_the_address_and_a_doctor_tok
         token_id: "viewer".into(),
         scope: Scope::Viewer,
         tools: None,
+        limits: Default::default(),
     };
     for (verb, args) in [
         (
@@ -348,14 +349,14 @@ fn through_the_door_the_schemas_hold_the_arguments_and_the_rows_and_the_answers_
 }
 
 /// The MCP door over the rig's handlers, with the real verb table, and one doctor's token.
-struct Door {
+pub(crate) struct Door {
     socket: PathBuf,
     doctor: String,
     _runtime: tokio::runtime::Runtime,
 }
 
 impl Door {
-    fn over(rig: &Rig) -> Door {
+    pub(crate) fn over(rig: &Rig) -> Door {
         use arca_mcp::{Server, TokenStore, mint, serve_unix};
         let tokens = rig.dir.join("door-tokens");
         fs::create_dir(&tokens).expect("the token directory");
@@ -391,7 +392,19 @@ impl Door {
     }
 
     /// A `tools/call` through the door: `"ok"`, or what the door said instead.
-    fn call(&self, name: &str, arguments: Value) -> String {
+    pub(crate) fn call(&self, name: &str, arguments: Value) -> String {
+        let reply = self.reply(name, arguments);
+        if reply["result"]["isError"] == json!(false) {
+            return "ok".to_string();
+        }
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| reply["error"]["message"].to_string())
+    }
+
+    /// The real MCP reply, for tests that inspect a verb's structured result.
+    pub(crate) fn reply(&self, name: &str, arguments: Value) -> Value {
         use std::io::{Read as _, Write as _};
         let body = serde_json::to_vec(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -416,14 +429,7 @@ impl Door {
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
             .expect("a response head");
-        let reply: Value = serde_json::from_slice(&raw[split + 4..]).expect("a JSON reply");
-        if reply["result"]["isError"] == json!(false) {
-            return "ok".to_string();
-        }
-        reply["result"]["content"][0]["text"]
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| reply["error"]["message"].to_string())
+        serde_json::from_slice(&raw[split + 4..]).expect("a JSON reply")
     }
 }
 
@@ -441,6 +447,7 @@ fn a_node_started_again_reads_the_record_back_through_its_own_handlers() {
         token_id: "doctor".into(),
         scope: Scope::Doctor,
         tools: None,
+        limits: Default::default(),
     };
     let listed = again["service_list"]
         .call(json!({}), &caller)

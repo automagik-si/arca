@@ -24,7 +24,9 @@ pub enum ArcaAction {
     ServiceCreate,
     ServiceRemove,
     ServiceUpdate,
+    ServiceReconfigure,
     ServiceImport,
+    ServiceRebind,
     ServiceRelease,
     ServicePublish,
     ServiceUnpublish,
@@ -45,12 +47,25 @@ pub enum ArcaAction {
     Enroll,
     TenantCreate,
     TenantRemove,
+    TenantImageImport,
     DeployRemove,
     FunctionCreate,
     FunctionRemove,
     HostNetworkRestore,
     InstanceMove,
     InstanceMoveFinish,
+    /// The owner lets an MCP client act on this node with the scope it asked for (OAuth, `crate::mcp_oauth` in `arca`).
+    /// The target is the client's id; the approval changes nothing in the kernel and is spent at the consent page.
+    McpAuthorize,
+    ReachConnect,
+    ReachDisconnect,
+    ReachSignIn,
+    RouteAdd,
+    RouteRemove,
+    InstanceImport,
+    InstanceImportUndo,
+    /// Begins a GitHub App connection on this node, or disconnects one (`github_link`), from its approval host's page.
+    GithubLink,
 }
 
 impl ArcaAction {
@@ -66,7 +81,9 @@ impl ArcaAction {
             Self::ServiceCreate => "service_create",
             Self::ServiceRemove => "service_remove",
             Self::ServiceUpdate => "service_update",
+            Self::ServiceReconfigure => "service_reconfigure",
             Self::ServiceImport => "service_import",
+            Self::ServiceRebind => "service_rebind",
             Self::ServiceRelease => "service_release",
             Self::ServicePublish => "service_publish",
             Self::ServiceUnpublish => "service_unpublish",
@@ -85,12 +102,22 @@ impl ArcaAction {
             Self::Enroll => "enroll",
             Self::TenantCreate => "tenant_create",
             Self::TenantRemove => "tenant_remove",
+            Self::TenantImageImport => "tenant_image_import",
             Self::DeployRemove => "deploy_remove",
             Self::FunctionCreate => "function_create",
             Self::FunctionRemove => "function_remove",
             Self::HostNetworkRestore => "host_network_restore",
             Self::InstanceMove => "instance_move",
             Self::InstanceMoveFinish => "instance_move_finish",
+            Self::McpAuthorize => "mcp_authorize",
+            Self::ReachConnect => "reach_connect",
+            Self::ReachDisconnect => "reach_disconnect",
+            Self::ReachSignIn => "reach_sign_in",
+            Self::RouteAdd => "route_add",
+            Self::RouteRemove => "route_remove",
+            Self::InstanceImport => "instance_import",
+            Self::InstanceImportUndo => "instance_import_undo",
+            Self::GithubLink => "github_link",
         }
     }
 
@@ -106,7 +133,9 @@ impl ArcaAction {
             "service_create" => Some(Self::ServiceCreate),
             "service_remove" => Some(Self::ServiceRemove),
             "service_update" => Some(Self::ServiceUpdate),
+            "service_reconfigure" => Some(Self::ServiceReconfigure),
             "service_import" => Some(Self::ServiceImport),
+            "service_rebind" => Some(Self::ServiceRebind),
             "service_release" => Some(Self::ServiceRelease),
             "service_publish" => Some(Self::ServicePublish),
             "service_unpublish" => Some(Self::ServiceUnpublish),
@@ -125,12 +154,22 @@ impl ArcaAction {
             "enroll" => Some(Self::Enroll),
             "tenant_create" => Some(Self::TenantCreate),
             "tenant_remove" => Some(Self::TenantRemove),
+            "tenant_image_import" => Some(Self::TenantImageImport),
             "deploy_remove" => Some(Self::DeployRemove),
             "function_create" => Some(Self::FunctionCreate),
             "function_remove" => Some(Self::FunctionRemove),
             "host_network_restore" => Some(Self::HostNetworkRestore),
             "instance_move" => Some(Self::InstanceMove),
             "instance_move_finish" => Some(Self::InstanceMoveFinish),
+            "mcp_authorize" => Some(Self::McpAuthorize),
+            "reach_connect" => Some(Self::ReachConnect),
+            "reach_disconnect" => Some(Self::ReachDisconnect),
+            "reach_sign_in" => Some(Self::ReachSignIn),
+            "route_add" => Some(Self::RouteAdd),
+            "route_remove" => Some(Self::RouteRemove),
+            "instance_import" => Some(Self::InstanceImport),
+            "instance_import_undo" => Some(Self::InstanceImportUndo),
+            "github_link" => Some(Self::GithubLink),
             _ => None,
         }
     }
@@ -313,7 +352,7 @@ pub fn parse_statement(bytes: &[u8]) -> Result<OwnerApproval, ApprovalRefusal> {
     let action = ArcaAction::from_statement(field("action")).ok_or_else(|| {
         bad(
             "action",
-            "delete, publish, spend, passkey_add, passkey_remove, service_create, service_remove, service_import, service_release, service_publish, service_unpublish, service_connect, service_disconnect, postgres_create, postgres_delete, gpu_attach, gpu_detach, storage_add, snapshot_create, snapshot_delete, instance_start, instance_stop, instance_restart or enroll",
+            "delete, publish, spend, passkey_add, passkey_remove, service_create, service_remove, service_import, service_rebind, service_release, service_publish, service_unpublish, service_connect, service_disconnect, postgres_create, postgres_delete, gpu_attach, gpu_detach, storage_add, snapshot_create, snapshot_delete, instance_start, instance_stop, instance_restart or enroll",
         )
     })?;
     let target = field("target");

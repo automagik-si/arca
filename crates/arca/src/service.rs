@@ -63,13 +63,60 @@ pub struct Published {
     pub reach: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limits {
     #[serde(default)]
     pub cpu: Option<String>,
     #[serde(default)]
     pub memory: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_memory_hotplug"
+    )]
+    pub memory_hotplug: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_write: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<String>,
+}
+
+// An omitted field keeps older records unchanged; a present value must be a boolean, including in templates.
+fn deserialize_memory_hotplug<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
+}
+
+impl Limits {
+    pub fn has_io_limits(&self) -> bool {
+        self.disk_read.is_some()
+            || self.disk_write.is_some()
+            || self.ingress.is_some()
+            || self.egress.is_some()
+    }
+
+    fn invalid_io_limit(&self) -> Option<&'static str> {
+        for (key, value) in [
+            ("diskRead", &self.disk_read),
+            ("diskWrite", &self.disk_write),
+        ] {
+            if value.as_deref().is_some_and(|value| !disk_limit_ok(value)) {
+                return Some(key);
+            }
+        }
+        for (key, value) in [("ingress", &self.ingress), ("egress", &self.egress)] {
+            if value.as_deref().is_some_and(|value| !rate_ok(value, true)) {
+                return Some(key);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -126,7 +173,7 @@ impl PrivateListen {
 pub const PRIVATE_DEVICE: &str = "private";
 
 /// A virtual-machine template's `update`: the key of its `settings` that holds the version its service runs, an image
-/// by digest. It is how `service_status` knows the version a machine was created with from the one the installed
+/// by digest. It is how `service_status` knows the version a machine records from the one the installed
 /// template names now. A container template needs none: its version is its `digest`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -220,29 +267,32 @@ pub struct Vm {
     /// template's, with the values its create replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor_data: Option<String>,
-    /// The settings its create replaced, by key, when it replaced any. The machine got them merged into the
-    /// template's ([`Vm::guest_settings`]); they are kept apart here so the record says what was asked for.
+    /// Overrides approved at creation or later. Vendor data stays the original first-boot seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<Map<String, Value>>,
 }
 
 impl Vm {
-    /// The settings object the machine was created with, exactly as its guest reads it at
-    /// [`GUEST_SETTINGS_PATH`]: read back from the cloud-init data the create carried, so a template edited since
-    /// changes nothing here. `None` for a machine without settings.
+    /// Current settings start with the original cloud-init seed, including its pinned defaults.
+    /// Later approvals change only the named overrides, even if the installed template has changed.
     pub fn guest_settings(&self) -> Option<Value> {
         use base64::Engine as _;
-        let content = self
-            .vendor_data
-            .as_deref()?
-            .lines()
-            .find_map(|line| line.strip_prefix("  content: "))?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(content.trim())
-            .ok()?;
-        serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .filter(Value::is_object)
+        let mut settings: Map<String, Value> = match self.vendor_data.as_deref() {
+            Some(seed) => {
+                let content = seed
+                    .lines()
+                    .find_map(|line| line.strip_prefix("  content: "))?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(content.trim())
+                    .ok()?;
+                serde_json::from_slice(&bytes).ok()?
+            }
+            None => self.settings.as_ref().map(|_| Map::new())?,
+        };
+        if let Some(overrides) = &self.settings {
+            settings.extend(overrides.clone());
+        }
+        Some(Value::Object(settings))
     }
 }
 
@@ -273,8 +323,88 @@ pub fn kernel_link_of(row: &Value) -> Option<KernelLink> {
 /// container's init, so every process inside inherits it. Incus 7.5 has no config key of its own for this.
 pub const NO_NEW_PRIVS_RAW_LXC: &str = "lxc.no_new_privs=1";
 
+/// The `raw.lxc` value Arca last wrote for a container whose template declares `rawLxc` lines. Only such a container
+/// carries the key, so every other instance is as it always was. A later reconcile removes `raw.lxc` once the template
+/// declares no line any more only when `raw.lxc` still is this value: anything else there was put by someone else.
+pub const RAW_LXC_KEY: &str = "user.arca.rawlxc";
+/// The key that marks the entrypoint a reconcile moved an instance to: the `oci.entrypoint` Arca wrote there. A record
+/// that names no entrypoint takes off only one that still carries this mark, so an entrypoint Arca did not write is
+/// never touched.
+pub const ENTRYPOINT_KEY: &str = "user.arca.entrypoint";
+/// The most `rawLxc` lines a template may declare.
+pub const RAW_LXC_MAX_LINES: usize = 16;
+/// The longest `rawLxc` line, in bytes.
+pub const RAW_LXC_LINE_MAX: usize = 256;
+
+/// The `raw.lxc` a record gives its container: `lxc.no_new_privs=1` when it says `noNewPrivileges`, then each line its
+/// template declares in `rawLxc`, in order, one per line. `None` when there is neither.
+pub fn raw_lxc_value(cfg: &ServiceConfig) -> Option<String> {
+    let mut lines: Vec<&str> = Vec::new();
+    if cfg.no_new_privileges {
+        lines.push(NO_NEW_PRIVS_RAW_LXC);
+    }
+    for line in &cfg.raw_lxc {
+        if !lines.contains(&line.as_str()) {
+            lines.push(line);
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The `raw.lxc` lines a container made from `template` gets, in order: what a create's card shows.
+pub fn template_raw_lxc(template: &Template) -> Vec<String> {
+    let mut lines = Vec::new();
+    if template.no_new_privileges {
+        lines.push(NO_NEW_PRIVS_RAW_LXC.to_string());
+    }
+    for line in &template.raw_lxc {
+        if !lines.contains(line) {
+            lines.push(line.clone());
+        }
+    }
+    lines
+}
+
+/// A template that does not say `runTmpfs` keeps its container's `/run` in memory.
+fn run_tmpfs_default() -> bool {
+    true
+}
+
+/// The mark of a container whose `/run` is memory ([`ServiceConfig::run_tmpfs`]).
+pub use arca_kernel::ownership::RUN_TMPFS_KEY;
+
+/// Whether a `raw.lxc` line may loosen the container's isolation, so a card says it in plain words. Every line may,
+/// except the few Arca knows are harmless (`lxc.sched.core`, `lxc.no_new_privs=1`): `raw.lxc` is applied last, so a
+/// line can replace what Incus set (the root, the AppArmor profile, the namespaces, the network, a limit). Nothing is
+/// refused for it; the owner decides on the card.
+pub fn raw_lxc_may_loosen(line: &str) -> bool {
+    let (key, value) = line.split_once('=').unwrap_or((line, ""));
+    let harmless = match key.trim() {
+        "lxc.sched.core" => true,
+        "lxc.no_new_privs" => value.trim() == "1",
+        _ => false,
+    };
+    !harmless
+}
+
+/// Whether `line` may be one of a template's `rawLxc` lines: `lxc.<key>=<value>` on one line, the key of lower-case
+/// letters, digits, dots and underscores, at most [`RAW_LXC_LINE_MAX`] bytes, and no control character.
+pub fn raw_lxc_line_ok(line: &str) -> bool {
+    let Some((key, _)) = line.split_once('=') else {
+        return false;
+    };
+    let key = key.trim_end();
+    line.len() <= RAW_LXC_LINE_MAX
+        && !line.chars().any(char::is_control)
+        && key.len() > "lxc.".len()
+        && key.starts_with("lxc.")
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_')
+}
+
 /// Where a virtual machine's guest finds its template's `settings`, as one JSON object.
-pub const GUEST_SETTINGS_PATH: &str = "/etc/arca/settings.json";
+pub use arca_incus::exec::GUEST_SETTINGS_PATH;
 /// The largest first-boot script a template may carry, in bytes.
 const FIRST_BOOT_MAX: usize = 256 * 1024;
 /// The largest `settings` object a template may carry, as compact JSON, in bytes.
@@ -283,11 +413,17 @@ const SETTINGS_MAX: usize = 16 * 1024;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServiceConfig {
+    /// Issued once at create. Older records derive their identity until their next normal write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     pub template: String,
     pub instance: String,
     pub ipv4: String,
     pub ports: Vec<u16>,
+    /// The port check applied at create or by the last update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<PortHealth>,
     #[serde(default)]
     pub links: Vec<ServiceLink>,
     #[serde(default)]
@@ -311,12 +447,22 @@ pub struct ServiceConfig {
     pub environment: BTreeMap<String, String>,
     #[serde(default)]
     pub droidd_port: Option<u16>,
+    /// The container's root size at create. Absent, a tenant keeps its 16GiB default and the node's own project
+    /// leaves the size to its pool, as before. Reconfigure and update keep this recorded size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_size: Option<String>,
+    /// The container NIC's port isolation at create, kept through reconfigure and image updates.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub port_isolation: bool,
     #[serde(default)]
     pub limits: Option<Limits>,
     #[serde(default)]
     pub autostart: bool,
     #[serde(default)]
     pub data: Option<Data>,
+    /// The observed custom data volume after a re-bind. Legacy records derive it from pool and name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_volume: Option<DataVolumeLocator>,
     #[serde(default)]
     pub lan: Option<Lan>,
     /// Present on a service with a private port. Every other record never carries the key.
@@ -364,6 +510,86 @@ pub struct ServiceConfig {
     /// template without the key is created as it always was. Only a container of the node's own project carries it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_new_privileges: bool,
+    /// Set from the template's `rawLxc`: the LXC lines the container's `raw.lxc` carries beside `lxc.no_new_privs=1`
+    /// ([`raw_lxc_value`]). Empty in a record that never says it, so every older record is created and reconciled as
+    /// it always was. Only a container of the node's own project carries it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_lxc: Vec<String>,
+    /// Set from the template's `runTmpfs` (on unless it says `false`): the container's `/run` is memory, never its disk.
+    /// Its instance carries [`RUN_TMPFS_KEY`], and the writer empties the image's `/run` on the root disk before the
+    /// first start, so Incus mounts a memory `/run` at every start ([`arca_incus::run_dir`]). Off in a record that never
+    /// says it, so every older service keeps the `/run` it has until `service_reconfigure` gives it this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_tmpfs: bool,
+    /// Set when the service was made from an edge template (`"edge": true`): the node's routes, which the kernel
+    /// renders into the edge's Caddyfile. Absent on every other service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<crate::route::EdgeRecord>,
+    /// The connector kind named by its template. Older records fall back to their template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<String>,
+}
+
+pub(crate) fn fresh_id() -> Result<String, getrandom::Error> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)?;
+    Ok(format!("svc_{}", hex_id(&bytes)))
+}
+
+/// A legacy record's identity depends on its node and creation, never a mutable instance UUID.
+pub(crate) fn legacy_id(public: &[u8; 32], entry: &str, created: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"arca.service.legacy-id.v1\0");
+    hash.update(arca_kernel::identity::NodeId::of_public(public).0);
+    hash.update((entry.len() as u64).to_be_bytes());
+    hash.update(entry.as_bytes());
+    hash.update(created.to_be_bytes());
+    format!("svc_{}", hex_id(&hash.finalize()[..16]))
+}
+
+fn hex_id(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod identity_observation_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_identity_is_separated_by_node_entry_and_creation_time() {
+        let id = legacy_id(&[1; 32], "service-app", 42);
+        assert_eq!(id, "svc_ccd12e4feb19a626dd8b998a5a6e9b0f");
+        assert_eq!(id, legacy_id(&[1; 32], "service-app", 42));
+        assert_ne!(id, legacy_id(&[2; 32], "service-app", 42));
+        assert_ne!(id, legacy_id(&[1; 32], "service-other", 42));
+        assert_ne!(id, legacy_id(&[1; 32], "service-app", 43));
+        assert_eq!(id.len(), 36);
+    }
+
+    #[test]
+    fn start_observation_normalizes_offsets_preserves_fractions_and_refuses_invalid_times() {
+        for (text, expected) in [
+            ("2026-11-01T15:34:56+03:00", Some("2026-11-01T12:34:56Z")),
+            (
+                "2026-11-01T09:34:56.123456789-03:00",
+                Some("2026-11-01T12:34:56.123456789Z"),
+            ),
+            ("2026-11-01T12:34:56Z", Some("2026-11-01T12:34:56Z")),
+            ("0001-01-01T00:00:00Z", None),
+            ("2026-02-30T12:34:56Z", None),
+            ("2026-11-01T12:34:56+24:00", None),
+            ("2026-11-01T12:34:56.Z", None),
+            ("not-a-time", None),
+        ] {
+            assert_eq!(
+                started_at(&json!({"last_used_at": text})).as_deref(),
+                expected,
+                "{text}"
+            );
+        }
+        assert_eq!(started_at(&json!({})), None);
+    }
 }
 
 /// An image digest and the version Automagik published it as.
@@ -424,7 +650,42 @@ pub const FOLLOW_AUTOMAGIK: &str = "automagik";
 /// The `follow` value that keeps a service where it is.
 pub const FOLLOW_NONE: &str = "none";
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataVolumeLocator {
+    pub project: String,
+    pub pool: String,
+    pub name: String,
+}
+impl DataVolumeLocator {
+    pub fn object(&self) -> arca_kernel::ownership::ObjectRef {
+        arca_kernel::ownership::ObjectRef {
+            kind: IncusKind::Volume,
+            project: self.project.clone(),
+            parent: Some(self.pool.clone()),
+            name: self.name.clone(),
+            uuid: None,
+        }
+    }
+}
 impl ServiceConfig {
+    fn has_health_proxy(&self, port: u16) -> bool {
+        self.lan.as_ref().is_some_and(|proxy| proxy.port == port)
+            || self
+                .private_port
+                .as_ref()
+                .is_some_and(|proxy| proxy.port == port)
+    }
+
+    pub fn data_locator(&self) -> DataVolumeLocator {
+        self.data_volume
+            .clone()
+            .unwrap_or_else(|| DataVolumeLocator {
+                project: self.project.clone(),
+                pool: self.pool.clone(),
+                name: format!("{}-data", self.name),
+            })
+    }
     /// Whether a service of this record can follow Automagik at all: a container of the node's own project, made from
     /// Automagik's server image by digest. A virtual machine, a function, an adopted service and a tenant's service
     /// cannot.
@@ -588,7 +849,7 @@ pub fn normalize_mac(text: &str) -> Option<String> {
 }
 
 /// The config keys every virtual machine carries: its template, both limits, autostart, and the switch that has the
-/// agent rename the NIC to its device's `name`.
+/// agent rename the NIC to its device's `name`. When recorded, `limits.memory.hotplug` is carried too.
 fn vm_config(cfg: &ServiceConfig) -> Map<String, Value> {
     let mut config = Map::new();
     config.insert(TEMPLATE_KEY.to_string(), json!(cfg.template));
@@ -598,6 +859,9 @@ fn vm_config(cfg: &ServiceConfig) -> Map<String, Value> {
         }
         if let Some(memory) = &limits.memory {
             config.insert("limits.memory".into(), json!(memory));
+        }
+        if let Some(hotplug) = limits.memory_hotplug {
+            config.insert("limits.memory.hotplug".into(), json!(hotplug.to_string()));
         }
     }
     if cfg.autostart {
@@ -624,11 +888,30 @@ fn vm_config(cfg: &ServiceConfig) -> Map<String, Value> {
 fn vm_devices(cfg: &ServiceConfig, vm: &Vm, mut nic: Map<String, Value>) -> Value {
     nic.insert("type".into(), json!("nic"));
     nic.insert("name".into(), json!(VM_NIC_NAME));
-    json!({
+    let mut devices = json!({
         "root": { "type": "disk", "path": "/", "pool": cfg.pool, "size": vm.root_size },
         "eth0": nic,
         "agent": { "type": "disk", "source": "agent:config" }
-    })
+    });
+    set_io_limits(cfg, &mut devices);
+    devices
+}
+
+/// Device limits are part of the create itself. Incus must accept them; there is no uncapped retry.
+fn set_io_limits(cfg: &ServiceConfig, devices: &mut Value) {
+    let Some(limits) = &cfg.limits else {
+        return;
+    };
+    for (device, key, value) in [
+        ("root", "limits.read", &limits.disk_read),
+        ("root", "limits.write", &limits.disk_write),
+        ("eth0", "limits.ingress", &limits.ingress),
+        ("eth0", "limits.egress", &limits.egress),
+    ] {
+        if let Some(value) = value {
+            devices[device][key] = json!(value);
+        }
+    }
 }
 
 /// The create body of a virtual machine on a host bridge. It names no profile, no Incus network, no address and no ACL
@@ -762,22 +1045,38 @@ pub fn ingress(cfg: &ServiceConfig) -> Vec<Value> {
             "state": "enabled"
         })));
     }
+    if let Some(port) = cfg.health.as_ref().map(|health| health.port)
+        && Some(port) != cfg.droidd_port
+        && !cfg.has_health_proxy(port)
+    {
+        rules.push(rule(json!({
+            "action": "allow",
+            "source": format!("{}/32", cfg.gateway),
+            "protocol": "tcp",
+            "destination_port": port.to_string(),
+            "description": format!("health check from the host bridge address to port {port}"),
+            "state": "enabled"
+        })));
+    }
     for grant in &cfg.incoming {
         rules.push(rule(json!({"action":"allow","source":format!("{}/32",grant.address),"protocol":"tcp",
             "destination_port":grant.port.to_string(),"description":format!("link from {} to port {}",grant.address,grant.port),"state":"enabled"})));
     }
-    // The node's front service reaches every port a tenant's service declares, and nothing else of it.
+    // The front reaches the declared application ports, excluding the host's control port.
     if let Some(front) = cfg.tenant.as_ref().and_then(|tenant| tenant.front.as_ref())
         && !cfg.ports.is_empty()
     {
         let ports = cfg
             .ports
             .iter()
+            .filter(|port| Some(**port) != cfg.droidd_port)
             .map(u16::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        rules.push(rule(json!({"action":"allow","source":format!("{front}/32"),"protocol":"tcp",
-            "destination_port":ports,"description":"the node's front service to the declared ports","state":"enabled"})));
+        if !ports.is_empty() {
+            rules.push(rule(json!({"action":"allow","source":format!("{front}/32"),"protocol":"tcp",
+                "destination_port":ports,"description":"the node's front service to the declared ports","state":"enabled"})));
+        }
     }
     rules
 }
@@ -792,14 +1091,37 @@ pub fn egress(cfg: &ServiceConfig, hosts: &Value) -> Vec<Value> {
         Some(Ok(block)) => Some(block),
         _ => None,
     };
-    // A function reaches only what its definition names: its linked services and its destinations, and no more.
+    // A function reaches only what its definition names: its linked services, its destinations, and the internet
+    // when the definition names it.
     if let Some(function) = &cfg.function {
         return arca_netproject::tenant::function_egress_rules(
             gateway,
             hosts,
             &cfg.destinations,
             &function.reach,
+            function.internet,
         );
+    }
+    // An edge also reaches each of its routes' targets, on the route's port and no other.
+    if let Some(edge) = &cfg.edge {
+        let mut open = cfg.destinations.clone();
+        let own = arca_netproject::destination::node_own(hosts);
+        open.extend(
+            crate::route::destinations(edge)
+                .into_iter()
+                .filter(|target| {
+                    !own.contains(&target.address)
+                        && arca_netproject::destination::refusal(
+                            target.address,
+                            target.port,
+                            gateway,
+                        )
+                        .is_none()
+                }),
+        );
+        open.sort();
+        open.dedup();
+        return arca_netproject::tenant::egress_rules(gateway, hosts, block, &open);
     }
     arca_netproject::tenant::egress_rules(gateway, hosts, block, &cfg.destinations)
 }
@@ -862,8 +1184,14 @@ fn instance_body(cfg: &ServiceConfig, links: &[String]) -> Value {
     if cfg.autostart {
         config.insert("boot.autostart".into(), json!("true"));
     }
-    if cfg.no_new_privileges {
-        config.insert("raw.lxc".into(), json!(NO_NEW_PRIVS_RAW_LXC));
+    if let Some(raw) = raw_lxc_value(cfg) {
+        if !cfg.raw_lxc.is_empty() {
+            config.insert(RAW_LXC_KEY.into(), json!(raw));
+        }
+        config.insert("raw.lxc".into(), json!(raw));
+    }
+    if cfg.run_tmpfs {
+        config.insert(RUN_TMPFS_KEY.into(), json!("true"));
     }
     if cfg.function.is_some() {
         // The mark the writer of a run looks for, and a memory limit that swap does not stretch.
@@ -878,28 +1206,31 @@ fn instance_body(cfg: &ServiceConfig, links: &[String]) -> Value {
     if let Some(data) = &cfg.data {
         devices.insert(
             "data".into(),
-            json!({"type":"disk", "path":data.path, "pool":cfg.pool,
-            "source":format!("{}-data", cfg.name)}),
+            json!({"type":"disk", "path":data.path, "pool":cfg.data_locator().pool,
+            "source":cfg.data_locator().name}),
         );
     }
     if let Some(lan) = &cfg.lan {
         // The wildcard bind exposes this port on every IPv4 interface, including a tailnet interface.
-        devices.insert(
-            "web".into(),
-            json!({"type":"proxy",
+        let mut web = json!({"type":"proxy",
             "listen":format!("tcp:0.0.0.0:{}", lan.port),
-            "connect":format!("tcp:127.0.0.1:{}", lan.port)}),
-        );
+            "connect":format!("tcp:127.0.0.1:{}", lan.port)});
+        if cfg.edge.is_some() {
+            web["proxy_protocol"] = json!("true");
+        }
+        devices.insert("web".into(), web);
     }
     if let Some(private) = &cfg.private_port {
         // One address only, never the wildcard: the port is reachable there and from nowhere else.
-        devices.insert(PRIVATE_DEVICE.into(), private_device(private));
+        devices.insert(PRIVATE_DEVICE.into(), private_device_of(cfg, private));
     }
     if let Some(link) = &cfg.kernel_access {
         devices.insert(KERNEL_DEVICE.into(), kernel_device(link));
     }
     let mut root = json!({ "type": "disk", "path": "/", "pool": cfg.pool });
-    if cfg.tenant.is_some() {
+    if let Some(size) = &cfg.root_size {
+        root["size"] = json!(size);
+    } else if cfg.tenant.is_some() {
         // The tenant project's disk cap counts a root disk by its size, so a tenant's container states one.
         root["size"] = json!(arca_netproject::tenant::CONTAINER_ROOT_SIZE);
     }
@@ -913,7 +1244,7 @@ fn instance_body(cfg: &ServiceConfig, links: &[String]) -> Value {
             "name": "eth0",
             "network": cfg.bridge,
             "ipv4.address": cfg.ipv4,
-            "security.port_isolation": "false",
+            "security.port_isolation": if cfg.port_isolation { "true" } else { "false" },
             "security.mac_filtering": "true",
             "security.ipv4_filtering": "true",
             "security.acls": cfg.acl(),
@@ -922,6 +1253,8 @@ fn instance_body(cfg: &ServiceConfig, links: &[String]) -> Value {
             }),
         ),
     );
+    let mut devices = Value::Object(devices);
+    set_io_limits(cfg, &mut devices);
     json!({
         "name": cfg.instance,
         "type": "container",
@@ -939,6 +1272,17 @@ pub fn private_device(private: &PrivateListen) -> Value {
     json!({"type":"proxy",
         "listen":format!("tcp:{}:{}", private.address, private.port),
         "connect":format!("tcp:127.0.0.1:{}", private.port)})
+}
+
+/// The private port's device as the instance of `cfg` carries it: [`private_device`], and for an edge the PROXY header.
+/// An edge reads each client's own address from that header: without it every visitor would come from the device's
+/// loopback, and a private route could not tell the local networks from the internet.
+pub fn private_device_of(cfg: &ServiceConfig, private: &PrivateListen) -> Value {
+    let mut device = private_device(private);
+    if cfg.edge.is_some() {
+        device["proxy_protocol"] = json!("true");
+    }
+    device
 }
 
 /// The body of the create of a service on the managed network, exactly as its record gives it. The effect journal
@@ -970,6 +1314,9 @@ impl Plugin for Service {
         // An adopted instance is owned through its adopt entry. The service record never writes it.
         if cfg.adopted {
             return Ok(());
+        }
+        if let Some(key) = cfg.limits.as_ref().and_then(Limits::invalid_io_limit) {
+            return Err(PluginError::Config(format!("invalid limits.{key}")));
         }
         // Kernel access is a container's, in the node's own project: a record that says otherwise is never applied,
         // whatever else it holds.
@@ -1135,13 +1482,14 @@ impl Plugin for Service {
             }
         }
         if let Some(data) = &cfg.data {
-            let name = format!("{}-data", cfg.name);
+            let locator = cfg.data_locator();
+            let name = locator.name;
             // `observed` refuses a volume that does not carry this entry's mark, so an existing volume is never adopted.
             if observed(
                 ctx,
                 format!(
                     "/1.0/storage-pools/{}/volumes/custom/{name}?project={}",
-                    cfg.pool, cfg.project
+                    locator.pool, locator.project
                 ),
             )?
             .is_none()
@@ -1158,8 +1506,8 @@ impl Plugin for Service {
                 }
                 ctx.effect(EffectOp::IncusCreate {
                     kind: IncusKind::Volume,
-                    project: cfg.project.clone(),
-                    parent: Some(cfg.pool.clone()),
+                    project: locator.project.clone(),
+                    parent: Some(locator.pool.clone()),
                     name: name.clone(),
                     body: json!({"name":name, "config":config}),
                 })?;
@@ -1219,24 +1567,70 @@ impl Plugin for Service {
                     changes.insert(format!("environment.{key}"), None);
                 }
             }
-            // `raw.lxc` follows the record's `noNewPrivileges`. While the record says true, `raw.lxc` is Arca's: it is
-            // written as `lxc.no_new_privs=1`, replacing any other value. When the record says false, it is removed
-            // only if it is exactly that value; any other `raw.lxc` is not Arca's and is left as it is.
+            // `raw.lxc` follows the record's `noNewPrivileges` and `rawLxc`. While the record names either, `raw.lxc` is
+            // Arca's: it is written as `lxc.no_new_privs=1` then each declared line ([`raw_lxc_value`]), replacing any
+            // other value, so a declared line survives every reconcile and an undeclared one does not. A record with
+            // declared lines also marks the value it wrote ([`RAW_LXC_KEY`]). When the record names neither,
+            // `raw.lxc` is removed only if it is exactly `lxc.no_new_privs=1` or exactly the value the mark says Arca
+            // wrote; any other `raw.lxc` is not Arca's and is left as it is.
             let raw = current.get("raw.lxc").and_then(Value::as_str);
-            if cfg.no_new_privileges {
-                if raw != Some(NO_NEW_PRIVS_RAW_LXC) {
-                    changes.insert("raw.lxc".into(), Some(NO_NEW_PRIVS_RAW_LXC.into()));
+            let mark = current.get(RAW_LXC_KEY).and_then(Value::as_str);
+            match raw_lxc_value(cfg) {
+                Some(wanted) => {
+                    if raw != Some(wanted.as_str()) {
+                        changes.insert("raw.lxc".into(), Some(wanted.clone()));
+                    }
+                    let marked = (!cfg.raw_lxc.is_empty()).then_some(wanted);
+                    if mark != marked.as_deref() {
+                        changes.insert(RAW_LXC_KEY.into(), marked);
+                    }
                 }
-            } else if raw == Some(NO_NEW_PRIVS_RAW_LXC) {
-                changes.insert("raw.lxc".into(), None);
+                None => {
+                    if raw == Some(NO_NEW_PRIVS_RAW_LXC) || (raw.is_some() && raw == mark) {
+                        changes.insert("raw.lxc".into(), None);
+                    }
+                    if mark.is_some() {
+                        changes.insert(RAW_LXC_KEY.into(), None);
+                    }
+                }
             }
-            for key in [ENVKEYS_KEY, LINKS_KEY, PUBLISHED_KEY] {
+            // The memory `/run` mark follows the record too. Taking it off an instance changes nothing until the next
+            // start, and putting it on one empties nothing: `service_reconfigure` does that while the service is stopped.
+            for key in [
+                ENVKEYS_KEY,
+                LINKS_KEY,
+                PUBLISHED_KEY,
+                PORTS_KEY,
+                RUN_TMPFS_KEY,
+            ] {
                 let value = desired["config"]
                     .get(key)
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 if current.get(key).and_then(Value::as_str) != value.as_deref() {
                     changes.insert(key.into(), value);
+                }
+            }
+            // The entrypoint follows the record when the record names one (`service_reconfigure` moves it to what the
+            // template says now); Incus takes it at the instance's next start, and the value written is marked
+            // ([`ENTRYPOINT_KEY`]). One the record does not name is left, unless it is the one the mark says Arca
+            // wrote: a record put back to no entrypoint (a rolled-back `service_update` with its template) takes it
+            // off, so the image's own runs again.
+            let mark = current.get(ENTRYPOINT_KEY).and_then(Value::as_str);
+            let now = current.get("oci.entrypoint").and_then(Value::as_str);
+            match desired["config"]["oci.entrypoint"].as_str() {
+                Some(entrypoint) if now != Some(entrypoint) => {
+                    changes.insert("oci.entrypoint".into(), Some(entrypoint.to_owned()));
+                    changes.insert(ENTRYPOINT_KEY.into(), Some(entrypoint.to_owned()));
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(mark) = mark {
+                        if now == Some(mark) {
+                            changes.insert("oci.entrypoint".into(), None);
+                        }
+                        changes.insert(ENTRYPOINT_KEY.into(), None);
+                    }
                 }
             }
             for (key, value) in &cfg.environment {
@@ -1288,11 +1682,16 @@ pub struct Template {
     #[serde(default)]
     pub ports: Vec<u16>,
     #[serde(default)]
+    pub health: Option<PortHealth>,
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub provides: Option<Value>,
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// Declared secrets that may be unset at a start; a variable needing one is then absent.
+    #[serde(default)]
+    pub optional_secrets: Vec<String>,
     #[serde(default)]
     pub publishable: bool,
     #[serde(default)]
@@ -1318,9 +1717,12 @@ pub struct Template {
     /// address is the create's. Unlike `lan`, the proxy never listens on every interface.
     #[serde(default)]
     pub private_port: Option<PrivatePort>,
-    /// The root disk size of a virtual-machine template, such as `20GiB`. No other kind sets it.
+    /// A container's optional root disk size, or a virtual machine's required size, such as `20GiB`.
     #[serde(default)]
     pub root_size: Option<String>,
+    /// Whether a container's NIC isolates its bridge port. Off unless the template says true.
+    #[serde(default)]
+    pub port_isolation: bool,
     /// A virtual-machine template's first-boot script: `{ "file": "name.sh" }`, a file beside the template that
     /// cloud-init runs once, at the machine's first boot. No other kind sets it.
     #[serde(default)]
@@ -1349,10 +1751,54 @@ pub struct Template {
     /// project is created from such a template, never one in a tenant, whose project refuses `raw.lxc`.
     #[serde(default)]
     pub no_new_privileges: bool,
+    /// A container template's extra LXC lines, such as `lxc.sched.core=0`: each is kept in the instance's `raw.lxc`
+    /// beside `lxc.no_new_privs=1` ([`raw_lxc_value`]), through every reconcile. At most [`RAW_LXC_MAX_LINES`], each
+    /// `lxc.<key>=<value>` on one line ([`raw_lxc_line_ok`]). Like `noNewPrivileges`, only a service of the node's own
+    /// project is created from such a template, and the project must allow low-level container config.
+    #[serde(default)]
+    pub raw_lxc: Vec<String>,
+    /// An OCI container template whose service keeps `/run` in memory: on unless it says `false`, which an image that
+    /// needs the files it ships in `/run` says. Only an OCI template's is taken into account ([`Template::memory_run`]).
+    #[serde(default = "run_tmpfs_default")]
+    pub run_tmpfs: bool,
     /// A virtual-machine template whose service runs a version the template names: `{ "pin": "<a key of settings>" }`.
     /// No other kind sets it.
     #[serde(default)]
     pub update: Option<Update>,
+    /// The node's edge: a Caddy container that serves the node's routes ([`crate::route`]). Its service records the
+    /// routes, the kernel renders its Caddyfile, and its host port device sends the PROXY protocol header so Caddy sees
+    /// each client's own address. Off unless the template says `true`.
+    #[serde(default)]
+    pub edge: bool,
+    /// The connector kind, such as tailscale or cloudflare. Absent for other services.
+    #[serde(default)]
+    pub connector: Option<String>,
+    /// The formula that updates the app inside the service ([`crate::app_formula::AppUpdate`]): `health` and `version`
+    /// on an OCI template, and `update` too, or instead ordered `components`, on a system container template. No other
+    /// kind sets it. Its own name, apart from `update`, which is a virtual machine's pinned version.
+    #[serde(default)]
+    pub app_update: Option<crate::app_formula::AppUpdate>,
+}
+
+/// The port the node checks after starting a container during an image update.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PortHealth {
+    pub port: u16,
+    /// An HTTP GET request target. Without it the node checks the TCP connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_path: Option<String>,
+}
+
+/// A service's connector kind, including a service made before its record carried the kind.
+pub(crate) fn connector_kind<'a>(
+    record: &'a ServiceConfig,
+    template: Option<&'a Template>,
+) -> Option<&'a str> {
+    record
+        .connector
+        .as_deref()
+        .or_else(|| template?.connector.as_deref())
 }
 
 /// One rule of a template's `settingRules`: `{ "need": <amount>, "atLeast": <amount>, "why": "<words>" }`. An amount
@@ -1508,6 +1954,12 @@ fn setting_rules_refusal(template: &Template) -> Option<String> {
 impl Template {
     pub fn is_vm(&self) -> bool {
         self.kind == VM_KIND
+    }
+
+    /// Whether a service made from this template keeps `/run` in memory: an OCI container's template that does not say
+    /// `runTmpfs: false`. A system container's init mounts its own `/run`, and a virtual machine has none of this.
+    pub fn memory_run(&self) -> bool {
+        self.run_tmpfs && self.kind == "oci"
     }
 
     /// The alias of a template's local image, and the fingerprint the template pins it to, when its image is a local
@@ -1702,17 +2154,53 @@ pub const IMAGE_RUNNING: &str = " running ";
 
 fn validate_template(template: &Template, dir: &Path) -> Result<(), TemplateError> {
     let name = &template.name;
+    if let Some(health) = &template.health
+        && (template.is_vm()
+            || health.port == 0
+            || health.http_path.as_ref().is_some_and(|path| {
+                !path.starts_with('/')
+                    || path.contains('#')
+                    || path.parse::<axum::http::uri::PathAndQuery>().is_err()
+            }))
+    {
+        return Err(TemplateError::refused(format!(
+            "template {name}: health is for a container, with a port from 1 to 65535 and an optional HTTP path starting with /"
+        )));
+    }
+    if let Some(key) = template.limits.as_ref().and_then(Limits::invalid_io_limit) {
+        return Err(TemplateError::refused(format!(
+            "template {name}: invalid limits.{key}: use a positive integer in Incus byte/s or iops units for disk, bit/s units for network, within signed 64-bit range"
+        )));
+    }
     if template.is_vm() {
         return validate_vm_template(template);
+    }
+    if template
+        .limits
+        .as_ref()
+        .is_some_and(|limits| limits.memory_hotplug.is_some())
+    {
+        return Err(TemplateError::refused(format!(
+            "template {name}: limits.memoryHotplug is only for a virtual-machine template"
+        )));
     }
     if template.kind != "oci" && template.kind != "system" {
         return Err(TemplateError::refused(format!(
             "template {name}: kind is oci, system or virtual-machine"
         )));
     }
-    if template.root_size.is_some() {
+    if let Some(formula) = &template.app_update
+        && let Err(why) = formula.check(&template.kind)
+    {
+        return Err(TemplateError::refused(format!("template {name}: {why}")));
+    }
+    if template
+        .root_size
+        .as_deref()
+        .is_some_and(|size| !size_ok(size))
+    {
         return Err(TemplateError::refused(format!(
-            "template {name}: only a virtual-machine template has a rootSize"
+            "template {name}: rootSize is a size such as 20GiB"
         )));
     }
     if template.first_boot.is_some()
@@ -1755,6 +2243,13 @@ fn validate_template(template: &Template, dir: &Path) -> Result<(), TemplateErro
             "template {name}: an OCI image needs a digest"
         )));
     }
+    if template.raw_lxc.len() > RAW_LXC_MAX_LINES
+        || !template.raw_lxc.iter().all(|line| raw_lxc_line_ok(line))
+    {
+        return Err(TemplateError::refused(format!(
+            "template {name}: rawLxc is at most {RAW_LXC_MAX_LINES} lines, each lxc.<key>=<value> on one line of at most {RAW_LXC_LINE_MAX} bytes, the key of lower-case letters, digits, dots and underscores"
+        )));
+    }
     if template.ports.len() > 16 {
         return Err(TemplateError::refused(format!(
             "template {name}: at most 16 ports"
@@ -1769,7 +2264,7 @@ fn validate_template(template: &Template, dir: &Path) -> Result<(), TemplateErro
         }
     }
     if let Some(limits) = &template.limits
-        && ((limits.cpu.is_none() && limits.memory.is_none())
+        && ((limits.cpu.is_none() && limits.memory.is_none() && !limits.has_io_limits())
             || limits.cpu.as_deref().is_some_and(|cpu| !decimal(cpu))
             || limits
                 .memory
@@ -1889,6 +2384,11 @@ fn validate_template(template: &Template, dir: &Path) -> Result<(), TemplateErro
 fn validate_vm_template(template: &Template) -> Result<(), TemplateError> {
     let name = &template.name;
     let refused = |why: &str| Err(TemplateError::refused(format!("template {name}: {why}")));
+    if template.app_update.is_some() {
+        return refused(
+            "appUpdate is only for an OCI or a system container template, never a virtual machine",
+        );
+    }
     if !template.limits.as_ref().is_some_and(|l| {
         l.cpu.as_deref().is_some_and(decimal) && l.memory.as_deref().is_some_and(size_ok)
     }) {
@@ -1926,9 +2426,12 @@ fn validate_vm_template(template: &Template) -> Result<(), TemplateError> {
             "a virtual machine has no env, generate, entrypoint, publishable, dashPort, droiddPort, data, lan, privatePort or kernelAccess: they need a container's environment, image or devices",
         );
     }
-    if template.no_new_privileges {
+    if template.port_isolation {
+        return refused("a virtual machine has no portIsolation: it is for a container's NIC");
+    }
+    if template.no_new_privileges || !template.raw_lxc.is_empty() {
         return refused(
-            "a virtual machine has no noNewPrivileges: it is the LXC config of a container",
+            "a virtual machine has no noNewPrivileges or rawLxc: they are the LXC config of a container",
         );
     }
     if template.secrets.len() > 16 {
@@ -2104,10 +2607,20 @@ pub fn create_settings(
     template: &Template,
     given: Option<&Value>,
 ) -> Result<ServiceSettings, TemplateError> {
+    merge_settings(template, template.settings.as_ref(), given)
+}
+
+/// Validate the requested keys against today's template, and check its rules on the object's
+/// actual resulting values. Updating an existing VM preserves all unrequested first-boot values.
+pub(crate) fn merge_settings(
+    template: &Template,
+    current: Option<&Value>,
+    given: Option<&Value>,
+) -> Result<ServiceSettings, TemplateError> {
     let name = &template.name;
     let refused = |why: String| Err(TemplateError::refused(why));
     let unchanged = || ServiceSettings {
-        merged: template.settings.clone(),
+        merged: current.cloned(),
         replaced: None,
     };
     let Some(given) = given else {
@@ -2129,7 +2642,10 @@ pub fn create_settings(
             "settings: template {name} lets a create set none (its createSettings lists none)"
         ));
     };
-    let mut merged = defaults.clone();
+    let mut merged = current
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     for (key, value) in given {
         let Some(default) = defaults
             .get(key)
@@ -2421,6 +2937,59 @@ fn decimal(value: &str) -> bool {
         && bytes.all(|b| b.is_ascii_digit())
 }
 
+/// Incus parses rates as signed 64-bit integers with case-sensitive decimal or binary units.
+/// Zero disables throttling in Incus: a requested cap must instead be positive; omit it for no cap.
+fn rate_ok(value: &str, bits: bool) -> bool {
+    let split = value.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, unit) = value.split_at(split);
+    let Ok(number) = number.parse::<i64>() else {
+        return false;
+    };
+    if number <= 0 {
+        return false;
+    }
+    let (base, power): (i64, u32) = match (bits, unit) {
+        (_, "") | (false, "B" | " bytes") | (true, "bit") => (1, 0),
+        (false, "kB") | (true, "kbit") => (1000, 1),
+        (false, "MB") | (true, "Mbit") => (1000, 2),
+        (false, "GB") | (true, "Gbit") => (1000, 3),
+        (false, "TB") | (true, "Tbit") => (1000, 4),
+        (false, "PB") | (true, "Pbit") => (1000, 5),
+        (false, "EB") | (true, "Ebit") => (1000, 6),
+        (false, "KiB") | (true, "Kibit") => (1024, 1),
+        (false, "MiB") | (true, "Mibit") => (1024, 2),
+        (false, "GiB") | (true, "Gibit") => (1024, 3),
+        (false, "TiB") | (true, "Tibit") => (1024, 4),
+        (false, "PiB") | (true, "Pibit") => (1024, 5),
+        (false, "EiB") | (true, "Eibit") => (1024, 6),
+        _ => return false,
+    };
+    number.checked_mul(base.pow(power)).is_some()
+}
+
+/// A disk rate may name bytes/s, IOPS, or one of each separated by a comma, as Incus accepts.
+fn disk_limit_ok(value: &str) -> bool {
+    let mut bytes = false;
+    let mut iops = false;
+    for field in value.split(',').map(str::trim) {
+        if let Some(number) = field.strip_suffix("iops") {
+            if iops
+                || !number.bytes().all(|byte| byte.is_ascii_digit())
+                || !number.parse::<i64>().is_ok_and(|number| number > 0)
+            {
+                return false;
+            }
+            iops = true;
+        } else {
+            if bytes || !rate_ok(field, false) {
+                return false;
+            }
+            bytes = true;
+        }
+    }
+    bytes || iops
+}
+
 pub fn size_ok(value: &str) -> bool {
     [
         "B", "kB", "MB", "GB", "TB", "PB", "EB", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB",
@@ -2509,9 +3078,8 @@ pub fn template_pin(template: &Template) -> Option<String> {
     source_pin(&source(template).ok()?)
 }
 
-/// The version a service was created with, from its own record: a container's OCI source, or what its machine's
-/// settings hold under the key its template's `update.pin` names. The record keeps both from the create, so a template
-/// edited since changes nothing here. `None` for an adopted instance, a system image, and a machine whose installed
+/// The version a service records: a container's OCI source, or what its machine's settings hold under the key
+/// its template's `update.pin` names. `None` for an adopted instance, a system image, and a machine whose installed
 /// template names no such key.
 pub fn created_pin(cfg: &ServiceConfig, template: Option<&Template>) -> Option<String> {
     if cfg.adopted {
@@ -2526,7 +3094,7 @@ pub fn created_pin(cfg: &ServiceConfig, template: Option<&Template>) -> Option<S
     }
 }
 
-/// What `service_status` answers under `update`: the version the service was created with (`pin`), the one its
+/// What `service_status` answers under `update`: the version the service records (`pin`), the one its
 /// installed template names now (`templatePin`), and whether the two are the `same` or the template's `differs`. Two
 /// digests carry no order, so nothing here says which is newer. `unknown`, with the reason in `problem`, when the
 /// installed template cannot say: it is gone, cannot be read, or is of another kind now. `None` for a service whose
@@ -2561,6 +3129,30 @@ pub fn update_view(
     };
     let state = if now == pin { "same" } else { "differs" };
     Some(json!({ "pin": pin, "templatePin": now, "state": state }))
+}
+
+/// What `service_status` answers under `appUpdate`: that the service has a formula, and where it comes from. Only a
+/// formula of the installed template exists now, so `formula` is `template`. A formula with components adds their
+/// names in order, and one that says what else it restarts or what it leaves alone adds `alsoRestarts` or
+/// `notUpdated`; a formula of the single form with neither answers `{"formula": "template"}` alone. `None` for a
+/// service whose installed template has none, cannot be read, or is gone, for an adopted instance and for a virtual
+/// machine: their answer carries no such key. No command is run for it and nothing is read but the template's file.
+pub fn app_update_view(cfg: &ServiceConfig, template: Option<&Template>) -> Option<Value> {
+    if cfg.adopted || cfg.vm.is_some() {
+        return None;
+    }
+    let formula = template?.app_update.as_ref()?;
+    let mut view = json!({ "formula": "template" });
+    if formula.components.is_some() {
+        view["components"] = json!(formula.component_names());
+    }
+    if !formula.also_restarts.is_empty() {
+        view["alsoRestarts"] = json!(formula.also_restarts);
+    }
+    if !formula.not_updated.is_empty() {
+        view["notUpdated"] = json!(formula.not_updated);
+    }
+    Some(view)
 }
 
 /// The Incus source for a template: an OCI image by digest, a system image by alias or fingerprint.
@@ -2668,20 +3260,31 @@ pub fn environment(
             references.insert(key.clone(), secret_reference(owner, key));
         }
     }
-    let mut env = BTreeMap::new();
-    for (key, value) in &template.env {
-        match render(
+    // Only the readiness check treats missing optional secrets as present. The actual render still omits the
+    // whole variable, including any literal text around the missing placeholder.
+    let mut for_start = references.clone();
+    for key in &template.optional_secrets {
+        if template.secrets.contains(key) {
+            for_start.entry(key.clone()).or_default();
+        }
+    }
+    let render_value = |value: &str, secrets: &BTreeMap<String, String>| {
+        render(
             value,
             name,
             ipv4,
             gateway,
             template.ports.first().copied(),
-            &references,
-        ) {
+            secrets,
+        )
+    };
+    let mut env = BTreeMap::new();
+    for (key, value) in &template.env {
+        match render_value(value, &references) {
             Some(value) => {
                 env.insert(key.clone(), value);
             }
-            None => start = false,
+            None => start &= render_value(value, &for_start).is_some(),
         }
     }
     Ok((env, start))
@@ -2690,8 +3293,8 @@ pub fn environment(
 /// Why a new service of this template is created stopped whatever the call's `start` says, in words that finish
 /// "it is created stopped because ...". `None` when a create starts it. A virtual machine whose template declares
 /// secrets is one: they are written into its guest by `instance_start`. A container is one while its environment names
-/// a secret that is neither stored for the entry `owner` nor made by the template. Nothing is read but whether each
-/// secret's file exists, and nothing is written: a secret is named, never shown.
+/// a required secret that is neither stored for the entry `owner` nor made by the template. Nothing is read but whether
+/// each secret's file exists, and nothing is written: a secret is named, never shown.
 pub fn template_stopped_reason(
     template: &Template,
     owner: &str,
@@ -2719,7 +3322,11 @@ pub fn template_stopped_reason(
             let Some(end) = after.find("}}") else { break };
             let key = &after[..end];
             let held = template.secrets.iter().any(|declared| declared == key)
-                && (template.generate.contains_key(key)
+                && (template
+                    .optional_secrets
+                    .iter()
+                    .any(|optional| optional == key)
+                    || template.generate.contains_key(key)
                     || secret_file(secrets_dir, owner, key).is_some_and(|file| file.is_file()));
             if !held {
                 missing.insert(key);
@@ -2755,6 +3362,20 @@ pub fn secret_file(secrets_dir: &Path, owner: &str, key: &str) -> Option<PathBuf
     Some(secrets_dir.join(owner).join(secret_name(key)))
 }
 
+/// Makes the secret `key` of the service whose entry is `owner` as its template's `generate` says, with `prefix`, and
+/// writes it to its file, as a create does. Answers its reference. Nothing is shown.
+pub fn generate_secret(
+    secrets_dir: &Path,
+    owner: &str,
+    key: &str,
+    prefix: &str,
+) -> Result<String, TemplateError> {
+    let file = secret_file(secrets_dir, owner, key)
+        .ok_or_else(|| TemplateError::refused("invalid secret name"))?;
+    write_secret(&file, &generated_secret(prefix)?)?;
+    Ok(secret_reference(owner, key))
+}
+
 fn generated_secret(prefix: &str) -> Result<String, TemplateError> {
     generated_secret_with(prefix, |bytes| getrandom::fill(bytes).map_err(|_| ()))
 }
@@ -2781,6 +3402,30 @@ fn generated_secret_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_kind_uses_the_record_then_the_template_for_an_older_service() {
+        let mut record: ServiceConfig = serde_json::from_value(json!({
+            "name":"edge-ts", "template":"tailscale", "instance":"edge-ts", "ipv4":"192.0.2.10",
+            "ports":[], "created":0, "source":{}, "pool":"pool1", "project":PROJECT,
+            "bridge":BRIDGE, "gateway":"192.0.2.1"
+        }))
+        .unwrap();
+        let mut template: Template = serde_json::from_value(json!({
+            "name":"tailscale", "kind":"oci", "image":"docker.io/tailscale/tailscale"
+        }))
+        .unwrap();
+        assert!(record.connector.is_none());
+        assert!(template.connector.is_none());
+        assert!(template.optional_secrets.is_empty());
+        assert_eq!(connector_kind(&record, None), None);
+        assert_eq!(connector_kind(&record, Some(&template)), None);
+        template.connector = Some("tailscale".into());
+        assert_eq!(connector_kind(&record, Some(&template)), Some("tailscale"));
+        record.connector = Some("cloudflare".into());
+        assert_eq!(connector_kind(&record, Some(&template)), Some("cloudflare"));
+        assert_eq!(connector_kind(&record, None), Some("cloudflare"));
+    }
 
     #[test]
     fn a_templates_fingerprint_is_of_its_bytes_as_they_stand_and_no_byte_passes_between_parts() {
@@ -2856,6 +3501,21 @@ mod tests {
     }
 
     #[test]
+    fn container_options_port_isolation_is_refused_for_a_virtual_machine_template() {
+        let mut template: Template = serde_json::from_value(json!({
+            "name": "vm", "kind": "virtual-machine", "image": "images:debian/13",
+            "limits": { "cpu": "2", "memory": "4GiB" }, "rootSize": "20GiB"
+        }))
+        .unwrap();
+        let dir = Path::new("/nonexistent");
+        validate_template(&template, dir).expect("the unchanged VM template is valid");
+        template.port_isolation = true;
+        let error =
+            validate_template(&template, dir).expect_err("portIsolation needs a container NIC");
+        assert!(error.message.contains("portIsolation"), "{error:?}");
+    }
+
+    #[test]
     fn a_records_no_new_privileges_renders_as_raw_lxc_and_an_older_record_renders_without_it() {
         let record = |extra: Value| -> ServiceConfig {
             let mut value = json!({
@@ -2889,6 +3549,70 @@ mod tests {
             serde_json::to_value(&on).expect("serialized")["noNewPrivileges"],
             json!(true)
         );
+    }
+
+    #[test]
+    fn container_options_leave_default_bodies_and_records_unchanged() {
+        let value = json!({
+            "name": "app", "template": "app", "instance": "app", "ipv4": "192.0.2.10",
+            "ports": [8080], "created": 0, "source": { "type": "image", "alias": "app" },
+            "pool": "default", "project": PROJECT, "bridge": BRIDGE, "gateway": "192.0.2.1"
+        });
+        for tenant in [
+            None,
+            Some(json!({ "id": "aaaaaaaa", "block": "192.0.2.248/29" })),
+        ] {
+            let mut value = value.clone();
+            if let Some(tenant) = tenant {
+                value["tenant"] = tenant;
+            }
+            let old: ServiceConfig = serde_json::from_value(value.clone()).unwrap();
+            let before = create_body(&old);
+            assert_eq!(
+                before["devices"]["eth0"]["security.port_isolation"],
+                "false"
+            );
+            if old.tenant.is_some() {
+                assert_eq!(before["devices"]["root"]["size"], "16GiB");
+            } else {
+                assert!(before["devices"]["root"].get("size").is_none());
+            }
+            let saved = serde_json::to_value(&old).unwrap();
+            assert!(saved.get("rootSize").is_none());
+            assert!(saved.get("portIsolation").is_none());
+            value["portIsolation"] = json!(false);
+            let explicit: ServiceConfig = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(create_body(&explicit), before);
+            assert_eq!(serde_json::to_value(explicit).unwrap(), saved);
+            value["rootSize"] = json!("30GiB");
+            value["portIsolation"] = json!(true);
+            let custom: ServiceConfig = serde_json::from_value(value).unwrap();
+            let mut expected = before;
+            expected["devices"]["root"]["size"] = json!("30GiB");
+            expected["devices"]["eth0"]["security.port_isolation"] = json!("true");
+            assert_eq!(create_body(&custom), expected);
+        }
+    }
+
+    #[test]
+    fn container_options_root_size_is_validated_for_both_container_kinds() {
+        let dir = Path::new(".");
+        for (kind, image) in [
+            ("oci", "registry.example/app"),
+            ("system", "images:alpine/3.20"),
+        ] {
+            let mut value = json!({ "name": "app", "kind": kind, "image": image,
+                "digest": format!("sha256:{}", "a".repeat(64)), "rootSize": "30GiB" });
+            let template = |value| serde_json::from_value::<Template>(value).unwrap();
+            assert!(validate_template(&template(value.clone()), dir).is_ok());
+            for size in ["0GiB", "bad", "-1GiB"] {
+                value["rootSize"] = json!(size);
+                assert!(
+                    validate_template(&template(value.clone()), dir).is_err(),
+                    "{kind}: {size}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3443,6 +4167,68 @@ pub fn base_image(row: &Value) -> Option<&str> {
         .filter(|image| image.len() == 64 && image.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Add explicit null observations when a row has no service record.
+pub(crate) fn without_record(mut view: Value) -> Value {
+    view["labels"] = json!({});
+    for key in ["id", "uuid", "createdAt", "startedAt", "limits", "data"] {
+        view[key] = Value::Null;
+    }
+    view
+}
+
+/// The instance's last start, normalized to UTC; Incus's zero time means never started.
+pub(crate) fn started_at(row: &Value) -> Option<String> {
+    let text = row["last_used_at"].as_str()?;
+    if !text.is_ascii() {
+        return None;
+    }
+    let (moment, offset) = if let Some(moment) = text.strip_suffix('Z') {
+        (moment, 0)
+    } else {
+        let at = text.len().checked_sub(6)?;
+        let (moment, zone) = text.split_at(at);
+        let sign = match zone.as_bytes()[0] {
+            b'+' => 1i64,
+            b'-' => -1,
+            _ => return None,
+        };
+        if zone.as_bytes()[3] != b':' {
+            return None;
+        }
+        if !zone[1..3]
+            .bytes()
+            .chain(zone[4..6].bytes())
+            .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let hours = zone[1..3].parse::<u32>().ok()?;
+        let minutes = zone[4..6].parse::<u32>().ok()?;
+        if hours > 23 || minutes > 59 {
+            return None;
+        }
+        (moment, sign * i64::from(hours * 3600 + minutes * 60))
+    };
+    let (whole, fraction) = match moment.split_once('.') {
+        Some((whole, fraction))
+            if !fraction.is_empty()
+                && fraction.len() <= 9
+                && fraction.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (whole, Some(fraction))
+        }
+        Some(_) => return None,
+        None => (moment, None),
+    };
+    let seconds = arca_mcp::auth::parse_rfc3339(&format!("{whole}Z"))?;
+    let seconds = u64::try_from(i64::try_from(seconds).ok()?.checked_sub(offset)?).ok()?;
+    let utc = arca_mcp::auth::format_rfc3339(seconds);
+    Some(match fraction {
+        Some(fraction) => format!("{}.{fraction}Z", utc.strip_suffix('Z')?),
+        None => utc,
+    })
+}
+
 /// A project instance with no service record.
 pub fn unknown_view(row: &Value) -> Option<Value> {
     let name = row["name"].as_str()?;
@@ -3455,7 +4241,7 @@ pub fn unknown_view(row: &Value) -> Option<Value> {
         .flat_map(|devices| devices.values())
         .find_map(|device| device["ipv4.address"].as_str())
         .unwrap_or("");
-    Some(json!({
+    Some(without_record(json!({
         "name": name,
         "template": "",
         "state": "unknown",
@@ -3464,7 +4250,7 @@ pub fn unknown_view(row: &Value) -> Option<Value> {
         "links": [],
         "published": null,
         "lanPort": null
-    }))
+    })))
 }
 
 /// A marked instance without a readable record: listed as failed and left alone.
@@ -3476,7 +4262,7 @@ pub fn failed_view(row: &Value) -> Option<Value> {
     let ipv4 = row["devices"]["eth0"]["ipv4.address"]
         .as_str()
         .unwrap_or("");
-    Some(json!({
+    Some(without_record(json!({
         "name": name,
         "template": row["config"][TEMPLATE_KEY].as_str().unwrap_or(""),
         "state": "failed",
@@ -3485,7 +4271,7 @@ pub fn failed_view(row: &Value) -> Option<Value> {
         "links": [],
         "published": null,
         "lanPort": null
-    }))
+    })))
 }
 
 /// The service rows of a project listing.
@@ -3536,6 +4322,9 @@ fn credential_patterns() -> &'static [(regex::Regex, &'static str)] {
             (r#"(?i)\b((?:access_|refresh_|id_|auth_)?token|api[_-]?key|apikey|auth[_-]?key|client_secret|secret|passw(?:or)?d)=[^\s&"'<>]+"#, "$1=[secret]"),
             (r#"(?i)(authorization["']?\s*[:=]\s*["']?)(?:(?:bearer|basic|token)\s+)?[^\s"',]+"#, "$1[secret]"),
             (r#"(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]{16,}=*"#, "$1 [secret]"),
+            // Repository installation tokens are minted in memory, never stored secret references.
+            // Covers both opaque and stateless GitHub installation-token formats.
+            (r"\bghs_[A-Za-z0-9_.-]+", "[secret]"),
             (r"\btskey-[A-Za-z0-9-]*", "[secret]"),
             (r"(?i)\b([a-z][a-z0-9+.-]*://[^\s:@/?#]*):[^\s@/?#]+@", "$1:[secret]@"),
             (r"\bomni_sk_[A-Za-z0-9*]+", "[secret]"),

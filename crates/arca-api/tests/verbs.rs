@@ -41,6 +41,7 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "plan_list",
             "action_propose",
             "plan_decline",
+            "plan_renew",
             "approval_submit",
             "action_approve",
             "peer_keys_sync",
@@ -57,10 +58,13 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "service_logs",
             "service_remove",
             "service_update",
+            "service_reconfigure",
             "service_import",
+            "service_rebind",
             "service_release",
             "service_connect",
             "service_disconnect",
+            "service_labels_set",
             "service_secret_set",
             "service_publish",
             "service_unpublish",
@@ -72,6 +76,10 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "owner_approval_request",
             "owner_approval_status",
             "owner_approval_list",
+            "owner_approval_begin",
+            "owner_approval_approve",
+            "owner_approval_deny",
+            "owner_approval_pending",
             "enroll_confirm",
             "gpu_attach",
             "gpu_detach",
@@ -88,6 +96,7 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "tenant_status",
             "tenant_usage",
             "tenant_remove",
+            "tenant_image_import",
             "deploy_confirm",
             "deploy_rollback",
             "deploy_remove",
@@ -106,6 +115,28 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "instance_move",
             "instance_move_status",
             "instance_move_finish",
+            "github_oauth_app_set",
+            "github_connect",
+            "github_connect_status",
+            "github_bindings",
+            "github_audit",
+            "github_runner_mint",
+            "github_mint_job",
+            "github_disconnect",
+            "github_link",
+            "os_update",
+            "reach_connect",
+            "reach_disconnect",
+            "reach_list",
+            "route_add",
+            "route_remove",
+            "route_list",
+            "instance_import",
+            "instance_import_undo",
+            "support_report",
+            "support_report_status",
+            "support_reports",
+            "support_report_ack",
         ]
     );
     assert_eq!(API_VERSION, "0.1.0");
@@ -121,6 +152,7 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
         ("plan_list", VerbClass::L, Scope::Viewer, false, false),
         ("action_propose", VerbClass::L, Scope::Viewer, false, false),
         ("plan_decline", VerbClass::L, Scope::Doctor, true, false),
+        ("plan_renew", VerbClass::L, Scope::Operator, true, false),
         ("approval_submit", VerbClass::L, Scope::Doctor, true, true),
         ("action_approve", VerbClass::L, Scope::Doctor, true, true),
         ("peer_keys_sync", VerbClass::L, Scope::Doctor, true, false),
@@ -132,12 +164,27 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
         ("postgres_delete", VerbClass::L, Scope::Doctor, true, true),
         ("ontology_query", VerbClass::L, Scope::Viewer, false, false),
         ("service_create", VerbClass::L, Scope::Doctor, true, false),
+        (
+            "service_labels_set",
+            VerbClass::L,
+            Scope::Doctor,
+            true,
+            false,
+        ),
         ("service_list", VerbClass::L, Scope::Viewer, false, false),
         ("service_status", VerbClass::L, Scope::Viewer, false, false),
         ("service_logs", VerbClass::L, Scope::Viewer, false, false),
         ("service_remove", VerbClass::L, Scope::Doctor, true, true),
         ("service_update", VerbClass::L, Scope::Doctor, true, true),
+        (
+            "service_reconfigure",
+            VerbClass::L,
+            Scope::Doctor,
+            true,
+            true,
+        ),
         ("service_import", VerbClass::L, Scope::Doctor, true, true),
+        ("service_rebind", VerbClass::L, Scope::Doctor, true, true),
         ("service_release", VerbClass::L, Scope::Doctor, true, true),
         ("gpu_attach", VerbClass::L, Scope::Doctor, true, false),
         ("gpu_detach", VerbClass::L, Scope::Doctor, true, true),
@@ -149,12 +196,40 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
         ("instance_start", VerbClass::L, Scope::Doctor, true, false),
         ("instance_stop", VerbClass::L, Scope::Doctor, true, true),
         ("instance_restart", VerbClass::L, Scope::Doctor, true, true),
+        (
+            "owner_approval_begin",
+            VerbClass::L,
+            Scope::Doctor,
+            true,
+            false,
+        ),
+        (
+            "owner_approval_approve",
+            VerbClass::L,
+            Scope::Doctor,
+            true,
+            false,
+        ),
+        (
+            "owner_approval_deny",
+            VerbClass::L,
+            Scope::Doctor,
+            true,
+            false,
+        ),
         ("enroll_confirm", VerbClass::L, Scope::Doctor, true, false),
         ("tenant_create", VerbClass::L, Scope::Doctor, true, false),
         ("tenant_list", VerbClass::L, Scope::Viewer, false, false),
         ("tenant_status", VerbClass::L, Scope::Viewer, false, false),
         ("tenant_usage", VerbClass::L, Scope::Viewer, false, false),
         ("tenant_remove", VerbClass::L, Scope::Doctor, true, true),
+        (
+            "tenant_image_import",
+            VerbClass::L,
+            Scope::Doctor,
+            true,
+            false,
+        ),
         ("deploy_confirm", VerbClass::L, Scope::Doctor, true, false),
         ("deploy_rollback", VerbClass::L, Scope::Doctor, true, true),
         ("deploy_remove", VerbClass::L, Scope::Doctor, true, true),
@@ -221,6 +296,72 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
             true,
             true,
         ),
+        (
+            "github_oauth_app_set",
+            VerbClass::L,
+            Scope::Doctor,
+            true,
+            false,
+        ),
+        ("github_connect", VerbClass::L, Scope::Operator, true, false),
+        (
+            "github_connect_status",
+            VerbClass::L,
+            Scope::Viewer,
+            false,
+            false,
+        ),
+        ("github_bindings", VerbClass::L, Scope::Viewer, false, false),
+        ("github_audit", VerbClass::L, Scope::Viewer, false, false),
+        (
+            "github_runner_mint",
+            VerbClass::L,
+            Scope::Operator,
+            true,
+            false,
+        ),
+        (
+            "github_mint_job",
+            VerbClass::L,
+            Scope::Operator,
+            true,
+            false,
+        ),
+        (
+            "github_disconnect",
+            VerbClass::L,
+            Scope::Operator,
+            true,
+            true,
+        ),
+        ("github_link", VerbClass::L, Scope::Doctor, true, true),
+        ("route_add", VerbClass::L, Scope::Doctor, true, false),
+        ("route_remove", VerbClass::L, Scope::Doctor, true, false),
+        ("route_list", VerbClass::L, Scope::Viewer, false, false),
+        ("instance_import", VerbClass::L, Scope::Doctor, true, false),
+        (
+            "instance_import_undo",
+            VerbClass::L,
+            Scope::Doctor,
+            true,
+            true,
+        ),
+        ("support_report", VerbClass::L, Scope::Viewer, false, false),
+        (
+            "support_report_status",
+            VerbClass::L,
+            Scope::Viewer,
+            false,
+            false,
+        ),
+        ("support_reports", VerbClass::L, Scope::Viewer, false, false),
+        (
+            "support_report_ack",
+            VerbClass::L,
+            Scope::Viewer,
+            false,
+            false,
+        ),
     ];
     for (name, class, scope, writes, destructive) in rows {
         let v = verb(name).expect("the verb is in the table");
@@ -235,7 +376,7 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
 fn ontology_query_schemas_equal_its_table_row() {
     let v = verb("ontology_query").expect("present");
     assert_eq!(
-        (v.params)(),
+        own_params(v),
         closed_with(json!({"id": {"type": "string", "maxLength": 128}}), &["id"])
     );
     let nullable_enum =
@@ -317,11 +458,15 @@ fn plan_verb_schemas_equal_their_table_rows() {
         ],
     );
 
-    let action_names = [
+    let action_names: &[&str] = &[
+        "reach_connect",
+        "reach_disconnect",
         "service_create",
         "service_remove",
         "service_update",
+        "service_reconfigure",
         "service_import",
+        "service_rebind",
         "service_release",
         "service_publish",
         "service_unpublish",
@@ -338,12 +483,18 @@ fn plan_verb_schemas_equal_their_table_rows() {
         "instance_restart",
         "tenant_create",
         "tenant_remove",
+        "tenant_image_import",
         "deploy_remove",
         "function_create",
         "function_remove",
         "host_network_restore",
         "instance_move",
         "instance_move_finish",
+        "route_add",
+        "route_remove",
+        "instance_import",
+        "instance_import_undo",
+        "github_link",
     ];
     let action_proposal = open(
         json!({
@@ -373,9 +524,11 @@ fn plan_verb_schemas_equal_their_table_rows() {
             "expiresAt": { "type": "integer" },
             "statement": { "type": "string" },
             "host": { "type": "string" },
+            "heldForSession": { "type": "boolean" },
             "approvedIn": { "type": "string" },
             "approvedBy": { "type": "string" },
             "approval": { "type": "object" },
+            "declinedIn": { "type": "string" },
         }),
         &[
             "kind",
@@ -397,7 +550,7 @@ fn plan_verb_schemas_equal_their_table_rows() {
     });
 
     let list = verb("plan_list").expect("present");
-    assert_eq!((list.params)(), closed(json!({})));
+    assert_eq!(own_params(list), closed(json!({})));
     assert_eq!(
         (list.result)(),
         open(
@@ -408,7 +561,7 @@ fn plan_verb_schemas_equal_their_table_rows() {
 
     let propose = verb("action_propose").expect("present");
     assert_eq!(
-        (propose.params)(),
+        own_params(propose),
         closed_with(
             json!({
                 "action": { "type": "string", "enum": action_names },
@@ -453,6 +606,39 @@ fn plan_verb_schemas_equal_their_table_rows() {
             &["plan", "retained"]
         )
     );
+
+    // plan_renew takes nothing and answers with each plan it made again and each lapsed plan it did not, with why.
+    let renew = verb("plan_renew").expect("present");
+    assert_eq!((renew.params)(), closed_with(json!({}), &[]));
+    assert_eq!(
+        (renew.result)(),
+        open(
+            json!({
+                "renewed": { "type": "array", "items": open(
+                    json!({
+                        "plan": hex64(),
+                        "entry": { "type": "string" },
+                        "objects": { "type": "array", "items": obj.clone() },
+                        "createdAt": { "type": "integer" },
+                        "expiresAt": { "type": "integer" },
+                    }),
+                    &["plan", "entry", "objects", "createdAt", "expiresAt"]
+                ) },
+                "notRenewed": { "type": "array", "items": open(
+                    json!({
+                        "plan": hex64(),
+                        "entry": { "type": "string" },
+                        "why": { "type": "string" },
+                    }),
+                    &["plan", "entry", "why"]
+                ) },
+            }),
+            &["renewed", "notRenewed"]
+        )
+    );
+    assert!(!may_call(Scope::Viewer, renew));
+    assert!(!may_call(Scope::Doctor, renew));
+    assert!(may_call(Scope::Operator, renew));
 
     let submit = verb("approval_submit").expect("present");
     assert_eq!(
@@ -539,7 +725,7 @@ fn peer_keys_sync_takes_lines_and_an_optional_signed_statement_and_never_echoes_
 #[test]
 fn arca_status_schemas_equal_its_table_row() {
     let v = verb("arca_status").expect("present");
-    assert_eq!((v.params)(), closed(json!({})));
+    assert_eq!(own_params(v), closed(json!({})));
     assert_eq!(
         (v.result)(),
         open(
@@ -621,6 +807,25 @@ fn arca_status_schemas_equal_its_table_row() {
                         "passkeys": { "type": ["integer", "null"], "minimum": 0 },
                     },
                     "required": ["url", "open", "reason", "passkeys"],
+                },
+                "update": {
+                    "type": "object",
+                    "properties": {
+                        "automatic": { "type": "boolean" },
+                        "channel": { "type": "string", "enum": ["stable", "prerelease"] },
+                        "window": { "type": ["string", "null"] },
+                        "current": { "type": "string" },
+                        "available": { "type": ["string", "null"] },
+                        "lastCheckAt": { "type": ["integer", "null"] },
+                        "lastResult": { "type": ["string", "null"] },
+                        "lastReason": { "type": ["string", "null"] },
+                        "lastUpdateAt": { "type": ["integer", "null"] },
+                        "failed": { "type": "boolean" },
+                    },
+                    "required": [
+                        "automatic", "channel", "window", "current", "available", "lastCheckAt",
+                        "lastResult", "lastReason", "lastUpdateAt", "failed"
+                    ],
                 }
             }),
             &[
@@ -640,7 +845,7 @@ fn arca_status_schemas_equal_its_table_row() {
 #[test]
 fn alerts_list_takes_no_argument_and_requires_every_key_of_its_result_and_events() {
     let v = verb("alerts_list").expect("present");
-    assert_eq!((v.params)(), closed(json!({})));
+    assert_eq!(own_params(v), closed(json!({})));
     let result = (v.result)();
     let event = &result["properties"]["resolvedRecent"]["items"];
     let firing = &result["properties"]["firing"]["items"];
@@ -709,7 +914,7 @@ fn alerts_list_takes_no_argument_and_requires_every_key_of_its_result_and_events
 fn node_metrics_params_and_result_equal_its_table_row() {
     let v = verb("node_metrics").expect("present");
     assert_eq!(
-        (v.params)(),
+        own_params(v),
         closed_with(
             json!({ "minutes": { "type": "integer", "minimum": 1, "maximum": 60 } }),
             &[]
@@ -739,7 +944,7 @@ fn node_metrics_result_has_no_renter_gate_at_any_depth() {
 #[test]
 fn watch_report_schemas_equal_its_table_row() {
     let v = verb("watch_report").expect("present");
-    assert_eq!((v.params)(), closed(json!({})));
+    assert_eq!(own_params(v), closed(json!({})));
     let instance = json!({
         "type": "object",
         "properties": {
@@ -761,7 +966,12 @@ fn watch_report_schemas_equal_its_table_row() {
             },
             "privileged": { "type": "boolean" },
             "identity": { "type": "boolean" },
-            "configHash": hex64()
+            "configHash": hex64(),
+            "serviceMark": {
+                "type":"object", "additionalProperties":false,
+                "properties": {"entry":{"type":"string"},"why":{"type":"string","enum":["serviceNameMismatch"]}},
+                "required":["entry","why"]
+            }
         },
         "required": ["name", "kind", "status", "owner", "privileged", "identity", "configHash"]
     });
@@ -800,7 +1010,7 @@ fn watch_report_schemas_equal_its_table_row() {
 #[test]
 fn token_list_schemas_equal_its_table_row() {
     let v = verb("token_list").expect("present");
-    assert_eq!((v.params)(), closed(json!({})));
+    assert_eq!(own_params(v), closed(json!({})));
     assert_eq!(
         (v.result)(),
         open(
@@ -813,7 +1023,9 @@ fn token_list_schemas_equal_its_table_row() {
                             "id": { "type": "string" },
                             "scope": { "type": "string", "enum": ["viewer", "doctor", "operator"] },
                             "tools": { "type": "array", "items": { "type": "string" } },
-                            "admin": { "type": "boolean" }
+                            "admin": { "type": "boolean" },
+                            "stored": { "type": "boolean" },
+                            "console": { "type": "boolean" }
                         },
                         "required": ["id", "scope"]
                     }
@@ -1052,6 +1264,16 @@ fn class_and_scope_spell_the_document_values() {
 
 // Expected-schema helpers. They build the same shape the table row names: a closed params object or an open result object.
 
+/// A verb's params without the optional `node` every read takes: the verb's own fields, as its golden row has them.
+/// `node` is checked on its own (`node_is_an_optional_argument_of_every_read_and_of_action_propose_only`).
+fn own_params(v: &arca_api::Verb) -> Value {
+    let mut params = (v.params)();
+    if let Some(properties) = params["properties"].as_object_mut() {
+        properties.remove(arca_api::verbs::NODE);
+    }
+    params
+}
+
 fn closed(props: Value) -> Value {
     closed_with(props, &[])
 }
@@ -1175,6 +1397,95 @@ fn gpu_section() -> Value {
     )
 }
 
+/// The power block: every source with a figure or a reason, the measured sum and what it leaves out.
+fn power() -> Value {
+    let sum = || json!({ "type": ["number", "null"] });
+    let text = || json!({ "type": ["string", "null"] });
+    let mut schema = open(
+        json!({
+            "cpu": open(
+                json!({
+                    "powerW": sum(),
+                    "reason": text(),
+                    "added": { "type": "boolean" },
+                    "packages": {
+                        "type": "array",
+                        "items": open(
+                            json!({
+                                "zone": { "type": "string" },
+                                "name": { "type": "string" },
+                                "powerW": sum(),
+                                "reason": text()
+                            }),
+                            &["zone", "name", "powerW", "reason"]
+                        )
+                    }
+                }),
+                &["powerW", "reason", "added", "packages"]
+            ),
+            "gpu": open(
+                json!({
+                    "powerW": sum(),
+                    "reason": text(),
+                    "cards": {
+                        "type": "array",
+                        "items": open(
+                            json!({
+                                "pci": text(),
+                                "card": text(),
+                                "source": { "type": "string", "enum": ["nvidia-smi", "hwmon"] },
+                                "basis": text(),
+                                "powerW": sum(),
+                                "reason": text()
+                            }),
+                            &["pci", "card", "source", "basis", "powerW", "reason"]
+                        )
+                    }
+                }),
+                &["powerW", "reason", "cards"]
+            ),
+            "chip": open(
+                json!({
+                    "powerW": sum(),
+                    "reason": text(),
+                    "added": { "type": "boolean" },
+                    "sensors": {
+                        "type": "array",
+                        "items": open(
+                            json!({
+                                "pci": text(),
+                                "card": text(),
+                                "label": text(),
+                                "wholeChip": { "type": "boolean" },
+                                "basis": { "type": "string" },
+                                "powerW": sum(),
+                                "reason": text()
+                            }),
+                            &["pci", "card", "label", "wholeChip", "basis", "powerW", "reason"]
+                        )
+                    }
+                }),
+                &["powerW", "reason", "added", "sensors"]
+            ),
+            "measuredPowerW": sum(),
+            "notAdded": { "type": "array", "items": { "type": "string" } },
+            "notIncluded": { "type": "array", "items": { "type": "string" } }
+        }),
+        &[
+            "cpu",
+            "gpu",
+            "chip",
+            "measuredPowerW",
+            "notAdded",
+            "notIncluded",
+        ],
+    );
+    schema["description"] = json!(
+        "measuredPowerW holds each part once: every discrete GPU's own figure, and either the whole-chip sensors (which hold the CPU packages) or else the CPU packages. A sensor that may or may not include the CPU is never added. notAdded names what was measured and left out because it overlaps; notIncluded names what the sum does not hold. It is not the machine's power at the wall."
+    );
+    schema
+}
+
 fn host_sample() -> Value {
     json!({
         "type": "object",
@@ -1185,7 +1496,10 @@ fn host_sample() -> Value {
                     "usedPct": { "type": ["number", "null"] },
                     "cores": { "type": "integer" },
                     "coresKnown": { "type": "boolean" },
-                    "reason": { "type": ["string", "null"] }
+                    "reason": { "type": ["string", "null"] },
+                    "threads": { "type": ["integer", "null"] },
+                    "physicalCores": { "type": ["integer", "null"] },
+                    "busyThreads": { "type": ["number", "null"] }
                 }),
                 &["usedPct", "cores", "coresKnown", "reason"]
             ),
@@ -1270,7 +1584,28 @@ fn host_sample() -> Value {
                     &["project", "name", "why"]
                 ),
                 "description": "The running instances whose CPU and memory this sample's tick did not read, and why; in the mean, the newest sample's. Each tick reads every running instance's own live state, one after another, 2 seconds each and 4 seconds for all; the ones asked longest ago go first, so each is read within a few ticks. An instance named here is still counted, with its CPU and memory left out of that tick's export. Empty when every one was read, or when the instance list itself could not be read."
-            }
+            },
+            "power": power(),
+            "instanceCpu": open(
+                json!({
+                    "instances": {
+                        "type": "array",
+                        "items": open(
+                            json!({
+                                "project": { "type": "string" },
+                                "name": { "type": "string" },
+                                "busyThreads": { "type": ["number", "null"] },
+                                "reason": { "type": ["string", "null"] }
+                            }),
+                            &["project", "name", "busyThreads", "reason"]
+                        )
+                    },
+                    "omitted": { "type": "integer" },
+                    "omittedBusyThreads": { "type": "number" },
+                    "reason": { "type": ["string", "null"] }
+                }),
+                &["instances", "omitted", "omittedBusyThreads", "reason"]
+            )
         },
         "required": [
             "at", "cpu", "load", "memory", "psi", "cpuTempC", "gpuBusyPct", "gpu", "pools", "network", "projects",
@@ -1319,6 +1654,85 @@ fn service_wiring_schemas_equal_the_frozen_contract() {
     }
 }
 
+#[test]
+fn service_observation_schemas_admit_nullable_identity_times_limits_and_volume_and_stay_closed() {
+    for name in ["service_status", "service_list"] {
+        let result = (verb(name).unwrap().result)();
+        let row = if name == "service_list" {
+            &result["properties"]["services"]["items"]
+        } else {
+            &result
+        };
+        assert_eq!(row["additionalProperties"], false);
+        for key in ["id", "uuid", "createdAt", "startedAt", "limits", "data"] {
+            let field = &row["properties"][key];
+            assert!(field.is_object(), "{name}: {key}");
+            assert!(conforms(field, &Value::Null).is_ok(), "{name}: {key}");
+        }
+        assert_eq!(row["properties"]["limits"]["additionalProperties"], false);
+        assert!(conforms(&row["properties"]["limits"], &json!({"cpu": "2", "memory": "1GiB", "diskRead": "10MiB", "diskWrite": "5MiB", "ingress": "20Mbit", "egress": "10Mbit"})).is_ok());
+        for hotplug in [true, false] {
+            assert!(
+                conforms(
+                    &row["properties"]["limits"],
+                    &json!({"cpu":"2", "memory":"4GiB", "memoryHotplug":hotplug})
+                )
+                .is_ok()
+            );
+        }
+        for invalid in [json!(null), json!("false"), json!(0)] {
+            assert!(
+                conforms(
+                    &row["properties"]["limits"],
+                    &json!({"cpu":"2", "memory":"4GiB", "memoryHotplug":invalid})
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(row["properties"]["data"]["additionalProperties"], false);
+        assert!(conforms(&row["properties"]["id"], &json!("svc_bad")).is_err());
+        assert!(
+            conforms(
+                &row["properties"]["data"],
+                &json!({"volume": "box-data", "path": "/data"})
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn service_observation_schemas_equal_the_frozen_contract() {
+    let rows: Value =
+        serde_json::from_str(include_str!("fixtures/service-observations.json")).unwrap();
+    for name in ["service_status", "service_list"] {
+        assert_eq!((verb(name).unwrap().result)(), rows[name], "{name}");
+    }
+}
+
+#[test]
+fn status_observations_do_not_expand_create_or_import_rows() {
+    for name in ["service_create", "service_import"] {
+        let result = (verb(name).unwrap().result)();
+        let row = if name == "service_import" {
+            &result["properties"]["service"]
+        } else {
+            &result
+        };
+        for key in [
+            "id",
+            "uuid",
+            "createdAt",
+            "startedAt",
+            "limits",
+            "data",
+            "labels",
+        ] {
+            assert!(row["properties"].get(key).is_none(), "{name}: {key}");
+        }
+    }
+}
+
 /// A schema as the parity check compares it: annotations dropped, an open `additionalProperties` dropped, and `required`
 /// sorted, since its order never changes a schema.
 fn parity_shape(schema: &Value) -> Value {
@@ -1354,7 +1768,7 @@ fn omni_schemas_equal_the_golden_and_every_omni_verb_is_untrusted() {
     for row in rows {
         let v = verb(row["name"].as_str().unwrap()).unwrap();
         assert_eq!(
-            parity_shape(&(v.params)()),
+            parity_shape(&own_params(v)),
             parity_shape(&row["inputSchema"]),
             "{}",
             v.name
@@ -1439,7 +1853,9 @@ fn every_destructive_verb_takes_an_optional_boolean_confirm_and_no_other_verb_do
             "postgres_delete",
             "service_remove",
             "service_update",
+            "service_reconfigure",
             "service_import",
+            "service_rebind",
             "service_release",
             "gpu_detach",
             "storage_add",
@@ -1452,6 +1868,10 @@ fn every_destructive_verb_takes_an_optional_boolean_confirm_and_no_other_verb_do
             "function_remove",
             "instance_move",
             "instance_move_finish",
+            "github_disconnect",
+            "github_link",
+            "reach_disconnect",
+            "instance_import_undo",
         ]
     );
     for v in verbs() {
@@ -1664,7 +2084,7 @@ fn action_propose_describes_the_args_of_every_action_with_an_example_it_takes() 
         .iter()
         .map(|action| action.as_str().expect("a name"))
         .collect();
-    assert_eq!(actions.len(), 26);
+    assert_eq!(actions.len(), 36);
     let args = &params["properties"]["args"];
     assert_eq!(args["type"], json!("object"));
     assert_eq!(args["x-arca-by"], json!("action"));
@@ -1681,6 +2101,9 @@ fn action_propose_describes_the_args_of_every_action_with_an_example_it_takes() 
         }
         let fields = own["properties"].as_object_mut().expect("properties");
         fields.remove("approval");
+        if *action == "service_rebind" {
+            fields.remove("binding");
+        }
         for field in kernel_filled(action) {
             let said = fields[*field]["description"]
                 .as_str()
@@ -1786,6 +2209,11 @@ fn a_field_the_kernel_fills_in_is_taken_at_the_door_with_any_value() {
         for field in fields {
             let rule = &own["properties"][*field];
             assert!(rule.is_object(), "{action} takes {field}");
+            let off_rule = if conforms(rule, &off_rule).is_ok() {
+                json!(7)
+            } else {
+                off_rule.clone()
+            };
             assert!(
                 conforms(rule, &off_rule).is_err(),
                 "{action}/{field}: off its rule"
@@ -1811,5 +2239,408 @@ fn a_field_the_kernel_fills_in_is_taken_at_the_door_with_any_value() {
             &json!({ "action": "snapshot_delete", "args": row })
         ),
         Ok(())
+    );
+}
+
+/// `node` names a linked node: every read the door serves takes it, and `action_propose`, always optional. The only reads
+/// without it are the `owner_approval_*` ones, whose rows are the calling token's own, and the `support_*` ones, whose
+/// reports are filed, read and picked up on the node they are filed with; no write verb takes it.
+#[test]
+fn node_is_an_optional_argument_of_every_read_and_of_action_propose_only() {
+    use arca_api::verbs::NODE;
+    for v in verbs() {
+        let params = (v.params)();
+        assert_eq!(
+            params["properties"].get(NODE).is_some(),
+            v.takes_node(),
+            "{}",
+            v.name
+        );
+        let required = params["required"].as_array().cloned().unwrap_or_default();
+        assert!(!required.contains(&json!(NODE)), "{}", v.name);
+        if v.takes_node() {
+            assert!(!v.writes, "{} writes", v.name);
+            assert_eq!(params["properties"][NODE]["type"], json!("string"));
+        } else {
+            assert!(
+                v.writes
+                    || v.name.starts_with("owner_approval_")
+                    || v.name.starts_with("support_report"),
+                "the read {} takes no node",
+                v.name
+            );
+        }
+    }
+    // A relayed answer names its node in `linkedNode`: no result may have that field, so a relayed answer keeps every
+    // field the node wrote and fits the tool's own schema.
+    for v in verbs() {
+        assert!(
+            !mentions_key(&(v.result)(), arca_api::verbs::LINKED_NODE),
+            "{} has a result field named linkedNode",
+            v.name
+        );
+    }
+    assert!(verb("action_propose").expect("present").takes_node());
+    assert!(verb("watch_report").expect("present").takes_node());
+    assert!(verb("route_list").expect("present").takes_node());
+    assert!(verb("reach_list").expect("present").takes_node());
+}
+
+/// The support verbs: a viewer files a report and reads its state and the feed; only an operator, or a token whose list
+/// names it, marks one picked up. The params are closed and capped as the handler caps them; the feed's text is untrusted.
+#[test]
+fn support_verbs_have_their_schemas_scopes_and_marks() {
+    let report = verb("support_report").expect("present");
+    let params = (report.params)();
+    assert_eq!(params["required"], json!(["title", "body"]));
+    assert_eq!(params["additionalProperties"], json!(false));
+    assert_eq!(params["properties"]["title"]["maxLength"], json!(200));
+    assert_eq!(params["properties"]["title"]["minLength"], json!(1));
+    assert_eq!(params["properties"]["body"]["maxLength"], json!(16_384));
+    assert_eq!(
+        params["properties"]["severity"]["enum"],
+        json!(["low", "medium", "high", "urgent"])
+    );
+    assert!(conforms(&params, &json!({ "title": "t", "body": "b", "extra": 1 })).is_err());
+    assert!(conforms(&params, &json!({ "title": "x".repeat(201), "body": "b" })).is_err());
+    assert_eq!(
+        conforms(&params, &json!({ "title": "t", "body": "b" })),
+        Ok(())
+    );
+    // A report records something durable, so it is not advertised read-only; neither is an ack. The two reads are.
+    assert!(!report.read_only_hint());
+    assert!(
+        !verb("support_report_ack")
+            .expect("present")
+            .read_only_hint()
+    );
+    assert!(
+        verb("support_report_status")
+            .expect("present")
+            .read_only_hint()
+    );
+    assert!(verb("support_reports").expect("present").read_only_hint());
+    // Only the feed carries a caller's words.
+    for (name, untrusted) in [
+        ("support_report", false),
+        ("support_report_status", false),
+        ("support_reports", true),
+        ("support_report_ack", false),
+    ] {
+        assert_eq!(verb(name).expect("present").untrusted, untrusted, "{name}");
+    }
+    let record =
+        &(verb("support_reports").expect("present").result)()["properties"]["reports"]["items"];
+    assert_eq!(
+        record["required"],
+        json!([
+            "schema",
+            "id",
+            "at",
+            "node",
+            "tokenId",
+            "scope",
+            "state",
+            "pickedUpAt",
+            "untrusted",
+            "report"
+        ])
+    );
+}
+
+/// `support_reports` and `support_report_ack` are the verbs a token reaches only as an operator or by naming them: a viewer
+/// or a doctor with no list, or with a list that leaves the verb out, is refused; a viewer whose list names it is admitted.
+#[test]
+fn the_support_feed_and_ack_need_an_operator_or_a_list_that_names_them() {
+    use arca_api::may_call_listed;
+    use arca_api::verbs::NAMED_ONLY;
+    assert_eq!(
+        NAMED_ONLY,
+        ["support_reports", "support_report_ack", "github_link"]
+    );
+    let list = |tools: &[&str]| {
+        tools
+            .iter()
+            .map(|tool| tool.to_string())
+            .collect::<Vec<_>>()
+    };
+    for name in NAMED_ONLY {
+        let v = verb(name).expect("present");
+        let other = NAMED_ONLY.iter().find(|n| **n != name).expect("the other");
+        assert!(!may_call_listed(Scope::Viewer, None, v), "{name}");
+        assert!(!may_call_listed(Scope::Doctor, None, v), "{name}");
+        assert!(may_call_listed(Scope::Operator, None, v), "{name}");
+        assert!(may_call_listed(Scope::Admin, None, v), "{name}");
+        assert!(
+            may_call_listed(v.min_scope, Some(&list(&[name])), v),
+            "{name}"
+        );
+        assert!(
+            v.min_scope > Scope::Viewer || may_call_listed(Scope::Viewer, Some(&list(&[name])), v),
+            "{name}"
+        );
+        assert!(
+            may_call_listed(Scope::Doctor, Some(&list(&["service_list", name])), v),
+            "{name}"
+        );
+        assert!(
+            !may_call_listed(Scope::Viewer, Some(&list(&[other])), v),
+            "{name}"
+        );
+        assert!(
+            !may_call_listed(Scope::Operator, Some(&list(&[other])), v),
+            "{name}"
+        );
+    }
+    // Every other verb is as before: the scope order and the list.
+    let narrow = list(&["service_list"]);
+    for v in verbs().iter().filter(|v| !NAMED_ONLY.contains(&v.name)) {
+        for scope in [Scope::Viewer, Scope::Doctor, Scope::Operator, Scope::Admin] {
+            assert_eq!(
+                may_call_listed(scope, None, v),
+                may_call(scope, v),
+                "{}",
+                v.name
+            );
+            assert_eq!(
+                may_call_listed(scope, Some(&narrow), v),
+                may_call(scope, v) && v.name == "service_list",
+                "{}",
+                v.name
+            );
+        }
+    }
+}
+
+#[test]
+fn journal_binding_fixture_has_a_closed_bounded_schema_and_keeps_legacy_results() {
+    let schema = (verb("journal_list").unwrap().result)();
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/journal-list.json")).unwrap();
+    conforms(&schema, &fixture).unwrap();
+    let mut old_client = schema.clone();
+    let properties = old_client["properties"].as_object_mut().unwrap();
+    properties.remove("bindings");
+    properties.remove("bindingsTruncated");
+    conforms(&old_client, &fixture).expect("old clients ignore the new top-level keys");
+    conforms(&schema, &json!({"records":[]})).unwrap();
+    assert_eq!(schema["properties"]["bindings"]["maxItems"], 100);
+    for pointer in [
+        "/bindings/0",
+        "/bindings/0/from",
+        "/bindings/0/to/instance",
+        "/bindings/0/from/data_volume",
+    ] {
+        let mut invalid = fixture.clone();
+        invalid.pointer_mut(pointer).unwrap()["unexpected"] = json!("private");
+        assert!(
+            conforms(&schema, &invalid).is_err(),
+            "{pointer} must be closed"
+        );
+    }
+    let mut invalid = fixture.clone();
+    invalid["bindings"][0]["kind"] = json!("effect");
+    assert!(conforms(&schema, &invalid).is_err());
+    invalid = fixture.clone();
+    invalid["bindings"][0]["from"]["instance"]["kind"] = json!("volume");
+    assert!(conforms(&schema, &invalid).is_err());
+    invalid = fixture.clone();
+    invalid["bindings"][0]["to"]["data_volume"]
+        .as_object_mut()
+        .unwrap()
+        .remove("parent");
+    assert!(conforms(&schema, &invalid).is_err());
+    invalid = fixture.clone();
+    invalid["bindings"] = json!(vec![fixture["bindings"][0].clone(); 101]);
+    assert!(conforms(&schema, &invalid).is_err());
+    let mut no_volume = fixture;
+    no_volume["bindings"][0]["from"]["data_volume"] = Value::Null;
+    no_volume["bindings"][0]["to"]["data_volume"] = Value::Null;
+    no_volume["bindings"][0]["afterEffect"] = Value::Null;
+    conforms(&schema, &no_volume).unwrap();
+}
+
+#[test]
+fn a_rebind_proposal_accepts_only_the_callers_name() {
+    let schema = (verb("action_propose").unwrap().params)();
+    let branch = schema["properties"]["args"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|branch| branch["title"] == "service_rebind")
+        .unwrap();
+    assert!(branch["properties"].get("binding").is_none());
+    assert!(conforms(branch, &json!({"name":"sample","binding":{}})).is_err());
+}
+
+#[test]
+fn reach_verbs_and_their_proposals_stay_outside_service_limited_tokens() {
+    use arca_api::limits::{ServiceLimit, check};
+    let limited = ServiceLimit::parse("node-ts,edge").expect("two named services");
+    for (name, args) in [
+        (
+            "reach_connect",
+            json!({"kind":"tailscale","name":"node-ts"}),
+        ),
+        ("reach_disconnect", json!({"name":"node-ts"})),
+        ("reach_list", json!({})),
+        (
+            "action_propose",
+            json!({"action":"reach_connect","args":{"kind":"tailscale","name":"node-ts"}}),
+        ),
+        (
+            "action_propose",
+            json!({"action":"reach_disconnect","args":{"name":"node-ts"}}),
+        ),
+    ] {
+        assert!(
+            check(verb(name).expect("registered verb"), &limited, &args).is_err(),
+            "{name} reaches the node beyond a token's named services"
+        );
+    }
+}
+
+#[test]
+fn service_label_reads_are_untrusted() {
+    for name in ["service_list", "service_status"] {
+        assert!(verb(name).expect("service read").untrusted, "{name}");
+    }
+}
+
+#[test]
+fn service_labels_are_a_doctor_write_with_closed_contracts() {
+    let v = verb("service_labels_set").expect("labels verb");
+    assert_eq!(v.min_scope, Scope::Doctor);
+    assert!(v.writes);
+    assert!(!v.destructive);
+    let params = (v.params)();
+    assert_eq!(params["additionalProperties"], false);
+    assert!(
+        conforms(
+            &params,
+            &json!({"name":"box", "labels":{"empty":"", "gone":null}})
+        )
+        .is_ok()
+    );
+    assert!(conforms(&params, &json!({"name":"box", "labels":{"bad":true}})).is_err());
+    let result = (v.result)();
+    assert_eq!(result["additionalProperties"], false);
+    assert!(conforms(&result, &json!({"labels":{"empty":""}, "code":"confirmed"})).is_ok());
+    assert!(conforms(&result, &json!({"labels":{}, "code":"not_applied"})).is_err());
+    assert!(conforms(&result, &json!({"labels":{"bad":null}, "code":"confirmed"})).is_err());
+    assert!(
+        conforms(
+            &result,
+            &json!({"labels":{}, "code":"confirmed", "extra":true})
+        )
+        .is_err()
+    );
+    for name in ["service_status", "service_list"] {
+        let schema = (verb(name).unwrap().result)();
+        let row = if name == "service_list" {
+            &schema["properties"]["services"]["items"]
+        } else {
+            &schema
+        };
+        assert!(
+            row["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("labels"))
+        );
+        assert!(conforms(&row["properties"]["labels"], &json!({"hold":"true"})).is_ok());
+    }
+}
+
+#[test]
+fn tenant_image_import_exposes_closed_success_and_refusal_outcomes() {
+    let schema = (verb("tenant_image_import").unwrap().result)();
+    for kind in ["imported", "completed", "alreadyPresent"] {
+        let reply = json!({ "tenant": "abcdefgh", "project": "arcak-t-abcdefgh",
+            "fingerprint": "a".repeat(64), "alias": "app", "kind": kind,
+            "imageWrite": kind == "imported", "aliasWrite": kind != "alreadyPresent" });
+        conforms(&schema, &reply).expect("closed success");
+        let mut bad = reply.clone();
+        bad["kind"] = json!("other");
+        assert!(conforms(&schema, &bad).is_err());
+    }
+    let refusals = &schema["x-arca-refusal-data"];
+    for code in [
+        "StaleCard",
+        "AliasTaken",
+        "SourceMissing",
+        "PartialImport",
+        "ImportFailed",
+    ] {
+        let data = json!({ "refusal": code, "imageState": "present", "aliasState": "absent",
+            "imageWrite": true, "aliasWrite": false, "fingerprint": "a".repeat(64),
+            "properties": { "extra": "from default" }, "proposeAgain": true });
+        conforms(refusals, &data).expect("closed refusal");
+        let mut bad = data.clone();
+        bad["refusal"] = json!("PropertiesDiffer");
+        assert!(
+            conforms(refusals, &bad).is_err(),
+            "different properties are an explicit card, not a blind refusal"
+        );
+        let mut bad = data.clone();
+        bad["imageState"] = json!("other");
+        assert!(conforms(refusals, &bad).is_err());
+    }
+    conforms(refusals, &json!({ "refusal": "NotApproved" })).unwrap();
+}
+
+#[test]
+fn reach_disconnect_has_a_closed_result_and_doctor_scope() {
+    let v = verb("reach_disconnect").unwrap();
+    assert_eq!(v.min_scope, Scope::Doctor);
+    assert!(v.destructive && v.writes);
+    let schema = (v.result)();
+    assert_eq!(
+        conforms(&schema, &json!({"removed":true,"edge":null})),
+        Ok(())
+    );
+    assert!(
+        conforms(
+            &schema,
+            &json!({"removed":true,"edge":null,"signInUrl":"private"})
+        )
+        .is_err()
+    );
+    assert!(conforms(&schema, &json!({"removed":true})).is_err());
+    assert!(
+        (v.summary_text)(&json!({"removed":true,"edge":null})).contains("Tailscale's admin page")
+    );
+}
+
+#[test]
+fn the_frozen_wiring_contract_covers_exactly_its_named_verbs() {
+    use std::collections::BTreeSet;
+    let rows: Value = serde_json::from_str(include_str!("fixtures/service-wiring.json")).unwrap();
+    let actual: BTreeSet<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    let expected: BTreeSet<_> = [
+        "service_connect",
+        "service_disconnect",
+        "service_publish",
+        "service_secret_set",
+        "service_unpublish",
+        "service_rebind",
+        "reach_connect",
+        "reach_list",
+        "reach_disconnect",
+    ]
+    .into_iter()
+    .collect();
+    let missing: Vec<_> = expected.difference(&actual).copied().collect();
+    let extra: Vec<_> = actual.difference(&expected).copied().collect();
+    assert_eq!(
+        actual,
+        expected,
+        "missing frozen wiring row: {}; unexpected frozen wiring row: {}",
+        missing.join(", "),
+        extra.join(", ")
     );
 }

@@ -375,6 +375,7 @@ struct Rig {
     requests: Arc<ApprovalRequests>,
     /// Why the page is closed, while a test says it is: what `serve` reads from the loopback door of a localhost page.
     closed: Arc<Mutex<Option<String>>>,
+    reach_state: Arc<Mutex<String>>,
     _runtime: Runtime,
 }
 
@@ -550,6 +551,9 @@ impl Rig {
         let clock_fn: Clock = Arc::new(move || page_clock.load(Ordering::SeqCst));
         let logs = Arc::new(Mutex::new(Vec::new()));
         let captured_logs = Arc::clone(&logs);
+        let reach_state = Arc::new(Mutex::new("waiting-sign-in".to_string()));
+        let rows_state = reach_state.clone();
+        let sign_state = reach_state.clone();
         let page = approve_page::Page::new(
             origin.to_string(),
             Arc::clone(&kernel),
@@ -560,6 +564,10 @@ impl Rig {
         .with_canvas_origin(&format!("http://{}", upstream.addr))
         .with_chat_timeouts(chat_idle, chat_total)
         .with_actions(actions)
+        .with_reach(approve_page::ReachReads {
+            rows: Arc::new(move || Ok(vec![json!({"name":"node-ts","kind":"tailscale","edge":"edge","state":*rows_state.lock().unwrap()})])),
+            sign_in: Arc::new(move |name| Ok((name == "node-ts" && *sign_state.lock().unwrap() == "waiting-sign-in").then(|| "https://login.tailscale.com/a/synthetic123".to_string()))),
+        })
         .with_approval_requests(Arc::clone(&requests))
         .with_log(Arc::new(move |line| {
             captured_logs
@@ -615,6 +623,7 @@ impl Rig {
             action_runs,
             requests,
             closed,
+            reach_state,
             _runtime: runtime,
         };
         (rig, key)
@@ -3004,6 +3013,12 @@ fn canvas_chat_needs_a_session_before_any_upstream_connect() {
     assert!(rig.upstream.chat_requests().is_empty());
 }
 
+/// The Origin rule's refusal, whole: what the person does next, and nothing of the rule (issue 325).
+const NOT_FROM_THIS_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Arca</title></head><body><p>This request did not come from this page. Open the page again and press the button there.</p></body></html>";
+
+/// The same refusal to a request with no Fetch Metadata header at all, as from a browser too old for the page.
+const TOO_OLD_FOR_THIS_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Arca</title></head><body><p>This browser is too old for this page. Open the page again in a current browser and press the button there.</p></body></html>";
+
 #[test]
 fn canvas_chat_refuses_a_foreign_origin_before_any_upstream_connect() {
     let (rig, _) = Rig::new("canvas-chat-csrf", true);
@@ -3014,22 +3029,33 @@ fn canvas_chat_refuses_a_foreign_origin_before_any_upstream_connect() {
         (Some("https://elsewhere.example"), "a foreign Origin"),
         (Some("http://box1.example.com"), "a different scheme"),
     ] {
-        let (status, head, response) = rig.request_full_on(
-            false,
-            None,
-            "POST",
-            CHAT_PATH,
-            origin,
-            &body,
-            Some(&cookie),
-            &[],
-        );
-        assert_eq!(status, 403, "{label} is refused");
-        assert!(response.is_empty(), "{label} returns no bytes");
-        assert!(
-            header_value(&head, "content-security-policy").is_some(),
-            "{label} keeps the canvas headers"
-        );
+        // A browser says where the request came from; one too old to say is told so.
+        let cross_site: &[(&str, &str)] = &[("Sec-Fetch-Site", "cross-site")];
+        for (fetch_metadata, page) in [
+            (cross_site, NOT_FROM_THIS_PAGE),
+            (&[][..], TOO_OLD_FOR_THIS_PAGE),
+        ] {
+            let (status, head, response) = rig.request_full_on(
+                false,
+                None,
+                "POST",
+                CHAT_PATH,
+                origin,
+                &body,
+                Some(&cookie),
+                fetch_metadata,
+            );
+            assert_eq!(status, 403, "{label} is refused");
+            assert_eq!(
+                String::from_utf8_lossy(&response),
+                page,
+                "{label} returns the Origin rule's plain page and no upstream bytes"
+            );
+            assert!(
+                header_value(&head, "content-security-policy").is_some(),
+                "{label} keeps the canvas headers"
+            );
+        }
     }
     let (status, _, _) = rig.request_full_on(
         false,
@@ -3553,7 +3579,7 @@ fn canvas_chat_invalid_origin_is_never_treated_as_missing() {
     request.extend_from_slice(&body);
     let (status, head, response) = rig.raw_request_response(&request);
     assert_eq!(status, 403, "a non-text Origin is not missing");
-    assert!(response.is_empty());
+    assert_eq!(String::from_utf8_lossy(&response), NOT_FROM_THIS_PAGE);
     assert!(header_value(&head, "content-security-policy").is_some());
 
     let mut get =
@@ -3855,6 +3881,7 @@ fn canvas_cookie_cannot_approve_or_reach_mcp() {
         token_id: "test".to_string(),
         scope: Scope::Viewer,
         tools: None,
+        limits: Default::default(),
     };
     let typed = submit
         .call(json!({ "plan": plan }), &caller)
@@ -4072,6 +4099,7 @@ fn the_page_is_served_an_enroll_request_with_its_code_and_service_and_approves_i
         token_id: "doctor".to_string(),
         scope: Scope::Doctor,
         tools: None,
+        limits: Default::default(),
     };
     let created = verbs["owner_approval_request"]
         .call(
@@ -4155,6 +4183,25 @@ fn the_request_card_keeps_its_enroll_sentence_and_its_large_code_element() {
         rule.contains("font-size: 2.25rem"),
         "the code is large: {rule}"
     );
+}
+
+#[test]
+fn the_request_card_displays_its_linked_host_and_sends_it_on_every_step() {
+    let html = include_str!("../src/approve_page.html");
+    for wiring in [
+        r#"if (request.linkedHost) fact("Machine", String(request.linkedHost), false);"#,
+        r#"return request.linkedHost ? { id: request.id, host: request.linkedHost } : { id: request.id };"#,
+        r#"const target = requestTarget(request);"#,
+        r#"fact("Approval host", String(request.host), false);"#,
+        r#"approveRequest(request, button)"#,
+        r#"const begin = request.linkedHost ? { ...target, card: request } : target;"#,
+        r#"requestPost("/approve/requests/begin", begin)"#,
+        r#"requestPost("/approve/requests/approve", { ...target, statement: begun.statement, proof })"#,
+        r#"requestPost("/approve/requests/deny", requestTarget(request))"#,
+        r#"if (item[REQUEST]) return "request\n" + cardKey(item);"#,
+    ] {
+        assert!(html.contains(wiring), "{wiring}");
+    }
 }
 
 #[test]
@@ -4746,6 +4793,7 @@ fn g7_a_kind_arca_request_is_approved_by_one_tap_on_the_page_and_kind_upgrade_is
         token_id: "doctor".to_string(),
         scope: Scope::Doctor,
         tools: None,
+        limits: Default::default(),
     };
     match verbs["owner_approval_request"].call(
         json!({ "kind": "upgrade", "droid": "phone1", "step": "eyes" }),
@@ -4880,8 +4928,8 @@ fn g7_a_kind_arca_request_is_approved_by_one_tap_on_the_page_and_kind_upgrade_is
     assert_eq!(status, 200);
     let page = String::from_utf8_lossy(&page);
     assert!(
-        page.contains("id=\"requests-section\""),
-        "the requests section"
+        page.contains("if (item[REQUEST]) return requestCard(item, current);"),
+        "the requests are drawn among the cards"
     );
     for unsafe_sink in ["innerHTML", "outerHTML", "insertAdjacentHTML"] {
         assert!(!page.contains(unsafe_sink), "text only: {unsafe_sink}");
@@ -4891,7 +4939,7 @@ fn g7_a_kind_arca_request_is_approved_by_one_tap_on_the_page_and_kind_upgrade_is
 #[test]
 fn g7_the_approve_route_takes_what_a_delivery_would_and_refuses_another_target_another_host_and_an_ssh_signature()
  {
-    // Arca has no verb that delivers an approval into a request: `POST /approve/requests/approve` is the one way in.
+    // A request takes a proof over its begun statement. It cannot accept a completed approval string.
     let (rig, key) = Rig::new("page-g7-deliver", true);
     let read = Arc::clone(&rig.clock);
     let clock: Clock = Arc::new(move || read.load(Ordering::SeqCst));
@@ -4903,6 +4951,7 @@ fn g7_the_approve_route_takes_what_a_delivery_would_and_refuses_another_target_a
         token_id: token.to_string(),
         scope: Scope::Doctor,
         tools: None,
+        limits: Default::default(),
     };
     let created = verbs["owner_approval_request"]
         .call(
@@ -5020,4 +5069,116 @@ fn g7_the_approve_route_takes_what_a_delivery_would_and_refuses_another_target_a
             NOW,
         )
         .expect("the kernel spends the asker's approval");
+}
+
+#[test]
+fn reach_sign_in_spends_a_separate_passkey_proof_once_and_keeps_cards_unchanged() {
+    let (rig, key) = Rig::new("reach-page", true);
+    let login = "https://login.tailscale.com/a/synthetic123";
+    let cards = rig.get("/approve/plans", None);
+    let (code, rows) = rig.get("/approve/reach", None);
+    assert_eq!(code, 200);
+    let rows: Value = serde_json::from_slice(&rows).unwrap();
+    assert_eq!(rows["connectors"][0]["state"], "waiting-sign-in");
+    assert!(!rows.to_string().contains(login));
+    let begin = |name: &str| {
+        let (code, bytes) = rig.post("/approve/reach/sign-in", Some(ORIGIN), json!({"name":name}));
+        assert_eq!(code, 200);
+        assert!(!String::from_utf8_lossy(&bytes).contains(login));
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        let statement = value["statement"].as_str().unwrap();
+        let parsed = parse_statement(statement.as_bytes()).unwrap();
+        assert_eq!(parsed.action, ArcaAction::ReachSignIn);
+        assert_eq!(parsed.target, name);
+        assert_eq!(parsed.nonce, value["nonce"]);
+        assert_eq!(
+            parsed.params_digest,
+            arca_kernel::canon::params_digest(&json!({})).unwrap()
+        );
+        value["proof"] = key.proof_value(&Assert::over(NAMESPACE, statement.as_bytes()));
+        value["name"] = json!(name);
+        value
+    };
+    let pending = begin("node-ts");
+    let mut missing = pending.clone();
+    missing.as_object_mut().unwrap().remove("proof");
+    let (code, bytes) = rig.post("/approve/reach/sign-in", Some(ORIGIN), missing);
+    assert_eq!(code, 403);
+    assert!(!String::from_utf8_lossy(&bytes).contains(login));
+    let mut bad = pending.clone();
+    bad["proof"] = SoftPasskey::from_seed(9).proof_value(&Assert::over(
+        NAMESPACE,
+        bad["statement"].as_str().unwrap().as_bytes(),
+    ));
+    let (code, bytes) = rig.post("/approve/reach/sign-in", Some(ORIGIN), bad);
+    assert_eq!(code, 403);
+    assert!(!String::from_utf8_lossy(&bytes).contains(login));
+    let mut wrong = pending.clone();
+    wrong["name"] = json!("other");
+    let (code, bytes) = rig.post("/approve/reach/sign-in", Some(ORIGIN), wrong);
+    assert_eq!(code, 403);
+    assert!(!String::from_utf8_lossy(&bytes).contains(login));
+    let (code, headers, bytes) =
+        rig.post_full("/approve/reach/sign-in", Some(ORIGIN), pending.clone());
+    assert_eq!(code, 200);
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({"signInUrl":login})
+    );
+    let (code, bytes) = rig.post("/approve/reach/sign-in", Some(ORIGIN), pending);
+    assert_eq!(code, 403);
+    assert!(!String::from_utf8_lossy(&bytes).contains(login));
+    for (name, state) in [
+        ("node-ts", "running"),
+        ("node-ts", "stopped"),
+        ("missing", "waiting-sign-in"),
+    ] {
+        *rig.reach_state.lock().unwrap() = state.to_string();
+        let (code, bytes) = rig.post("/approve/reach/sign-in", Some(ORIGIN), begin(name));
+        assert_ne!(code, 200);
+        assert!(!String::from_utf8_lossy(&bytes).contains(login));
+    }
+    assert_eq!(rig.get("/approve/plans", None), cards);
+    assert!(
+        rig.logs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|line| !line.contains(login))
+    );
+}
+
+#[test]
+fn reach_ui_is_separate_from_the_waiting_card_list() {
+    let (rig, _) = Rig::new("reach-ui", true);
+    let (_, bytes) = rig.get("/approve", None);
+    let html = String::from_utf8(bytes).unwrap();
+    assert!(html.contains("Sign in to Tailscale"));
+    assert!(html.contains("nothing ties it to you"));
+    assert!(html.contains("180 days"));
+    assert!(html.contains("loadReach()"));
+    assert_eq!(
+        rig.post("/approve/reach/sign-in", None, json!({"name":"node-ts"}))
+            .0,
+        403
+    );
+    assert_eq!(
+        rig.post(
+            "/approve/reach/sign-in",
+            Some("https://other.example"),
+            json!({"name":"node-ts"})
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        rig.get("/approve/reach", Some("https://other.example")).0,
+        403
+    );
+    assert!(arca::action_proposal::ActionKind::from_name("reach_sign_in").is_none());
 }

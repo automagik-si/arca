@@ -1,5 +1,6 @@
 //! `token mint --scope <s> --id <id> --out <f>` with `--config <c>`, `--hash-dir <d>` or neither (the config every command
-//! finds): one scoped bearer token. The hash file goes
+//! finds): one scoped bearer token, optionally limited to named services (`--services`) and to a time (`--expires`). The
+//! hash file goes
 //! into the token directory and the secret into a file the caller names, both at mode 0400. Only the id and the scope are
 //! printed. Nothing is overwritten: an id or an output path that exists is refused.
 //!
@@ -16,8 +17,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use arca_api::limits::ServiceLimit;
 use arca_api::{Scope, may_call, verb};
-use arca_mcp::mint_with_tools;
+use arca_mcp::{Limits, mint_limited};
 use serde_json::{Value, json};
 
 use crate::cmd_serve::{ReloadRecord, SERVE_PID_FILE, SERVE_RELOAD_FILE};
@@ -60,6 +62,48 @@ pub fn mint_token(flags: &Flags) -> Result<Option<Value>, Failure> {
         Some(text) => Some(parse_tools(text, scope)?),
         None => None,
     };
+    let mut limits = Limits {
+        tenant: flags
+            .value("tenant")
+            .map(|tenant| {
+                arca_api::limits::tenant_id_ok(tenant)
+                    .then(|| tenant.to_string())
+                    .ok_or_else(|| {
+                        Failure::Usage(
+                            "--tenant is eight lowercase base32 characters (a-z, 2-7)".into(),
+                        )
+                    })
+            })
+            .transpose()?,
+        services: flags.value("services").map(parse_services).transpose()?,
+        expires: flags
+            .value("expires")
+            .map(|text| parse_expires(text, arca_mcp::auth::unix_now()))
+            .transpose()?,
+        by: None,
+    };
+    if let Some(tenant) = &limits.tenant {
+        limits.services = limits
+            .services
+            .as_ref()
+            .map(|services| {
+                services.in_tenant(tenant).ok_or_else(|| {
+                    Failure::Usage("--services must name distinct services of --tenant only".into())
+                })
+            })
+            .transpose()?;
+        if scope == Scope::Admin {
+            return Err(Failure::Usage(
+                "an admin token is never bound to a tenant: choose a lower scope".into(),
+            ));
+        }
+    }
+    if scope == Scope::Admin && limits.services.is_some() {
+        return Err(Failure::Usage(
+            "--services limits a token to named services, and the admin token is never limited: choose a lower scope"
+                .to_string(),
+        ));
+    }
 
     // One admin token per node. A second id is refused naming the first, unless `--replace` retires it.
     let mut retire = Vec::new();
@@ -80,7 +124,8 @@ pub fn mint_token(flags: &Flags) -> Result<Option<Value>, Failure> {
         ));
     }
 
-    let (secret, hash_text) = mint_with_tools(scope, tools.as_deref());
+    let (secret, hash_text) = mint_limited(scope, tools.as_deref(), &limits);
+    fits(&hash_text)?;
     write_new(&hash_path, hash_text.as_bytes())
         .map_err(|e| Failure::Runtime(format!("cannot write the hash file: {e}")))?;
     if let Err(e) = write_new(&out, format!("{secret}\n").as_bytes()) {
@@ -96,8 +141,18 @@ pub fn mint_token(flags: &Flags) -> Result<Option<Value>, Failure> {
             Failure::Runtime(format!("cannot retire the old admin token {old}: {e}"))
         })?;
     }
+    let mut said = json!({ "id": id, "scope": scope.as_str() });
+    if let Some(tenant) = &limits.tenant {
+        said["tenant"] = json!(tenant);
+    }
+    if let Some(services) = &limits.services {
+        said["services"] = json!(services.as_line());
+    }
+    if let Some(expires) = limits.expires {
+        said["expires"] = json!(arca_mcp::auth::format_rfc3339(expires));
+    }
     if retire.is_empty() {
-        Ok(Some(json!({ "id": id, "scope": scope.as_str() })))
+        Ok(Some(said))
     } else {
         // The old admin token must stop at once, so the running node reads its tokens now, as a revoke does.
         let reload_signalled = signal_node(&node);
@@ -112,6 +167,18 @@ pub fn mint_token(flags: &Flags) -> Result<Option<Value>, Failure> {
 
 /// `token revoke <id> [--config <c> | --hash-dir <d>]`: removes the token's hash file and sends a running serve SIGHUP.
 pub fn revoke_token(id: &str, flags: &Flags) -> Result<Option<Value>, Failure> {
+    // A token the node holds in memory has no hash file to remove, and the console's comes back at the next start: it is
+    // turned off by its config key.
+    if id == crate::console::CONSOLE_TOKEN_ID {
+        return Err(Failure::Config(format!(
+            "{id} is the console's token: the node makes it at each start, holds it in memory only and writes it to the file console.tokenFile names, so there is no hash file to revoke. To turn it off, remove the console key (console.tokenFile) from the config and restart the node; a restart alone replaces it with a new token"
+        )));
+    }
+    if id.starts_with(arca_mcp::HELD_PREFIX) {
+        return Err(Failure::Config(format!(
+            "{id} is a token the node holds in memory only, so there is no hash file to revoke; it ends when the node stops"
+        )));
+    }
     if !valid_id(id) {
         return Err(Failure::Usage(
             "--id is 1 to 64 lowercase letters, digits or hyphens, starting with a letter or a digit"
@@ -449,6 +516,64 @@ fn serve_args_match_config(args: &[Vec<u8>], cwd: Option<&Path>, config: &Path) 
     false
 }
 
+/// `--services`: a comma list of services, each `<service>` (the node's own) or `<tenant id>/<service>`.
+fn parse_services(text: &str) -> Result<ServiceLimit, Failure> {
+    ServiceLimit::parse(text).ok_or_else(|| {
+        Failure::Usage(format!(
+            "--services is a comma list of 1 to {} services, none twice, each a service name (a-z, 0-9 and inner -, starting with a letter, at most 40) or a tenant id, a slash and a service name",
+            arca_api::limits::MAX_SERVICES
+        ))
+    })
+}
+
+/// Check the exact bytes before either file is created, using the loader's budget for this kind of token.
+fn fits(hash_text: &str) -> Result<(), Failure> {
+    let budget = arca_mcp::auth::hash_file_budget(hash_text);
+    if hash_text.len() as u64 > budget {
+        return Err(Failure::Usage(format!(
+            "the token's hash file would pass {} bytes, the most a node reads: name fewer tools or services",
+            budget
+        )));
+    }
+    Ok(())
+}
+
+/// The longest a token may be minted for: ten years.
+const MAX_EXPIRES_SECS: u64 = 10 * 365 * 86_400;
+
+/// `--expires`: a span from `now` (`30m`, `12h`, `7d`; also `s`), or a moment in RFC 3339 UTC to the second
+/// (`2026-12-01T00:00:00Z`). It must be after `now`, and within ten years of it. In seconds since the Unix epoch.
+fn parse_expires(text: &str, now: u64) -> Result<u64, Failure> {
+    let usage = || {
+        Failure::Usage(
+            "--expires is a span such as 30m, 12h or 7d, or a moment in UTC such as 2026-12-01T00:00:00Z, after now and within ten years"
+                .to_string(),
+        )
+    };
+    let at = match arca_mcp::auth::parse_rfc3339(text) {
+        Some(at) => at,
+        None => {
+            let unit = text.chars().last().ok_or_else(usage)?;
+            let count: u64 = text[..text.len() - unit.len_utf8()]
+                .parse()
+                .map_err(|_| usage())?;
+            let per = match unit {
+                's' => 1,
+                'm' => 60,
+                'h' => 3600,
+                'd' => 86_400,
+                _ => return Err(usage()),
+            };
+            now.checked_add(count.checked_mul(per).ok_or_else(usage)?)
+                .ok_or_else(usage)?
+        }
+    };
+    if at <= now || at - now > MAX_EXPIRES_SECS {
+        return Err(usage());
+    }
+    Ok(at)
+}
+
 fn parse_tools(text: &str, scope: Scope) -> Result<Vec<String>, Failure> {
     let mut tools = Vec::new();
     for name in text.split(',') {
@@ -594,6 +719,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_hash_file_the_store_would_refuse_is_never_minted() {
+        let services: Vec<String> = (0..64)
+            .map(|n| format!("abcdefgh/{}{n:02}", "s".repeat(38)))
+            .collect();
+        let limits = Limits {
+            tenant: None,
+            services: ServiceLimit::parse(&services.join(",")),
+            expires: None,
+            by: None,
+        };
+        assert!(limits.services.is_some());
+        let tools: Vec<String> = arca_api::verbs()
+            .iter()
+            .filter(|v| may_call(Scope::Operator, v))
+            .map(|v| v.name.to_string())
+            .collect();
+        let (_, long) = mint_limited(Scope::Operator, Some(&tools), &limits);
+        assert!(long.len() as u64 > arca_mcp::auth::MAX_FILE_BYTES);
+        assert!(matches!(fits(&long), Err(Failure::Usage(_))));
+        let (_, short) = mint_limited(Scope::Operator, Some(&tools[..3]), &Limits::default());
+        assert!(fits(&short).is_ok());
+    }
+
+    #[test]
     fn tools_must_name_known_verbs_the_scope_may_call() {
         assert_eq!(
             parse_tools("node_metrics,journal_list", Scope::Viewer).expect("known reads"),
@@ -603,6 +752,63 @@ mod tests {
         assert!(parse_tools("token_list", Scope::Viewer).is_err());
         assert!(parse_tools("node_metrics,node_metrics", Scope::Viewer).is_err());
         assert!(parse_tools("", Scope::Viewer).is_err());
+    }
+
+    #[test]
+    fn the_projects_a_limit_reads_are_the_kernels_own() {
+        assert_eq!(arca_api::limits::SERVICE_PROJECT, arca_netproject::PROJECT);
+        assert_eq!(
+            arca_api::limits::TENANT_PROJECT_PREFIXES,
+            [
+                arca_kernel::ownership::TENANT_PROJECT_PREFIX,
+                arca_kernel::ownership::SCRATCH_TENANT_PROJECT_PREFIX
+            ]
+        );
+    }
+
+    #[test]
+    fn services_are_a_list_of_service_names_or_tenant_services() {
+        assert_eq!(
+            parse_services("gtm,dev,abcdefgh/web")
+                .expect("a list")
+                .as_line(),
+            "dev,gtm,abcdefgh/web"
+        );
+        for bad in ["", "dev,dev", "Dev", "dev,", "x/web", "dev web"] {
+            assert!(parse_services(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn expires_is_a_span_or_a_utc_moment_after_now_and_within_ten_years() {
+        let now = 1_763_200_000;
+        assert_eq!(parse_expires("30s", now).ok(), Some(now + 30));
+        assert_eq!(parse_expires("30m", now).ok(), Some(now + 1800));
+        assert_eq!(parse_expires("12h", now).ok(), Some(now + 43_200));
+        assert_eq!(parse_expires("7d", now).ok(), Some(now + 604_800));
+        assert_eq!(
+            parse_expires("3650d", now).ok(),
+            Some(now + MAX_EXPIRES_SECS)
+        );
+        let moment = arca_mcp::auth::format_rfc3339(now + 86_400);
+        assert_eq!(parse_expires(&moment, now).ok(), Some(now + 86_400));
+        for bad in [
+            "",
+            "0m",
+            "3651d",
+            "7w",
+            "d",
+            "-5m",
+            "1.5h",
+            "12 h",
+            "2020-01-01T00:00:00Z",
+            "2026-12-01T00:00:00+00:00",
+            "18446744073709551615d",
+        ] {
+            assert!(parse_expires(bad, now).is_err(), "{bad:?}");
+        }
+        let past = arca_mcp::auth::format_rfc3339(now);
+        assert!(parse_expires(&past, now).is_err(), "now is not after now");
     }
 }
 

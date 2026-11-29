@@ -186,6 +186,7 @@ impl Gamma {
 
 fn status_of(peer: Option<PeerPasskeys>) -> Value {
     StatusHandler {
+        update: None,
         node: "c".repeat(64),
         mode: "kernel",
         applied_seq: AppliedSeq::default(),
@@ -777,6 +778,7 @@ impl Sources {
     /// `arca_status`'s `approval`, as `arca serve` fills it for this config.
     fn approval_status(&self) -> Value {
         let status = StatusHandler {
+            update: None,
             node: "c".repeat(64),
             mode: "kernel",
             applied_seq: AppliedSeq::default(),
@@ -1320,6 +1322,7 @@ impl Remote {
         gamma_server = gamma_server.handle(
             "arca_status",
             Arc::new(StatusHandler {
+                update: None,
                 node: "c".repeat(64),
                 mode: "kernel",
                 applied_seq: AppliedSeq::default(),
@@ -1350,6 +1353,7 @@ impl Remote {
             socket: forwarded.clone(),
             token_file,
             incus_socket: None,
+            ceph: None,
         }];
         let logs: Arc<Mutex<Vec<String>>> = Arc::default();
         let sink = Arc::clone(&logs);
@@ -1628,11 +1632,22 @@ fn the_page_host_syncs_to_a_host_that_names_it_in_another_letter_case() {
 #[test]
 fn the_approval_page_renders_the_passkey_list_card_and_posts_a_linked_rows_host() {
     let html = include_str!("../src/approve_page.html");
-    assert!(html.contains("for (const card of peerKeys) target.append(peerKeysCard(card));"));
+    assert!(html.contains("if (item.kind === \"peerKeys\") return peerKeysCard(item, current);"));
+    assert!(html.contains("[...peerKeys, ...body.plans, ...requests]"));
     assert!(
         html.contains(
             "JSON.stringify({ host: card.linkedHost, statement: card.statement, proof })"
         )
     );
     assert!(html.contains("{ plan: id, approval, host: plan.linkedHost }"));
+    // A linked card's decline names its host too, or the page host would look for the id in its own kernel.
+    let decline = html
+        .split("async function decline(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("the decline");
+    assert!(
+        decline.contains("plan.linkedHost ? { plan: id, host: plan.linkedHost } : { plan: id }"),
+        "{decline}"
+    );
 }

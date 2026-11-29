@@ -5,7 +5,45 @@ use arca::handlers::{UpdateOptions, service_handlers_updating};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+#[path = "update_template.rs"]
+mod with_template;
+
 const NEW: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+#[test]
+fn container_options_update_and_rollback_preserve_the_recorded_nic_and_root() {
+    for healthy in [true, false] {
+        let up = Arc::new(AtomicBool::new(healthy));
+        let rig = bare_node(&up, None);
+        let mut template = app_template();
+        template["portIsolation"] = json!(true);
+        template["rootSize"] = json!("30GiB");
+        rig.template("app", template);
+        rig.call(
+            "service_create",
+            json!({ "name": "app", "template": "app" }),
+        )
+        .expect("create");
+        let before = instance(&rig)["devices"].clone();
+        assert_eq!(before["eth0"]["security.port_isolation"], "true");
+        assert_eq!(before["root"]["size"], "30GiB");
+        // An image-only update keeps the record even if the installed template changes.
+        rig.template("app", app_template());
+        let result = update(
+            &rig,
+            json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+        );
+        if healthy {
+            assert_eq!(result.expect("updated")["updated"], true);
+        } else {
+            assert_eq!(refusal_words(result).0, "rolled_back");
+        }
+        assert_eq!(instance(&rig)["devices"], before);
+        let record = serde_json::to_value(rig.service_config("app")).unwrap();
+        assert_eq!(record["portIsolation"], true);
+        assert_eq!(record["rootSize"], "30GiB");
+    }
+}
 
 fn app_template() -> Value {
     json!({
@@ -45,11 +83,16 @@ fn bare_rig(up: &Arc<AtomicBool>) -> Rig {
 
 /// A node with no service yet, whose update handler answers its health check as `up` says. `key` is the owner's.
 fn bare_node(up: &Arc<AtomicBool>, key: Option<&common::SkKey>) -> Rig {
+    node_with(up, key, vec![])
+}
+
+/// The same, with `instances` already in Incus.
+fn node_with(up: &Arc<AtomicBool>, key: Option<&common::SkKey>, instances: Vec<Value>) -> Rig {
     let mut rig = Rig::with_key(
         FakeState {
             server: json!({}),
             projects: vec![],
-            instances: vec![],
+            instances,
             networks: vec![],
             pools: vec![("pool1".into(), json!({}))],
         },
@@ -64,13 +107,33 @@ fn bare_node(up: &Arc<AtomicBool>, key: Option<&common::SkKey>) -> Rig {
         rig.cfg.clone(),
         None,
         UpdateOptions {
-            probe: Arc::new(move |_, _, _| answers.load(Ordering::SeqCst)),
+            probe: Arc::new(move |_, _, _, _, _| answers.load(Ordering::SeqCst)),
             pace: Duration::from_millis(10),
         },
     )
     .into_iter()
     .collect();
     rig
+}
+
+/// The node's handlers again, with `clock` and `probe` of the test's own.
+fn handlers_with(
+    rig: &mut Rig,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    probe: arca::handlers::UpdateProbe,
+) {
+    rig.handlers = service_handlers_updating(
+        rig.kernel.clone(),
+        clock,
+        rig.cfg.clone(),
+        None,
+        UpdateOptions {
+            probe,
+            pace: Duration::from_millis(10),
+        },
+    )
+    .into_iter()
+    .collect();
 }
 
 fn update(rig: &Rig, args: Value) -> Result<Value, CallError> {
@@ -113,22 +176,142 @@ fn journal(rig: &Rig) -> Vec<(String, bool)> {
         .collect()
 }
 
+const APP_SNAPSHOTS: &str = "/1.0/instances/app/snapshots?project=arcak-svc";
+
+fn assert_snapshots_refuse_update(names: &[&str]) {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    for name in names {
+        rig.edit("POST", APP_SNAPSHOTS, json!({ "name": name }));
+    }
+    let before = rig.fake.requests().len();
+    let (_, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    for name in names {
+        assert!(message.contains(name), "{message}");
+    }
+    assert!(message.contains("Nothing was changed"), "{message}");
+    assert!(message.contains("separate plan"), "{message}");
+    assert!(message.contains("owner's passkey card"), "{message}");
+    let requests = rig.fake.requests();
+    assert!(requests[before..].iter().all(|r| r.method == "GET"));
+    assert!(requests[before..].iter().any(|r| r.path == APP_SNAPSHOTS));
+    assert!(!rig.dir.join("service-updates.jsonl").exists());
+}
+
+#[test]
+fn an_instance_with_one_snapshot_is_refused_before_any_write() {
+    assert_snapshots_refuse_update(&["before-change"]);
+}
+
+#[test]
+fn an_instance_with_two_snapshots_is_refused_before_any_write() {
+    assert_snapshots_refuse_update(&["before-change", "other-copy"]);
+}
+
+#[test]
+fn an_unreadable_snapshot_list_stops_the_update_before_any_write() {
+    let rig = bare_rig(&Arc::new(AtomicBool::new(true)));
+    rig.fake.fail_reads(APP_SNAPSHOTS, 1, 503);
+    let before = rig.fake.requests().len();
+    let (_, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    assert!(message.contains("could not read"), "{message}");
+    assert!(message.contains("snapshots"), "{message}");
+    assert!(message.contains("Nothing was changed"), "{message}");
+    assert!(
+        rig.fake.requests()[before..]
+            .iter()
+            .all(|r| r.method == "GET")
+    );
+    assert!(!rig.dir.join("service-updates.jsonl").exists());
+}
+
+#[test]
+fn incus_fails_the_rebuild_operation_when_the_root_has_a_snapshot() {
+    let rig = rig(&Arc::new(AtomicBool::new(true)));
+    let changer = arca_incus::StateChanger::new(
+        rig.fake.socket().to_path_buf(),
+        arca_incus::ProjectFamily::new([PROJECT], std::iter::empty::<&str>()).unwrap(),
+    );
+    let seen = changer.read(PROJECT, "app").unwrap();
+    let stopped = changer
+        .change(&seen, arca_incus::StateAction::Stop)
+        .unwrap();
+    changer
+        .snapshot_instance(&stopped, "before-change")
+        .unwrap();
+
+    let before = rig.fake.requests().len();
+    let result = changer.rebuild_from_registry(&stopped, &rig.service_config("app").source, None);
+    assert!(matches!(
+        result,
+        Err(arca_incus::IncusError::Status { message, .. })
+            if message == "Cannot remove an instance volume that has snapshots"
+    ));
+    let requests = rig.fake.requests();
+    assert!(
+        requests[before..]
+            .iter()
+            .any(|r| { r.method == "POST" && r.path.contains("/rebuild?") && r.status == 202 })
+    );
+    assert!(rig.fake.rebuilds(PROJECT, "app").is_empty());
+}
+
 #[test]
 fn an_update_rebuilds_from_the_new_digest_keeps_the_data_and_records_the_digest() {
     let up = Arc::new(AtomicBool::new(true));
     let rig = rig(&up);
+    rig.call(
+        "service_labels_set",
+        json!({"name":"app", "labels":{"hold":"true", "empty":""}}),
+    )
+    .unwrap();
     let before = instance(&rig);
+    let identity = rig
+        .entries()
+        .iter()
+        .find(|e| e.id.0 == "service-app")
+        .unwrap()
+        .config["id"]
+        .clone();
+    assert!(identity.as_str().is_some_and(|id| id.starts_with("svc_")));
 
     let done = update(&rig, json!({ "name": "app", "digest": NEW })).expect("update");
     assert_eq!(done["updated"], true);
     assert_eq!(done["digest"], NEW);
-    let snapshot = done["snapshot"].as_str().expect("a snapshot").to_string();
-    assert!(snapshot.starts_with("pre-update-"));
+    assert_eq!(
+        rig.entries()
+            .iter()
+            .find(|e| e.id.0 == "service-app")
+            .unwrap()
+            .config["id"],
+        identity
+    );
+    let persisted: Value =
+        serde_json::from_slice(&fs::read(rig.dir.join(arca::desired_store::STATE_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(
+        persisted["current"]["document"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "service-app")
+            .unwrap()["config"]["id"],
+        identity
+    );
+    assert_eq!(done["snapshot"], Value::Null);
 
     // The root was rebuilt once from the registry, and the instance runs again with what the rebuild keeps.
     assert_eq!(rig.fake.rebuilds(PROJECT, "app"), vec!["registry"]);
     assert!(rig.fake.restores(PROJECT, "app").is_empty());
     let after = instance(&rig);
+    assert_eq!(
+        after["config"]["user.arca.labels"],
+        before["config"]["user.arca.labels"]
+    );
+    assert_eq!(
+        rig.call("service_status", json!({"name":"app"})).unwrap()["labels"],
+        json!({"hold":"true", "empty":""})
+    );
     assert_eq!(after["status"], "Running");
     assert_eq!(after["devices"]["data"], before["devices"]["data"]);
     assert_eq!(after["devices"]["eth0"], before["devices"]["eth0"]);
@@ -136,13 +319,7 @@ fn an_update_rebuilds_from_the_new_digest_keeps_the_data_and_records_the_digest(
         after["config"]["volatile.uuid"],
         before["config"]["volatile.uuid"]
     );
-    assert!(
-        rig.get(&format!(
-            "/1.0/instances/app/snapshots/{snapshot}?project={PROJECT}"
-        ))
-        .is_some(),
-        "the snapshot of the old version is kept"
-    );
+    assert_eq!(rig.get(APP_SNAPSHOTS), Some(json!([])));
 
     // The record names the new digest, so a restart keeps it, and the status says the service runs it.
     assert_eq!(alias_of_record(&rig), format!("app@{NEW}"));
@@ -160,7 +337,14 @@ fn an_update_rebuilds_from_the_new_digest_keeps_the_data_and_records_the_digest(
     assert_eq!(
         steps,
         [
-            "begin", "stop", "snapshot", "rebuild", "start", "health", "record", "end"
+            "begin",
+            "stop",
+            "rebuild",
+            "empty /run",
+            "start",
+            "health",
+            "record",
+            "end"
         ]
     );
 
@@ -171,7 +355,7 @@ fn an_update_rebuilds_from_the_new_digest_keeps_the_data_and_records_the_digest(
 }
 
 #[test]
-fn a_port_that_never_answers_rolls_the_update_back_to_the_snapshot() {
+fn a_port_that_never_answers_rolls_the_update_back_to_the_old_digest() {
     let up = Arc::new(AtomicBool::new(false));
     let rig = rig(&up);
     let old = alias_of_record(&rig);
@@ -188,11 +372,11 @@ fn a_port_that_never_answers_rolls_the_update_back_to_the_snapshot() {
     assert!(message.contains("rolled back"), "{message}");
     assert!(message.contains("health check"), "{message}");
 
-    // The new root was built and started, then the snapshot was restored and the old version started.
-    assert_eq!(rig.fake.rebuilds(PROJECT, "app"), vec!["registry"]);
-    let restored = rig.fake.restores(PROJECT, "app");
-    assert_eq!(restored.len(), 1);
-    assert!(restored[0].starts_with("pre-update-"));
+    assert_eq!(
+        rig.fake.rebuilds(PROJECT, "app"),
+        vec!["registry", "registry"]
+    );
+    assert!(rig.fake.restores(PROJECT, "app").is_empty());
     assert_eq!(instance(&rig)["status"], "Running");
     assert_eq!(
         alias_of_record(&rig),
@@ -201,12 +385,12 @@ fn a_port_that_never_answers_rolls_the_update_back_to_the_snapshot() {
     );
     let steps = journal(&rig);
     assert!(steps.contains(&("health check".to_string(), false)));
-    assert!(steps.contains(&("restore".to_string(), true)));
+    assert!(steps.contains(&("rebuild back".to_string(), true)));
     assert_eq!(steps.last(), Some(&("end".to_string(), false)));
 }
 
 #[test]
-fn a_rebuild_that_fails_rolls_the_update_back_to_the_snapshot() {
+fn a_rebuild_that_fails_to_fetch_its_image_keeps_the_old_root() {
     let up = Arc::new(AtomicBool::new(true));
     let rig = rig(&up);
     let old = alias_of_record(&rig);
@@ -222,7 +406,8 @@ fn a_rebuild_that_fails_rolls_the_update_back_to_the_snapshot() {
     assert!(message.contains("rebuild"), "{message}");
 
     assert!(rig.fake.rebuilds(PROJECT, "app").is_empty());
-    assert_eq!(rig.fake.restores(PROJECT, "app").len(), 1);
+    assert!(rig.fake.restores(PROJECT, "app").is_empty());
+    assert!(journal(&rig).contains(&("rebuild back".to_string(), false)));
     assert_eq!(instance(&rig)["status"], "Running");
     assert_eq!(alias_of_record(&rig), old);
 }
@@ -261,6 +446,7 @@ fn a_call_that_cannot_run_changes_nothing() {
             token_id: "viewer".into(),
             scope: Scope::Viewer,
             tools: None,
+            limits: Default::default(),
         },
     );
     assert!(matches!(viewer, Err(CallError::Forbidden { .. })));
@@ -312,7 +498,7 @@ fn the_health_check_goes_through_the_host_port_proxy_on_loopback() {
         rig.cfg.clone(),
         None,
         UpdateOptions {
-            probe: Arc::new(move |address, port, forwarded| {
+            probe: Arc::new(move |address, port, forwarded, _, _| {
                 log.lock()
                     .unwrap()
                     .push((address.to_string(), port, forwarded));
@@ -323,12 +509,131 @@ fn the_health_check_goes_through_the_host_port_proxy_on_loopback() {
     )
     .into_iter()
     .collect();
-    update(&rig, json!({ "name": "app", "digest": NEW })).expect("update");
+    let done = update(&rig, json!({ "name": "app", "digest": NEW })).expect("update");
+    assert!(
+        done["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("port 8080 answered")
+    );
     assert_eq!(
         *seen.lock().unwrap(),
         vec![("127.0.0.1".to_string(), 8080, true)],
         "the node's own loopback and the proxy's port, never the service's address"
     );
+}
+
+#[test]
+fn an_update_without_a_named_or_reachable_port_only_checks_that_the_instance_keeps_running() {
+    let mut rig = bare_node(&Arc::new(AtomicBool::new(false)), None);
+    let mut template = app_template();
+    template.as_object_mut().unwrap().remove("lan");
+    rig.template("app", template);
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("create");
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(|_, _, _, _, _| panic!("there is no port to probe")),
+    );
+
+    let done = update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    )
+    .expect("running is healthy");
+    assert_eq!(done["updated"], true);
+    assert!(
+        done["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("kept running for 1 s")
+    );
+    let rows = fs::read_to_string(rig.dir.join("service-updates.jsonl")).unwrap();
+    let health = rows
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["step"] == "health")
+        .unwrap();
+    assert_eq!(health["detail"], json!({ "runningSeconds": 1 }));
+}
+
+#[test]
+fn a_named_port_is_checked_after_start_and_its_failure_restores_the_image_and_acl() {
+    let mut rig = bare_node(&Arc::new(AtomicBool::new(false)), None);
+    let mut template = app_template();
+    template.as_object_mut().unwrap().remove("lan");
+    rig.template("app", template.clone());
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("create without a health port");
+    let old = alias_of_record(&rig);
+    let config = rig.service_config("app");
+    let acl_path = format!("/1.0/network-acls/{}?project=default", config.acl());
+    let before = rig.get(&acl_path).expect("ACL")["ingress"].clone();
+
+    template["health"] = json!({ "port": 9090 });
+    rig.template("app", template);
+    let read = arca_incus::UnixIncus::new(rig.cfg.incus.socket.clone());
+    let healthy = Arc::new(AtomicBool::new(false));
+    let answers = healthy.clone();
+    let checks = Arc::new(AtomicU64::new(0));
+    let seen = checks.clone();
+    let path = acl_path.clone();
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |address, port, forwarded, http_path, remaining| {
+            assert_eq!(
+                (address, port, forwarded, http_path),
+                (config.ipv4.as_str(), 9090, false, None)
+            );
+            assert!(remaining <= Duration::from_secs(1));
+            let acl = read.get(&path).expect("the service ACL");
+            assert_eq!(
+                acl["ingress"][0]["source"],
+                format!("{}/32", config.gateway)
+            );
+            assert_eq!(acl["ingress"][0]["destination_port"], "9090");
+            let instance = read
+                .get(&format!("/1.0/instances/app?project={PROJECT}"))
+                .unwrap();
+            assert_eq!(instance["status"], "Running");
+            seen.fetch_add(1, Ordering::SeqCst);
+            answers.load(Ordering::SeqCst)
+        }),
+    );
+    let args = json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 });
+    let (code, message) = refusal_words(update(&rig, args.clone()));
+    assert_eq!(code, "rolled_back");
+    assert!(
+        message.contains("port 9090 did not answer within 1 s"),
+        "{message}"
+    );
+    assert!(checks.load(Ordering::SeqCst) > 0);
+    assert_eq!(
+        rig.fake.rebuilds(PROJECT, "app"),
+        vec!["registry", "registry"]
+    );
+    assert_eq!(alias_of_record(&rig), old);
+    assert_eq!(instance(&rig)["status"], "Running");
+    assert!(rig.service_config("app").health.is_none());
+    assert_eq!(rig.get(&acl_path).unwrap()["ingress"], before);
+
+    healthy.store(true, Ordering::SeqCst);
+    let done = update(&rig, args).expect("the same image is accepted when it serves");
+    assert!(
+        done["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("port 9090 answered")
+    );
+    assert_eq!(alias_of_record(&rig), format!("app@{NEW}"));
 }
 
 #[test]
@@ -1480,4 +1785,311 @@ fn local_service_without_a_pin_is_refused_with_both_kinds_it_is_not() {
     );
     assert!(message.contains("Nothing was changed"), "{message}");
     assert!(rig.fake.rebuilds(PROJECT, "plain").is_empty());
+}
+
+#[test]
+fn an_update_of_an_edge_writes_the_routes_it_records_onto_the_new_root_before_it_starts() {
+    use arca_incus::exec::{EDGE_CONFIG, ExecCommand};
+    use arca_incus::fake::ExecScript;
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = node_with(
+        &up,
+        None,
+        vec![hand_instance(
+            "app",
+            "other",
+            json!({"eth0":{"type":"nic","name":"eth0","network":"br1","ipv4.address":"10.20.30.63"}}),
+        )],
+    );
+    rig.template(
+        "edge",
+        json!({"name":"edge","kind":"oci","image":"registry.example/edge","digest":DIGEST,
+            "ports":[443],"env":{},"lan":{"port":443},"edge":true}),
+    );
+    rig.call("service_create", json!({"name":"edge","template":"edge"}))
+        .expect("the edge");
+    rig.fake
+        .script_exec(ExecScript::new(ExecCommand::EdgeReload.argv(), 0, ""));
+    rig.call(
+        "route_add",
+        json!({"hostname":"app.example.com","instance":"app","project":"other","port":8080}),
+    )
+    .expect("a route while the edge runs");
+    // The edge stops, and a route is added: its file is on the root, for the next start.
+    rig.edit(
+        "PUT",
+        &format!("/1.0/instances/edge/state?project={PROJECT}"),
+        json!({ "action": "stop", "force": true }),
+    );
+    let stopped = rig
+        .call(
+            "route_add",
+            json!({"hostname":"second.example.com","instance":"app","project":"other","port":8081}),
+        )
+        .expect("a route while the edge is stopped");
+    assert_eq!(stopped["reloaded"], false);
+    // The rebuild gives the root the image's own Caddyfile.
+    let stock = ":80 {\n\troot * /usr/share/caddy\n\tfile_server\n}\n";
+    rig.fake
+        .set_service_file(PROJECT, "edge", EDGE_CONFIG, stock.as_bytes());
+
+    let done = update(&rig, json!({ "name": "edge", "digest": NEW })).expect("update");
+    assert_eq!(done["updated"], true);
+    let record = rig.service_config("edge").edge.expect("an edge record");
+    assert_eq!(record.routes.len(), 2);
+    let root = rig
+        .fake
+        .service_files()
+        .get(&format!("{PROJECT}/edge:{EDGE_CONFIG}"))
+        .map(|bytes| String::from_utf8(bytes.clone()).unwrap())
+        .expect("the edge's config");
+    assert_eq!(root, arca::route::caddyfile(&record, &[]));
+    assert!(root.contains("second.example.com"), "{root}");
+    let steps: Vec<(String, bool)> = journal(&rig);
+    let at = |name: &str| steps.iter().position(|(step, _)| step == name);
+    assert_eq!(
+        steps[at("edge config").expect("the step")],
+        ("edge config".to_string(), true)
+    );
+    assert!(at("rebuild") < at("edge config") && at("edge config") < at("start"));
+}
+
+#[test]
+fn an_edge_update_that_rolls_back_writes_its_routes_onto_the_old_root_too() {
+    use arca_incus::exec::{EDGE_CONFIG, ExecCommand};
+    use arca_incus::fake::ExecScript;
+    // The health check never answers, and the project forbids snapshots: the old root is rebuilt from the old digest.
+    let up = Arc::new(AtomicBool::new(false));
+    let rig = node_with(
+        &up,
+        None,
+        vec![hand_instance(
+            "app",
+            "other",
+            json!({"eth0":{"type":"nic","name":"eth0","network":"br1","ipv4.address":"10.20.30.63"}}),
+        )],
+    );
+    rig.template(
+        "edge",
+        json!({"name":"edge","kind":"oci","image":"registry.example/edge","digest":DIGEST,
+            "ports":[443],"env":{},"lan":{"port":443},"edge":true}),
+    );
+    rig.call("service_create", json!({"name":"edge","template":"edge"}))
+        .expect("the edge");
+    rig.fake
+        .script_exec(ExecScript::new(ExecCommand::EdgeReload.argv(), 0, ""));
+    rig.call(
+        "route_add",
+        json!({"hostname":"app.example.com","instance":"app","project":"other","port":8080}),
+    )
+    .expect("a route");
+
+    let failed = update(
+        &rig,
+        json!({ "name": "edge", "digest": NEW, "timeoutSeconds": 1 }),
+    )
+    .expect_err("rolled back");
+    assert!(format!("{failed:?}").contains("rolled back"), "{failed:?}");
+    let steps: Vec<String> = journal(&rig).into_iter().map(|(step, _)| step).collect();
+    let back = steps
+        .iter()
+        .position(|step| step == "rebuild back")
+        .expect("the old root was rebuilt");
+    assert_eq!(
+        steps.get(back + 1).map(String::as_str),
+        Some("edge config"),
+        "{steps:?}"
+    );
+    assert_eq!(
+        steps.iter().filter(|step| *step == "edge config").count(),
+        2,
+        "{steps:?}"
+    );
+    let record = rig.service_config("edge").edge.expect("an edge record");
+    let root = rig
+        .fake
+        .service_files()
+        .get(&format!("{PROJECT}/edge:{EDGE_CONFIG}"))
+        .map(|bytes| String::from_utf8(bytes.clone()).unwrap())
+        .expect("the edge's config");
+    assert_eq!(root, arca::route::caddyfile(&record, &[]));
+}
+
+#[test]
+fn an_update_empties_the_new_roots_run_so_the_service_keeps_a_memory_run() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    assert!(rig.fake.run_in_memory(PROJECT, "app"));
+    // The new image keeps files in /run, as a Debian base does.
+    rig.fake.set_image_run(&["/run/lock/", "/run/motd"]);
+    let done = update(&rig, json!({ "name": "app", "digest": NEW })).expect("update");
+    assert_eq!(done["updated"], true, "{done}");
+    assert_eq!(done["run"], "memory", "{done}");
+    assert!(rig.fake.run_on_disk(PROJECT, "app").is_empty());
+    assert!(rig.fake.run_in_memory(PROJECT, "app"));
+    let steps: Vec<(String, bool)> = journal(&rig);
+    let at = |step: &str| {
+        steps
+            .iter()
+            .position(|(name, _)| name == step)
+            .unwrap_or_else(|| panic!("{step} in {steps:?}"))
+    };
+    assert!(at("rebuild") < at("empty /run") && at("empty /run") < at("start"));
+    assert!(steps[at("empty /run")].1, "{steps:?}");
+}
+
+#[test]
+fn labels_set_before_and_during_a_failed_update_survive_rollback() {
+    let up = Arc::new(AtomicBool::new(false));
+    let mut rig = rig(&up);
+    rig.call(
+        "service_labels_set",
+        json!({"name":"app", "labels":{"before":"kept", "change":"old", "remove":"old"}}),
+    )
+    .unwrap();
+    let setter = rig.handlers["service_labels_set"].clone();
+    let fired = Arc::new(AtomicBool::new(false));
+    let changed = fired.clone();
+    let other_writer = arca_incus::UnixIncusWriter::new(
+        rig.fake.socket().into(),
+        EntryId("service-app".into()),
+        Default::default(),
+        arca_incus::ProjectFamily::new([PROJECT], std::iter::empty::<&str>()).unwrap(),
+    );
+    let object = ObjectRef {
+        kind: IncusKind::Instance,
+        project: PROJECT.into(),
+        name: "app".into(),
+        parent: None,
+        uuid: instance(&rig)["config"]["volatile.uuid"]
+            .as_str()
+            .map(str::to_string),
+    };
+    rig.handlers = service_handlers_updating(
+        rig.kernel.clone(), Arc::new(|| NOW), rig.cfg.clone(), None,
+        UpdateOptions {
+            probe: Arc::new(move |_, _, _, _, _| {
+                if !changed.swap(true, Ordering::SeqCst) {
+                    let answer = setter.call(json!({"name":"app", "labels":{"during":"kept", "change":"new", "remove":null}}), &Caller {token_id:"doctor".into(), scope:Scope::Doctor, tools:None, limits:Default::default()}).unwrap();
+                    assert_eq!(answer["code"], "confirmed");
+                    let owned = other_writer.read_owned(&object).unwrap();
+                    other_writer.patch(&owned, &std::collections::BTreeMap::from([("user.note".into(), Some("temporary".into()))])).unwrap();
+
+                }
+                false
+            }),
+            pace: Duration::from_millis(10),
+        },
+    ).into_iter().collect();
+    let failure = update(
+        &rig,
+        json!({"name":"app", "digest":NEW, "timeoutSeconds":1}),
+    )
+    .unwrap_err();
+    assert!(matches!(failure, CallError::Refused {code, ..} if code == "rolled_back"));
+    assert!(fired.load(Ordering::SeqCst));
+    assert_eq!(
+        rig.fake.rebuilds(PROJECT, "app"),
+        vec!["registry", "registry"]
+    );
+    assert_eq!(instance(&rig)["config"]["user.note"], "temporary");
+
+    assert_eq!(
+        rig.call("service_status", json!({"name":"app"})).unwrap()["labels"],
+        json!({"before":"kept", "during":"kept", "change":"new"})
+    );
+}
+
+/// The project config Incus holds for the node's service project.
+fn project_config(rig: &Rig) -> Value {
+    rig.get(&format!("/1.0/projects/{PROJECT}"))
+        .expect("the project")["config"]
+        .clone()
+}
+
+#[test]
+fn service_update_takes_no_snapshot_even_when_arca_let_the_project_hold_them() {
+    for healthy in [true, false] {
+        let up = Arc::new(AtomicBool::new(healthy));
+        let rig = bare_rig(&up);
+        let old = alias_of_record(&rig);
+        assert!(project_config(&rig).get("restricted.snapshots").is_none());
+
+        // The owner's entry gains its step, and the project follows it; a second call writes nothing.
+        assert_eq!(
+            arca::handlers::allow_service_snapshots(&rig.kernel, &rig.cfg, NOW),
+            Ok(true)
+        );
+        let writes = rig.fake.writes().len();
+        assert_eq!(
+            arca::handlers::allow_service_snapshots(&rig.kernel, &rig.cfg, NOW),
+            Ok(false)
+        );
+        assert_eq!(rig.fake.writes().len(), writes);
+        let owner = rig
+            .entries()
+            .into_iter()
+            .find(|entry| entry.id.0 == "net-arcak-svc")
+            .expect("the project's owner");
+        assert_eq!(owner.config["snapshots"], true);
+        assert_eq!(project_config(&rig)["restricted.snapshots"], "allow");
+        assert_eq!(project_config(&rig)["restricted"], "true");
+
+        let result = update(
+            &rig,
+            json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+        );
+        let steps = journal(&rig);
+        assert!(
+            !steps.iter().any(|(name, _)| name == "snapshot"),
+            "{steps:?}"
+        );
+        assert_eq!(rig.get(APP_SNAPSHOTS), Some(json!([])));
+        assert!(rig.fake.restores(PROJECT, "app").is_empty());
+        if healthy {
+            let done = result.expect("updated");
+            assert_eq!(done["snapshot"], Value::Null);
+            assert_eq!(alias_of_record(&rig), format!("app@{NEW}"));
+        } else {
+            assert_eq!(refusal_words(result).0, "rolled_back");
+            assert!(
+                steps.contains(&("rebuild back".to_string(), true)),
+                "{steps:?}"
+            );
+            assert_eq!(
+                alias_of_record(&rig),
+                old,
+                "the record keeps the old digest"
+            );
+            assert_eq!(instance(&rig)["status"], "Running");
+        }
+    }
+}
+
+#[test]
+fn no_existing_verb_asks_for_the_service_project_to_hold_snapshots() {
+    for healthy in [true, false] {
+        let up = Arc::new(AtomicBool::new(healthy));
+        let rig = bare_rig(&up);
+        let _ = update(
+            &rig,
+            json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+        );
+        let _ = rig.call("service_status", json!({ "name": "app" }));
+        assert!(
+            rig.fake.writes().iter().all(|write| !write
+                .config_keys
+                .iter()
+                .any(|key| key == "restricted.snapshots")),
+            "no write names the key"
+        );
+        assert!(project_config(&rig).get("restricted.snapshots").is_none());
+        let owner = rig
+            .entries()
+            .into_iter()
+            .find(|entry| entry.id.0 == "net-arcak-svc")
+            .expect("the project's owner");
+        assert!(owner.config.get("snapshots").is_none());
+        assert_eq!(rig.get(APP_SNAPSHOTS), Some(json!([])));
+    }
 }

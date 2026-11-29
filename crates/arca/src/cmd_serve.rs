@@ -41,11 +41,12 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::adoptions::AdoptionRecord;
 use crate::config::{self, NodeConfig};
+use crate::console::ConsoleToken;
 use crate::handlers::{
     ActionExecutor, ActionSlot, AlertsExport, AlertsHandler, AlertsPublished, ApprovalStatus,
-    Clock, JournalListHandler, MetricsExport, MetricsHandler, OntologyQuery, Published,
-    SAMPLE_INTERVAL, StatusHandler, Ticker, TokenListHandler, WatchHandler, new_sampler, now_ms,
-    plan_handlers_served, spawn_watcher,
+    Clock, JournalListHandler, MetricsExport, MetricsHandler, OntologyQuery, OsUpdateHandler,
+    OsUpdatePublished, Published, SAMPLE_INTERVAL, StatusHandler, Ticker, TokenListHandler,
+    WatchHandler, new_sampler, now_ms, plan_handlers_served, spawn_watcher,
 };
 use crate::kernel::Kernel;
 use crate::{Failure, Flags};
@@ -200,6 +201,13 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     // The token store is read before anything listens. The server and the SIGHUP handler share it.
     let tokens = TokenStore::load(&cfg.tokens.hash_dir).map_err(token_failure)?;
     say_ignored_tokens(&tokens);
+    // The console's token, when the config names its file: the file's place is checked now, before anything listens, and
+    // the token is held in the store's memory. The file is written once the node holds its unix socket.
+    let console = cfg
+        .console
+        .as_ref()
+        .map(|console| ConsoleToken::prepare(&console.token_file, &tokens))
+        .transpose()?;
     let key = NodeKey::load_or_create(&cfg.state_dir.join(NODE_KEY_FILE))
         .map_err(|e| Failure::Runtime(e.to_string()))?;
     let node = key.id().to_hex();
@@ -249,7 +257,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     // Both checks come before the kernel opens, because opening it reconciles the desired state: a node whose mode was
     // switched must not create or repair anything of the other mode first.
     check_bridged_start(&cfg, std::path::Path::new("/sys/class/net"))?;
-    let kernel = Kernel::open_with_tenants(
+    let mut kernel = Kernel::open_with_tenants(
         &cfg.state_dir,
         key,
         plugins,
@@ -261,6 +269,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         now_ms(),
     )
     .map_err(kernel_failure)?;
+    // A waiting import's card names the source cluster the run reads, the one of this config: a card proposed under
+    // another is written again here, while this start still owns the kernel and nothing is served.
+    crate::vm_import::reword_waiting_imports(&mut kernel, &cfg);
     let applied_seq = kernel.applied_seq_reader();
     let kernel = Arc::new(Mutex::new(kernel));
 
@@ -286,6 +297,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         .map_err(|e| Failure::Runtime(e.to_string()))?;
 
     let published = Published::default();
+    let os_update = OsUpdatePublished::default();
     let alerts = AlertsPublished::default();
     let targets = CheckTargets {
         incus: cfg.incus.socket.clone(),
@@ -294,10 +306,24 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     };
     let (sampler, metrics_source) = new_sampler(&cfg);
     let sampler = sampler.with_probes(probe_targets(&alerts_file.probes));
-    let ticker = Ticker::new(sampler, engine, published.clone(), alerts.clone())
+    let mut ticker = Ticker::new(sampler, engine, published.clone(), alerts.clone())
         .with_checks(targets)
         .with_watch(Arc::clone(&watch))
-        .with_host_network(cfg.host_network.status.clone());
+        .with_host_network(cfg.host_network.status.clone())
+        .with_os_update(os_update.clone())
+        .with_kernel_update(cfg.state_dir.clone());
+    // The runner pools run only on a kernel-mode node: they create and delete their job machines. Their sign-in board
+    // is read by the alerts from the first tick; the pools start once the GitHub signer is open, below.
+    let runner_board = (kernel_mode
+        && cfg
+            .runners
+            .as_ref()
+            .is_some_and(|runners| !runners.pools.is_empty()))
+    .then(arca_runners::SignInBoard::new);
+    if let Some(board) = &runner_board {
+        ticker = ticker.with_runners(board.clone());
+    }
+    let runner_owner = node.clone();
     spawn_sampler(ticker).map_err(|e| Failure::Runtime(e.to_string()))?;
 
     let reader = Arc::new(Mutex::new(reader));
@@ -320,11 +346,19 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     // peer_keys_sync is served only to a kernel whose config keeps another machine's page host's passkeys.
     let keeps_peer_keys = !peers.is_empty();
     // A node that only looks says so in every answer: what a reader is shown is there, and none of it can be changed here.
+    // Support reports: filed by any viewer, pulled by the support side from GET /reports, which marks each one picked up
+    // with POST /reports/<id>/ack. Nothing is sent outward.
+    let support = Arc::new(crate::support_reports::SupportReports::new(
+        &cfg.state_dir,
+        node.clone(),
+        Arc::clone(&clock),
+    ));
     let mut server = Server::new(served_verbs(relayed, keeps_peer_keys), tokens.clone())
         .only_looks(!kernel_mode)
         .handle(
             "arca_status",
             Arc::new(StatusHandler {
+                update: Some((cfg.update.clone(), cfg.state_dir.clone())),
                 node: node.clone(),
                 mode,
                 applied_seq,
@@ -356,6 +390,12 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             "node_metrics",
             Arc::new(MetricsHandler {
                 published: published.clone(),
+            }),
+        )
+        .handle(
+            "os_update",
+            Arc::new(OsUpdateHandler {
+                published: os_update,
             }),
         )
         .handle("watch_report", watch)
@@ -393,7 +433,24 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             "/metrics",
             "node_metrics",
             Arc::new(MetricsExport { node, alerts }),
+        )
+        .get_route(
+            "/reports",
+            "support_reports",
+            Arc::new(crate::support_reports::ReportsExport {
+                reports: Arc::clone(&support),
+            }),
+        )
+        .post_route(
+            crate::support_reports::ACK_ROUTE,
+            "support_report_ack",
+            Arc::new(crate::support_reports::ReportAck {
+                reports: Arc::clone(&support),
+            }),
         );
+    for (verb, handler) in crate::support_reports::handlers(&support) {
+        server = server.handle(verb, handler);
+    }
     // A watch-only node has no device writer. A kernel-mode node writes GPU devices only in its own project family, and
     // only reads local telemetry for the VM-in-use check when the metrics source is a settled local daemon.
     let gpu: Option<Arc<dyn crate::gpu::GpuBackend>> = if kernel_mode {
@@ -475,6 +532,48 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                 cfg: Arc::new(cfg.clone()),
             }),
         );
+    // The GitHub signer: its store is `<stateDir>/github`, and a node that only looks has none of its verbs.
+    let github_signer = if kernel_mode {
+        Some(
+            crate::github_signer::Signer::open(
+                &cfg.state_dir,
+                crate::github_api::Endpoints::github(),
+                clock.clone(),
+            )
+            .map_err(|e| {
+                Failure::Runtime(format!(
+                    "the GitHub signer cannot be opened: {}",
+                    e.message()
+                ))
+            })?,
+        )
+    } else {
+        None
+    };
+    if let Some(signer) = &github_signer {
+        // The node's own retries of failed runner-group syncs start again, at the times their records keep (issue 328).
+        let _entered = runtime.enter();
+        signer.resume_retries();
+    }
+    let repository_secrets = if kernel_mode {
+        let signer = github_signer
+            .clone()
+            .ok_or_else(|| Failure::Runtime("the repository signer is unavailable".into()))?;
+        let handle = runtime.handle().clone();
+        Some(Arc::new(
+            crate::guest_secrets::GuestSecrets::new(Arc::new(cfg.clone()), Arc::clone(&kernel))
+                .with_repository_mint(Arc::new(move |repo| {
+                    handle
+                        .block_on(signer.repository_credential(repo))
+                        .map_err(|why| crate::guest_secrets::NotWritten {
+                            why: why.why,
+                            retry: why.retry,
+                        })
+                })),
+        ))
+    } else {
+        None
+    };
     // A watch-only node has no state writer either. A kernel-mode node starts, stops and restarts only the instances of
     // its own project family that its mark makes its own, and journals each action in the state directory.
     let lifecycle = if kernel_mode {
@@ -486,8 +585,10 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         let retained_kernel = Arc::clone(&kernel);
         // A start or a restart of a virtual-machine service writes its stored secrets into its guest.
         let guest_secrets =
-            crate::guest_secrets::GuestSecrets::new(Arc::new(cfg.clone()), Arc::clone(&kernel));
-        Some(Arc::new(
+            Arc::clone(repository_secrets.as_ref().ok_or_else(|| {
+                Failure::Runtime("the guest secret writer is unavailable".into())
+            })?);
+        Some(
             crate::lifecycle::InstanceLifecycle::new(
                 cfg.incus.socket.clone(),
                 family,
@@ -503,7 +604,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             .with_after_start(Arc::new(move |project, instance| {
                 guest_secrets.deliver(project, instance)
             })),
-        ))
+        )
     } else {
         None
     };
@@ -572,6 +673,14 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     } else {
         None
     };
+    let action_slot = ActionSlot::default();
+    let (service_handlers, reach_reads) = crate::handlers::service_handlers_with_reach(
+        kernel.clone(),
+        clock.clone(),
+        Arc::new(cfg.clone()),
+        functions,
+        crate::handlers::UpdateOptions::default(),
+    );
     // The services that follow Automagik's releases are looked at on a timer of their own, as the sweep above is. It
     // asks the network for nothing while no service follows. A timer that cannot start is said on the log.
     if kernel_mode && cfg.kernel.service_cidr.is_some() {
@@ -581,6 +690,8 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             Arc::new(cfg.clone()),
             crate::handlers::UpdateOptions::default(),
             crate::handlers::FollowEdges::default(),
+            // The marks the service verbs obey: an update that stops a service clears its mark there (Rule 82).
+            &service_handlers,
         ));
         if let Err(error) = crate::handlers::spawn_follower(
             follower,
@@ -589,16 +700,15 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             eprintln!("arca: the Automagik follower did not start: {error}");
         }
     }
-    let action_slot = ActionSlot::default();
-    let service_handlers = crate::handlers::service_handlers_with(
-        kernel.clone(),
-        clock.clone(),
-        Arc::new(cfg.clone()),
-        functions,
-    );
+    // An instance the lifecycle sees stopped loses the hung mark the service verbs obey (Rule 82).
+    let lifecycle = lifecycle.map(|lifecycle| {
+        let exec = crate::handlers::service_exec(&service_handlers);
+        Arc::new(lifecycle.with_after_stop(Arc::new(move |instance, uuid| {
+            exec.clear_hung_seen_stopped(instance, uuid);
+        })))
+    });
     // A database made from the node's template is created by the service handler itself.
-    let service_create = crate::handlers::service_create_handler(&service_handlers)
-        .ok_or_else(|| Failure::Runtime("the service handlers hold no service_create".into()))?;
+    let service_create = crate::handlers::service_create_handler(&service_handlers);
     // The moves to linked hosts: their plans, their runs and their journal. A move a stopped kernel left unfinished is
     // settled in the background from here (recorded as moved when its checks passed, left for the owner when its copy
     // had started, else rolled back). Until it ends in the journal it holds its instances: a new move of one is refused.
@@ -636,18 +746,57 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             Arc::new(cfg.clone()),
         ))
         .chain(crate::instance_move::handlers(moves))
+        // Its approval host's GitHub page connects this node over the link: begin and disconnect from a github_link
+        // proposal the owner approved (so it runs from here too), the returns for the flow that approval made.
+        .chain(github_signer.as_ref().map(|signer| {
+            (
+                crate::github_handlers::LINK_VERB,
+                crate::github_handlers::link_handler(
+                    signer,
+                    Arc::clone(&kernel),
+                    github_link_origins(&cfg),
+                ),
+            )
+        }))
         .collect();
     // The owner approval requests: the three verbs and the approval page share one store in the state directory.
     let dashboard = cfg
         .approval_origin
         .as_ref()
         .map(|origin| format!("{origin}/approve"));
+    let approval_page = dashboard.clone();
     let approval_requests = Arc::new(
         crate::approval_requests::ApprovalRequests::open(&cfg.state_dir, dashboard, now_ms())
             .map_err(|e| {
                 Failure::Runtime(format!("the approval requests cannot be opened: {e}"))
             })?,
     );
+    // The kernel updater's schedule: it counts the cards that wait for the owner each minute (no update restarts this node
+    // while one waits) and starts `arca update run` when a look is due.
+    let waiting: crate::self_update::Waiting = {
+        let kernel = Arc::clone(&kernel);
+        let requests = Arc::clone(&approval_requests);
+        Arc::new(move || crate::handlers::waiting_cards(&kernel, &requests, now_ms()))
+    };
+    crate::self_update::spawn_schedule(config_path.clone(), cfg.clone(), waiting)
+        .map_err(|e| Failure::Runtime(e.to_string()))?;
+    if let Some(signer) = &github_signer {
+        for (verb, handler) in crate::github_handlers::handlers(signer) {
+            server = server.handle(verb, handler);
+        }
+    }
+    // The runner pools run while the kernel serves: this holds them. The network ACL and the own bridge of a pool that
+    // is gone from the config go first.
+    if kernel_mode {
+        crate::runners::remove_gone_pools(&cfg);
+    }
+    let _runner_pools = match (&github_signer, runner_board) {
+        (Some(signer), Some(board)) => {
+            crate::runners::spawn(&cfg, &runner_owner, signer.clone(), board)
+                .map_err(Failure::Runtime)?
+        }
+        _ => None,
+    };
     for (verb, handler) in crate::approval_requests::handlers(
         Arc::clone(&kernel),
         clock.clone(),
@@ -665,20 +814,74 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     }
     let actions = ActionExecutor::new(action_handlers);
     let _ = action_slot.set(actions.clone());
-    // The node's one admin token may approve a waiting proposal from the terminal of a client that can ask.
+    // MCP authorization: with an approval page, the page is the OAuth authorization server for `<origin>/mcp`, and the MCP
+    // door also accepts the short-lived tokens it issues (see `crate::mcp_oauth`). The stored tokens work as before.
+    let page_gate = door
+        .clone()
+        .filter(|door| door.twin().is_some())
+        .map(|door| {
+            let gate: crate::approve_page::PageGate = Arc::new(move || door.page_refusal());
+            gate
+        });
+    let oauth = match &cfg.approval_origin {
+        Some(origin) => Some(Arc::new(
+            crate::mcp_oauth::OAuth::open(
+                origin,
+                &crate::approve_page::rp_id_of(origin),
+                Arc::clone(&kernel),
+                clock.clone(),
+                &cfg.state_dir,
+            )
+            .map_err(|e| {
+                Failure::Runtime(format!("the MCP authorization store cannot be opened: {e}"))
+            })?
+            .with_gate(page_gate),
+        )),
+        None => None,
+    };
+    if let Some(oauth) = &oauth {
+        // While the owner's signed-in session is connected, the kernel holds waiting proposals open for it.
+        if let Ok(mut kernel) = kernel.lock() {
+            kernel.set_owner_session(oauth.owner_session());
+        }
+        server = server.oauth(
+            Arc::clone(oauth) as Arc<dyn arca_mcp::IssuedTokens>,
+            oauth.resource_metadata_url(),
+        );
+    }
+    // The node's one admin token, and the owner's signed-in session (an app connected with `approvals`), may approve a
+    // waiting proposal from the terminal of a client that can ask.
     if kernel_mode {
         server = server.terminal_approval(Arc::new(crate::handlers::TerminalApproval {
             kernel: Arc::clone(&kernel),
             clock: clock.clone(),
             actions: actions.clone(),
+            oauth: oauth.clone(),
         }));
     }
-    let router = server.router();
+    // Everything that waits for the owner, and, in the owner's signed-in session, a question for each plan.
+    server = server.handle(
+        crate::handlers::OWNER_APPROVAL_PENDING,
+        Arc::new(crate::handlers::OwnerApprovalPending {
+            kernel: Arc::clone(&kernel),
+            clock: clock.clone(),
+            requests: Arc::clone(&approval_requests),
+            oauth: oauth.clone(),
+            page: approval_page.clone(),
+        }),
+    );
     let linked_hosts = cfg
         .approval
         .as_ref()
         .map(|approval| approval.linked_hosts.clone())
         .unwrap_or_default();
+    // A read or a proposal that names a linked node (`node`) is relayed to it by the door, after the caller is checked here.
+    if !linked_hosts.is_empty() {
+        server = server.linked_nodes(Arc::new(crate::linked::LinkedNodes {
+            hosts: linked_hosts.clone(),
+        }));
+    }
+    let router = server.router();
     // The page host keeps its own passkey list in sync on each linked host that asks for it: now, every ten minutes, and
     // when the approval page asks.
     let peer_sync = (cfg.approval_origin.is_some() && !linked_hosts.is_empty())
@@ -707,10 +910,15 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         )
         .with_canvas_origin(&cfg.canvas_origin)
         .with_actions(actions)
+        .with_reach(reach_reads)
         .with_approval_requests(Arc::clone(&approval_requests))
         .with_linked_hosts(linked_hosts.clone());
         let page = match &peer_sync {
             Some(syncer) => page.with_peer_sync(syncer.clone()),
+            None => page,
+        };
+        let page = match &github_signer {
+            Some(signer) => page.with_github(signer.clone()),
             None => page,
         };
         // The exact line, with the config's whole path, is for the page of this machine alone, which only this
@@ -730,8 +938,19 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     // The services socket serves the MCP routes alone: a service with kernel access connects to it, and it never
     // carries the approval page, whose routes need no token. It is taken here, before the page is merged anywhere.
     let services_router = router.clone();
+    // The push intake goes wherever the page goes: a person's service reaches it at the page's own origin. So does the
+    // MCP authorization server, whose issuer is the page's origin.
     let with_page = |trust_forwarded_for: bool| match &page {
-        Some(page) => router.clone().merge(page.router(trust_forwarded_for)),
+        Some(page) => {
+            let mut merged = router.clone().merge(page.router(trust_forwarded_for));
+            if let Some(signer) = &github_signer {
+                merged = merged.merge(crate::github_page::intake_router(signer.clone()));
+            }
+            if let Some(oauth) = &oauth {
+                merged = merged.merge(oauth.router());
+            }
+            merged
+        }
         None => router.clone(),
     };
     // Where the page is served depends on its origin. An https page is reached through the tailnet listener or a
@@ -745,15 +964,35 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         (router.clone(), with_page(false), with_page(true))
     };
     // The unix socket carries the page as before, and alone carries the setup code for a terminal of the node's user.
-    let router = match &page {
-        Some(page) => with_page(false).merge(page.local_router()),
-        None => router,
+    let router = match (&page, &oauth) {
+        (Some(page), Some(oauth)) => with_page(false)
+            .merge(page.local_router())
+            .merge(oauth.local_router()),
+        (Some(page), None) => with_page(false).merge(page.local_router()),
+        _ => router,
     };
 
     let pid_path = cfg.state_dir.join(SERVE_PID_FILE);
     let reload_path = cfg.state_dir.join(SERVE_RELOAD_FILE);
     let unix_path = cfg.listen.unix.clone();
+    // While the owner's signed-in session is connected, the waiting proposals are moved forward every minute, so none
+    // lapses while it can be asked; with none connected, nothing moves.
+    let hold_kernel = oauth.as_ref().map(|_| Arc::clone(&kernel));
     let outcome: io::Result<()> = runtime.block_on(async {
+        if let Some(writer) = repository_secrets {
+            writer.spawn_repository_refresh()?;
+        }
+        if let Some(kernel) = hold_kernel {
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    tick.tick().await;
+                    if let Ok(mut kernel) = kernel.lock() {
+                        kernel.hold_proposals(now_ms());
+                    }
+                }
+            });
+        }
         let mut terminate = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
         let reload_tokens = tokens.clone();
@@ -845,9 +1084,26 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             }
         };
         tokio::select! {
-            // The pid file is published the moment the socket is this process's own, and before any request is served: a
-            // start that is refused never reaches it, so the file never names a process that holds no listener.
-            result = serve_unix_bound(router.clone(), &unix_path, || publish_pid(&pid_path)) => result,
+            // Publish the pid only after this process owns the socket and its console token is written and synced,
+            // before any request is served. A refused start never touches a live node's token file; a token write
+            // failure stops the start without publishing a pid.
+            result = serve_unix_bound(router.clone(), &unix_path, || {
+                match &console {
+                    Some(console) => console.write().map(|()| {
+                        eprintln!(
+                            "arca: the console's token is in {} (viewer, limited to {})",
+                            console.path().display(),
+                            crate::console::CONSOLE_TOOLS.join(", ")
+                        );
+                    }).map_err(|error| io::Error::new(
+                        error.kind(),
+                        format!("the console's token file was not written: {error}"),
+                    )),
+                    None => Ok(()),
+                }?;
+                publish_pid(&pid_path);
+                Ok(())
+            }) => result,
             result = loopback => result,
             result = loopback_twin => result,
             result = tailnet => result,
@@ -858,6 +1114,10 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     });
     remove_own_pid(&pid_path);
     remove_own_pid(&reload_path);
+    // The token in the file dies with this process, so the file goes too: on a clean stop and on a failed one alike.
+    if let Some(console) = &console {
+        console.remove_own();
+    }
     match outcome {
         Ok(()) => {
             remove_own_socket(&cfg.listen.unix);
@@ -1200,6 +1460,28 @@ fn peer_passkeys(cfg: &NodeConfig) -> Vec<PeerPasskeys> {
         .collect()
 }
 
+/// The page origins `github_link` takes steps from: the origins whose owner passkeys this kernel trusts for approvals, which are
+/// `approval.origins` when `approval.trustOwnerKeysFrom` names a file, and each `approval.peerKeys` source's origins. None
+/// without an `approval` key: then no page connects this node over the link.
+pub fn github_link_origins(cfg: &NodeConfig) -> Vec<String> {
+    let Some(approval) = cfg.approval.as_ref() else {
+        return Vec::new();
+    };
+    let mut origins = if approval.trust_owner_keys_from.is_empty() {
+        Vec::new()
+    } else {
+        approval.origins.clone()
+    };
+    if let Some(peers) = &approval.peer_keys {
+        for source in peers.sources() {
+            origins.extend(source.origins.iter().cloned());
+        }
+    }
+    origins.sort();
+    origins.dedup();
+    origins
+}
+
 /// Whether this kernel accepts approvals relayed from another kernel's page: its config has an `approval` key that names at
 /// least one passkeys file to trust, or keeps another machine's page host's passkeys. Only then is `action_approve` served.
 pub fn accepts_relayed_approvals(cfg: &NodeConfig) -> bool {
@@ -1298,12 +1580,17 @@ fn approval_failure(error: ApprovalRefusal) -> Failure {
 }
 
 /// One line for each token file the store left out when it was last read: a file under the name approved actions
-/// run under. The node runs without it, and the line says how the file is removed.
+/// run under, and a file the store skipped ([`TokenStore::skipped`]). The node runs without them, and each line says why.
 fn say_ignored_tokens(tokens: &TokenStore) {
     for file in tokens.ignored() {
         eprintln!(
             "arca: token file {file} is ignored: it uses the name an action runs under once the owner approved it, so no token of that name is accepted. Remove it with: arca token revoke {}",
             arca_mcp::auth::APPROVED_ACTION_ID
+        );
+    }
+    for (file, why) in tokens.skipped() {
+        eprintln!(
+            "arca: token file {file} is left out, so its token is refused: {why}. The other tokens are loaded"
         );
     }
 }

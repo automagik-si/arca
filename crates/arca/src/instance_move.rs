@@ -1,6 +1,6 @@
-//! Moving containers to a linked host: a frozen plan, one owner card, copy rounds while the container runs, a short
-//! cutover, checks, a measured downtime, and a rollback. The source is never deleted by the move; the owner finishes a
-//! verified move with a card of its own.
+//! Moving containers, and stopped virtual machines, to a linked host: a frozen plan, one owner card, copy rounds while
+//! the container runs, a short cutover, checks, a measured downtime, and a rollback. The source is never deleted by the
+//! move; the owner finishes a verified move with a card of its own.
 //!
 //! The rule above all: no path deletes the only copy of an instance, and no path leaves the source and its copy both
 //! running. A rollback and a finish act only on objects whose uuid this move recorded, after reading the other side
@@ -8,15 +8,16 @@
 //! source again only when the copy is read back gone or stopped; a finish deletes the source only when the copy is read
 //! back on the target with the uuid this move recorded when it made it.
 //!
-//! - `instance_move_plan` runs the whole `instance_move_preflight` again and freezes, for containers that all pass, a
+//! - `instance_move_plan` runs the whole `instance_move_preflight` again and freezes, for instances that all pass, a
 //!   plan named by its digest: a SHA-256 over the canonical plan without its times. A source that changes (its uuid,
 //!   devices, config, profiles or measured size) gives another digest. A no-go blocks the plan with the preflight's own
-//!   reasons; a virtual machine is not movable yet, and an ephemeral container, which Incus deletes when it stops, is
-//!   not movable at all. Nor is an instance whose latest move moved it and was not finished: its copy may run there. Plans are kept one file each in `instance-move-plans/`, and pruned a day after they expire.
+//!   reasons; a virtual machine that is not stopped is not movable yet, and an ephemeral container, which Incus deletes
+//!   when it stops, is not movable at all. Nor is an instance while a copy an earlier move recorded may still run, read
+//!   on its target. Plans are kept one file each in `instance-move-plans/`, and pruned a day after they expire.
 //! - The card is the action `instance_move` (`action_propose`), whose arguments carry the digest, the instances and the
 //!   target; the owner's passkey approves that digest, and the grant it arms is spent once.
 //! - `instance_move` (the approved run) refuses an expired, unknown, altered or already-run plan, an instance another
-//!   move holds or a move not finished moved, and a target without room for it beside the moves running to it. It journals the plan and `begin`,
+//!   move holds or with a copy an earlier move made that may still run, and a target without room for it beside the moves running to it. It journals the plan and `begin`,
 //!   and runs in the background: per instance, Incus pushes the container and its custom volumes from this host to the
 //!   target (`push`; each of the target's addresses is tried in order; a relay through this kernel is the fallback the
 //!   plan names and is not built yet), in rounds while it runs (without freezing it), then the source is stopped (a
@@ -34,6 +35,34 @@
 //! secret: no websocket secret and no certificate, only the target certificate's fingerprint. A torn last line is
 //! skipped, and the next append starts on a new line. A move cannot begin unless its `plan` and `begin` lines are
 //! written, and an instance cannot go past its first round unless the `created` line (the uuid of the copy) is.
+//!
+//! A stopped virtual machine moves with no round while it runs and no stop: nothing here starts or stops it. Its copy is
+//! made once, consistent, and the same journal lines (`created`, `cutover`, `round`, `verify`, `result`) carry it, so the
+//! rollback, the recovery after a stopped kernel and the finish are the containers' own. It is copied one of two ways,
+//! fixed in the plan (`copy`):
+//!
+//! - `incus`: Incus on this host pushes it, with its snapshots and custom volumes, as it pushes a container's last round.
+//!   This needs the target to listen on the network, and is the way whenever the linked host names no Ceph cluster, or a
+//!   pool the machine uses is not Ceph on both sides, or it has an ISO volume (Incus cannot make an empty one).
+//! - `ceph`: the linked host names its Ceph cluster as this node reaches it (`approval.linkedHosts[].ceph`), and every
+//!   pool the machine uses is a Ceph pool here and there: two clusters, either way (see the `rbd` module below). The plan
+//!   freezes, per Incus pool, the cluster, client and OSD pool each side is read or written with, and sizes the copy
+//!   without the snapshots it does not take: the disk, the custom volumes and the config image. The run reads the
+//!   source's `last_used_at`, then every source image (who holds it open: anyone does, and nothing is made; and its
+//!   size), then, per custom volume and then for the machine, asks Incus on the target to make it empty at the source's
+//!   exact size, journals its uuid, reads the image Incus made back at that size, and copies with `rbd export-diff | rbd
+//!   import-diff`: the machine's config image (`qemu.nvram`, its UEFI variables, and each TPM's state) and then its
+//!   disk. A source whose `last_used_at` moved during the copy was started and stopped again: the copy may be torn and
+//!   is rolled back. The source's cluster is only read. Snapshots are not copied. Two sides naming one OSD pool of one
+//!   cluster are refused: Incus would make the copy's images beside the source's own.
+//!
+//! The copy then starts on the target once the source still reads Stopped, and counts only when its guest answers:
+//! its Incus agent (processes counted), or one of its addresses answering a TCP connection from this node, accepted or
+//! refused, within five times the checks' wait. An address Incus lists is not an answer by itself: without the agent
+//! Incus still lists the one it derives from the card's MAC, the MAC's leases and OVN's, for a guest that never
+//! booted. A stopped machine's files
+//! cannot be read, so the spot-check stands on that answer. The source is never deleted by the move; on a failure the
+//! copy is deleted as for a container, and the source, never started, stopped or written, stays as it was.
 //!
 //! A move a stopped kernel left unfinished is not resumed. On the next start each instance without a result is settled:
 //! one whose checks passed is recorded as moved; one whose copy had been started is left as it stands (the copy may have
@@ -56,10 +85,14 @@ use arca_mcp::{CallError, Caller, ToolHandler};
 use serde_json::{Map, Value, json};
 
 use crate::action_proposal::ActionKind;
-use crate::config::{NodeConfig, host_name_ok};
+use crate::config::{LinkedCeph, NodeConfig, host_name_ok};
 use crate::handlers::Clock;
 use crate::kernel::Kernel;
-use crate::move_preflight::{MovePreflightHandler, human, instance_ok, project_ok, seg};
+use crate::move_preflight::{
+    MovePreflightHandler, human, instance_ok, project_ok, seg, vm_config_bytes,
+};
+use arca_vmimport::{ProcessRunner, Runner};
+use rbd::RbdImage;
 
 /// The move journal's file name in the state directory.
 pub const MOVES_FILE: &str = "instance-moves.jsonl";
@@ -75,6 +108,21 @@ pub const DEFAULT_ROUNDS: u64 = 2;
 pub const DEFAULT_SPOT_CHECK: &str = "/etc/hostname";
 /// What every card and plan promises about a failure.
 pub const ROLLBACK_PROMISE: &str = "If anything fails before the moved copy passes its checks, Arca removes the copy it made on the target and starts the source again, but only after reading the source back as the same instance, and only once the copy is gone or stopped: it never deletes the only copy and never leaves both running. The source keeps running while it is copied, its volumes are never touched, and it is never deleted unless you finish the move.";
+
+/// The rollback promise for a stopped virtual machine, which the move never starts or writes.
+pub const VM_ROLLBACK_PROMISE: &str = "If anything fails before the moved copy passes its checks, Arca deletes the copy it made on the target (the machine and the volumes it made, by the uuid it recorded), but only after reading the source back as the same instance. The source stays stopped throughout: the move never starts it, never writes its disks or volumes, and never deletes it unless you finish the move.";
+
+/// The rollback promise a plan of `instances` shows: the containers', the stopped virtual machines', or both.
+fn rollback_promise(instances: &[Value]) -> String {
+    let vms = instances.iter().filter(|one| is_vm(one)).count();
+    match vms {
+        0 => ROLLBACK_PROMISE.to_string(),
+        n if n == instances.len() => VM_ROLLBACK_PROMISE.to_string(),
+        _ => format!(
+            "Containers: {ROLLBACK_PROMISE} Stopped virtual machines: {VM_ROLLBACK_PROMISE}"
+        ),
+    }
+}
 /// The longest journal line this build reads; a longer one is skipped.
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// How long a graceful stop of the source may take before it is forced.
@@ -94,6 +142,9 @@ const ASSUMED_STOP_START_SECONDS: u64 = 30;
 /// The move's snapshot policy: each round takes the next move snapshot on the source and refreshes from the last one
 /// both sides share; only that one is kept on both sides, and the finish or a rollback deletes the rest.
 pub const SNAPSHOT_POLICY: &str = "keep-last-shared";
+/// How long a moved virtual machine's guest is given to answer, five times the checks' own wait: a machine boots slower
+/// than a container starts.
+const VM_ANSWER_FACTOR: u32 = 5;
 
 fn refused(code: &str, message: impl Into<String>) -> CallError {
     CallError::Refused {
@@ -125,6 +176,11 @@ fn digest_ok(digest: &str) -> bool {
 /// Whether an instance may run, as its document reads: anything but Stopped (Running, Frozen, a status in between).
 fn running(doc: &Value) -> bool {
     doc.get("status") != Some(&json!("Stopped"))
+}
+
+/// Whether a plan's instance, or an Incus document, is a virtual machine.
+fn is_vm(doc: &Value) -> bool {
+    doc.get("type") == Some(&json!("virtual-machine"))
 }
 
 /// The append-only move journal.
@@ -447,9 +503,11 @@ fn config_digest(doc: &Value) -> String {
     digest_of(&Value::Object(kept))
 }
 
-/// A target's Incus, as this node reaches it: the socket the linked host's config names.
+/// A target's Incus, as this node reaches it: the socket the linked host's config names, and its Ceph cluster when the
+/// config names one.
 struct Target {
     socket: PathBuf,
+    ceph: Option<LinkedCeph>,
 }
 
 fn linked_target(cfg: &NodeConfig, name: &str) -> Result<Target, String> {
@@ -463,7 +521,10 @@ fn linked_target(cfg: &NodeConfig, name: &str) -> Result<Target, String> {
             "the linked host {name} has no incusSocket, so its Incus cannot be written from here"
         )
     })?;
-    Ok(Target { socket })
+    Ok(Target {
+        socket,
+        ceph: linked.ceph.clone(),
+    })
 }
 
 /// The transport facts of a target read from its server document: every address it listens on, in its order, and its
@@ -596,6 +657,8 @@ struct Object {
     there: String,
     /// Whether its refresh sends the difference from a shared move snapshot (btrfs on both sides).
     delta: bool,
+    /// Whether the instance is a virtual machine (`pool` is `None`), for the words that name it.
+    vm: bool,
 }
 
 impl Object {
@@ -615,6 +678,7 @@ impl Object {
                         .map_or_else(|| here.clone(), str::to_string),
                     here,
                     delta: volume["snapshots"] == "delta",
+                    vm: false,
                 }
             })
             .collect();
@@ -624,6 +688,7 @@ impl Object {
             here: project.to_string(),
             there: project.to_string(),
             delta: one["snapshots"]["mode"] == "delta",
+            vm: is_vm(one),
         });
         out
     }
@@ -654,6 +719,7 @@ impl Object {
                 .map_or_else(|| here.clone(), str::to_string),
             here,
             delta: true,
+            vm: false,
         };
         Some((object, snapshot))
     }
@@ -667,6 +733,7 @@ impl Object {
 
     fn what(&self) -> String {
         match &self.pool {
+            None if self.vm => format!("the virtual machine {}/{}", self.here, self.name),
             None => format!("the container {}/{}", self.here, self.name),
             Some(pool) => format!("the custom volume {pool}/{}", self.name),
         }
@@ -834,6 +901,220 @@ fn estimated_downtime(bytes: u64, delta: bool) -> u64 {
     ASSUMED_STOP_START_SECONDS + last.div_ceil(ASSUMED_RATE)
 }
 
+/// A plan's rounds for one instance: `rounds` copy rounds while a container runs, in `order`, with the bytes each is
+/// expected to send; none for a stopped virtual machine, whose one copy is its last round.
+fn rounds_of(vm: bool, rounds: u64, order: Vec<String>, expected: Vec<u64>) -> Value {
+    if vm {
+        return json!({ "preCopy": 0, "order": [] });
+    }
+    json!({
+        "preCopy": rounds,
+        "order": order,
+        "expectedBytes": expected,
+    })
+}
+
+/// A plan's cutover for one instance, in order: a container's is `container`.
+fn cutover_of(vm: bool, by_ceph: bool, target: &str, container: Vec<String>) -> Value {
+    if !vm {
+        return json!(container);
+    }
+    let copy = if by_ceph {
+        format!(
+            "Incus on {target} makes the virtual machine and its custom volumes empty, of the source's sizes, and this node copies each disk by rbd export-diff | rbd import-diff, reading the source only"
+        )
+    } else {
+        "Incus pushes the virtual machine, with its snapshots and custom volumes, consistent: it is stopped".to_string()
+    };
+    json!([
+        "the virtual machine stays stopped: nothing here starts it",
+        copy,
+        "read the source back stopped",
+        "start the copy on the target"
+    ])
+}
+
+/// What a plan says it checks on one moved instance.
+fn verify_of(vm: bool, spot_check: &str) -> Value {
+    if vm {
+        return json!([
+            "the copy runs, and still runs after the checks",
+            "its guest answers: its Incus agent, or one of its addresses answering a connection from this node",
+            "each custom volume is attached",
+        ]);
+    }
+    json!([
+        "the copy runs, and still runs after the checks",
+        "each network card that had an address has one",
+        "each TCP proxy on every address that answered here answers on the target",
+        "each custom volume is attached",
+        format!("the file {spot_check} is the same on both"),
+    ])
+}
+
+/// A stopped virtual machine's card row: the two nodes, its disk's size, what it needs there, that it stays stopped,
+/// and how it is copied.
+fn vm_row(instance: &Value, source: &str, target: &str) -> (String, String) {
+    let volumes = instance["volumes"].as_array().map_or(0, Vec::len);
+    let (how, counted) = if instance["copy"] == "ceph" {
+        (
+            "by Ceph (rbd), disk by disk, with its config image (its UEFI variables and TPM state) and without its snapshots, which stay with the source",
+            " (its disk, custom volumes and config image with 10% headroom; its snapshots are not counted, as none is copied)",
+        )
+    } else {
+        (
+            "by an Incus push from this node, with its snapshots",
+            " (its snapshots counted in full, with 10% headroom)",
+        )
+    };
+    (
+        format!(
+            "Move {}/{} (virtual machine, stopped)",
+            instance["project"].as_str().unwrap_or("?"),
+            instance["name"].as_str().unwrap_or("?")
+        ),
+        format!(
+            "from {source} to {target}; its disk is {}{}; it needs {}{counted} on {target}'s pool {}; it stays stopped for the move and is copied {how}; about {} s at 50 MiB/s (the move measures the real time)",
+            human(instance["bytes"]["instance"].as_u64().unwrap_or(0)),
+            if volumes == 0 {
+                String::new()
+            } else {
+                format!(", with {volumes} custom volume(s)")
+            },
+            human(instance["bytes"]["needed"].as_u64().unwrap_or(0)),
+            instance["targetPool"].as_str().unwrap_or("?"),
+            instance["estimatedDowntimeSeconds"].as_u64().unwrap_or(0)
+        ),
+    )
+}
+
+/// The card's Ceph row: per virtual machine copied by Ceph, each pool's cluster, OSD pool and client on both sides.
+fn ceph_words(instances: &[&&Value], target: &str) -> String {
+    let side = |facts: &Value| {
+        format!(
+            "the cluster {}, pool {}, as client.{}",
+            facts["cluster"].as_str().unwrap_or("?"),
+            facts["pool"].as_str().unwrap_or("?"),
+            facts["client"].as_str().unwrap_or("?")
+        )
+    };
+    let mut words = Vec::new();
+    for instance in instances {
+        for (pool, facts) in instance["ceph"].as_object().into_iter().flatten() {
+            words.push(format!(
+                "{}/{} (pool {pool}): read only from {} here, written into {} for {target}",
+                instance["project"].as_str().unwrap_or("?"),
+                instance["name"].as_str().unwrap_or("?"),
+                side(&facts["from"]),
+                side(&facts["to"])
+            ));
+        }
+    }
+    format!(
+        "{}. rbd export-diff | rbd import-diff, two processes and a pipe on this node; the source is never written",
+        words.join("; ")
+    )
+}
+
+/// One Incus pool's Ceph facts, as its document says: its OSD pool, the client Incus uses, and its cluster. `None` when
+/// the pool cannot be read or is not a Ceph pool.
+fn ceph_side(writer: &MoveWriter, pool: &str) -> Option<(String, String, String)> {
+    let doc = writer
+        .get(&format!("/1.0/storage-pools/{}", seg(pool)))
+        .ok()?;
+    if text(&doc, "driver") != Some("ceph") {
+        return None;
+    }
+    let config = |key: &str, default: &str| {
+        doc["config"][key]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(default)
+            .to_string()
+    };
+    Some((
+        config("ceph.osd.pool_name", pool),
+        config("ceph.user.name", "admin"),
+        config("ceph.cluster_name", "ceph"),
+    ))
+}
+
+/// How a stopped virtual machine is copied: by Ceph when the linked host names its Ceph cluster (`linked`) and every
+/// pool the machine uses, its root's and each custom volume's, is a Ceph pool here and there; by an Incus push otherwise
+/// (`Ok(Null)`), which also takes a custom volume on another driver and an ISO volume (Incus cannot make an empty one).
+/// By Ceph, answers the facts per Incus pool here: the target pool, and the cluster, client and OSD pool each side is
+/// read or written with. The one error is data safety: two sides that name one OSD pool of one cluster, where Incus
+/// making the copy's images would meet the source's own.
+fn ceph_plan(
+    source: &MoveWriter,
+    dest: Option<&MoveWriter>,
+    linked: Option<&LinkedCeph>,
+    (root_pool, root_target): (&str, &str),
+    volumes: &[Value],
+    target_name: &str,
+) -> Result<Value, Vec<String>> {
+    let (Some(linked), Some(dest)) = (linked, dest) else {
+        return Ok(Value::Null);
+    };
+    let (Some(_), Some(_)) = (ceph_side(source, root_pool), ceph_side(dest, root_target)) else {
+        return Ok(Value::Null);
+    };
+    let mut pools = vec![(root_pool.to_string(), root_target.to_string())];
+    for volume in volumes {
+        let pool = volume["pool"].as_str().unwrap_or_default().to_string();
+        let iso = source
+            .get(&volume_path(
+                &pool,
+                volume["name"].as_str().unwrap_or_default(),
+                volume["project"].as_str().unwrap_or("default"),
+            ))
+            .is_ok_and(|doc| doc["content_type"] == "iso");
+        if iso {
+            return Ok(Value::Null);
+        }
+        if !pools.iter().any(|(here, _)| *here == pool) {
+            pools.push((pool.clone(), pool));
+        }
+    }
+    let mut sides = Vec::new();
+    for (here, there) in pools {
+        match (ceph_side(source, &here), ceph_side(dest, &there)) {
+            (Some(from), Some(to)) => sides.push((here, there, from, to)),
+            _ => return Ok(Value::Null),
+        }
+    }
+    let mut plan = Map::new();
+    let mut reasons = Vec::new();
+    for (here, there, from, to) in sides {
+        let (from_pool, from_client, from_cluster) = from;
+        let (to_pool, to_client, _) = to;
+        let from = json!({
+            "cluster": from_cluster,
+            "client": linked.read_client.clone().unwrap_or(from_client),
+            "pool": from_pool,
+        });
+        let to = json!({
+            "cluster": linked.cluster,
+            "client": linked.client.clone().unwrap_or(to_client),
+            "pool": to_pool,
+        });
+        if from["cluster"] == to["cluster"] && from["pool"] == to["pool"] {
+            reasons.push(format!(
+                "this node's pool {here} and {target_name}'s pool {there} name one OSD pool, {}, of one Ceph cluster, {}: the copy's images would be made beside the source's own",
+                to["pool"].as_str().unwrap_or("?"),
+                to["cluster"].as_str().unwrap_or("?")
+            ));
+            continue;
+        }
+        plan.insert(here, json!({ "targetPool": there, "from": from, "to": to }));
+    }
+    if reasons.is_empty() {
+        Ok(Value::Object(plan))
+    } else {
+        Err(reasons)
+    }
+}
+
 /// The TCP port of a proxy that listens on every address of its host (`0.0.0.0` or `::`).
 fn wildcard(listen: &str) -> Option<u16> {
     let rest = listen.strip_prefix("tcp:")?;
@@ -855,56 +1136,229 @@ fn answers(host: &str, port: u16) -> bool {
     })
 }
 
-/// The move whose copy of `project/name` (the instance of `uuid`, when both sides know it) may still run on its target:
-/// the latest move that held the instance moved it, and no finish deleted the source here or found the copy gone. While
-/// one is, a second move of the same instance could leave two copies running. Answers the move's id and target.
-fn moved_not_finished(
+/// What a result says when [`keep_down`] could not turn `boot.autostart` off.
+const AUTOSTART_LEFT_ON: &str = "boot.autostart could not be turned off on the stopped source here: a restart of this host would start it beside its copy; turn it off";
+
+/// What a result says when [`keep_down`] turned `boot.autostart` off.
+const AUTOSTART_TURNED_OFF: &str = "boot.autostart was true on the stopped source here and is now false, so a restart of this host does not start it beside its copy; once you keep the source, set it back to true";
+
+/// What [`keep_down`] did to a stopped source's `boot.autostart`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptDown {
+    /// Nothing of the plan's: the source is gone, or it is another instance of the name (another uuid), left alone.
+    NotOurs,
+    /// The key is not true (unset, `last-state` or false): a restart of this host keeps the stopped source stopped, so it
+    /// was left as it was.
+    Down,
+    /// The key was true (or could not be read) and is now `"false"`.
+    TurnedOff,
+    /// The key was true (or could not be read) and could not be turned off.
+    LeftOn,
+}
+
+impl KeptDown {
+    /// The result line's `autostartOff`: whether a restart of this host keeps the source stopped, or null when nothing
+    /// of the plan's was there.
+    fn field(self) -> Value {
+        match self {
+            KeptDown::NotOurs => Value::Null,
+            KeptDown::Down | KeptDown::TurnedOff => json!(true),
+            KeptDown::LeftOn => json!(false),
+        }
+    }
+
+    /// `reason`, saying what was changed or could not be.
+    fn reason(self, reason: String) -> String {
+        match self {
+            KeptDown::TurnedOff => format!("{reason}; {AUTOSTART_TURNED_OFF}"),
+            KeptDown::LeftOn => format!("{reason}; {AUTOSTART_LEFT_ON}"),
+            KeptDown::NotOurs | KeptDown::Down => reason,
+        }
+    }
+}
+
+/// Whether an Incus boolean reads true, as Incus reads one.
+fn truthy(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "on"
+    )
+}
+
+/// Keeps a source a move leaves stopped, while a copy of it may run, from starting by itself on a restart of this host.
+/// Only a `boot.autostart` that reads true (in the expanded config, so a profile's counts) is changed, to `"false"`:
+/// unset or `last-state` restores the last state, stopped, and is left as the owner set it. A source that cannot be
+/// read is turned off. A source that is gone, or another instance of the name (another uuid), is left alone.
+fn keep_down(source: &MoveWriter, project: &str, name: &str, uuid: Option<&str>) -> KeptDown {
+    match source.get(&instance_path(project, name)) {
+        Err(IncusError::Status { code: 404, .. }) => return KeptDown::NotOurs,
+        Ok(doc) if uuid.is_some() && uuid_of(&doc).as_deref() != uuid => return KeptDown::NotOurs,
+        Ok(doc) => {
+            let key = doc["expanded_config"]["boot.autostart"]
+                .as_str()
+                .or(doc["config"]["boot.autostart"].as_str());
+            if !key.is_some_and(truthy) {
+                return KeptDown::Down;
+            }
+        }
+        Err(_) => {}
+    }
+    if source.disable_autostart(project, name).is_ok() {
+        KeptDown::TurnedOff
+    } else {
+        KeptDown::LeftOn
+    }
+}
+
+/// What became of a verified copy's `boot.autostart`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyAutostart {
+    /// It was set to the source's.
+    Set,
+    /// The write to the copy failed: the copy keeps the `false` it was made with.
+    Failed,
+    /// The target's instance of the name is not read as the copy this move recorded (another uuid, or not read), so
+    /// nothing was written to it.
+    NotTheCopy,
+}
+
+/// The reason of a `moved` result that could not set the copy's `boot.autostart` to the source's, or turn the kept
+/// source's off; `None` when both were done.
+fn moved_trouble(copy: CopyAutostart, autostart_off: bool, target: &str) -> Option<String> {
+    let mut trouble = Vec::new();
+    match copy {
+        CopyAutostart::Set => {}
+        CopyAutostart::Failed => trouble.push(format!(
+            "boot.autostart could not be set back on the copy on {target}: it stays false, so a restart of {target} leaves the moved instance stopped; set it as it was on the source"
+        )),
+        CopyAutostart::NotTheCopy => trouble.push(format!(
+            "the instance of this name on {target} is not read as the copy this move recorded (another uuid, or it could not be read), so its boot.autostart was left as it is; check which instance that is before you change it"
+        )),
+    }
+    if !autostart_off {
+        trouble.push(
+            "boot.autostart could not be turned off on the kept source here: a reboot of this host would start it beside its copy; turn it off, or finish the move"
+                .to_string(),
+        );
+    }
+    (!trouble.is_empty()).then(|| trouble.join("; "))
+}
+
+/// Reads a copy an earlier move recorded (`uuid` on `target`): `None` when it cannot run there (gone, another instance
+/// of the name, or Stopped), or why it may (it runs, or the target cannot be read).
+type CopyProbe<'a> = &'a dyn Fn(&str, &str, &str, &str) -> Option<String>;
+
+/// [`CopyProbe`] against the linked hosts of `cfg`, read live through each one's Incus socket.
+fn probe_copy(
+    cfg: &NodeConfig,
+    target: &str,
+    project: &str,
+    name: &str,
+    uuid: &str,
+) -> Option<String> {
+    let writer = match linked_target(cfg, target) {
+        Ok(linked) => MoveWriter::new(linked.socket),
+        Err(error) => return Some(format!("{target} could not be read: {error}")),
+    };
+    match writer.get(&instance_path(project, name)) {
+        Err(IncusError::Status { code: 404, .. }) => None,
+        Err(error) => Some(format!("{target} could not be read: {error}")),
+        Ok(doc) if uuid_of(&doc).as_deref() != Some(uuid) => None,
+        Ok(doc) if !running(&doc) => None,
+        Ok(doc) => Some(format!(
+            "it reads {} on {target}",
+            text(&doc, "status").unwrap_or("no status")
+        )),
+    }
+}
+
+/// A copy an earlier move made of an instance that may still run: the move, its target, whether that move may still be
+/// finished, and why the copy may run.
+struct HeldCopy {
+    id: String,
+    target: String,
+    finishable: bool,
+    why: String,
+}
+
+/// The newest earlier move whose recorded copy of `project/name` (the instance of `uuid`, when both sides know it) may
+/// still run on its target, whatever that move's result: a second move of the instance could then leave two copies
+/// running. A copy its rollback journaled removed holds nothing and is not read; each other recorded copy is read on its
+/// target through `probe`, and a copy read gone or stopped releases it.
+fn held_copy(
     records: &BTreeMap<String, MoveRecord>,
     project: &str,
     name: &str,
     uuid: Option<&str>,
-) -> Option<(String, String)> {
-    let label = format!("{project}/{name}");
-    let (record, one) = records
+    probe: CopyProbe,
+) -> Option<HeldCopy> {
+    let mut made: Vec<(&MoveRecord, &InstanceRecord, &str)> = records
         .values()
         .filter_map(|record| {
-            record
-                .instances
-                .iter()
-                .find(|one| {
-                    one.project == project
-                        && one.name == name
-                        && (uuid.is_none() || one.uuid.is_none() || one.uuid.as_deref() == uuid)
-                })
-                .map(|one| (record, one))
+            let one = record.instances.iter().find(|one| {
+                one.project == project
+                    && one.name == name
+                    && (uuid.is_none() || one.uuid.is_none() || one.uuid.as_deref() == uuid)
+            })?;
+            // A copy the rollback journaled removed holds nothing, and its target need not be read.
+            if one.target_removed {
+                return None;
+            }
+            Some((record, one, one.target_uuid.as_deref()?))
         })
-        .max_by_key(|(record, _)| record.started_at)?;
-    if one.result.as_deref() != Some("moved") {
-        return None;
-    }
-    let settled = record.finished.as_ref().is_some_and(|line| {
-        ["deleted", "copyGone"].iter().any(|key| {
-            line[*key]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|done| done.as_str() == Some(label.as_str()))
+        .collect();
+    made.sort_by_key(|(record, _, _)| std::cmp::Reverse(record.started_at));
+    made.into_iter().find_map(|(record, one, copy)| {
+        probe(&record.target, project, name, copy).map(|why| HeldCopy {
+            id: record.id.clone(),
+            target: record.target.clone(),
+            finishable: one.result.as_deref() == Some("moved") && record.finished.is_none(),
+            why,
         })
-    });
-    (!settled).then(|| (record.id.clone(), record.target.clone()))
+    })
 }
 
-/// Why `project/name` may not be moved again: [`moved_not_finished`] in words.
-fn moved_reason(project: &str, name: &str, id: &str, target: &str) -> String {
+/// Why `project/name` may not be moved now: [`held_copy`] in words, with what the owner can do.
+fn held_reason(project: &str, name: &str, held: &HeldCopy) -> String {
+    let HeldCopy {
+        id,
+        target,
+        finishable,
+        why,
+    } = held;
+    let next = if *finishable {
+        format!(
+            "finish move {id} first (it deletes the stopped source here), or stop or delete the copy on {target} once you have kept what it holds: it is the instance that has served since the cutover"
+        )
+    } else {
+        format!("stop or delete the copy on {target} first, once you have kept what it holds")
+    };
     format!(
-        "{project}/{name} moved to {target} in move {id}, which is not finished: its copy there may run, and a second move would leave two copies running; finish move {id} first (it deletes the stopped source here, or notes that the copy on {target} is gone)"
+        "{project}/{name} has a copy on {target} from move {id} that may still run ({why}): a second move would leave two copies running; {next}"
     )
 }
 
-/// Why a move of `refs` (project, name, uuid) under the plan `digest` may not begin now, from the journal: the plan
-/// already ran, another move that has not ended holds one of the instances, or an earlier move moved one and was not
-/// finished. `None` when it may begin.
-fn start_refusal(lines: &[Value], digest: &str, refs: &[MoveRef]) -> Option<CallError> {
+/// [`held_copy`] as a refusal: `AlreadyMoved` while that move may still be finished, `CopyMayRun` otherwise.
+fn held_refusal(project: &str, name: &str, held: &HeldCopy) -> CallError {
+    refused(
+        if held.finishable {
+            "AlreadyMoved"
+        } else {
+            "CopyMayRun"
+        },
+        held_reason(project, name, held),
+    )
+}
+
+/// Why a move of `refs` (project, name, uuid) under the plan `digest` may not begin now: the plan already ran, another
+/// move that has not ended holds one of the instances (from the journal), or a copy an earlier move made of one may still
+/// run (read on its target through `probe`). `None` when it may begin.
+fn start_refusal(
+    lines: &[Value],
+    digest: &str,
+    refs: &[MoveRef],
+    probe: CopyProbe,
+) -> Option<CallError> {
     if lines
         .iter()
         .any(|line| line["event"] == "begin" && line["plan"] == digest)
@@ -936,8 +1390,8 @@ fn start_refusal(lines: &[Value], digest: &str, refs: &[MoveRef]) -> Option<Call
     }
     let records = fold(lines);
     refs.iter().find_map(|(project, name, uuid)| {
-        moved_not_finished(&records, project, name, uuid.as_deref())
-            .map(|(id, target)| refused("AlreadyMoved", moved_reason(project, name, &id, &target)))
+        held_copy(&records, project, name, uuid.as_deref(), probe)
+            .map(|held| held_refusal(project, name, &held))
     })
 }
 
@@ -969,7 +1423,14 @@ pub struct Moves {
     starting: Mutex<()>,
     poll: Duration,
     verify_wait: Duration,
+    /// What runs `rbd` for a virtual machine copied by Ceph.
+    ceph: Arc<dyn Runner>,
+    /// Whether a moved virtual machine's guest answers at an address: a TCP connection from this node by default.
+    guest_probe: GuestProbe,
 }
+
+/// Whether the guest behind an address answers (see [`guest_answers`]).
+pub type GuestProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// How a running copy stands.
 #[derive(Debug, Clone, Default)]
@@ -996,6 +1457,8 @@ struct Made {
     snapshots: Vec<Value>,
     /// The last round's bytes and mode.
     last_round: Option<(Option<u64>, String)>,
+    /// The source's own `boot.autostart` when its copy was made ("" for unset): the copy takes it once verified.
+    source_autostart: Option<String>,
 }
 
 /// What the source looked like just before the stop: its file for the spot-check, and the TCP ports of its wildcard
@@ -1023,7 +1486,22 @@ impl Moves {
             starting: Mutex::new(()),
             poll: Duration::from_secs(2),
             verify_wait: Duration::from_secs(60),
+            ceph: Arc::new(ProcessRunner),
+            guest_probe: Arc::new(guest_answers),
         }
+    }
+
+    /// The same, asking `probe` whether a moved virtual machine's guest answers at an address, in place of a TCP
+    /// connection from this node.
+    pub fn with_guest_probe(mut self, probe: GuestProbe) -> Self {
+        self.guest_probe = probe;
+        self
+    }
+
+    /// The same, running `rbd` through `runner` for the virtual machines it copies by Ceph.
+    pub fn with_ceph_runner(mut self, runner: Arc<dyn Runner>) -> Self {
+        self.ceph = runner;
+        self
     }
 
     /// The same, measuring the instances' storage folders under `root` (the folder that holds `storage-pools`).
@@ -1095,6 +1573,7 @@ impl Moves {
                 token_id: "instance-move-plan".to_string(),
                 scope: Scope::Viewer,
                 tools: None,
+                limits: Default::default(),
             },
         )?;
         let source = self.source();
@@ -1110,9 +1589,17 @@ impl Moves {
             .unwrap_or((Vec::new(), None));
         let mut blocked = Vec::new();
         let mut instances = Vec::new();
+        // The instances Incus pushes (every one not copied by Ceph): they need the target to listen.
+        let mut pushed = Vec::new();
         let records = fold(&self.journal.lines());
         for (index, one) in wanted.iter().enumerate() {
             let row = &preflight["rows"][index];
+            let mut size = row["checks"]
+                .as_array()
+                .and_then(|checks| checks.iter().find(|check| check["check"] == "size"))
+                .map(|check| check["measure"].clone())
+                .unwrap_or(Value::Null);
+            let mut ceph = Value::Null;
             let doc = source.get(&instance_path(&one.project, &one.name)).ok();
             let volumes = doc
                 .as_ref()
@@ -1124,10 +1611,14 @@ impl Moves {
                 .collect();
             let mut reasons = no_go_reasons(row, &moved);
             if let Some(doc) = &doc {
-                if text(doc, "type") == Some("virtual-machine") {
+                let vm = is_vm(doc);
+                if vm && text(doc, "status") != Some("Stopped") {
                     reasons.insert(
                         0,
-                        "virtual machines are not movable yet: this build moves containers only; a virtual machine's move (not live first) comes later".to_string(),
+                        format!(
+                            "the virtual machine is {}: this build moves a virtual machine only while it is stopped; stop it first (a running virtual machine's move comes later)",
+                            text(doc, "status").unwrap_or("in no status Incus names")
+                        ),
                     );
                 }
                 if doc.get("ephemeral") == Some(&json!(true)) {
@@ -1137,13 +1628,20 @@ impl Moves {
                 }
                 if uuid_of(doc).is_none() {
                     reasons.push(
-                        "the container has no volatile.uuid, so the move could not tell it from another of its name".to_string(),
+                        "the instance has no volatile.uuid, so the move could not tell it from another of its name".to_string(),
                     );
                 }
-                if let Some((id, target)) =
-                    moved_not_finished(&records, &one.project, &one.name, uuid_of(doc).as_deref())
-                {
-                    reasons.push(moved_reason(&one.project, &one.name, &id, &target));
+                let probe = |target: &str, project: &str, name: &str, uuid: &str| {
+                    probe_copy(&self.cfg, target, project, name, uuid)
+                };
+                if let Some(held) = held_copy(
+                    &records,
+                    &one.project,
+                    &one.name,
+                    uuid_of(doc).as_deref(),
+                    &probe,
+                ) {
+                    reasons.push(held_reason(&one.project, &one.name, &held));
                 }
                 for (device_name, device) in devices(doc) {
                     if text(&device, "type") == Some("disk")
@@ -1156,8 +1654,11 @@ impl Moves {
                         ));
                     }
                 }
-                // The spot-check file must be there now: a check that could never compare would always pass.
-                if let Err(error) = source.read_file(&one.project, &one.name, &one.spot_check) {
+                // The spot-check file must be there now: a check that could never compare would always pass. A stopped
+                // virtual machine's files cannot be read: its guest's answer stands for the check.
+                if !vm
+                    && let Err(error) = source.read_file(&one.project, &one.name, &one.spot_check)
+                {
                     reasons.push(format!(
                         "the spot-check file {} cannot be read in {}/{} ({error}); name a file the container holds",
                         one.spot_check, one.project, one.name
@@ -1185,6 +1686,43 @@ impl Moves {
                         }
                     }
                 }
+                if vm {
+                    let pools = (
+                        size["sourcePool"].as_str().unwrap_or_default(),
+                        size["targetPool"].as_str().unwrap_or_default(),
+                    );
+                    match ceph_plan(
+                        &source,
+                        target_writer.as_ref(),
+                        target.as_ref().ok().and_then(|t| t.ceph.as_ref()),
+                        pools,
+                        &volumes,
+                        target_name,
+                    ) {
+                        Ok(plan) => ceph = plan,
+                        Err(why) => reasons.extend(why),
+                    }
+                }
+                // A copy by Ceph takes no snapshot: it needs the disk, the custom volumes and the config image, not
+                // the snapshots the preflight counts in full. Sized so, a machine that fits is not refused for them.
+                if !ceph.is_null()
+                    && let Some(measured) = size["measuredBytes"].as_u64()
+                {
+                    let config = vm_config_bytes(doc);
+                    let copied = measured
+                        .saturating_sub(size["snapshotBytes"].as_u64().unwrap_or(0))
+                        .saturating_add(config);
+                    let needed = copied.saturating_add(copied / 10);
+                    size["measuredBytes"] = json!(copied);
+                    size["neededBytes"] = json!(needed);
+                    size["configBytes"] = json!(config);
+                    if size["availableBytes"]
+                        .as_u64()
+                        .is_some_and(|available| needed <= available)
+                    {
+                        reasons.retain(|reason| !reason.starts_with("size: "));
+                    }
+                }
             }
             if !reasons.is_empty() {
                 blocked
@@ -1198,11 +1736,10 @@ impl Moves {
                 }));
                 continue;
             };
-            let size = row["checks"]
-                .as_array()
-                .and_then(|checks| checks.iter().find(|check| check["check"] == "size"))
-                .map(|check| check["measure"].clone())
-                .unwrap_or(Value::Null);
+            let vm = is_vm(&doc);
+            if ceph.is_null() {
+                pushed.push(json!({ "project": one.project, "name": one.name }));
+            }
             let driver = row["checks"]
                 .as_array()
                 .and_then(|checks| {
@@ -1229,8 +1766,21 @@ impl Moves {
                         .and_then(|writer| pool_driver(writer, &pool))
                         .as_deref(),
                 );
-                volume["snapshots"] = json!(if delta.is_ok() { "delta" } else { "none" });
+                volume["snapshots"] = json!(if delta.is_ok() && !vm {
+                    "delta"
+                } else {
+                    "none"
+                });
             }
+            // A stopped virtual machine is copied once, whole: it has no round to refresh, so no move snapshot.
+            let root = if vm {
+                Err(
+                    "a stopped virtual machine is copied once, whole: there is no round to refresh"
+                        .to_string(),
+                )
+            } else {
+                root
+            };
             let delta = root.is_ok();
             let total = rounds + 1;
             let expected: Vec<u64> = (1..=total)
@@ -1317,22 +1867,15 @@ impl Moves {
                     "hostFolders": size["hostFolderBytes"],
                     "measured": measured,
                     "needed": size["neededBytes"],
+                    "config": size["configBytes"],
                 },
                 "volumes": volumes,
-                "rounds": {
-                    "preCopy": rounds,
-                    "order": order,
-                    "expectedBytes": expected,
-                },
+                "copy": if ceph.is_null() { "incus" } else { "ceph" },
+                "ceph": ceph,
+                "rounds": rounds_of(vm, rounds, order, expected),
                 "snapshots": snapshots,
-                "cutover": cutover,
-                "verify": [
-                    "the copy runs, and still runs after the checks",
-                    "each network card that had an address has one",
-                    "each TCP proxy on every address that answered here answers on the target",
-                    "each custom volume is attached",
-                    format!("the file {} is the same on both", one.spot_check),
-                ],
+                "cutover": cutover_of(vm, !ceph.is_null(), target_name, cutover),
+                "verify": verify_of(vm, &one.spot_check),
                 "spotCheck": one.spot_check,
                 "spotCheckOnVolume": on_volume,
                 "estimatedDowntimeSeconds": estimated_downtime(measured, delta),
@@ -1356,7 +1899,7 @@ impl Moves {
                 "fallbackAvailable": false,
             }),
         };
-        if blocked.is_empty() && transport["mode"] == "relay" {
+        if blocked.is_empty() && transport["mode"] == "relay" && !pushed.is_empty() {
             let why = match &target {
                 Err(why) => why.clone(),
                 Ok(_) if server.is_none() => format!("{target_name}'s Incus could not be read"),
@@ -1364,9 +1907,9 @@ impl Moves {
                     "{target_name}'s Incus does not listen on the network (no core.https_address), so this host cannot push to it"
                 ),
             };
-            for one in wanted {
+            for one in pushed {
                 blocked.push(json!({
-                    "project": one.project, "name": one.name,
+                    "project": one["project"], "name": one["name"],
                     "reasons": [format!("{why}; a relay through this kernel is the fallback, and it is not available yet")],
                 }));
             }
@@ -1392,7 +1935,7 @@ impl Moves {
             "transport": transport,
             "rounds": rounds,
             "instances": instances,
-            "rollback": ROLLBACK_PROMISE,
+            "rollback": rollback_promise(&instances),
         });
         let digest = digest_of(&plan);
         // The names come from the digest, so they are recorded beside what it covers: the digest binds them through it.
@@ -1413,8 +1956,14 @@ impl Moves {
     /// The rows of a plan's card: one per instance, then the transport, the credential and the rollback.
     pub fn card_rows(plan: &Value) -> Vec<(String, String)> {
         let target = plan["target"]["name"].as_str().unwrap_or("?");
+        let source = plan["source"]["node"].as_str().unwrap_or("this node");
         let mut rows = Vec::new();
-        for instance in plan["instances"].as_array().into_iter().flatten() {
+        let instances: Vec<&Value> = plan["instances"].as_array().into_iter().flatten().collect();
+        for instance in &instances {
+            if is_vm(instance) {
+                rows.push(vm_row(instance, source, target));
+                continue;
+            }
             let needed = instance["bytes"]["needed"].as_u64().unwrap_or(0);
             let rounds = instance["rounds"]["preCopy"].as_u64().unwrap_or(0);
             let volumes = instance["volumes"].as_array().map_or(0, Vec::len);
@@ -1471,9 +2020,17 @@ impl Moves {
                 ),
             ));
         }
+        let pushes = instances.iter().any(|one| one["copy"] != "ceph");
+        let by_ceph: Vec<&&Value> = instances
+            .iter()
+            .filter(|one| one["copy"] == "ceph")
+            .collect();
         rows.push((
             "Transport".to_string(),
             match plan["transport"]["mode"].as_str() {
+                _ if !pushes => format!(
+                    "no Incus push: this node copies each disk by Ceph; it writes to {target}'s Incus to make the empty virtual machine and its empty custom volumes, to start it, to set its boot.autostart, and on a rollback to delete what it made"
+                ),
                 Some("push") => format!(
                     "Incus on this host pushes to {target}'s Incus at {}",
                     plan["transport"]["addresses"]
@@ -1488,11 +2045,27 @@ impl Moves {
                 _ => "a relay through this kernel (not available yet)".to_string(),
             },
         ));
+        if !by_ceph.is_empty() {
+            rows.push(("Ceph".to_string(), ceph_words(&by_ceph, target)));
+        }
         rows.push((
             "Credential".to_string(),
             plan["credential"].as_str().unwrap_or_default().to_string(),
         ));
-        rows.push(("Rollback".to_string(), ROLLBACK_PROMISE.to_string()));
+        rows.push((
+            "Rollback".to_string(),
+            plan["rollback"]
+                .as_str()
+                .map_or_else(|| ROLLBACK_PROMISE.to_string(), str::to_string),
+        ));
+        if instances.iter().any(|one| is_vm(one)) {
+            rows.push((
+                "Stopped virtual machines".to_string(),
+                format!(
+                    "each stays stopped for its move: nothing here starts it, and its copy on {target} is started only once every disk is copied and the source still reads stopped. The move counts only when the copy runs and its guest answers; otherwise the copy is deleted and the source is left as it was"
+                ),
+            ));
+        }
         rows.push((
             "Source".to_string(),
             "kept, stopped, with boot.autostart off, on this host after a verified move: it is deleted only when you finish the move".to_string(),
@@ -1564,6 +2137,8 @@ impl Moves {
                 ("volumes", "its custom volumes"),
                 ("targetPool", "the target pool"),
                 ("spotCheckOnVolume", "where its spot-check file lives"),
+                ("copy", "how it is copied (an Incus push or Ceph)"),
+                ("ceph", "its Ceph clusters, pools or clients"),
             ] {
                 if a[key] != b[key] {
                     out.push(format!("{label}: {words}"));
@@ -1625,7 +2200,10 @@ impl Moves {
         // From here to the `begin` line no other start passes these checks.
         let _starting = self.starting.lock().map_err(|_| internal())?;
         let lines = self.journal.lines();
-        if let Some(refusal) = start_refusal(&lines, &digest, &refs) {
+        let probe = |target: &str, project: &str, name: &str, uuid: &str| {
+            probe_copy(&self.cfg, target, project, name, uuid)
+        };
+        if let Some(refusal) = start_refusal(&lines, &digest, &refs, &probe) {
             return Err(refusal);
         }
         let target_name = plan["target"]["name"]
@@ -1855,20 +2433,34 @@ impl Moves {
         self.clear_live(id, &project, &name);
         match outcome {
             Ok(downtime) => {
-                // A kept source must not come back by itself on a reboot of this host, next to its copy.
+                // The verified copy takes the source's own boot.autostart (it was made with it off), and the kept source
+                // must not come back by itself on a reboot of this host, next to its copy.
+                let copy = if dest
+                    .set_autostart(
+                        &project,
+                        &name,
+                        made.source_autostart.as_deref().unwrap_or_default(),
+                    )
+                    .is_ok()
+                {
+                    CopyAutostart::Set
+                } else {
+                    CopyAutostart::Failed
+                };
+                let copy_set = copy == CopyAutostart::Set;
                 let autostart_off = source.disable_autostart(&project, &name).is_ok();
                 let (final_bytes, final_mode) = made.last_round.clone().unzip();
                 let final_bytes = final_bytes.flatten();
-                let reason = (!autostart_off).then_some(
-                    "moved, but boot.autostart could not be turned off on the kept source here: a reboot of this host would start it beside its copy; turn it off, or finish the move",
-                );
+                let reason = moved_trouble(copy, autostart_off, target_name)
+                    .map(|trouble| format!("moved, but {trouble}"));
                 self.note(json!({
                     "event": "result", "at": self.now(), "move": id, "project": project, "name": name,
                     "result": "moved", "downtimeMs": downtime, "reason": reason,
                     "targetUuid": made.target_uuid, "autostartOff": autostart_off,
+                    "copyAutostartSet": copy_set,
                     "finalRoundBytes": final_bytes, "finalRoundMode": final_mode,
                 }));
-                if autostart_off {
+                if copy_set && autostart_off {
                     "moved"
                 } else {
                     "moved_autostart_on"
@@ -1897,9 +2489,16 @@ impl Moves {
                         ),
                     )
                 };
+                // A source left stopped while its copy may run must not come back by itself on a restart of this host.
+                let kept = if !rolled.clean && !rolled.source_running && !rolled.target_removed {
+                    keep_down(&source, &project, &name, one["uuid"].as_str())
+                } else {
+                    KeptDown::NotOurs
+                };
                 self.note(json!({
                     "event": "result", "at": self.now(), "move": id, "project": project, "name": name,
-                    "result": result, "downtimeMs": null, "reason": reason,
+                    "result": result, "downtimeMs": null, "reason": kept.reason(reason),
+                    "autostartOff": kept.field(),
                 }));
                 result
             }
@@ -1917,29 +2516,16 @@ impl Moves {
         dest: &MoveWriter,
         made: &mut Made,
     ) -> Result<u64, String> {
+        if is_vm(one) {
+            return self.attempt_vm(id, plan, one, source, dest, made);
+        }
         let project = one["project"].as_str().unwrap_or_default();
         let name = one["name"].as_str().unwrap_or_default();
         let pool = one["targetPool"].as_str().unwrap_or_default();
         let pre = one["rounds"]["preCopy"].as_u64().unwrap_or(DEFAULT_ROUNDS);
         let total_rounds = pre + 1;
         let target_name = plan["target"]["name"].as_str().unwrap_or("the target");
-        let server = dest
-            .get("/1.0")
-            .map_err(|error| format!("{target_name}'s Incus could not be read: {error}"))?;
-        let (addresses, certificate) = transport_facts(&server);
-        let Some(certificate) = certificate.filter(|_| !addresses.is_empty()) else {
-            return Err(format!(
-                "{target_name}'s Incus no longer listens on the network, so this host cannot push to it"
-            ));
-        };
-        if Some(Digest::of(certificate.as_bytes()).to_hex().as_str())
-            != plan["transport"]["certificateFingerprint"].as_str()
-        {
-            return Err(format!(
-                "{target_name}'s Incus certificate is not the one the plan named"
-            ));
-        }
-        let mut addresses = addresses;
+        let (mut addresses, certificate) = push_facts(plan, dest, target_name)?;
         let needed = one["bytes"]["needed"].as_u64().unwrap_or(0);
         let headroom = needed.saturating_sub(one["bytes"]["measured"].as_u64().unwrap_or(0));
         let addressed = nics_with_addresses(source, project, name);
@@ -2004,6 +2590,37 @@ impl Moves {
             (round, total_rounds),
             made,
         )?;
+        let target_host = host_of(&addresses);
+        let downtime = self.start_and_check(
+            id,
+            plan,
+            one,
+            (source, dest),
+            made,
+            began,
+            (&target_host, &addressed, &before),
+        )?;
+        // The checks passed: the final round's stale snapshots go now, outside the measured downtime.
+        self.drop_stale(id, one, (source, dest), target_name, made, &stale);
+        Ok(downtime)
+    }
+
+    /// The end of an instance's move, once its last copy landed: the source read back Stopped, the copy started on the
+    /// target and checked. Answers the downtime from `began`, or why it failed.
+    #[allow(clippy::too_many_arguments)]
+    fn start_and_check(
+        &self,
+        id: &str,
+        plan: &Value,
+        one: &Value,
+        (source, dest): (&MoveWriter, &MoveWriter),
+        made: &Made,
+        began: Instant,
+        (target_host, addressed, before): (&str, &[String], &Before),
+    ) -> Result<u64, String> {
+        let project = one["project"].as_str().unwrap_or_default();
+        let name = one["name"].as_str().unwrap_or_default();
+        let target_name = plan["target"]["name"].as_str().unwrap_or("the target");
         if made.target_uuid.is_none() {
             return Err(
                 "the copy on the target was never recorded, so it is not started".to_string(),
@@ -2037,16 +2654,7 @@ impl Moves {
         self.set_live(id, project, name, |progress| {
             progress.phase = "verifying".to_string()
         });
-        let target_host = addresses
-            .first()
-            .and_then(|address| address.rsplit_once(':'))
-            .map(|(host, _)| {
-                host.trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .to_string()
-            })
-            .unwrap_or_default();
-        let checks = self.verify(source, dest, one, &target_host, &addressed, &before);
+        let checks = self.verify(source, dest, one, target_host, addressed, before);
         let ok = checks.iter().all(|check| check["ok"] == true);
         let downtime = began.elapsed().as_millis() as u64;
         let verified = self.note(json!({
@@ -2074,8 +2682,289 @@ impl Moves {
         if !verified {
             return Err("the move journal could not record the passed checks".to_string());
         }
-        self.drop_stale(id, one, (source, dest), target_name, made, &stale);
         Ok(downtime)
+    }
+
+    /// A stopped virtual machine's move: no rounds while it runs (it does not), one consistent copy, by an Incus push or
+    /// by Ceph as the plan says, then the start and the checks. Nothing here starts or stops the source: one that does not
+    /// read Stopped now fails before anything is made.
+    fn attempt_vm(
+        &self,
+        id: &str,
+        plan: &Value,
+        one: &Value,
+        source: &MoveWriter,
+        dest: &MoveWriter,
+        made: &mut Made,
+    ) -> Result<u64, String> {
+        let project = one["project"].as_str().unwrap_or_default();
+        let name = one["name"].as_str().unwrap_or_default();
+        let pool = one["targetPool"].as_str().unwrap_or_default();
+        let target_name = plan["target"]["name"].as_str().unwrap_or("the target");
+        self.set_live(id, project, name, |progress| {
+            progress.phase = "cutover".to_string();
+            progress.round = 1;
+        });
+        let status = source
+            .get(&instance_path(project, name))
+            .ok()
+            .and_then(|doc| text(&doc, "status").map(str::to_string))
+            .ok_or_else(|| "the source could not be read".to_string())?;
+        if status != "Stopped" {
+            return Err(format!(
+                "the virtual machine reads {status}, not Stopped: it moves only while it is stopped, so nothing was copied or made"
+            ));
+        }
+        let began = Instant::now();
+        if !self.note(json!({
+            "event": "cutover", "at": self.now(), "move": id, "project": project, "name": name,
+            "step": "stopped", "wasRunning": false,
+        })) {
+            return Err(
+                "the move journal could not record the cutover, so the move stops here".to_string(),
+            );
+        }
+        let needed = one["bytes"]["needed"].as_u64().unwrap_or(0);
+        self.check_room(dest, pool, needed, target_name)?;
+        let target_host = if one["copy"] == "ceph" {
+            self.copy_by_ceph(id, one, (source, dest), made)?;
+            String::new()
+        } else {
+            let (mut addresses, certificate) = push_facts(plan, dest, target_name)?;
+            self.copy_round(
+                id,
+                one,
+                (source, dest),
+                &mut addresses,
+                &certificate,
+                (1, 1),
+                made,
+            )?;
+            host_of(&addresses)
+        };
+        self.start_and_check(
+            id,
+            plan,
+            one,
+            (source, dest),
+            made,
+            began,
+            (&target_host, &[], &Before::default()),
+        )
+    }
+
+    /// Copies a stopped virtual machine and its custom volumes by Ceph. Every source image is read first: none may be
+    /// held open (a machine that runs somewhere holds its disk), and each one's size is read. Then, each custom volume and
+    /// then the machine: Incus on the target makes it empty, of its source's size; its uuid is journaled; the image Incus
+    /// made is read back at that size; and `rbd export-diff | rbd import-diff` copies the source's into it. The source is
+    /// only read.
+    fn copy_by_ceph(
+        &self,
+        id: &str,
+        one: &Value,
+        (source, dest): (&MoveWriter, &MoveWriter),
+        made: &mut Made,
+    ) -> Result<(), String> {
+        let project = one["project"].as_str().unwrap_or_default();
+        let name = one["name"].as_str().unwrap_or_default();
+        let started = Instant::now();
+        self.set_live(id, project, name, |progress| {
+            progress.done = 0;
+            progress.processed = None;
+            progress.speed = None;
+        });
+        let runner = self.ceph.as_ref();
+        let ceph = &one["ceph"];
+        let image = |pool: &str, side: &str, name: String| -> Result<RbdImage, String> {
+            let facts = &ceph[pool][side];
+            let field = |key: &str| {
+                facts[key]
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("the plan names no Ceph {key} for the pool {pool}"))
+            };
+            Ok(RbdImage {
+                cluster: field("cluster")?,
+                client: field("client")?,
+                pool: field("pool")?,
+                image: name,
+            })
+        };
+        let what = format!("the virtual machine {project}/{name}");
+        // The source as it is before anything is read: a start between here and the copy's end changes `last_used_at`.
+        let doc = source
+            .get(&instance_path(project, name))
+            .map_err(|error| format!("{what} could not be read here: {error}"))?;
+        let used_before = doc["last_used_at"].clone();
+        // What to copy: each custom volume, then the machine's config image (its UEFI variables and TPM state), then its
+        // own disk, each with its source image.
+        let mut volumes = Vec::new();
+        for volume in one["volumes"].as_array().into_iter().flatten() {
+            let pool = volume["pool"].as_str().unwrap_or_default();
+            let volume_name = volume["name"].as_str().unwrap_or_default();
+            let here = volume["project"].as_str().unwrap_or("default");
+            let what = format!("the custom volume {pool}/{volume_name}");
+            let doc = source
+                .get(&volume_path(pool, volume_name, here))
+                .map_err(|error| format!("{what} could not be read here: {error}"))?;
+            let block = doc["content_type"] == "block";
+            let from = image(
+                pool,
+                "from",
+                rbd::incus_image("custom", here, volume_name, block),
+            )?;
+            volumes.push((volume, doc, block, from, what));
+        }
+        let root_pool = one["sourcePool"].as_str().unwrap_or_default();
+        let config = image(
+            root_pool,
+            "from",
+            rbd::incus_image("virtual-machine", project, name, false),
+        )?;
+        let root = image(
+            root_pool,
+            "from",
+            rbd::incus_image("virtual-machine", project, name, true),
+        )?;
+        let mut sizes = Vec::new();
+        for from in volumes
+            .iter()
+            .map(|(_, _, _, from, _)| from)
+            .chain([&config, &root])
+        {
+            let held = rbd::watchers(runner, from)
+                .map_err(|why| format!("who holds {} could not be read: {why}", from.spec()))?;
+            if !held.is_empty() {
+                return Err(format!(
+                    "the image {} is held open by {}: the virtual machine may run somewhere, so nothing was copied or made",
+                    from.spec(),
+                    held.join(", ")
+                ));
+            }
+            sizes.push(
+                rbd::size(runner, from).map_err(|why| {
+                    format!("the size of {} could not be read: {why}", from.spec())
+                })?,
+            );
+        }
+        let planned = one["bytes"]["instance"].as_u64();
+        let root_bytes = sizes.last().copied().unwrap_or(0);
+        if planned.is_some_and(|planned| planned != root_bytes) {
+            self.note(json!({
+                "event": "sized", "at": self.now(), "move": id, "project": project, "name": name,
+                "plannedBytes": planned, "rbdBytes": root_bytes,
+                "detail": format!("{what}'s disk reads {root_bytes} bytes with rbd info, not the {} bytes the plan measured from Incus; the copy uses rbd's", planned.unwrap_or(0)),
+            }));
+        }
+        let mut moved = 0u64;
+        for ((volume, doc, block, from, what), bytes) in volumes.iter().zip(&sizes) {
+            let pool = volume["pool"].as_str().unwrap_or_default();
+            let volume_name = volume["name"].as_str().unwrap_or_default();
+            let there = volume["targetProject"].as_str().unwrap_or("default");
+            dest.create_empty_volume(there, pool, volume_name, doc, *bytes)
+                .map_err(|error| format!("the target did not make {what}: {error}"))?;
+            self.record(id, one, dest, made, Some(volume))?;
+            let to = image(
+                pool,
+                "to",
+                rbd::incus_image("custom", there, volume_name, *block),
+            )?;
+            self.copy_image(from, &to, *bytes, what)?;
+            moved += bytes;
+            self.set_live(id, project, name, |progress| progress.done = moved);
+        }
+        made.source_autostart = Some(
+            doc["config"]["boot.autostart"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        );
+        let (root_device, root_disk) = ["expanded_devices", "devices"]
+            .iter()
+            .filter_map(|key| doc[*key].as_object())
+            .flat_map(|devices| devices.iter())
+            .find(|(_, device)| is_root(device))
+            .map(|(device_name, device)| (device_name.clone(), device.clone()))
+            .ok_or_else(|| format!("{what} has no root disk device"))?;
+        let config_bytes = sizes[sizes.len() - 2];
+        let target_pool = ceph[root_pool]["targetPool"].as_str().unwrap_or(root_pool);
+        dest.create_empty_vm(
+            project,
+            name,
+            &doc,
+            (&root_device, &root_disk),
+            (target_pool, root_bytes),
+        )
+        .map_err(|error| format!("the target did not make {what}: {error}"))?;
+        self.record(id, one, dest, made, None)?;
+        let to_config = image(
+            root_pool,
+            "to",
+            rbd::incus_image("virtual-machine", project, name, false),
+        )?;
+        self.copy_image(
+            &config,
+            &to_config,
+            config_bytes,
+            &format!("{what}'s config image (UEFI variables, TPM state)"),
+        )?;
+        moved += config_bytes;
+        let to = image(
+            root_pool,
+            "to",
+            rbd::incus_image("virtual-machine", project, name, true),
+        )?;
+        self.copy_image(&root, &to, root_bytes, &format!("{what}'s disk"))?;
+        moved += root_bytes;
+        // A start and a stop of the source while it was read leave a torn copy, though it reads stopped now.
+        let after = source
+            .get(&instance_path(project, name))
+            .map_err(|error| format!("{what} could not be read here after the copy: {error}"))?;
+        if after["last_used_at"] != used_before {
+            return Err(format!(
+                "{what} was started here while it was copied (its last start moved from {} to {}): the copy may be torn, so it is not used",
+                used_before.as_str().unwrap_or("never"),
+                after["last_used_at"].as_str().unwrap_or("unknown")
+            ));
+        }
+        let elapsed = started.elapsed().as_millis() as u64;
+        let rate = (elapsed > 0).then(|| moved.saturating_mul(1000) / elapsed.max(1));
+        self.note(json!({
+            "event": "round", "at": self.now(), "move": id, "project": project, "name": name,
+            "round": 1, "of": 1, "refresh": false, "final": true, "copy": "ceph",
+            "bytes": moved, "elapsedMs": elapsed, "rateBytesPerSecond": rate, "timeLeftMs": 0,
+        }));
+        Ok(())
+    }
+
+    /// Reads the image Incus made back at `bytes`, then copies `from` into it.
+    fn copy_image(
+        &self,
+        from: &RbdImage,
+        to: &RbdImage,
+        bytes: u64,
+        what: &str,
+    ) -> Result<(), String> {
+        let runner = self.ceph.as_ref();
+        let made = rbd::size(runner, to).map_err(|why| {
+            format!(
+                "the image {} Incus made for {what} could not be read: {why}",
+                to.spec()
+            )
+        })?;
+        if made != bytes {
+            return Err(format!(
+                "the image {} Incus made for {what} is {made} bytes and the source's {bytes}: nothing was copied into it",
+                to.spec()
+            ));
+        }
+        rbd::copy(runner, from, to).map_err(|why| {
+            format!(
+                "the copy of {what} from {} into {} failed: {why}",
+                from.spec(),
+                to.spec()
+            )
+        })
     }
 
     /// Records an object the first round made on the target, as soon as it landed: the copy's uuid, or a custom
@@ -2121,7 +3010,7 @@ impl Moves {
                 }
                 json!({
                     "event": "created", "at": self.now(), "move": id, "project": project, "name": name,
-                    "targetUuid": made.target_uuid,
+                    "targetUuid": made.target_uuid, "sourceAutostart": made.source_autostart,
                 })
             }
         };
@@ -2422,6 +3311,14 @@ impl Moves {
                 let doc = source
                     .get(&instance_path(project, name))
                     .map_err(|error| format!("{what} could not be read here: {error}"))?;
+                if made.source_autostart.is_none() {
+                    made.source_autostart = Some(
+                        doc["config"]["boot.autostart"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                }
                 let receive = dest
                     .receive_instance(project, name, &doc, refresh)
                     .map_err(|error| format!("the target did not take {what}: {error}"))?;
@@ -2681,11 +3578,48 @@ impl Moves {
                 format!("port(s) {} answered here before the stop and do not answer on {target_host}{unprobed}", closed.join(", "))
             },
         }));
-        // A container has no guest agent.
-        checks.push(json!({
-            "check": "guestAgent", "ok": true,
-            "detail": "a container has no guest agent: not applicable",
-        }));
+        // A container has no guest agent. A virtual machine's guest must answer, given five times the checks' wait to
+        // boot: its Incus agent (processes counted), or one of its addresses answering a TCP connection from this node,
+        // accepted or refused. An address alone proves nothing: without the agent Incus still lists the address it derives
+        // from the card's MAC on an IPv6 bridge, the MAC's leases and OVN's address, for a guest that never booted.
+        let vm = is_vm(one);
+        if vm {
+            let answer_until = Instant::now() + self.verify_wait * VM_ANSWER_FACTOR;
+            let mut answered = None;
+            loop {
+                if let Ok(state) = dest.get(&state_path) {
+                    if state["processes"].as_i64().is_some_and(|count| count > 0) {
+                        answered = Some("its Incus agent answers".to_string());
+                    } else if let Some((card, address)) = global_addresses(&state)
+                        .into_iter()
+                        .find(|(_, address)| (self.guest_probe)(address))
+                    {
+                        answered = Some(format!(
+                            "{card}'s address {address} answers a connection from this node (port {GUEST_PROBE_PORT})"
+                        ));
+                    }
+                }
+                if answered.is_some() || Instant::now() >= answer_until {
+                    break;
+                }
+                std::thread::sleep(self.poll.min(Duration::from_millis(500)));
+            }
+            checks.push(json!({
+                "check": "guestAgent", "ok": answered.is_some(),
+                "detail": match answered {
+                    Some(how) => format!("the guest answers: {how}"),
+                    None => format!(
+                        "the guest did not answer within {} s: no Incus agent, and none of its addresses answered a connection from this node (port {GUEST_PROBE_PORT}); an address Incus lists without the agent does not count",
+                        (self.verify_wait * VM_ANSWER_FACTOR).as_secs()
+                    ),
+                },
+            }));
+        } else {
+            checks.push(json!({
+                "check": "guestAgent", "ok": true,
+                "detail": "a container has no guest agent: not applicable",
+            }));
+        }
         // The custom volumes are there and attached.
         let doc = dest.get(&path_of).ok();
         let mut detached = Vec::new();
@@ -2714,7 +3648,7 @@ impl Moves {
         checks.push(json!({
             "check": "volumes", "ok": detached.is_empty(),
             "detail": if volumes == 0 {
-                "the container has no custom volume".to_string()
+                format!("the {} has no custom volume", if vm { "virtual machine" } else { "container" })
             } else if detached.is_empty() {
                 format!("{volumes} custom volume(s) on the target and attached")
             } else {
@@ -2722,13 +3656,19 @@ impl Moves {
             },
         }));
         // The spot-check file is the same on both sides: the source's as read after the stop, or, for a file on a
-        // custom volume (a stopped container's volumes are not mounted), as read just before it.
+        // custom volume (a stopped container's volumes are not mounted), as read just before it. A stopped virtual
+        // machine's files cannot be read: its guest's answer stands for this check.
         let path = one["spotCheck"].as_str().unwrap_or(DEFAULT_SPOT_CHECK);
         let (reference, when) = match source.read_file(project, name, path) {
+            _ if vm => (None, ""),
             Ok(after) => (Some(after), "after the stop"),
             Err(_) => (before.spot.clone(), "just before the stop"),
         };
         let (ok, detail) = match reference {
+            None if vm => (
+                true,
+                "a stopped virtual machine's files cannot be read, so there is nothing to compare: its guest's answer stands for it".to_string(),
+            ),
             None => (
                 false,
                 format!(
@@ -2814,27 +3754,85 @@ impl Moves {
             }
             // The checks passed and were journaled: the copy is the moved instance. Nothing is deleted or started.
             if instance.verified {
+                // As at the end of a run: the copy takes the source's boot.autostart (as its creation recorded it, or
+                // as the source reads now), and the kept source's is turned off.
+                let value = instance.source_autostart.clone().or_else(|| {
+                    source
+                        .get(&instance_path(&instance.project, &instance.name))
+                        .ok()
+                        .map(|doc| {
+                            doc["config"]["boot.autostart"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string()
+                        })
+                });
+                // Only the copy this move recorded is written: another instance of the name on the target (another
+                // uuid, or a copy with no recorded uuid) is left alone, and the copy's key is reported not set.
+                let copy = match (&target, &value) {
+                    (Ok(target), Some(value)) => {
+                        let dest = MoveWriter::new(target.socket.clone());
+                        let ours = instance.target_uuid.is_some()
+                            && dest
+                                .get(&instance_path(&instance.project, &instance.name))
+                                .ok()
+                                .as_ref()
+                                .and_then(uuid_of)
+                                == instance.target_uuid;
+                        if !ours {
+                            CopyAutostart::NotTheCopy
+                        } else if dest
+                            .set_autostart(&instance.project, &instance.name, value)
+                            .is_ok()
+                        {
+                            CopyAutostart::Set
+                        } else {
+                            CopyAutostart::Failed
+                        }
+                    }
+                    _ => CopyAutostart::Failed,
+                };
+                let copy_set = copy == CopyAutostart::Set;
+                let autostart_off = source
+                    .disable_autostart(&instance.project, &instance.name)
+                    .is_ok();
+                let reason = format!(
+                    "{stopped} after the copy passed its checks; the next start recorded it as moved"
+                );
+                let reason = match moved_trouble(copy, autostart_off, &record.target) {
+                    Some(trouble) => format!("{reason}, but {trouble}"),
+                    None => reason,
+                };
                 self.note(json!({
                     "event": "result", "at": self.now(), "move": record.id, "project": instance.project,
                     "name": instance.name, "result": "moved", "downtimeMs": instance.verify_downtime,
-                    "reason": format!("{stopped} after the copy passed its checks; the next start recorded it as moved"),
-                    "targetUuid": instance.target_uuid, "recovered": true,
+                    "reason": reason, "targetUuid": instance.target_uuid, "recovered": true,
+                    "autostartOff": autostart_off, "copyAutostartSet": copy_set,
                 }));
-                let _ = source.disable_autostart(&instance.project, &instance.name);
-                results.push("moved");
+                results.push(if copy_set && autostart_off {
+                    "moved"
+                } else {
+                    "moved_autostart_on"
+                });
                 continue;
             }
             // The copy was started, and may have served writes: nothing is deleted, and the source is not started next
             // to it. The owner decides.
             if instance.copy_started {
                 let reason = format!(
-                    "{stopped} after the copy was started on {} and before its checks were journaled: the copy may have served writes, so it was left as it is and the source stays stopped. Check the copy, then finish the move or move it back",
-                    record.target
+                    "{stopped} after the copy was started on {target} and before its checks were journaled: the copy may have served writes, so it was left as it is and the source stays stopped. Keep one of them: to come back, stop the copy on {target} and start the source here; to keep the copy, leave the source stopped. Until the copy on {target} is stopped or gone, no other move takes this instance",
+                    target = record.target
+                );
+                let kept = keep_down(
+                    &source,
+                    &instance.project,
+                    &instance.name,
+                    instance.uuid.as_deref(),
                 );
                 self.note(json!({
                     "event": "result", "at": self.now(), "move": record.id, "project": instance.project,
-                    "name": instance.name, "result": "failed", "downtimeMs": null, "reason": reason,
-                    "targetUuid": instance.target_uuid, "recovered": true,
+                    "name": instance.name, "result": "failed", "downtimeMs": null, "reason": kept.reason(reason),
+                    "targetUuid": instance.target_uuid, "recovered": true, "autostartOff": kept.field(),
                 }));
                 results.push("failed");
                 continue;
@@ -2849,6 +3847,7 @@ impl Moves {
                 stopped_source: instance.stopped_source,
                 snapshots: instance.snapshots.clone(),
                 last_round: None,
+                source_autostart: instance.source_autostart.clone(),
             };
             let rolled = match &target {
                 Ok(target) => rollback(
@@ -2858,10 +3857,14 @@ impl Moves {
                     &made,
                     &record.target,
                 ),
+                // Nothing was read on the target; the source is read as it stands, so one the move never stopped is
+                // not taken for stopped.
                 Err(why) => RolledBack {
                     source_intact: false,
                     target_removed: false,
-                    source_running: false,
+                    source_running: source
+                        .get(&instance_path(&instance.project, &instance.name))
+                        .is_ok_and(|doc| running(&doc)),
                     clean: false,
                     detail: vec![format!(
                         "the target was not reached ({why}), so nothing was deleted or started"
@@ -2887,9 +3890,20 @@ impl Moves {
                     ),
                 )
             };
+            let kept = if !rolled.clean && !rolled.source_running && !rolled.target_removed {
+                keep_down(
+                    &source,
+                    &instance.project,
+                    &instance.name,
+                    instance.uuid.as_deref(),
+                )
+            } else {
+                KeptDown::NotOurs
+            };
             self.note(json!({
                 "event": "result", "at": self.now(), "move": record.id, "project": instance.project,
-                "name": instance.name, "result": result, "downtimeMs": null, "reason": reason,
+                "name": instance.name, "result": result, "downtimeMs": null, "reason": kept.reason(reason),
+                "autostartOff": kept.field(),
             }));
             results.push(result);
         }
@@ -2939,6 +3953,45 @@ fn refs_pairs(plan: &Value) -> Vec<MoveRef> {
             )
         })
         .collect()
+}
+
+/// The addresses the target's Incus listens on and its certificate, read now: the certificate must be the one the plan
+/// named, and the target must still listen.
+fn push_facts(
+    plan: &Value,
+    dest: &MoveWriter,
+    target_name: &str,
+) -> Result<(Vec<String>, String), String> {
+    let server = dest
+        .get("/1.0")
+        .map_err(|error| format!("{target_name}'s Incus could not be read: {error}"))?;
+    let (addresses, certificate) = transport_facts(&server);
+    let Some(certificate) = certificate.filter(|_| !addresses.is_empty()) else {
+        return Err(format!(
+            "{target_name}'s Incus no longer listens on the network, so this host cannot push to it"
+        ));
+    };
+    if Some(Digest::of(certificate.as_bytes()).to_hex().as_str())
+        != plan["transport"]["certificateFingerprint"].as_str()
+    {
+        return Err(format!(
+            "{target_name}'s Incus certificate is not the one the plan named"
+        ));
+    }
+    Ok((addresses, certificate))
+}
+
+/// The host part of the first address (`host:port`, `[v6]:port`), the one the checks probe.
+fn host_of(addresses: &[String]) -> String {
+    addresses
+        .first()
+        .and_then(|address| address.rsplit_once(':'))
+        .map(|(host, _)| {
+            host.trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
 /// The free bytes of a pool, as its resources say.
@@ -3026,6 +4079,42 @@ fn nics_with_addresses(source: &MoveWriter, project: &str, name: &str) -> Vec<St
         .unwrap_or_default();
     out.sort();
     out
+}
+
+/// The port a virtual machine's address is asked on when its Incus agent does not answer.
+const GUEST_PROBE_PORT: u16 = 22;
+
+/// Every global address on an instance's cards but `lo`, with its card, in card order.
+fn global_addresses(state: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (card, value) in state["network"].as_object().into_iter().flatten() {
+        if card == "lo" {
+            continue;
+        }
+        for address in value["addresses"].as_array().into_iter().flatten() {
+            if let Some(text) = address["address"].as_str().filter(|a| !a.is_empty())
+                && address["scope"] == "global"
+            {
+                out.push((card.clone(), text.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Whether the guest behind `address` answers a TCP connection from this node: accepted, or refused by its own stack.
+/// A timeout or an unreachable network is no answer.
+fn guest_answers(address: &str) -> bool {
+    let Ok(ip) = address.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match TcpStream::connect_timeout(
+        &SocketAddr::new(ip, GUEST_PROBE_PORT),
+        Duration::from_millis(800),
+    ) {
+        Ok(_) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::ConnectionRefused,
+    }
 }
 
 fn has_global_address(state: &Value, card: &str) -> bool {
@@ -3327,9 +4416,15 @@ struct InstanceRecord {
     target_pool: String,
     volumes: Value,
     target_uuid: Option<String>,
+    /// The source's own `boot.autostart` as the copy's creation recorded it ("" for unset).
+    source_autostart: Option<String>,
+    /// The rollback journaled the copy on the target removed (deleted, or read back gone).
+    target_removed: bool,
     created_volumes: Vec<Value>,
     stopped_source: bool,
     copy_started: bool,
+    /// The copy went by Ceph: the source's snapshots were not copied and live only on the source.
+    by_ceph: bool,
     verified: bool,
     verify_downtime: Option<u64>,
     phase: String,
@@ -3413,6 +4508,7 @@ fn fold(lines: &[Value]) -> BTreeMap<String, MoveRecord> {
                     "elapsedMs": line["elapsedMs"], "rateBytesPerSecond": line["rateBytesPerSecond"],
                     "final": line["final"] == true,
                 }));
+                instance.by_ceph |= line["copy"] == "ceph";
             }
             Some("snapshot") => match line["step"].as_str() {
                 Some("taken") if line["snapshot"].is_object() => {
@@ -3427,6 +4523,9 @@ fn fold(lines: &[Value]) -> BTreeMap<String, MoveRecord> {
             Some("created") => {
                 if let Some(uuid) = line["targetUuid"].as_str() {
                     instance.target_uuid = Some(uuid.to_string());
+                }
+                if let Some(value) = line["sourceAutostart"].as_str() {
+                    instance.source_autostart = Some(value.to_string());
                 }
                 if line["volume"].is_object() {
                     instance.created_volumes.push(line["volume"].clone());
@@ -3448,6 +4547,7 @@ fn fold(lines: &[Value]) -> BTreeMap<String, MoveRecord> {
             }
             Some("rollback") => {
                 instance.phase = "rolling_back".to_string();
+                instance.target_removed |= line["targetRemoved"] == true;
                 record.interrupted |= line["interrupted"] == true;
             }
             Some("result") => {
@@ -3503,10 +4603,17 @@ impl MoveRecord {
                     ));
                 }
             }
-            deletes.push(format!(
-                "the source instance {}/{} on this host",
-                one.project, one.name
-            ));
+            deletes.push(if one.by_ceph {
+                format!(
+                    "the source instance {}/{} on this host, with its snapshots: they were not copied (a copy by Ceph takes none), so they are gone with it",
+                    one.project, one.name
+                )
+            } else {
+                format!(
+                    "the source instance {}/{} on this host, with its snapshots",
+                    one.project, one.name
+                )
+            });
             for volume in one.volumes.as_array().into_iter().flatten() {
                 deletes.push(format!(
                     "its custom volume {}/{} (project {}) on this host",
@@ -3667,7 +4774,7 @@ impl ToolHandler for MovePlanHandler {
         });
         let message = if planned.go {
             format!(
-                "planned {} container(s) to {target}: propose it with action_propose instance_move and the digest; the plan expires an hour after it was first made",
+                "planned {} instance(s) to {target}: propose it with action_propose instance_move and the digest; the plan expires an hour after it was first made",
                 wanted.len()
             )
         } else {
@@ -3729,10 +4836,14 @@ pub fn check_proposal(
     let rows = match action {
         ActionKind::InstanceMove => {
             let plan = approved_plan(&Plans::at(&cfg.state_dir), args, now)?;
+            let probe = |target: &str, project: &str, name: &str, uuid: &str| {
+                probe_copy(cfg, target, project, name, uuid)
+            };
             if let Some(refusal) = start_refusal(
                 &journal.lines(),
                 plan["digest"].as_str().unwrap_or_default(),
                 &refs_pairs(&plan),
+                &probe,
             ) {
                 return Err(refusal);
             }
@@ -3829,11 +4940,15 @@ impl ToolHandler for MoveHandler {
             .prepare(&bare, None)
             .map_err(CallError::Invalid)?;
         let plan = approved_plan(&self.moves.plans, &args, self.moves.now())?;
-        // A plan that ran, or an instance another move holds, keeps the grant unspent.
+        // A plan that ran, an instance another move holds, or one with a copy that may run keeps the grant unspent.
+        let probe = |target: &str, project: &str, name: &str, uuid: &str| {
+            probe_copy(&self.moves.cfg, target, project, name, uuid)
+        };
         if let Some(refusal) = start_refusal(
             &self.moves.journal.lines(),
             plan["digest"].as_str().unwrap_or_default(),
             &refs_pairs(&plan),
+            &probe,
         ) {
             return Err(refusal);
         }
@@ -3919,8 +5034,7 @@ impl ToolHandler for MoveFinishHandler {
         let dest = linked_target(&self.moves.cfg, &record.target)
             .ok()
             .map(|target| MoveWriter::new(target.socket));
-        let (mut deleted, mut kept, mut gone, mut snapshots_deleted) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut deleted, mut kept, mut snapshots_deleted) = (Vec::new(), Vec::new(), Vec::new());
         for one in record
             .instances
             .iter()
@@ -3929,15 +5043,13 @@ impl ToolHandler for MoveFinishHandler {
             let label = format!("{}/{}", one.project, one.name);
             let path = instance_path(&one.project, &one.name);
             // The other side first: the copy must be on the target, as the one this move made.
-            let copy_there = match (dest.as_ref().map(|dest| dest.get(&path)), &one.target_uuid) {
-                (Some(Ok(doc)), Some(uuid)) => uuid_of(&doc).as_deref() == Some(uuid.as_str()),
-                (Some(Err(IncusError::Status { code: 404, .. })), _) => {
-                    // No copy runs there: the instance here may be moved again.
-                    gone.push(label.clone());
-                    false
-                }
+            let read = dest.as_ref().map(|dest| dest.get(&path));
+            let copy_there = match (&read, &one.target_uuid) {
+                (Some(Ok(doc)), Some(uuid)) => uuid_of(doc).as_deref() == Some(uuid.as_str()),
                 _ => false,
             };
+            // No copy left there: the move is over for this instance.
+            let copy_gone = matches!(read, Some(Err(IncusError::Status { code: 404, .. })));
             if !copy_there {
                 kept.push(format!(
                     "{label}: its copy was not read back on {} as the one this move made, so the source was kept",
@@ -3946,7 +5058,7 @@ impl ToolHandler for MoveFinishHandler {
                 // With no copy left there, the move is over for this instance: its snapshots on the source go, when the
                 // source is still the instance that was moved, so a later move does not carry them.
                 let source_is_moved = source.get(&path).is_ok_and(|doc| uuid_of(&doc) == one.uuid);
-                if gone.contains(&label) && source_is_moved {
+                if copy_gone && source_is_moved {
                     let done = drop_snapshots(&one.snapshots, Some(&source), None);
                     snapshots_deleted.extend(done.labels);
                     kept.extend(done.left.into_iter().map(|left| format!("{label}: {left}")));
@@ -4069,7 +5181,7 @@ impl ToolHandler for MoveFinishHandler {
         }
         self.moves.note(json!({
             "event": "finish", "at": self.moves.now(), "move": id, "deleted": deleted, "kept": kept,
-            "copyGone": gone, "snapshotsDeleted": snapshots_deleted,
+            "snapshotsDeleted": snapshots_deleted,
         }));
         let message = if kept.is_empty() {
             format!("move {id} finished: {} deleted on this host", deleted.len())
@@ -4113,6 +5225,239 @@ pub fn handlers(moves: Arc<Moves>) -> Vec<(&'static str, Arc<dyn ToolHandler>)> 
             Arc::new(MoveFinishHandler { moves }) as Arc<dyn ToolHandler>,
         ),
     ]
+}
+
+/// The `rbd` command lines of a stopped virtual machine's copy between two Ceph clusters, run by `arca_vmimport`'s
+/// [`RbdCopy`](arca_vmimport::RbdCopy), the import's own copy.
+///
+/// Each side names its own cluster (`--cluster <name>` reads `/etc/ceph/<name>.conf` and the client's keyring beside it)
+/// and its own client, so the same code runs whichever way the move goes. The source is only read: `rbd status`, `rbd
+/// info` and `rbd export-diff`. The copy is `rbd export-diff <source> - | rbd import-diff - <target>`: two processes and
+/// a pipe, never a shell; the bytes stream from the reader to the writer, and a failure names the side that failed.
+mod rbd {
+    use arca_vmimport::{DiskCopy, PipeFailure, RbdCopy, Runner, SourceImage, TargetImage};
+
+    /// One Ceph image, with the cluster and the client that reach it from this node.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RbdImage {
+        /// The cluster, by the name of its config file here (`/etc/ceph/<cluster>.conf`).
+        pub cluster: String,
+        /// The Ceph client, without its `client.` prefix.
+        pub client: String,
+        /// The OSD pool.
+        pub pool: String,
+        pub image: String,
+    }
+
+    impl RbdImage {
+        pub fn spec(&self) -> String {
+            format!("{}/{}", self.pool, self.image)
+        }
+
+        /// The copy that reads this image's cluster as its client.
+        fn reader<'a>(&self, runner: &'a dyn Runner) -> RbdCopy<Borrowed<'a>> {
+            RbdCopy::new(&self.cluster, &self.client, Borrowed(runner))
+        }
+
+        fn as_source(&self) -> SourceImage {
+            SourceImage {
+                pool: self.pool.clone(),
+                image: self.image.clone(),
+                size_mib: 0,
+            }
+        }
+
+        fn as_target(&self) -> TargetImage {
+            TargetImage {
+                cluster: self.cluster.clone(),
+                client: self.client.clone(),
+                pool: self.pool.clone(),
+                image: self.image.clone(),
+            }
+        }
+    }
+
+    /// The runner the move holds, lent to an [`RbdCopy`].
+    struct Borrowed<'a>(&'a dyn Runner);
+
+    impl Runner for Borrowed<'_> {
+        fn output(&self, argv: &[String]) -> Result<String, String> {
+            self.0.output(argv)
+        }
+        fn pipe(&self, first: &[String], second: &[String]) -> Result<(), PipeFailure> {
+            self.0.pipe(first, second)
+        }
+    }
+
+    /// The Ceph image Incus keeps a volume in, as [`arca_vmimport::incus_rbd_image`] names a block one:
+    /// `virtual-machine_<project>_<name>.block` for a virtual machine's disk, `custom_<project>_<name>.block` for a block
+    /// custom volume. Without `block`, the same name with no suffix: a virtual machine's config volume (its UEFI
+    /// variables and TPM state), or a filesystem custom volume. The project prefix is left out in the `default` project.
+    pub fn incus_image(kind: &str, project: &str, name: &str, block: bool) -> String {
+        let image = arca_vmimport::incus_rbd_image(kind, project, name);
+        if block {
+            image
+        } else {
+            image.trim_end_matches(".block").to_string()
+        }
+    }
+
+    /// Who holds `image` open, by address. Empty when no one does.
+    pub fn watchers(runner: &dyn Runner, image: &RbdImage) -> Result<Vec<String>, String> {
+        image.reader(runner).watchers(&image.as_source())
+    }
+
+    /// The size of `image`, in bytes.
+    pub fn size(runner: &dyn Runner, image: &RbdImage) -> Result<u64, String> {
+        image.reader(runner).target_size(&image.as_target())
+    }
+
+    /// Copies every byte `source` holds into `target`, which exists and has the source's size. A failure names the side
+    /// that failed, or both: `reading the Ceph cluster east as client.incus-east: …`.
+    pub fn copy(runner: &dyn Runner, source: &RbdImage, target: &RbdImage) -> Result<(), String> {
+        source
+            .reader(runner)
+            .copy(&source.as_source(), &target.as_target())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Recorder {
+            calls: Mutex<Vec<Vec<String>>>,
+            answer: String,
+        }
+
+        impl Runner for Recorder {
+            fn output(&self, argv: &[String]) -> Result<String, String> {
+                self.calls.lock().expect("calls").push(argv.to_vec());
+                Ok(self.answer.clone())
+            }
+            fn pipe(&self, first: &[String], second: &[String]) -> Result<(), PipeFailure> {
+                let mut calls = self.calls.lock().expect("calls");
+                calls.push(first.to_vec());
+                calls.push(second.to_vec());
+                Ok(())
+            }
+        }
+
+        fn image(cluster: &str, client: &str, pool: &str) -> RbdImage {
+            RbdImage {
+                cluster: cluster.into(),
+                client: client.into(),
+                pool: pool.into(),
+                image: incus_image("virtual-machine", "shop", "db", true),
+            }
+        }
+
+        #[test]
+        fn each_side_names_its_own_cluster_and_client() {
+            let runner = Recorder::default();
+            let from = image("east", "incus-east", "osd-east");
+            let to = image("west", "incus-west", "osd-west");
+            copy(&runner, &from, &to).expect("copied");
+            let calls = runner.calls.lock().expect("calls").clone();
+            assert_eq!(
+                calls[0],
+                [
+                    "rbd",
+                    "--cluster",
+                    "east",
+                    "--id",
+                    "incus-east",
+                    "--no-progress",
+                    "export-diff",
+                    "osd-east/virtual-machine_shop_db.block",
+                    "-"
+                ]
+            );
+            assert_eq!(
+                calls[1],
+                [
+                    "rbd",
+                    "--cluster",
+                    "west",
+                    "--id",
+                    "incus-west",
+                    "--no-progress",
+                    "import-diff",
+                    "-",
+                    "osd-west/virtual-machine_shop_db.block"
+                ]
+            );
+        }
+
+        #[test]
+        fn watchers_and_size_are_read_from_rbd_json() {
+            let runner = Recorder {
+                answer: r#"{"watchers":[{"address":"192.0.2.9:0/1"}],"size":2147483648}"#.into(),
+                ..Recorder::default()
+            };
+            let from = image("east", "incus-east", "osd-east");
+            assert_eq!(watchers(&runner, &from).expect("read"), ["192.0.2.9:0/1"]);
+            assert_eq!(size(&runner, &from).expect("read"), 2_147_483_648);
+            let calls = runner.calls.lock().expect("calls").clone();
+            assert_eq!(calls[0][6..], ["status", "--format", "json", &from.spec()]);
+            assert_eq!(calls[1][6], "info");
+        }
+
+        #[test]
+        fn a_name_that_is_not_a_ceph_name_runs_nothing() {
+            let runner = Recorder::default();
+            let mut bad = image("east", "incus-east", "osd-east");
+            bad.image = "--help".into();
+            assert!(copy(&runner, &bad, &image("west", "w", "p")).is_err());
+            bad.image = "a b".into();
+            assert!(size(&runner, &bad).is_err());
+            assert!(runner.calls.lock().expect("calls").is_empty());
+        }
+
+        #[test]
+        fn a_failed_copy_names_the_side_that_failed() {
+            struct Failing;
+            impl Runner for Failing {
+                fn output(&self, _: &[String]) -> Result<String, String> {
+                    Ok(String::new())
+                }
+                fn pipe(&self, _: &[String], _: &[String]) -> Result<(), PipeFailure> {
+                    Err(PipeFailure::writer("rbd failed: no space left"))
+                }
+            }
+            let why = copy(
+                &Failing,
+                &image("east", "incus-east", "osd-east"),
+                &image("west", "incus-west", "osd-west"),
+            )
+            .expect_err("failed");
+            assert_eq!(
+                why,
+                "writing the Ceph cluster west as client.incus-west: rbd failed: no space left"
+            );
+        }
+
+        #[test]
+        fn incus_names_its_images_by_kind_project_and_name() {
+            assert_eq!(
+                incus_image("virtual-machine", "default", "db", true),
+                "virtual-machine_db.block"
+            );
+            assert_eq!(
+                incus_image("virtual-machine", "shop", "db", false),
+                "virtual-machine_shop_db"
+            );
+            assert_eq!(
+                incus_image("custom", "shop", "data", false),
+                "custom_shop_data"
+            );
+            assert_eq!(
+                incus_image("custom", "shop", "raw", true),
+                "custom_shop_raw.block"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4226,78 +5571,108 @@ mod tests {
             json!({ "event": "begin", "move": id, "plan": plan, "target": "node-b",
                 "instances": [{ "project": "shop", "name": name }] })
         };
-        assert!(start_refusal(&[], &digest, &web).is_none());
+        let none = |_: &str, _: &str, _: &str, _: &str| None;
+        assert!(start_refusal(&[], &digest, &web, &none).is_none());
         let ran = vec![
             begin("mv-cccccccccccc", &digest, "web"),
             json!({ "event": "end", "move": "mv-cccccccccccc" }),
         ];
         assert!(matches!(
-            start_refusal(&ran, &digest, &web),
+            start_refusal(&ran, &digest, &web, &none),
             Some(CallError::Refused { code, .. }) if code == "AlreadyRun"
         ));
         let other = vec![begin("mv-dddddddddddd", &"d".repeat(64), "web")];
         assert!(matches!(
-            start_refusal(&other, &digest, &web),
+            start_refusal(&other, &digest, &web, &none),
             Some(CallError::Refused { code, .. }) if code == "InstanceMoving"
         ));
         let mut ended = other.clone();
         ended.push(json!({ "event": "end", "move": "mv-dddddddddddd" }));
-        assert!(start_refusal(&ended, &digest, &web).is_none());
+        assert!(start_refusal(&ended, &digest, &web, &none).is_none());
         let api = vec![begin("mv-eeeeeeeeeeee", &"e".repeat(64), "api")];
-        assert!(start_refusal(&api, &digest, &web).is_none());
+        assert!(start_refusal(&api, &digest, &web, &none).is_none());
     }
 
     #[test]
-    fn an_instance_moved_and_not_finished_is_not_moved_again() {
+    fn an_instance_with_a_copy_that_may_run_is_not_moved_again() {
         let digest = "c".repeat(64);
         let web = vec![(
             "shop".to_string(),
             "web".to_string(),
             Some("u-web".to_string()),
         )];
-        let moved = |uuid: &str| {
+        let runs = |target: &str, _: &str, _: &str, copy: &str| {
+            Some(format!("{copy} reads Running on {target}"))
+        };
+        let gone = |_: &str, _: &str, _: &str, _: &str| None;
+        let made = |id: &str, at: u64, target: &str, uuid: &str, result: &str| {
             vec![
-                json!({ "event": "begin", "move": "mv-dddddddddddd", "plan": "d".repeat(64), "target": "node-b",
-                    "at": 5, "instances": [{ "project": "shop", "name": "web", "uuid": uuid }] }),
-                json!({ "event": "result", "move": "mv-dddddddddddd", "project": "shop", "name": "web",
-                    "result": "moved" }),
-                json!({ "event": "end", "move": "mv-dddddddddddd" }),
+                json!({ "event": "begin", "move": id, "plan": "d".repeat(64), "target": target,
+                    "at": at, "instances": [{ "project": "shop", "name": "web", "uuid": uuid }] }),
+                json!({ "event": "created", "move": id, "project": "shop", "name": "web",
+                    "targetUuid": format!("copy-{id}") }),
+                json!({ "event": "result", "move": id, "project": "shop", "name": "web", "result": result }),
+                json!({ "event": "end", "move": id }),
             ]
         };
-        let refusal = start_refusal(&moved("u-web"), &digest, &web);
+        let refusal =
+            |lines: &[Value], probe: CopyProbe| start_refusal(lines, &digest, &web, probe);
+        // A moved copy that runs: the move may still be finished.
+        let moved = made("mv-dddddddddddd", 5, "node-b", "u-web", "moved");
         assert!(
-            matches!(&refusal, Some(CallError::Refused { code, message })
-                if code == "AlreadyMoved" && message.contains("finish move mv-dddddddddddd")),
-            "{refusal:?}"
+            matches!(refusal(&moved, &runs), Some(CallError::Refused { code, message })
+                if code == "AlreadyMoved" && message.contains("finish move mv-dddddddddddd")
+                    && message.contains("copy-mv-dddddddddddd reads Running on node-b")),
         );
+        // Read gone or stopped on its target, it holds nothing.
+        assert!(refusal(&moved, &gone).is_none());
         // Another instance of the name (a new uuid) is not the one that moved.
-        assert!(start_refusal(&moved("u-other"), &digest, &web).is_none());
-        // A finish that deleted the source, or found the copy gone, settles it; one that kept both does not.
-        for (key, settled) in [("deleted", true), ("copyGone", true), ("kept", false)] {
-            let mut lines = moved("u-web");
-            lines.push(json!({ "event": "finish", "move": "mv-dddddddddddd", key: ["shop/web"] }));
-            assert_eq!(
-                start_refusal(&lines, &digest, &web).is_none(),
-                settled,
-                "{key}"
-            );
-        }
-        // The latest move that held the instance is the word: a rolled-back one before the move does not settle it.
-        let rolled_back = |at: u64| {
-            vec![
-                json!({ "event": "begin", "move": "mv-eeeeeeeeeeee", "plan": "e".repeat(64), "target": "node-c",
-                    "at": at, "instances": [{ "project": "shop", "name": "web", "uuid": "u-web" }] }),
-                json!({ "event": "result", "move": "mv-eeeeeeeeeeee", "project": "shop", "name": "web",
-                    "result": "rolled_back" }),
-                json!({ "event": "end", "move": "mv-eeeeeeeeeeee" }),
-            ]
+        assert!(
+            refusal(
+                &made("mv-dddddddddddd", 5, "node-b", "u-other", "moved"),
+                &runs
+            )
+            .is_none()
+        );
+        // A failed move's copy holds it too, with no finish offered; so does a moved one whose finish kept the source.
+        let failed = made("mv-dddddddddddd", 5, "node-b", "u-web", "failed");
+        assert!(
+            matches!(refusal(&failed, &runs), Some(CallError::Refused { code, message })
+                if code == "CopyMayRun" && !message.contains("finish move")),
+        );
+        let mut kept = moved.clone();
+        kept.push(json!({ "event": "finish", "move": "mv-dddddddddddd", "kept": ["shop/web"] }));
+        assert!(
+            matches!(refusal(&kept, &runs), Some(CallError::Refused { code, .. }) if code == "CopyMayRun")
+        );
+        // A copy its rollback journaled removed holds nothing, and is not read.
+        let mut removed = made("mv-dddddddddddd", 5, "node-b", "u-web", "rolled_back");
+        removed.insert(
+            2,
+            json!({ "event": "rollback", "move": "mv-dddddddddddd", "project": "shop", "name": "web",
+                "targetRemoved": true }),
+        );
+        assert!(refusal(&removed, &runs).is_none());
+        removed[2]["targetRemoved"] = json!(false);
+        assert!(refusal(&removed, &runs).is_some());
+        // A move that recorded no copy holds nothing.
+        let mut none_made = moved.clone();
+        none_made.remove(1);
+        assert!(refusal(&none_made, &runs).is_none());
+        // Any earlier copy that may run holds it, not only the latest move's; the newest is named.
+        let mut both = made("mv-dddddddddddd", 5, "node-b", "u-web", "moved");
+        both.extend(made("mv-eeeeeeeeeeee", 9, "node-c", "u-web", "failed"));
+        let only_b = |target: &str, _: &str, _: &str, _: &str| {
+            (target == "node-b").then(|| "it reads Running on node-b".to_string())
         };
-        let mut before = rolled_back(1);
-        before.extend(moved("u-web"));
-        assert!(start_refusal(&before, &digest, &web).is_some());
-        let mut after = moved("u-web");
-        after.extend(rolled_back(9));
-        assert!(start_refusal(&after, &digest, &web).is_none());
+        assert!(
+            matches!(refusal(&both, &only_b), Some(CallError::Refused { message, .. })
+                if message.contains("mv-dddddddddddd")),
+        );
+        assert!(
+            matches!(refusal(&both, &runs), Some(CallError::Refused { message, .. })
+                if message.contains("mv-eeeeeeeeeeee")),
+        );
     }
 
     #[test]

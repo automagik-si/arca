@@ -13,6 +13,7 @@
 
 pub mod action_proposal;
 pub mod adoptions;
+pub mod app_formula;
 pub mod approval_requests;
 pub mod approve_page;
 pub mod canvas;
@@ -21,6 +22,7 @@ pub mod cmd_call;
 pub mod cmd_host_network;
 pub mod cmd_init;
 pub mod cmd_link;
+pub mod cmd_oauth;
 pub mod cmd_probe;
 pub mod cmd_serve;
 pub mod cmd_setup_code;
@@ -30,27 +32,44 @@ pub mod cmd_templates;
 pub mod cmd_token;
 pub mod cmd_watch;
 pub mod config;
+pub mod console;
 pub mod desired_store;
 pub mod external;
 pub mod function;
 pub mod function_run;
+pub mod github_api;
+pub mod github_app;
+pub mod github_handlers;
+pub mod github_oauth;
+pub mod github_page;
+pub mod github_repository;
+pub mod github_signer;
 pub mod gpu;
 pub mod guest_secrets;
 pub mod handlers;
 pub mod host_network;
+pub mod image_version;
 pub mod instance_move;
 pub mod kernel;
 pub mod lifecycle;
 pub mod linked;
+pub mod mcp_oauth;
 pub mod move_preflight;
 pub mod omni;
 mod passkey_change;
 pub mod peer_sync;
+pub(crate) mod reach;
 pub mod registry;
+pub mod route;
+pub mod runners;
+pub mod self_update;
 pub mod service;
 pub mod service_exec;
 pub mod service_import;
+mod service_rebind;
 pub mod storage;
+pub mod support_reports;
+pub mod vm_import;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -85,11 +104,15 @@ const USAGE: &str = "usage: arca <command>
   call <verb> [--config <file>] [--token-file <file>] [--args <json> | --args-file <file>]
   call --peer <name> <verb> --token-file <file> [--config <file>] [--args <json> | --args-file <file>]
   call (alone: lists the verbs)
-  token mint --scope <viewer|doctor|operator|admin> --id <id> --out <file> [--tools <comma list>] [--replace] [--config <file> | --hash-dir <dir>]
+  token mint --scope <viewer|doctor|operator|admin> --id <id> --out <file> [--tools <comma list>] [--tenant <id>] [--services <comma list>] [--expires <30m|12h|7d|RFC 3339 UTC time>] [--replace] [--config <file> | --hash-dir <dir>]
   token revoke <id> [--config <file> | --hash-dir <dir>]
   token reload [--config <file>] (the running node reads its tokens again)
+  oauth list [--config <file>] (the MCP apps connected through the approval page)
+  oauth revoke <client> [--config <file>] (disconnect one: its tokens stop working at once)
   store check [--config <file>]
   templates install [--config <file>] [--replace]
+  update check [--config <file>] (whether a newer Arca release is published, and which programs it would replace)
+  update run [--config <file>] (look, and install a newer release into every unit that runs Arca; what serve starts)
   service import plan --name <service> [--config <file>]
   shim --upstream <socket> --listen <socket> --log <file> [--log-max-bytes <n>]
   adopt plan --instance <name> --expect-ip <ipv4> --json [--config <file>]
@@ -562,8 +585,10 @@ const COMMANDS: &[&str] = &[
     "host-network",
     "call",
     "token",
+    "oauth",
     "store",
     "templates",
+    "update",
     "service",
     "shim",
     "adopt",
@@ -581,6 +606,13 @@ pub fn run(argv: &[String]) -> Result<Option<Value>, Failure> {
 }
 
 fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure> {
+    // A long-running program whose own file this user may not replace runs the newer release the kernel updater staged
+    // for it: the process becomes that program before it does anything else.
+    let long_running = matches!(command, "serve" | "shim")
+        || (command == "link" && rest.first().is_some_and(|action| action == "serve"));
+    if long_running {
+        self_update::hand_over();
+    }
     match command {
         "status" => cmd_status::status(&parse_flags(
             rest,
@@ -622,10 +654,45 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
                 &["install"],
             )),
         },
+        "update" => match rest.split_first() {
+            Some((action, rest)) if action == "check" => {
+                self_update::command(&parse_flags(rest, &["config"], &[])?, false)
+            }
+            Some((action, rest)) if action == "run" => {
+                self_update::command(&parse_flags(rest, &["config"], &[])?, true)
+            }
+            other => Err(unknown_word(
+                "an update action",
+                other.map(|(action, _)| action.as_str()),
+                &["check", "run"],
+            )),
+        },
+        "oauth" => match rest.split_first() {
+            Some((action, rest)) if action == "list" => {
+                cmd_oauth::list(&parse_flags(rest, &["config"], &[])?)
+            }
+            Some((action, rest)) if action == "revoke" => {
+                let (client, rest) = rest.split_first().ok_or_else(|| {
+                    Failure::Usage(
+                        "oauth revoke needs the app's client id, as oauth list shows it: arca oauth revoke CLIENT_ID"
+                            .to_string(),
+                    )
+                })?;
+                cmd_oauth::revoke(client, &parse_flags(rest, &["config"], &[])?)
+            }
+            other => Err(unknown_word(
+                "an oauth action",
+                other.map(|(action, _)| action.as_str()),
+                &["list", "revoke"],
+            )),
+        },
         "token" => match rest.split_first() {
             Some((action, rest)) if action == "mint" => cmd_token::mint_token(&parse_flags(
                 rest,
-                &["scope", "id", "hash-dir", "out", "config", "tools"],
+                &[
+                    "scope", "id", "hash-dir", "out", "config", "tools", "tenant", "services",
+                    "expires",
+                ],
                 &["replace"],
             )?),
             Some((action, rest)) if action == "revoke" => {

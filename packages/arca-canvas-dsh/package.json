@@ -1,6 +1,6 @@
 {
   "name": "arca-canvas-dsh",
-  "version": "0.29.0",
+  "version": "0.50.0",
   "description": "Automagik Arca snapshots and a Doctor chat with in-canvas approvals for DSH",
   "type": "module",
   "license": "Apache-2.0",
@@ -13,22 +13,31 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./doctor": "./doctor.js",
     "./package.json": "./package.json"
+  },
+  "bin": {
+    "arca-doctor": "./doctor-launch.js"
   },
   "files": [
     "index.js",
+    "doctor.js",
+    "doctor-launch.js",
     "src/arca-client.js",
     "src/token.js",
     "src/devices-client.js",
     "src/snapshot.js",
     "client.js",
     "cordis.patch.yml",
+    "doctor.patch.yml",
     "README.md",
     "src/approval.js",
     "page.js",
     "page.css",
     "src/chat.js",
+    "src/doctor-session.js",
     "src/model.js",
+    "src/fleet.js",
     "src/render.js",
     "src/page.js",
     "src/client.js",

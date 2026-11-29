@@ -4,14 +4,688 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.50.0 (2026-11-29)
+
+A VM whose template declares `update.pin` can move to another image by digest with `service_update`. Arca records
+the new guest pin, restarts a running VM, and restores its previous pin if the update fails. The VM keeps its disks.
+
+A tenant's owner entry can set `snapshots: true` to allow Incus snapshots on project creation or reconciliation.
+This setting defaults to off. It lets Arca snapshot a tenant service's data volume.
+No verb takes such a snapshot yet, and Arca neither restores nor removes one, so each uses space in the storage pool
+until it is removed outside Arca. `service_update` still takes no snapshot there, and a data-volume snapshot does not
+block an update.
+
+- Merge PR 300: update VM image pins in place
+- Merge PR 293: tenant projects hold data-volume snapshots
+
+## 0.49.0 (2026-11-28)
+
+- Merge PR 338: job machines name their NIC enp5s0 and set agent.nic_config, Rule 59's other two parts
+
+## 0.48.0 (2026-11-28)
+
+- Merge PR 336: job machines carry the agent drive, so their agent starts on a host whose QEMU has no 9p
+
+## 0.47.0 (2026-11-28)
+
+- style(runner): cargo fmt the firmware key tests (#332)
+- Merge PR 333: a job machine copied from a kept machine takes fresh firmware variables from the host it runs on
+
+## 0.46.0 (2026-11-28)
+
+- Merge PR 329: a runner group Arca made open to no repository is opened to all private repositories, by itself and with retries
+
+## 0.45.0 (2026-11-28)
+
+- Merge PR 327: the browser test's skip is seen and a wrong Chrome path fails; an old browser is told why it is refused
+
+## 0.44.0 (2026-11-28)
+
+- Merge PR 326: the GitHub page's own form posts pass the Origin rule in a real browser, proven by a browser test
+
+## 0.43.0 (2026-11-28)
+
+- Merge PR 324: a state-less GitHub return acts only when exactly one node holds the installation, within one hard deadline, and only GitHub's 404 means not held
+
+## 0.42.0 (2026-11-28)
+
+- Merge PR 323: GitHub's return address acts only for the owner's signed-in session, and a connection is matched by its own App
+- Merge PR 322: a late install answer reads the node's real connections, returns fall through to the node that owns them, and the docs name who may approve
+
+## 0.41.0 (2026-11-28)
+
+- Merge PR 321: GitHub is connected by one prepared link, and a linked node from the owner's own page with the owner's passkey checked on that node
+
+## 0.40.0 (2026-11-28)
+
+A service whose instance was marked hung reads its journal again once the instance is stopped. When a command inside
+an instance does not answer, Arca marks the instance and runs nothing more in it. The mark was meant to go when Arca saw
+the instance stopped, but nothing cleared it short of restarting the node, so `service_logs` kept reading the console
+log, which is empty after a restart, and answered no lines without saying why. Now `instance_stop`, `instance_start` of a
+stopped instance, `instance_restart`, a `service_update` that stops or restarts the service (the Automagik follower's
+own updates included) and a `service_reconfigure` that restarts it clear the mark. A start of a running instance stops
+nothing, so the mark stays. A mark also ages: after five minutes the next `service_logs` tries the journal once, one try
+at a time, and an answer clears the mark; `journalNotRead` says how long is left until that try, which is longer
+after a long declared command. `service_logs` also says where its lines came from, in a new
+`source` field (`journal` or `console`), and when it did not read the journal, a new `journalNotRead` field says why.
+
+An approved `instance_restart` no longer leaves the instance stopped. When Incus failed the restart's start half after a
+slow shutdown, the call ended refused and the service stayed down until someone started it. Now Arca reads the instance
+after the failure, and one that is stopped is sent one plain start, never forced. A restart Incus has not finished by
+Arca's 90-second wait is waited on for 45 seconds more first, and if it is still running Arca sends nothing and refuses
+the call with the new code `InstanceRestartUnknown` (outcome `unknown` in the journal), so it never starts an instance
+Incus is still restarting. The answer says what happened, and the
+instance action journal has a `separate_start` or `restart_unfinished` line. One instance state change may now take up
+to 280 seconds, and every relayed approval and the canvas instance cards wait 310 seconds.
+
+Repeated read-only tool calls no longer pile up. A caller that times out and asks again used to start one more handler
+beside the one it left running, so a slow read could fill the node's CPUs with reads nobody was waiting for. Now the
+same read by the same token joins the run that is still going.
+
+`service_update` checks for instance snapshots before changing the service. If any exist, it names them and leaves the
+service alone. The update takes no snapshot. Rollback rebuilds the root from the old image.
+
+`service_create`, `function_create` and `tenant_create` no longer read every instance on the node with its live state.
+Incus can take seconds to read one virtual machine's state, and the whole listing took as long as the slowest machine,
+so a create in one project could be refused `incus_unavailable` because of an unrelated machine elsewhere. A create now
+lists the instances without state, then reads the state of each running instance with a card on the service network,
+since only those can hold an address a create must not hand out. A virtual machine on a host bridge that names a `mac`
+reads the state of each running instance with a card instead. The reads run side by side and share one budget of 10
+seconds. A create never fails because one of them did not answer: it counts that instance's records, leases and
+devices, goes on, and names it in a new `stateProblem` field of its answer. Stopped instances and instances off the
+service network are never waited for.
+
+- Merge PR 316: a runner job machine gets Arca's own network card and rules, on the pool's own bridge
+- Merge PR 318: hung-mark follow-ups (per-instance clears, the real wait in the answer, a probe that dies ends) and the v0.39.0 template entry that turns the release-list test green
+- Merge PR 313: a hung mark clears on a stop or restart, ages out after five minutes, and service_logs says where its lines came from
+- Merge PR 317: a restart whose outcome is not known says unknown, and no wait error lets a start join it
+- Merge PR 311: a restart that leaves the instance stopped is followed by one start, and a restart still running is waited on, never started into
+- Merge PR 315: runner proof follow-ups (leak check reads everything collected, live-pool guard, measured-on-btrfs wording, budget example)
+- Merge PR 312: the per-job runner hand-over is proven on a real machine
+- Merge PR 305: identical read-only calls in flight are joined
+- Merge PR 304: a create never depends on every instance's state
+- Merge PR 294: refuse service_update over instance snapshots
+- Merge origin/dev (v0.39.0 release) into dev
+- Merge PR 301: bound workspace server lane checks
+
+## 0.39.0 (2026-11-26)
+
+Owners can change a VM's named `createSettings` in place by approving a `service_update` card. The card and
+service update journal show each changed value. Arca writes the guest settings file and restarts a running VM.
+
+GitHub runner pool slots start each job with clean Docker, tool and dependency caches. `jit` also checks that
+the old work, socket and home layer are gone before it requests a runner. In `registration-token` mode the
+completed hook waits while the controller clears `_work` as root, empties the caches, restores the slot network's
+routes and firewall rules, and replaces the Docker daemon. The persistent runner keeps its registration, and
+changes to its files can still affect its later jobs. Set `keepBetweenJobs: true` at create to reuse caches within
+their shares in either mode.
+
+Arca can now run a formula's command inside its service's container: a `system` container or an OCI container of the
+node's own service project. It is started as the formula names it, as root and with no environment added, under the
+image's `/usr/bin/timeout`, and waited on until its `seconds` and 5 more. The last 64 KiB of each output is kept, a
+longer output is no error, and what is kept is masked as `service_logs` masks a log. When the kept tail starts inside a
+secret or a key, it can still show part of it; issue #292 closes that, and it must land before any verb runs a formula
+command. A command whose end Incus does not show, by the deadline or because its answer was lost, marks the instance
+hung until Arca sees it stopped. No verb runs a formula yet, so nothing changes on a node by this release alone. See
+OPERATING.md.
+
+New `automagik-workspace` VMs install Automagik 3.160.2 by verified digest, then follow the stable server lane.
+The keeper checks each newer digest against its fixed release record and verifies its build provenance before
+pulling it. If the new server or gate fails its health check, the keeper restores the previous image. Both moves
+reuse the existing `/data` mounts and appear in `service_logs`.
+
+- Merge PR 298: Automagik workspace follows Automagik's server lane, install pinned to 3.160.2
+- Merge PR 269: formula command for app updates
+- Merge PR 283 fix 3: clear workspace and network residue between jobs
+- Merge PR 283: runner pool slots start each job clean
+- Merge PR 284: runner slots get cpuset and the limits the job sees, memory ceiling setting, registration-token mode
+- Merge PR 282: change a VM service's create settings in place
+- Merge PR 274: service_update health port asked, not assumed
+
+## 0.38.0 (2026-11-19)
+
+Arca can now take an Incus snapshot of a service's instance together with each custom volume it mounts, under one
+name, without stopping or starting it; restore the parts it names on a stopped instance; and remove them. A disk that
+is a path of the host is listed as not snapshotted. If one part fails, the parts already taken are removed and the
+answer names the failing part. The node's service project may now hold snapshots: its owner's entry gains a
+`snapshots` step that sets `restricted.snapshots` to `allow`, written with no card the first time such a snapshot
+needs it. No verb uses this yet, so nothing changes on a node by this release alone.
+
+A `system` container template's `appUpdate` may name several `components` of one instance, in the order they are
+updated, each with its own `update`, `health` and `version` under the same rules as the single form, and either form
+may say what else the update restarts (`alsoRestarts`) and what it deliberately leaves alone (`notUpdated`).
+`service_status` shows the component names and both lists when the formula has them; a formula of the single form
+answers as before. Nothing runs a component yet, no shipped template has one, and releases before this one refuse a
+template with these keys. See OPERATING.md.
+
+The approval page now shows pending owner approval requests from linked kernels, including service claim codes, and
+relays passkey approvals and declines. The linked kernel decides the request, and only the requesting token can read
+the approval string there. See OPERATING.md for the relay token's tool list.
+
+Container templates can declare a TCP port or an HTTP path and port in `health`. All eight shipped templates that
+serve on a port now declare `health`. New services made from those templates carry `health` in their records at
+create. Existing services gain it at their next successful `service_update` using the updated template. A direct
+check keeps a permanent TCP ACL rule from the node's bridge address to the service's health port while the record
+carries that check.
+`service_update` now names the check it ran. An image that starts but never serves on its named port is rolled back.
+Older releases refuse templates that carry `health`. Once a service record carries `health`, downgrading past
+this release is unsupported. Older releases silently skip those records, so the services disappear from list
+and status.
+
+- Merge PR 271: a linked kernel's owner approval requests reach the owner's page
+- Merge PR 268: an appUpdate formula of several ordered components
+- Merge PR 267: app update design addendum for #266 and #265
+- Merge PR 264: service snapshots of an instance with its data volumes, restore and removal
+
+GitHub Actions runner pool slots have dedicated CPUs and report their class's CPU count and memory limit to jobs
+that run directly on the runner. Set `memory` to `ceiling` to admit slots without reserving each one's full memory
+up front. Each slot keeps its own limit, and the pool's running slots share the memory left after `reserveMemory`.
+
+## 0.37.0 (2026-11-18)
+
+A container template may carry `appUpdate`, a formula for updating the app inside its service: a `health` command and
+a `version` reader, and on a `system` container an `update` command that takes the version as one argument
+(`{version}`). Arca reads and checks it strictly when the template is read and `service_status` shows
+`"appUpdate": { "formula": "template" }` for a service whose template has one; no verb runs a formula yet, no shipped
+template has one, and every other service answers as before. Releases before this one refuse a template with the
+field. See OPERATING.md.
+
+The shipped `gitlab` template pins GitLab CE 19.4.8 by the publisher's image index digest and keeps configuration,
+data and logs on one volume. Create it stopped and supply `GITLAB_EXTERNAL_URL` before starting it. The new
+[migration runbook](docs/GITLAB-MIGRATION.md) covers an empty-service rehearsal, backup and restore, edge routing,
+an optional SSH listener and rollback. It has not yet been run on a live node.
+
+The owner's signed-in session is asked about a plan another agent proposes as soon as it starts waiting, with nobody
+typing: its client opens `GET /mcp`, the node's own event stream, and each plan is put to it there as a yes-or-no
+question, once while the node runs. A yes approves and runs it, a no declines it, and the session is told what became of
+it; the stream never carries a plan that erases, for any caller, and a session whose passkey is older than 12 hours is
+sent the step-up page first. `server/discover` offers such a caller `2025-11-25`
+alone, the version with requests from the node, so Claude Code opens the stream with no setting. Such a caller gets an
+`Mcp-Session-Id` at `initialize`. See docs/OPERATING.md.
+
+`service_labels_set` merges a service's plain labels, with null removing a key. `service_status` and `service_list`
+rows now include the label map. Writes use ownership checks, If-Match and read-back outside the effect journal;
+uncertain answers carry an explicit code. Label keeping during snapshot rollback is best effort and never prevents
+the rollback or changes its result.
+Both reads are marked as carrying untrusted text because labels are caller data.
+
+`tenant_image_import` uses an approved card to copy an exact image from the node's store into a tenant and add its
+alias. The card binds source properties and the destination's exact properties and alias state, and shows any
+property replacement explicitly. Completed steps stay in the tenant's store after failure; a new card can finish
+them. There is no import record, automatic rollback or delete. Success and refusal outcomes have closed schemas.
+Repeated completed imports send no Incus writes. No file or remote fetch is accepted. See docs/OPERATING.md.
+
+The approval page lists connectors separately from waiting cards. A waiting Tailscale connector has a sign-in button
+that checks the owner's passkey before reading and opening its link. The link is never cached or recorded by Arca.
+The page reuses connector rows for up to 15 seconds, and a successful passkey sign-in makes its next read fresh.
+`reach_disconnect` needs an approved erasing card: it unlinks and removes the connector and its state volume. Remove
+the machine's remaining entry in Tailscale's admin page yourself.
+
+An imported service's `service_status` and `service_list` row now shows the uuid its import recorded, instead of
+`null`. An approved database run whose template is missing now answers `refused` with the `arca templates install`
+hint, instead of `not_found`.
+
+Connector logs hide more sign-in identifiers and link remnants. Terminal titles and hyperlink targets are cleaned
+while preserving ordinary lines and the output of other services.
+
+Connector logs also hide short sign-in identifiers by their login link's host and path. Masking may hide a matching
+word elsewhere in the log when terminal formatting intervenes.
+
+Database approval cards on nodes with a configured image show requested private destinations, kernel access and
+private ports in plain words, and say that they are not used because this node makes its database from its configured
+image. A request that names only a private port shows that port.
+
+- Merge PR 262: the owner's signed-in session is asked about a waiting plan on the node's own stream
+- Merge PR 263: read and check a template's appUpdate formula
+- Merge PR 253: connector log masks detected sign-in identifiers in a last pass
+- Merge PR 255: GitLab CE 19.4.8 service template and migration runbook
+- Merge PR 252: app update design for #240
+- Merge PR 239: kernel review LOWs batch 2, connector log masking and plain card words
+- Merge PR 238: kernel review LOWs batch 1
+- Merge origin/dev v0.36.0 release into local dev
+- Merge PR 237: reach_disconnect and the Tailscale sign-in behind the owner's passkey
+- fix(merge): tenant image import reads the journal through its own import
+- Merge PR 227: tenant image import copies an approved image into a tenant with guarded property writes
+- Merge PR 234: services carry owner labels, set through service_labels_set, and label reads are marked untrusted
+
+## 0.36.0 (2026-11-17)
+
+An owner-approved `instance_start` card now starts an instance inside a tenant even when the proposing token's tool
+allowlist omits `instance_start`. Direct tenant starts still require the verb in the token's tool allowlist.
+
+Service adoption rechecks an instance under the kernel lock before recording it, so an overlapping removal cannot
+bring its record back; a failed candidate read is skipped until a later service call. An owner-approved
+`service_release` can forget a missing adopted instance without an import allowlist entry, freeing its name and
+address for `service_create`.
+
+`journal_list` shows re-bind history alongside its unchanged effect rows; `watch_report` explains the service mark on a renamed backup without adding drift or alerts.
+
+`service_rebind` follows an approved replacement instance and its observed root/data storage without changing backups; after one re-bind the node cannot go back to an older Arca, whose reader refuses the binding record.
+
+`reach_connect` creates, links and starts a Tailscale connector after the owner approves a proposal bound to the
+template's image and content digest. `reach_list` shows connector state and tailnet details without the sign-in link.
+Keyless startup allows 10 minutes for sign-in; connector logs hide the login link, and a timed-out connector is
+shown as `gave-up`. An unreadable Tailscale status is `unknown`, and status reads omit peers to keep large tailnets
+within the output limit. Keys remain separate, through `service_secret_set` and a restart.
+
+A database proposed from the node's `postgres-autopg` template now shows and binds its private destinations, kernel
+access and private port in the same words as a service card. Its approved run spends the database approval once and
+creates the service only while those facts and the template content still match the card. Direct creates still need
+an approved card when any of those three facts applies.
+
+Virtual-machine templates may set the boolean `limits.memoryHotplug`; the Automagik workspace template sets it to
+`false`, so growing its memory needs a config change and a restart. Status and list show the recorded value inside
+`limits`. A VM created before this release keeps its record and is not changed; the pin applies to VMs created
+from this release on. VM update (rebuild) and reconfigure remain refused. Records carrying `memoryHotplug` are one
+more reason downgrading below this release is not supported once a service was created or written.
+
+`service_list` and `service_status` rows add `id`, `uuid`, `createdAt`, `startedAt`, `limits`, and `data.volume`;
+the stable `id` survives service rebuilds and kernel restarts. Service records gain an `id` at creation or their
+next normal write; releases up to 0.35.0 cannot read such a record and show the service as failed or not found.
+Downgrading below this release is therefore not supported once a service was created or written.
+
+- Merge PR 233: journal_list shows service re-binds and watch marks a contested binding
+- Merge PR 235: templates can turn VM memory hotplug off
+- fix(merge): the approved-database parity test sets aside each record's random id
+- fix(services): data.volume reports the recorded data volume after a re-bind
+- Merge PR 232: service status and list rows carry id, uuid, createdAt, startedAt, limits and data
+- Merge PR 236: approved postgres create runs through the template database path
+- fix(merge): the proposal tests count 33 actions
+- fix(merge): the action-name list in the verbs test is a slice
+- fix(merge): ActionKind::ALL counts both service_rebind and reach_connect
+- Merge PR 229: reach connector list and sign-in link masking
+- Merge PR 228 doc fix: the rebind paragraph carries its rule heading, Rule 78 (one line, checked by the ownership-document test at merge)
+- Merge PR 230 follow-up: a non-object candidate reply is skipped, and an import whose record is pending says so
+- Merge PR 228: service_rebind moves a service's binding to another instance through a journalled two-phase change, with a per-service unsaved mark
+- Merge PR 230: a removed instance is never re-adopted, and an approved release clears an adopted record whose instance is gone
+- Merge PR 231: an owner-approved instance_start runs inside its tenant
+- Merge PR 226: a token bound to one tenant reaches only that tenant's routes
+
+## 0.35.0 (2026-11-16)
+
+A config PATCH whose answer times out or is lost reads the object back to settle its intent. A read that still shows
+its old values may precede a late synchronous PATCH: Arca keeps the original values as its inverse and retries the
+entry on the next document, rather than claiming the change did not land. Gateway errors (502/503/504) also leave the
+answer uncertain for config and ACL array PATCHes and synchronous creates; ACL array PATCHes keep their original rules
+as the inverse when an uncertain answer still reads as the old rules. Runtime recovery polls open intents without
+waiting on Incus operations, with one 5 s Incus I/O budget; an absent synchronous create stays open until it can be read
+back present or restart recovery settles it. PATCH requests get 30 seconds, and service config errors include the
+kernel's reason in the answer and log.
+
+The effect journal supports a binding record from this release; once one is written, older Arca versions refuse the journal.
+
+Container templates may set `rootSize` and `portIsolation`. The root size counts with the data volume against a
+tenant's disk cap at create. Without these keys, containers keep their previous disk and NIC settings; created
+services keep their recorded values through reconfigure, image updates and rollback. A tenant's front rule excludes
+the service's `droiddPort` control port, leaving no front rule when that is its only port. On an existing node, a
+tenant service made from the shipped `omni-api` template loses its front rule at the next reconcile of its record;
+the host bridge's control rule stays. Approval cards show a container's requested root size in both the node and a
+tenant. See docs/OPERATING.md.
+
+- Merge PR 224 follow-up f8fdd73c: services_bridged accepts a container template's root size (test-only, diff read by the Orchestrator)
+- Merge PR 224: a tenant gets a desktop template with port-isolated services and a root size in the node's own project
+- Merge origin/dev v0.34.0 release commit d6075d08 into local dev
+- Merge docs/review-wording-followups (PR 225): review wording follow-ups for PRs 216, 217 and 223, comments and docs only (diff read by the Kernel Captain and the Orchestrator at 696a22f2)
+- Merge PR 222: a workspace gets a one-repository GitHub App token under a unique App name with the returned slug and bot login; reach secrets are delivered before any repository work
+- Merge PR 221: a workspace clones its project's repository once into its home, keeping the 0711 root for member runners
+- Merge feat/journal-binding-event (PR 219): the journal records which service owns a moved instance and refuses a destination owned by another entry or on another entry's source data volume
+- Merge fix/patch-timeout-settles (PR 215): an Incus write that times out or answers 502/503/504 is settled as may-have-landed with its original pre-image, never journalled as not landed
+
+## 0.34.0 (2026-11-16)
+
+Linking a `tailscale` connector to the edge now supplies its forward target as well as allowing its PROXY header.
+`TS_TARGET` remains an override, including the existing `NAME@ADDRESS:PORT` form. Both it and `TS_AUTHKEY` are optional:
+a connector may start with no key, and an unset optional secret is absent from the container's environment. Other
+templates keep requiring their secrets. Connector records now keep their template's kind (`tailscale` or `cloudflare`),
+with a template fallback for services made before this change.
+
 <!-- The release writes the next section here by itself: one line per change that landed, from its commit subject.
 Write under this comment only what a reader needs beyond those lines; the release puts its heading above it. -->
+
+`arca token mint --tenant <id>` binds a token to one tenant. Omitted tenant arguments resolve to that tenant;
+other tenants and node-wide operations outside a small read/proposal allowlist are refused. Scope, tools and
+service limits still apply, and proposals are checked before saving. Bare service names become tenant-local.
+Tokens without the new line keep their current behavior. Older releases skip an unknown tenant-bound token,
+or refuse the directory if they predate unknown-line skipping; revoke these tokens before that downgrade.
+
+`instance_move` now moves a stopped virtual machine, where every virtual machine was refused before. It stays stopped:
+nothing starts or stops it here, its copy is made once and started on the target, and the move counts only once the
+copy's guest answers: its Incus agent, or one of its addresses answering a TCP connection from this node (an address
+Incus lists for a guest that never booted does not count). Otherwise the copy is deleted and the source is left as it
+was. A virtual machine that runs is still refused, with the words to stop it first. When the linked host's entry names
+its Ceph cluster (`approval.linkedHosts[].ceph`: `cluster`, and optionally `client` and `readClient`) and every pool the
+machine uses is Ceph on both hosts, its disks and its config image (UEFI variables, TPM state) go by `rbd export-diff |
+rbd import-diff` from this node into an empty machine Incus makes there at the source's exact size, between two Ceph
+clusters in either direction, reading the source's cluster only; a source started and stopped again during the copy
+makes the copy roll back. Otherwise Incus pushes it, as before for a container. The moved copy keeps its cloud-init
+instance id, so cloud-init does not run its first-boot steps again (containers too). The preflight now sizes a virtual
+machine's Ceph, zfs or lvm disk from what Incus says (its volume's size, its root device's, the pool's `volume.size`,
+else its volume state's), counted whole, where it said the disk could not be measured; a copy by Ceph, which takes no
+snapshot, counts the disk, its custom volumes and its config image, not its snapshots. The card names both nodes, the
+disk's size, what the room it needs counts, that the machine stays stopped, its own rollback promise, and for a copy by
+Ceph each side's cluster, pool and client; the finish card says the source's snapshots go with it. OPERATING.md
+("Stopped virtual machines") says what a copy by Ceph needs on the node. Not yet run between two real Ceph clusters.
+
+A token can be limited to named services and to a time: `arca token mint --services dev,gtm --expires 12h`. A limited
+token reaches only the verbs that name a listed service (or a listed service's instance), is refused every verb that
+reaches the whole node, every GET route and every call relayed to a linked node, and reads `service_list`,
+`snapshot_list` and `watch_report` cut to its own services, with no other service's name in them. An action it proposes
+is checked against its list when it is proposed. A token past its `expires` is refused. A token file may also say
+`by=` the token that handed it down; it loads only while that token does and is no wider than it (the verb that hands
+tokens down comes later). From this release on, a token file line of a key the release does not know leaves only that
+token out instead of refusing the whole token directory. A release before this one refuses the whole directory on the
+new lines, so revoke limited tokens before downgrading past it.
+
+`storage_list` never offers mapped RBD, NBD, loop, device-mapper, ZFS volume, DRBD or zram devices as
+whole-disk snapshot storage: kernel device origins are checked, and unreadable or unrecognised origins are not
+free. A mounted mapped image now has the `system` role with no folder offer, where it could previously be `in use`
+and offered as a folder target. `storage_add` refuses these devices before an exclusive open or any write, including
+when the device becomes a mapped image after approval; SATA, NVMe (including native multipath), USB and a VM's own
+virtio disks keep their offers. Disks attached over iSCSI, Fibre Channel or SRP, and NVMe over fabrics with native
+multipath, count as machine disks and are protected only by the usual in-use checks.
+The `automagik-workspace` template prepares workspace homes, the CLI store, workspace, secrets and run directories
+under its existing persistent `/data` mount; `HOME` and `AUTOMAGIK_HOME` are `/data`. The server runs as the configured
+image user and requires `automagikPnpm`, explicitly pinned to the image's `/usr/local/bin/pnpm`, with no fallback.
+The proposed herdr app home and terminal socket are passed to the image's unchanged entrypoint; no roster is
+pre-populated. The current image pin stays. The operating guide adds admission, first-boot checks, removal and
+remaining owner actions for one workspace per project, with passkey/phone sign-in prerequisites. This prepares
+the template; it deploys nothing.
+
+Arca writes and syncs the console's token before publishing its PID at startup. A console reading the token as soon as
+that PID appears no longer finds a missing or previous token; a second start refused by a live node still leaves its
+token file alone.
+
+Service templates may set `limits.diskRead` and `diskWrite` in bytes/s or IOPS, and `limits.ingress` and `egress` in
+bits/s. Containers and virtual machines receive these caps on their root disk and NIC at create; a bad value or an
+Incus refusal fails the create, with no retry without the cap. Incus applies caps at start: if a fresh capped create's
+initial start fails, its instance, record and other new service resources are rolled back, while files supplied before
+the create are kept. Unset caps leave the old behaviour unchanged.
+`service_status` shows the recorded limits under `settings.limits`. See "Service disk and network limits" in
+docs/OPERATING.md for units and storage-driver requirements.
+
+- Merge feat/service-io-limits (PR 220): per-service disk read/write and network ingress/egress caps; a fresh capped create whose first start fails rolls back everything it added
+- Merge fix/console-token-before-ready (PR 223): the node writes and syncs the console token before it publishes its pid, so a reader keyed on the pid never sees a stale token
+- Merge feat/workspace-homes (PR 218): one Automagik workspace per project gets explicit persistent homes on /data for uid 1000 and a required pnpm path
+- Merge fix/storage-mapped-devices (PR 217): storage_list and storage_add never offer mapped RBD/NBD/loop/dm/zvol/DRBD/zram devices; native NVMe multipath stays a machine disk
+- Merge feat/reach-g2 (PR 216): linking a tailscale connector to the edge supplies its forward target; TS_TARGET/TS_AUTHKEY optional
+- Merge origin/dev (v0.33.0 release) into dev
+- Merge feat/token-service-scope: a token can be limited to named services and a time
+- Merge feat/instance-move-stopped-vm: a stopped VM moves between hosts, Ceph moves size without snapshots
+
+## 0.33.0 (2026-11-16)
+
+`instance_import` copies from a source pool on another Ceph cluster than the Incus pool, in either direction, where it
+refused before ("the copy needs one cluster"). `kernel.instanceImport.cephCluster` now names the source's own cluster:
+the node holds that cluster's config (`/etc/ceph/<name>.conf`) and the read-only client's keyring beside it, and reads
+the source with them while it writes the Incus pool with Incus's own user on Incus's cluster. Arca only reads the
+source cluster. The card's new `Ceph` row and the answer's `ceph` field name both clusters. Each disk streams through the
+node through a pipe, with up to about 100 MiB per `rbd` process whatever the disk's size, at about 10 seconds per GiB
+held on 1 Gbit/s. A failed copy names its side, cluster and client. A card still waiting when `serve` restarts with
+another import config shows the source cluster of the new config, the one the run reads. See docs/OPERATING.md.
+
+A new shipped template, `tailscale`, is the Cloudflare connector's twin for a tailnet: one service that runs Tailscale's
+own node (release 1.104.7, by digest) in userspace networking, with no tun device and no capability, under the service's
+name (or another one given with the target), and forwards TCP 443 on its tailnet address to one linked service as raw
+TCP with a PROXY protocol v2 header, TLS left to the target. The auth key (`TS_AUTHKEY`) and the target (`TS_TARGET`,
+`[NAME@]ADDRESS:PORT`) are set with `service_secret_set`; it is created stopped and `instance_start` starts it. Its
+state is on its own data volume, so it logs in once and a single-use key is enough. Like the Cloudflare connector it has
+no port and reaches only what it is linked to. docs/OPERATING.md, "Reaching a service over your own tailnet
+(Tailscale)", has the steps.
+
+Support reports: `support_report` (any viewer) files a report, with a title of at most 200 characters, a body of at most
+16 KiB, and optionally a severity, a service and a tenant, as one line of `<stateDir>/support-reports.jsonl`; a token
+files at most 10 an hour, and no field holds a control character (except a newline in the body) or a bidi override. It
+changes nothing and needs no approval. The support side pulls the reports from `GET /reports?after=<id>` (NDJSON, the
+same shape and paging as `/alerts`) or `support_reports`, with the caller's words under `report` and marked untrusted,
+and marks one picked up with `POST /reports/<id>/ack` or `support_report_ack`. Only an operator token, or a token whose
+tool list names the verb, reads the feed or acks: a plain viewer never reads other people's reports. An OAuth refresh may
+not name either verb unless the owner approved operator, and the consent page says what naming one gives. `support_report_status` tells the filer whether its report was picked up. The kernel sends
+nothing outward and holds no credential of the support side.
+
+The approval page approves every card in one sitting. It reads what is waiting again every minute while it is in view
+and when it comes back into view (never under a card being approved), so a card's ten-minute statement no longer goes
+stale on an open page, and a card proposed after the page loaded shows up by itself. Its own readings, and the reading after a refused tap, never move a card:
+plans and the assistant's requests stand in one list, a new card of any kind goes after every card drawn, a card that
+stopped waiting leaves a placeholder of its height, and open Details stay open. The owner's own approval or decline (or
+a passkey registered or removed) closes up the cards below. For a second after the cards changed, a tap on them, the connected apps or the passkey
+list does nothing, and the keyboard focus comes back after. A card refused `Expired` anyway is
+renewed and asks for one more tap. Each card's passkey challenge is computed when the list loads, so a tap goes straight
+to the passkey prompt; in Safari a later tap could bring no prompt at all before. What went wrong with a card is said on
+that card. Decline on a linked machine's card now declines it there, not on the page's own machine. A linked machine's
+delete plans are listed and approved through the relay (`approval_submit`); its relay token needs `approval_submit` on
+its list of tools, and the card says so when it is missing. A relayed approval waits as long as its action can run (a
+`service_update` with `timeoutSeconds` 300 waits 1110 seconds, not 180: one slow Incus step, its own health check and
+the old version's after a rollback), and an `Unreachable` answer reads the list again. Each approval or decline from
+the page writes one log line with its outcome code: `approved`, `approved, then failed <code>` (the approval was spent
+and the action failed), `refused <code>`, `unreachable` or `declined`.
+
+`service_disconnect` works again for a consumer whose template environment has a plain value, such as `"true"`. A
+disconnect used to store every value of the consumer's own environment as one of its secret files. The provider hides a
+stored value wherever it reads it back, so a value like `true` hid the mark on the consumer's own network ACL: the
+disconnect was refused after the provider's side had closed, and every later change to that service was refused the
+same way. A disconnect now rebuilds only the names the link gave. A node that already holds such a file keeps
+refusing until the file goes: it is `secrets/service-<name>/v-<sha256 of the value>`, and no record refers to it.
+
+The edge allows the PROXY protocol header from each service linked to it (`service_connect` to the edge), by the
+service's own address, besides the port device's loopback, so a connector that sends one needs no hand edit inside the
+edge. Connect, disconnect and the removal of a linked service write the edge's Caddyfile again and reload Caddy; the
+routes are untouched. An edge with no service linked to it keeps exactly the config it had.
+
+- Merge feat/edge-allow-linked: the edge's PROXY allow list names the services linked to it
+- Merge fix/disconnect-data-volume: a disconnect restores only the link's own names, so a plain template value no longer blocks later changes
+- Merge fix/approve-page-every-card: the approve page lists every waiting card and a tap approves only the card tapped
+- Merge feat/support-report: support reports with named-only support verbs and a refresh that never widens scope
+- Merge fix/automagik-keeper-netns: the keeper heals a gate, tunnel or relay left in an old network namespace after the server restarts
+- Merge feat/automagik-member-runner: an opt-in member runner for Automagik workspaces, uid 1000 locked down when on, placeholder pin until Automagik publishes the runner
+- Merge feat/tailscale-connector: a one-click Tailscale connector template that joins a tailnet and forwards a port inside Arca with PROXY v2
+- Merge fix/import-reword-no-lock-wait: plan handlers never wait on the kernel lock; serve rewords waiting import cards before it shares the kernel
+- Merge feat/vm-import-cross-cluster: import a VM's disk from another Ceph cluster, the card names the cluster read
+
+## 0.32.0 (2026-11-16)
+
+`automagik-workspace` takes `accessEmails` as text: one address or several, comma-separated, passed unchanged to the
+gate. A `service_create` that gives a list is now refused (`expected a string`), since the template's default is text;
+a workspace made before with a list keeps working, as its own keeper reads it. It pins Automagik 3.146.5, and its
+keeper pulls the server's image only once the image's GitHub build provenance (repository `automagik-si/automagik`)
+verifies with cosign v3.1.4, pinned by version and sha256; an image that does not verify is not pulled and the server
+does not start. Its first boot downloads cosign from github.com and release-assets.githubusercontent.com.
+
+- Merge origin/dev v0.31.0 release into dev
+- Merge feat/automagik-template-text-emails: automagik-workspace takes accessEmails as text, pins Automagik 3.146.5 and verifies its build provenance before the pull
+
+## 0.31.0 (2026-11-15)
+
+A container service made from an OCI image keeps `/run` in memory (a tmpfs), never on the container's disk: a
+short-lived secret staged there no longer touches the disk. Incus mounts a tmpfs on an OCI container's `/run` only
+when the image keeps nothing there, so Arca now empties the image's `/run` on the root disk before the first start,
+after each `service_update` rebuild, and in a `service_reconfigure` of a service made before (its card says
+`/run becomes memory, restart once`), or in the one restart of a `service_update` with `withTemplate`, which carries
+the same `/run` row. No project restriction is loosened and it works in tenants too. The mount has `mode=755` but
+neither `nosuid` nor `nodev`, and no size of its own: the service's memory limit bounds it when the template sets
+`limits.memory`. Arca leaves `/run` on the disk, untouched, when an entry there is not root's (a non-root image's own
+directory, which it needs) or cannot be read back by its name, and `postgres-autopg` says `"runTmpfs": false`, since
+its image keeps its socket directory there. A template says `"runTmpfs": false` for any other image that needs its own
+files in `/run`. The answers say `run: "memory"`, or `run: "disk"` with the reason when `/run` was left on the disk,
+in which case the service runs as before.
+
+Arca can keep itself up to date. Every node looks for a newer release of `automagik-si/arca` every six hours (the new
+`update` config key: on by default, releases only, at any hour; a window, the pre-release channel and the interval can
+be set). It installs a release by itself only when the release's `SHA256SUMS` is signed by a key the program holds, and
+no release signing key exists yet: until one is made, a node says which release is available (`unsigned`) and installs
+nothing. The release workflow signs `SHA256SUMS` once the `ARCA_RELEASE_SIGNING_KEY` secret exists. A signed release is
+installed with nobody at a terminal: the run finds every systemd unit that runs an Arca program (the installer's
+`arca.service`, the guide's hand-made units, links, nodes with their own program path), checks the binary and the
+release's `install.sh` against `SHA256SUMS`, replaces each program behind the release and keeps the old one as
+`<program>.previous`, and restarts shims, then nodes, then links, one at a time. Each unit must come back within
+`update.healthSeconds`, a node must answer on its own socket, and the unit must then stay up for `update.healthSeconds`
+on the release's version. A unit that does not rolls every program back, fires the new `kernel-update-failed` alert,
+and holds that release back until a newer one is published. A run cut off half-way is finished or rolled back by the
+next one. A build from a branch is never replaced, and a node with an owner approval card waiting is not restarted until
+none waits. The templates are brought up to the release as the installer does. `arca_status` shows the current and
+available versions under `update`; `arca update check` says what a run would do, and `arca update run` is the run
+itself. On Arca OS the program is in the read-only image, and the OS update brings it (`os-managed`); a program its user
+may not write is staged in that user's state, and `serve`, `shim` and `link serve` hand over to it at their start.
+
+- Merge feat/auto-update: arca updates itself from signed releases, with health watch, roll back and a one-fd hand-over
+- Merge feat/janitor-hardening: no lazy fetch from a scanned partial clone, plus review 1 hardening
+- Merge fix/service-run-tmpfs: /run in memory for services, kept across reconfigure, update withTemplate and rollback
+
+## 0.30.0 (2026-11-15)
+
+`instance_import` moves one virtual machine from an outside hypervisor (the `onevm show -x` XML, passed in by
+the operator) into Incus behind one owner card: the same CPUs, memory, firmware, disks and MACs, the source's
+security groups as an Incus network ACL, a cloud-init seed from its context, a full sparse disk copy from the source
+Ceph pool (read-only) into the Incus Ceph pool, and a read-back after the start. `instance_import_undo` stops and
+removes an imported VM; the source is never written. A node needs `kernel.instanceImport` for either.
+
+`action_propose` now reaches ghcr.io when a card shows Omni's API image (`ghcr.io/automagik-si/omni-api`): a
+`service_create`, with or without `digest`, or a `service_update` of it. To name the build on the card's `Version`
+row, the node asks anonymously over HTTPS for a pull token, the repository's tags (at most 5 pages) and the digests of
+the newest 50 version tags. Nothing else is sent, no redirect is followed, and one round ends within 5 seconds. The
+answer is kept as one map for at most ten minutes, so a node asks at most once a minute when unnamed digests are
+proposed, and otherwise once every ten minutes. A node that cannot reach ghcr.io shows `version unknown` and refuses
+nothing; a node with an egress allowlist that should name versions must allow `ghcr.io:443`, which Incus already uses
+to pull the image.
+
+One MCP door reaches the whole fleet: every read the door serves, and `action_propose`, take an optional `node`, the
+name of one of `approval.linkedHosts` (`arca_status` lists them). The caller is checked on this kernel first, as for a
+call of its own; the call then runs on that node with its linked token, and its answer comes back as the node gave it,
+with `linkedNode` naming it (every field the node wrote is kept, so the answer fits the tool's own schema). A proposal made this way waits on that node, and this kernel's approval page shows it with the
+machine named on the card. A name that is not linked is an invalid argument listing the linked names; a node that does
+not answer is refused `Unreachable`, and one that refuses the token `LinkToken`. Without `node` nothing changes. The
+linked kernel's token must admit the relayed verbs: the page's three-verb token does not. OPERATING.md ("Asking a linked
+node") gives the one `--tools` line to mint it with; never mint it without `--tools`.
+
+A node can make a token for the machine's own console: with `console.tokenFile` in the config, `serve` makes one viewer
+token at each start, limited to `node_metrics`, `arca_status`, `alerts_list` and `service_list`, holds it in memory only
+and writes it to that file at mode 0400. A reload keeps it, a restart replaces it, and a stop removes the file. The start
+is refused when the file's directory is open to group or others or not the node user's, or when a link or another file is
+at its path. `token_list` shows it as the console's (`console: true`, `stored: false`), `arca status --security` counts it
+among the tokens that only look, and `token revoke` of it says to remove the key instead. A `403` to a `tools/call` with a stored
+token now carries one line that names the refused verb; a GET route's `403` stays bare. See "The console's token" in docs/OPERATING.md.
+
+`arca.db` no longer commits on every 5-second tick. The raw 5-second points stay in a ring in the server's memory for one
+hour, and only their minute and hour rollups are written, one transaction a minute: 60 commits an hour where there were
+780, which matters on consumer SSDs without power-loss protection, where every commit with `synchronous=FULL` is a real
+flush. Alert events are still committed in the tick that makes them, with `synchronous=FULL`, and nothing else that is kept
+changes. A crash or a power loss now loses at most the raw samples of the minute that had not closed; the raw window is
+empty after a start until it fills again, and a read of it says so in words. A store from an earlier release has its raw
+rows read into the ring at the first open and deleted from the file at the first rollup.
+
+`node_metrics` and `arca metrics --json` say what the machine's compute and power are, as additions; no field a client
+reads today changes. `cpu.threads`, `cpu.physicalCores` and `cpu.busyThreads` tell the logical CPUs, the physical cores
+and how many threads were busy apart: `cpu.cores` keeps counting logical CPUs, so a 12-core, 24-thread machine still
+says 24 there. A new `power` block gives each CPU package's power in watts from its powercap energy counter (a rate
+between two samples, through the counter's wrap), their sum, each discrete GPU's own power (an NVIDIA card's
+`power.draw`, or a discrete card's hwmon `power1_input`), and the whole-chip sensors in `power.chip`: on an APU, amdgpu's
+`PPT` sensor holds the CPU and the integrated GPU, so it is never listed as a GPU. Arca tells the two apart by what the
+driver shows beside the sensor (the vddnb voltage only on an APU; fan controls or `pcie_bw` only on a discrete card); a
+sensor it cannot classify is never added. `measuredPowerW` holds each part once: the whole-chip sensors when they have a
+figure, otherwise the CPU packages, and never both. `notAdded` names what was measured and left out because it overlaps,
+and `notIncluded` what the sum does not hold: memory, disks, fans, the power supply's own loss, and any part without a
+figure. It is not the power at the wall. A source without a figure says why in words: no counter on this machine, the counter is there
+and this process may not read it (most kernels let only root read the package counters; the file is named), or only
+one sample so far. A new `instanceCpu` block gives each running instance's CPU as threads in use since its previous
+read, with its project and name: at most 50 rows, the largest first, and a count and a sum of the rest. An instance
+that started, restarted or was replaced between two reads has no figure for that sample, never a negative or a huge
+one. `/metrics` gains `arca_node_cpu_threads`, `arca_node_cpu_physical_cores`, `arca_node_cpu_busy_threads`,
+`arca_node_cpu_package_power_watts`, `arca_node_cpu_power_watts`, `arca_node_gpu_power_watts`,
+`arca_node_chip_power_watts`, `arca_node_power_measured_watts` and `arca_instance_cpu_busy_threads`.
+
+A delete plan nobody approved within its fifteen minutes can be shown to the owner again without a restart: the new
+operator verb `plan_renew` puts each lapsed plan back with fifteen new minutes and the same id, from what the journal still
+holds, and says why for each one it leaves (a declined entry, an entry the desired state carries again, nothing left to
+delete, or an earlier effect still unresolved). It sends nothing to Incus and writes no journal line. Until now a failed
+create that had already made its data volume left that volume, and the network rule held for it, with no card to approve
+once the plan lapsed.
+
+The `github-runner-pool` controller builds one runner image on its machine before it begins any slot: the pinned
+runner image with the Ubuntu packages of a new setting, `aptPackages` (by default `libatomic1`, `build-essential`,
+`zstd`, `wget`, `skopeo`, `xz-utils`, `zip`, `rsync` and `gh`, which GitHub's `ubuntu-latest` has and the runner image lacks; settable at create), and
+every runner starts from it. Without `zstd` no `actions/cache` saved with it restores; without `libatomic1` pnpm cannot
+start.
+A build that fails is said in `service_logs` with the step and the package manager's last lines, no runner starts
+without the image, and it is tried again after a minute, then less and less often (up to five minutes). An orderly
+stop or restart of the controller inside the machine leaves a runner at its job to finish it, and the next controller
+records it; a crash or an out-of-memory kill can lose the job. A pool that exists keeps the script and the settings it
+was created with: it gets neither until it is created again.
+
+The `github-runner-pool` template has a second registration mode for organisations that allow no App or token able to
+register runners anywhere: `registration` set to `registration-token`, with `runnerGroup` naming the group. An owner's
+one-hour registration token (the secret `GITHUB_REGISTRATION_TOKEN`) registers each slot once as a persistent runner;
+each runner keeps its own registration in a root-only folder, the token is deleted once every slot is registered, and
+the pool holds no GitHub credential. This mode keeps each slot's container, work directory and caches between jobs: a
+bridge until each job has a machine of its own. The `jit` mode is unchanged.
+
+`service_update` takes `withTemplate: true`: the same rebuild also makes the service what its current template says,
+as `service_reconfigure` would (environment, links' values, secrets, ports, `rawLxc`, no-new-privileges, entrypoint),
+behind one owner card and with one restart. The card shows the new digest and every setting that changes, secrets by
+name only, and the approval binds both; an edit of the template after the proposal needs a new card. If the new
+version does not come back healthy, Arca puts back the old image and the old record, its entrypoint among them: a
+service that ran its image's own entrypoint runs it again. A reconcile now marks an entrypoint it writes
+(`user.arca.entrypoint`) and takes off only a marked one. Without the flag an update is unchanged.
+
+`service_reconfigure` makes a running container service what its current template says (environment values, the
+secrets it declares, ports, links' values, `rawLxc` and `noNewPrivileges`) behind one owner card that shows the exact
+difference key by key, secrets by name only; then it restarts the service once and reads its config back. Templates may
+declare `rawLxc` lines (`lxc.sched.core=0`, say) that Arca keeps in `raw.lxc` beside `lxc.no_new_privs=1` through every
+reconcile; a service without them is reconciled as before. The create and reconfigure cards show `raw.lxc` whole, and
+give every line but `lxc.sched.core` and `lxc.no_new_privs=1` a plain-words row saying it may loosen the container's
+isolation.
+
+`images/github-runner/` builds GitHub's `ubuntu-latest` runner image as an Incus virtual-machine image from GitHub's
+own scripts (actions/runner-images, pinned to one release per Ubuntu line, 24.04 and 26.04), with the runner program,
+the `runner` user, GitHub's environment and a filled toolcache inside, and one just-in-time job per machine.
+`check-release.sh` follows GitHub's releases; each build publishes what differs from GitHub's image in
+`docs/runner-image/<tag>/`; `compat/` runs the same jobs on GitHub's runner and ours and compares them.
 
 `service_update` now moves a running container service made from a local image pinned by fingerprint, as it already
 moves one made from an image by digest on a registry: the call's `digest` is the new image's fingerprint, the image
 must already be in the service project's image store, the record takes the alias the installed template pins it under
 (or keeps its own), and the data volume is kept. Keep the old image in the project store until the update has
 succeeded: a rollback in a project without snapshots rebuilds the old root from it.
+
+Routes: a node's edge, a Caddy container made from the new shipped `arca-edge` template, serves `https://<name>` for
+any instance of the node, in any project, with a certificate by the Cloudflare DNS challenge. `route_add`,
+`route_remove` and `route_list` keep the routes in the edge's own record; Arca writes the edge's whole config from them,
+reloads Caddy, and opens each target in the edge's firewall rules. A private route answers only the local networks and
+the tailnet. See "Routes" in OPERATING.md.
+
+- Merge feat/vm-import: import an OpenNebula VM disk into Arca
+- Merge fix/ci-flaky-reconfigure: a reconfigured exact secret line names the secret's own file; withTemplate updates get the same fix
+- Merge feat/janitor: arca-janitor disk cleanup with git-work and mount safety
+- Merge feat/service-update-with-template: service_update withTemplate, one card and one restart
+- Merge feat/omni-version-followup: Version row for digest-less creates, stuck-resolver deadline, ghcr local tests
+- Merge feat/instance-move-plan: move an instance to a linked host
+- Merge feat/plan-renew-lapsed: plan_renew re-makes lapsed delete plans
+- Merge feat/power-metrics: node power with the shared chip counted once
+- Merge feat/omni-any-build: any Omni build by digest, version named on the card
+- Merge feat/mcp-consent-scope-pick: the owner picks the level on the consent page
+- Merge feat/mcp-device-grant: MCP device grant
+- Merge feat/metrics-raw-ring: raw metrics points stay in memory, one commit a minute
+- Merge feat/console-read-path: the machine's console token
+- Merge feat/canvas-doctor-tui: Doctor in a terminal
+- Merge feat/mcp-linked-host: MCP linked-host relay with linkedNode
+- Merge feat/runner-image: GitHub runner VM images, built and recorded
+- Merge fix/runner-l20: a runner GitHub just handed a job is kept at the bound
+- Merge feat/owner-mcp-approvals: owner approvals from the MCP session
+- Merge feat/runner-per-job: a fresh VM per GitHub job, sized by its label
+- Merge fix/route-edge-stopped-change: edge root kept across update/rollback, entrypoint carried by service_reconfigure
+- Merge feat/mcp-oauth: OAuth sign-in for the MCP endpoint, passkey consent and scope step-up
+- Merge feat/service-routes: edge routes by card, kept across edge rebuilds
+- Merge fix/ci-analysis-signin-retry: a sign-in wait past the budget stops the run, a non-numeric retry-after keeps the backoff
+- Merge fix/ci-analysis-r2-lows: stop on a dead credential, skipped days leave the window, sign-in honours retry-after
+- Merge fix/ci-analysis-real-data: CI analysis budget, App token by default, real-data fixes B1-B8
+- Merge fix/runner-pool-regtoken: registration-token mode for the GitHub runner pool
+- Merge feat/service-reconfigure: change a running service's settings by card
+- Merge fix/ci-analysis-own-pool-test: the own-pool pricing test uses each label alone
+- Merge fix/ci-analysis-lows: CI analysis review LOWs, honest fork words
+- Merge feat/runner-onboarding: one-link GitHub runner onboarding
+- Merge fix/ci-flaky-tests: flaky tests fixed without quarantine
+- Merge feat/ci-analysis: functions may reach the internet when asked, and the CI analyzer package
+- Merge feat/fleet-update-view: fleet update view in the canvas
+- Merge feat/service-update-local-image (K1): service_update moves a local-image service to another pinned local image keeping its volume
+- Merge feat/instance-move-preflight: read-only go/no-go before moving an instance to a linked host
 
 ## 0.29.0 (2026-11-13)
 

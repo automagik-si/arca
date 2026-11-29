@@ -25,6 +25,12 @@ fn cases() -> Vec<(&'static str, Value, Value, &'static str)> {
         "paramsDigest": "b".repeat(64),
         "statement": "s",
     });
+    let binding = |uuid: &str| {
+        json!({
+            "instance":{"kind":"instance","project":"arcak-svc","name":"db1","uuid":uuid},
+            "root_pool":"pool1","data_volume":null
+        })
+    };
     vec![
         (
             "approval_submit",
@@ -45,6 +51,12 @@ fn cases() -> Vec<(&'static str, Value, Value, &'static str)> {
             "confirm is false: nothing was deleted",
         ),
         (
+            "reach_disconnect",
+            json!({ "name": "node-ts", "approval": "x.y" }),
+            json!({ "removed": true, "edge": null }),
+            "confirm is false: nothing was removed and no approval was spent",
+        ),
+        (
             "service_remove",
             json!({ "name": "pg", "approval": "x.y" }),
             json!({ "removed": true }),
@@ -55,6 +67,12 @@ fn cases() -> Vec<(&'static str, Value, Value, &'static str)> {
             json!({ "name": "pg", "digest": format!("sha256:{}", "a".repeat(64)) }),
             json!({ "updated": true, "service": "pg", "digest": format!("sha256:{}", "a".repeat(64)), "snapshot": null, "message": "updated" }),
             "confirm is false: nothing was updated and no approval was spent",
+        ),
+        (
+            "service_reconfigure",
+            json!({ "name": "pg", "approval": "x.y" }),
+            json!({ "reconfigured": true, "service": "pg", "changes": {}, "restarted": true, "message": "reconfigured" }),
+            "confirm is false: nothing was reconfigured and no approval was spent",
         ),
         (
             "service_import",
@@ -68,6 +86,12 @@ fn cases() -> Vec<(&'static str, Value, Value, &'static str)> {
                 }
             }),
             "confirm is false: nothing was imported and no approval was spent",
+        ),
+        (
+            "service_rebind",
+            json!({ "name": "db1", "approval": "0123456789abcdef" }),
+            json!({ "rebound": true, "name": "db1", "from": binding("old"), "to": binding("new") }),
+            "confirm is false: nothing was rebound and no approval was spent",
         ),
         (
             "service_release",
@@ -148,6 +172,28 @@ fn cases() -> Vec<(&'static str, Value, Value, &'static str)> {
             json!({ "move": "mv-abababababab", "approval": "0123456789abcdef" }),
             json!({ "move": "mv-abababababab", "deleted": ["shop/web"], "kept": [], "snapshotsDeleted": [], "message": "finished" }),
             "confirm is false: nothing was deleted and no approval was spent",
+        ),
+        (
+            "github_disconnect",
+            json!({ "binding": "gh-0123456789abcdef" }),
+            json!({
+                "id": "gh-0123456789abcdef", "mode": "push", "account": "acme", "status": "revoked",
+                "why": "Disconnected in Arca.", "labelSets": [["linux"]], "runners": [],
+                "createdBy": "page:x", "createdAt": 1, "updatedAt": 2
+            }),
+            "confirm is false: nothing was disconnected",
+        ),
+        (
+            "github_link",
+            json!({ "step": "disconnect", "origin": "https://page.example.com", "binding": "gh-0123456789abcdef", "approval": "x.y" }),
+            json!({ "id": "gh-0123456789abcdef", "status": "revoked" }),
+            "confirm is false: nothing was disconnected and no approval was spent",
+        ),
+        (
+            "instance_import_undo",
+            json!({ "project": "people", "name": "web-1", "approval": "x.y" }),
+            json!({ "instance": "web-1", "project": "people", "removed": ["the instance web-1"], "left": [], "note": "removed" }),
+            "confirm is false: nothing was removed and no approval was spent",
         ),
     ]
 }
@@ -259,7 +305,14 @@ fn confirm_true_runs_the_call_and_the_handler_never_sees_confirm() {
         for arguments in [args.clone(), with(&args, json!(true))] {
             let reply = fx.tool_call(name, arguments);
             assert_eq!(reply["result"]["isError"], json!(false), "{name}: {reply}");
-            assert_eq!(reply["result"]["structuredContent"], result, "{name}");
+            // An untrusted verb's answer carries the untrusted marker beside the result.
+            let mut shown = reply["result"]["structuredContent"].clone();
+            if verb(name).expect("in the table").untrusted
+                && let Some(object) = shown.as_object_mut()
+            {
+                object.remove("untrusted");
+            }
+            assert_eq!(shown, result, "{name}");
             assert_eq!(
                 fx.take_calls(),
                 vec![(name.to_string(), args.clone())],

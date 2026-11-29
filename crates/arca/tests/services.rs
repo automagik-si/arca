@@ -80,7 +80,7 @@ impl Provider for PausedProvider {
         op: &EffectOp,
         planned: &Planned,
     ) -> Result<(ObjectRef, Inverse), EffectRefusal> {
-        // An instance create whose answer never came: the provider cannot tell whether it landed.
+        // An instance create whose answer and read-back are unavailable: its outcome stays unknown.
         if *self.unknown_create.lock().expect("unknown switch")
             && matches!(
                 op,
@@ -100,6 +100,11 @@ impl Provider for PausedProvider {
         target: &ObjectRef,
         pre_image: Option<&std::collections::BTreeMap<String, Option<String>>>,
     ) -> Result<ReadBack, EffectRefusal> {
+        if target.kind == IncusKind::Instance
+            && *self.unknown_create.lock().expect("unknown switch")
+        {
+            return Err(EffectRefusal::Unresolved);
+        }
         self.inner.read_back(entry, target, pre_image)
     }
     fn read_back_acl(
@@ -109,6 +114,29 @@ impl Provider for PausedProvider {
         patch: &AclPatch,
     ) -> Result<ReadBack, EffectRefusal> {
         self.inner.read_back_acl(entry, target, patch)
+    }
+    fn read_back_now(
+        &self,
+        entry: &EntryId,
+        target: &ObjectRef,
+        pre: Option<&std::collections::BTreeMap<String, Option<String>>>,
+        budget: std::time::Duration,
+    ) -> Result<ReadBack, EffectRefusal> {
+        if target.kind == IncusKind::Instance
+            && *self.unknown_create.lock().expect("unknown switch")
+        {
+            return Err(EffectRefusal::Unresolved);
+        }
+        self.inner.read_back_now(entry, target, pre, budget)
+    }
+    fn read_back_acl_now(
+        &self,
+        entry: &EntryId,
+        target: &ObjectRef,
+        patch: &AclPatch,
+        budget: std::time::Duration,
+    ) -> Result<ReadBack, EffectRefusal> {
+        self.inner.read_back_acl_now(entry, target, patch, budget)
     }
     fn retire(
         &mut self,
@@ -134,7 +162,7 @@ impl Provider for PausedProvider {
 
 struct Rig {
     dir: PathBuf,
-    fake: FakeIncus,
+    fake: Arc<FakeIncus>,
     kernel: Arc<Mutex<Kernel>>,
     handlers: HashMap<&'static str, Arc<dyn ToolHandler>>,
     fail_observe: Arc<Mutex<Option<String>>>,
@@ -211,7 +239,7 @@ impl Rig {
         ));
         fs::create_dir(&dir).expect("scratch");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("0700");
-        let fake = FakeIncus::start(&dir, state).expect("fake");
+        let fake = Arc::new(FakeIncus::start(&dir, state).expect("fake"));
         fake.add_profile(
             "default",
             json!({"name":"default","config":{},"devices":{"root":{"type":"disk","pool":"pool1","path":"/"}}}),
@@ -308,6 +336,7 @@ impl Rig {
                 token_id: "doctor".into(),
                 scope: Scope::Doctor,
                 tools: None,
+                limits: Default::default(),
             },
         )
     }
@@ -428,6 +457,463 @@ fn nats_template() -> Value {
     })
 }
 
+fn copied_service_binding_fixture() -> Rig {
+    let mut state = empty_state();
+    state.pools = vec![("pool1".into(), json!({})), ("pool2".into(), json!({}))];
+    let rig = Rig::with(state, vec![PROJECT.into()], Some("192.0.2.0/24"));
+    let mut template = nats_template();
+    template["data"] = json!({"path":"/data"});
+    template["secrets"] = json!(["TOKEN"]);
+    template["generate"] = json!({"TOKEN":"test_"});
+    template["env"] = json!({"TOKEN":"{{secret:TOKEN}}"});
+    rig.template("nats", template);
+    rig.call("service_create", json!({"name":"sample","template":"nats"}))
+        .expect("create the service with its data volume");
+    let instance_path = format!("/1.0/instances/sample?project={PROJECT}");
+    let volume_path = |pool: &str| {
+        format!("/1.0/storage-pools/{pool}/volumes/custom/sample-data?project={PROJECT}")
+    };
+    let original = rig.get(&instance_path).expect("the original instance");
+    let old_uuid = original["config"]["volatile.uuid"].as_str().unwrap();
+    let old_volume = rig.get(&volume_path("pool1")).expect("the original volume");
+    let entry = EntryId("service-sample".into());
+    assert_eq!(
+        rig.kernel
+            .lock()
+            .unwrap()
+            .service_uuid(&entry, "sample")
+            .as_deref(),
+        Some(old_uuid)
+    );
+    // The verb works before the operator replaces the instance.
+    rig.call(
+        "service_secret_set",
+        json!({"name":"sample","key":"TOKEN","value":"before-copy"}),
+    )
+    .expect("the original UUID is accepted");
+
+    let original = rig.get(&instance_path).unwrap();
+    // Model a name swap using the existing fake's fixture methods: the old
+    // instance survives under a backup name with its UUID and old data disk.
+    rig.fake.set_instance_status(PROJECT, "sample", "Stopped");
+    rig.edit("DELETE", &instance_path, json!({}));
+    let mut backup = original.clone();
+    backup["name"] = json!("sample-backup");
+    backup["project"] = json!(PROJECT);
+    backup["status"] = json!("Stopped");
+    rig.fake.add_instance(backup);
+    rig.fake
+        .set_instance_config(PROJECT, "sample-backup", "volatile.uuid", old_uuid);
+
+    // A copy keeps the ownership marks, but Incus gives it a different UUID.
+    // Both its root and its attached data volume are now on the second pool.
+    rig.fake
+        .add_volume(PROJECT, "pool2", "sample-data", old_volume.clone());
+    let mut copied = original.clone();
+    copied["project"] = json!(PROJECT);
+    for devices in ["devices", "expanded_devices"] {
+        copied[devices]["root"]["pool"] = json!("pool2");
+        copied[devices]["data"]["pool"] = json!("pool2");
+    }
+    rig.fake.add_instance(copied);
+    let copied = rig
+        .get(&instance_path)
+        .expect("the copy under the service name");
+    assert_ne!(copied["config"]["volatile.uuid"], json!(old_uuid));
+    assert_eq!(copied["config"][KERNEL_ENTRY_KEY], "service-sample");
+    assert_eq!(copied["devices"]["root"]["pool"], "pool2");
+    assert_eq!(copied["devices"]["data"]["pool"], "pool2");
+    assert_eq!(copied["devices"]["data"]["source"], "sample-data");
+    let backup_path = format!("/1.0/instances/sample-backup?project={PROJECT}");
+    assert_eq!(
+        rig.get(&backup_path).unwrap()["config"]["volatile.uuid"],
+        json!(old_uuid)
+    );
+    for (pool, user) in [("pool1", &backup_path), ("pool2", &instance_path)] {
+        let volume = rig
+            .get(&volume_path(pool))
+            .expect("both volumes still exist");
+        assert_eq!(volume["config"], old_volume["config"]);
+        assert_eq!(volume["used_by"], json!([user]));
+    }
+    assert_eq!(rig.service_config("sample").pool, "pool1");
+    let (records, _) =
+        arca_kernel::journal::read_journal(&rig.dir.join(arca::kernel::JOURNAL_FILE))
+            .expect("the effect journal");
+    let volumes: Vec<_> = records
+        .iter()
+        .filter_map(|record| match &record.inverse {
+            Some(Inverse::IncusDelete { object }) if object.kind == IncusKind::Volume => {
+                Some(object)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!volumes.is_empty());
+    assert!(
+        volumes.iter().all(|object| object.project == PROJECT
+            && object.parent.as_deref() == Some("pool1")
+            && object.name == "sample-data"
+            && object.uuid.is_none()),
+        "the journal still addresses only the old volume"
+    );
+    assert_eq!(
+        rig.kernel
+            .lock()
+            .unwrap()
+            .service_uuid(&entry, "sample")
+            .as_deref(),
+        Some(old_uuid),
+        "the journal still names the old instance"
+    );
+    let journal = journal_len(&rig);
+    let writes = rig.fake.writes().len();
+    let blocked = rig.call(
+        "service_secret_set",
+        json!({"name":"sample","key":"TOKEN","value":"after-copy"}),
+    );
+    assert!(
+        matches!(&blocked, Err(CallError::Refused { message, .. }) if message == "service ownership or UUID changed"),
+        "the copy reproduces the UUID refusal: {blocked:?}"
+    );
+    assert_eq!(
+        journal_len(&rig),
+        journal,
+        "the refusal changes no journal record"
+    );
+    assert_eq!(
+        rig.fake.writes().len(),
+        writes,
+        "the refusal changes no Incus object"
+    );
+
+    rig
+}
+
+#[test]
+fn service_rebind_is_available_after_a_copy_changes_uuid_and_data_pool() {
+    assert!(
+        copied_service_binding_fixture()
+            .handlers
+            .contains_key("service_rebind")
+    );
+}
+
+#[test]
+fn template_io_limit_units_are_checked_before_create() {
+    let rig = Rig::new();
+    for (key, values) in [
+        (
+            "diskRead",
+            vec![
+                "100MB",
+                "1MiB",
+                "1000iops",
+                "100000",
+                "10MB, 1000iops",
+                "001kB",
+                "9223372036854775807B",
+            ],
+        ),
+        (
+            "diskWrite",
+            vec![
+                "1B", "1kB", "1GB", "1TB", "1PB", "1EB", "1KiB", "1GiB", "1TiB", "1PiB", "1EiB",
+            ],
+        ),
+        (
+            "ingress",
+            vec![
+                "200Mbit", "1kbit", "1bit", "100000", "1Kibit", "1Mibit", "1Gibit", "1Tibit",
+                "1Pibit", "1Eibit",
+            ],
+        ),
+        (
+            "egress",
+            vec!["100Mbit", "1Gbit", "1Tbit", "1Pbit", "1Ebit"],
+        ),
+    ] {
+        for value in values {
+            let mut template = nats_template();
+            template["limits"] = json!({key: value});
+            rig.template("nats", template);
+            service::load_template(&rig.dir.join("templates"), "nats")
+                .unwrap_or_else(|error| panic!("{key}={value}: {error:?}"));
+        }
+    }
+    for (key, values) in [
+        (
+            "diskRead",
+            vec![
+                "200Mbit",
+                "1MB/s",
+                "1mb",
+                "1KB",
+                "1.5MB",
+                "-1MB",
+                "0MB",
+                "9223372036854775808",
+                "10EiB",
+                "1MB,2MB",
+                "1iops,2iops",
+            ],
+        ),
+        (
+            "diskWrite",
+            vec![
+                "",
+                "iops",
+                "1IOPS",
+                "-1iops",
+                "0iops",
+                "9223372036854775808iops",
+            ],
+        ),
+        (
+            "ingress",
+            vec![
+                "100MB", "100mbit", "1Mbit/s", "1.5Mbit", "0Mbit", "-1Mbit", "10Eibit",
+            ],
+        ),
+        (
+            "egress",
+            vec![
+                "",
+                "Mbit",
+                "1000iops",
+                " 100Mbit",
+                "100Mbit\n",
+                "9223372036854775808bit",
+            ],
+        ),
+    ] {
+        for value in values {
+            let mut template = nats_template();
+            template["limits"] = json!({key: value});
+            rig.template("nats", template);
+            let before = rig.fake.writes().len();
+            let result = rig.call("service_create", json!({"name":"nats","template":"nats"}));
+            let Err(CallError::Refused { message, .. }) = result else {
+                panic!("{key}={value:?} must fail create");
+            };
+            assert!(message.contains(key), "{message}");
+            assert_eq!(
+                rig.fake.writes().len(),
+                before,
+                "invalid limit writes nothing"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_io_limited_create_does_not_claim_data_left_by_an_earlier_attempt() {
+    let rig = Rig::with(
+        FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![],
+            networks: vec![],
+            pools: vec![("pool1".into(), json!({}))],
+        },
+        vec![PROJECT.into()],
+        Some("192.0.2.0/24"),
+    );
+    let mut template = nats_template();
+    template["data"] = json!({"path":"/data"});
+    rig.template("nats", template.clone());
+    rig.fake.set_reject_config_on_post("/1.0/instances");
+    assert!(
+        rig.call("service_create", json!({"name":"nats","template":"nats"}))
+            .is_err()
+    );
+    let path = format!("/1.0/storage-pools/pool1/volumes/custom/nats-data?project={PROJECT}");
+    let previous = rig
+        .get(&path)
+        .expect("the earlier create left data for approval");
+    let plans = rig.kernel.lock().unwrap().pending_plans();
+    template["limits"] = json!({"diskWrite":"10MB"});
+    rig.template("nats", template);
+    let before = rig.fake.writes().len();
+    let Err(CallError::Refused { message, .. }) =
+        rig.call("service_create", json!({"name":"nats","template":"nats"}))
+    else {
+        panic!("the prior data must be dealt with before a fresh capped create");
+    };
+    assert!(message.contains("previous objects"), "{message}");
+    assert_eq!(rig.fake.writes().len(), before);
+    assert_eq!(rig.get(&path), Some(previous));
+    assert_eq!(rig.kernel.lock().unwrap().pending_plans(), plans);
+}
+
+#[test]
+fn an_io_limited_create_reports_incomplete_cleanup_when_rollback_delete_is_refused() {
+    let rig = Rig::new();
+    let mut template = nats_template();
+    template["limits"] = json!({"egress":"20Mbit"});
+    template["runTmpfs"] = json!(false);
+    template["secrets"] = json!(["TOKEN"]);
+    template["generate"] = json!({"TOKEN":"test_"});
+    template["env"] = json!({"TOKEN":"{{secret:TOKEN}}"});
+    rig.template("nats", template);
+    let secrets = rig.dir.join("secrets/service-nats");
+    fs::create_dir_all(&secrets).unwrap();
+    fs::write(secrets.join("owner-seeded"), "keep this").unwrap();
+    rig.fake.reject_device_limits_on_start();
+    rig.fake.set_reject_delete("nats");
+
+    let Err(CallError::Refused { message, .. }) =
+        rig.call("service_create", json!({"name":"nats","template":"nats"}))
+    else {
+        panic!("the failed start and refused rollback must fail create");
+    };
+    assert!(
+        message.contains("device I/O limits are not supported by this driver"),
+        "{message}"
+    );
+    assert!(message.contains("cleanup did not complete"), "{message}");
+    assert!(
+        message.contains("service_list") && message.contains("plan_list"),
+        "{message}"
+    );
+    assert!(!message.contains("nothing was left behind"), "{message}");
+    let instance = rig
+        .get(&format!("/1.0/instances/nats?project={PROJECT}"))
+        .expect("the refused DELETE leaves the instance");
+    assert_eq!(instance["status"], "Stopped");
+    assert!(
+        secrets.join("token").exists(),
+        "incomplete rollback preserves generated secrets"
+    );
+    assert_eq!(
+        fs::read_to_string(secrets.join("owner-seeded")).unwrap(),
+        "keep this"
+    );
+    let plans = rig.kernel.lock().unwrap().pending_plans();
+    assert!(plans.iter().any(|plan| {
+        plan.entry.0 == "service-nats"
+            && plan
+                .objects
+                .iter()
+                .any(|object| object.kind == IncusKind::Instance && object.name == "nats")
+    }));
+    let writes = rig.fake.writes();
+    assert!(writes.iter().any(|write| write.method == "DELETE"
+        && write.path.starts_with("/1.0/instances/nats?")
+        && write.status == 400));
+    assert_eq!(
+        writes
+            .iter()
+            .filter(|write| write.method == "POST" && write.path.starts_with("/1.0/instances?"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn unsupported_io_limits_fail_create_without_retrying_uncapped() {
+    for (key, cap, run_tmpfs) in [("diskRead", "100MB", false), ("egress", "100Mbit", true)] {
+        let rig = Rig::with(
+            FakeState {
+                server: json!({}),
+                projects: vec![],
+                instances: vec![],
+                networks: vec![],
+                pools: vec![("pool1".into(), json!({}))],
+            },
+            vec![PROJECT.into()],
+            Some("192.0.2.0/24"),
+        );
+        let mut template = nats_template();
+        template["limits"] = json!({key: cap});
+        template["runTmpfs"] = json!(run_tmpfs);
+        template["data"] = json!({"path":"/data"});
+        template["secrets"] = json!(["TOKEN"]);
+        template["generate"] = json!({"TOKEN":"test_"});
+        template["env"] = json!({"TOKEN":"{{secret:TOKEN}}"});
+        let secrets = rig.dir.join("secrets/service-nats");
+        fs::create_dir_all(&secrets).unwrap();
+        fs::write(secrets.join("owner-seeded"), "keep this").unwrap();
+        rig.template("nats", template);
+        rig.fake.reject_device_limits_on_start();
+        let failed = rig.call("service_create", json!({"name":"nats","template":"nats"}));
+        let Err(CallError::Refused { message, .. }) = failed else {
+            panic!("unsupported {key} must fail create");
+        };
+        assert!(
+            message.contains("device I/O limits are not supported by this driver"),
+            "{message}"
+        );
+        assert!(
+            rig.get(&format!("/1.0/instances/nats?project={PROJECT}"))
+                .is_none()
+        );
+        assert!(
+            !rig.entries()
+                .iter()
+                .any(|entry| entry.id.0 == "service-nats")
+        );
+        assert!(
+            rig.get(&format!(
+                "/1.0/network-acls/{PROJECT}-svc-nats?project=default"
+            ))
+            .is_none()
+        );
+        assert!(
+            rig.get(&format!(
+                "/1.0/storage-pools/pool1/volumes/custom/nats-data?project={PROJECT}"
+            ))
+            .is_none()
+        );
+        assert!(!secrets.join("token").exists());
+        assert_eq!(
+            fs::read_to_string(secrets.join("owner-seeded")).unwrap(),
+            "keep this"
+        );
+        assert!(rig.kernel.lock().unwrap().pending_plans().is_empty());
+        let attempts: Vec<_> = rig
+            .fake
+            .writes()
+            .into_iter()
+            .filter(|write| write.method == "POST" && write.path.starts_with("/1.0/instances?"))
+            .collect();
+        assert_eq!(
+            attempts.len(),
+            1,
+            "no fallback create without the requested cap"
+        );
+        assert_eq!(attempts[0].status, 202);
+    }
+}
+
+#[test]
+fn template_io_limits_reach_the_container_devices_and_status_settings() {
+    let rig = Rig::new();
+    let limits = json!({
+        "diskRead": "100MB", "diskWrite": "1000iops",
+        "ingress": "200Mbit", "egress": "100Mbit"
+    });
+    let mut template = nats_template();
+    template["limits"] = limits.clone();
+    rig.template("nats", template);
+    rig.call("service_create", json!({"name":"nats","template":"nats"}))
+        .expect("create with I/O limits alone");
+    let instance = rig
+        .get(&format!("/1.0/instances/nats?project={PROJECT}"))
+        .expect("instance");
+    assert_eq!(instance["devices"]["root"]["limits.read"], "100MB");
+    assert_eq!(instance["devices"]["root"]["limits.write"], "1000iops");
+    assert_eq!(instance["devices"]["eth0"]["limits.ingress"], "200Mbit");
+    assert_eq!(instance["devices"]["eth0"]["limits.egress"], "100Mbit");
+    rig.template("nats", nats_template());
+    let status = rig
+        .call("service_status", json!({"name":"nats"}))
+        .expect("status");
+    assert_eq!(status["settings"]["limits"], limits);
+    let verb = arca_api::verb("service_status").expect("verb");
+    arca_api::conforms(&(verb.result)(), &status).expect("status matches its schema");
+}
+
 #[test]
 fn service_create_list_status_round_trip() {
     let rig = Rig::new();
@@ -443,14 +929,49 @@ fn service_create_list_status_round_trip() {
     assert_eq!(created["links"], json!([]));
     assert_eq!(created["published"], Value::Null);
     assert_eq!(created["lanPort"], Value::Null);
-    let listed = rig.call("service_list", json!({})).expect("list");
-    assert_eq!(listed["services"], json!([created]));
-    let status = rig
+    assert_eq!(created["run"], "memory");
+    let mut listed = rig.call("service_list", json!({})).expect("list");
+    assert_eq!(listed["services"][0]["limits"], Value::Null);
+    assert_eq!(listed["services"][0]["data"], json!({"volume": null}));
+    for key in [
+        "id",
+        "uuid",
+        "createdAt",
+        "startedAt",
+        "limits",
+        "data",
+        "labels",
+    ] {
+        assert!(
+            listed["services"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(key)
+                .is_some()
+        );
+    }
+    let mut row = created.clone();
+    row.as_object_mut()
+        .expect("the create's answer")
+        .remove("run");
+    assert_eq!(listed["services"], json!([row]));
+    let mut status = rig
         .call("service_status", json!({"name":"nats"}))
         .expect("status");
+    for key in [
+        "id",
+        "uuid",
+        "createdAt",
+        "startedAt",
+        "limits",
+        "data",
+        "labels",
+    ] {
+        assert!(status.as_object_mut().unwrap().remove(key).is_some());
+    }
     // The status is the create's view, with the version the service runs beside the one its template names: the
     // same here, so the listing above carries no such key.
-    let mut expected = created.clone();
+    let mut expected = row.clone();
     let pin = format!("docker.io/library/nats@{DIGEST}");
     expected["update"] = json!({ "pin": pin, "templatePin": pin, "state": "same" });
     assert_eq!(status, expected);
@@ -459,6 +980,15 @@ fn service_create_list_status_round_trip() {
         .expect("instance");
     assert_eq!(instance["config"]["user.arca.template"], "nats");
     assert_eq!(instance["config"]["user.arca.address"], "192.0.2.10");
+    for (device, key) in [
+        ("root", "limits.read"),
+        ("root", "limits.write"),
+        ("eth0", "limits.ingress"),
+        ("eth0", "limits.egress"),
+    ] {
+        assert!(instance["devices"][device].get(key).is_none());
+    }
+    assert!(status.get("settings").is_none());
     let acl = rig
         .get(&format!(
             "/1.0/network-acls/{PROJECT}-svc-nats?project=default"
@@ -650,6 +1180,7 @@ fn node_status_answers_while_the_kernel_is_locked_and_after_it_is_poisoned() {
     let kernel = rig.kernel.lock().expect("kernel");
     let seq = kernel.applied_seq().expect("applied sequence");
     let status = Arc::new(StatusHandler {
+        update: None,
         node: "node1".into(),
         mode: "kernel",
         applied_seq: kernel.applied_seq_reader(),
@@ -668,6 +1199,7 @@ fn node_status_answers_while_the_kernel_is_locked_and_after_it_is_poisoned() {
         token_id: "doctor".into(),
         scope: Scope::Doctor,
         tools: None,
+        limits: Default::default(),
     };
     let (send, receive) = std::sync::mpsc::channel();
     let reader = Arc::clone(&status);
@@ -698,6 +1230,7 @@ fn node_status_answers_while_the_kernel_is_locked_and_after_it_is_poisoned() {
                 token_id: "doctor".into(),
                 scope: Scope::Doctor,
                 tools: None,
+                limits: Default::default(),
             },
         )
         .expect("status survives a poisoned kernel lock");
@@ -726,25 +1259,33 @@ fn source_template(kind: &str, image: &str, digest: Option<&str>) -> service::Te
         env: std::collections::BTreeMap::new(),
         provides: None,
         secrets: vec![],
+        optional_secrets: vec![],
         publishable: false,
         dash_port: None,
         description: None,
         entrypoint: None,
         generate: std::collections::BTreeMap::new(),
         droidd_port: None,
+        health: None,
         limits: None,
         autostart: false,
         data: None,
         lan: None,
         private_port: None,
         root_size: None,
+        port_isolation: false,
         first_boot: None,
         settings: None,
         create_settings: Vec::new(),
         setting_rules: Vec::new(),
         kernel_access: None,
         no_new_privileges: false,
+        raw_lxc: Vec::new(),
+        run_tmpfs: true,
+        edge: false,
+        connector: None,
         update: None,
+        app_update: None,
     }
 }
 
@@ -953,7 +1494,7 @@ fn service_create_puts_each_service_in_the_project_with_desired_service_nic_its_
         .expect("create");
     assert_eq!(
         created,
-        json!({"name":"nats","template":"nats","state":"running","ipv4":"192.0.2.10","ports":[4222],"links":[],"published":null,"lanPort":null})
+        json!({"name":"nats","template":"nats","state":"running","ipv4":"192.0.2.10","ports":[4222],"links":[],"published":null,"lanPort":null,"run":"memory"})
     );
     let instance = rig
         .get(&format!("/1.0/instances/nats?project={PROJECT}"))
@@ -1085,6 +1626,7 @@ fn the_tools_operator_scope_read_only_reads_a_viewer_reads_and_changes_nothing()
         token_id: "viewer".into(),
         scope: Scope::Viewer,
         tools: None,
+        limits: Default::default(),
     };
     assert!(matches!(
         rig.handlers["service_create"].call(json!({"name":"nats","template":"nats"}), &viewer),
@@ -1272,6 +1814,7 @@ fn doctor() -> Caller {
         token_id: "doctor".into(),
         scope: Scope::Doctor,
         tools: None,
+        limits: Default::default(),
     }
 }
 
@@ -2088,7 +2631,21 @@ fn adoption_reads_the_exact_user_arca_keys_and_leaves_them_as_they_are() {
         vec![PROJECT.to_string(), "arca".into()],
         Some("192.0.2.0/24"),
     );
+    let requests_before = rig.fake.requests().len();
     let listed = rig.call("service_list", json!({})).expect("list");
+    let adoption_requests = rig.fake.requests()[requests_before..].to_vec();
+    assert_eq!(
+        adoption_requests
+            .iter()
+            .map(|request| (request.method.as_str(), request.path.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("GET", "/1.0/instances?all-projects=true&recursion=1"),
+            ("GET", "/1.0/instances/svc1?project=arca"),
+        ],
+        "adoption adds only one locked instance read"
+    );
+    let adopted_bytes = serde_json::to_vec(&rig.entries()).unwrap();
     let rows = listed["services"].as_array().expect("rows");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["name"], "svc1");
@@ -2112,9 +2669,19 @@ fn adoption_reads_the_exact_user_arca_keys_and_leaves_them_as_they_are() {
         live["config"]["environment.POSTGRES_PASSWORD"],
         "redacted-value"
     );
+    let requests_before = rig.fake.requests().len();
     assert_eq!(
         rig.call("service_status", json!({"name":"svc1"})).unwrap()["state"],
         "running"
+    );
+    assert_eq!(serde_json::to_vec(&rig.entries()).unwrap(), adopted_bytes);
+    assert_eq!(
+        rig.fake.requests()[requests_before..]
+            .iter()
+            .map(|request| request.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/1.0/instances?all-projects=true&recursion=1"],
+        "no candidate means no extra read"
     );
     assert!(matches!(
         rig.call("service_create", json!({"name":"svc1","template":"nats"})),
@@ -2288,7 +2855,7 @@ fn refuses_to_read_or_remove_an_unmarked_instance_before_sending_a_log_or_delete
 }
 
 #[test]
-fn the_thirteen_templates_and_nothing_else_load_and_are_pinned() {
+fn the_sixteen_templates_and_nothing_else_load_and_are_pinned() {
     use std::path::Path;
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
     let mut names: Vec<String> = std::fs::read_dir(&dir)
@@ -2301,11 +2868,13 @@ fn the_thirteen_templates_and_nothing_else_load_and_are_pinned() {
     assert_eq!(
         names,
         vec![
+            "arca-edge",
             "automagik",
             "automagik-server",
             "automagik-workspace",
             "cloudflare-tunnel",
             "github-runner-pool",
+            "gitlab",
             "gitlab-runner-pool",
             "gitlab-runner-pool-large",
             "nats",
@@ -2313,6 +2882,7 @@ fn the_thirteen_templates_and_nothing_else_load_and_are_pinned() {
             "nats-replica",
             "omni-api",
             "postgres-autopg",
+            "tailscale",
             "workspace-vm"
         ]
     );
@@ -2869,6 +3439,332 @@ fn an_instance_only_delete_rejection_is_a_partial_refusal_and_keeps_secrets() {
     ));
 }
 
+// The proxy snapshots the real fake's listing while removal is paused, then delivers it only
+// after removal finishes. Later reads go to the fake normally; no scheduling delay proves the race.
+#[test]
+fn a_service_call_with_a_listing_taken_during_removal_does_not_readopt_it() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let key = common::SkKey::from_seed(9);
+    let (entered, at_retirement) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let rig = Rig::with_key_and_pause(
+        empty_state(),
+        vec![PROJECT.into()],
+        Some("192.0.2.0/24"),
+        Some(&key),
+        Some(RemovalPause {
+            entered,
+            release: released,
+        }),
+    );
+    rig.template("pg", stopped_service_template());
+    rig.call("service_create", json!({"name":"pg","template":"pg"}))
+        .unwrap();
+    let proxy_path = rig.dir.join("listing.sock");
+    let listener = UnixListener::bind(&proxy_path).unwrap();
+    let real = UnixIncus::new(rig.fake.socket().into());
+    let (listed, snapshot_ready) = mpsc::channel();
+    let (deliver, removal_done) = mpsc::channel();
+    let proxy = std::thread::spawn(move || {
+        let mut first = true;
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let path = line.split_whitespace().nth(1).unwrap().to_string();
+            if path == "/quit" {
+                break;
+            }
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let result = real.get(&path);
+            if first {
+                assert_eq!(path, "/1.0/instances?all-projects=true&recursion=1");
+                assert!(
+                    result
+                        .as_ref()
+                        .unwrap()
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["name"] == "pg")
+                );
+                listed.send(()).unwrap();
+                removal_done.recv_timeout(Duration::from_secs(5)).unwrap();
+                first = false;
+            }
+            let (status, body) = match result {
+                Ok(rows) => (
+                    200,
+                    json!({"type":"sync","status":"Success","status_code":200,"metadata":rows}),
+                ),
+                Err(arca_incus::IncusError::Status { code: 404, .. }) => (
+                    404,
+                    json!({"type":"error","error_code":404,"error":"not found"}),
+                ),
+                Err(error) => panic!("proxy read: {error}"),
+            };
+            let body = body.to_string();
+            write!(stream, "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let mut cfg = (*rig.cfg).clone();
+    cfg.incus.socket = proxy_path.clone();
+    let list_handler = service_handlers(Arc::clone(&rig.kernel), Arc::new(|| NOW), Arc::new(cfg))
+        .into_iter()
+        .find(|(name, _)| *name == "service_list")
+        .unwrap()
+        .1;
+    let handler = Arc::clone(&rig.handlers["service_remove"]);
+    let approval = owner_approval(&key, "pg");
+    let remove = std::thread::spawn(move || {
+        handler.call(
+            json!({"name":"pg","approval":approval}),
+            &Caller {
+                token_id: "doctor".into(),
+                scope: Scope::Doctor,
+                tools: None,
+                limits: Default::default(),
+            },
+        )
+    });
+    at_retirement.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(rig.kernel.try_lock().is_err());
+    let listing = std::thread::spawn(move || {
+        list_handler.call(
+            json!({}),
+            &Caller {
+                token_id: "doctor".into(),
+                scope: Scope::Doctor,
+                tools: None,
+                limits: Default::default(),
+            },
+        )
+    });
+    snapshot_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(remove.join().unwrap().unwrap(), json!({"removed":true}));
+    deliver.send(()).unwrap();
+    let result = listing.join().unwrap();
+    let mut quit = UnixStream::connect(proxy_path).unwrap();
+    write!(quit, "GET /quit HTTP/1.1\r\n\r\n").unwrap();
+    proxy.join().unwrap();
+    result.expect("overlapping service call");
+    assert!(
+        !rig.entries().iter().any(|entry| entry.id.0 == "service-pg"),
+        "a stale listing must not resurrect a removed record"
+    );
+}
+
+#[test]
+fn failed_adoption_reads_do_not_refuse_other_calls_and_are_retried_later() {
+    for status in [403, 503] {
+        let rig = Rig::with(
+            FakeState {
+                instances: vec![adopted_instance(
+                    "svc1",
+                    "arca",
+                    "postgres-autopg",
+                    "192.0.2.10",
+                    "5432",
+                    "uuid-svc1",
+                )],
+                ..empty_state()
+            },
+            vec![PROJECT.into(), "arca".into()],
+            Some("192.0.2.0/24"),
+        );
+        rig.template("nats", nats_template());
+        let path = "/1.0/instances/svc1?project=arca";
+        rig.fake.fail_reads(path, 2, status);
+        rig.call("service_list", json!({}))
+            .expect("a failed candidate read must not refuse the list");
+        assert!(
+            !rig.entries()
+                .iter()
+                .any(|entry| entry.id.0 == "service-svc1")
+        );
+        rig.call("service_create", json!({"name":"nats","template":"nats"}))
+            .expect("a failed candidate read must not refuse another service's create");
+        assert!(
+            rig.entries()
+                .iter()
+                .any(|entry| entry.id.0 == "service-nats")
+        );
+        assert!(
+            !rig.entries()
+                .iter()
+                .any(|entry| entry.id.0 == "service-svc1")
+        );
+        assert_eq!(
+            rig.fake
+                .requests()
+                .iter()
+                .filter(|request| request.path == path && request.status == status)
+                .count(),
+            2
+        );
+        rig.call("service_list", json!({}))
+            .expect("a later call retries adoption");
+        assert!(
+            rig.entries()
+                .iter()
+                .any(|entry| entry.id.0 == "service-svc1" && entry.config["adopted"] == true)
+        );
+    }
+}
+
+#[test]
+fn non_object_adoption_reads_do_not_poison_the_kernel_or_refuse_other_calls() {
+    for metadata in [
+        json!([]),
+        json!("not an instance"),
+        json!(42),
+        json!(true),
+        Value::Null,
+    ] {
+        let rig = Rig::with(
+            FakeState {
+                instances: vec![adopted_instance(
+                    "svc1",
+                    "arca",
+                    "postgres-autopg",
+                    "192.0.2.10",
+                    "5432",
+                    "uuid-svc1",
+                )],
+                ..empty_state()
+            },
+            vec![PROJECT.into(), "arca".into()],
+            Some("192.0.2.0/24"),
+        );
+        rig.template("nats", nats_template());
+        let path = "/1.0/instances/svc1?project=arca";
+        rig.fake.answer_reads(path, 2, metadata);
+        rig.call("service_list", json!({}))
+            .expect("a wrong-typed candidate must not poison the kernel");
+        assert!(
+            !rig.entries()
+                .iter()
+                .any(|entry| entry.id.0 == "service-svc1")
+        );
+        rig.call("service_create", json!({"name":"nats","template":"nats"}))
+            .expect("another service still creates under the same kernel");
+        assert!(
+            rig.entries()
+                .iter()
+                .any(|entry| entry.id.0 == "service-nats")
+        );
+        assert!(
+            !rig.entries()
+                .iter()
+                .any(|entry| entry.id.0 == "service-svc1")
+        );
+        assert_eq!(
+            rig.fake
+                .requests()
+                .iter()
+                .filter(|request| request.path == path)
+                .count(),
+            2
+        );
+        rig.call("service_list", json!({}))
+            .expect("a healthy later read adopts the candidate");
+        assert!(
+            rig.entries()
+                .iter()
+                .any(|entry| entry.id.0 == "service-svc1" && entry.config["adopted"] == true)
+        );
+    }
+}
+
+#[test]
+fn a_missing_adoption_is_preserved_despite_old_retirement_history() {
+    let key = common::SkKey::from_seed(9);
+    let rig = Rig::with_key(
+        empty_state(),
+        vec![PROJECT.into()],
+        Some("192.0.2.0/24"),
+        Some(&key),
+    );
+    rig.template("pg", stopped_service_template());
+    rig.call("service_create", json!({"name":"pg","template":"pg"}))
+        .unwrap();
+    let mut phantom = rig
+        .entries()
+        .into_iter()
+        .find(|entry| entry.id.0 == "service-pg")
+        .unwrap();
+    rig.call(
+        "service_remove",
+        json!({"name":"pg","approval":owner_approval(&key, "pg")}),
+    )
+    .unwrap();
+    // Exactly the old adoption record: no source, secrets or environment, and no host writes.
+    phantom.config["adopted"] = json!(true);
+    phantom.config["source"] = json!({});
+    phantom.config["secretRefs"] = json!({});
+    phantom.config["environment"] = json!({});
+    phantom.config["pool"] = json!("");
+    phantom.config["bridge"] = json!("");
+    phantom.config["autostart"] = json!(false);
+    phantom.config["start"] = json!(false);
+    rig.kernel
+        .lock()
+        .unwrap()
+        .propose(vec![arca::desired_store::EntryChange::Put(phantom)], NOW)
+        .unwrap();
+    let before = rig.entries();
+    let writes = rig.fake.writes();
+    rig.call("service_list", json!({})).unwrap();
+    assert_eq!(
+        rig.entries(),
+        before,
+        "an old retirement does not authorize forgetting an adopted record without approval"
+    );
+    assert_eq!(rig.fake.writes(), writes);
+}
+
+#[test]
+fn an_adopted_instance_missing_without_a_kernel_retirement_keeps_its_record() {
+    let rig = Rig::with(
+        FakeState {
+            instances: vec![adopted_instance(
+                "svc1",
+                "arca",
+                "postgres-autopg",
+                "192.0.2.10",
+                "5432",
+                "uuid-svc1",
+            )],
+            ..empty_state()
+        },
+        vec![PROJECT.into(), "arca".into()],
+        Some("192.0.2.0/24"),
+    );
+    rig.call("service_list", json!({})).unwrap();
+    let before = rig.entries();
+    rig.edit(
+        "PUT",
+        "/1.0/instances/svc1/state?project=arca",
+        json!({"action":"stop"}),
+    );
+    rig.edit("DELETE", "/1.0/instances/svc1?project=arca", json!({}));
+    let writes = rig.fake.writes();
+    rig.call("service_list", json!({})).unwrap();
+    assert_eq!(rig.entries(), before);
+    assert_eq!(rig.fake.writes(), writes);
+}
+
 #[test]
 fn service_remove_holds_the_kernel_lock_until_its_plan_is_run_once() {
     use std::sync::mpsc;
@@ -2904,6 +3800,7 @@ fn service_remove_holds_the_kernel_lock_until_its_plan_is_run_once() {
                 token_id: "doctor".into(),
                 scope: Scope::Doctor,
                 tools: None,
+                limits: Default::default(),
             },
         )
     });
@@ -2932,6 +3829,7 @@ fn service_remove_holds_the_kernel_lock_until_its_plan_is_run_once() {
                 token_id: "doctor".into(),
                 scope: Scope::Doctor,
                 tools: None,
+                limits: Default::default(),
             },
         );
         finished.send(result).unwrap();
@@ -3302,16 +4200,50 @@ fn service_remove_deletes_a_running_service_with_owner_approval() {
     );
 }
 
+/// The longest one of the tests that wait on a fake may take. A fake that never answers must fail the test, not hold the build.
+const TEST_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs `test` on a thread of its own and fails when it has not ended within [`TEST_BOUND`].
+fn bounded(test: impl FnOnce() + Send + 'static) {
+    let (done, ended) = std::sync::mpsc::channel();
+    let runner = std::thread::spawn(move || {
+        test();
+        let _ = done.send(());
+    });
+    match ended.recv_timeout(TEST_BOUND) {
+        Ok(()) => runner.join().expect("the test"),
+        // The test panicked: its own message is the failure.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if let Err(panic) = runner.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the test did not end within {TEST_BOUND:?}")
+        }
+    }
+}
+
+#[path = "services/app_formula.rs"]
+mod app_formula;
+#[path = "services/app_formula_components.rs"]
+mod app_formula_components;
 #[path = "services/approval_requests.rs"]
 mod approval_requests;
+#[path = "services/create_digest.rs"]
+mod create_digest;
 #[path = "services/destinations.rs"]
 mod destinations;
 #[path = "services/external.rs"]
 mod external;
 #[path = "services/follow.rs"]
 mod follow;
+#[path = "services/formula_exec.rs"]
+mod formula_exec;
 #[path = "services/golden.rs"]
 mod golden;
+#[path = "services/hung_mark.rs"]
+mod hung_mark;
 #[path = "services/kernel_access.rs"]
 mod kernel_access;
 #[path = "services/nats.rs"]
@@ -3322,6 +4254,16 @@ mod nats_replica;
 mod omni;
 #[path = "services/private_port.rs"]
 mod private_port;
+#[path = "services/reach.rs"]
+mod reach;
+#[path = "services/reconfigure.rs"]
+mod reconfigure;
+#[path = "services/routes.rs"]
+mod routes;
+#[path = "services/run_tmpfs.rs"]
+mod run_tmpfs;
+#[path = "services/tailscale.rs"]
+mod tailscale;
 #[path = "services/tunnel.rs"]
 mod tunnel;
 #[path = "services/update.rs"]
@@ -3426,10 +4368,15 @@ fn runtime_template_fields_are_strict_and_old_documents_keep_their_defaults() {
 const AUTOMAGIK_3_136_4: &str =
     "sha256:49e997e36dc35b79b704fac45f2f14cc07cbe7cf3c943e0a5ceebb5a4c1d5dcc";
 
-/// A new Automagik starts from Automagik's own published image, pulled by its digest: the server template and the
-/// workspace's server name the same release, and neither names an image built on the node.
+/// The digest in Automagik's v3.160.2 server-image.json, used to install a new workspace.
+const AUTOMAGIK_3_160_2: &str =
+    "sha256:1b8fd1667accfc8d3e08b9646cc0b9a97d83b4021ecea40bde1c2787694ec2d7";
+
+/// A new Automagik starts from Automagik's own published image, pulled by its digest: the server template names
+/// release 3.136.4, the workspace's install image for release 3.160.2 from the same repository, and neither names an image built
+/// on the node.
 #[test]
-fn the_server_and_the_workspace_pin_automagiks_published_release_by_one_digest() {
+fn the_server_and_the_workspace_pin_automagiks_published_releases_by_digest() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
     let server = service::load_template(&dir, "automagik-server").unwrap();
     assert_eq!(server.digest.as_deref(), Some(AUTOMAGIK_3_136_4));
@@ -3446,7 +4393,7 @@ fn the_server_and_the_workspace_pin_automagiks_published_release_by_one_digest()
     let workspace = service::load_template(&dir, "automagik-workspace").unwrap();
     assert_eq!(
         workspace.settings.as_ref().unwrap()["serverImage"],
-        format!("{}@{AUTOMAGIK_3_136_4}", server.image)
+        format!("{}@{AUTOMAGIK_3_160_2}", server.image)
     );
     assert!(
         server
@@ -3480,6 +4427,7 @@ fn a_node_with_the_automagik_server_of_before_keeps_its_service_and_a_new_one_pu
     // The template as it shipped before: another description and another digest.
     let text = fs::read_to_string(templates.join("automagik-server.json")).unwrap();
     let old_text = text
+        .replace("  \"health\": { \"port\": 3081 },\n", "")
         .replace(AUTOMAGIK_3_136_4, BEFORE)
         .replace(
             "Automagik server 3.136.4 (ghcr.io/automagik-si/automagik-server pinned by digest; Automagik's published image, the default way to run a new Automagik)",
@@ -3910,12 +4858,15 @@ fn every_shipped_entrypoint_reaches_init_as_its_own_words_on_either_liblxc() {
     assert_eq!(
         checked,
         [
+            "arca-edge",
             "automagik-server",
             "cloudflare-tunnel",
+            "gitlab",
             "nats",
             "nats-primary",
             "nats-replica",
-            "postgres-autopg"
+            "postgres-autopg",
+            "tailscale"
         ]
     );
     let script = fs::read_to_string(dir.join("postgres-autopg.sh")).expect("the script");
@@ -4468,7 +5419,8 @@ fn templates_install_puts_every_shipped_template_and_its_script_in_place_in_one_
         service::entrypoint(&loaded, &dir).expect("its entrypoint script is installed with it");
         service::first_boot(&loaded, &dir).expect("its first-boot script is installed with it");
     }
-    assert_eq!(templates, 13);
+    assert_eq!(templates, 16);
+    assert!(installed.contains(&"gitlab.sh"));
     assert!(installed.contains(&"postgres-autopg.sh"));
     // One script serves nats and nats-primary; the replica has its own.
     assert!(installed.contains(&"nats.sh"));
@@ -4477,6 +5429,7 @@ fn templates_install_puts_every_shipped_template_and_its_script_in_place_in_one_
     // One script serves both sizes of the GitLab pool.
     assert!(installed.contains(&"gitlab-runner-pool.sh"));
     assert!(installed.contains(&"automagik-workspace.sh"));
+    assert!(installed.contains(&"tailscale.sh"));
     assert_eq!(
         fs::metadata(&dir).expect("dir").permissions().mode() & 0o777,
         0o700
@@ -4721,4 +5674,402 @@ fn a_create_whose_outcome_is_not_known_does_not_claim_that_nothing_was_left_behi
         .is_some(),
         "nothing was reverted: the ACL the refusal warns about is still there"
     );
+}
+
+/// The plan verbs over the rig's kernel, with their own clock, so a test can let a plan lapse.
+fn plan_verbs_at(rig: &Rig, clock: &Arc<AtomicU64>) -> HashMap<&'static str, Arc<dyn ToolHandler>> {
+    let clock = Arc::clone(clock);
+    arca::handlers::plan_handlers(
+        Arc::clone(&rig.kernel),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+        None,
+        None,
+    )
+    .into_iter()
+    .collect()
+}
+
+fn operator_call(
+    handlers: &HashMap<&'static str, Arc<dyn ToolHandler>>,
+    verb: &str,
+    args: Value,
+) -> Result<Value, CallError> {
+    handlers[verb].call(
+        args,
+        &Caller {
+            token_id: "operator".into(),
+            scope: Scope::Operator,
+            tools: None,
+            limits: Default::default(),
+        },
+    )
+}
+
+/// A data template's create that fails after its volume was made: the entry leaves the desired state, the volume (class B)
+/// waits in a plan, and the service's ACL (class A) is held until the volume is gone.
+fn failed_data_create(key: &common::SkKey) -> Rig {
+    let rig = Rig::with_key(
+        FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![],
+            networks: vec![],
+            pools: vec![("pool1".into(), json!({}))],
+        },
+        vec![PROJECT.into()],
+        Some("192.0.2.0/24"),
+        Some(key),
+    );
+    let mut template = nats_template();
+    template["data"] = json!({"path":"/data"});
+    rig.template("nats", template);
+    rig.fake.set_reject_config_on_post("/1.0/instances");
+    assert!(
+        rig.call("service_create", json!({"name":"nats","template":"nats"}))
+            .is_err(),
+        "the create fails"
+    );
+    rig
+}
+
+const NATS_VOLUME: &str = "/1.0/storage-pools/pool1/volumes/custom/nats-data";
+
+fn journal_len(rig: &Rig) -> usize {
+    fs::read(rig.dir.join(arca::kernel::JOURNAL_FILE))
+        .expect("the journal is readable")
+        .len()
+}
+
+#[test]
+fn a_lapsed_plan_of_a_failed_create_is_renewed_listed_again_and_its_approval_deletes_the_volume_then_the_acl()
+ {
+    let key = common::SkKey::from_seed(1);
+    let rig = failed_data_create(&key);
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let verbs = plan_verbs_at(&rig, &clock);
+    let acl = format!("/1.0/network-acls/{PROJECT}-svc-nats?project=default");
+    let volume = format!("{NATS_VOLUME}?project={PROJECT}");
+    assert!(rig.get(&volume).is_some(), "the volume waits");
+    assert!(rig.get(&acl).is_some(), "the ACL is held for it");
+    let listed = operator_call(&verbs, "plan_list", json!({})).unwrap();
+    let id = listed["plans"][0]["plan"]
+        .as_str()
+        .expect("a plan waits")
+        .to_string();
+
+    // Sixteen minutes on, nobody approved: the plan is left out, and its approval would be refused as expired.
+    let later = NOW + 16 * 60 * 1000;
+    clock.store(later, Ordering::SeqCst);
+    assert_eq!(
+        operator_call(&verbs, "plan_list", json!({})).unwrap()["plans"],
+        json!([]),
+        "a lapsed plan is not listed"
+    );
+    let writes = rig.fake.writes().len();
+    let journal = journal_len(&rig);
+
+    let renewed = operator_call(&verbs, "plan_renew", json!({})).expect("plan_renew answers");
+
+    assert_eq!(renewed["notRenewed"], json!([]), "{renewed}");
+    let plan = &renewed["renewed"][0];
+    assert_eq!(plan["plan"], json!(id), "the same objects keep the same id");
+    assert_eq!(plan["entry"], listed["plans"][0]["entry"]);
+    assert_eq!(plan["objects"], listed["plans"][0]["objects"]);
+    assert_eq!(plan["createdAt"], json!(later));
+    assert_eq!(plan["expiresAt"], json!(later + 15 * 60 * 1000));
+    assert_eq!(rig.fake.writes().len(), writes, "nothing was sent to Incus");
+    assert_eq!(journal_len(&rig), journal, "nothing was journalled");
+
+    let listed = operator_call(&verbs, "plan_list", json!({})).unwrap();
+    let card = &listed["plans"][0];
+    assert_eq!(card["plan"], json!(id), "{listed}");
+    assert_eq!(card["createdAt"], json!(later));
+    let approval =
+        common::approve_statement(&key, card["statement"].as_str().expect("a statement"));
+    let run = operator_call(
+        &verbs,
+        "approval_submit",
+        json!({ "plan": id, "approval": approval }),
+    )
+    .expect("an approval made after the renewal runs the delete");
+
+    assert_eq!(run["partial"], json!(false), "{run}");
+    let deleted: Vec<&str> = run["deleted"]
+        .as_array()
+        .expect("deleted")
+        .iter()
+        .map(|object| object["kind"].as_str().expect("a kind"))
+        .collect();
+    assert_eq!(
+        deleted,
+        ["volume", "acl"],
+        "the volume goes first, then the held ACL"
+    );
+    assert!(rig.get(&volume).is_none(), "the volume is gone");
+    assert!(rig.get(&acl).is_none(), "the ACL is retired");
+    assert_eq!(
+        operator_call(&verbs, "plan_list", json!({})).unwrap()["plans"],
+        json!([])
+    );
+}
+
+#[test]
+fn plan_renew_leaves_a_plan_inside_its_fifteen_minutes_as_it_is() {
+    let key = common::SkKey::from_seed(1);
+    let rig = failed_data_create(&key);
+    let clock = Arc::new(AtomicU64::new(NOW + 14 * 60 * 1000));
+    let verbs = plan_verbs_at(&rig, &clock);
+    let before =
+        operator_call(&verbs, "plan_list", json!({})).unwrap()["plans"][0]["createdAt"].clone();
+
+    let renewed = operator_call(&verbs, "plan_renew", json!({})).unwrap();
+
+    assert_eq!(renewed, json!({ "renewed": [], "notRenewed": [] }));
+    assert_eq!(
+        operator_call(&verbs, "plan_list", json!({})).unwrap()["plans"][0]["createdAt"],
+        before,
+        "its age does not restart"
+    );
+}
+
+#[test]
+fn plan_renew_with_an_unresolved_intent_renews_nothing_and_says_why() {
+    let key = common::SkKey::from_seed(1);
+    let rig = failed_data_create(&key);
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let verbs = plan_verbs_at(&rig, &clock);
+    let id = operator_call(&verbs, "plan_list", json!({})).unwrap()["plans"][0]["plan"].clone();
+    // A second create whose instance answer never came leaves its intent open.
+    let mut other = nats_template();
+    other["name"] = json!("other");
+    rig.template("other", other);
+    *rig.unknown_create.lock().unwrap() = true;
+    let Err(CallError::Refused { message, .. }) =
+        rig.call("service_create", json!({"name":"other","template":"other"}))
+    else {
+        panic!("an unresolved create is refused");
+    };
+    assert!(message.contains("the intent stays open"), "{message}");
+    clock.store(NOW + 16 * 60 * 1000, Ordering::SeqCst);
+    let writes = rig.fake.writes().len();
+    let journal = journal_len(&rig);
+
+    let renewed = operator_call(&verbs, "plan_renew", json!({})).unwrap();
+
+    assert_eq!(renewed["renewed"], json!([]), "{renewed}");
+    assert_eq!(renewed["notRenewed"][0]["plan"], id, "{renewed}");
+    assert_eq!(
+        renewed["notRenewed"][0]["why"],
+        json!("an earlier effect is unresolved; no plan is made again until it is settled")
+    );
+    assert_eq!(rig.fake.writes().len(), writes);
+    assert_eq!(journal_len(&rig), journal);
+    assert_eq!(
+        operator_call(&verbs, "plan_list", json!({})).unwrap()["plans"],
+        json!([]),
+        "the lapsed plan is still left out"
+    );
+}
+
+#[path = "services/rebind.rs"]
+mod rebind;
+
+#[test]
+fn service_labels_merge_remove_read_back_and_never_enter_the_journal() {
+    let rig = Rig::new();
+    rig.template("nats", nats_template());
+    rig.call("service_create", json!({"name":"nats","template":"nats"}))
+        .unwrap();
+    let before = rig.call("service_status", json!({"name":"nats"})).unwrap();
+    assert_eq!(before["labels"], json!({}));
+    let journal = journal_len(&rig);
+    let written = rig.fake.writes().len();
+    let set = rig
+        .call(
+            "service_labels_set",
+            json!({"name":"nats","labels":{"hold":"true","empty":"","remove":"old"}}),
+        )
+        .unwrap();
+    assert_eq!(set["code"], "confirmed");
+    assert_eq!(
+        set["labels"],
+        json!({"hold":"true","empty":"","remove":"old"})
+    );
+    let set = rig
+        .call(
+            "service_labels_set",
+            json!({"name":"nats","labels":{"remove":null}}),
+        )
+        .unwrap();
+    assert_eq!(set["labels"], json!({"hold":"true","empty":""}));
+    assert_eq!(journal_len(&rig), journal);
+    for patch in &rig.fake.writes()[written..] {
+        assert_eq!(patch.method, "PATCH");
+        assert_eq!(patch.config_keys, ["user.arca.labels"]);
+    }
+    let mut after = rig.call("service_status", json!({"name":"nats"})).unwrap();
+    assert_eq!(after["labels"], set["labels"]);
+    after["labels"] = json!({});
+    assert_eq!(before, after, "all previous fields stay unchanged");
+    assert_eq!(
+        rig.call("service_list", json!({})).unwrap()["services"][0]["labels"],
+        set["labels"]
+    );
+    rig.apply(&rig.service_config("nats")).unwrap();
+    assert_eq!(
+        rig.call("service_status", json!({"name":"nats"})).unwrap()["labels"],
+        set["labels"]
+    );
+}
+
+#[test]
+fn service_labels_uncertain_patch_reads_back_without_claiming_not_applied() {
+    for late in [false, true] {
+        let rig = Rig::new();
+        rig.template("nats", nats_template());
+        rig.call("service_create", json!({"name":"nats","template":"nats"}))
+            .unwrap();
+        if late {
+            rig.fake.patch_after_next_get("/1.0/instances/nats");
+        } else {
+            rig.fake.drop_patch_answer("/1.0/instances/nats", true);
+        }
+        let set = rig
+            .call(
+                "service_labels_set",
+                json!({"name":"nats","labels":{"a":"b"}}),
+            )
+            .unwrap();
+        assert_eq!(set["code"], "unconfirmed");
+        assert_eq!(
+            set["labels"],
+            if late { json!({}) } else { json!({"a":"b"}) }
+        );
+        assert_eq!(
+            rig.call("service_status", json!({"name":"nats"})).unwrap()["labels"],
+            json!({"a":"b"})
+        );
+    }
+}
+
+#[test]
+fn service_labels_reapply_original_delta_after_412_without_losing_either_writer() {
+    let rig = Rig::new();
+    rig.template("nats", nats_template());
+    rig.call("service_create", json!({"name":"nats","template":"nats"}))
+        .unwrap();
+    rig.call(
+        "service_labels_set",
+        json!({"name":"nats","labels":{"remove":"old","keep":"yes"}}),
+    )
+    .unwrap();
+    rig.fake.race_patch_config(
+        "/1.0/instances/nats",
+        "user.arca.labels",
+        r#"{"remove":"changed","keep":"yes","other":"writer"}"#,
+    );
+    let set = rig
+        .call(
+            "service_labels_set",
+            json!({"name":"nats","labels":{"remove":null,"mine":"value"}}),
+        )
+        .unwrap();
+    assert_eq!(
+        set,
+        json!({"code":"confirmed","labels":{"keep":"yes","other":"writer","mine":"value"}})
+    );
+}
+
+#[test]
+fn service_labels_retries_are_bounded_and_recheck_uuid_ownership_and_merged_bounds() {
+    for changed in ["conflicts", "uuid", "owner", "bounds"] {
+        let rig = Rig::new();
+        rig.template("nats", nats_template());
+        rig.call("service_create", json!({"name":"nats","template":"nats"}))
+            .unwrap();
+        match changed {
+            "conflicts" => {
+                for n in 0..3 {
+                    rig.fake.race_patch_config(
+                        "/1.0/instances/nats",
+                        "user.arca.labels",
+                        &json!({"other":n.to_string()}).to_string(),
+                    );
+                }
+            }
+            "uuid" => {
+                rig.fake
+                    .race_patch_config("/1.0/instances/nats", "volatile.uuid", "replacement")
+            }
+            "owner" => rig.fake.race_patch_config(
+                "/1.0/instances/nats",
+                "user.arca.unknown",
+                "another owner",
+            ),
+            _ => {
+                let full: std::collections::BTreeMap<_, _> =
+                    (0..128).map(|n| (format!("k{n}"), "v")).collect();
+                rig.fake.race_patch_config(
+                    "/1.0/instances/nats",
+                    "user.arca.labels",
+                    &serde_json::to_string(&full).unwrap(),
+                );
+            }
+        }
+        let before = rig.fake.requests().len();
+        assert!(
+            rig.call(
+                "service_labels_set",
+                json!({"name":"nats","labels":{"mine":"v"}})
+            )
+            .is_err(),
+            "{changed}"
+        );
+        let patches = rig.fake.requests()[before..]
+            .iter()
+            .filter(|req| req.method == "PATCH")
+            .count();
+        assert_eq!(
+            patches,
+            if changed == "conflicts" { 3 } else { 1 },
+            "{changed}"
+        );
+    }
+}
+
+#[test]
+fn adopted_services_show_labels_but_still_refuse_label_writes() {
+    let mut row = adopted_instance(
+        "svc1",
+        "arca",
+        "postgres-autopg",
+        "192.0.2.10",
+        "5432",
+        "uuid-svc1",
+    );
+    row["config"]["user.arca.labels"] = json!(r#"{"hold":"true"}"#);
+    let rig = Rig::with(
+        FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![row],
+            networks: vec![],
+            pools: vec![],
+        },
+        vec![PROJECT.into(), "arca".into()],
+        Some("192.0.2.0/24"),
+    );
+    assert_eq!(
+        rig.call("service_status", json!({"name":"svc1"})).unwrap()["labels"],
+        json!({"hold":"true"})
+    );
+    let before = rig.fake.writes().len();
+    let Err(CallError::Refused { code, .. }) = rig.call(
+        "service_labels_set",
+        json!({"name":"svc1","labels":{"x":"y"}}),
+    ) else {
+        panic!("adopted write refused");
+    };
+    assert_eq!(code, "adopted");
+    assert_eq!(before, rig.fake.writes().len());
 }
