@@ -494,7 +494,8 @@ pid into that folder's `cgroup.procs` when it exists (`Env::new` in its `env.rs`
 `end` writes `1` to that cgroup's `cgroup.kill`, waits up to 5 s for its `cgroup.events` to read `populated 0`, removes
 it, then deletes the tap, and only then the jail; any error on the way (a missing `cgroup.kill`, the 5 s passing, a
 slot mark it cannot read, a tap the host still lists in `/sys/class/net` after its delete) fails naming the file or the
-tap, and the jail and its slot mark stay for the next `end`. A tap the host does not list is already gone, and a jail
+tap, and the jail and its slot mark stay for the next `end`. A tap the host does not list is already gone, once
+`/sys/class/net` itself is there and a folder (otherwise the end fails naming it), and a jail
 with no slot mark never had one: a start writes the mark before it makes the tap. A start and an end of the same jail take an exclusive `flock`
 on its folder: the start from making the folder until the jailer has exited and the jail's cgroup holds a process, the
 end throughout. A start that fails once its jailer was spawned (the jailer's own failure, a cgroup left empty or that
