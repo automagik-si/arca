@@ -724,14 +724,23 @@ fn a_jailer_whose_error_reader_cannot_start_is_killed_and_the_start_fails() {
     );
 }
 
-/// The child of the test above: it acts only when started by it, with the marker holding its parent's pid.
+/// The child of the test above: it acts only in the process that test starts, where it runs alone.
 #[test]
 #[ignore = "the child of a_jailer_whose_error_reader_cannot_start_is_killed_and_the_start_fails"]
 fn a_jailer_whose_error_reader_cannot_start_in_its_own_process() {
     use rustix::process::{Resource, Rlimit, WaitOptions, getrlimit, setrlimit, wait};
     let parent = std::os::unix::process::parent_id().to_string();
-    if std::env::var(READER_CHILD).ok() != Some(parent) {
-        println!("did nothing: {READER_CHILD} does not hold this process's parent pid");
+    let refused = if std::env::var(READER_CHILD).ok() != Some(parent) {
+        Some("the marker does not hold this process's parent pid")
+    } else if !std::env::args_os().skip(1).eq(READER_CHILD_ARGS) {
+        Some("this process's arguments are not exactly the child's own")
+    } else if std::env::var("RUST_MIN_STACK").ok().as_deref() != Some(READER_CHILD_STACK) {
+        Some("RUST_MIN_STACK is not the child's stack")
+    } else {
+        None
+    };
+    if let Some(why) = refused {
+        println!("did nothing: {why}");
         return;
     }
     let lab = Lab::new();
