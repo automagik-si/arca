@@ -498,6 +498,17 @@ impl Shared {
                 "the snapshot jail {name} is being ended"
             )));
         };
+        // A jail an earlier try could not end goes first: no new jail is booted under its name while it may be there.
+        if locked(&self.jobs).contains_key(&name) {
+            self.end(&name).map_err(|error| {
+                LaunchError(format!(
+                    "the snapshot jail {name} an earlier try left could not be ended: {error}"
+                ))
+            })?;
+            if let Some(held) = locked(&self.jobs).remove(&name) {
+                self.release_slot(held.slot);
+            }
+        }
         let slot = self.take_slot()?;
         let made = (|| {
             let root = root_of(&self.helper.run(&Command::JailBoot {
