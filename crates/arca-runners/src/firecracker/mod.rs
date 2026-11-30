@@ -459,7 +459,13 @@ impl Shared {
         let ended = self.end(&name);
         locked(&self.making).remove(&name);
         match &ended {
-            Ok(()) => self.release_slot(slot),
+            Ok(()) => {
+                // No jail of the name is left: a placeholder an earlier try held for it frees its slot too.
+                if let Some(held) = locked(&self.jobs).remove(&name) {
+                    self.release_slot(held.slot);
+                }
+                self.release_slot(slot);
+            }
             Err(error) => {
                 self.say(&format!(
                     "the snapshot jail {name} could not be ended: {error}"
