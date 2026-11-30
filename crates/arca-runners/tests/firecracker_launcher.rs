@@ -1160,3 +1160,32 @@ fn a_sweep_ending_an_older_snapshot_jail_never_reaches_the_next_try() {
         end_all(&helper, launcher, &["acme-0-000000f0", "acme-0-000000f1"]);
     });
 }
+
+#[test]
+fn a_destroy_of_a_snapshot_jail_under_way_leaves_it_alone() {
+    let helper = FakeHelper::new(&scratch());
+    drop(launcher(&helper));
+    let (boot, go) = helper.gate("jail-boot");
+    let launcher = launcher_making(&helper, &[(2, 8192)]);
+    // The maker's try is paused once its jail has booted.
+    let Command::JailBoot { name, .. } = reached(&boot) else {
+        panic!("a class boot")
+    };
+    launcher
+        .destroy(&name)
+        .expect("the sweep lists it again later");
+    assert!(helper.jails().contains(&name), "the jail is left");
+    assert!(
+        !helper
+            .commands()
+            .iter()
+            .any(|command| matches!(command, Command::End { name: ended, .. } if *ended == name)),
+        "nothing ended it"
+    );
+    assert!(launcher.agent_socket(&name).is_none(), "no placeholder");
+    // Its slot is still the try's.
+    create_apart(&helper, &launcher, "acme-0-000000f0");
+    drop(go);
+    assert!(launcher.wait_classes(Duration::from_secs(10)));
+    end_all(&helper, &launcher, &["acme-0-000000f0"]);
+}
