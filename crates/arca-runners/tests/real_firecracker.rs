@@ -29,6 +29,18 @@ fn env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
+/// The lab pool `lab` has one owner at a time: each test that starts a launcher holds this for the launcher's whole
+/// life, so the two run one after the other whatever the harness's thread count (a launcher sweeps the pool's jails
+/// when it starts, and two would hand out the same slots).
+static LAB_POOL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// [`LAB_POOL`], also after a test that held it failed.
+fn lab_pool() -> std::sync::MutexGuard<'static, ()> {
+    LAB_POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
@@ -126,6 +138,7 @@ fn restores_measured_on_a_real_host() {
         eprintln!("set ARCA_REAL_FC_PROOF=1 to run");
         return;
     }
+    let _pool = lab_pool();
     let (launcher, made, spec) = launcher();
     println!("launcher start (the class's snapshot made or found): {made:.0} ms");
     let runs: usize = env("ARCA_FC_RUNS", "10").parse().expect("ARCA_FC_RUNS");
@@ -143,6 +156,12 @@ fn restores_measured_on_a_real_host() {
         let at = Instant::now();
         launcher.create(&named(&spec, &name)).expect("create");
         row[0] = ms(at);
+        // From here on the machine is destroyed on every way out, a panic's included.
+        let machine = Finally(|| {
+            if let Err(error) = launcher.destroy(&name) {
+                eprintln!("destroy {name}: {error}");
+            }
+        });
         let at = Instant::now();
         ready(&launcher, &name);
         row[1] = ms(at);
@@ -183,6 +202,8 @@ fn restores_measured_on_a_real_host() {
                 runner_log(&logs)
             );
         }
+        // Destroyed here, so its failure fails the test; the guard would only log it.
+        std::mem::forget(machine);
         let at = Instant::now();
         launcher.destroy(&name).expect("destroy");
         row[4] = ms(at);
@@ -225,6 +246,11 @@ fn restores_measured_on_a_real_host() {
     for (run, writer) in [("writer", true), ("reader", false)] {
         let name = format!("lab-1-0000{}", if writer { "00a1" } else { "00b2" });
         launcher.create(&named(&spec, &name)).expect("create");
+        let machine = Finally(|| {
+            if let Err(error) = launcher.destroy(&name) {
+                eprintln!("destroy {name}: {error}");
+            }
+        });
         ready(&launcher, &name);
         let script = format!(
             r#"#!/bin/bash
@@ -282,6 +308,7 @@ echo 0 > "$OUT/exit"
         let logs = launcher.collect_logs(&name).expect("logs").expect("logs");
         let text = runner_log(&logs);
         println!("--- {run} (exit {exit:?}) ---\n{text}");
+        std::mem::forget(machine);
         launcher.destroy(&name).expect("destroy");
         assert!(text.contains("internet=yes"), "the internet answers");
         assert!(
@@ -405,6 +432,7 @@ fn a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets() {
         copy.set_permissions(std::fs::Permissions::from_mode(0o755))
             .expect("mode");
     }
+    let _pool = lab_pool();
     let (launcher, _, spec) = launcher();
     let name = "lab-0-0000fffe";
     launcher.create(&named(&spec, name)).expect("create");
