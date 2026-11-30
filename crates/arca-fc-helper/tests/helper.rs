@@ -682,6 +682,67 @@ fn the_jailers_own_errors_are_quoted_and_capped() {
 }
 
 #[test]
+fn a_jailer_whose_error_reader_cannot_start_is_killed_and_the_start_fails() {
+    use rustix::process::{Resource, Rlimit, WaitOptions, getrlimit, setrlimit, wait};
+    const CHILD: &str = "ARCA_FC_HELPER_TEST_READER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // The address-space limit is a child's alone: this test binary again, running this test only, with a
+        // thread stack (`RUST_MIN_STACK`) the limit leaves no room for. This process is never limited.
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "a_jailer_whose_error_reader_cannot_start_is_killed_and_the_start_fails",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("RUST_MIN_STACK", (256u64 << 20).to_string())
+            .output()
+            .expect("the child runs");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    let lab = Lab::new();
+    let jailer = lab.dir.join("bin/jailer");
+    write_stub(&jailer, "#!/bin/sh\nexec sleep 30\n");
+    fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
+    new_jail(&lab.settings(), "acme", "acme-0-r").expect("jail");
+    let command = jailer_command(&lab.settings(), "acme-0-r", 200_011).expect("command");
+    // Room for the jailer's spawn, none for the reader's stack.
+    let status = fs::read_to_string("/proc/self/status").expect("status");
+    let size: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmSize:"))
+        .and_then(|kb| kb.trim().trim_end_matches("kB").trim().parse().ok())
+        .expect("VmSize");
+    let maximum = getrlimit(Resource::As).maximum;
+    setrlimit(
+        Resource::As,
+        Rlimit {
+            current: Some((size << 10) + (32 << 20)),
+            maximum,
+        },
+    )
+    .expect("limit");
+    let error = run_jailer(command).expect_err("the reader cannot start");
+    assert!(error.starts_with("the jailer's error reader: "), "{error}");
+    // The jailer was killed: reaped by the helper already, or this process's one child, ended by SIGKILL.
+    match wait(WaitOptions::empty()) {
+        Err(rustix::io::Errno::CHILD) => {}
+        Ok(Some((_, status))) => {
+            assert_eq!(status.terminating_signal(), Some(9), "{status:?}");
+            assert_eq!(
+                wait(WaitOptions::empty()).err(),
+                Some(rustix::io::Errno::CHILD)
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn a_jail_has_its_firecracker_log_as_a_fifo_closed_to_others() {
     use std::os::unix::fs::FileTypeExt as _;
     let lab = Lab::new();
