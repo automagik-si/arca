@@ -734,24 +734,35 @@ fn a_jailer_whose_error_reader_cannot_start_in_its_own_process() {
     fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
     new_jail(&lab.settings(), "acme", "acme-0-r").expect("jail");
     let command = jailer_command(&lab.settings(), "acme-0-r", 200_011).expect("command");
-    // Room for the jailer's spawn, none for the reader's stack.
+    // Room for the jailer's spawn, none for the reader's stack, and never more than the limit this process has.
     let status = fs::read_to_string("/proc/self/status").expect("status");
     let size: u64 = status
         .lines()
         .find_map(|line| line.strip_prefix("VmSize:"))
         .and_then(|kb| kb.trim().trim_end_matches("kB").trim().parse().ok())
         .expect("VmSize");
-    let maximum = getrlimit(Resource::As).maximum;
+    let inherited = getrlimit(Resource::As);
+    let current = [
+        Some((size << 10) + (32 << 20)),
+        inherited.current,
+        inherited.maximum,
+    ]
+    .into_iter()
+    .flatten()
+    .min();
     setrlimit(
         Resource::As,
         Rlimit {
-            current: Some((size << 10) + (32 << 20)),
-            maximum,
+            current,
+            maximum: inherited.maximum,
         },
     )
     .expect("limit");
     let error = run_jailer(command).expect_err("the reader cannot start");
-    assert!(error.starts_with("the jailer's error reader: "), "{error}");
+    assert!(
+        error.starts_with("the jailer's error reader: "),
+        "{error} (the address-space limit inherited: {inherited:?})"
+    );
     // The jailer was killed: reaped by the helper already, or this process's one child, ended by SIGKILL.
     match wait(WaitOptions::empty()) {
         Err(rustix::io::Errno::CHILD) => {}
