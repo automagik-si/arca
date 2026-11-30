@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.54.0 (2026-11-30)
+
+- Merge PR 358: Firecracker helper follow-ups (#355; Neon + Astra SHIP at 652eb568)
+
 ## 0.53.0 (2026-11-30)
 
 - Merge PR 354: Firecracker helper fixes on dev (#339; Neon SHIP + joint merge decision at 6aeda388, follow-ups in #355)
