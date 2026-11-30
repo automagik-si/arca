@@ -920,7 +920,7 @@ pub fn start_jail(settings: &Settings, cgroups: &Path, name: &str, uid: u32) -> 
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(JAIL_UMASK));
     run_jailer(jailer_command(settings, name, uid)?)?;
     if !procs(&group)?.is_empty() {
-        return Ok(());
+        return open_root(&settings.jail(name).join("root"));
     }
     let why = format!(
         "the jailer left the jail {name}'s cgroup empty: {}",
@@ -933,6 +933,24 @@ pub fn start_jail(settings: &Settings, cgroups: &Path, name: &str, uid: u32) -> 
         Ok(()) => format!("{why}; the jail is ended"),
         Err(error) => format!("{why}; ending it: {error}"),
     })
+}
+
+/// Gives a started jail's root its mode [`JAIL_MODE`] again. jailer v1.18 makes the chroot root `0700`, owned by the
+/// jail's user (`setup_jailed_folder` on "/" after its `chroot`, env.rs), before the process the helper waits for
+/// exits; Firecracker binds its sockets there under [`JAIL_UMASK`], to its user and the jails' group, and the
+/// launcher, in that group only, passes through the root to them and to the log. Only the mode changes: the owner
+/// stays the jail's user. The folder is opened without following a link; its parent, root's and the group's
+/// read-only, cannot be written by the jail's user.
+fn open_root(root: &Path) -> Result<(), String> {
+    use rustix::fs::{Mode, OFlags};
+    let failed = |error: rustix::io::Errno| format!("{}: {error}", root.display());
+    let folder = rustix::fs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(failed)?;
+    rustix::fs::fchmod(&folder, Mode::from_raw_mode(JAIL_MODE)).map_err(failed)
 }
 
 /// Runs the jailer until it has started Firecracker: its status says whether the jail started, and a failure quotes
