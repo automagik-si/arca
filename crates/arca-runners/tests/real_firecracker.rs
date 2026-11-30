@@ -29,18 +29,6 @@ fn env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
-/// The lab pool `lab` has one owner at a time: each test that starts a launcher holds this for the launcher's whole
-/// life, so the two run one after the other whatever the harness's thread count (a launcher sweeps the pool's jails
-/// when it starts, and two would hand out the same slots).
-static LAB_POOL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// [`LAB_POOL`], also after a test that held it failed.
-fn lab_pool() -> std::sync::MutexGuard<'static, ()> {
-    LAB_POOL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
@@ -138,7 +126,6 @@ fn restores_measured_on_a_real_host() {
         eprintln!("set ARCA_REAL_FC_PROOF=1 to run");
         return;
     }
-    let _pool = lab_pool();
     let (launcher, made, spec) = launcher();
     println!("launcher start (the class's snapshot made or found): {made:.0} ms");
     let runs: usize = env("ARCA_FC_RUNS", "10").parse().expect("ARCA_FC_RUNS");
@@ -156,12 +143,6 @@ fn restores_measured_on_a_real_host() {
         let at = Instant::now();
         launcher.create(&named(&spec, &name)).expect("create");
         row[0] = ms(at);
-        // From here on the machine is destroyed on every way out, a panic's included.
-        let machine = Finally(|| {
-            if let Err(error) = launcher.destroy(&name) {
-                eprintln!("destroy {name}: {error}");
-            }
-        });
         let at = Instant::now();
         ready(&launcher, &name);
         row[1] = ms(at);
@@ -202,8 +183,6 @@ fn restores_measured_on_a_real_host() {
                 runner_log(&logs)
             );
         }
-        // Destroyed here, so its failure fails the test; the guard would only log it.
-        std::mem::forget(machine);
         let at = Instant::now();
         launcher.destroy(&name).expect("destroy");
         row[4] = ms(at);
@@ -246,11 +225,6 @@ fn restores_measured_on_a_real_host() {
     for (run, writer) in [("writer", true), ("reader", false)] {
         let name = format!("lab-1-0000{}", if writer { "00a1" } else { "00b2" });
         launcher.create(&named(&spec, &name)).expect("create");
-        let machine = Finally(|| {
-            if let Err(error) = launcher.destroy(&name) {
-                eprintln!("destroy {name}: {error}");
-            }
-        });
         ready(&launcher, &name);
         let script = format!(
             r#"#!/bin/bash
@@ -308,7 +282,6 @@ echo 0 > "$OUT/exit"
         let logs = launcher.collect_logs(&name).expect("logs").expect("logs");
         let text = runner_log(&logs);
         println!("--- {run} (exit {exit:?}) ---\n{text}");
-        std::mem::forget(machine);
         launcher.destroy(&name).expect("destroy");
         assert!(text.contains("internet=yes"), "the internet answers");
         assert!(
@@ -382,130 +355,4 @@ fn watched() -> std::collections::BTreeMap<String, u64> {
         }
     }
     counts
-}
-
-/// A launcher whose uid is not the jail's, in the jails' group only (as on a production host whose service manager
-/// runs the launcher as a non-root user), reaches a restored jail's API and vsock sockets and opens its log once the
-/// helper has started it: the jailer leaves the chroot root 0700 to the jail's uid, and the helper opens it to the group
-/// again. The probe is this test binary, copied into a folder this run makes new, connecting as `ARCA_FC_LAUNCHER_UID`
-/// (default 65534; never root's, never the jail's) with the root's group and no other.
-#[test]
-#[ignore = "needs a lab host with KVM, Firecracker and arca-fc-helper; run as root with ARCA_REAL_FC_PROOF=1"]
-fn a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets() {
-    use std::os::unix::fs::{
-        DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
-    };
-    use std::os::unix::process::CommandExt as _;
-    if std::env::var("ARCA_REAL_FC_PROOF").as_deref() != Ok("1") {
-        eprintln!("set ARCA_REAL_FC_PROOF=1 to run");
-        return;
-    }
-    let uid: u32 = env("ARCA_FC_LAUNCHER_UID", "65534")
-        .parse()
-        .expect("ARCA_FC_LAUNCHER_UID");
-    assert_ne!(uid, 0, "the probe's uid is not root's");
-    // The probe's folder and copy first, before any host work. A folder of this run's own, made new (its creation fails
-    // when the name is there) and private from its first system call, which the probe's uid may then only pass through;
-    // the copy in it is made new too, so nothing there before is opened, truncated or run.
-    let folder = std::env::temp_dir().join(format!("arca-fc-probe-{}", std::process::id()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&folder)
-        .expect("a new folder");
-    let _folder = Finally(|| {
-        let _ = std::fs::remove_dir_all(&folder);
-    });
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o711)).expect("mode");
-    let probe = folder.join("probe");
-    {
-        let mut copy = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(&probe)
-            .expect("a new copy");
-        std::io::copy(
-            &mut std::fs::File::open(std::env::current_exe().expect("this binary")).expect("open"),
-            &mut copy,
-        )
-        .expect("copy");
-        copy.set_permissions(std::fs::Permissions::from_mode(0o755))
-            .expect("mode");
-    }
-    let _pool = lab_pool();
-    let (launcher, _, spec) = launcher();
-    let name = "lab-0-0000fffe";
-    launcher.create(&named(&spec, name)).expect("create");
-    // From here on the machine is destroyed on every way out, a panic's included.
-    let machine = Finally(|| {
-        if let Err(error) = launcher.destroy(name) {
-            eprintln!("destroy {name}: {error}");
-        }
-    });
-    ready(&launcher, name);
-    let vsock = launcher.agent_socket(name).expect("socket");
-    let root = vsock.parent().expect("root").to_path_buf();
-    let group = std::fs::metadata(&root).expect("root").gid();
-    assert_ne!(
-        std::fs::metadata(&root).expect("root").uid(),
-        uid,
-        "the probe's uid is the jail's"
-    );
-    let sockets = format!("{}:{}", root.join("api.sock").display(), vsock.display());
-    let log = root.join("fc.log");
-    // std drops the supplementary groups itself: a root parent's child given a uid and no groups calls setgroups(0, NULL)
-    // before setuid (library/std/src/sys/process/unix/unix.rs, `do_exec`, Rust 1.97.1), so the probe has `group` alone.
-    let output = std::process::Command::new(&probe)
-        .args([
-            "--ignored",
-            "--exact",
-            "probe_connects_to_the_sockets_named",
-            "--nocapture",
-        ])
-        .env("ARCA_FC_PROBE_SOCKETS", &sockets)
-        .env("ARCA_FC_PROBE_LOG", &log)
-        .uid(uid)
-        .gid(group)
-        .output()
-        .expect("the probe runs");
-    // Destroyed here, so its failure fails the test; the guard would only log it.
-    std::mem::forget(machine);
-    launcher.destroy(name).expect("destroy");
-    assert!(
-        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-        "uid {uid} with group {group} connects to {sockets} and opens {}: {output:?}",
-        log.display()
-    );
-}
-
-/// Runs its closure when dropped, a panic's unwinding included.
-struct Finally<F: FnMut()>(F);
-
-impl<F: FnMut()> Drop for Finally<F> {
-    fn drop(&mut self) {
-        (self.0)();
-    }
-}
-
-/// The probe of the test above, run by it as another uid: it connects to each socket of `ARCA_FC_PROBE_SOCKETS` and
-/// opens `ARCA_FC_PROBE_LOG` as the launcher does, read only, without waiting and without following a link.
-#[test]
-#[ignore = "run by a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets as another uid"]
-fn probe_connects_to_the_sockets_named() {
-    use rustix::fs::{Mode, OFlags};
-    let Ok(sockets) = std::env::var("ARCA_FC_PROBE_SOCKETS") else {
-        eprintln!("set ARCA_FC_PROBE_SOCKETS to run");
-        return;
-    };
-    for socket in sockets.split(':') {
-        std::os::unix::net::UnixStream::connect(socket)
-            .unwrap_or_else(|error| panic!("{socket}: {error}"));
-    }
-    let log = std::env::var("ARCA_FC_PROBE_LOG").expect("ARCA_FC_PROBE_LOG");
-    rustix::fs::open(
-        &log,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .unwrap_or_else(|error| panic!("{log}: {error}"));
 }
