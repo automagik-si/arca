@@ -1343,3 +1343,47 @@ fn a_job_destroy_ends_its_jail_while_a_sweep_list_is_paused() {
     });
     end_all(helper, &launcher, &[]);
 }
+
+#[test]
+fn a_late_listing_of_a_snapshot_name_never_ends_its_fresh_jail() {
+    let bench = Bench::new();
+    let helper = &bench.helper;
+    let (launcher, a, _, go_b) = a_held_b_paused(&bench);
+    std::thread::scope(|scope| {
+        // The pool's sweep lists the pool's jails, class a's old one among them, and the answer is paused.
+        let (list, go_list) = helper.gate("list");
+        let launcher = &launcher;
+        let sweep = scope.spawn(move || launcher.existing());
+        reached(&list);
+        // Class a's next try ends the old jail, boots a fresh one under the same name, keeps its snapshot and cannot
+        // end it: a placeholder holds the fresh jail.
+        let (boot, go_a) = helper.gate("jail-boot");
+        drop(go_b);
+        let Command::JailBoot { name, .. } = reached(&boot) else {
+            panic!("class a's next boot")
+        };
+        assert_eq!(name, a, "class a's next try");
+        helper.fail_ends(1);
+        drop(go_a);
+        assert!(launcher.wait_classes(Duration::from_secs(10)));
+        assert!(helper.jails().contains(&a), "class a's fresh jail is left");
+        assert!(
+            launcher.agent_socket(&a).is_some(),
+            "a placeholder holds class a's fresh jail"
+        );
+        // The late answer does not name a jail booted while it was under way.
+        drop(go_list);
+        let late = sweep.join().expect("the sweep").expect("existing");
+        assert!(
+            !late.contains(&a),
+            "the late listing does not name class a's fresh jail: {late:?}"
+        );
+        assert!(helper.jails().contains(&a), "class a's fresh jail is left");
+        // The next sweep's listing names it, and its destroy ends it.
+        assert!(launcher.existing().expect("existing").contains(&a));
+        launcher.destroy(&a).expect("the next sweep's destroy");
+        assert!(!helper.jails().contains(&a), "{a} is ended");
+        assert!(launcher.agent_socket(&a).is_none(), "no placeholder");
+    });
+    end_all(helper, &launcher, &[]);
+}
