@@ -803,9 +803,9 @@ pub fn clone_file(from: &Path, to: &Path) -> Result<bool, String> {
     if rustix::fs::ioctl_ficlone(&target, &source).is_ok() {
         return Ok(true);
     }
-    drop(target);
-    fs::remove_file(to).map_err(|error| format!("{}: {error}", to.display()))?;
-    fs::copy(from, to).map_err(|error| format!("{}: {error}", to.display()))?;
+    // In full, into the same file: it keeps the mode just set, never the source's.
+    std::io::copy(&mut &source, &mut &target)
+        .map_err(|error| format!("{}: {error}", to.display()))?;
     Ok(false)
 }
 
