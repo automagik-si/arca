@@ -977,6 +977,25 @@ fn a_held_snapshot_jail_ended_by_a_retry_frees_its_slot() {
 }
 
 #[test]
+fn a_second_held_try_of_a_snapshot_jail_keeps_the_first_ones_slot() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    // Two tries fail and so do their ends; the third try's end ends the jail of that name.
+    helper.fail_boots(2);
+    helper.fail_ends(2);
+    let (jail, held, restores) = held_slots_after(&helper);
+    assert_eq!(held, None, "no placeholder of {jail} is left");
+    assert_eq!(
+        restores,
+        vec![
+            ("acme-0-000000f0".to_string(), 0),
+            ("acme-0-000000f1".to_string(), 1)
+        ],
+        "every slot is free again"
+    );
+}
+
+#[test]
 fn a_restore_that_fails_says_what_firecracker_logged() {
     let dir = scratch();
     let helper = FakeHelper::new(&dir);
