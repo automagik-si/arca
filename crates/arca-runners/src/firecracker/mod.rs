@@ -129,6 +129,9 @@ struct Shared {
     /// Neither waits for the other: a name claimed already is left alone, and its caller tries again later.
     claimed: Mutex<BTreeSet<String>>,
     stopping: AtomicBool,
+    /// For a test, none unless armed: the next log line goes to the sender, then waits for the receiver's word or its
+    /// sender's drop before it is written, as a write that stalls.
+    log_pause: Mutex<Option<(mpsc::Sender<String>, mpsc::Receiver<()>)>>,
 }
 
 /// A name in [`Shared::claimed`], given back when dropped: an unwind too.
@@ -246,6 +249,7 @@ impl FirecrackerLauncher {
                 slots: Mutex::new(BTreeSet::new()),
                 claimed: Mutex::new(BTreeSet::new()),
                 stopping: AtomicBool::new(false),
+                log_pause: Mutex::new(None),
             }),
             _stop: None,
         };
@@ -306,6 +310,15 @@ impl FirecrackerLauncher {
         }
     }
 
+    /// For the tests: the launcher's next log line goes to the returned receiver and is written only once the returned
+    /// sender sends or is dropped, as a write that stalls.
+    #[doc(hidden)]
+    pub fn pause_next_log(&self) -> (mpsc::Receiver<String>, mpsc::Sender<()>) {
+        let ((reached, on_reached), (go, on_go)) = (mpsc::channel(), mpsc::channel());
+        *locked(&self.shared.log_pause) = Some((reached, on_go));
+        (on_reached, go)
+    }
+
     /// The vsock socket of a machine of this launcher: the guest agent answers there.
     pub fn agent_socket(&self, name: &str) -> Option<PathBuf> {
         locked(&self.shared.jobs)
@@ -318,6 +331,11 @@ impl Shared {
     /// One log line. A failed write is dropped: a panic here would unwind through a caller's bookkeeping.
     fn say(&self, text: &str) {
         use std::io::Write as _;
+        let pause = locked(&self.log_pause).take();
+        if let Some((reached, go)) = pause {
+            let _ = reached.send(text.to_string());
+            let _ = go.recv();
+        }
         let _ = writeln!(
             std::io::stderr().lock(),
             "arca: runners: pool {}: {text}",
