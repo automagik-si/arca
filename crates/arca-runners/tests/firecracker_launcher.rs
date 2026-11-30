@@ -1289,3 +1289,39 @@ fn a_log_line_that_stalls_after_a_failed_end_hides_no_snapshot_jail() {
     );
     end_all(&helper, &launcher, &["acme-0-000000f0"]);
 }
+
+#[test]
+fn a_job_destroy_ends_its_jail_while_a_sweep_list_is_paused() {
+    let helper = FakeHelper::new(&scratch());
+    let _ends = EndsJails(helper.clone());
+    let launcher = launcher(&helper);
+    let job = "acme-0-000000f0";
+    create_apart(&helper, &launcher, job);
+    std::thread::scope(|scope| {
+        // The pool's sweep asks for the list, and the answer is paused.
+        let (list, go_list) = helper.gate("list");
+        let launcher = &launcher;
+        let sweep = scope.spawn(move || launcher.existing());
+        reached(&list);
+        // The job's teardown does not wait for it.
+        let (destroyed, on_destroyed) = std::sync::mpsc::channel();
+        let _teardown = scope.spawn(move || {
+            let _ = destroyed.send(launcher.destroy(job));
+        });
+        on_destroyed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the job's destroy returns while the sweep's list is paused")
+            .expect("destroyed");
+        assert!(
+            helper
+                .commands()
+                .iter()
+                .any(|command| matches!(command, Command::End { name, .. } if name == job)),
+            "the job's destroy ended its jail"
+        );
+        assert!(!helper.jails().contains(&job.to_string()), "{job} is gone");
+        drop(go_list);
+        sweep.join().expect("the sweep").expect("existing");
+    });
+    end_all(&helper, &launcher, &[]);
+}
