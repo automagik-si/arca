@@ -1038,6 +1038,12 @@ fn a_start_whose_jailer_never_joins_the_jails_cgroup_ends_what_it_made() {
         "the pid the jailer wrote is in the error, for the caller's log: {error}"
     );
     assert!(
+        error.contains(
+            "cgroup, tap and folder are removed, not a process the jailer placed outside"
+        ),
+        "what was removed, and what is not covered: {error}"
+    );
+    assert!(
         kernel.join().expect("the kernel"),
         "the jail's cgroup was killed"
     );

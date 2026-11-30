@@ -959,7 +959,9 @@ pub fn start_jail(
     };
     // The start made this jail for `pool` and holds its lock: the rollback needs no second read of its mark.
     Err(match end_locked(settings, cgroups, net, ip, pool, name) {
-        Ok(()) => format!("{why}; the jail is ended"),
+        Ok(()) => format!(
+            "{why}; the jail's cgroup, tap and folder are removed, not a process the jailer placed outside that cgroup"
+        ),
         Err(error) => format!("{why}; ending it: {error}"),
     })
 }

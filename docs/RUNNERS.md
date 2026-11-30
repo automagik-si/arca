@@ -489,7 +489,10 @@ anything else is refused before any action:
 
 Each jail runs in a cgroup of its own, `/sys/fs/cgroup/arca-fc/<name>`, which the helper makes before it starts the
 jailer with `--parent-cgroup arca-fc/<name>`: jailer v1.18, with cgroup v2 and no `--cgroup` property, writes its own
-pid into that folder's `cgroup.procs` when it exists (`Env::new` in its `env.rs`) and Firecracker inherits it. Named
+pid into that folder's `cgroup.procs` when it exists (`Env::new` in its `env.rs`) and Firecracker inherits it. The
+helper supports a host with one cgroup v2 tree, mounted at `/sys/fs/cgroup` and first among the `cgroup2` entries of
+the mount table. On another layout the pinned jailer can skip the move into the jail's cgroup, so that layout is not
+supported. Named
 `arca-fc` alone, every jail's Firecracker sat in `arca-fc` itself, where ending one jail's cgroup reached none of them.
 `end` writes `1` to that cgroup's `cgroup.kill`, waits up to 5 s for its `cgroup.events` to read `populated 0`, removes
 it, then deletes the tap, and only then the jail; any error on the way (a missing `cgroup.kill`, the 5 s passing, a
