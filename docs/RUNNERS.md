@@ -504,7 +504,7 @@ failure too when there is one, and for an empty cgroup the pid the jailer wrote 
 while it holds a short lock on `<jails>/arca-fc-start.lock`, one file only root can open (0600, made when missing,
 never removed), so no other start of the name can make it again meanwhile, and writes the jail's mark only once it
 holds the lock, so an end in between ends nothing. That wait has no deadline: only root's helpers take this lock, and
-each holds it for three system calls. A host that ran a helper from before each jail had
+each holds it until the new jail folder is locked. A host that ran a helper from before each jail had
 a cgroup of its own may still hold a Firecracker directly in `arca-fc`, and the helper does not end it.
 
 A slot is the job machine's `/30` in the pool's subnet: its tap's name and both addresses follow from it. Its jail's
