@@ -15,7 +15,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use arca_fc_agent::{Guest, Identity, Start};
@@ -50,6 +50,7 @@ struct World {
     not_ready: u32,
     exit_code: i64,
     jails: BTreeMap<String, Arc<FakeVm>>,
+    gate: Option<(String, mpsc::Sender<Command>, mpsc::Receiver<()>)>,
 }
 
 struct FakeVm {
@@ -160,12 +161,21 @@ impl FakeHelper {
         }
     }
 
-    /// Every failure armed and not yet taken is dropped.
+    /// The next command whose first word is `word` (`end`, `keep`, …) takes effect, then its reply waits: the command
+    /// goes to the returned receiver, and the reply goes back once the returned sender sends or is dropped.
+    pub fn gate(&self, word: &str) -> (mpsc::Receiver<Command>, mpsc::Sender<()>) {
+        let ((reached, on_reached), (go, on_go)) = (mpsc::channel(), mpsc::channel());
+        lock(&self.world).gate = Some((word.to_string(), reached, on_go));
+        (on_reached, go)
+    }
+
+    /// Every failure and gate armed and not yet taken is dropped: a reply paused already waits for its own sender.
     pub fn disarm(&self) {
         let mut world = lock(&self.world);
         world.fail_restores = 0;
         world.fail_boots = 0;
         world.fail_ends = 0;
+        world.gate = None;
     }
 
     /// The jails that exist now.
@@ -508,6 +518,20 @@ fn fake_key(command: &Command) -> String {
 
 impl Helper for FakeHelper {
     fn run(&self, command: &Command) -> Result<String, LaunchError> {
+        let answer = self.answer(command);
+        let gate = lock(&self.world)
+            .gate
+            .take_if(|(word, ..)| command.args().first() == Some(word));
+        if let Some((_, reached, go)) = gate {
+            let _ = reached.send(command.clone());
+            let _ = go.recv();
+        }
+        answer
+    }
+}
+
+impl FakeHelper {
+    fn answer(&self, command: &Command) -> Result<String, LaunchError> {
         lock(&self.world).commands.push(command.clone());
         let refused = |why: String| LaunchError(format!("the fake helper: {why}"));
         match command {
