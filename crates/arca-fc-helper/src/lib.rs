@@ -916,9 +916,12 @@ pub fn start_jail(settings: &Settings, cgroups: &Path, name: &str, uid: u32) -> 
             pids(&left)
         ));
     }
-    // The jail's sockets are made by Firecracker under this mask: its user and the jails' group only.
-    rustix::process::umask(rustix::fs::Mode::from_raw_mode(JAIL_UMASK));
-    run_jailer(jailer_command(settings, name, uid)?)?;
+    // The jail's sockets are made by Firecracker under this mask: its user and the jails' group only. The jailer
+    // inherits it when it is spawned; the helper's own mask is put back once it has run, on every path.
+    let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(JAIL_UMASK));
+    let started = jailer_command(settings, name, uid).and_then(run_jailer);
+    rustix::process::umask(previous);
+    started?;
     if !procs(&group)?.is_empty() {
         return open_root(&settings.jail(name).join("root"));
     }
