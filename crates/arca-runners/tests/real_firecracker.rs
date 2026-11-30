@@ -358,14 +358,14 @@ fn watched() -> std::collections::BTreeMap<String, u64> {
 }
 
 /// A launcher whose uid is not the jail's, in the jails' group only (as on a production host whose service manager
-/// runs the launcher as a non-root user), reaches a restored jail's API and vsock sockets once the helper has started
-/// it: the jailer leaves the chroot root 0700 to the jail's uid, and the helper opens it to the group again. The probe
-/// is this test binary, copied where that uid may run it, connecting as `ARCA_FC_LAUNCHER_UID` (default 65534) with the
-/// root's group and no other.
+/// runs the launcher as a non-root user), reaches a restored jail's API and vsock sockets and opens its log once the
+/// helper has started it: the jailer leaves the chroot root 0700 to the jail's uid, and the helper opens it to the group
+/// again. The probe is this test binary, copied into a folder this run makes new, connecting as `ARCA_FC_LAUNCHER_UID`
+/// (default 65534; never root's, never the jail's) with the root's group and no other.
 #[test]
 #[ignore = "needs a lab host with KVM, Firecracker and arca-fc-helper; run as root with ARCA_REAL_FC_PROOF=1"]
 fn a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets() {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
     use std::os::unix::process::CommandExt as _;
     if std::env::var("ARCA_REAL_FC_PROOF").as_deref() != Ok("1") {
         eprintln!("set ARCA_REAL_FC_PROOF=1 to run");
@@ -374,6 +374,7 @@ fn a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets() {
     let uid: u32 = env("ARCA_FC_LAUNCHER_UID", "65534")
         .parse()
         .expect("ARCA_FC_LAUNCHER_UID");
+    assert_ne!(uid, 0, "the probe's uid is not root's");
     let (launcher, _, spec) = launcher();
     let name = "lab-0-0000fffe";
     launcher.create(&named(&spec, name)).expect("create");
@@ -381,15 +382,33 @@ fn a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets() {
     let vsock = launcher.agent_socket(name).expect("socket");
     let root = vsock.parent().expect("root").to_path_buf();
     let group = std::fs::metadata(&root).expect("root").gid();
-    assert_ne!(
-        std::fs::metadata(&root).expect("root").uid(),
-        uid,
-        "the probe's uid is not the jail's"
-    );
-    let probe = std::env::temp_dir().join(format!("arca-fc-probe-{}", std::process::id()));
-    std::fs::copy(std::env::current_exe().expect("this binary"), &probe).expect("copy");
-    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    if std::fs::metadata(&root).expect("root").uid() == uid {
+        launcher.destroy(name).expect("destroy");
+        panic!("the probe's uid {uid} is the jail's");
+    }
+    // A folder of this run's own, made new (its creation fails when the name is there), which the probe's uid may only
+    // pass through; the copy in it is made new too, so nothing there before is opened, truncated or run.
+    let folder = std::env::temp_dir().join(format!("arca-fc-probe-{}", std::process::id()));
+    std::fs::create_dir(&folder).expect("a new folder");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o711)).expect("mode");
+    let probe = folder.join("probe");
+    {
+        let mut copy = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&probe)
+            .expect("a new copy");
+        std::io::copy(
+            &mut std::fs::File::open(std::env::current_exe().expect("this binary")).expect("open"),
+            &mut copy,
+        )
+        .expect("copy");
+        copy.set_permissions(std::fs::Permissions::from_mode(0o755))
+            .expect("mode");
+    }
     let sockets = format!("{}:{}", root.join("api.sock").display(), vsock.display());
+    let log = root.join("fc.log");
     let output = std::process::Command::new(&probe)
         .args([
             "--ignored",
@@ -398,22 +417,26 @@ fn a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets() {
             "--nocapture",
         ])
         .env("ARCA_FC_PROBE_SOCKETS", &sockets)
+        .env("ARCA_FC_PROBE_LOG", &log)
         .uid(uid)
         .gid(group)
         .output()
         .expect("the probe runs");
-    let _ = std::fs::remove_file(&probe);
+    let _ = std::fs::remove_dir_all(&folder);
     launcher.destroy(name).expect("destroy");
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-        "uid {uid} with group {group} connects to {sockets}: {output:?}"
+        "uid {uid} with group {group} connects to {sockets} and opens {}: {output:?}",
+        log.display()
     );
 }
 
-/// The probe of the test above, run by it as another uid: it connects to each socket of `ARCA_FC_PROBE_SOCKETS`.
+/// The probe of the test above, run by it as another uid: it connects to each socket of `ARCA_FC_PROBE_SOCKETS` and
+/// opens `ARCA_FC_PROBE_LOG` as the launcher does, read only, without waiting and without following a link.
 #[test]
 #[ignore = "run by a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets as another uid"]
 fn probe_connects_to_the_sockets_named() {
+    use rustix::fs::{Mode, OFlags};
     let Ok(sockets) = std::env::var("ARCA_FC_PROBE_SOCKETS") else {
         eprintln!("set ARCA_FC_PROBE_SOCKETS to run");
         return;
@@ -422,4 +445,11 @@ fn probe_connects_to_the_sockets_named() {
         std::os::unix::net::UnixStream::connect(socket)
             .unwrap_or_else(|error| panic!("{socket}: {error}"));
     }
+    let log = std::env::var("ARCA_FC_PROBE_LOG").expect("ARCA_FC_PROBE_LOG");
+    rustix::fs::open(
+        &log,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap_or_else(|error| panic!("{log}: {error}"));
 }
