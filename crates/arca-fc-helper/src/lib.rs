@@ -902,8 +902,9 @@ pub fn jailer_command(
 
 /// Starts the jailer on a jail whose files are in place, in the jail's own cgroup `arca-fc/<name>`, made first: the
 /// jailer joins it only when it is there. Its caller holds the jail's lock ([`lock_jail`]). The placement is verified:
-/// once the jailer has exited, the cgroup must hold the jail's Firecracker; when it holds nothing the jail is ended
-/// and the start fails.
+/// once the jailer has exited, the cgroup must hold the jail's Firecracker. From the jailer's spawn on, any failure (the
+/// jailer's own, a cgroup that holds nothing or cannot be read, a root that cannot be given its mode) ends the jail
+/// under that lock, as `end` does, and the start fails naming it, and the end's failure too when there is one.
 pub fn start_jail(settings: &Settings, cgroups: &Path, name: &str, uid: u32) -> Result<(), String> {
     folder(&cgroups.join(PARENT_CGROUP), FOLDER_MODE)?;
     let group = cgroup(cgroups, name);
@@ -916,19 +917,25 @@ pub fn start_jail(settings: &Settings, cgroups: &Path, name: &str, uid: u32) -> 
             pids(&left)
         ));
     }
+    let command = jailer_command(settings, name, uid)?;
     // The jail's sockets are made by Firecracker under this mask: its user and the jails' group only. The jailer
     // inherits it when it is spawned; the helper's own mask is put back once it has run, on every path.
     let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(JAIL_UMASK));
-    let started = jailer_command(settings, name, uid).and_then(run_jailer);
+    let started = run_jailer(command);
     rustix::process::umask(previous);
-    started?;
-    if !procs(&group)?.is_empty() {
-        return open_root(&settings.jail(name).join("root"));
-    }
-    let why = format!(
-        "the jailer left the jail {name}'s cgroup empty: {}",
-        group.join("cgroup.procs").display()
-    );
+    let placed = started.and_then(|()| {
+        if procs(&group)?.is_empty() {
+            return Err(format!(
+                "the jailer left the jail {name}'s cgroup empty: {}{}",
+                group.join("cgroup.procs").display(),
+                jailer_pid(settings, name)
+            ));
+        }
+        open_root(&settings.jail(name).join("root"))
+    });
+    let Err(why) = placed else {
+        return Ok(());
+    };
     let ended = fs::read_to_string(settings.jail(name).join("arca-pool"))
         .map_err(|error| format!("the jail's mark: {error}"))
         .and_then(|pool| end_locked(settings, cgroups, &pool, name));
@@ -936,6 +943,34 @@ pub fn start_jail(settings: &Settings, cgroups: &Path, name: &str, uid: u32) -> 
         Ok(()) => format!("{why}; the jail is ended"),
         Err(error) => format!("{why}; ending it: {error}"),
     })
+}
+
+/// What a start whose cgroup holds nothing quotes for its caller's log: the pid jailer v1.18's daemon writes in the
+/// jail's root, `<exec file>.pid` (`save_exec_file_pid`, env.rs), after the process the helper waits for has exited, so
+/// it may not be there yet. Read without following a link or waiting, and quoted only as a number; empty otherwise.
+fn jailer_pid(settings: &Settings, name: &str) -> String {
+    use rustix::fs::{Mode, OFlags};
+    let path = settings
+        .jail(name)
+        .join("root")
+        .join(format!("{}.pid", settings.exec_name()));
+    let mut text = [0_u8; 16];
+    rustix::fs::open(
+        &path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .and_then(|file| rustix::io::read(&file, &mut text))
+    .ok()
+    .and_then(|read| {
+        std::str::from_utf8(&text[..read])
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+    })
+    .map(|pid| format!("; the jailer's pid file {} reads {pid}", path.display()))
+    .unwrap_or_default()
 }
 
 /// Gives a started jail's root its mode [`JAIL_MODE`] again. jailer v1.18 makes the chroot root `0700`, owned by the

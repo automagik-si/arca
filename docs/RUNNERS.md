@@ -495,7 +495,9 @@ pid into that folder's `cgroup.procs` when it exists (`Env::new` in its `env.rs`
 it, and only then deletes the tap and the jail; any error on the way, a missing `cgroup.kill` or the 5 s passing fails
 naming the file, and the jail stays for the next `end`. A start and an end of the same jail take an exclusive `flock`
 on its folder: the start from making the folder until the jailer has exited and the jail's cgroup holds a process, the
-end throughout; a start whose cgroup is left empty ends the jail and fails. A start makes the folder and takes its lock
+end throughout. A start that fails once its jailer was spawned (the jailer's own failure, a cgroup left empty or that
+cannot be read, a root it cannot give its mode) ends the jail under that lock and fails, naming the failure, that end's
+failure too when there is one, and for an empty cgroup the pid the jailer wrote in the jail's root. A start makes the folder and takes its lock
 while it holds a short lock on the jailer's folder `<jails>/firecracker`, so no other start of the name can make it
 again meanwhile, and writes the jail's mark only once it holds the lock, so an end in between ends nothing. A host that ran a helper from before each jail had
 a cgroup of its own may still hold a Firecracker directly in `arca-fc`, and the helper does not end it.
