@@ -1057,6 +1057,7 @@ pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
         }
         if Instant::now() > until {
             let _ = jailer.kill();
+            let _ = jailer.wait();
             return Err(format!("the jailer did not start in 10 s: {}", quoted()));
         }
         std::thread::sleep(Duration::from_millis(1));
