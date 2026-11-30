@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.53.0 (2026-11-30)
+
+- Merge PR 354: Firecracker helper fixes on dev (#339; Neon SHIP + joint merge decision at 6aeda388, follow-ups in #355)
+
 ## 0.52.0 (2026-11-29)
 
 - Merge PR 345: janitor refuses a cancel once the running job reads as ended
