@@ -3,7 +3,7 @@
 //! jail's API socket. A test file of its own: a umask is the whole process's, and the tests of one file share a process.
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use arca_fc_helper::{PARENT_CGROUP, Settings, new_jail, start_jail};
@@ -24,19 +24,21 @@ impl Drop for Made {
 }
 
 /// The helper's folders as a host has them before its first jail: no `<jails>/firecracker` yet, no pool in the store.
-/// Its folder is made new: its creation fails when the name is there, and another name is tried, so nothing that was
-/// there before is used or removed. Its removal is armed at once.
+/// Its folder is made new and 0700 by the mkdir itself: its creation fails when the name is there, and another name is
+/// tried, at most 64, so nothing that was there before is used or removed. Its removal is armed at once.
 fn lab() -> (Made, PathBuf) {
-    let made = (0_u32..)
+    let made = (0..64)
         .map(|n| PathBuf::from("/tmp").join(format!("afh-umask-{}-{n}", std::process::id())))
-        .find_map(|dir| match fs::create_dir(&dir) {
+        .find_map(|dir| match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => Some(Made(dir)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
             Err(error) => panic!("{}: {error}", dir.display()),
         })
-        .expect("a new folder");
+        .expect(
+            "64 lab folder names under /tmp are all taken: remove the stale afh-umask-* folders",
+        );
     let dir = made.0.clone();
-    for folder in ["", "bin", "jails", "store", "images"] {
+    for folder in ["bin", "jails", "store", "images"] {
         fs::create_dir_all(dir.join(folder)).expect("folder");
         fs::set_permissions(dir.join(folder), fs::Permissions::from_mode(0o755)).expect("mode");
     }

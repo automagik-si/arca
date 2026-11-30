@@ -5,7 +5,7 @@
 //! that need root (a tap, nftables, the jailer under its chroot) are the lab's.
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,31 +21,34 @@ static SCRATCH: AtomicU64 = AtomicU64::new(0);
 const KEY: &str = "0123456789abcdef";
 const BOOT: &str = "fedcba9876543210";
 
-/// A lab of the helper's folders under `/tmp`, closed to others, with its settings file.
+/// A lab of the helper's folders, `dir`, inside a private top folder under `/tmp`, with its settings file.
 struct Lab {
+    top: PathBuf,
     dir: PathBuf,
     settings: PathBuf,
 }
 
 impl Lab {
     fn new() -> Self {
-        // The lab's folder is made new: its creation fails when the name is there, and another name is tried, so
-        // nothing that was there before is used or removed. Its removal ([`Lab`]'s drop) is armed at once.
-        let dir = loop {
-            let dir = PathBuf::from("/tmp").join(format!(
-                "afh-{}-{}",
-                std::process::id(),
-                SCRATCH.fetch_add(1, Ordering::SeqCst)
-            ));
-            match fs::create_dir(&dir) {
-                Ok(()) => break dir,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("{}: {error}", dir.display()),
-            }
-        };
+        // The top folder is made new and 0700 by the mkdir itself: its creation fails when the name is there, and
+        // another name is tried, at most 64, so nothing that was there before is used or removed. Its removal
+        // ([`Lab`]'s drop) is armed at once. What a test opens up on purpose is inside it.
+        let top = (0..64)
+            .map(|_| {
+                let n = SCRATCH.fetch_add(1, Ordering::SeqCst);
+                PathBuf::from("/tmp").join(format!("afh-{}-{n}", std::process::id()))
+            })
+            .find_map(|top| match fs::DirBuilder::new().mode(0o700).create(&top) {
+                Ok(()) => Some(top),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(error) => panic!("{}: {error}", top.display()),
+            })
+            .expect("64 lab folder names under /tmp are all taken: remove the stale afh-* folders");
+        let dir = top.join("lab");
         let lab = Self {
             settings: dir.join("firecracker.json"),
             dir: dir.clone(),
+            top,
         };
         for folder in ["bin", "jails/firecracker", "store", "images"] {
             fs::create_dir_all(dir.join(folder)).expect("folder");
@@ -137,7 +140,7 @@ impl Lab {
 
 impl Drop for Lab {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        let _ = fs::remove_dir_all(&self.top);
     }
 }
 
