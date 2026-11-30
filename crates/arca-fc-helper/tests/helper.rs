@@ -693,26 +693,6 @@ fn each_jail_is_put_in_a_cgroup_of_its_own() {
 }
 
 #[test]
-fn end_leaves_no_firecracker_of_the_jail_in_the_parent_cgroup() {
-    let lab = Lab::new();
-    let jail = lab.jail("acme-0-1", "acme", &["rootfs.ext4"]);
-    let mut own = Daemon::new("acme-0-1");
-    let mut other = Daemon::new("acme-0-10");
-    let cgroups = lab.cgroups(&[own.pid(), other.pid()]);
-    end_jail(&lab.settings(), &cgroups, "acme", "acme-0-1").expect("ended");
-    assert!(!own.running(), "the jail's Firecracker is ended");
-    assert!(other.running(), "another jail's is not");
-    assert!(!jail.exists());
-
-    // A jail whose folder an earlier helper deleted while its Firecracker kept running is ended too.
-    let mut gone = Daemon::new("acme-0-3");
-    let cgroups = lab.cgroups(&[gone.pid(), other.pid()]);
-    end_jail(&lab.settings(), &cgroups, "acme", "acme-0-3").expect("ended");
-    assert!(!gone.running(), "the leaked Firecracker is ended");
-    assert!(other.running());
-}
-
-#[test]
 fn end_names_a_jail_process_left_and_keeps_the_jail() {
     let lab = Lab::new();
     let jail = lab.jail("acme-0-2", "acme", &["rootfs.ext4"]);
@@ -734,23 +714,16 @@ fn end_names_a_jail_process_left_and_keeps_the_jail() {
 }
 
 #[test]
-fn the_start_up_sweep_ends_a_firecracker_no_jail_names() {
+fn list_names_the_pools_jail_folders_only_whatever_the_parent_cgroup_holds() {
     let lab = Lab::new();
     lab.jail("acme-0-1", "acme", &[]);
-    let mut stray = Daemon::new("acme-0-5");
-    let mut named = Daemon::new("acme-0-1");
-    let mut neighbour = Daemon::new("other-0-5");
-    let cgroups = lab.cgroups(&[stray.pid(), named.pid(), neighbour.pid()]);
-    // The launcher's start ends every jail `list` names (crates/arca-runners, `FirecrackerLauncher::with_waits`).
+    // A process directly in `arca-fc` with a machine's `--id` and no folder: only a helper from before each jail had a
+    // cgroup of its own left one there, and the helper does not look for it (docs/RUNNERS.md).
+    let stray = Daemon::new("acme-0-5");
+    let cgroups = lab.cgroups(&[stray.pid()]);
     let answer = list_jails(&lab.settings(), &cgroups, "acme").expect("list");
-    let names: Vec<String> = serde_json::from_str(&answer).expect("names");
-    for name in &names {
-        end_jail(&lab.settings(), &cgroups, "acme", name).expect("ended");
-    }
-    assert!(
-        !stray.running(),
-        "a Firecracker of the pool in the parent cgroup whose jail is gone is ended: {answer}"
+    assert_eq!(
+        answer, r#"["acme-0-1"]"#,
+        "the folders marked with the pool, nothing else"
     );
-    assert!(!named.running(), "a jail's own is ended by its end");
-    assert!(neighbour.running(), "another pool's is not this pool's");
 }
