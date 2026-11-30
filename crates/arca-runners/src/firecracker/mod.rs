@@ -146,24 +146,31 @@ impl Drop for Claim<'_> {
     }
 }
 
-/// The slot of a snapshot try. Dropped, an unwind too, it is held for the try's name: only [`Taken::free`], after a
-/// confirmed end, frees it.
+/// The slot of a snapshot try, with the try's claim on its name. Dropped, an unwind too, the slot is held for the
+/// name: only [`Taken::free`], after a confirmed end, frees it. Either way the claim is given back once the slot is
+/// freed or held, and before anything is logged: a log write that stalls never hides the jail from the sweep.
 struct Taken<'a> {
     shared: &'a Shared,
     name: &'a str,
     slot: u32,
+    claim: Option<Claim<'a>>,
 }
 
 impl Taken<'_> {
-    fn free(self) {
+    fn free(mut self) {
         self.shared.release_slot(self.slot);
+        drop(self.claim.take());
         std::mem::forget(self);
     }
 }
 
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
-        self.shared.hold(self.name, self.slot);
+        let recorded = self.shared.record_hold(self.name, self.slot);
+        drop(self.claim.take());
+        if !recorded {
+            self.shared.say_held_already(self.name, self.slot);
+        }
     }
 }
 
@@ -479,13 +486,16 @@ impl Shared {
     /// (the pool's own, or its sweep's). A name held already keeps its older entry, and `slot` stays taken too: a slot
     /// lost until a restart is better than one used twice.
     fn hold(&self, name: &str, slot: u32) {
+        if !self.record_hold(name, slot) {
+            self.say_held_already(name, slot);
+        }
+    }
+
+    /// [`Self::hold`]'s bookkeeping, with nothing logged: false when `name` is held already.
+    fn record_hold(&self, name: &str, slot: u32) -> bool {
         let mut jobs = locked(&self.jobs);
         if jobs.contains_key(name) {
-            drop(jobs);
-            self.say(&format!(
-                "{name} is held already: slot {slot} stays taken until a restart"
-            ));
-            return;
+            return false;
         }
         jobs.insert(
             name.to_string(),
@@ -496,6 +506,13 @@ impl Shared {
                 made: false,
             },
         );
+        true
+    }
+
+    fn say_held_already(&self, name: &str, slot: u32) {
+        self.say(&format!(
+            "{name} is held already: slot {slot} stays taken until a restart"
+        ));
     }
 
     fn end(&self, name: &str) -> Result<(), LaunchError> {
@@ -511,8 +528,8 @@ impl Shared {
     /// snapshot with its root file. The microVM is never resumed after the snapshot.
     fn make_snapshot(&self, cpu: u32, mib: u64, key: &str) -> Result<(), LaunchError> {
         let name = format!("{}-s-{}", self.pool, &key[..8]);
-        // Claimed for the whole try, its slot's bookkeeping included.
-        let Some(_claim) = self.claim(&name) else {
+        // Claimed for the whole try, its slot's bookkeeping included, and given back before anything is logged.
+        let Some(claim) = self.claim(&name) else {
             return Err(LaunchError(format!(
                 "the snapshot jail {name} is being ended"
             )));
@@ -528,12 +545,13 @@ impl Shared {
                 self.release_slot(held.slot);
             }
         }
+        let slot = self.take_slot()?;
         let taken = Taken {
             shared: self,
             name: &name,
-            slot: self.take_slot()?,
+            slot,
+            claim: Some(claim),
         };
-        let slot = taken.slot;
         let made = (|| {
             let root = root_of(&self.helper.run(&Command::JailBoot {
                 pool: self.pool.clone(),
@@ -558,7 +576,7 @@ impl Shared {
         match self.end(&name) {
             Ok(()) => taken.free(),
             Err(error) => {
-                // Held before anything is logged.
+                // Held, and the claim given back, before anything is logged.
                 drop(taken);
                 self.say(&format!(
                     "the snapshot jail {name} could not be ended: {error}"
