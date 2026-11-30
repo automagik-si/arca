@@ -22,6 +22,12 @@ use sha2::{Digest as _, Sha256};
 
 /// Where the helper's settings are.
 pub const SETTINGS_PATH: &str = "/etc/arca/firecracker.json";
+/// Where the host's cgroup v2 hierarchy is mounted.
+pub const CGROUPS: &str = "/sys/fs/cgroup";
+/// Where the host's kernel lists its network devices, a tap among them.
+pub const NET_DEVICES: &str = "/sys/class/net";
+/// The tool `end` deletes a jail's tap with; a test supplies a stub of its own, as it supplies the device list.
+pub const IP: &str = "ip";
 /// The cgroup every jail is placed under.
 pub const PARENT_CGROUP: &str = "arca-fc";
 /// The most job machines one pool's subnet may hold: four hex digits in a tap's name.
@@ -49,6 +55,36 @@ pub const POOL_USERS: u32 = 1 << 14;
 pub const JAIL_USERS: u32 = POOLS * POOL_USERS;
 /// Where Firecracker's standard output and error go (the guest's serial console among them): nowhere on disk.
 pub const JAILER_OUTPUT: &str = "/dev/null";
+/// The umask the helper sets before anything else: a mode it makes is its own, never its caller's (a service manager's
+/// `UMask=0077`, which sudo keeps, made the jailer's folder 0700 and closed the jails to the launcher). The jailer
+/// alone runs under [`JAIL_UMASK`].
+pub const HELPER_UMASK: u32 = 0o022;
+/// The umask the jailer and its Firecracker run under: the sockets they make are the jail user's and the group's.
+pub const JAIL_UMASK: u32 = 0o007;
+/// The mode of every folder the helper makes outside a jail: the jailer's folder, the store's pool and class
+/// folders, the jails' cgroups.
+pub const FOLDER_MODE: u32 = 0o755;
+/// A jail's folder and its `root`: root's, with the jails' group.
+pub const JAIL_MODE: u32 = 0o750;
+/// In the jails' folder: the file a start locks while it makes a jail's folder and takes its lock ([`new_jail`]).
+pub const START_LOCK: &str = "arca-fc-start.lock";
+
+/// Sets [`HELPER_UMASK`]: the helper's first step, before it reads or makes anything.
+pub fn set_umask() {
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(HELPER_UMASK));
+}
+
+/// Makes `path` and the folders above it that are missing, and gives `path` `mode` whatever the umask.
+fn folder(path: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(mode)
+        .create(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
 
 /// The helper's settings, from its root-owned file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -753,29 +789,41 @@ pub fn jail_uid(settings: &Settings, users: u32, slot: u32) -> u32 {
     settings.uid_base + users * POOL_USERS + slot
 }
 
-/// Copies `from` to `to` copy-on-write when the file system can (a reflink: no block is copied), else in full.
-/// `true` when it was a reflink.
-pub fn clone_file(from: &Path, to: &Path) -> Result<bool, String> {
+/// Copies `from` to `to` copy-on-write when the file system can (a reflink: no block is copied), else in full, and
+/// gives the copy `mode` once it is complete. `true` when it was a reflink. Until then it is 0600, its owner's alone,
+/// so no one opens it partly filled or with more than its final mode; a copy that fails is removed.
+pub fn clone_file(from: &Path, to: &Path, mode: u32) -> Result<bool, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let source = fs::File::open(from).map_err(|error| format!("{}: {error}", from.display()))?;
     let target = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(to)
         .map_err(|error| format!("{}: {error}", to.display()))?;
-    if rustix::fs::ioctl_ficlone(&target, &source).is_ok() {
-        return Ok(true);
+    let reflink = rustix::fs::ioctl_ficlone(&target, &source).is_ok();
+    // In full, into the same file, when it was no reflink; then the mode, whatever the umask and never the source's.
+    let filled = if reflink {
+        Ok(0)
+    } else {
+        std::io::copy(&mut &source, &mut &target)
     }
-    drop(target);
-    fs::remove_file(to).map_err(|error| format!("{}: {error}", to.display()))?;
-    fs::copy(from, to).map_err(|error| format!("{}: {error}", to.display()))?;
-    Ok(false)
+    .and_then(|_| target.set_permissions(fs::Permissions::from_mode(mode)));
+    if let Err(error) = filled {
+        let why = format!("{}: {error}", to.display());
+        return Err(match fs::remove_file(to) {
+            Ok(()) => why,
+            Err(error) => format!("{why}; removing it: {error}"),
+        });
+    }
+    Ok(reflink)
 }
 
 fn link_or_clone(from: &Path, to: &Path) -> Result<(), String> {
     if fs::hard_link(from, to).is_ok() {
         return Ok(());
     }
-    clone_file(from, to).map(|_| ())
+    clone_file(from, to, 0o644).map(|_| ())
 }
 
 fn chown(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
@@ -783,8 +831,8 @@ fn chown(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn cgroup(name: &str) -> PathBuf {
-    Path::new("/sys/fs/cgroup").join(PARENT_CGROUP).join(name)
+fn cgroup(cgroups: &Path, name: &str) -> PathBuf {
+    cgroups.join(PARENT_CGROUP).join(name)
 }
 
 fn make_tap(pool: &str, subnet: &Subnet, slot: u32, uid: u32, gid: u32) -> Result<(), String> {
@@ -840,8 +888,11 @@ pub fn jailer_command(
         .args([
             "--cgroup-version",
             "2",
+            // jailer v1.18, cgroup v2 and no `--cgroup`: it writes its own pid into `<parent-cgroup>/cgroup.procs`
+            // when that folder exists (src/jailer/src/env.rs, `Env::new`), so the parent named is the jail's own
+            // cgroup, which `start_jail` makes. `arca-fc` alone put every jail's Firecracker in `arca-fc` itself.
             "--parent-cgroup",
-            PARENT_CGROUP,
+            &format!("{PARENT_CGROUP}/{name}"),
             "--new-pid-ns",
             "--daemonize",
         ])
@@ -861,15 +912,104 @@ pub fn jailer_command(
     Ok(jailer)
 }
 
-/// Starts the jailer on a jail whose files are in place.
-fn start_jail(settings: &Settings, name: &str, uid: u32) -> Result<(), String> {
-    let parent = Path::new("/sys/fs/cgroup").join(PARENT_CGROUP);
-    if !parent.exists() {
-        fs::create_dir(&parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+/// Starts the jailer on a jail whose files are in place, in the jail's own cgroup `arca-fc/<name>`, made first: the
+/// jailer joins it only when it is there. Its caller made the jail for `pool` and holds its lock ([`lock_jail`]). The
+/// placement is verified:
+/// once the jailer has exited, the cgroup must hold the jail's Firecracker. From the jailer's spawn on, any failure (the
+/// jailer's own, a cgroup that holds nothing or cannot be read, a root that cannot be given its mode) ends the jail
+/// under that lock, as `end` does, and the start fails naming it, and the end's failure too when there is one.
+pub fn start_jail(
+    settings: &Settings,
+    cgroups: &Path,
+    net: &Path,
+    ip: &str,
+    pool: &str,
+    name: &str,
+    uid: u32,
+) -> Result<(), String> {
+    folder(&cgroups.join(PARENT_CGROUP), FOLDER_MODE)?;
+    let group = cgroup(cgroups, name);
+    folder(&group, FOLDER_MODE)?;
+    let left = procs(&group)?;
+    if !left.is_empty() {
+        return Err(format!(
+            "the cgroup {} holds processes already: {}",
+            group.display(),
+            pids(&left)
+        ));
     }
-    // The jail's sockets are made by Firecracker under this mask: its user and the jails' group only.
-    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o007));
-    run_jailer(jailer_command(settings, name, uid)?)
+    let command = jailer_command(settings, name, uid)?;
+    // The jail's sockets are made by Firecracker under this mask: its user and the jails' group only. The jailer
+    // inherits it when it is spawned; the helper's own mask is put back once it has run, on every path.
+    let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(JAIL_UMASK));
+    let started = run_jailer(command);
+    rustix::process::umask(previous);
+    let placed = started.and_then(|()| {
+        if procs(&group)?.is_empty() {
+            return Err(format!(
+                "the jailer left the jail {name}'s cgroup empty: {}{}",
+                group.join("cgroup.procs").display(),
+                jailer_pid(settings, name)
+            ));
+        }
+        open_root(&settings.jail(name).join("root"))
+    });
+    let Err(why) = placed else {
+        return Ok(());
+    };
+    // The start made this jail for `pool` and holds its lock: the rollback needs no second read of its mark.
+    Err(match end_locked(settings, cgroups, net, ip, pool, name) {
+        Ok(()) => format!(
+            "{why}; the jail's cgroup, tap and folder are removed, not a process the jailer placed outside that cgroup"
+        ),
+        Err(error) => format!("{why}; ending it: {error}"),
+    })
+}
+
+/// What a start whose cgroup holds nothing quotes for its caller's log: the pid jailer v1.18's daemon writes in the
+/// jail's root, `<exec file>.pid` (`save_exec_file_pid`, env.rs), after the process the helper waits for has exited, so
+/// it may not be there yet. Read without following a link or waiting, and quoted only as a number; empty otherwise.
+fn jailer_pid(settings: &Settings, name: &str) -> String {
+    use rustix::fs::{Mode, OFlags};
+    let path = settings
+        .jail(name)
+        .join("root")
+        .join(format!("{}.pid", settings.exec_name()));
+    let mut text = [0_u8; 16];
+    rustix::fs::open(
+        &path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .and_then(|file| rustix::io::read(&file, &mut text))
+    .ok()
+    .and_then(|read| {
+        std::str::from_utf8(&text[..read])
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+    })
+    .map(|pid| format!("; the jailer's pid file {} reads {pid}", path.display()))
+    .unwrap_or_default()
+}
+
+/// Gives a started jail's root its mode [`JAIL_MODE`] again. jailer v1.18 makes the chroot root `0700`, owned by the
+/// jail's user (`setup_jailed_folder` on "/" after its `chroot`, env.rs), before the process the helper waits for
+/// exits; Firecracker binds its sockets there under [`JAIL_UMASK`], to its user and the jails' group, and the
+/// launcher, in that group only, passes through the root to them and to the log. Only the mode changes: the owner
+/// stays the jail's user. The folder is opened without following a link; its parent, root's and the group's
+/// read-only, cannot be written by the jail's user.
+fn open_root(root: &Path) -> Result<(), String> {
+    use rustix::fs::{Mode, OFlags};
+    let failed = |error: rustix::io::Errno| format!("{}: {error}", root.display());
+    let folder = rustix::fs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(failed)?;
+    rustix::fs::fchmod(&folder, Mode::from_raw_mode(JAIL_MODE)).map_err(failed)
 }
 
 /// Runs the jailer until it has started Firecracker: its status says whether the jail started, and a failure quotes
@@ -881,7 +1021,7 @@ pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
         .map_err(|error| format!("the jailer: {error}"))?;
     let (sent, errors) = std::sync::mpsc::channel();
     if let Some(mut pipe) = jailer.stderr.take() {
-        std::thread::spawn(move || {
+        let reader = std::thread::Builder::new().spawn(move || {
             let (mut kept, mut chunk) = (Vec::new(), [0u8; 8192]);
             while let Ok(read @ 1..) = pipe.read(&mut chunk) {
                 let room = JAILER_ERRORS_MAX.saturating_sub(kept.len());
@@ -889,6 +1029,14 @@ pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
             }
             let _ = sent.send(kept);
         });
+        // A reader that cannot start is the start's failure, never a panic: the jailer is killed, and the caller's
+        // rollback ends what it made.
+        if let Err(error) = reader {
+            return Err(format!(
+                "the jailer's error reader: {error}{}",
+                kill(&mut jailer)
+            ));
+        }
     }
     // What the jailer wrote before it exited is in the pipe: a short wait for its end, never a long one.
     let quoted = || {
@@ -911,51 +1059,138 @@ pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
             };
         }
         if Instant::now() > until {
-            let _ = jailer.kill();
-            return Err(format!("the jailer did not start in 10 s: {}", quoted()));
+            let killed = kill(&mut jailer);
+            return Err(format!(
+                "the jailer did not start in 10 s: {}{killed}",
+                quoted()
+            ));
         }
         std::thread::sleep(Duration::from_millis(1));
     }
 }
 
-/// A new jail folder of the pool, with its mark; its `root` folder is the chroot.
-pub fn new_jail(settings: &Settings, pool: &str, name: &str) -> Result<PathBuf, String> {
+/// Kills the jailer and reaps it only if it has exited already: the helper never waits on it after a kill. What it
+/// answers is added to the start's error: nothing, or that the kill failed.
+fn kill(jailer: &mut std::process::Child) -> String {
+    match jailer.kill() {
+        Ok(()) => {
+            let _ = jailer.try_wait();
+            String::new()
+        }
+        Err(error) => format!("; killing the jailer failed: {error}"),
+    }
+}
+
+/// A new jail folder of the pool, with its mark, and its lock ([`lock_jail`]), which the start holds until its jail is
+/// placed; its `root` folder is the chroot.
+pub fn new_jail(
+    settings: &Settings,
+    pool: &str,
+    name: &str,
+) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
+    new_jail_then(settings, pool, name, || ())
+}
+
+/// [`new_jail`], which calls `between` once the jail's folder is made and before its lock is held: for a test of what
+/// an end and another start of the same name may do meanwhile.
+pub fn new_jail_then(
+    settings: &Settings,
+    pool: &str,
+    name: &str,
+    between: impl FnOnce(),
+) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
     use std::os::unix::fs::DirBuilderExt as _;
     let jail = settings.jail(name);
+    let root = jail.join("root");
+    let parent = jail.parent().ok_or("a jail has a parent folder")?;
+    // The jailer's folder for every jail: nobody else may write it (`Settings::check` refuses it otherwise), and the
+    // launcher passes through it to the jail's sockets. Its mode is set each time, so one a caller's umask closed is
+    // opened again.
+    folder(parent, FOLDER_MODE)?;
+    // Making the jail's folder and taking its lock are one step: every start holds the lock of [`START_LOCK`], one file
+    // in the jails' folder, 0600 and so the helper's (root's) alone, made when missing and never removed, from before it
+    // looks for the name until it holds the new folder's lock, so no other start can make the name again meanwhile. An
+    // end in between finds no mark yet and refuses, ending nothing. So the lock taken is on the folder this start made.
+    let starting = settings.jails.join(START_LOCK);
+    let making = rustix::fs::open(
+        &starting,
+        OFlags::RDONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .and_then(|making| rustix::fs::fchmod(&making, Mode::from_raw_mode(0o600)).map(|()| making))
+    .and_then(|making| rustix::fs::flock(&making, FlockOperation::LockExclusive).map(|()| making))
+    .map_err(|error| format!("{}: {error}", starting.display()))?;
     if fs::symlink_metadata(&jail).is_ok() {
         return Err(format!("the jail {name} exists already"));
     }
-    let root = jail.join("root");
-    let parent = jail.parent().ok_or("a jail has a parent folder")?;
-    // The jailer's folder for every jail: nobody else may write it (`Settings::check` refuses it otherwise).
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(parent)
-        .map_err(|error| format!("{}: {error}", parent.display()))?;
     let root_user = rustix::process::geteuid().is_root();
-    for folder in [&jail, &root] {
+    let new_folder = |folder: &Path| {
         fs::DirBuilder::new()
-            .mode(0o750)
+            .mode(JAIL_MODE)
             .create(folder)
             .map_err(|error| format!("{}: {error}", folder.display()))?;
-        fs::set_permissions(folder, fs::Permissions::from_mode(0o750))
-            .map_err(|error| format!("{}: {error}", folder.display()))?;
-        if root_user {
-            chown(folder, 0, settings.gid)?;
-        }
-    }
+        fs::set_permissions(folder, fs::Permissions::from_mode(JAIL_MODE))
+            .map_err(|error| format!("{}: {error}", folder.display()))
+            .and_then(|()| {
+                if root_user {
+                    chown(folder, 0, settings.gid)
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(|why| unmade(folder, why))
+    };
+    new_folder(&jail)?;
+    between();
+    // From here on a failure removes the folder this start made, under the lock it holds then: [`START_LOCK`]'s,
+    // then the jail's own. No Firecracker, cgroup or tap of it is there yet.
+    let lock = match lock_jail(&jail) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Err(format!("the jail {name} was ended while it started")),
+        Err(why) => return Err(unmade(&jail, why)),
+    };
+    drop(making);
     let log = root.join(FIRECRACKER_LOG);
-    rustix::fs::mkfifoat(
-        rustix::fs::CWD,
-        &log,
-        rustix::fs::Mode::from_raw_mode(0o640),
-    )
-    .map_err(|error| format!("{}: {error}", log.display()))?;
-    fs::set_permissions(&log, fs::Permissions::from_mode(0o640))
+    let mark = jail.join("arca-pool");
+    let made = new_folder(&root).and_then(|()| {
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &log,
+            rustix::fs::Mode::from_raw_mode(0o640),
+        )
         .map_err(|error| format!("{}: {error}", log.display()))?;
-    fs::write(jail.join("arca-pool"), pool).map_err(|error| format!("the jail's mark: {error}"))?;
-    Ok(root)
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o640))
+            .map_err(|error| format!("{}: {error}", log.display()))?;
+        fs::write(&mark, pool).map_err(|error| format!("{}: {error}", mark.display()))
+    });
+    match made {
+        Ok(()) => Ok((root, lock)),
+        Err(why) => Err(unmade(&jail, why)),
+    }
+}
+
+/// `why`, once the folder `made`, which a failed start made, is removed; and the removal's own failure when there is one.
+fn unmade(made: &Path, why: String) -> String {
+    match fs::remove_dir_all(made) {
+        Ok(()) => why,
+        Err(error) => format!("{why}; removing {}: {error}", made.display()),
+    }
+}
+
+/// Writes the jail's slot mark `arca-slot`, which a start writes before it makes the jail's tap and which `end` reads
+/// to delete it. A write that fails removes the mark, so an end reads none (no tap was made) rather than an empty one.
+pub fn mark_slot(jail: &Path, slot: u32) -> Result<(), String> {
+    let mark = jail.join("arca-slot");
+    fs::write(&mark, slot.to_string()).map_err(|error| {
+        let why = format!("{}: {error}", mark.display());
+        match fs::remove_file(&mark) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                format!("{why}; removing it: {error}")
+            }
+            _ => why,
+        }
+    })
 }
 
 /// Moves one file a jail made into the store, owned like the store and read only. A link, or a file with another
@@ -992,36 +1227,226 @@ fn keep_file(from: &Path, to: &Path, owner: (u32, u32)) -> Result<(), String> {
     Ok(())
 }
 
-fn end(settings: &Settings, pool: &str, name: &str) -> Result<(), String> {
+/// The processes a cgroup holds, from its `cgroup.procs`; an error naming it when it cannot be read.
+fn procs(group: &Path) -> Result<Vec<u32>, String> {
+    let path = group.join("cgroup.procs");
+    Ok(fs::read_to_string(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .split_whitespace()
+        .filter_map(|pid| pid.parse().ok())
+        .collect())
+}
+
+/// Takes the jail folder `jail`'s lock, an exclusive `flock` held while the answer is open: a start holds it from
+/// making the folder ([`new_jail`]) until its jail's placement is verified, an end throughout, so the two never
+/// interleave. `None` when the folder is not there (any more): an end that had the lock first removed it.
+pub fn lock_jail(jail: &Path) -> Result<Option<rustix::fd::OwnedFd>, String> {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    use rustix::io::Errno;
+    let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", jail.display());
+    for _ in 0..3 {
+        let folder = match rustix::fs::open(
+            jail,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(folder) => folder,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(failed(&error)),
+        };
+        rustix::fs::flock(&folder, FlockOperation::LockExclusive)
+            .map_err(|error| failed(&error))?;
+        // The folder locked is the one at the path still: an end may have removed it, and a start made another,
+        // while this waited.
+        let held = rustix::fs::fstat(&folder).map_err(|error| failed(&error))?;
+        match rustix::fs::lstat(jail) {
+            Ok(now) if (now.st_dev, now.st_ino) == (held.st_dev, held.st_ino) => {
+                return Ok(Some(folder));
+            }
+            Ok(_) => {}
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(failed(&error)),
+        }
+    }
+    Err(failed(&"the folder kept changing while it was locked"))
+}
+
+fn pids(pids: &[u32]) -> String {
+    pids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Ends the pool's jail `name`: its processes, its tap, its folder. `cgroups` is the host's cgroup v2 hierarchy
+/// ([`CGROUPS`]). It kills the jail's cgroup `arca-fc/<name>` by its `cgroup.kill` and answers success only once that
+/// cgroup reads `populated 0` and is removed (see [`END_WAIT`]), and its tap is gone; otherwise the jail stays, with its
+/// tap and its slot mark, for the next end.
+/// It holds the jail's lock throughout (see [`lock_jail`]), so it waits for a start of the same jail to be placed. With
+/// no jail folder there is nothing to end: a jail's cgroup and tap are made after its folder and removed before it.
+pub fn end_jail(
+    settings: &Settings,
+    cgroups: &Path,
+    net: &Path,
+    ip: &str,
+    pool: &str,
+    name: &str,
+) -> Result<(), String> {
     let jail = settings.jail(name);
-    let marked = fs::read_to_string(jail.join("arca-pool")).ok();
-    if jail.exists() && marked.as_deref() != Some(pool) {
+    let Some(_lock) = lock_jail(&jail)? else {
+        return Ok(());
+    };
+    if fs::read_to_string(jail.join("arca-pool")).ok().as_deref() != Some(pool) {
         return Err(format!("the jail {name} is not pool {pool}'s"));
     }
-    let group = cgroup(name);
-    if group.exists() {
-        let _ = fs::write(group.join("cgroup.kill"), "1");
-        let until = Instant::now() + Duration::from_secs(5);
-        while fs::read_to_string(group.join("cgroup.procs"))
-            .is_ok_and(|procs| !procs.trim().is_empty())
-        {
-            if Instant::now() > until {
-                return Err(format!("the jail {name}'s processes did not end"));
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        fs::remove_dir(&group).map_err(|error| format!("{}: {error}", group.display()))?;
-    }
-    if let Some(slot) = fs::read_to_string(jail.join("arca-slot"))
-        .ok()
-        .and_then(|slot| slot.trim().parse().ok())
-    {
-        let _ = sh("ip", &["link", "del", &tap_name(pool, slot)]);
-    }
+    end_locked(settings, cgroups, net, ip, pool, name)
+}
+
+/// [`end_jail`]'s work, for a caller that holds the jail's lock already and has checked its pool.
+fn end_locked(
+    settings: &Settings,
+    cgroups: &Path,
+    net: &Path,
+    ip: &str,
+    pool: &str,
+    name: &str,
+) -> Result<(), String> {
+    let jail = settings.jail(name);
+    end_cgroup(cgroups, &cgroup(cgroups, name)).map_err(|why| format!("the jail {name}: {why}"))?;
+    end_tap(&jail.join("arca-slot"), net, ip, pool)?;
     if jail.exists() {
         fs::remove_dir_all(&jail).map_err(|error| format!("{}: {error}", jail.display()))?;
     }
     Ok(())
+}
+
+/// Deletes the tap of the jail whose slot mark is `mark` with the tool `ip` ([`IP`]). No mark: the start never reached its tap (`jail-boot` and
+/// `jail-restore` write it before they make the tap). A mark that cannot be read or holds no slot is an error naming
+/// it (as is a slot no pool's subnet holds), and so is a tap still in the host's device list `net` ([`NET_DEVICES`]) after a failed delete: the jail and its
+/// mark stay for the next end. A tap a list that is there does not hold is already gone.
+fn end_tap(mark: &Path, net: &Path, ip: &str, pool: &str) -> Result<(), String> {
+    let text = match fs::read_to_string(mark) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{}: {error}", mark.display())),
+    };
+    // Read as a start's slot argument is: digits only.
+    let slot: u32 =
+        number(&text, "slot").map_err(|error| format!("{}: {error}", mark.display()))?;
+    // A start's slot is inside its subnet, and the largest a pool may have, a `/16`, holds [`POOL_USERS`].
+    if slot >= POOL_USERS {
+        return Err(format!(
+            "{}: slot {slot} is outside every pool's subnet",
+            mark.display()
+        ));
+    }
+    let tap = tap_name(pool, slot);
+    let Err(why) = sh(ip, &["link", "del", &tap]) else {
+        return Ok(());
+    };
+    // Whether the tap is there is the kernel's answer, never the tool's message.
+    let device = net.join(&tap);
+    match fs::symlink_metadata(&device) {
+        // Absent from a list that is there: a missing or partial sysfs is no answer.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(net) {
+                Ok(list) if list.is_dir() => Ok(()),
+                Ok(_) => Err(format!(
+                    "the tap {tap}: {why}; {}: not a folder",
+                    net.display()
+                )),
+                Err(error) => Err(format!("the tap {tap}: {why}; {}: {error}", net.display())),
+            }
+        }
+        Err(error) => Err(format!(
+            "the tap {tap}: {why}; {}: {error}",
+            device.display()
+        )),
+        Ok(_) => Err(format!("the tap {tap} is still there: {why}")),
+    }
+}
+
+/// How long `end` waits, after writing `cgroup.kill`, for the jail's cgroup to read `populated 0` and be removed.
+pub const END_WAIT: Duration = Duration::from_secs(5);
+
+/// Kills every process of the cgroup `group` by its `cgroup.kill`, waits until its `cgroup.events` reads
+/// `populated 0`, then removes it. A cgroup that is not there is already ended, once `root`, the cgroup v2 tree it is
+/// in, is there: its own `cgroup.controllers` can be read (otherwise it fails naming `root`). It fails closed, naming
+/// the path: a `group` that is a link or a file, a missing `cgroup.kill` (it never creates one), any read or write
+/// error, an events file it cannot read, or a cgroup still populated [`END_WAIT`] after the kill.
+fn end_cgroup(root: &Path, group: &Path) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::FileExt as _;
+    let named = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+    match fs::symlink_metadata(group) {
+        // Absent from a tree that is there: an unmounted or hidden tree is no answer.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return fs::read(root.join("cgroup.controllers"))
+                .map(|_| ())
+                .map_err(|error| {
+                    format!(
+                        "the cgroup root {}: no cgroup v2 tree (cgroup.controllers: {error})",
+                        root.display()
+                    )
+                });
+        }
+        Err(error) => return Err(named(group, error)),
+        // A link or a file is no cgroup of the jail's: nothing is opened or written through it.
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!("{}: not a cgroup folder", group.display()));
+        }
+        Ok(_) => {}
+    }
+    // Opened before the kill, so the wait reads this cgroup's own events even as the kernel tears it down.
+    let events_path = group.join("cgroup.events");
+    let events = fs::File::open(&events_path).map_err(|error| named(&events_path, error))?;
+    let kill = group.join("cgroup.kill");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&kill)
+        .and_then(|mut file| file.write_all(b"1"))
+        .map_err(|error| named(&kill, error))?;
+    let until = Instant::now() + END_WAIT;
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let read = events
+            .read_at(&mut buffer, 0)
+            .map_err(|error| named(&events_path, error))?;
+        let text = String::from_utf8_lossy(&buffer[..read]);
+        match text
+            .lines()
+            .find_map(|line| line.strip_prefix("populated "))
+        {
+            Some("0") => break,
+            Some("1") => {}
+            _ => {
+                return Err(format!(
+                    "{}: no populated 0 or 1 in {text:?}",
+                    events_path.display()
+                ));
+            }
+        }
+        if Instant::now() > until {
+            return Err(format!(
+                "{}: still populated {} s after cgroup.kill",
+                events_path.display(),
+                END_WAIT.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    loop {
+        match fs::remove_dir(group) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.raw_os_error() == Some(rustix::io::Errno::BUSY.raw_os_error())
+                    && Instant::now() <= until =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => return Err(named(group, error)),
+        }
+    }
 }
 
 /// Does one command as root, with the helper's settings. Its answer is what the helper prints.
@@ -1066,17 +1491,23 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             users,
         } => {
             let uid = jail_uid(settings, *users, *slot);
-            let root = new_jail(settings, pool, name)?;
-            fs::write(settings.jail(name).join("arca-slot"), slot.to_string())
-                .map_err(|error| error.to_string())?;
+            // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
+            let (root, _lock) = new_jail(settings, pool, name)?;
+            mark_slot(&settings.jail(name), *slot)?;
             link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))?;
-            let reflink = clone_file(&settings.images.join(rootfs), &root.join(ROOT_DISK))?;
+            let reflink = clone_file(&settings.images.join(rootfs), &root.join(ROOT_DISK), 0o600)?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
             chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
-            fs::set_permissions(root.join(ROOT_DISK), fs::Permissions::from_mode(0o600))
-                .map_err(|error| error.to_string())?;
             make_tap(pool, subnet, *slot, uid, settings.gid)?;
-            start_jail(settings, name, uid)?;
+            start_jail(
+                settings,
+                Path::new(CGROUPS),
+                Path::new(NET_DEVICES),
+                IP,
+                pool,
+                name,
+                uid,
+            )?;
             Ok(json!({ "root": root, "reflink": reflink }).to_string())
         }
         Command::JailRestore {
@@ -1092,19 +1523,25 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             if !class.join(SNAPSHOT_MEMORY).is_file() {
                 return Err(format!("pool {pool} has no snapshot {key}"));
             }
-            let root = new_jail(settings, pool, name)?;
-            fs::write(settings.jail(name).join("arca-slot"), slot.to_string())
-                .map_err(|error| error.to_string())?;
-            let reflink = clone_file(&class.join(ROOT_DISK), &root.join(ROOT_DISK))?;
+            // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
+            let (root, _lock) = new_jail(settings, pool, name)?;
+            mark_slot(&settings.jail(name), *slot)?;
+            let reflink = clone_file(&class.join(ROOT_DISK), &root.join(ROOT_DISK), 0o600)?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
             chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
-            fs::set_permissions(root.join(ROOT_DISK), fs::Permissions::from_mode(0o600))
-                .map_err(|error| error.to_string())?;
             for file in [SNAPSHOT_STATE, SNAPSHOT_MEMORY] {
                 link_or_clone(&class.join(file), &root.join(file))?;
             }
             make_tap(pool, subnet, *slot, uid, settings.gid)?;
-            start_jail(settings, name, uid)?;
+            start_jail(
+                settings,
+                Path::new(CGROUPS),
+                Path::new(NET_DEVICES),
+                IP,
+                pool,
+                name,
+                uid,
+            )?;
             Ok(json!({ "root": root, "reflink": reflink }).to_string())
         }
         Command::Keep { pool, name, key } => {
@@ -1112,7 +1549,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             if fs::read_to_string(jail.join("arca-pool")).ok().as_deref() != Some(pool.as_str()) {
                 return Err(format!("the jail {name} is not pool {pool}'s"));
             }
-            let group = cgroup(name);
+            let group = cgroup(Path::new(CGROUPS), name);
             if group.exists() {
                 let _ = fs::write(group.join("cgroup.kill"), "1");
             }
@@ -1121,7 +1558,11 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             let store = fs::metadata(&settings.store)
                 .map_err(|error| format!("{}: {error}", settings.store.display()))?;
             let _ = fs::remove_dir_all(&part);
-            fs::create_dir_all(&part).map_err(|error| format!("{}: {error}", part.display()))?;
+            // The pool folder gets its mode only when the helper makes it: an existing one keeps its mode and owner.
+            if !settings.store.join(pool).is_dir() {
+                folder(&settings.store.join(pool), FOLDER_MODE)?;
+            }
+            folder(&part, FOLDER_MODE)?;
             let kept = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY]
                 .iter()
                 .try_for_each(|file| {
@@ -1152,24 +1593,36 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             }
             Ok(json!({ "removed": removed }).to_string())
         }
-        Command::End { pool, name } => end(settings, pool, name).map(|()| String::new()),
-        Command::List { pool } => {
-            let mut names: Vec<String> = fs::read_dir(settings.jails.join(settings.exec_name()))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|entry| {
-                    fs::read_to_string(entry.path().join("arca-pool"))
-                        .ok()
-                        .as_deref()
-                        == Some(pool.as_str())
-                })
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            Ok(json!(names).to_string())
-        }
+        Command::End { pool, name } => end_jail(
+            settings,
+            Path::new(CGROUPS),
+            Path::new(NET_DEVICES),
+            IP,
+            pool,
+            name,
+        )
+        .map(|()| String::new()),
+        Command::List { pool } => list_jails(settings, pool),
     }
+}
+
+/// The pool's jails, as the helper answers `list`: the folders marked with the pool's name. The launcher ends each at
+/// its start, and its sweep ends those it does not know.
+pub fn list_jails(settings: &Settings, pool: &str) -> Result<String, String> {
+    let names: std::collections::BTreeSet<String> =
+        fs::read_dir(settings.jails.join(settings.exec_name()))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                fs::read_to_string(entry.path().join("arca-pool"))
+                    .ok()
+                    .as_deref()
+                    == Some(pool)
+            })
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+    Ok(json!(names).to_string())
 }
 
 /// A file's owner and mode, for the helper's check of its own settings file: root's, and nobody else may write it.

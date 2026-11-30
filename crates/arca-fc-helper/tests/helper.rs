@@ -5,35 +5,51 @@
 //! that need root (a tap, nftables, the jailer under its chroot) are the lab's.
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arca_fc_helper::{
-    FIRECRACKER_LOG, GUEST_MAC, JAILER_ERRORS_MAX, KeyInputs, POOL_USERS, POOLS, Settings, Subnet,
-    forward_blockers, host_cpu, jail_uid, jailer_command, key_of, new_jail, nft_rules, pool_tag,
-    run_jailer,
+    FIRECRACKER_LOG, GUEST_MAC, JAILER_ERRORS_MAX, KeyInputs, PARENT_CGROUP, POOL_USERS, POOLS,
+    START_LOCK, Settings, Subnet, clone_file, end_jail, forward_blockers, host_cpu, jail_uid,
+    jailer_command, key_of, list_jails, mark_slot, new_jail, new_jail_then, nft_rules, pool_tag,
+    run_jailer, start_jail, tap_name,
 };
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
 const KEY: &str = "0123456789abcdef";
 const BOOT: &str = "fedcba9876543210";
 
-/// A lab of the helper's folders under `/tmp`, closed to others, with its settings file.
+/// A lab of the helper's folders, `dir`, inside a private top folder under `/tmp`, with its settings file.
 struct Lab {
+    top: PathBuf,
     dir: PathBuf,
     settings: PathBuf,
 }
 
 impl Lab {
     fn new() -> Self {
-        let dir = PathBuf::from("/tmp").join(format!(
-            "afh-{}-{}",
-            std::process::id(),
-            SCRATCH.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&dir);
+        // The top folder is made new and 0700 by the mkdir itself: its creation fails when the name is there, and
+        // another name is tried, at most 64, so nothing that was there before is used or removed. Its removal
+        // ([`Lab`]'s drop) is armed at once. What a test opens up on purpose is inside it.
+        let top = (0..64)
+            .map(|_| {
+                let n = SCRATCH.fetch_add(1, Ordering::SeqCst);
+                PathBuf::from("/tmp").join(format!("afh-{}-{n}", std::process::id()))
+            })
+            .find_map(|top| match fs::DirBuilder::new().mode(0o700).create(&top) {
+                Ok(()) => Some(top),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(error) => panic!("{}: {error}", top.display()),
+            })
+            .expect("64 lab folder names under /tmp are all taken: remove the stale afh-* folders");
+        let dir = top.join("lab");
+        let lab = Self {
+            settings: dir.join("firecracker.json"),
+            dir: dir.clone(),
+            top,
+        };
         for folder in ["bin", "jails/firecracker", "store", "images"] {
             fs::create_dir_all(dir.join(folder)).expect("folder");
         }
@@ -42,9 +58,8 @@ impl Lab {
         }
         fs::write(dir.join("bin/firecracker"), "firecracker").expect("firecracker");
         fs::write(dir.join("bin/jailer"), "jailer").expect("jailer");
-        let settings = dir.join("firecracker.json");
         fs::write(
-            &settings,
+            &lab.settings,
             serde_json::json!({
                 "firecracker": dir.join("bin/firecracker"),
                 "jailer": dir.join("bin/jailer"),
@@ -57,7 +72,25 @@ impl Lab {
             .to_string(),
         )
         .expect("settings");
-        Self { dir, settings }
+        // The lab's `ip`: it records what it was asked and changes nothing, failing as `ip` does without the right to.
+        write_stub(
+            Path::new(&lab.ip()),
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> {}\necho 'ip: the lab changes no device' >&2\nexit 2\n",
+                lab.dir.join("ip.calls").display()
+            ),
+        );
+        fs::set_permissions(lab.ip(), fs::Permissions::from_mode(0o755)).expect("mode");
+        lab
+    }
+
+    /// The lab of a test that runs the helper's binary: such a test refuses root before it touches the filesystem.
+    fn user() -> Self {
+        assert!(
+            !rustix::process::geteuid().is_root(),
+            "the helper's tests run the binary as a user, never as root"
+        );
+        Self::new()
     }
 
     fn settings(&self) -> Settings {
@@ -65,6 +98,11 @@ impl Lab {
     }
 
     fn helper(&self, args: &[&str]) -> Output {
+        // As root the binary ignores `ARCA_FC_HELPER_SETTINGS` and acts on the host's own settings, jails and store.
+        assert!(
+            !rustix::process::geteuid().is_root(),
+            "the helper's tests run the binary as a user, never as root"
+        );
         std::process::Command::new(env!("CARGO_BIN_EXE_arca-fc-helper"))
             .env("ARCA_FC_HELPER_SETTINGS", &self.settings)
             .args(args)
@@ -83,6 +121,18 @@ impl Lab {
         jail
     }
 
+    /// The lab's list of the host's network devices (`/sys/class/net`): a folder per device, none at first.
+    fn net(&self) -> PathBuf {
+        let net = self.dir.join("net");
+        fs::create_dir_all(&net).expect("net");
+        net
+    }
+
+    /// The stub the lab's ends delete a tap with, in place of the host's `ip`; what it was asked is in `ip.calls`.
+    fn ip(&self) -> String {
+        self.dir.join("bin/ip").display().to_string()
+    }
+
     fn store(&self) -> PathBuf {
         self.dir.join("store")
     }
@@ -90,7 +140,7 @@ impl Lab {
 
 impl Drop for Lab {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        let _ = fs::remove_dir_all(&self.top);
     }
 }
 
@@ -123,7 +173,7 @@ fn write_stub(path: &Path, script: &str) {
 
 #[test]
 fn arguments_outside_the_command_set_are_refused_before_anything() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     lab.jail("acme-0-1", "acme", &[]);
     for args in [
         vec!["bogus"],
@@ -168,7 +218,7 @@ fn arguments_outside_the_command_set_are_refused_before_anything() {
 
 #[test]
 fn list_names_the_pools_jails_only() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     lab.jail("acme-0-2", "acme", &[]);
     lab.jail("acme-0-1", "acme", &[]);
     lab.jail("acme-0-3", "acme-two", &[]);
@@ -179,7 +229,7 @@ fn list_names_the_pools_jails_only() {
 
 #[test]
 fn end_refuses_a_jail_of_another_pool_and_ends_its_own() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     let foreign = lab.jail("acme-0-1", "other", &["rootfs.ext4"]);
     let own = lab.jail("acme-0-2", "acme", &["rootfs.ext4"]);
     let refused = lab.helper(&["end", "acme", "acme-0-1"]);
@@ -194,31 +244,36 @@ fn end_refuses_a_jail_of_another_pool_and_ends_its_own() {
 
 #[test]
 fn keep_moves_a_snapshot_into_the_store_read_only_and_owned_like_it() {
-    let lab = Lab::new();
-    let jail = lab.jail(
-        "acme-s-1",
-        "acme",
-        &["rootfs.ext4", "snap.state", "snap.mem"],
-    );
-    let output = lab.helper(&["keep", "acme", "acme-s-1", KEY]);
-    assert!(output.status.success(), "{output:?}");
-    let class = lab.store().join("acme").join(KEY);
-    let owner = fs::metadata(lab.store()).expect("store").uid();
-    for file in ["rootfs.ext4", "snap.state", "snap.mem"] {
-        let kept = class.join(file);
-        assert_eq!(
-            fs::read_to_string(&kept).expect("kept"),
-            format!("{file} of acme-s-1")
-        );
-        assert_eq!(mode(&kept), 0o444, "{file}");
-        assert_eq!(fs::metadata(&kept).expect("kept").uid(), owner, "{file}");
-        assert!(!jail.join("root").join(file).exists());
+    let lab = Lab::user();
+    // A missing pool folder is made with the helper's folder mode; one that exists keeps the mode it has.
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(lab.store().join("beta"))
+        .expect("closed pool");
+    for (pool, pool_mode) in [("acme", 0o755), ("beta", 0o700)] {
+        let name = format!("{pool}-s-1");
+        let jail = lab.jail(&name, pool, &["rootfs.ext4", "snap.state", "snap.mem"]);
+        let output = lab.helper(&["keep", pool, &name, KEY]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(mode(&lab.store().join(pool)), pool_mode, "{pool}");
+        let class = lab.store().join(pool).join(KEY);
+        let owner = fs::metadata(lab.store()).expect("store").uid();
+        for file in ["rootfs.ext4", "snap.state", "snap.mem"] {
+            let kept = class.join(file);
+            assert_eq!(
+                fs::read_to_string(&kept).expect("kept"),
+                format!("{file} of {name}")
+            );
+            assert_eq!(mode(&kept), 0o444, "{file}");
+            assert_eq!(fs::metadata(&kept).expect("kept").uid(), owner, "{file}");
+            assert!(!jail.join("root").join(file).exists());
+        }
     }
 }
 
 #[test]
 fn keep_refuses_a_link_planted_in_the_jail() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     let jail = lab.jail("acme-s-1", "acme", &["rootfs.ext4", "snap.state"]);
     let outside = lab.dir.join("outside");
     fs::write(&outside, "not the helper's").expect("outside");
@@ -244,7 +299,7 @@ fn keep_refuses_a_link_planted_in_the_jail() {
 
 #[test]
 fn keep_refuses_another_pools_jail() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     lab.jail(
         "acme-s-1",
         "other",
@@ -257,7 +312,7 @@ fn keep_refuses_another_pools_jail() {
 
 #[test]
 fn prune_deletes_only_the_pools_unlisted_snapshots() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     for class in [
         "acme/0000000000000001",
         "acme/0000000000000002",
@@ -282,7 +337,7 @@ fn prune_deletes_only_the_pools_unlisted_snapshots() {
 
 #[test]
 fn key_answers_the_key_and_whether_the_store_has_it() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     fs::write(lab.dir.join("images/vmlinux"), "kernel").expect("kernel");
     fs::write(lab.dir.join("images/root.ext4"), "root").expect("root");
     let ask = |boot: &str| {
@@ -309,7 +364,7 @@ fn key_answers_the_key_and_whether_the_store_has_it() {
 
 #[test]
 fn folders_another_user_may_write_are_refused() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     assert!(lab.helper(&["list", "acme"]).status.success());
     for folder in ["jails", "store", "images", ""] {
         let path = lab.dir.join(folder);
@@ -328,7 +383,7 @@ fn folders_another_user_may_write_are_refused() {
 #[test]
 fn a_jail_is_made_closed_to_others_whatever_the_umask() {
     let lab = Lab::new();
-    let root = new_jail(&lab.settings(), "acme", "acme-0-7").expect("jail");
+    let (root, _lock) = new_jail(&lab.settings(), "acme", "acme-0-7").expect("jail");
     assert_eq!(mode(&root), 0o750);
     assert_eq!(mode(root.parent().expect("jail")), 0o750);
     assert!(
@@ -356,7 +411,7 @@ fn firecrackers_output_goes_to_no_file() {
         ),
     );
     fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
-    let root = new_jail(&lab.settings(), "acme", "acme-0-9").expect("jail");
+    let (root, _lock) = new_jail(&lab.settings(), "acme", "acme-0-9").expect("jail");
     run_jailer(jailer_command(&lab.settings(), "acme-0-9", 200_009).expect("command"))
         .expect("the fake jailer ran");
     assert_eq!(
@@ -588,7 +643,7 @@ fn the_jailers_own_errors_are_quoted_and_capped() {
 fn a_jail_has_its_firecracker_log_as_a_fifo_closed_to_others() {
     use std::os::unix::fs::FileTypeExt as _;
     let lab = Lab::new();
-    let root = new_jail(&lab.settings(), "acme", "acme-0-b").expect("jail");
+    let (root, _lock) = new_jail(&lab.settings(), "acme", "acme-0-b").expect("jail");
     let log = fs::symlink_metadata(root.join(FIRECRACKER_LOG)).expect("the log");
     assert!(log.file_type().is_fifo(), "a FIFO, never a file that grows");
     assert_eq!(log.mode() & 0o7777, 0o640);
@@ -596,7 +651,7 @@ fn a_jail_has_its_firecracker_log_as_a_fifo_closed_to_others() {
 
 #[test]
 fn the_jails_folder_itself_is_never_a_shared_sticky_one_nor_open_below() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     let mut settings: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&lab.settings).expect("settings")).expect("json");
     settings["jails"] = serde_json::json!("/tmp");
@@ -618,4 +673,965 @@ fn the_jails_folder_itself_is_never_a_shared_sticky_one_nor_open_below() {
         "the jailer's own folder is checked"
     );
     fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).expect("close it");
+}
+
+/// A process whose command line carries `--id <id>`, as a jailer's Firecracker's does; killed when dropped.
+struct Daemon(std::process::Child);
+
+impl Daemon {
+    fn new(id: &str) -> Self {
+        // It holds none of the test's output, and lives only until its stdin, a pipe whose one write end the test
+        // binary holds, reads end of file: the kernel closes that end when the test binary exits, so a panicking or
+        // red run, whose threads never drop it, cannot leave it behind.
+        let daemon = Self(
+            std::process::Command::new("sh")
+                .args(["-c", "while read -r _; do :; done", "sh", "--id", id])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("a process"),
+        );
+        // A spawn can answer before the kernel has put the new command line in place: wait until it shows.
+        let cmdline = format!("/proc/{}/cmdline", daemon.pid());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !fs::read(&cmdline)
+            .unwrap_or_default()
+            .split(|byte| *byte == 0)
+            .any(|word| word == id.as_bytes())
+        {
+            assert!(std::time::Instant::now() < until, "the process started");
+            std::thread::yield_now();
+        }
+        daemon
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn running(&mut self) -> bool {
+        self.0.try_wait().expect("wait").is_none()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Lab {
+    /// A cgroup v2 hierarchy of the lab's own whose parent cgroup lists `pids` directly, as the jailer of an earlier
+    /// release left a jail's Firecracker; its root. The root has its `cgroup.controllers`, as a mounted tree has.
+    fn cgroups(&self, pids: &[u32]) -> PathBuf {
+        let cgroups = self.dir.join("cgroup");
+        fs::create_dir_all(cgroups.join(PARENT_CGROUP)).expect("cgroup");
+        fs::write(cgroups.join("cgroup.controllers"), "cpu memory pids\n").expect("controllers");
+        let procs: String = pids.iter().map(|pid| format!("{pid}\n")).collect();
+        fs::write(cgroups.join(PARENT_CGROUP).join("cgroup.procs"), procs).expect("procs");
+        cgroups
+    }
+}
+
+#[test]
+fn each_jail_is_put_in_a_cgroup_of_its_own() {
+    let lab = Lab::new();
+    let command = jailer_command(&lab.settings(), "acme-0-9", 200_009).expect("command");
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    // jailer v1.18 with cgroup v2 and no `--cgroup` writes its pid into `<parent-cgroup>/cgroup.procs` itself: the
+    // parent named is the jail's own cgroup, never `arca-fc`, where every jail would share one.
+    let parent = args
+        .iter()
+        .position(|arg| arg == "--parent-cgroup")
+        .expect("a parent cgroup");
+    assert_eq!(args[parent + 1], format!("{PARENT_CGROUP}/acme-0-9"));
+    assert!(!args.contains(&"--cgroup".to_string()), "{args:?}");
+}
+
+/// The offset of the digit in `cgroup.events`' first line, `populated 1`.
+const POPULATED_DIGIT: u64 = 10;
+
+/// A jail's cgroup in the lab's cgroup tree, as the kernel shows one: `cgroup.procs`, `cgroup.events` and
+/// `cgroup.kill` (left out when `kill` is false). In the lab the test is the kernel: see [`FakeGroup::empties`].
+struct FakeGroup {
+    path: PathBuf,
+    events: fs::File,
+    daemons: Vec<Daemon>,
+}
+
+impl FakeGroup {
+    /// `arca-fc/<name>` under `cgroups`, populated by `daemons` (none in its `cgroup.procs`: what is left of a cgroup
+    /// whose processes are exiting keeps it populated, and `cgroup.procs` may read empty meanwhile).
+    fn new(cgroups: &Path, name: &str, daemons: Vec<Daemon>, kill: bool) -> Self {
+        let path = cgroups.join(PARENT_CGROUP).join(name);
+        fs::create_dir_all(&path).expect("cgroup");
+        fs::write(path.join("cgroup.procs"), "").expect("procs");
+        fs::write(path.join("cgroup.events"), "populated 1\nfrozen 0\n").expect("events");
+        if kill {
+            fs::write(path.join("cgroup.kill"), "").expect("kill");
+        }
+        let events = fs::OpenOptions::new()
+            .write(true)
+            .open(path.join("cgroup.events"))
+            .expect("events");
+        Self {
+            path,
+            events,
+            daemons,
+        }
+    }
+
+    /// A thread of the test plays the kernel: once `cgroup.kill` reads `1` it kills the daemons, waits `teardown` (the
+    /// cgroup stays populated meanwhile), takes the interface files away so the folder can be removed as an empty
+    /// cgroup's can, and only then turns `cgroup.events`, which the helper holds open, to `populated 0`. It answers
+    /// whether `cgroup.kill` was written.
+    fn empties(self, teardown: std::time::Duration) -> std::thread::JoinHandle<bool> {
+        use std::os::unix::fs::FileExt as _;
+        std::thread::spawn(move || {
+            let kill = self.path.join("cgroup.kill");
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while fs::read_to_string(&kill).unwrap_or_default() != "1" {
+                if std::time::Instant::now() > until {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            drop(self.daemons);
+            std::thread::sleep(teardown);
+            for file in ["cgroup.kill", "cgroup.procs", "cgroup.events"] {
+                // A test's jailer may have made `cgroup.procs` a folder, so that it cannot be read.
+                let file = self.path.join(file);
+                if file.is_dir() {
+                    fs::remove_dir(file).expect("an interface file");
+                } else {
+                    fs::remove_file(file).expect("an interface file");
+                }
+            }
+            self.events
+                .write_at(b"0", POPULATED_DIGIT)
+                .expect("populated 0");
+            true
+        })
+    }
+}
+
+#[test]
+fn end_kills_the_jails_cgroup_and_removes_it_once_it_reads_populated_0() {
+    let lab = Lab::new();
+    let jail = lab.jail("acme-0-1", "acme", &["rootfs.ext4"]);
+    let cgroups = lab.cgroups(&[]);
+    let group = cgroups.join(PARENT_CGROUP).join("acme-0-1");
+    let kernel = FakeGroup::new(&cgroups, "acme-0-1", vec![Daemon::new("acme-0-1")], true)
+        .empties(std::time::Duration::from_millis(200));
+    end_jail(
+        &lab.settings(),
+        &cgroups,
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        "acme-0-1",
+    )
+    .expect("ended");
+    assert!(
+        kernel.join().expect("the kernel"),
+        "cgroup.kill was written"
+    );
+    assert!(!group.exists(), "the jail's cgroup is removed");
+    assert!(!jail.exists(), "and then the jail");
+}
+
+#[test]
+fn end_counts_a_missing_cgroup_as_ended_only_on_a_cgroup_tree_that_is_there() {
+    let lab = Lab::new();
+    // No tree at the cgroup root, then a bare folder where none is mounted: no `cgroup.controllers` either way.
+    let bare = lab.dir.join("unmounted");
+    fs::create_dir_all(bare.join(PARENT_CGROUP)).expect("a bare folder");
+    for cgroups in [lab.dir.join("no-cgroup"), bare] {
+        let jail = lab.jail("acme-3-1", "acme", &["rootfs.ext4"]);
+        fs::write(jail.join("arca-slot"), "5").expect("slot mark");
+        let error = end_jail(
+            &lab.settings(),
+            &cgroups,
+            &lab.net(),
+            &lab.ip(),
+            "acme",
+            "acme-3-1",
+        )
+        .expect_err("never success");
+        assert!(
+            error.contains(&cgroups.display().to_string()),
+            "the cgroup root is named: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(jail.join("arca-slot")).expect("the slot mark stays"),
+            "5"
+        );
+        assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
+        assert!(
+            !lab.dir.join("ip.calls").exists(),
+            "the tap is not touched before the cgroup is"
+        );
+    }
+    // On a tree that is there, a jail with no cgroup of its own is already ended.
+    end_jail(
+        &lab.settings(),
+        &lab.cgroups(&[]),
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        "acme-3-1",
+    )
+    .expect("ended");
+    assert!(!lab.dir.join("jails/firecracker/acme-3-1").exists());
+}
+
+#[test]
+fn end_fails_closed_naming_the_cgroup_that_does_not_empty() {
+    let lab = Lab::new();
+    let jail = lab.jail("acme-0-2", "acme", &["rootfs.ext4"]);
+    let cgroups = lab.cgroups(&[]);
+    // Nothing plays the kernel: the cgroup stays populated.
+    let group = FakeGroup::new(&cgroups, "acme-0-2", vec![Daemon::new("acme-0-2")], true);
+    let error = end_jail(
+        &lab.settings(),
+        &cgroups,
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        "acme-0-2",
+    )
+    .expect_err("never success");
+    let events = group.path.join("cgroup.events");
+    assert!(
+        error.contains(&events.display().to_string()),
+        "the path is named: {error}"
+    );
+    assert_eq!(
+        fs::read_to_string(group.path.join("cgroup.kill")).expect("kill"),
+        "1"
+    );
+    assert!(group.path.is_dir(), "the cgroup stays");
+    assert!(
+        jail.join("root/rootfs.ext4").is_file(),
+        "the jail stays for the next end"
+    );
+}
+
+#[test]
+fn end_fails_closed_naming_a_cgroup_interface_file_that_is_missing() {
+    let lab = Lab::new();
+    let cgroups = lab.cgroups(&[]);
+    // Even a cgroup that reads empty is killed first: one with no `cgroup.kill` cannot be.
+    let jail = lab.jail("acme-0-3", "acme", &["rootfs.ext4"]);
+    let group = FakeGroup::new(&cgroups, "acme-0-3", Vec::new(), false);
+    fs::write(group.path.join("cgroup.events"), "populated 0\nfrozen 0\n").expect("events");
+    let error = end_jail(
+        &lab.settings(),
+        &cgroups,
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        "acme-0-3",
+    )
+    .expect_err("never success");
+    let kill = group.path.join("cgroup.kill");
+    assert!(
+        error.contains(&kill.display().to_string()),
+        "the path is named: {error}"
+    );
+    assert!(!kill.exists(), "the helper makes no cgroup.kill of its own");
+    assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
+    // No `cgroup.events` to read.
+    let jail = lab.jail("acme-0-4", "acme", &["rootfs.ext4"]);
+    let group = FakeGroup::new(&cgroups, "acme-0-4", Vec::new(), true);
+    fs::remove_file(group.path.join("cgroup.events")).expect("events");
+    let error = end_jail(
+        &lab.settings(),
+        &cgroups,
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        "acme-0-4",
+    )
+    .expect_err("never success");
+    let events = group.path.join("cgroup.events");
+    assert!(
+        error.contains(&events.display().to_string()),
+        "the path is named: {error}"
+    );
+    assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
+}
+
+#[test]
+fn end_waits_for_the_jails_lock_that_its_start_holds() {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    let lab = Lab::new();
+    let jail = lab.jail("acme-0-6", "acme", &["rootfs.ext4"]);
+    let cgroups = lab.cgroups(&[]);
+    // A start of the same jail holds the jail folder's lock until its placement is verified.
+    let held = rustix::fs::open(
+        &jail,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("the jail");
+    rustix::fs::flock(&held, FlockOperation::LockExclusive).expect("the lock");
+    let (settings, net, ip) = (lab.settings(), lab.net(), lab.ip());
+    let ender =
+        std::thread::spawn(move || end_jail(&settings, &cgroups, &net, &ip, "acme", "acme-0-6"));
+    // The end has run to its end or waits for the jail's lock: never a guess at how long it takes.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ender.is_finished() && !waited_for(&jail) {
+        assert!(std::time::Instant::now() < until, "the end ran or waited");
+        std::thread::yield_now();
+    }
+    assert!(!ender.is_finished(), "end waits for the start");
+    assert!(
+        jail.join("root/rootfs.ext4").is_file(),
+        "and touches nothing meanwhile"
+    );
+    drop(held);
+    ender
+        .join()
+        .expect("end")
+        .expect("ended once the start let go");
+    assert!(!jail.exists(), "the jail is ended");
+}
+
+#[test]
+fn a_start_whose_jailer_never_joins_the_jails_cgroup_ends_what_it_made() {
+    let lab = Lab::new();
+    let jailer = lab.dir.join("bin/jailer");
+    let settings = lab.settings();
+    let (root, _lock) = new_jail(&settings, "acme", "acme-0-7").expect("jail");
+    // A jailer that exits as if it had started Firecracker, and put nothing in the jail's cgroup; its daemon wrote
+    // the pid of what it started in the root, as jailer v1.18 does (`save_exec_file_pid`, env.rs).
+    write_stub(
+        &jailer,
+        &format!(
+            "#!/bin/sh\nprintf 4242 > {}\nexit 0\n",
+            root.join("firecracker.pid").display()
+        ),
+    );
+    fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
+    let jail = root.parent().expect("jail").to_path_buf();
+    let cgroups = lab.cgroups(&[]);
+    let group = cgroups.join(PARENT_CGROUP).join("acme-0-7");
+    let kernel =
+        FakeGroup::new(&cgroups, "acme-0-7", Vec::new(), true).empties(std::time::Duration::ZERO);
+    let error = start_jail(
+        &settings,
+        &cgroups,
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        "acme-0-7",
+        200_007,
+    )
+    .expect_err("a start whose placement fails");
+    assert!(
+        error.contains(&group.join("cgroup.procs").display().to_string()),
+        "the cgroup is named: {error}"
+    );
+    assert!(
+        error.contains("4242"),
+        "the pid the jailer wrote is in the error, for the caller's log: {error}"
+    );
+    assert!(
+        error.contains(
+            "cgroup, tap and folder are removed, not a process the jailer placed outside"
+        ),
+        "what was removed, and what is not covered: {error}"
+    );
+    assert!(
+        kernel.join().expect("the kernel"),
+        "the jail's cgroup was killed"
+    );
+    assert!(!group.exists(), "and removed");
+    assert!(!jail.exists(), "and so is the jail");
+}
+
+/// Starts the lab's jail `name` with the stub jailer `script`, in which `{root}` is the jail's root and `{procs}` its
+/// cgroup's `cgroup.procs`; a test thread plays the kernel when the cgroup has a `cgroup.kill` (`kill`). Answers the
+/// start's error, the jail's folder, its cgroup's, and whether the cgroup was killed.
+fn start_that_fails(
+    lab: &Lab,
+    name: &str,
+    script: &str,
+    kill: bool,
+) -> (String, PathBuf, PathBuf, bool) {
+    let settings = lab.settings();
+    let (root, _lock) = new_jail(&settings, "acme", name).expect("jail");
+    let jail = root.parent().expect("jail").to_path_buf();
+    let cgroups = lab.cgroups(&[]);
+    let fake = FakeGroup::new(&cgroups, name, Vec::new(), kill);
+    let group = fake.path.clone();
+    let jailer = lab.dir.join("bin/jailer");
+    write_stub(
+        &jailer,
+        &script
+            .replace("{root}", &root.display().to_string())
+            .replace("{procs}", &group.join("cgroup.procs").display().to_string()),
+    );
+    fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
+    let kernel = kill.then(|| fake.empties(std::time::Duration::ZERO));
+    let error = start_jail(
+        &settings,
+        &cgroups,
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        name,
+        200_100,
+    )
+    .expect_err("the start fails");
+    let killed = kernel.is_some_and(|kernel| kernel.join().expect("the kernel"));
+    (error, jail, group, killed)
+}
+
+#[test]
+fn a_start_whose_placement_cannot_be_read_ends_what_it_made() {
+    let lab = Lab::new();
+    // The jailer joins, then its cgroup's `cgroup.procs` cannot be read (a folder in the lab).
+    let (error, jail, group, killed) = start_that_fails(
+        &lab,
+        "acme-1-1",
+        "#!/bin/sh\necho $$ >> {procs}\nrm {procs}\nmkdir {procs}\n",
+        true,
+    );
+    assert!(
+        error.contains(&group.join("cgroup.procs").display().to_string()),
+        "the failed read is named: {error}"
+    );
+    assert!(killed, "the jail's cgroup was killed");
+    assert!(!group.exists(), "and removed");
+    assert!(!jail.exists(), "and so is the jail");
+}
+
+#[test]
+fn a_start_whose_root_cannot_be_opened_ends_what_it_made() {
+    let lab = Lab::new();
+    // The jailer joins, and the jail's root is a link when the helper opens it.
+    let (error, jail, group, killed) = start_that_fails(
+        &lab,
+        "acme-1-2",
+        "#!/bin/sh\necho $$ >> {procs}\nmv {root} {root}.moved\nln -s {root}.moved {root}\n",
+        true,
+    );
+    assert!(
+        error.contains(&jail.join("root").display().to_string()),
+        "the root is named: {error}"
+    );
+    assert!(killed, "the jail's cgroup was killed");
+    assert!(!group.exists(), "and removed");
+    assert!(!jail.exists(), "and so is the jail");
+}
+
+#[test]
+fn a_start_whose_jailer_fails_ends_what_it_made() {
+    let lab = Lab::new();
+    let (error, jail, group, killed) = start_that_fails(
+        &lab,
+        "acme-1-3",
+        "#!/bin/sh\necho $$ >> {procs}\necho 'jailer: failed' >&2\nexit 3\n",
+        true,
+    );
+    assert!(
+        error.contains("jailer: failed"),
+        "the jailer's error: {error}"
+    );
+    assert!(killed, "the jail's cgroup was killed");
+    assert!(!group.exists(), "and removed");
+    assert!(!jail.exists(), "and so is the jail");
+}
+
+#[test]
+fn a_start_ends_what_it_made_without_reading_its_pool_mark_again() {
+    let lab = Lab::new();
+    // The jailer joins, its jail's pool mark can no longer be read (a folder in the lab), and it fails: the start knows
+    // its pool already, so its rollback kills the cgroup all the same.
+    let (error, jail, group, killed) = start_that_fails(
+        &lab,
+        "acme-1-7",
+        "#!/bin/sh\necho $$ >> {procs}\nrm {root}/../arca-pool\nmkdir {root}/../arca-pool\nexit 3\n",
+        true,
+    );
+    assert!(error.contains("exited"), "the jailer's failure: {error}");
+    assert!(killed, "the jail's cgroup was killed");
+    assert!(!group.exists(), "and removed");
+    assert!(!jail.exists(), "and so is the jail");
+}
+
+#[test]
+fn a_start_whose_end_fails_too_names_both_failures() {
+    let lab = Lab::new();
+    // The placement cannot be read, and the cgroup has no `cgroup.kill` to end it by.
+    let (error, jail, group, _) = start_that_fails(
+        &lab,
+        "acme-1-4",
+        "#!/bin/sh\necho $$ >> {procs}\nrm {procs}\nmkdir {procs}\n",
+        false,
+    );
+    assert!(
+        error.contains(&group.join("cgroup.procs").display().to_string())
+            && error.contains(&group.join("cgroup.kill").display().to_string()),
+        "the first failure and the end's: {error}"
+    );
+    assert!(
+        jail.join("root").is_dir(),
+        "the jail stays for the next end"
+    );
+}
+
+#[test]
+fn a_started_jails_root_is_open_to_the_jails_group_again() {
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let (root, _lock) = new_jail(&settings, "acme", "acme-0-8").expect("jail");
+    let cgroups = lab.cgroups(&[]);
+    let group = FakeGroup::new(&cgroups, "acme-0-8", Vec::new(), true);
+    // As jailer v1.18 leaves it (env.rs: `setup_jailed_folder` on "/" inside the chroot, mode 0700, then
+    // `--daemonize`), and placed in the jail's cgroup.
+    let jailer = lab.dir.join("bin/jailer");
+    write_stub(
+        &jailer,
+        &format!(
+            "#!/bin/sh\nchmod 0700 {root}\necho $$ >> {procs}\n",
+            root = root.display(),
+            procs = group.path.join("cgroup.procs").display()
+        ),
+    );
+    fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
+    start_jail(
+        &settings,
+        &cgroups,
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        "acme-0-8",
+        200_008,
+    )
+    .expect("started");
+    // The launcher, in the jails' group, reaches the API socket, the vsock socket and the log through it.
+    assert_eq!(mode(&root), 0o750, "the jail's root");
+}
+
+#[test]
+fn list_names_the_pools_jail_folders_only_whatever_the_parent_cgroup_holds() {
+    let lab = Lab::new();
+    lab.jail("acme-0-1", "acme", &[]);
+    // A process directly in `arca-fc` with a machine's `--id` and no folder: only a helper from before each jail had a
+    // cgroup of its own left one there, and the helper does not look for it (docs/RUNNERS.md).
+    let mut stray = Daemon::new("acme-0-5");
+    lab.cgroups(&[stray.pid()]);
+    let answer = list_jails(&lab.settings(), "acme").expect("list");
+    assert!(stray.running(), "list ends nothing");
+    assert_eq!(
+        answer, r#"["acme-0-1"]"#,
+        "the folders marked with the pool, nothing else"
+    );
+}
+
+/// Whether a thread of this process, or any, waits for a `flock` on the folder `path`: `/proc/locks` lists each waiter
+/// under the lock it waits for, `<n>: -> FLOCK ... <major>:<minor>:<inode> ...`.
+fn waited_for(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let id = format!(
+        "{:02x}:{:02x}:{}",
+        rustix::fs::major(meta.dev()),
+        rustix::fs::minor(meta.dev()),
+        meta.ino()
+    );
+    fs::read_to_string("/proc/locks")
+        .expect("/proc/locks")
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .any(|words| {
+            words.get(1..3) == Some(&["->", "FLOCK"]) && words.get(6) == Some(&id.as_str())
+        })
+}
+
+#[test]
+fn a_start_holds_the_lock_of_the_jail_it_made_never_of_a_replacement() {
+    use std::sync::mpsc;
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let cgroups = lab.cgroups(&[]);
+    let starting = lab.dir.join("jails").join(START_LOCK);
+    let jail = lab.dir.join("jails/firecracker/acme-0-c");
+    let (made, made_seen) = mpsc::channel();
+    let (mut ended, mut other) = (None, None);
+    // Start A has made its folder and holds no lock of it yet: an end of the name runs, then start B of the same name.
+    let started = new_jail_then(&settings, "acme", "acme-0-c", || {
+        made.send(fs::symlink_metadata(&jail).expect("A's folder").ino())
+            .expect("sent");
+        ended = Some(end_jail(
+            &settings,
+            &cgroups,
+            &lab.net(),
+            &lab.ip(),
+            "acme",
+            "acme-0-c",
+        ));
+        let settings = settings.clone();
+        let start = std::thread::spawn(move || {
+            new_jail(&settings, "acme", "acme-0-c")
+                .map(|(_, lock)| rustix::fs::fstat(&lock).expect("B's lock").st_ino)
+        });
+        // Start B waits for the start lock A holds: never a guess at how long it takes to get there.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !start.is_finished() && !waited_for(&starting) {
+            assert!(std::time::Instant::now() < until, "start B waits");
+            std::thread::yield_now();
+        }
+        assert!(
+            !start.is_finished(),
+            "start B waits for the start lock A holds"
+        );
+        other = Some(start);
+    });
+    let made = made_seen.recv().expect("A made its folder");
+    // The schedule is fixed, and so are its three outcomes.
+    let early = ended
+        .expect("the end ran")
+        .expect_err("the early end is refused");
+    assert!(
+        early.contains("is not pool acme's"),
+        "it finds no mark and ends nothing: {early}"
+    );
+    let (_, lock) = started.expect("start A succeeds");
+    assert_eq!(
+        rustix::fs::fstat(&lock).expect("A's lock").st_ino,
+        made,
+        "A holds the lock of the folder it made"
+    );
+    drop(lock);
+    let refused = other
+        .expect("start B")
+        .join()
+        .expect("start B ended")
+        .expect_err("start B fails");
+    assert!(
+        refused.contains("exists already"),
+        "B finds the name made: {refused}"
+    );
+}
+
+#[test]
+fn end_keeps_the_jail_and_its_slot_mark_while_its_tap_is_there() {
+    let lab = Lab::new();
+    let jail = lab.jail("acme-0-d", "acme", &["rootfs.ext4"]);
+    fs::write(jail.join("arca-slot"), "3").expect("slot mark");
+    let cgroups = lab.cgroups(&[]);
+    // The tap is there and the delete fails: the lab's `ip` deletes nothing.
+    let tap = tap_name("acme", 3);
+    fs::create_dir_all(lab.net().join(&tap)).expect("the tap");
+    let error = end_jail(
+        &lab.settings(),
+        &cgroups,
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        "acme-0-d",
+    )
+    .expect_err("never success");
+    assert!(error.contains(&tap), "the tap is named: {error}");
+    assert_eq!(
+        fs::read_to_string(lab.dir.join("ip.calls")).unwrap_or_default(),
+        format!("link del {tap}\n"),
+        "the delete went to the lab's stub, never to the host's ip"
+    );
+    assert_eq!(
+        fs::read_to_string(jail.join("arca-slot")).expect("the slot mark stays"),
+        "3"
+    );
+    assert!(
+        jail.join("root/rootfs.ext4").is_file(),
+        "the jail stays for the next end"
+    );
+    // Once the host has no such tap, the next end ends the jail.
+    fs::remove_dir(lab.net().join(&tap)).expect("the tap goes");
+    end_jail(
+        &lab.settings(),
+        &cgroups,
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        "acme-0-d",
+    )
+    .expect("ended");
+    assert!(!jail.exists());
+}
+
+#[test]
+fn end_fails_naming_a_slot_mark_it_cannot_read() {
+    let lab = Lab::new();
+    let cgroups = lab.cgroups(&[]);
+    let malformed = lab.jail("acme-0-e", "acme", &["rootfs.ext4"]);
+    fs::write(malformed.join("arca-slot"), "three").expect("slot mark");
+    let unreadable = lab.jail("acme-0-f", "acme", &["rootfs.ext4"]);
+    fs::create_dir(unreadable.join("arca-slot")).expect("slot mark");
+    // A slot no subnet a pool may have holds: a `/16`, the largest, holds `POOL_USERS`.
+    let impossible = lab.jail("acme-3-2", "acme", &["rootfs.ext4"]);
+    fs::write(impossible.join("arca-slot"), POOL_USERS.to_string()).expect("slot mark");
+    // A start writes digits only: a sign is no slot of its.
+    let signed = lab.jail("acme-3-3", "acme", &["rootfs.ext4"]);
+    fs::write(signed.join("arca-slot"), "+5").expect("slot mark");
+    for (name, jail) in [
+        ("acme-0-e", malformed),
+        ("acme-0-f", unreadable),
+        ("acme-3-2", impossible),
+        ("acme-3-3", signed),
+    ] {
+        let error = end_jail(
+            &lab.settings(),
+            &cgroups,
+            &lab.net(),
+            &lab.ip(),
+            "acme",
+            name,
+        )
+        .expect_err("never success");
+        assert!(
+            error.contains(&jail.join("arca-slot").display().to_string()),
+            "the mark is named: {error}"
+        );
+        assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
+    }
+    assert!(
+        !lab.dir.join("ip.calls").exists(),
+        "no tap is deleted by a mark that is refused"
+    );
+}
+
+#[test]
+fn a_copy_is_readable_by_the_jails_user_whether_reflinked_or_copied_in_full() {
+    let lab = Lab::new();
+    // A root-owned kernel image closed to others: the jail's user must still read the copy in its jail.
+    let image = lab.dir.join("images/vmlinux");
+    fs::write(&image, "kernel").expect("image");
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).expect("mode");
+    let copy = lab.dir.join("copy");
+    let reflink = clone_file(&image, &copy, 0o644).expect("copied");
+    assert_eq!(
+        mode(&copy),
+        0o644,
+        "reflink {reflink}: the copy's mode is the helper's"
+    );
+    assert_eq!(fs::read_to_string(&copy).expect("copy"), "kernel");
+    // A job's disk is its caller's 0600, never wider at any time.
+    let disk = lab.dir.join("disk");
+    clone_file(&image, &disk, 0o600).expect("copied");
+    assert_eq!(mode(&disk), 0o600, "the mode its caller asked");
+    assert_eq!(fs::read_to_string(&disk).expect("disk"), "kernel");
+}
+
+#[test]
+fn a_copy_is_roots_alone_until_it_is_complete() {
+    use std::io::Write as _;
+    let lab = Lab::new();
+    // A source still being written (a FIFO in the lab, which no file system reflinks): the copy fills while the test
+    // holds the writer.
+    let source = lab.dir.join("images/slow");
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &source,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .expect("fifo");
+    let copy = lab.dir.join("copy");
+    let (from, to) = (source.clone(), copy.clone());
+    let cloning = std::thread::spawn(move || clone_file(&from, &to, 0o644));
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .open(&source)
+        .expect("the writer");
+    writer.write_all(b"half").expect("half");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while fs::metadata(&copy).map(|meta| meta.len()).unwrap_or(0) < 4 {
+        assert!(std::time::Instant::now() < until, "the copy has the half");
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        mode(&copy),
+        0o600,
+        "nobody but its owner may open a copy before it is complete"
+    );
+    writer.write_all(b" and the rest").expect("the rest");
+    drop(writer);
+    assert!(
+        !cloning.join().expect("the copy").expect("copied"),
+        "copied in full"
+    );
+    assert_eq!(mode(&copy), 0o644, "its mode once complete");
+    assert_eq!(
+        fs::read_to_string(&copy).expect("copy"),
+        "half and the rest"
+    );
+}
+
+#[test]
+fn a_failed_copy_leaves_no_partial_file() {
+    let lab = Lab::new();
+    // A source that opens and then cannot be read (a folder): the copy fails and leaves no partial file.
+    let failed = lab.dir.join("failed");
+    clone_file(&lab.dir.join("images"), &failed, 0o644).expect_err("a folder is not copied");
+    assert!(
+        fs::symlink_metadata(&failed).is_err(),
+        "no partial copy is left"
+    );
+}
+
+#[test]
+fn end_refuses_a_cgroup_path_that_is_not_a_folder() {
+    let lab = Lab::new();
+    let cgroups = lab.cgroups(&[]);
+    // Another cgroup, which a link at the jail's cgroup would lead the kill to.
+    let victim = FakeGroup::new(&cgroups, "victim", Vec::new(), true);
+    let link = cgroups.join(PARENT_CGROUP).join("acme-1-5");
+    std::os::unix::fs::symlink(&victim.path, &link).expect("link");
+    let file = cgroups.join(PARENT_CGROUP).join("acme-1-6");
+    fs::write(&file, "").expect("file");
+    for (name, group) in [("acme-1-5", &link), ("acme-1-6", &file)] {
+        let jail = lab.jail(name, "acme", &["rootfs.ext4"]);
+        let error = end_jail(
+            &lab.settings(),
+            &cgroups,
+            &lab.net(),
+            &lab.ip(),
+            "acme",
+            name,
+        )
+        .expect_err("never success");
+        assert!(
+            error.contains(&group.display().to_string()),
+            "the path is named: {error}"
+        );
+        assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
+    }
+    assert_eq!(
+        fs::read_to_string(victim.path.join("cgroup.kill")).expect("kill"),
+        "",
+        "nothing written through the link"
+    );
+}
+
+#[test]
+fn a_start_that_fails_while_making_its_jail_removes_the_folder_it_made() {
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let exec = lab.dir.join("jails/firecracker");
+    // Something is in the way of what the start makes next, as a full disk or an I/O error would fail it: the jail's
+    // root, then its pool mark.
+    for (name, planted) in [("acme-2-1", "root"), ("acme-2-2", "arca-pool")] {
+        let jail = exec.join(name);
+        let error = new_jail_then(&settings, "acme", name, || {
+            fs::create_dir(jail.join(planted))
+                .and_then(|()| fs::write(jail.join(planted).join("x"), ""))
+                .expect("in the way");
+        })
+        .expect_err("the start fails");
+        assert!(error.contains(planted), "the failure is named: {error}");
+        assert!(
+            fs::symlink_metadata(&jail).is_err(),
+            "the folder it made is gone: {error}"
+        );
+        new_jail(&settings, "acme", name).expect("the name can be started again");
+    }
+}
+
+#[test]
+fn a_slot_mark_that_cannot_be_written_is_not_left_empty() {
+    let lab = Lab::new();
+    let jail = lab.jail("acme-2-3", "acme", &[]);
+    // A write that fails once the mark is there (a full disk in the lab: the mark's name leads to /dev/full).
+    let mark = jail.join("arca-slot");
+    std::os::unix::fs::symlink("/dev/full", &mark).expect("a full disk");
+    let error = mark_slot(&jail, 3).expect_err("the write fails");
+    assert!(
+        error.contains(&mark.display().to_string()),
+        "the mark is named: {error}"
+    );
+    assert!(
+        fs::symlink_metadata(&mark).is_err(),
+        "no mark is left, so an end reads none and deletes no tap: {error}"
+    );
+    end_jail(
+        &lab.settings(),
+        &lab.cgroups(&[]),
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        "acme-2-3",
+    )
+    .expect("the next end ends the jail");
+    assert!(!jail.exists());
+}
+
+#[test]
+fn end_keeps_the_jail_when_the_device_list_itself_is_not_there() {
+    let lab = Lab::new();
+    let cgroups = lab.cgroups(&[]);
+    // The delete fails, and the list that would say the tap is gone is missing, or is no folder: that is no answer.
+    let missing = lab.dir.join("no-net");
+    let file = lab.dir.join("net-file");
+    fs::write(&file, "").expect("a file");
+    for (name, net) in [("acme-2-4", &missing), ("acme-2-5", &file)] {
+        let jail = lab.jail(name, "acme", &["rootfs.ext4"]);
+        fs::write(jail.join("arca-slot"), "4").expect("slot mark");
+        let error = end_jail(&lab.settings(), &cgroups, net, &lab.ip(), "acme", name)
+            .expect_err("never success");
+        assert!(
+            error.contains(&net.display().to_string()),
+            "the device list is named: {error}"
+        );
+        assert!(
+            jail.join("arca-slot").is_file() && jail.join("root/rootfs.ext4").is_file(),
+            "the jail and its mark stay"
+        );
+    }
+}
+
+#[test]
+fn a_start_locks_a_file_only_its_owner_opens_never_the_jailers_open_folder() {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let exec = lab.dir.join("jails/firecracker");
+    // Any local user may open the jailer's 0755 folder and hold a lock on it: a start never waits for that.
+    let held = rustix::fs::open(
+        &exec,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("the jailer's folder");
+    rustix::fs::flock(&held, FlockOperation::LockExclusive).expect("held");
+    let start = std::thread::spawn(move || new_jail(&settings, "acme", "acme-2-6").map(|_| ()));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !start.is_finished() && !waited_for(&exec) {
+        assert!(std::time::Instant::now() < until, "the start ran or waited");
+        std::thread::yield_now();
+    }
+    let waited = waited_for(&exec);
+    drop(held);
+    start.join().expect("the start").expect("started");
+    assert!(!waited, "the start did not wait for the jailer's folder");
+    let lock = lab.dir.join("jails").join(START_LOCK);
+    assert_eq!(
+        mode(&lock),
+        0o600,
+        "the start's lock file is its owner's alone"
+    );
+    assert_eq!(
+        fs::metadata(&lock).expect("the lock file").uid(),
+        rustix::process::geteuid().as_raw(),
+        "made by the helper (root on a host)"
+    );
 }

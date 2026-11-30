@@ -400,6 +400,7 @@ class's boot: the launcher's drop ends it. The snapshot is a full copy of the cl
    which the host keeps exactly as for an Incus machine. A microVM whose Firecracker process has ended (it crashed, or
    the guest powered off) counts as a runner that exited `-1`: the job record says so, and no read is waited on.
 5. `destroy`: the helper kills the jail's cgroup, deletes the tap and the jail with the job's disk. Nothing is reused.
+   It answers success only once no process of the jail is left and its tap is gone (below); until then the jail stays.
 6. `existing`: the helper lists the jails marked with the pool's name, less the class boot the snapshot maker has
    under way, so the pool's sweep ends the ones it does not know, as it does Incus machines. At the launcher's start
    every jail of the pool is ended, a class boot of an earlier run too.
@@ -454,8 +455,14 @@ line (`{"ok": true, ...}` or `{"ok": false, "error": ...}`):
 
 The agent holds no credential: the runner configuration passes through it to `/run` once. The vsock socket lives in
 the jail: the helper makes each jail folder mode 0750, root's with the jails' group, and starts the jailer under umask
-007, so the sockets are the jail user's and the group's only. The kernel reaches them as root, or as a member of that
-group.
+007, so the sockets are the jail user's and the group's only. The jailer leaves the jail's root (its chroot) 0700 to
+the jail's user; once the jail is placed the helper sets it 0750 again, its owner unchanged, so the group passes
+through it to the sockets and the log. The kernel reaches them as root, or as a member of that
+group. Every other mode is the helper's own, never its caller's: it sets umask 022 before anything else (a service
+manager's `UMask=0077`, which sudo keeps, once made the jailer's folder 0700 and closed every jail to the kernel), and
+gives each folder it makes its mode explicitly: the jailer's folder `<jails>/firecracker` 0755 (set again at every
+jail, so one left closed is opened), a jail and its `root` 0750, the store's class folders 0755, and the store's pool
+folder 0755 when the helper makes it, while an existing pool folder keeps the mode it has.
 
 **The root helper** (`arca-fc-helper`) is the one program that needs root, and it does only this. Its settings are in
 a root-owned file (`/etc/arca/firecracker.json`: the Firecracker and jailer binaries, the jail folder, the snapshot
@@ -478,8 +485,31 @@ anything else is refused before any action:
 | `jail-restore <pool> <name> <key> <subnet> <slot> <index>` | a jail with a copy-on-write copy of the class's frozen root, the snapshot's files linked and the slot's tap, Firecracker started in it |
 | `keep <pool> <name> <key>` | moves a snapshot jail's root file and snapshot files into the store as the class's snapshot |
 | `prune <pool> <key>...` | deletes the pool's snapshots whose key is not listed |
-| `end <pool> <name>` | kills the jail's cgroup, deletes its tap, its jail and the job's disk |
+| `end <pool> <name>` | kills the jail's cgroup, then deletes its tap, its jail and the job's disk; fails naming what is left |
 | `list <pool>` | the pool's jails |
+
+Each jail runs in a cgroup of its own, `/sys/fs/cgroup/arca-fc/<name>`, which the helper makes before it starts the
+jailer with `--parent-cgroup arca-fc/<name>`: jailer v1.18, with cgroup v2 and no `--cgroup` property, writes its own
+pid into that folder's `cgroup.procs` when it exists (`Env::new` in its `env.rs`) and Firecracker inherits it. The
+helper supports a host with one cgroup v2 tree, mounted at `/sys/fs/cgroup` and first among the `cgroup2` entries of
+the mount table. On another layout the pinned jailer can skip the move into the jail's cgroup, so that layout is not
+supported. Named
+`arca-fc` alone, every jail's Firecracker sat in `arca-fc` itself, where ending one jail's cgroup reached none of them.
+`end` writes `1` to that cgroup's `cgroup.kill`, waits up to 5 s for its `cgroup.events` to read `populated 0`, removes
+it, then deletes the tap, and only then the jail; any error on the way (a missing `cgroup.kill`, the 5 s passing, a
+slot mark it cannot read, a tap the host still lists in `/sys/class/net` after its delete) fails naming the file or the
+tap, and the jail and its slot mark stay for the next `end`. A tap the host does not list is already gone, once
+`/sys/class/net` itself is there and a folder (otherwise the end fails naming it), and a jail
+with no slot mark never had one: a start writes the mark before it makes the tap. A start and an end of the same jail take an exclusive `flock`
+on its folder: the start from making the folder until the jailer has exited and the jail's cgroup holds a process, the
+end throughout. A start that fails once its jailer was spawned (the jailer's own failure, a cgroup left empty or that
+cannot be read, a root it cannot give its mode) ends the jail under that lock and fails, naming the failure, that end's
+failure too when there is one, and for an empty cgroup the pid the jailer wrote in the jail's root. A start makes the folder and takes its lock
+while it holds a short lock on `<jails>/arca-fc-start.lock`, one file only root can open (0600, made when missing,
+never removed), so no other start of the name can make it again meanwhile, and writes the jail's mark only once it
+holds the lock, so an end in between ends nothing. That wait has no deadline: only root's helpers take this lock, and
+each holds it until the new jail folder is locked. A host that ran a helper from before each jail had
+a cgroup of its own may still hold a Firecracker directly in `arca-fc`, and the helper does not end it.
 
 A slot is the job machine's `/30` in the pool's subnet: its tap's name and both addresses follow from it. Its jail's
 user is `uidBase + index × 16384 + slot`, where `index` is the pool's place among the node's Firecracker pools (in the
