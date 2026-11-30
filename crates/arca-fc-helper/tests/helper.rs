@@ -697,10 +697,11 @@ impl Drop for Daemon {
 
 impl Lab {
     /// A cgroup v2 hierarchy of the lab's own whose parent cgroup lists `pids` directly, as the jailer of an earlier
-    /// release left a jail's Firecracker; its root.
+    /// release left a jail's Firecracker; its root. The root has its `cgroup.controllers`, as a mounted tree has.
     fn cgroups(&self, pids: &[u32]) -> PathBuf {
         let cgroups = self.dir.join("cgroup");
         fs::create_dir_all(cgroups.join(PARENT_CGROUP)).expect("cgroup");
+        fs::write(cgroups.join("cgroup.controllers"), "cpu memory pids\n").expect("controllers");
         let procs: String = pids.iter().map(|pid| format!("{pid}\n")).collect();
         fs::write(cgroups.join(PARENT_CGROUP).join("cgroup.procs"), procs).expect("procs");
         cgroups
@@ -815,6 +816,51 @@ fn end_kills_the_jails_cgroup_and_removes_it_once_it_reads_populated_0() {
     );
     assert!(!group.exists(), "the jail's cgroup is removed");
     assert!(!jail.exists(), "and then the jail");
+}
+
+#[test]
+fn end_counts_a_missing_cgroup_as_ended_only_on_a_cgroup_tree_that_is_there() {
+    let lab = Lab::new();
+    // No tree at the cgroup root, then a bare folder where none is mounted: no `cgroup.controllers` either way.
+    let bare = lab.dir.join("unmounted");
+    fs::create_dir_all(bare.join(PARENT_CGROUP)).expect("a bare folder");
+    for cgroups in [lab.dir.join("no-cgroup"), bare] {
+        let jail = lab.jail("acme-3-1", "acme", &["rootfs.ext4"]);
+        fs::write(jail.join("arca-slot"), "5").expect("slot mark");
+        let error = end_jail(
+            &lab.settings(),
+            &cgroups,
+            &lab.net(),
+            &lab.ip(),
+            "acme",
+            "acme-3-1",
+        )
+        .expect_err("never success");
+        assert!(
+            error.contains(&cgroups.display().to_string()),
+            "the cgroup root is named: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(jail.join("arca-slot")).expect("the slot mark stays"),
+            "5"
+        );
+        assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
+        assert!(
+            !lab.dir.join("ip.calls").exists(),
+            "the tap is not touched before the cgroup is"
+        );
+    }
+    // On a tree that is there, a jail with no cgroup of its own is already ended.
+    end_jail(
+        &lab.settings(),
+        &lab.cgroups(&[]),
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        "acme-3-1",
+    )
+    .expect("ended");
+    assert!(!lab.dir.join("jails/firecracker/acme-3-1").exists());
 }
 
 #[test]
