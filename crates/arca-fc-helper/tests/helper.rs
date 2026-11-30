@@ -1341,7 +1341,14 @@ fn end_fails_naming_a_slot_mark_it_cannot_read() {
     fs::write(malformed.join("arca-slot"), "three").expect("slot mark");
     let unreadable = lab.jail("acme-0-f", "acme", &["rootfs.ext4"]);
     fs::create_dir(unreadable.join("arca-slot")).expect("slot mark");
-    for (name, jail) in [("acme-0-e", malformed), ("acme-0-f", unreadable)] {
+    // A slot no subnet a pool may have holds: a `/16`, the largest, holds `POOL_USERS`.
+    let impossible = lab.jail("acme-3-2", "acme", &["rootfs.ext4"]);
+    fs::write(impossible.join("arca-slot"), POOL_USERS.to_string()).expect("slot mark");
+    for (name, jail) in [
+        ("acme-0-e", malformed),
+        ("acme-0-f", unreadable),
+        ("acme-3-2", impossible),
+    ] {
         let error = end_jail(
             &lab.settings(),
             &cgroups,
@@ -1357,6 +1364,10 @@ fn end_fails_naming_a_slot_mark_it_cannot_read() {
         );
         assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
     }
+    assert!(
+        !lab.dir.join("ip.calls").exists(),
+        "no tap is deleted by a mark that is refused"
+    );
 }
 
 #[test]
