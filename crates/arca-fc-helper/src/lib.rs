@@ -1109,29 +1109,51 @@ pub fn new_jail_then(
             .create(folder)
             .map_err(|error| format!("{}: {error}", folder.display()))?;
         fs::set_permissions(folder, fs::Permissions::from_mode(JAIL_MODE))
-            .map_err(|error| format!("{}: {error}", folder.display()))?;
-        if root_user {
-            chown(folder, 0, settings.gid)?;
-        }
-        Ok::<(), String>(())
+            .map_err(|error| format!("{}: {error}", folder.display()))
+            .and_then(|()| {
+                if root_user {
+                    chown(folder, 0, settings.gid)
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(|why| unmade(folder, why))
     };
     new_folder(&jail)?;
     between();
-    let lock =
-        lock_jail(&jail)?.ok_or_else(|| format!("the jail {name} was ended while it started"))?;
+    // From here on a failure removes the folder this start made, under the lock it holds then: the jailer folder's,
+    // then the jail's own. No Firecracker, cgroup or tap of it is there yet.
+    let lock = match lock_jail(&jail) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Err(format!("the jail {name} was ended while it started")),
+        Err(why) => return Err(unmade(&jail, why)),
+    };
     drop(making);
-    new_folder(&root)?;
     let log = root.join(FIRECRACKER_LOG);
-    rustix::fs::mkfifoat(
-        rustix::fs::CWD,
-        &log,
-        rustix::fs::Mode::from_raw_mode(0o640),
-    )
-    .map_err(|error| format!("{}: {error}", log.display()))?;
-    fs::set_permissions(&log, fs::Permissions::from_mode(0o640))
+    let mark = jail.join("arca-pool");
+    let made = new_folder(&root).and_then(|()| {
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &log,
+            rustix::fs::Mode::from_raw_mode(0o640),
+        )
         .map_err(|error| format!("{}: {error}", log.display()))?;
-    fs::write(jail.join("arca-pool"), pool).map_err(|error| format!("the jail's mark: {error}"))?;
-    Ok((root, lock))
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o640))
+            .map_err(|error| format!("{}: {error}", log.display()))?;
+        fs::write(&mark, pool).map_err(|error| format!("{}: {error}", mark.display()))
+    });
+    match made {
+        Ok(()) => Ok((root, lock)),
+        Err(why) => Err(unmade(&jail, why)),
+    }
+}
+
+/// `why`, once the folder `made`, which a failed start made, is removed; and the removal's own failure when there is one.
+fn unmade(made: &Path, why: String) -> String {
+    match fs::remove_dir_all(made) {
+        Ok(()) => why,
+        Err(error) => format!("{why}; removing {}: {error}", made.display()),
+    }
 }
 
 /// Moves one file a jail made into the store, owned like the store and read only. A link, or a file with another
