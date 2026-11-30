@@ -633,18 +633,13 @@ struct Daemon(std::process::Child);
 
 impl Daemon {
     fn new(id: &str) -> Self {
-        // It holds none of the test's pipes and loops only while the test process lives, so a panicking or
-        // red run, whose threads never drop it, cannot leave it behind holding the run's output open.
+        // It holds none of the test's output, and lives only until its stdin, a pipe whose one write end the test
+        // binary holds, reads end of file: the kernel closes that end when the test binary exits, so a panicking or
+        // red run, whose threads never drop it, cannot leave it behind.
         let daemon = Self(
             std::process::Command::new("sh")
-                .args([
-                    "-c",
-                    "while kill -0 \"$PPID\" 2>/dev/null; do sleep 1; done",
-                    "sh",
-                    "--id",
-                    id,
-                ])
-                .stdin(std::process::Stdio::null())
+                .args(["-c", "while read -r _; do :; done", "sh", "--id", id])
+                .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
