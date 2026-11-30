@@ -245,24 +245,29 @@ fn end_refuses_a_jail_of_another_pool_and_ends_its_own() {
 #[test]
 fn keep_moves_a_snapshot_into_the_store_read_only_and_owned_like_it() {
     let lab = Lab::user();
-    let jail = lab.jail(
-        "acme-s-1",
-        "acme",
-        &["rootfs.ext4", "snap.state", "snap.mem"],
-    );
-    let output = lab.helper(&["keep", "acme", "acme-s-1", KEY]);
-    assert!(output.status.success(), "{output:?}");
-    let class = lab.store().join("acme").join(KEY);
-    let owner = fs::metadata(lab.store()).expect("store").uid();
-    for file in ["rootfs.ext4", "snap.state", "snap.mem"] {
-        let kept = class.join(file);
-        assert_eq!(
-            fs::read_to_string(&kept).expect("kept"),
-            format!("{file} of acme-s-1")
-        );
-        assert_eq!(mode(&kept), 0o444, "{file}");
-        assert_eq!(fs::metadata(&kept).expect("kept").uid(), owner, "{file}");
-        assert!(!jail.join("root").join(file).exists());
+    // A missing pool folder is made with the helper's folder mode; one that exists keeps the mode it has.
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(lab.store().join("beta"))
+        .expect("closed pool");
+    for (pool, pool_mode) in [("acme", 0o755), ("beta", 0o700)] {
+        let name = format!("{pool}-s-1");
+        let jail = lab.jail(&name, pool, &["rootfs.ext4", "snap.state", "snap.mem"]);
+        let output = lab.helper(&["keep", pool, &name, KEY]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(mode(&lab.store().join(pool)), pool_mode, "{pool}");
+        let class = lab.store().join(pool).join(KEY);
+        let owner = fs::metadata(lab.store()).expect("store").uid();
+        for file in ["rootfs.ext4", "snap.state", "snap.mem"] {
+            let kept = class.join(file);
+            assert_eq!(
+                fs::read_to_string(&kept).expect("kept"),
+                format!("{file} of {name}")
+            );
+            assert_eq!(mode(&kept), 0o444, "{file}");
+            assert_eq!(fs::metadata(&kept).expect("kept").uid(), owner, "{file}");
+            assert!(!jail.join("root").join(file).exists());
+        }
     }
 }
 
