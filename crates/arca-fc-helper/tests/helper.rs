@@ -29,12 +29,24 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
-        let dir = PathBuf::from("/tmp").join(format!(
-            "afh-{}-{}",
-            std::process::id(),
-            SCRATCH.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&dir);
+        // The lab's folder is made new: its creation fails when the name is there, and another name is tried, so
+        // nothing that was there before is used or removed. Its removal ([`Lab`]'s drop) is armed at once.
+        let dir = loop {
+            let dir = PathBuf::from("/tmp").join(format!(
+                "afh-{}-{}",
+                std::process::id(),
+                SCRATCH.fetch_add(1, Ordering::SeqCst)
+            ));
+            match fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("{}: {error}", dir.display()),
+            }
+        };
+        let lab = Self {
+            settings: dir.join("firecracker.json"),
+            dir: dir.clone(),
+        };
         for folder in ["bin", "jails/firecracker", "store", "images"] {
             fs::create_dir_all(dir.join(folder)).expect("folder");
         }
@@ -43,9 +55,8 @@ impl Lab {
         }
         fs::write(dir.join("bin/firecracker"), "firecracker").expect("firecracker");
         fs::write(dir.join("bin/jailer"), "jailer").expect("jailer");
-        let settings = dir.join("firecracker.json");
         fs::write(
-            &settings,
+            &lab.settings,
             serde_json::json!({
                 "firecracker": dir.join("bin/firecracker"),
                 "jailer": dir.join("bin/jailer"),
@@ -58,7 +69,6 @@ impl Lab {
             .to_string(),
         )
         .expect("settings");
-        let lab = Self { dir, settings };
         // The lab's `ip`: it records what it was asked and changes nothing, failing as `ip` does without the right to.
         write_stub(
             Path::new(&lab.ip()),
@@ -69,6 +79,15 @@ impl Lab {
         );
         fs::set_permissions(lab.ip(), fs::Permissions::from_mode(0o755)).expect("mode");
         lab
+    }
+
+    /// The lab of a test that runs the helper's binary: such a test refuses root before it touches the filesystem.
+    fn user() -> Self {
+        assert!(
+            !rustix::process::geteuid().is_root(),
+            "the helper's tests run the binary as a user, never as root"
+        );
+        Self::new()
     }
 
     fn settings(&self) -> Settings {
@@ -151,7 +170,7 @@ fn write_stub(path: &Path, script: &str) {
 
 #[test]
 fn arguments_outside_the_command_set_are_refused_before_anything() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     lab.jail("acme-0-1", "acme", &[]);
     for args in [
         vec!["bogus"],
@@ -196,7 +215,7 @@ fn arguments_outside_the_command_set_are_refused_before_anything() {
 
 #[test]
 fn list_names_the_pools_jails_only() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     lab.jail("acme-0-2", "acme", &[]);
     lab.jail("acme-0-1", "acme", &[]);
     lab.jail("acme-0-3", "acme-two", &[]);
@@ -207,7 +226,7 @@ fn list_names_the_pools_jails_only() {
 
 #[test]
 fn end_refuses_a_jail_of_another_pool_and_ends_its_own() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     let foreign = lab.jail("acme-0-1", "other", &["rootfs.ext4"]);
     let own = lab.jail("acme-0-2", "acme", &["rootfs.ext4"]);
     let refused = lab.helper(&["end", "acme", "acme-0-1"]);
@@ -222,7 +241,7 @@ fn end_refuses_a_jail_of_another_pool_and_ends_its_own() {
 
 #[test]
 fn keep_moves_a_snapshot_into_the_store_read_only_and_owned_like_it() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     let jail = lab.jail(
         "acme-s-1",
         "acme",
@@ -246,7 +265,7 @@ fn keep_moves_a_snapshot_into_the_store_read_only_and_owned_like_it() {
 
 #[test]
 fn keep_refuses_a_link_planted_in_the_jail() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     let jail = lab.jail("acme-s-1", "acme", &["rootfs.ext4", "snap.state"]);
     let outside = lab.dir.join("outside");
     fs::write(&outside, "not the helper's").expect("outside");
@@ -272,7 +291,7 @@ fn keep_refuses_a_link_planted_in_the_jail() {
 
 #[test]
 fn keep_refuses_another_pools_jail() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     lab.jail(
         "acme-s-1",
         "other",
@@ -285,7 +304,7 @@ fn keep_refuses_another_pools_jail() {
 
 #[test]
 fn prune_deletes_only_the_pools_unlisted_snapshots() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     for class in [
         "acme/0000000000000001",
         "acme/0000000000000002",
@@ -310,7 +329,7 @@ fn prune_deletes_only_the_pools_unlisted_snapshots() {
 
 #[test]
 fn key_answers_the_key_and_whether_the_store_has_it() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     fs::write(lab.dir.join("images/vmlinux"), "kernel").expect("kernel");
     fs::write(lab.dir.join("images/root.ext4"), "root").expect("root");
     let ask = |boot: &str| {
@@ -337,7 +356,7 @@ fn key_answers_the_key_and_whether_the_store_has_it() {
 
 #[test]
 fn folders_another_user_may_write_are_refused() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     assert!(lab.helper(&["list", "acme"]).status.success());
     for folder in ["jails", "store", "images", ""] {
         let path = lab.dir.join(folder);
@@ -624,7 +643,7 @@ fn a_jail_has_its_firecracker_log_as_a_fifo_closed_to_others() {
 
 #[test]
 fn the_jails_folder_itself_is_never_a_shared_sticky_one_nor_open_below() {
-    let lab = Lab::new();
+    let lab = Lab::user();
     let mut settings: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&lab.settings).expect("settings")).expect("json");
     settings["jails"] = serde_json::json!("/tmp");

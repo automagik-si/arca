@@ -14,10 +14,28 @@ fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).expect("metadata").mode() & 0o7777
 }
 
+/// The lab's folder, removed when dropped, a panic's unwinding included: only the folder [`lab`] made.
+struct Made(PathBuf);
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The helper's folders as a host has them before its first jail: no `<jails>/firecracker` yet, no pool in the store.
-fn lab() -> (PathBuf, PathBuf) {
-    let dir = PathBuf::from("/tmp").join(format!("afh-umask-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+/// Its folder is made new: its creation fails when the name is there, and another name is tried, so nothing that was
+/// there before is used or removed. Its removal is armed at once.
+fn lab() -> (Made, PathBuf) {
+    let made = (0_u32..)
+        .map(|n| PathBuf::from("/tmp").join(format!("afh-umask-{}-{n}", std::process::id())))
+        .find_map(|dir| match fs::create_dir(&dir) {
+            Ok(()) => Some(Made(dir)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+            Err(error) => panic!("{}: {error}", dir.display()),
+        })
+        .expect("a new folder");
+    let dir = made.0.clone();
     for folder in ["", "bin", "jails", "store", "images"] {
         fs::create_dir_all(dir.join(folder)).expect("folder");
         fs::set_permissions(dir.join(folder), fs::Permissions::from_mode(0o755)).expect("mode");
@@ -39,13 +57,20 @@ fn lab() -> (PathBuf, PathBuf) {
         .to_string(),
     )
     .expect("settings");
-    (dir, settings)
+    (made, settings)
 }
 
 #[test]
 fn the_helpers_folders_have_their_own_modes_under_a_umask_of_077() {
+    // As root the binary ignores `ARCA_FC_HELPER_SETTINGS` and acts on the host's own settings, jails and store: the
+    // test runs it as a user, and refuses root before it touches the filesystem.
+    assert!(
+        !rustix::process::geteuid().is_root(),
+        "the helper's tests run the binary as a user, never as root"
+    );
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
-    let (dir, path) = lab();
+    let (made, path) = lab();
+    let dir = made.0.clone();
     let settings = Settings::read(&path).expect("settings");
 
     // The first jail makes the jailer's folder: the launcher, in the jails' group, must pass through it.
@@ -78,11 +103,6 @@ fn the_helpers_folders_have_their_own_modes_under_a_umask_of_077() {
     for file in ["rootfs.ext4", "snap.state", "snap.mem"] {
         fs::write(jail.join("root").join(file), file).expect("file");
     }
-    // As root the binary ignores `ARCA_FC_HELPER_SETTINGS` and acts on the host's own settings, jails and store.
-    assert!(
-        !rustix::process::geteuid().is_root(),
-        "the helper's tests run the binary as a user, never as root"
-    );
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_arca-fc-helper"))
         .env("ARCA_FC_HELPER_SETTINGS", &path)
         .args(["keep", "acme", "acme-s-1", KEY])
@@ -147,6 +167,4 @@ fn the_helpers_folders_have_their_own_modes_under_a_umask_of_077() {
         0o077,
         "the process's own, after the start"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
