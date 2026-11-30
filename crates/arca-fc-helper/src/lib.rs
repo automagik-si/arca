@@ -1558,7 +1558,10 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             let store = fs::metadata(&settings.store)
                 .map_err(|error| format!("{}: {error}", settings.store.display()))?;
             let _ = fs::remove_dir_all(&part);
-            folder(&settings.store.join(pool), FOLDER_MODE)?;
+            // The pool folder gets its mode only when the helper makes it: an existing one keeps its mode and owner.
+            if !settings.store.join(pool).is_dir() {
+                folder(&settings.store.join(pool), FOLDER_MODE)?;
+            }
             folder(&part, FOLDER_MODE)?;
             let kept = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY]
                 .iter()
