@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arca_fc_helper::{
     FIRECRACKER_LOG, GUEST_MAC, JAILER_ERRORS_MAX, KeyInputs, PARENT_CGROUP, POOL_USERS, POOLS,
     Settings, Subnet, end_jail, forward_blockers, host_cpu, jail_uid, jailer_command, key_of,
-    list_jails, new_jail, new_jail_then, nft_rules, pool_tag, run_jailer, start_jail,
+    list_jails, new_jail, new_jail_then, nft_rules, pool_tag, run_jailer, start_jail, tap_name,
 };
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
@@ -81,6 +81,13 @@ impl Lab {
             fs::write(jail.join("root").join(file), format!("{file} of {name}")).expect("file");
         }
         jail
+    }
+
+    /// The lab's list of the host's network devices (`/sys/class/net`): a folder per device, none at first.
+    fn net(&self) -> PathBuf {
+        let net = self.dir.join("net");
+        fs::create_dir_all(&net).expect("net");
+        net
     }
 
     fn store(&self) -> PathBuf {
@@ -777,7 +784,7 @@ fn end_kills_the_jails_cgroup_and_removes_it_once_it_reads_populated_0() {
     let group = cgroups.join(PARENT_CGROUP).join("acme-0-1");
     let kernel = FakeGroup::new(&cgroups, "acme-0-1", vec![Daemon::new("acme-0-1")], true)
         .empties(std::time::Duration::from_millis(200));
-    end_jail(&lab.settings(), &cgroups, "acme", "acme-0-1").expect("ended");
+    end_jail(&lab.settings(), &cgroups, &lab.net(), "acme", "acme-0-1").expect("ended");
     assert!(
         kernel.join().expect("the kernel"),
         "cgroup.kill was written"
@@ -793,7 +800,8 @@ fn end_fails_closed_naming_the_cgroup_that_does_not_empty() {
     let cgroups = lab.cgroups(&[]);
     // Nothing plays the kernel: the cgroup stays populated.
     let group = FakeGroup::new(&cgroups, "acme-0-2", vec![Daemon::new("acme-0-2")], true);
-    let error = end_jail(&lab.settings(), &cgroups, "acme", "acme-0-2").expect_err("never success");
+    let error = end_jail(&lab.settings(), &cgroups, &lab.net(), "acme", "acme-0-2")
+        .expect_err("never success");
     let events = group.path.join("cgroup.events");
     assert!(
         error.contains(&events.display().to_string()),
@@ -818,7 +826,8 @@ fn end_fails_closed_naming_a_cgroup_interface_file_that_is_missing() {
     let jail = lab.jail("acme-0-3", "acme", &["rootfs.ext4"]);
     let group = FakeGroup::new(&cgroups, "acme-0-3", Vec::new(), false);
     fs::write(group.path.join("cgroup.events"), "populated 0\nfrozen 0\n").expect("events");
-    let error = end_jail(&lab.settings(), &cgroups, "acme", "acme-0-3").expect_err("never success");
+    let error = end_jail(&lab.settings(), &cgroups, &lab.net(), "acme", "acme-0-3")
+        .expect_err("never success");
     let kill = group.path.join("cgroup.kill");
     assert!(
         error.contains(&kill.display().to_string()),
@@ -830,7 +839,8 @@ fn end_fails_closed_naming_a_cgroup_interface_file_that_is_missing() {
     let jail = lab.jail("acme-0-4", "acme", &["rootfs.ext4"]);
     let group = FakeGroup::new(&cgroups, "acme-0-4", Vec::new(), true);
     fs::remove_file(group.path.join("cgroup.events")).expect("events");
-    let error = end_jail(&lab.settings(), &cgroups, "acme", "acme-0-4").expect_err("never success");
+    let error = end_jail(&lab.settings(), &cgroups, &lab.net(), "acme", "acme-0-4")
+        .expect_err("never success");
     let events = group.path.join("cgroup.events");
     assert!(
         error.contains(&events.display().to_string()),
@@ -853,8 +863,8 @@ fn end_waits_for_the_jails_lock_that_its_start_holds() {
     )
     .expect("the jail");
     rustix::fs::flock(&held, FlockOperation::LockExclusive).expect("the lock");
-    let settings = lab.settings();
-    let ender = std::thread::spawn(move || end_jail(&settings, &cgroups, "acme", "acme-0-6"));
+    let (settings, net) = (lab.settings(), lab.net());
+    let ender = std::thread::spawn(move || end_jail(&settings, &cgroups, &net, "acme", "acme-0-6"));
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(!ender.is_finished(), "end waits for the start");
     assert!(
@@ -890,7 +900,7 @@ fn a_start_whose_jailer_never_joins_the_jails_cgroup_ends_what_it_made() {
     let group = cgroups.join(PARENT_CGROUP).join("acme-0-7");
     let kernel =
         FakeGroup::new(&cgroups, "acme-0-7", Vec::new(), true).empties(std::time::Duration::ZERO);
-    let error = start_jail(&settings, &cgroups, "acme-0-7", 200_007)
+    let error = start_jail(&settings, &cgroups, &lab.net(), "acme-0-7", 200_007)
         .expect_err("a start whose placement fails");
     assert!(
         error.contains(&group.join("cgroup.procs").display().to_string()),
@@ -932,7 +942,8 @@ fn start_that_fails(
     );
     fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
     let kernel = kill.then(|| fake.empties(std::time::Duration::ZERO));
-    let error = start_jail(&settings, &cgroups, name, 200_100).expect_err("the start fails");
+    let error =
+        start_jail(&settings, &cgroups, &lab.net(), name, 200_100).expect_err("the start fails");
     let killed = kernel.is_some_and(|kernel| kernel.join().expect("the kernel"));
     (error, jail, group, killed)
 }
@@ -1033,7 +1044,7 @@ fn a_started_jails_root_is_open_to_the_jails_group_again() {
         ),
     );
     fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
-    start_jail(&settings, &cgroups, "acme-0-8", 200_008).expect("started");
+    start_jail(&settings, &cgroups, &lab.net(), "acme-0-8", 200_008).expect("started");
     // The launcher, in the jails' group, reaches the API socket, the vsock socket and the log through it.
     assert_eq!(mode(&root), 0o750, "the jail's root");
 }
@@ -1089,7 +1100,7 @@ fn a_start_holds_the_lock_of_the_jail_it_made_never_of_a_replacement() {
     let started = new_jail_then(&settings, "acme", "acme-0-c", || {
         made.send(fs::symlink_metadata(&jail).expect("A's folder").ino())
             .expect("sent");
-        let _ = end_jail(&settings, &cgroups, "acme", "acme-0-c");
+        let _ = end_jail(&settings, &cgroups, &lab.net(), "acme", "acme-0-c");
         let settings = settings.clone();
         let start = std::thread::spawn(move || {
             new_jail(&settings, "acme", "acme-0-c")
@@ -1114,4 +1125,49 @@ fn a_start_holds_the_lock_of_the_jail_it_made_never_of_a_replacement() {
     }
     drop(started);
     let _ = other.expect("start B").join().expect("start B ended");
+}
+
+#[test]
+fn end_keeps_the_jail_and_its_slot_mark_while_its_tap_is_there() {
+    let lab = Lab::new();
+    let jail = lab.jail("acme-0-d", "acme", &["rootfs.ext4"]);
+    fs::write(jail.join("arca-slot"), "3").expect("slot mark");
+    let cgroups = lab.cgroups(&[]);
+    // The tap is there and the delete fails: no tap is the lab's to delete, and the test has no right to.
+    let tap = tap_name("acme", 3);
+    fs::create_dir_all(lab.net().join(&tap)).expect("the tap");
+    let error = end_jail(&lab.settings(), &cgroups, &lab.net(), "acme", "acme-0-d")
+        .expect_err("never success");
+    assert!(error.contains(&tap), "the tap is named: {error}");
+    assert_eq!(
+        fs::read_to_string(jail.join("arca-slot")).expect("the slot mark stays"),
+        "3"
+    );
+    assert!(
+        jail.join("root/rootfs.ext4").is_file(),
+        "the jail stays for the next end"
+    );
+    // Once the host has no such tap, the next end ends the jail.
+    fs::remove_dir(lab.net().join(&tap)).expect("the tap goes");
+    end_jail(&lab.settings(), &cgroups, &lab.net(), "acme", "acme-0-d").expect("ended");
+    assert!(!jail.exists());
+}
+
+#[test]
+fn end_fails_naming_a_slot_mark_it_cannot_read() {
+    let lab = Lab::new();
+    let cgroups = lab.cgroups(&[]);
+    let malformed = lab.jail("acme-0-e", "acme", &["rootfs.ext4"]);
+    fs::write(malformed.join("arca-slot"), "three").expect("slot mark");
+    let unreadable = lab.jail("acme-0-f", "acme", &["rootfs.ext4"]);
+    fs::create_dir(unreadable.join("arca-slot")).expect("slot mark");
+    for (name, jail) in [("acme-0-e", malformed), ("acme-0-f", unreadable)] {
+        let error = end_jail(&lab.settings(), &cgroups, &lab.net(), "acme", name)
+            .expect_err("never success");
+        assert!(
+            error.contains(&jail.join("arca-slot").display().to_string()),
+            "the mark is named: {error}"
+        );
+        assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
+    }
 }

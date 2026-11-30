@@ -24,6 +24,8 @@ use sha2::{Digest as _, Sha256};
 pub const SETTINGS_PATH: &str = "/etc/arca/firecracker.json";
 /// Where the host's cgroup v2 hierarchy is mounted.
 pub const CGROUPS: &str = "/sys/fs/cgroup";
+/// Where the host's kernel lists its network devices, a tap among them.
+pub const NET_DEVICES: &str = "/sys/class/net";
 /// The cgroup every jail is placed under.
 pub const PARENT_CGROUP: &str = "arca-fc";
 /// The most job machines one pool's subnet may hold: four hex digits in a tap's name.
@@ -905,7 +907,13 @@ pub fn jailer_command(
 /// once the jailer has exited, the cgroup must hold the jail's Firecracker. From the jailer's spawn on, any failure (the
 /// jailer's own, a cgroup that holds nothing or cannot be read, a root that cannot be given its mode) ends the jail
 /// under that lock, as `end` does, and the start fails naming it, and the end's failure too when there is one.
-pub fn start_jail(settings: &Settings, cgroups: &Path, name: &str, uid: u32) -> Result<(), String> {
+pub fn start_jail(
+    settings: &Settings,
+    cgroups: &Path,
+    net: &Path,
+    name: &str,
+    uid: u32,
+) -> Result<(), String> {
     folder(&cgroups.join(PARENT_CGROUP), FOLDER_MODE)?;
     let group = cgroup(cgroups, name);
     folder(&group, FOLDER_MODE)?;
@@ -938,7 +946,7 @@ pub fn start_jail(settings: &Settings, cgroups: &Path, name: &str, uid: u32) -> 
     };
     let ended = fs::read_to_string(settings.jail(name).join("arca-pool"))
         .map_err(|error| format!("the jail's mark: {error}"))
-        .and_then(|pool| end_locked(settings, cgroups, &pool, name));
+        .and_then(|pool| end_locked(settings, cgroups, net, &pool, name));
     Err(match ended {
         Ok(()) => format!("{why}; the jail is ended"),
         Err(error) => format!("{why}; ending it: {error}"),
@@ -1200,7 +1208,13 @@ fn pids(pids: &[u32]) -> String {
 /// cgroup reads `populated 0` and is removed (see [`END_WAIT`]); otherwise the jail and its tap stay, for the next end.
 /// It holds the jail's lock throughout (see [`lock_jail`]), so it waits for a start of the same jail to be placed. With
 /// no jail folder there is nothing to end: a jail's cgroup and tap are made after its folder and removed before it.
-pub fn end_jail(settings: &Settings, cgroups: &Path, pool: &str, name: &str) -> Result<(), String> {
+pub fn end_jail(
+    settings: &Settings,
+    cgroups: &Path,
+    net: &Path,
+    pool: &str,
+    name: &str,
+) -> Result<(), String> {
     let jail = settings.jail(name);
     let Some(_lock) = lock_jail(&jail)? else {
         return Ok(());
@@ -1208,11 +1222,17 @@ pub fn end_jail(settings: &Settings, cgroups: &Path, pool: &str, name: &str) -> 
     if fs::read_to_string(jail.join("arca-pool")).ok().as_deref() != Some(pool) {
         return Err(format!("the jail {name} is not pool {pool}'s"));
     }
-    end_locked(settings, cgroups, pool, name)
+    end_locked(settings, cgroups, net, pool, name)
 }
 
 /// [`end_jail`]'s work, for a caller that holds the jail's lock already and has checked its pool.
-fn end_locked(settings: &Settings, cgroups: &Path, pool: &str, name: &str) -> Result<(), String> {
+fn end_locked(
+    settings: &Settings,
+    cgroups: &Path,
+    _net: &Path,
+    pool: &str,
+    name: &str,
+) -> Result<(), String> {
     let jail = settings.jail(name);
     end_cgroup(&cgroup(cgroups, name)).map_err(|why| format!("the jail {name}: {why}"))?;
     if let Some(slot) = fs::read_to_string(jail.join("arca-slot"))
@@ -1348,7 +1368,13 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             fs::set_permissions(root.join(ROOT_DISK), fs::Permissions::from_mode(0o600))
                 .map_err(|error| error.to_string())?;
             make_tap(pool, subnet, *slot, uid, settings.gid)?;
-            start_jail(settings, Path::new(CGROUPS), name, uid)?;
+            start_jail(
+                settings,
+                Path::new(CGROUPS),
+                Path::new(NET_DEVICES),
+                name,
+                uid,
+            )?;
             Ok(json!({ "root": root, "reflink": reflink }).to_string())
         }
         Command::JailRestore {
@@ -1377,7 +1403,13 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 link_or_clone(&class.join(file), &root.join(file))?;
             }
             make_tap(pool, subnet, *slot, uid, settings.gid)?;
-            start_jail(settings, Path::new(CGROUPS), name, uid)?;
+            start_jail(
+                settings,
+                Path::new(CGROUPS),
+                Path::new(NET_DEVICES),
+                name,
+                uid,
+            )?;
             Ok(json!({ "root": root, "reflink": reflink }).to_string())
         }
         Command::Keep { pool, name, key } => {
@@ -1426,9 +1458,14 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             }
             Ok(json!({ "removed": removed }).to_string())
         }
-        Command::End { pool, name } => {
-            end_jail(settings, Path::new(CGROUPS), pool, name).map(|()| String::new())
-        }
+        Command::End { pool, name } => end_jail(
+            settings,
+            Path::new(CGROUPS),
+            Path::new(NET_DEVICES),
+            pool,
+            name,
+        )
+        .map(|()| String::new()),
         Command::List { pool } => list_jails(settings, pool),
     }
 }

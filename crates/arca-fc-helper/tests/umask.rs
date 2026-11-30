@@ -117,7 +117,7 @@ fn the_helpers_folders_have_their_own_modes_under_a_umask_of_077() {
         .expect("sh runs");
     assert!(status.success(), "the stub jailer is written");
     new_jail(&settings, "acme", "acme-0-3").expect("jail");
-    start_jail(&settings, &cgroups, "acme-0-3", 200_003).expect("started");
+    start_jail(&settings, &cgroups, &dir.join("net"), "acme-0-3", 200_003).expect("started");
     assert_eq!(
         fs::read_to_string(dir.join("jailer-umask"))
             .expect("the jailer's umask")
