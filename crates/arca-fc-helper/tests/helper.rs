@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arca_fc_helper::{
     FIRECRACKER_LOG, GUEST_MAC, JAILER_ERRORS_MAX, KeyInputs, PARENT_CGROUP, POOL_USERS, POOLS,
     Settings, Subnet, end_jail, forward_blockers, host_cpu, jail_uid, jailer_command, key_of,
-    list_jails, new_jail, nft_rules, pool_tag, run_jailer, start_jail,
+    list_jails, new_jail, new_jail_then, nft_rules, pool_tag, run_jailer, start_jail,
 };
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
@@ -328,7 +328,7 @@ fn folders_another_user_may_write_are_refused() {
 #[test]
 fn a_jail_is_made_closed_to_others_whatever_the_umask() {
     let lab = Lab::new();
-    let root = new_jail(&lab.settings(), "acme", "acme-0-7").expect("jail");
+    let (root, _lock) = new_jail(&lab.settings(), "acme", "acme-0-7").expect("jail");
     assert_eq!(mode(&root), 0o750);
     assert_eq!(mode(root.parent().expect("jail")), 0o750);
     assert!(
@@ -356,7 +356,7 @@ fn firecrackers_output_goes_to_no_file() {
         ),
     );
     fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
-    let root = new_jail(&lab.settings(), "acme", "acme-0-9").expect("jail");
+    let (root, _lock) = new_jail(&lab.settings(), "acme", "acme-0-9").expect("jail");
     run_jailer(jailer_command(&lab.settings(), "acme-0-9", 200_009).expect("command"))
         .expect("the fake jailer ran");
     assert_eq!(
@@ -588,7 +588,7 @@ fn the_jailers_own_errors_are_quoted_and_capped() {
 fn a_jail_has_its_firecracker_log_as_a_fifo_closed_to_others() {
     use std::os::unix::fs::FileTypeExt as _;
     let lab = Lab::new();
-    let root = new_jail(&lab.settings(), "acme", "acme-0-b").expect("jail");
+    let (root, _lock) = new_jail(&lab.settings(), "acme", "acme-0-b").expect("jail");
     let log = fs::symlink_metadata(root.join(FIRECRACKER_LOG)).expect("the log");
     assert!(log.file_type().is_fifo(), "a FIFO, never a file that grows");
     assert_eq!(log.mode() & 0o7777, 0o640);
@@ -871,7 +871,7 @@ fn a_start_whose_jailer_never_joins_the_jails_cgroup_ends_what_it_made() {
     write_stub(&jailer, "#!/bin/sh\nexit 0\n");
     fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
     let settings = lab.settings();
-    let root = new_jail(&settings, "acme", "acme-0-7").expect("jail");
+    let (root, _lock) = new_jail(&settings, "acme", "acme-0-7").expect("jail");
     let jail = root.parent().expect("jail").to_path_buf();
     let cgroups = lab.cgroups(&[]);
     let group = cgroups.join(PARENT_CGROUP).join("acme-0-7");
@@ -895,7 +895,7 @@ fn a_start_whose_jailer_never_joins_the_jails_cgroup_ends_what_it_made() {
 fn a_started_jails_root_is_open_to_the_jails_group_again() {
     let lab = Lab::new();
     let settings = lab.settings();
-    let root = new_jail(&settings, "acme", "acme-0-8").expect("jail");
+    let (root, _lock) = new_jail(&settings, "acme", "acme-0-8").expect("jail");
     let cgroups = lab.cgroups(&[]);
     let group = FakeGroup::new(&cgroups, "acme-0-8", Vec::new(), true);
     // As jailer v1.18 leaves it (env.rs: `setup_jailed_folder` on "/" inside the chroot, mode 0700, then
@@ -929,4 +929,66 @@ fn list_names_the_pools_jail_folders_only_whatever_the_parent_cgroup_holds() {
         answer, r#"["acme-0-1"]"#,
         "the folders marked with the pool, nothing else"
     );
+}
+
+/// Whether a thread of this process, or any, waits for a `flock` on the folder `path`: `/proc/locks` lists each waiter
+/// under the lock it waits for, `<n>: -> FLOCK ... <major>:<minor>:<inode> ...`.
+fn waited_for(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let id = format!(
+        "{:02x}:{:02x}:{}",
+        rustix::fs::major(meta.dev()),
+        rustix::fs::minor(meta.dev()),
+        meta.ino()
+    );
+    fs::read_to_string("/proc/locks")
+        .expect("/proc/locks")
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .any(|words| {
+            words.get(1..3) == Some(&["->", "FLOCK"]) && words.get(6) == Some(&id.as_str())
+        })
+}
+
+#[test]
+fn a_start_holds_the_lock_of_the_jail_it_made_never_of_a_replacement() {
+    use std::sync::mpsc;
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let cgroups = lab.cgroups(&[]);
+    let exec = lab.dir.join("jails/firecracker");
+    let jail = exec.join("acme-0-c");
+    let (made, made_seen) = mpsc::channel();
+    let mut other = None;
+    // Start A has made its folder and holds no lock of it yet: an end of the name runs, then start B of the same name.
+    let started = new_jail_then(&settings, "acme", "acme-0-c", || {
+        made.send(fs::symlink_metadata(&jail).expect("A's folder").ino())
+            .expect("sent");
+        let _ = end_jail(&settings, &cgroups, "acme", "acme-0-c");
+        let settings = settings.clone();
+        let start = std::thread::spawn(move || {
+            new_jail(&settings, "acme", "acme-0-c")
+                .map(|(_, lock)| rustix::fs::fstat(&lock).expect("B's lock").st_ino)
+        });
+        // Start B either has run to its end or waits for a lock: never a guess at how long it takes.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !start.is_finished() && !waited_for(&exec) && !waited_for(&jail) {
+            assert!(std::time::Instant::now() < until, "start B ran or waited");
+            std::thread::yield_now();
+        }
+        other = Some(start);
+    });
+    let made = made_seen.recv().expect("A made its folder");
+    // Then A takes its lock: on the folder it made, or none and A fails; never B's.
+    if let Ok((_, lock)) = &started {
+        assert_eq!(
+            rustix::fs::fstat(lock).expect("A's lock").st_ino,
+            made,
+            "A holds the lock of the folder it made"
+        );
+    }
+    drop(started);
+    let _ = other.expect("start B").join().expect("start B ended");
 }

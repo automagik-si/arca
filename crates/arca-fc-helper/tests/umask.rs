@@ -49,7 +49,7 @@ fn the_helpers_folders_have_their_own_modes_under_a_umask_of_077() {
     let settings = Settings::read(&path).expect("settings");
 
     // The first jail makes the jailer's folder: the launcher, in the jails' group, must pass through it.
-    let root = new_jail(&settings, "acme", "acme-0-1").expect("jail");
+    let (root, _lock) = new_jail(&settings, "acme", "acme-0-1").expect("jail");
     assert_eq!(
         mode(&dir.join("jails/firecracker")),
         0o755,

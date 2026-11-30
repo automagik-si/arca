@@ -1002,8 +1002,24 @@ pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
     }
 }
 
-/// A new jail folder of the pool, with its mark; its `root` folder is the chroot.
-pub fn new_jail(settings: &Settings, pool: &str, name: &str) -> Result<PathBuf, String> {
+/// A new jail folder of the pool, with its mark, and its lock ([`lock_jail`]), which the start holds until its jail is
+/// placed; its `root` folder is the chroot.
+pub fn new_jail(
+    settings: &Settings,
+    pool: &str,
+    name: &str,
+) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
+    new_jail_then(settings, pool, name, || ())
+}
+
+/// [`new_jail`], which calls `between` once the jail's folder is made and before its lock is held: for a test of what
+/// an end and another start of the same name may do meanwhile.
+pub fn new_jail_then(
+    settings: &Settings,
+    pool: &str,
+    name: &str,
+    between: impl FnOnce(),
+) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
     use std::os::unix::fs::DirBuilderExt as _;
     let jail = settings.jail(name);
     if fs::symlink_metadata(&jail).is_ok() {
@@ -1037,7 +1053,10 @@ pub fn new_jail(settings: &Settings, pool: &str, name: &str) -> Result<PathBuf, 
     fs::set_permissions(&log, fs::Permissions::from_mode(0o640))
         .map_err(|error| format!("{}: {error}", log.display()))?;
     fs::write(jail.join("arca-pool"), pool).map_err(|error| format!("the jail's mark: {error}"))?;
-    Ok(root)
+    between();
+    let lock =
+        lock_jail(&jail)?.ok_or_else(|| format!("the jail {name} was ended while it started"))?;
+    Ok((root, lock))
 }
 
 /// Moves one file a jail made into the store, owned like the store and read only. A link, or a file with another
@@ -1267,10 +1286,8 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             users,
         } => {
             let uid = jail_uid(settings, *users, *slot);
-            let root = new_jail(settings, pool, name)?;
-            // Held until the jail is placed, so an end of it waits and then ends what this made.
-            let _lock = lock_jail(&settings.jail(name))?
-                .ok_or_else(|| format!("the jail {name} was ended while it started"))?;
+            // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
+            let (root, _lock) = new_jail(settings, pool, name)?;
             fs::write(settings.jail(name).join("arca-slot"), slot.to_string())
                 .map_err(|error| error.to_string())?;
             link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))?;
@@ -1296,10 +1313,8 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             if !class.join(SNAPSHOT_MEMORY).is_file() {
                 return Err(format!("pool {pool} has no snapshot {key}"));
             }
-            let root = new_jail(settings, pool, name)?;
-            // Held until the jail is placed, so an end of it waits and then ends what this made.
-            let _lock = lock_jail(&settings.jail(name))?
-                .ok_or_else(|| format!("the jail {name} was ended while it started"))?;
+            // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
+            let (root, _lock) = new_jail(settings, pool, name)?;
             fs::write(settings.jail(name).join("arca-slot"), slot.to_string())
                 .map_err(|error| error.to_string())?;
             let reflink = clone_file(&class.join(ROOT_DISK), &root.join(ROOT_DISK))?;
