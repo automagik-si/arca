@@ -1047,3 +1047,48 @@ fn failed_tries_of_a_held_snapshot_jail_boot_nothing_new_while_it_is_held() {
     assert!(!held, "no placeholder of {jail} is left");
     assert_eq!(slots, [0, 1], "every slot is free again");
 }
+
+/// A launcher of class (2, 4096), which an earlier launcher made (see [`launcher`]) so jobs can start at any point,
+/// and of `more`, which its snapshot maker makes in the background.
+fn launcher_making(helper: &FakeHelper, more: &[(u32, u64)]) -> FirecrackerLauncher {
+    let classes = [&[(2, 4096)], more].concat();
+    FirecrackerLauncher::with_waits(
+        Box::new(helper.clone()),
+        POOL,
+        0,
+        &config(),
+        &classes,
+        waits(),
+    )
+    .expect("launcher")
+}
+
+/// The command a gate of the fake helper holds the reply of.
+fn reached(gate: &std::sync::mpsc::Receiver<Command>) -> Command {
+    gate.recv_timeout(Duration::from_secs(10))
+        .expect("the gated command")
+}
+
+#[test]
+fn no_job_is_given_the_slot_of_a_listed_snapshot_jail() {
+    let helper = FakeHelper::new(&scratch());
+    drop(launcher(&helper));
+    // The first try of class (2, 8192) makes no jail and its end fails, and so does the next end. The try that boots
+    // a jail is paused once its snapshot is kept.
+    helper.fail_boots(1);
+    helper.fail_ends(2);
+    let (kept, go) = helper.gate("keep");
+    let launcher = launcher_making(&helper, &[(2, 8192)]);
+    let Command::Keep { name, .. } = reached(&kept) else {
+        panic!("a keep")
+    };
+    create_apart(&helper, &launcher, "acme-0-000000f0");
+    // Its end fails: the snapshot is made, the jail stays.
+    helper.fail_ends(1);
+    drop(go);
+    assert!(launcher.wait_classes(Duration::from_secs(10)));
+    assert!(helper.jails().contains(&name), "{name} is still listed");
+    create_apart(&helper, &launcher, "acme-0-000000f1");
+    launcher.destroy(&name).expect("the sweep's destroy ends it");
+    end_all(&helper, &launcher, &["acme-0-000000f0", "acme-0-000000f1"]);
+}
