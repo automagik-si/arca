@@ -688,27 +688,44 @@ fn the_jailers_own_errors_are_quoted_and_capped() {
     );
 }
 
+/// The marker of [`a_jailer_whose_error_reader_cannot_start_in_its_own_process`]: its parent's pid.
+const READER_CHILD: &str = "ARCA_FC_HELPER_TEST_READER_CHILD";
+/// What that test prints once its assertions passed.
+const READER_CHILD_RAN: &str = "the reader child ran: the jailer was killed and the start failed";
+
 #[test]
 fn a_jailer_whose_error_reader_cannot_start_is_killed_and_the_start_fails() {
+    // The address-space limit is a child's alone: this test binary again, running its ignored child test only,
+    // with a thread stack (`RUST_MIN_STACK`) the limit leaves no room for. This process is never limited.
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--ignored",
+            "--exact",
+            "a_jailer_whose_error_reader_cannot_start_in_its_own_process",
+            "--test-threads=1",
+            "--show-output",
+        ])
+        .env(READER_CHILD, std::process::id().to_string())
+        .env("RUST_MIN_STACK", (256u64 << 20).to_string())
+        .output()
+        .expect("the child runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored")
+            && stdout.contains(READER_CHILD_RAN),
+        "{output:?}"
+    );
+}
+
+/// The child of the test above: it acts only when started by it, with the marker holding its parent's pid.
+#[test]
+#[ignore = "the child of a_jailer_whose_error_reader_cannot_start_is_killed_and_the_start_fails"]
+fn a_jailer_whose_error_reader_cannot_start_in_its_own_process() {
     use rustix::process::{Resource, Rlimit, WaitOptions, getrlimit, setrlimit, wait};
-    const CHILD: &str = "ARCA_FC_HELPER_TEST_READER_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        // The address-space limit is a child's alone: this test binary again, running this test only, with a
-        // thread stack (`RUST_MIN_STACK`) the limit leaves no room for. This process is never limited.
-        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args([
-                "a_jailer_whose_error_reader_cannot_start_is_killed_and_the_start_fails",
-                "--exact",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .env("RUST_MIN_STACK", (256u64 << 20).to_string())
-            .output()
-            .expect("the child runs");
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{output:?}"
-        );
+    let parent = std::os::unix::process::parent_id().to_string();
+    if std::env::var(READER_CHILD).ok() != Some(parent) {
+        println!("did nothing: {READER_CHILD} does not hold this process's parent pid");
         return;
     }
     let lab = Lab::new();
@@ -747,6 +764,7 @@ fn a_jailer_whose_error_reader_cannot_start_is_killed_and_the_start_fails() {
         }
         other => panic!("{other:?}"),
     }
+    println!("{READER_CHILD_RAN}");
 }
 
 #[test]
