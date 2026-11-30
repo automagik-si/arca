@@ -1027,12 +1027,13 @@ pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
             }
             let _ = sent.send(kept);
         });
-        // A reader that cannot start is the start's failure, never a panic: the jailer is killed and reaped, and the
-        // caller's rollback ends what it made.
+        // A reader that cannot start is the start's failure, never a panic: the jailer is killed, and the caller's
+        // rollback ends what it made.
         if let Err(error) = reader {
-            let _ = jailer.kill();
-            let _ = jailer.wait();
-            return Err(format!("the jailer's error reader: {error}"));
+            return Err(format!(
+                "the jailer's error reader: {error}{}",
+                kill(&mut jailer)
+            ));
         }
     }
     // What the jailer wrote before it exited is in the pipe: a short wait for its end, never a long one.
@@ -1056,11 +1057,25 @@ pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
             };
         }
         if Instant::now() > until {
-            let _ = jailer.kill();
-            let _ = jailer.wait();
-            return Err(format!("the jailer did not start in 10 s: {}", quoted()));
+            let killed = kill(&mut jailer);
+            return Err(format!(
+                "the jailer did not start in 10 s: {}{killed}",
+                quoted()
+            ));
         }
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Kills the jailer and reaps it only if it has exited already: the helper never waits on it after a kill. What it
+/// answers is added to the start's error: nothing, or that the kill failed.
+fn kill(jailer: &mut std::process::Child) -> String {
+    match jailer.kill() {
+        Ok(()) => {
+            let _ = jailer.try_wait();
+            String::new()
+        }
+        Err(error) => format!("; killing the jailer failed: {error}"),
     }
 }
 
