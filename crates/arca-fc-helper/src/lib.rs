@@ -901,12 +901,14 @@ pub fn jailer_command(
 }
 
 /// Starts the jailer on a jail whose files are in place, in the jail's own cgroup `arca-fc/<name>`, made first: the
-/// jailer joins it only when it is there.
+/// jailer joins it only when it is there. Its caller holds the jail's lock ([`lock_jail`]). The placement is verified:
+/// once the jailer has exited, the cgroup must hold the jail's Firecracker; when it holds nothing the jail is ended
+/// and the start fails.
 pub fn start_jail(settings: &Settings, cgroups: &Path, name: &str, uid: u32) -> Result<(), String> {
     folder(&cgroups.join(PARENT_CGROUP), FOLDER_MODE)?;
     let group = cgroup(cgroups, name);
     folder(&group, FOLDER_MODE)?;
-    let left = procs(&group);
+    let left = procs(&group)?;
     if !left.is_empty() {
         return Err(format!(
             "the cgroup {} holds processes already: {}",
@@ -916,7 +918,21 @@ pub fn start_jail(settings: &Settings, cgroups: &Path, name: &str, uid: u32) -> 
     }
     // The jail's sockets are made by Firecracker under this mask: its user and the jails' group only.
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(JAIL_UMASK));
-    run_jailer(jailer_command(settings, name, uid)?)
+    run_jailer(jailer_command(settings, name, uid)?)?;
+    if !procs(&group)?.is_empty() {
+        return Ok(());
+    }
+    let why = format!(
+        "the jailer left the jail {name}'s cgroup empty: {}",
+        group.join("cgroup.procs").display()
+    );
+    let ended = fs::read_to_string(settings.jail(name).join("arca-pool"))
+        .map_err(|error| format!("the jail's mark: {error}"))
+        .and_then(|pool| end_locked(settings, cgroups, &pool, name));
+    Err(match ended {
+        Ok(()) => format!("{why}; the jail is ended"),
+        Err(error) => format!("{why}; ending it: {error}"),
+    })
 }
 
 /// Runs the jailer until it has started Firecracker: its status says whether the jail started, and a failure quotes
@@ -1037,13 +1053,48 @@ fn keep_file(from: &Path, to: &Path, owner: (u32, u32)) -> Result<(), String> {
     Ok(())
 }
 
-/// The processes a cgroup holds, from its `cgroup.procs`; none when it is not there.
-fn procs(group: &Path) -> Vec<u32> {
-    fs::read_to_string(group.join("cgroup.procs"))
-        .unwrap_or_default()
+/// The processes a cgroup holds, from its `cgroup.procs`; an error naming it when it cannot be read.
+fn procs(group: &Path) -> Result<Vec<u32>, String> {
+    let path = group.join("cgroup.procs");
+    Ok(fs::read_to_string(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?
         .split_whitespace()
         .filter_map(|pid| pid.parse().ok())
-        .collect()
+        .collect())
+}
+
+/// Takes the jail folder `jail`'s lock, an exclusive `flock` held while the answer is open: a start holds it from
+/// right after it made the folder until its jail's placement is verified, an end throughout, so the two never
+/// interleave. `None` when the folder is not there (any more): an end that had the lock first removed it.
+pub fn lock_jail(jail: &Path) -> Result<Option<rustix::fd::OwnedFd>, String> {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    use rustix::io::Errno;
+    let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", jail.display());
+    for _ in 0..3 {
+        let folder = match rustix::fs::open(
+            jail,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(folder) => folder,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(failed(&error)),
+        };
+        rustix::fs::flock(&folder, FlockOperation::LockExclusive)
+            .map_err(|error| failed(&error))?;
+        // The folder locked is the one at the path still: an end may have removed it, and a start made another,
+        // while this waited.
+        let held = rustix::fs::fstat(&folder).map_err(|error| failed(&error))?;
+        match rustix::fs::lstat(jail) {
+            Ok(now) if (now.st_dev, now.st_ino) == (held.st_dev, held.st_ino) => {
+                return Ok(Some(folder));
+            }
+            Ok(_) => {}
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(failed(&error)),
+        }
+    }
+    Err(failed(&"the folder kept changing while it was locked"))
 }
 
 fn pids(pids: &[u32]) -> String {
@@ -1056,12 +1107,22 @@ fn pids(pids: &[u32]) -> String {
 /// Ends the pool's jail `name`: its processes, its tap, its folder. `cgroups` is the host's cgroup v2 hierarchy
 /// ([`CGROUPS`]). It kills the jail's cgroup `arca-fc/<name>` by its `cgroup.kill` and answers success only once that
 /// cgroup reads `populated 0` and is removed (see [`END_WAIT`]); otherwise the jail and its tap stay, for the next end.
+/// It holds the jail's lock throughout (see [`lock_jail`]), so it waits for a start of the same jail to be placed. With
+/// no jail folder there is nothing to end: a jail's cgroup and tap are made after its folder and removed before it.
 pub fn end_jail(settings: &Settings, cgroups: &Path, pool: &str, name: &str) -> Result<(), String> {
     let jail = settings.jail(name);
-    let marked = fs::read_to_string(jail.join("arca-pool")).ok();
-    if jail.exists() && marked.as_deref() != Some(pool) {
+    let Some(_lock) = lock_jail(&jail)? else {
+        return Ok(());
+    };
+    if fs::read_to_string(jail.join("arca-pool")).ok().as_deref() != Some(pool) {
         return Err(format!("the jail {name} is not pool {pool}'s"));
     }
+    end_locked(settings, cgroups, pool, name)
+}
+
+/// [`end_jail`]'s work, for a caller that holds the jail's lock already and has checked its pool.
+fn end_locked(settings: &Settings, cgroups: &Path, pool: &str, name: &str) -> Result<(), String> {
+    let jail = settings.jail(name);
     end_cgroup(&cgroup(cgroups, name)).map_err(|why| format!("the jail {name}: {why}"))?;
     if let Some(slot) = fs::read_to_string(jail.join("arca-slot"))
         .ok()
@@ -1186,6 +1247,9 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
         } => {
             let uid = jail_uid(settings, *users, *slot);
             let root = new_jail(settings, pool, name)?;
+            // Held until the jail is placed, so an end of it waits and then ends what this made.
+            let _lock = lock_jail(&settings.jail(name))?
+                .ok_or_else(|| format!("the jail {name} was ended while it started"))?;
             fs::write(settings.jail(name).join("arca-slot"), slot.to_string())
                 .map_err(|error| error.to_string())?;
             link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))?;
@@ -1212,6 +1276,9 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 return Err(format!("pool {pool} has no snapshot {key}"));
             }
             let root = new_jail(settings, pool, name)?;
+            // Held until the jail is placed, so an end of it waits and then ends what this made.
+            let _lock = lock_jail(&settings.jail(name))?
+                .ok_or_else(|| format!("the jail {name} was ended while it started"))?;
             fs::write(settings.jail(name).join("arca-slot"), slot.to_string())
                 .map_err(|error| error.to_string())?;
             let reflink = clone_file(&class.join(ROOT_DISK), &root.join(ROOT_DISK))?;
