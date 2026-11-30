@@ -1089,7 +1089,9 @@ fn no_job_is_given_the_slot_of_a_listed_snapshot_jail() {
     assert!(launcher.wait_classes(Duration::from_secs(10)));
     assert!(helper.jails().contains(&name), "{name} is still listed");
     create_apart(&helper, &launcher, "acme-0-000000f1");
-    launcher.destroy(&name).expect("the sweep's destroy ends it");
+    launcher
+        .destroy(&name)
+        .expect("the sweep's destroy ends it");
     end_all(&helper, &launcher, &["acme-0-000000f0", "acme-0-000000f1"]);
 }
 
@@ -1207,7 +1209,10 @@ fn a_snapshot_try_that_unwinds_leaves_its_jail_to_the_sweep_and_its_slot_held() 
         "the sweep sees the jail"
     );
     let jail = &jails[0];
-    assert!(launcher.agent_socket(jail).is_some(), "a placeholder holds its slot");
+    assert!(
+        launcher.agent_socket(jail).is_some(),
+        "a placeholder holds its slot"
+    );
     assert_eq!(create_apart(&helper, &launcher, "acme-0-000000f0"), 1);
     launcher.destroy(jail).expect("the sweep's destroy ends it");
     assert!(!helper.jails().contains(jail), "{jail} is ended");

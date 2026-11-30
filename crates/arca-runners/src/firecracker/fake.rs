@@ -195,7 +195,11 @@ impl FakeHelper {
     /// Each jail that exists now, with the slot of the boot or restore that made it.
     pub fn jail_slots(&self) -> BTreeMap<String, u32> {
         let world = lock(&self.world);
-        world.jails.iter().map(|(name, vm)| (name.clone(), vm.slot)).collect()
+        world
+            .jails
+            .iter()
+            .map(|(name, vm)| (name.clone(), vm.slot))
+            .collect()
     }
 
     /// The store's snapshot folders, `<pool>/<key>`.
