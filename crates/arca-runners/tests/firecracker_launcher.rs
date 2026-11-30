@@ -932,8 +932,11 @@ fn a_kept_snapshot_is_used_although_its_boot_jail_did_not_end() {
     launcher.create(&spec("acme-0-00000801")).expect("create");
 }
 
-/// The class's snapshot jail, and the jails the next two jobs restore into, with their slots.
-fn held_slots_after(helper: &FakeHelper) -> (String, Option<std::path::PathBuf>, Vec<(String, u32)>) {
+/// The class's snapshot jail, the socket of a placeholder of it if one is left, and the jails the next two jobs
+/// restore into, with their slots.
+fn held_slots_after(
+    helper: &FakeHelper,
+) -> (String, Option<std::path::PathBuf>, Vec<(String, u32)>) {
     let launcher = launcher(helper);
     let jail = helper
         .commands()
