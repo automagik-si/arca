@@ -905,7 +905,8 @@ pub fn jailer_command(
 }
 
 /// Starts the jailer on a jail whose files are in place, in the jail's own cgroup `arca-fc/<name>`, made first: the
-/// jailer joins it only when it is there. Its caller holds the jail's lock ([`lock_jail`]). The placement is verified:
+/// jailer joins it only when it is there. Its caller made the jail for `pool` and holds its lock ([`lock_jail`]). The
+/// placement is verified:
 /// once the jailer has exited, the cgroup must hold the jail's Firecracker. From the jailer's spawn on, any failure (the
 /// jailer's own, a cgroup that holds nothing or cannot be read, a root that cannot be given its mode) ends the jail
 /// under that lock, as `end` does, and the start fails naming it, and the end's failure too when there is one.
@@ -914,7 +915,7 @@ pub fn start_jail(
     cgroups: &Path,
     net: &Path,
     ip: &str,
-    _pool: &str,
+    pool: &str,
     name: &str,
     uid: u32,
 ) -> Result<(), String> {
@@ -948,10 +949,8 @@ pub fn start_jail(
     let Err(why) = placed else {
         return Ok(());
     };
-    let ended = fs::read_to_string(settings.jail(name).join("arca-pool"))
-        .map_err(|error| format!("the jail's mark: {error}"))
-        .and_then(|pool| end_locked(settings, cgroups, net, ip, &pool, name));
-    Err(match ended {
+    // The start made this jail for `pool` and holds its lock: the rollback needs no second read of its mark.
+    Err(match end_locked(settings, cgroups, net, ip, pool, name) {
         Ok(()) => format!("{why}; the jail is ended"),
         Err(error) => format!("{why}; ending it: {error}"),
     })
@@ -1012,7 +1011,7 @@ pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
         .map_err(|error| format!("the jailer: {error}"))?;
     let (sent, errors) = std::sync::mpsc::channel();
     if let Some(mut pipe) = jailer.stderr.take() {
-        std::thread::spawn(move || {
+        let reader = std::thread::Builder::new().spawn(move || {
             let (mut kept, mut chunk) = (Vec::new(), [0u8; 8192]);
             while let Ok(read @ 1..) = pipe.read(&mut chunk) {
                 let room = JAILER_ERRORS_MAX.saturating_sub(kept.len());
@@ -1020,6 +1019,13 @@ pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
             }
             let _ = sent.send(kept);
         });
+        // A reader that cannot start is the start's failure, never a panic: the jailer is killed and reaped, and the
+        // caller's rollback ends what it made.
+        if let Err(error) = reader {
+            let _ = jailer.kill();
+            let _ = jailer.wait();
+            return Err(format!("the jailer's error reader: {error}"));
+        }
     }
     // What the jailer wrote before it exited is in the pipe: a short wait for its end, never a long one.
     let quoted = || {
