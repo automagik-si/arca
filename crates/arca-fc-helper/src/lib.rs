@@ -1020,19 +1020,31 @@ pub fn new_jail_then(
     name: &str,
     between: impl FnOnce(),
 ) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
     use std::os::unix::fs::DirBuilderExt as _;
     let jail = settings.jail(name);
-    if fs::symlink_metadata(&jail).is_ok() {
-        return Err(format!("the jail {name} exists already"));
-    }
     let root = jail.join("root");
     let parent = jail.parent().ok_or("a jail has a parent folder")?;
     // The jailer's folder for every jail: nobody else may write it (`Settings::check` refuses it otherwise), and the
     // launcher passes through it to the jail's sockets. Its mode is set each time, so one a caller's umask closed is
     // opened again.
     folder(parent, FOLDER_MODE)?;
+    // Making the jail's folder and taking its lock are one step: every start holds the lock of the jailer's folder,
+    // which is never removed, from before it looks for the name until it holds the new folder's lock, so no other start
+    // can make the name again meanwhile. An end in between finds no mark yet and refuses, ending nothing. So the lock
+    // taken is on the folder this start made.
+    let making = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .and_then(|making| rustix::fs::flock(&making, FlockOperation::LockExclusive).map(|()| making))
+    .map_err(|error| format!("{}: {error}", parent.display()))?;
+    if fs::symlink_metadata(&jail).is_ok() {
+        return Err(format!("the jail {name} exists already"));
+    }
     let root_user = rustix::process::geteuid().is_root();
-    for folder in [&jail, &root] {
+    let new_folder = |folder: &Path| {
         fs::DirBuilder::new()
             .mode(JAIL_MODE)
             .create(folder)
@@ -1042,7 +1054,14 @@ pub fn new_jail_then(
         if root_user {
             chown(folder, 0, settings.gid)?;
         }
-    }
+        Ok::<(), String>(())
+    };
+    new_folder(&jail)?;
+    between();
+    let lock =
+        lock_jail(&jail)?.ok_or_else(|| format!("the jail {name} was ended while it started"))?;
+    drop(making);
+    new_folder(&root)?;
     let log = root.join(FIRECRACKER_LOG);
     rustix::fs::mkfifoat(
         rustix::fs::CWD,
@@ -1053,9 +1072,6 @@ pub fn new_jail_then(
     fs::set_permissions(&log, fs::Permissions::from_mode(0o640))
         .map_err(|error| format!("{}: {error}", log.display()))?;
     fs::write(jail.join("arca-pool"), pool).map_err(|error| format!("the jail's mark: {error}"))?;
-    between();
-    let lock =
-        lock_jail(&jail)?.ok_or_else(|| format!("the jail {name} was ended while it started"))?;
     Ok((root, lock))
 }
 
@@ -1104,7 +1120,7 @@ fn procs(group: &Path) -> Result<Vec<u32>, String> {
 }
 
 /// Takes the jail folder `jail`'s lock, an exclusive `flock` held while the answer is open: a start holds it from
-/// right after it made the folder until its jail's placement is verified, an end throughout, so the two never
+/// making the folder ([`new_jail`]) until its jail's placement is verified, an end throughout, so the two never
 /// interleave. `None` when the folder is not there (any more): an end that had the lock first removed it.
 pub fn lock_jail(jail: &Path) -> Result<Option<rustix::fd::OwnedFd>, String> {
     use rustix::fs::{FlockOperation, Mode, OFlags};
