@@ -13,7 +13,7 @@ use arca_runners::access::RegistrationAccess;
 use arca_runners::config::{FirecrackerConfig, LauncherKind, PoolConfig};
 use arca_runners::fake::{FakeGitHub, JobSpec};
 use arca_runners::firecracker::fake::FakeHelper;
-use arca_runners::firecracker::helper::{Command, Subnet, tap_name};
+use arca_runners::firecracker::helper::{Command, ROOT_DISK, Subnet, tap_name};
 use arca_runners::firecracker::{FirecrackerLauncher, MACHINE_ENDED, Waits};
 use arca_runners::launcher::{Launcher, MachineSpec, RunnerStart};
 use arca_runners::record::Recorder;
@@ -1047,6 +1047,124 @@ fn no_job_is_given_the_slot_of_a_listed_snapshot_jail() {
     let launcher = launcher(&helper);
     create_apart(&helper, &launcher, "acme-0-000000f0");
     create_apart(&helper, &launcher, "acme-0-000000f1");
+}
+
+/// The command a gate of the fake helper holds the reply of.
+fn reached(gate: &std::sync::mpsc::Receiver<Command>) -> Command {
+    gate.recv_timeout(Duration::from_secs(10))
+        .expect("the gated command")
+}
+
+#[test]
+fn a_destroy_of_a_snapshot_jail_under_way_leaves_it_alone() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let (boot, go) = helper.gate("jail-boot");
+    let launcher = FirecrackerLauncher::with_waits(
+        Box::new(helper.clone()),
+        POOL,
+        0,
+        &config(),
+        &[(2, 4096)],
+        waits(),
+    )
+    .expect("launcher");
+    // The maker's try is paused once its jail has booted.
+    let Command::JailBoot { name, .. } = reached(&boot) else {
+        panic!("a class boot")
+    };
+    launcher
+        .destroy(&name)
+        .expect("the sweep lists it again later");
+    assert!(helper.jails().contains(&name), "the jail is left");
+    assert!(
+        !helper
+            .commands()
+            .iter()
+            .any(|command| matches!(command, Command::End { .. })),
+        "nothing was ended"
+    );
+    assert_eq!(launcher.agent_socket(&name), None, "no placeholder");
+    drop(go);
+    assert!(launcher.wait_classes(Duration::from_secs(10)));
+    create_apart(&helper, &launcher, "acme-0-000000f0");
+    create_apart(&helper, &launcher, "acme-0-000000f1");
+}
+
+#[test]
+fn a_sweep_ending_an_older_snapshot_jail_never_reaches_the_next_try() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    // Class (2, 4096) is made by an earlier launcher: its jobs can start at any point below.
+    drop(launcher(&helper));
+    let (boot, go) = helper.gate("jail-boot");
+    let launcher = FirecrackerLauncher::with_waits(
+        Box::new(helper.clone()),
+        POOL,
+        0,
+        &config(),
+        &[(2, 4096), (2, 8192), (4, 8192)],
+        waits(),
+    )
+    .expect("launcher");
+    std::thread::scope(|scope| {
+        // Class a's first try boots its jail, cannot keep its snapshot and cannot end it: a placeholder holds it.
+        let Command::JailBoot { name: a, .. } = reached(&boot) else {
+            panic!("class a's boot")
+        };
+        std::fs::remove_file(dir.join("jails").join(&a).join("root").join(ROOT_DISK))
+            .expect("the jail's disk");
+        helper.fail_ends(1);
+        // Class b's first try fails at its jail; the maker is paused in it.
+        helper.fail_boots(1);
+        let (boot, go_first) = helper.gate("jail-boot");
+        drop(go);
+        let Command::JailBoot { name: b, .. } = reached(&boot) else {
+            panic!("class b's boot")
+        };
+        // The pool's sweep lists class a's jail and ends it; its destroy is paused before its bookkeeping.
+        assert!(launcher.existing().expect("existing").contains(&a));
+        let (end, go_end) = helper.gate("end");
+        let (launcher, gone) = (&launcher, a.clone());
+        let destroy = scope.spawn(move || launcher.destroy(&gone));
+        reached(&end);
+        assert!(!helper.jails().contains(&a), "class a's old jail is gone");
+        // The maker's next round: class a's try comes first, then class b's, paused again.
+        helper.fail_boots(1);
+        let (boot, go_next) = helper.gate("jail-boot");
+        drop(go_first);
+        let Command::JailBoot { name, .. } = reached(&boot) else {
+            panic!("a class boot")
+        };
+        assert_eq!(
+            name, b,
+            "class a's try did nothing while its name was being ended"
+        );
+        create_apart(&helper, &launcher, "acme-0-000000f0");
+        drop(go_end);
+        destroy.join().expect("destroy").expect("destroyed");
+        assert_eq!(
+            launcher.agent_socket(&a),
+            None,
+            "no placeholder of {a} is left"
+        );
+        drop(go_next);
+        assert!(launcher.wait_classes(Duration::from_secs(10)));
+        let boots: Vec<u32> = helper
+            .commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::JailBoot { name, slot, .. } if name == a => Some(slot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            boots,
+            vec![0, 0],
+            "class a's next try boots fresh on the freed slot"
+        );
+        create_apart(&helper, &launcher, "acme-0-000000f1");
+    });
 }
 
 #[test]
