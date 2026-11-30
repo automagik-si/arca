@@ -1451,3 +1451,41 @@ fn a_held_snapshot_jail_whose_ends_keep_failing_is_listed_by_every_sweep() {
     assert!(launcher.wait_classes(Duration::from_secs(10)));
     end_all(helper, &launcher, &[]);
 }
+
+/// A listing that names a snapshot name leads the sweep to end only a jail that waits for its end: a jail of that
+/// name exists unclaimed only once the try that booted it is over, ended or held. A try under way has its name
+/// claimed, and a job's name is never a snapshot name.
+#[test]
+fn a_listing_of_a_snapshot_name_never_ends_a_try_under_way_or_a_job() {
+    let bench = Bench::new();
+    let helper = &bench.helper;
+    let (launcher, a, _, go_b) = a_held_b_paused(&bench);
+    let job = "acme-0-000000f0";
+    create_apart(helper, &launcher, job);
+    // The sweep's listing names class a's held jail and the job.
+    let listed = launcher.existing().expect("existing");
+    assert!(listed.contains(&a) && listed.contains(&job.to_string()));
+    // Before the sweep ends what it listed, class a's next try ends the held jail, boots a fresh one and is paused.
+    let (boot, go_a) = helper.gate("jail-boot");
+    drop(go_b);
+    let Command::JailBoot { name, .. } = reached(&boot) else {
+        panic!("class a's next boot")
+    };
+    assert_eq!(name, a, "class a's next try");
+    let commands = helper.commands().len();
+    launcher.destroy(&a).expect("the sweep's destroy");
+    assert!(helper.jails().contains(&a), "the try's jail is left");
+    assert!(
+        !helper.commands()[commands..]
+            .iter()
+            .any(|command| matches!(command, Command::End { .. })),
+        "nothing was ended"
+    );
+    assert!(
+        helper.jails().contains(&job.to_string()),
+        "the job's jail is left"
+    );
+    drop(go_a);
+    assert!(launcher.wait_classes(Duration::from_secs(10)));
+    end_all(helper, &launcher, &[job]);
+}
