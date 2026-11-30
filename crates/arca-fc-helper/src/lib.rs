@@ -1294,7 +1294,7 @@ fn end_locked(
     name: &str,
 ) -> Result<(), String> {
     let jail = settings.jail(name);
-    end_cgroup(&cgroup(cgroups, name)).map_err(|why| format!("the jail {name}: {why}"))?;
+    end_cgroup(cgroups, &cgroup(cgroups, name)).map_err(|why| format!("the jail {name}: {why}"))?;
     end_tap(&jail.join("arca-slot"), net, ip, pool)?;
     if jail.exists() {
         fs::remove_dir_all(&jail).map_err(|error| format!("{}: {error}", jail.display()))?;
@@ -1346,15 +1346,26 @@ fn end_tap(mark: &Path, net: &Path, ip: &str, pool: &str) -> Result<(), String> 
 pub const END_WAIT: Duration = Duration::from_secs(5);
 
 /// Kills every process of the cgroup `group` by its `cgroup.kill`, waits until its `cgroup.events` reads
-/// `populated 0`, then removes it. A cgroup that is not there is already ended. It fails closed, naming the path: a
-/// `group` that is a link or a file, a missing `cgroup.kill` (it never creates one), any read or write error, an
-/// events file it cannot read, or a cgroup still populated [`END_WAIT`] after the kill.
-fn end_cgroup(group: &Path) -> Result<(), String> {
+/// `populated 0`, then removes it. A cgroup that is not there is already ended, once `root`, the cgroup v2 tree it is
+/// in, is there: its own `cgroup.controllers` can be read (otherwise it fails naming `root`). It fails closed, naming
+/// the path: a `group` that is a link or a file, a missing `cgroup.kill` (it never creates one), any read or write
+/// error, an events file it cannot read, or a cgroup still populated [`END_WAIT`] after the kill.
+fn end_cgroup(root: &Path, group: &Path) -> Result<(), String> {
     use std::io::Write as _;
     use std::os::unix::fs::FileExt as _;
     let named = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
     match fs::symlink_metadata(group) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // Absent from a tree that is there: an unmounted or hidden tree is no answer.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return fs::read(root.join("cgroup.controllers"))
+                .map(|_| ())
+                .map_err(|error| {
+                    format!(
+                        "the cgroup root {}: no cgroup v2 tree (cgroup.controllers: {error})",
+                        root.display()
+                    )
+                });
+        }
         Err(error) => return Err(named(group, error)),
         // A link or a file is no cgroup of the jail's: nothing is opened or written through it.
         Ok(meta) if !meta.is_dir() => {
