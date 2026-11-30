@@ -365,7 +365,9 @@ fn watched() -> std::collections::BTreeMap<String, u64> {
 #[test]
 #[ignore = "needs a lab host with KVM, Firecracker and arca-fc-helper; run as root with ARCA_REAL_FC_PROOF=1"]
 fn a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets() {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{
+        DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+    };
     use std::os::unix::process::CommandExt as _;
     if std::env::var("ARCA_REAL_FC_PROOF").as_deref() != Ok("1") {
         eprintln!("set ARCA_REAL_FC_PROOF=1 to run");
@@ -375,21 +377,17 @@ fn a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets() {
         .parse()
         .expect("ARCA_FC_LAUNCHER_UID");
     assert_ne!(uid, 0, "the probe's uid is not root's");
-    let (launcher, _, spec) = launcher();
-    let name = "lab-0-0000fffe";
-    launcher.create(&named(&spec, name)).expect("create");
-    ready(&launcher, name);
-    let vsock = launcher.agent_socket(name).expect("socket");
-    let root = vsock.parent().expect("root").to_path_buf();
-    let group = std::fs::metadata(&root).expect("root").gid();
-    if std::fs::metadata(&root).expect("root").uid() == uid {
-        launcher.destroy(name).expect("destroy");
-        panic!("the probe's uid {uid} is the jail's");
-    }
-    // A folder of this run's own, made new (its creation fails when the name is there), which the probe's uid may only
-    // pass through; the copy in it is made new too, so nothing there before is opened, truncated or run.
+    // The probe's folder and copy first, before any host work. A folder of this run's own, made new (its creation fails
+    // when the name is there) and private from its first system call, which the probe's uid may then only pass through;
+    // the copy in it is made new too, so nothing there before is opened, truncated or run.
     let folder = std::env::temp_dir().join(format!("arca-fc-probe-{}", std::process::id()));
-    std::fs::create_dir(&folder).expect("a new folder");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&folder)
+        .expect("a new folder");
+    let _folder = Finally(|| {
+        let _ = std::fs::remove_dir_all(&folder);
+    });
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o711)).expect("mode");
     let probe = folder.join("probe");
     {
@@ -407,8 +405,28 @@ fn a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets() {
         copy.set_permissions(std::fs::Permissions::from_mode(0o755))
             .expect("mode");
     }
+    let (launcher, _, spec) = launcher();
+    let name = "lab-0-0000fffe";
+    launcher.create(&named(&spec, name)).expect("create");
+    // From here on the machine is destroyed on every way out, a panic's included.
+    let machine = Finally(|| {
+        if let Err(error) = launcher.destroy(name) {
+            eprintln!("destroy {name}: {error}");
+        }
+    });
+    ready(&launcher, name);
+    let vsock = launcher.agent_socket(name).expect("socket");
+    let root = vsock.parent().expect("root").to_path_buf();
+    let group = std::fs::metadata(&root).expect("root").gid();
+    assert_ne!(
+        std::fs::metadata(&root).expect("root").uid(),
+        uid,
+        "the probe's uid is the jail's"
+    );
     let sockets = format!("{}:{}", root.join("api.sock").display(), vsock.display());
     let log = root.join("fc.log");
+    // std drops the supplementary groups itself: a root parent's child given a uid and no groups calls setgroups(0, NULL)
+    // before setuid (library/std/src/sys/process/unix/unix.rs, `do_exec`, Rust 1.97.1), so the probe has `group` alone.
     let output = std::process::Command::new(&probe)
         .args([
             "--ignored",
@@ -422,13 +440,23 @@ fn a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets() {
         .gid(group)
         .output()
         .expect("the probe runs");
-    let _ = std::fs::remove_dir_all(&folder);
+    // Destroyed here, so its failure fails the test; the guard would only log it.
+    std::mem::forget(machine);
     launcher.destroy(name).expect("destroy");
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "uid {uid} with group {group} connects to {sockets} and opens {}: {output:?}",
         log.display()
     );
+}
+
+/// Runs its closure when dropped, a panic's unwinding included.
+struct Finally<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for Finally<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 /// The probe of the test above, run by it as another uid: it connects to each socket of `ARCA_FC_PROBE_SOCKETS` and
