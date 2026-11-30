@@ -143,6 +143,27 @@ impl Drop for Claim<'_> {
     }
 }
 
+/// The slot of a snapshot try. Dropped, an unwind too, it is held for the try's name: only [`Taken::free`], after a
+/// confirmed end, frees it.
+struct Taken<'a> {
+    shared: &'a Shared,
+    name: &'a str,
+    slot: u32,
+}
+
+impl Taken<'_> {
+    fn free(self) {
+        self.shared.release_slot(self.slot);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        self.shared.hold(self.name, self.slot);
+    }
+}
+
 /// The Firecracker launcher of one pool.
 pub struct FirecrackerLauncher {
     shared: Arc<Shared>,
@@ -485,7 +506,12 @@ impl Shared {
                 self.release_slot(held.slot);
             }
         }
-        let slot = self.take_slot()?;
+        let taken = Taken {
+            shared: self,
+            name: &name,
+            slot: self.take_slot()?,
+        };
+        let slot = taken.slot;
         let made = (|| {
             let root = root_of(&self.helper.run(&Command::JailBoot {
                 pool: self.pool.clone(),
@@ -508,12 +534,13 @@ impl Shared {
                 .map(|_| ())
         })();
         match self.end(&name) {
-            Ok(()) => self.release_slot(slot),
+            Ok(()) => taken.free(),
             Err(error) => {
+                // Held before anything is logged.
+                drop(taken);
                 self.say(&format!(
                     "the snapshot jail {name} could not be ended: {error}"
                 ));
-                self.hold(&name, slot);
             }
         }
         // A kept snapshot is in the store whether or not its boot jail ended.
