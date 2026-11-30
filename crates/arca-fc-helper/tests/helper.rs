@@ -753,7 +753,13 @@ impl FakeGroup {
             drop(self.daemons);
             std::thread::sleep(teardown);
             for file in ["cgroup.kill", "cgroup.procs", "cgroup.events"] {
-                fs::remove_file(self.path.join(file)).expect("an interface file");
+                // A test's jailer may have made `cgroup.procs` a folder, so that it cannot be read.
+                let file = self.path.join(file);
+                if file.is_dir() {
+                    fs::remove_dir(file).expect("an interface file");
+                } else {
+                    fs::remove_file(file).expect("an interface file");
+                }
             }
             self.events
                 .write_at(b"0", POPULATED_DIGIT)
@@ -867,11 +873,18 @@ fn end_waits_for_the_jails_lock_that_its_start_holds() {
 fn a_start_whose_jailer_never_joins_the_jails_cgroup_ends_what_it_made() {
     let lab = Lab::new();
     let jailer = lab.dir.join("bin/jailer");
-    // A jailer that exits as if it had started Firecracker, and put nothing in the jail's cgroup.
-    write_stub(&jailer, "#!/bin/sh\nexit 0\n");
-    fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
     let settings = lab.settings();
     let (root, _lock) = new_jail(&settings, "acme", "acme-0-7").expect("jail");
+    // A jailer that exits as if it had started Firecracker, and put nothing in the jail's cgroup; its daemon wrote
+    // the pid of what it started in the root, as jailer v1.18 does (`save_exec_file_pid`, env.rs).
+    write_stub(
+        &jailer,
+        &format!(
+            "#!/bin/sh\nprintf 4242 > {}\nexit 0\n",
+            root.join("firecracker.pid").display()
+        ),
+    );
+    fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
     let jail = root.parent().expect("jail").to_path_buf();
     let cgroups = lab.cgroups(&[]);
     let group = cgroups.join(PARENT_CGROUP).join("acme-0-7");
@@ -884,11 +897,121 @@ fn a_start_whose_jailer_never_joins_the_jails_cgroup_ends_what_it_made() {
         "the cgroup is named: {error}"
     );
     assert!(
+        error.contains("4242"),
+        "the pid the jailer wrote is in the error, for the caller's log: {error}"
+    );
+    assert!(
         kernel.join().expect("the kernel"),
         "the jail's cgroup was killed"
     );
     assert!(!group.exists(), "and removed");
     assert!(!jail.exists(), "and so is the jail");
+}
+
+/// Starts the lab's jail `name` with the stub jailer `script`, in which `{root}` is the jail's root and `{procs}` its
+/// cgroup's `cgroup.procs`; a test thread plays the kernel when the cgroup has a `cgroup.kill` (`kill`). Answers the
+/// start's error, the jail's folder, its cgroup's, and whether the cgroup was killed.
+fn start_that_fails(
+    lab: &Lab,
+    name: &str,
+    script: &str,
+    kill: bool,
+) -> (String, PathBuf, PathBuf, bool) {
+    let settings = lab.settings();
+    let (root, _lock) = new_jail(&settings, "acme", name).expect("jail");
+    let jail = root.parent().expect("jail").to_path_buf();
+    let cgroups = lab.cgroups(&[]);
+    let fake = FakeGroup::new(&cgroups, name, Vec::new(), kill);
+    let group = fake.path.clone();
+    let jailer = lab.dir.join("bin/jailer");
+    write_stub(
+        &jailer,
+        &script
+            .replace("{root}", &root.display().to_string())
+            .replace("{procs}", &group.join("cgroup.procs").display().to_string()),
+    );
+    fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
+    let kernel = kill.then(|| fake.empties(std::time::Duration::ZERO));
+    let error = start_jail(&settings, &cgroups, name, 200_100).expect_err("the start fails");
+    let killed = kernel.is_some_and(|kernel| kernel.join().expect("the kernel"));
+    (error, jail, group, killed)
+}
+
+#[test]
+fn a_start_whose_placement_cannot_be_read_ends_what_it_made() {
+    let lab = Lab::new();
+    // The jailer joins, then its cgroup's `cgroup.procs` cannot be read (a folder in the lab).
+    let (error, jail, group, killed) = start_that_fails(
+        &lab,
+        "acme-1-1",
+        "#!/bin/sh\necho $$ >> {procs}\nrm {procs}\nmkdir {procs}\n",
+        true,
+    );
+    assert!(
+        error.contains(&group.join("cgroup.procs").display().to_string()),
+        "the failed read is named: {error}"
+    );
+    assert!(killed, "the jail's cgroup was killed");
+    assert!(!group.exists(), "and removed");
+    assert!(!jail.exists(), "and so is the jail");
+}
+
+#[test]
+fn a_start_whose_root_cannot_be_opened_ends_what_it_made() {
+    let lab = Lab::new();
+    // The jailer joins, and the jail's root is a link when the helper opens it.
+    let (error, jail, group, killed) = start_that_fails(
+        &lab,
+        "acme-1-2",
+        "#!/bin/sh\necho $$ >> {procs}\nmv {root} {root}.moved\nln -s {root}.moved {root}\n",
+        true,
+    );
+    assert!(
+        error.contains(&jail.join("root").display().to_string()),
+        "the root is named: {error}"
+    );
+    assert!(killed, "the jail's cgroup was killed");
+    assert!(!group.exists(), "and removed");
+    assert!(!jail.exists(), "and so is the jail");
+}
+
+#[test]
+fn a_start_whose_jailer_fails_ends_what_it_made() {
+    let lab = Lab::new();
+    let (error, jail, group, killed) = start_that_fails(
+        &lab,
+        "acme-1-3",
+        "#!/bin/sh\necho $$ >> {procs}\necho 'jailer: failed' >&2\nexit 3\n",
+        true,
+    );
+    assert!(
+        error.contains("jailer: failed"),
+        "the jailer's error: {error}"
+    );
+    assert!(killed, "the jail's cgroup was killed");
+    assert!(!group.exists(), "and removed");
+    assert!(!jail.exists(), "and so is the jail");
+}
+
+#[test]
+fn a_start_whose_end_fails_too_names_both_failures() {
+    let lab = Lab::new();
+    // The placement cannot be read, and the cgroup has no `cgroup.kill` to end it by.
+    let (error, jail, group, _) = start_that_fails(
+        &lab,
+        "acme-1-4",
+        "#!/bin/sh\necho $$ >> {procs}\nrm {procs}\nmkdir {procs}\n",
+        false,
+    );
+    assert!(
+        error.contains(&group.join("cgroup.procs").display().to_string())
+            && error.contains(&group.join("cgroup.kill").display().to_string()),
+        "the first failure and the end's: {error}"
+    );
+    assert!(
+        jail.join("root").is_dir(),
+        "the jail stays for the next end"
+    );
 }
 
 #[test]
