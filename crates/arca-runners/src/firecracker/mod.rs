@@ -139,6 +139,9 @@ struct Shared {
 struct Claims {
     /// The names claimed now.
     now: BTreeSet<String>,
+    /// How many jails each snapshot name was booted as: a listing during which a name's count moved may show an older
+    /// jail of that name. One entry per snapshot name.
+    boots: BTreeMap<String, u64>,
 }
 
 /// A name in [`Shared::claimed`], given back when dropped: an unwind too.
@@ -349,7 +352,10 @@ impl Shared {
     /// For a test: how many names the launcher keeps a record of for its claims; none while another holds them.
     #[cfg(test)]
     fn claim_records(&self) -> Option<usize> {
-        self.claimed.try_lock().ok().map(|claims| claims.now.len())
+        self.claimed
+            .try_lock()
+            .ok()
+            .map(|claims| claims.now.len() + claims.boots.len())
     }
 
     #[cfg(test)]
@@ -563,6 +569,8 @@ impl Shared {
             slot,
             claim: Some(claim),
         };
+        // A new jail may be booted under the name: a listing under way leaves the name out.
+        *locked(&self.claimed).boots.entry(name.clone()).or_default() += 1;
         let made = (|| {
             let root = root_of(&self.helper.run(&Command::JailBoot {
                 pool: self.pool.clone(),
@@ -908,14 +916,17 @@ impl Launcher for FirecrackerLauncher {
         Ok(())
     }
 
-    /// The pool's jails, less the names claimed once the list is back: the pool's sweep ends what this names, and a
-    /// class boot under way is the launcher's own, not a leftover.
+    /// The pool's jails, less the names claimed once the list is back and the names a snapshot jail was booted as
+    /// while it ran: the pool's sweep ends what this names, and a class boot is the launcher's own, not a leftover. A
+    /// name left out is listed by a later sweep if its jail is still there; a claim that boots nothing hides nothing.
     fn existing(&self) -> Result<Vec<String>, LaunchError> {
         // No lock is held across the helper's list: a list that never returns stalls this sweep only, never a destroy
         // or a snapshot try.
+        let boots = locked(&self.shared.claimed).boots.clone();
         let mut names = self.shared.list()?;
         let claims = locked(&self.shared.claimed);
-        names.retain(|name| !claims.now.contains(name));
+        names
+            .retain(|name| !claims.now.contains(name) && claims.boots.get(name) == boots.get(name));
         Ok(names)
     }
 }
