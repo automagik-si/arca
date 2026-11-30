@@ -245,17 +245,29 @@ fn end_refuses_a_jail_of_another_pool_and_ends_its_own() {
 #[test]
 fn keep_moves_a_snapshot_into_the_store_read_only_and_owned_like_it() {
     let lab = Lab::user();
-    // A missing pool folder is made with the helper's folder mode; one that exists keeps the mode it has.
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(lab.store().join("beta"))
-        .expect("closed pool");
-    for (pool, pool_mode) in [("acme", 0o755), ("beta", 0o700)] {
+    // A missing pool folder is made with the helper's folder mode; one that exists keeps the mode, owner and inode
+    // it has (the helper's mkdir answers "already exists" for it).
+    for (pool, pool_mode) in [("beta", 0o700), ("gamma", 0o750)] {
+        fs::DirBuilder::new()
+            .mode(pool_mode)
+            .create(lab.store().join(pool))
+            .expect("existing pool");
+    }
+    let before = |pool: &str| {
+        fs::metadata(lab.store().join(pool))
+            .map(|meta| (meta.ino(), meta.uid(), meta.gid()))
+            .ok()
+    };
+    for (pool, pool_mode) in [("acme", 0o755), ("beta", 0o700), ("gamma", 0o750)] {
+        let existing = before(pool);
         let name = format!("{pool}-s-1");
         let jail = lab.jail(&name, pool, &["rootfs.ext4", "snap.state", "snap.mem"]);
         let output = lab.helper(&["keep", pool, &name, KEY]);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(mode(&lab.store().join(pool)), pool_mode, "{pool}");
+        if existing.is_some() {
+            assert_eq!(before(pool), existing, "{pool}: the same folder and owner");
+        }
         let class = lab.store().join(pool).join(KEY);
         let owner = fs::metadata(lab.store()).expect("store").uid();
         for file in ["rootfs.ext4", "snap.state", "snap.mem"] {
@@ -269,6 +281,36 @@ fn keep_moves_a_snapshot_into_the_store_read_only_and_owned_like_it() {
             assert!(!jail.join("root").join(file).exists());
         }
     }
+    // A pool path that is a file or a dangling link fails the keep, naming it, and is left as it is.
+    fs::write(lab.store().join("file"), "not a pool").expect("file");
+    let file_mode = mode(&lab.store().join("file"));
+    std::os::unix::fs::symlink(lab.dir.join("nowhere"), lab.store().join("dangling"))
+        .expect("link");
+    for pool in ["file", "dangling"] {
+        let name = format!("{pool}-s-1");
+        let jail = lab.jail(&name, pool, &["rootfs.ext4", "snap.state", "snap.mem"]);
+        let output = lab.helper(&["keep", pool, &name, KEY]);
+        assert!(!output.status.success(), "{pool}: {output:?}");
+        let path = lab.store().join(pool).display().to_string();
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&path),
+            "{output:?}"
+        );
+        assert!(
+            jail.join("root/snap.mem").is_file(),
+            "{pool}: the snapshot stays"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(lab.store().join("file")).expect("file"),
+        "not a pool"
+    );
+    assert_eq!(mode(&lab.store().join("file")), file_mode);
+    assert_eq!(
+        fs::read_link(lab.store().join("dangling")).expect("link"),
+        lab.dir.join("nowhere")
+    );
+    assert!(!lab.dir.join("nowhere").exists());
 }
 
 #[test]
