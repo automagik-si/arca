@@ -911,7 +911,12 @@ fn end_waits_for_the_jails_lock_that_its_start_holds() {
     let (settings, net, ip) = (lab.settings(), lab.net(), lab.ip());
     let ender =
         std::thread::spawn(move || end_jail(&settings, &cgroups, &net, &ip, "acme", "acme-0-6"));
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    // The end has run to its end or waits for the jail's lock: never a guess at how long it takes.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ender.is_finished() && !waited_for(&jail) {
+        assert!(std::time::Instant::now() < until, "the end ran or waited");
+        std::thread::yield_now();
+    }
     assert!(!ender.is_finished(), "end waits for the start");
     assert!(
         jail.join("root/rootfs.ext4").is_file(),
@@ -1183,43 +1188,57 @@ fn a_start_holds_the_lock_of_the_jail_it_made_never_of_a_replacement() {
     let starting = lab.dir.join("jails").join(START_LOCK);
     let jail = lab.dir.join("jails/firecracker/acme-0-c");
     let (made, made_seen) = mpsc::channel();
-    let mut other = None;
+    let (mut ended, mut other) = (None, None);
     // Start A has made its folder and holds no lock of it yet: an end of the name runs, then start B of the same name.
     let started = new_jail_then(&settings, "acme", "acme-0-c", || {
         made.send(fs::symlink_metadata(&jail).expect("A's folder").ino())
             .expect("sent");
-        let _ = end_jail(
+        ended = Some(end_jail(
             &settings,
             &cgroups,
             &lab.net(),
             &lab.ip(),
             "acme",
             "acme-0-c",
-        );
+        ));
         let settings = settings.clone();
         let start = std::thread::spawn(move || {
             new_jail(&settings, "acme", "acme-0-c")
                 .map(|(_, lock)| rustix::fs::fstat(&lock).expect("B's lock").st_ino)
         });
-        // Start B either has run to its end or waits for a lock: never a guess at how long it takes.
+        // Start B waits for the start lock A holds: never a guess at how long it takes to get there.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !start.is_finished() && !waited_for(&starting) && !waited_for(&jail) {
-            assert!(std::time::Instant::now() < until, "start B ran or waited");
+        while !start.is_finished() && !waited_for(&starting) {
+            assert!(std::time::Instant::now() < until, "start B waits");
             std::thread::yield_now();
         }
         other = Some(start);
     });
     let made = made_seen.recv().expect("A made its folder");
-    // Then A takes its lock: on the folder it made, or none and A fails; never B's.
-    if let Ok((_, lock)) = &started {
-        assert_eq!(
-            rustix::fs::fstat(lock).expect("A's lock").st_ino,
-            made,
-            "A holds the lock of the folder it made"
-        );
-    }
-    drop(started);
-    let _ = other.expect("start B").join().expect("start B ended");
+    // The schedule is fixed, and so are its three outcomes.
+    let early = ended
+        .expect("the end ran")
+        .expect_err("the early end is refused");
+    assert!(
+        early.contains("is not pool acme's"),
+        "it finds no mark and ends nothing: {early}"
+    );
+    let (_, lock) = started.expect("start A succeeds");
+    assert_eq!(
+        rustix::fs::fstat(&lock).expect("A's lock").st_ino,
+        made,
+        "A holds the lock of the folder it made"
+    );
+    drop(lock);
+    let refused = other
+        .expect("start B")
+        .join()
+        .expect("start B ended")
+        .expect_err("start B fails");
+    assert!(
+        refused.contains("exists already"),
+        "B finds the name made: {refused}"
+    );
 }
 
 #[test]
