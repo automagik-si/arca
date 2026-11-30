@@ -125,8 +125,9 @@ struct Shared {
     made: Condvar,
     jobs: Mutex<BTreeMap<String, Job>>,
     slots: Mutex<BTreeSet<u32>>,
-    /// The snapshot jails the maker has under way: the pool's sweep must not take them for leftovers.
-    making: Mutex<BTreeSet<String>>,
+    /// The names whose jail and bookkeeping one party is changing: the snapshot maker for a whole try, or a destroy.
+    /// Neither waits for the other: a name claimed already is left alone, and its caller tries again later.
+    claimed: Mutex<BTreeSet<String>>,
     stopping: AtomicBool,
 }
 
@@ -210,7 +211,7 @@ impl FirecrackerLauncher {
                 made: Condvar::new(),
                 jobs: Mutex::new(BTreeMap::new()),
                 slots: Mutex::new(BTreeSet::new()),
-                making: Mutex::new(BTreeSet::new()),
+                claimed: Mutex::new(BTreeSet::new()),
                 stopping: AtomicBool::new(false),
             }),
             _stop: None,
@@ -438,13 +439,35 @@ impl Shared {
     /// Boots a microVM of the class's size, waits for the agent to say Docker is up, pauses it and keeps its full
     /// snapshot with its root file. The microVM is never resumed after the snapshot.
     fn make_snapshot(&self, cpu: u32, mib: u64, key: &str) -> Result<(), LaunchError> {
-        let slot = self.take_slot()?;
         let name = format!("{}-s-{}", self.pool, &key[..8]);
-        locked(&self.making).insert(name.clone());
+        if !locked(&self.claimed).insert(name.clone()) {
+            return Err(LaunchError(format!(
+                "the snapshot jail {name} is being ended"
+            )));
+        }
+        let made = self.make_claimed(cpu, mib, key, &name);
+        locked(&self.claimed).remove(&name);
+        made
+    }
+
+    /// [`Self::make_snapshot`] once its name is claimed.
+    fn make_claimed(&self, cpu: u32, mib: u64, key: &str, name: &str) -> Result<(), LaunchError> {
+        // A jail an earlier try could not end goes first: no new jail is booted under its name while it may be there.
+        if locked(&self.jobs).contains_key(name) {
+            self.end(name).map_err(|error| {
+                LaunchError(format!(
+                    "the snapshot jail {name} an earlier try left could not be ended: {error}"
+                ))
+            })?;
+            if let Some(held) = locked(&self.jobs).remove(name) {
+                self.release_slot(held.slot);
+            }
+        }
+        let slot = self.take_slot()?;
         let made = (|| {
             let root = root_of(&self.helper.run(&Command::JailBoot {
                 pool: self.pool.clone(),
-                name: name.clone(),
+                name: name.to_string(),
                 key: key.to_string(),
                 kernel: self.kernel.clone(),
                 rootfs: self.rootfs.clone(),
@@ -457,26 +480,18 @@ impl Shared {
             self.helper
                 .run(&Command::Keep {
                     pool: self.pool.clone(),
-                    name: name.clone(),
+                    name: name.to_string(),
                     key: key.to_string(),
                 })
                 .map(|_| ())
         })();
-        let ended = self.end(&name);
-        locked(&self.making).remove(&name);
-        match &ended {
-            Ok(()) => {
-                // No jail of the name is left: a placeholder an earlier try held for it frees its slot too.
-                if let Some(held) = locked(&self.jobs).remove(&name) {
-                    self.release_slot(held.slot);
-                }
-                self.release_slot(slot);
-            }
+        match self.end(name) {
+            Ok(()) => self.release_slot(slot),
             Err(error) => {
                 self.say(&format!(
                     "the snapshot jail {name} could not be ended: {error}"
                 ));
-                self.hold(&name, slot);
+                self.hold(name, slot);
             }
         }
         // A kept snapshot is in the store whether or not its boot jail ended.
@@ -780,21 +795,28 @@ impl Launcher for FirecrackerLauncher {
         }
     }
 
+    /// A name the snapshot maker has under way is left alone: the pool's sweep lists it again later.
     fn destroy(&self, name: &str) -> Result<(), LaunchError> {
-        self.shared.end(name)?;
-        if let Some(job) = locked(&self.shared.jobs).remove(name) {
+        if !locked(&self.shared.claimed).insert(name.to_string()) {
+            return Ok(());
+        }
+        let ended = self.shared.end(name);
+        if ended.is_ok()
+            && let Some(job) = locked(&self.shared.jobs).remove(name)
+        {
             self.shared.release_slot(job.slot);
         }
-        Ok(())
+        locked(&self.shared.claimed).remove(name);
+        ended
     }
 
-    /// The pool's jails, less the class boots the snapshot maker has under way: the pool's sweep ends what this
-    /// names, and a class boot is the launcher's own, not a leftover.
+    /// The pool's jails, less the names claimed now: the pool's sweep ends what this names, and a class boot is the
+    /// launcher's own, not a leftover.
     fn existing(&self) -> Result<Vec<String>, LaunchError> {
         // Held across the list: a class boot starts, or ends, either before it or after this answer.
-        let making = locked(&self.shared.making);
+        let claimed = locked(&self.shared.claimed);
         let mut names = self.shared.list()?;
-        names.retain(|name| !making.contains(name));
+        names.retain(|name| !claimed.contains(name));
         Ok(names)
     }
 }
