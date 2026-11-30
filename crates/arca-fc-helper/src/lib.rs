@@ -914,6 +914,7 @@ pub fn start_jail(
     cgroups: &Path,
     net: &Path,
     ip: &str,
+    _pool: &str,
     name: &str,
     uid: u32,
 ) -> Result<(), String> {
@@ -1408,6 +1409,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 Path::new(CGROUPS),
                 Path::new(NET_DEVICES),
                 IP,
+                pool,
                 name,
                 uid,
             )?;
@@ -1444,6 +1446,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 Path::new(CGROUPS),
                 Path::new(NET_DEVICES),
                 IP,
+                pool,
                 name,
                 uid,
             )?;

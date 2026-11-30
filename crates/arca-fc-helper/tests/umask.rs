@@ -129,6 +129,7 @@ fn the_helpers_folders_have_their_own_modes_under_a_umask_of_077() {
         &cgroups,
         &dir.join("net"),
         &ip,
+        "acme",
         "acme-0-3",
         200_003,
     )

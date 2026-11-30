@@ -951,6 +951,7 @@ fn a_start_whose_jailer_never_joins_the_jails_cgroup_ends_what_it_made() {
         &cgroups,
         &lab.net(),
         &lab.ip(),
+        "acme",
         "acme-0-7",
         200_007,
     )
@@ -995,8 +996,16 @@ fn start_that_fails(
     );
     fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
     let kernel = kill.then(|| fake.empties(std::time::Duration::ZERO));
-    let error = start_jail(&settings, &cgroups, &lab.net(), &lab.ip(), name, 200_100)
-        .expect_err("the start fails");
+    let error = start_jail(
+        &settings,
+        &cgroups,
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        name,
+        200_100,
+    )
+    .expect_err("the start fails");
     let killed = kernel.is_some_and(|kernel| kernel.join().expect("the kernel"));
     (error, jail, group, killed)
 }
@@ -1058,6 +1067,23 @@ fn a_start_whose_jailer_fails_ends_what_it_made() {
 }
 
 #[test]
+fn a_start_ends_what_it_made_without_reading_its_pool_mark_again() {
+    let lab = Lab::new();
+    // The jailer joins, its jail's pool mark can no longer be read (a folder in the lab), and it fails: the start knows
+    // its pool already, so its rollback kills the cgroup all the same.
+    let (error, jail, group, killed) = start_that_fails(
+        &lab,
+        "acme-1-7",
+        "#!/bin/sh\necho $$ >> {procs}\nrm {root}/../arca-pool\nmkdir {root}/../arca-pool\nexit 3\n",
+        true,
+    );
+    assert!(error.contains("exited"), "the jailer's failure: {error}");
+    assert!(killed, "the jail's cgroup was killed");
+    assert!(!group.exists(), "and removed");
+    assert!(!jail.exists(), "and so is the jail");
+}
+
+#[test]
 fn a_start_whose_end_fails_too_names_both_failures() {
     let lab = Lab::new();
     // The placement cannot be read, and the cgroup has no `cgroup.kill` to end it by.
@@ -1102,6 +1128,7 @@ fn a_started_jails_root_is_open_to_the_jails_group_again() {
         &cgroups,
         &lab.net(),
         &lab.ip(),
+        "acme",
         "acme-0-8",
         200_008,
     )
