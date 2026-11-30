@@ -1518,6 +1518,14 @@ fn end_fails_naming_a_jail_folder_it_cannot_examine() {
     let cgroups = lab.cgroups(&[]);
     // The tap's delete succeeds and leaves the jails' folder closed to search: the jail is there and cannot be examined.
     let parent = jail.parent().expect("jails").to_path_buf();
+    // The folder's mode comes back on every exit, a panic too, so the lab can be removed.
+    struct Reopen(PathBuf, u32);
+    impl Drop for Reopen {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+    let reopen = Reopen(parent.clone(), mode(&parent));
     let ip = lab.dir.join("bin/ip-closes");
     write_stub(&ip, &format!("#!/bin/sh\nchmod 0 {}\n", parent.display()));
     fs::set_permissions(&ip, fs::Permissions::from_mode(0o755)).expect("mode");
@@ -1529,7 +1537,7 @@ fn end_fails_naming_a_jail_folder_it_cannot_examine() {
         "acme",
         "acme-0-g",
     );
-    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).expect("mode");
+    drop(reopen);
     let error = ended.expect_err("never success");
     assert!(
         error.contains(&jail.display().to_string()),
