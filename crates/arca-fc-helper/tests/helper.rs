@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arca_fc_helper::{
     FIRECRACKER_LOG, GUEST_MAC, JAILER_ERRORS_MAX, KeyInputs, PARENT_CGROUP, POOL_USERS, POOLS,
     Settings, Subnet, clone_file, end_jail, forward_blockers, host_cpu, jail_uid, jailer_command,
-    key_of, list_jails, new_jail, new_jail_then, nft_rules, pool_tag, run_jailer, start_jail,
-    tap_name,
+    key_of, list_jails, mark_slot, new_jail, new_jail_then, nft_rules, pool_tag, run_jailer,
+    start_jail, tap_name,
 };
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
@@ -1428,4 +1428,32 @@ fn a_start_that_fails_while_making_its_jail_removes_the_folder_it_made() {
         );
         new_jail(&settings, "acme", name).expect("the name can be started again");
     }
+}
+
+#[test]
+fn a_slot_mark_that_cannot_be_written_is_not_left_empty() {
+    let lab = Lab::new();
+    let jail = lab.jail("acme-2-3", "acme", &[]);
+    // A write that fails once the mark is there (a full disk in the lab: the mark's name leads to /dev/full).
+    let mark = jail.join("arca-slot");
+    std::os::unix::fs::symlink("/dev/full", &mark).expect("a full disk");
+    let error = mark_slot(&jail, 3).expect_err("the write fails");
+    assert!(
+        error.contains(&mark.display().to_string()),
+        "the mark is named: {error}"
+    );
+    assert!(
+        fs::symlink_metadata(&mark).is_err(),
+        "no mark is left, so an end reads none and deletes no tap: {error}"
+    );
+    end_jail(
+        &lab.settings(),
+        &lab.cgroups(&[]),
+        &lab.net(),
+        &lab.ip(),
+        "acme",
+        "acme-2-3",
+    )
+    .expect("the next end ends the jail");
+    assert!(!jail.exists());
 }

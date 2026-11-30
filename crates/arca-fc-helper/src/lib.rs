@@ -1156,6 +1156,13 @@ fn unmade(made: &Path, why: String) -> String {
     }
 }
 
+/// Writes the jail's slot mark `arca-slot`, which a start writes before it makes the jail's tap and which `end` reads
+/// to delete it.
+pub fn mark_slot(jail: &Path, slot: u32) -> Result<(), String> {
+    let mark = jail.join("arca-slot");
+    fs::write(&mark, slot.to_string()).map_err(|error| format!("{}: {error}", mark.display()))
+}
+
 /// Moves one file a jail made into the store, owned like the store and read only. A link, or a file with another
 /// name elsewhere, is refused: the jail's user can write the folder it comes from, the helper runs as root.
 fn keep_file(from: &Path, to: &Path, owner: (u32, u32)) -> Result<(), String> {
@@ -1429,8 +1436,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             let uid = jail_uid(settings, *users, *slot);
             // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
             let (root, _lock) = new_jail(settings, pool, name)?;
-            fs::write(settings.jail(name).join("arca-slot"), slot.to_string())
-                .map_err(|error| error.to_string())?;
+            mark_slot(&settings.jail(name), *slot)?;
             link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))?;
             let reflink = clone_file(&settings.images.join(rootfs), &root.join(ROOT_DISK), 0o600)?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
@@ -1462,8 +1468,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             }
             // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
             let (root, _lock) = new_jail(settings, pool, name)?;
-            fs::write(settings.jail(name).join("arca-slot"), slot.to_string())
-                .map_err(|error| error.to_string())?;
+            mark_slot(&settings.jail(name), *slot)?;
             let reflink = clone_file(&class.join(ROOT_DISK), &root.join(ROOT_DISK), 0o600)?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
             chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
