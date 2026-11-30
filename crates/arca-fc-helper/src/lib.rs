@@ -1090,17 +1090,19 @@ pub fn new_jail_then(
     // launcher passes through it to the jail's sockets. Its mode is set each time, so one a caller's umask closed is
     // opened again.
     folder(parent, FOLDER_MODE)?;
-    // Making the jail's folder and taking its lock are one step: every start holds the lock of the jailer's folder,
-    // which is never removed, from before it looks for the name until it holds the new folder's lock, so no other start
-    // can make the name again meanwhile. An end in between finds no mark yet and refuses, ending nothing. So the lock
-    // taken is on the folder this start made.
+    // Making the jail's folder and taking its lock are one step: every start holds the lock of [`START_LOCK`], one file
+    // in the jails' folder, 0600 and so the helper's (root's) alone, made when missing and never removed, from before it
+    // looks for the name until it holds the new folder's lock, so no other start can make the name again meanwhile. An
+    // end in between finds no mark yet and refuses, ending nothing. So the lock taken is on the folder this start made.
+    let starting = settings.jails.join(START_LOCK);
     let making = rustix::fs::open(
-        parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
+        &starting,
+        OFlags::RDONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
     )
+    .and_then(|making| rustix::fs::fchmod(&making, Mode::from_raw_mode(0o600)).map(|()| making))
     .and_then(|making| rustix::fs::flock(&making, FlockOperation::LockExclusive).map(|()| making))
-    .map_err(|error| format!("{}: {error}", parent.display()))?;
+    .map_err(|error| format!("{}: {error}", starting.display()))?;
     if fs::symlink_metadata(&jail).is_ok() {
         return Err(format!("the jail {name} exists already"));
     }

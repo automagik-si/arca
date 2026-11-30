@@ -1180,8 +1180,8 @@ fn a_start_holds_the_lock_of_the_jail_it_made_never_of_a_replacement() {
     let lab = Lab::new();
     let settings = lab.settings();
     let cgroups = lab.cgroups(&[]);
-    let exec = lab.dir.join("jails/firecracker");
-    let jail = exec.join("acme-0-c");
+    let starting = lab.dir.join("jails").join(START_LOCK);
+    let jail = lab.dir.join("jails/firecracker/acme-0-c");
     let (made, made_seen) = mpsc::channel();
     let mut other = None;
     // Start A has made its folder and holds no lock of it yet: an end of the name runs, then start B of the same name.
@@ -1203,7 +1203,7 @@ fn a_start_holds_the_lock_of_the_jail_it_made_never_of_a_replacement() {
         });
         // Start B either has run to its end or waits for a lock: never a guess at how long it takes.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !start.is_finished() && !waited_for(&exec) && !waited_for(&jail) {
+        while !start.is_finished() && !waited_for(&starting) && !waited_for(&jail) {
             assert!(std::time::Instant::now() < until, "start B ran or waited");
             std::thread::yield_now();
         }
