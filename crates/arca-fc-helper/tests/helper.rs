@@ -1370,10 +1370,14 @@ fn end_fails_naming_a_slot_mark_it_cannot_read() {
     // A slot no subnet a pool may have holds: a `/16`, the largest, holds `POOL_USERS`.
     let impossible = lab.jail("acme-3-2", "acme", &["rootfs.ext4"]);
     fs::write(impossible.join("arca-slot"), POOL_USERS.to_string()).expect("slot mark");
+    // A start writes digits only: a sign is no slot of its.
+    let signed = lab.jail("acme-3-3", "acme", &["rootfs.ext4"]);
+    fs::write(signed.join("arca-slot"), "+5").expect("slot mark");
     for (name, jail) in [
         ("acme-0-e", malformed),
         ("acme-0-f", unreadable),
         ("acme-3-2", impossible),
+        ("acme-3-3", signed),
     ] {
         let error = end_jail(
             &lab.settings(),
