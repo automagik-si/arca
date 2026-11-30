@@ -966,3 +966,58 @@ fn a_machine_that_was_never_made_is_not_dialled() {
     assert!(launcher.ready("acme-0-0000bad6").is_err());
     launcher.destroy("acme-0-0000bad6").expect("destroy");
 }
+
+/// Creates the job `name` and answers its slot, which no other jail that exists owns.
+fn create_apart(helper: &FakeHelper, launcher: &FirecrackerLauncher, name: &str) -> u32 {
+    launcher.create(&spec(name)).expect("create");
+    let owned = helper.jail_slots();
+    let slot = owned[name];
+    for (other, &taken) in &owned {
+        assert!(
+            other == name || taken != slot,
+            "{name} was given slot {slot}, which {other} owns: {owned:?}"
+        );
+    }
+    slot
+}
+
+/// Destroys the jobs `names`: no jail of the test is left, so no fake microVM outlives it.
+fn end_all(helper: &FakeHelper, launcher: &FirecrackerLauncher, names: &[&str]) {
+    for name in names {
+        launcher.destroy(name).expect("destroy");
+    }
+    assert_eq!(helper.jails(), Vec::<String>::new(), "no jail is left");
+}
+
+/// Makes the class through the failures armed on `helper`, then two jobs, and ends them: the class's snapshot jail,
+/// whether a placeholder of it was left, and the jobs' slots.
+fn two_jobs_after(helper: &FakeHelper) -> (String, bool, Vec<u32>) {
+    let launcher = launcher(helper);
+    let jail = helper
+        .commands()
+        .into_iter()
+        .find_map(|command| match command {
+            Command::JailBoot { name, .. } => Some(name),
+            _ => None,
+        })
+        .expect("a class boot");
+    let held = launcher.agent_socket(&jail).is_some();
+    let jobs = ["acme-0-000000f0", "acme-0-000000f1"];
+    let slots = jobs
+        .iter()
+        .map(|name| create_apart(helper, &launcher, name))
+        .collect();
+    end_all(helper, &launcher, &jobs);
+    (jail, held, slots)
+}
+
+#[test]
+fn a_held_snapshot_jail_ended_by_a_later_try_frees_its_slot() {
+    let helper = FakeHelper::new(&scratch());
+    // The first try fails and so does its end: its slot is held. A later try ends the jail of that name.
+    helper.fail_boots(1);
+    helper.fail_ends(1);
+    let (jail, held, slots) = two_jobs_after(&helper);
+    assert!(!held, "no placeholder of {jail} is left");
+    assert_eq!(slots, [0, 1], "every slot is free again");
+}
