@@ -1258,6 +1258,10 @@ fn a_start_holds_the_lock_of_the_jail_it_made_never_of_a_replacement() {
             assert!(std::time::Instant::now() < until, "start B waits");
             std::thread::yield_now();
         }
+        assert!(
+            !start.is_finished(),
+            "start B waits for the start lock A holds"
+        );
         other = Some(start);
     });
     let made = made_seen.recv().expect("A made its folder");
