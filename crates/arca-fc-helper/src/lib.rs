@@ -1278,8 +1278,8 @@ pub const END_WAIT: Duration = Duration::from_secs(5);
 
 /// Kills every process of the cgroup `group` by its `cgroup.kill`, waits until its `cgroup.events` reads
 /// `populated 0`, then removes it. A cgroup that is not there is already ended. It fails closed, naming the path: a
-/// missing `cgroup.kill` (it never creates one), any read or write error, an events file it cannot read, or a cgroup
-/// still populated [`END_WAIT`] after the kill.
+/// `group` that is a link or a file, a missing `cgroup.kill` (it never creates one), any read or write error, an
+/// events file it cannot read, or a cgroup still populated [`END_WAIT`] after the kill.
 fn end_cgroup(group: &Path) -> Result<(), String> {
     use std::io::Write as _;
     use std::os::unix::fs::FileExt as _;
@@ -1287,6 +1287,10 @@ fn end_cgroup(group: &Path) -> Result<(), String> {
     match fs::symlink_metadata(group) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(named(group, error)),
+        // A link or a file is no cgroup of the jail's: nothing is opened or written through it.
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!("{}: not a cgroup folder", group.display()));
+        }
         Ok(_) => {}
     }
     // Opened before the kill, so the wait reads this cgroup's own events even as the kernel tears it down.
