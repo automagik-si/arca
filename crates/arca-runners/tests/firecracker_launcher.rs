@@ -1314,3 +1314,32 @@ fn a_snapshot_try_that_unwinds_leaves_its_jail_to_the_sweep_and_its_slot_held() 
     );
     end_all(helper, &launcher, &["acme-0-000000f0", "acme-0-000000f1"]);
 }
+
+#[test]
+fn a_job_destroy_ends_its_jail_while_a_sweep_list_is_paused() {
+    let bench = Bench::new();
+    let helper = &bench.helper;
+    let launcher = bench.made();
+    let job = "acme-0-000000f0";
+    create_apart(helper, &launcher, job);
+    std::thread::scope(|scope| {
+        // The pool's sweep asks for the list, and the answer is paused.
+        let (list, go_list) = helper.gate("list");
+        let launcher = &launcher;
+        let sweep = scope.spawn(move || launcher.existing());
+        reached(&list);
+        // The job's teardown does not wait for it.
+        let (destroyed, on_destroyed) = mpsc::channel();
+        scope.spawn(move || {
+            let _ = destroyed.send(launcher.destroy(job));
+        });
+        on_destroyed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the job's destroy returns while the sweep's list is paused")
+            .expect("destroyed");
+        assert!(!helper.jails().contains(&job.to_string()), "{job} is gone");
+        drop(go_list);
+        sweep.join().expect("the sweep").expect("existing");
+    });
+    end_all(helper, &launcher, &[]);
+}
