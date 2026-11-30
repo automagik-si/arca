@@ -1413,6 +1413,35 @@ fn end_keeps_the_jail_and_its_slot_mark_while_its_tap_is_there() {
 }
 
 #[test]
+fn end_fails_naming_a_jail_folder_it_cannot_examine() {
+    // As a user: a folder closed to search is closed to it, never to root.
+    let lab = Lab::user();
+    let jail = lab.jail("acme-0-g", "acme", &["rootfs.ext4"]);
+    fs::write(jail.join("arca-slot"), "3").expect("slot mark");
+    let cgroups = lab.cgroups(&[]);
+    // The tap's delete succeeds and leaves the jails' folder closed to search: the jail is there and cannot be examined.
+    let parent = jail.parent().expect("jails").to_path_buf();
+    let ip = lab.dir.join("bin/ip-closes");
+    write_stub(&ip, &format!("#!/bin/sh\nchmod 0 {}\n", parent.display()));
+    fs::set_permissions(&ip, fs::Permissions::from_mode(0o755)).expect("mode");
+    let ended = end_jail(
+        &lab.settings(),
+        &cgroups,
+        &lab.net(),
+        &ip.display().to_string(),
+        "acme",
+        "acme-0-g",
+    );
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).expect("mode");
+    let error = ended.expect_err("never success");
+    assert!(
+        error.contains(&jail.display().to_string()),
+        "the jail is named: {error}"
+    );
+    assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
+}
+
+#[test]
 fn end_fails_naming_a_slot_mark_it_cannot_read() {
     let lab = Lab::new();
     let cgroups = lab.cgroups(&[]);
