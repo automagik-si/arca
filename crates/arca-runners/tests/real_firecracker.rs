@@ -356,3 +356,70 @@ fn watched() -> std::collections::BTreeMap<String, u64> {
     }
     counts
 }
+
+/// A launcher whose uid is not the jail's, in the jails' group only (as on a production host whose service manager
+/// runs the launcher as a non-root user), reaches a restored jail's API and vsock sockets once the helper has started
+/// it: the jailer leaves the chroot root 0700 to the jail's uid, and the helper opens it to the group again. The probe
+/// is this test binary, copied where that uid may run it, connecting as `ARCA_FC_LAUNCHER_UID` (default 65534) with the
+/// root's group and no other.
+#[test]
+#[ignore = "needs a lab host with KVM, Firecracker and arca-fc-helper; run as root with ARCA_REAL_FC_PROOF=1"]
+fn a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::process::CommandExt as _;
+    if std::env::var("ARCA_REAL_FC_PROOF").as_deref() != Ok("1") {
+        eprintln!("set ARCA_REAL_FC_PROOF=1 to run");
+        return;
+    }
+    let uid: u32 = env("ARCA_FC_LAUNCHER_UID", "65534")
+        .parse()
+        .expect("ARCA_FC_LAUNCHER_UID");
+    let (launcher, _, spec) = launcher();
+    let name = "lab-0-0000fffe";
+    launcher.create(&named(&spec, name)).expect("create");
+    ready(&launcher, name);
+    let vsock = launcher.agent_socket(name).expect("socket");
+    let root = vsock.parent().expect("root").to_path_buf();
+    let group = std::fs::metadata(&root).expect("root").gid();
+    assert_ne!(
+        std::fs::metadata(&root).expect("root").uid(),
+        uid,
+        "the probe's uid is not the jail's"
+    );
+    let probe = std::env::temp_dir().join(format!("arca-fc-probe-{}", std::process::id()));
+    std::fs::copy(std::env::current_exe().expect("this binary"), &probe).expect("copy");
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let sockets = format!("{}:{}", root.join("api.sock").display(), vsock.display());
+    let output = std::process::Command::new(&probe)
+        .args([
+            "--ignored",
+            "--exact",
+            "probe_connects_to_the_sockets_named",
+            "--nocapture",
+        ])
+        .env("ARCA_FC_PROBE_SOCKETS", &sockets)
+        .uid(uid)
+        .gid(group)
+        .output()
+        .expect("the probe runs");
+    let _ = std::fs::remove_file(&probe);
+    launcher.destroy(name).expect("destroy");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "uid {uid} with group {group} connects to {sockets}: {output:?}"
+    );
+}
+
+/// The probe of the test above, run by it as another uid: it connects to each socket of `ARCA_FC_PROBE_SOCKETS`.
+#[test]
+#[ignore = "run by a_launcher_of_another_uid_in_the_jails_group_reaches_the_sockets as another uid"]
+fn probe_connects_to_the_sockets_named() {
+    let Ok(sockets) = std::env::var("ARCA_FC_PROBE_SOCKETS") else {
+        eprintln!("set ARCA_FC_PROBE_SOCKETS to run");
+        return;
+    };
+    for socket in sockets.split(':') {
+        std::os::unix::net::UnixStream::connect(socket)
+            .unwrap_or_else(|error| panic!("{socket}: {error}"));
+    }
+}

@@ -892,6 +892,30 @@ fn a_start_whose_jailer_never_joins_the_jails_cgroup_ends_what_it_made() {
 }
 
 #[test]
+fn a_started_jails_root_is_open_to_the_jails_group_again() {
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let root = new_jail(&settings, "acme", "acme-0-8").expect("jail");
+    let cgroups = lab.cgroups(&[]);
+    let group = FakeGroup::new(&cgroups, "acme-0-8", Vec::new(), true);
+    // As jailer v1.18 leaves it (env.rs: `setup_jailed_folder` on "/" inside the chroot, mode 0700, then
+    // `--daemonize`), and placed in the jail's cgroup.
+    let jailer = lab.dir.join("bin/jailer");
+    write_stub(
+        &jailer,
+        &format!(
+            "#!/bin/sh\nchmod 0700 {root}\necho $$ >> {procs}\n",
+            root = root.display(),
+            procs = group.path.join("cgroup.procs").display()
+        ),
+    );
+    fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
+    start_jail(&settings, &cgroups, "acme-0-8", 200_008).expect("started");
+    // The launcher, in the jails' group, reaches the API socket, the vsock socket and the log through it.
+    assert_eq!(mode(&root), 0o750, "the jail's root");
+}
+
+#[test]
 fn list_names_the_pools_jail_folders_only_whatever_the_parent_cgroup_holds() {
     let lab = Lab::new();
     lab.jail("acme-0-1", "acme", &[]);
