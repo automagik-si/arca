@@ -170,6 +170,17 @@ impl FakeHelper {
         on_unwound
     }
 
+    /// Every failure, gate and panic armed and not yet taken is dropped: a reply paused already still waits for its
+    /// own sender.
+    pub fn disarm(&self) {
+        let mut world = lock(&self.world);
+        world.fail_restores = 0;
+        world.fail_boots = 0;
+        world.fail_ends = 0;
+        world.gate = None;
+        world.panic_end = None;
+    }
+
     /// A new agent answers "not ready" to this many `hello`s first.
     pub fn not_ready(&self, hellos: u32) {
         lock(&self.world).not_ready = hellos;

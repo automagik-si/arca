@@ -13,7 +13,7 @@ use arca_runners::access::RegistrationAccess;
 use arca_runners::config::{FirecrackerConfig, LauncherKind, PoolConfig};
 use arca_runners::fake::{FakeGitHub, JobSpec};
 use arca_runners::firecracker::fake::FakeHelper;
-use arca_runners::firecracker::helper::{Command, ROOT_DISK, Subnet, tap_name};
+use arca_runners::firecracker::helper::{Command, Helper as _, ROOT_DISK, Subnet, tap_name};
 use arca_runners::firecracker::{FirecrackerLauncher, MACHINE_ENDED, Waits};
 use arca_runners::launcher::{Launcher, MachineSpec, RunnerStart};
 use arca_runners::record::Recorder;
@@ -989,6 +989,23 @@ fn end_all(helper: &FakeHelper, launcher: &FirecrackerLauncher, names: &[&str]) 
     assert_eq!(helper.jails(), Vec::<String>::new(), "no jail is left");
 }
 
+/// Ends every jail of the fake helper when dropped, an unwind too: whatever assertion fails, no fake microVM outlives
+/// its test. Made before the test's launcher, gates and threads, it drops after them: the launcher is stopped and every
+/// paused reply let go first.
+struct EndsJails(FakeHelper);
+
+impl Drop for EndsJails {
+    fn drop(&mut self) {
+        self.0.disarm();
+        for name in self.0.jails() {
+            let _ = self.0.run(&Command::End {
+                pool: POOL.to_string(),
+                name,
+            });
+        }
+    }
+}
+
 /// Makes the class through the failures armed on `helper`, then two jobs, and ends them: the class's snapshot jail,
 /// whether a placeholder of it was left, and the jobs' slots.
 fn two_jobs_after(helper: &FakeHelper) -> (String, bool, Vec<u32>) {
@@ -1014,6 +1031,7 @@ fn two_jobs_after(helper: &FakeHelper) -> (String, bool, Vec<u32>) {
 #[test]
 fn a_held_snapshot_jail_ended_by_a_later_try_frees_its_slot() {
     let helper = FakeHelper::new(&scratch());
+    let _ends = EndsJails(helper.clone());
     // The first try fails and so does its end: its slot is held. A later try ends the jail of that name.
     helper.fail_boots(1);
     helper.fail_ends(1);
@@ -1025,6 +1043,7 @@ fn a_held_snapshot_jail_ended_by_a_later_try_frees_its_slot() {
 #[test]
 fn failed_tries_of_a_held_snapshot_jail_boot_nothing_new_while_it_is_held() {
     let helper = FakeHelper::new(&scratch());
+    let _ends = EndsJails(helper.clone());
     // Two boots fail and so do two ends.
     helper.fail_boots(2);
     helper.fail_ends(2);
@@ -1072,6 +1091,7 @@ fn reached(gate: &std::sync::mpsc::Receiver<Command>) -> Command {
 #[test]
 fn no_job_is_given_the_slot_of_a_listed_snapshot_jail() {
     let helper = FakeHelper::new(&scratch());
+    let _ends = EndsJails(helper.clone());
     drop(launcher(&helper));
     // The first try of class (2, 8192) makes no jail and its end fails, and so does the next end. The try that boots
     // a jail is paused once its snapshot is kept.
@@ -1099,6 +1119,7 @@ fn no_job_is_given_the_slot_of_a_listed_snapshot_jail() {
 fn a_sweep_ending_an_older_snapshot_jail_never_reaches_the_next_try() {
     let dir = scratch();
     let helper = FakeHelper::new(&dir);
+    let _ends = EndsJails(helper.clone());
     drop(launcher(&helper));
     let (boot, go) = helper.gate("jail-boot");
     let launcher = launcher_making(&helper, &[(2, 8192), (4, 8192)]);
@@ -1166,6 +1187,7 @@ fn a_sweep_ending_an_older_snapshot_jail_never_reaches_the_next_try() {
 #[test]
 fn a_destroy_of_a_snapshot_jail_under_way_leaves_it_alone() {
     let helper = FakeHelper::new(&scratch());
+    let _ends = EndsJails(helper.clone());
     drop(launcher(&helper));
     let (boot, go) = helper.gate("jail-boot");
     let launcher = launcher_making(&helper, &[(2, 8192)]);
@@ -1195,6 +1217,7 @@ fn a_destroy_of_a_snapshot_jail_under_way_leaves_it_alone() {
 #[test]
 fn a_snapshot_try_that_unwinds_leaves_its_jail_to_the_sweep_and_its_slot_held() {
     let helper = FakeHelper::new(&scratch());
+    let _ends = EndsJails(helper.clone());
     drop(launcher(&helper));
     // Class (2, 8192)'s try boots and keeps its snapshot; its end panics, and the maker's thread unwinds.
     let unwound = helper.panic_on_end();
@@ -1222,4 +1245,47 @@ fn a_snapshot_try_that_unwinds_leaves_its_jail_to_the_sweep_and_its_slot_held() 
         "its slot is free again"
     );
     end_all(&helper, &launcher, &["acme-0-000000f0", "acme-0-000000f1"]);
+}
+
+#[test]
+fn a_log_line_that_stalls_after_a_failed_end_hides_no_snapshot_jail() {
+    let helper = FakeHelper::new(&scratch());
+    let _ends = EndsJails(helper.clone());
+    drop(launcher(&helper));
+    // Class (2, 8192)'s try boots and keeps its snapshot; its end fails, and its reply is paused.
+    helper.fail_ends(1);
+    let (end, go_end) = helper.gate("end");
+    let launcher = launcher_making(&helper, &[(2, 8192)]);
+    let Command::End { name, .. } = reached(&end) else {
+        panic!("the try's end")
+    };
+    // The maker's next log line stalls: the one saying the jail could not be ended.
+    let (logged, go_log) = launcher.pause_next_log();
+    drop(go_end);
+    let line = logged
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the maker's log line");
+    assert!(line.contains("could not be ended"), "{line}");
+    assert!(
+        launcher.existing().expect("existing").contains(&name),
+        "the sweep sees {name} while the log line is stalled"
+    );
+    assert!(
+        launcher.agent_socket(&name).is_some(),
+        "a placeholder holds its slot"
+    );
+    launcher.destroy(&name).expect("the sweep's destroy");
+    assert!(
+        !helper.jails().contains(&name),
+        "the sweep's destroy ends {name} while the log line is stalled"
+    );
+    assert!(launcher.agent_socket(&name).is_none(), "no placeholder");
+    drop(go_log);
+    assert!(launcher.wait_classes(Duration::from_secs(10)));
+    assert_eq!(
+        create_apart(&helper, &launcher, "acme-0-000000f0"),
+        0,
+        "its slot is free again"
+    );
+    end_all(&helper, &launcher, &["acme-0-000000f0"]);
 }
