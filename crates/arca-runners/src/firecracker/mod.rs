@@ -407,9 +407,15 @@ impl Shared {
     }
 
     /// A placeholder for a jail that could not be ended: its slot stays taken until a destroy of its name ends it
-    /// (the pool's own, or its sweep's).
+    /// (the pool's own, or its sweep's). A name held already keeps its older slot, the one its jail still names (a
+    /// start of a name whose jail is there is refused), and `slot` is freed.
     fn hold(&self, name: &str, slot: u32) {
-        locked(&self.jobs).insert(
+        let mut jobs = locked(&self.jobs);
+        if jobs.contains_key(name) {
+            self.release_slot(slot);
+            return;
+        }
+        jobs.insert(
             name.to_string(),
             Job {
                 slot,
