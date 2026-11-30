@@ -127,22 +127,56 @@ struct Shared {
     slots: Mutex<BTreeSet<u32>>,
     /// The names whose jail and bookkeeping one party is changing: the snapshot maker for a whole try, or a destroy.
     /// Neither waits for the other: a name claimed already is left alone, and its caller tries again later.
-    claimed: Mutex<BTreeSet<String>>,
+    claimed: Mutex<Claims>,
     stopping: AtomicBool,
     /// For a test, none unless armed: the next log line goes to the sender, then waits for the receiver's word or its
     /// sender's drop before it is written, as a write that stalls.
     log_pause: Mutex<Option<(mpsc::Sender<String>, mpsc::Receiver<()>)>>,
 }
 
+/// The names claimed now, and the names claimed while a listing of the pool's jails was under way: such a listing may
+/// show a name's jail as it was before its claim, so the sweep is not told of it.
+#[derive(Default)]
+struct Claims {
+    now: BTreeSet<String>,
+    /// The listings under way. While there is one, each name claimed (or claimed when it started) is noted in `since`;
+    /// `since` is emptied when the last one ends.
+    listings: usize,
+    since: BTreeSet<String>,
+}
+
 /// A name in [`Shared::claimed`], given back when dropped: an unwind too.
 struct Claim<'a> {
-    claimed: &'a Mutex<BTreeSet<String>>,
+    claimed: &'a Mutex<Claims>,
     name: &'a str,
 }
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        locked(self.claimed).remove(self.name);
+        locked(self.claimed).now.remove(self.name);
+    }
+}
+
+/// A listing of the pool's jails under way, noted in [`Shared::claimed`] until dropped: an unwind and an error too.
+struct Listing<'a>(&'a Mutex<Claims>);
+
+impl<'a> Listing<'a> {
+    fn start(claimed: &'a Mutex<Claims>) -> Self {
+        let mut claims = locked(claimed);
+        claims.listings += 1;
+        let now = claims.now.clone();
+        claims.since.extend(now);
+        Listing(claimed)
+    }
+}
+
+impl Drop for Listing<'_> {
+    fn drop(&mut self) {
+        let mut claims = locked(self.0);
+        claims.listings -= 1;
+        if claims.listings == 0 {
+            claims.since.clear();
+        }
     }
 }
 
@@ -254,7 +288,7 @@ impl FirecrackerLauncher {
                 made: Condvar::new(),
                 jobs: Mutex::new(BTreeMap::new()),
                 slots: Mutex::new(BTreeSet::new()),
-                claimed: Mutex::new(BTreeSet::new()),
+                claimed: Mutex::new(Claims::default()),
                 stopping: AtomicBool::new(false),
                 log_pause: Mutex::new(None),
             }),
@@ -451,9 +485,14 @@ impl Shared {
 
     /// `name`, claimed until the answer is dropped; none when another party has it.
     fn claim<'a>(&'a self, name: &'a str) -> Option<Claim<'a>> {
-        if !locked(&self.claimed).insert(name.to_string()) {
+        let mut claims = locked(&self.claimed);
+        if !claims.now.insert(name.to_string()) {
             return None;
         }
+        if claims.listings > 0 {
+            claims.since.insert(name.to_string());
+        }
+        drop(claims);
         Some(Claim {
             claimed: &self.claimed,
             name,
@@ -897,13 +936,17 @@ impl Launcher for FirecrackerLauncher {
         Ok(())
     }
 
-    /// The pool's jails, less the names claimed now: the pool's sweep ends what this names, and a class boot is the
-    /// launcher's own, not a leftover.
+    /// The pool's jails, less the names claimed now or at any time since the list was asked for: the pool's sweep ends
+    /// what this names, and a class boot is the launcher's own, not a leftover. A name left out because of a claim is
+    /// listed by a later sweep if its jail is still there.
     fn existing(&self) -> Result<Vec<String>, LaunchError> {
-        // Held across the list: a claim is taken, or given back, either before it or after this answer.
-        let claimed = locked(&self.shared.claimed);
+        // No lock is held across the helper's list: a list that never returns stalls this sweep only, never a destroy
+        // or a snapshot try. What it answers is checked against the claims once it returns.
+        let _listing = Listing::start(&self.shared.claimed);
         let mut names = self.shared.list()?;
-        names.retain(|name| !claimed.contains(name));
+        let claims = locked(&self.shared.claimed);
+        names.retain(|name| !claims.now.contains(name) && !claims.since.contains(name));
+        drop(claims);
         Ok(names)
     }
 }
