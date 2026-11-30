@@ -1304,7 +1304,7 @@ fn end_locked(
 
 /// Deletes the tap of the jail whose slot mark is `mark` with the tool `ip` ([`IP`]). No mark: the start never reached its tap (`jail-boot` and
 /// `jail-restore` write it before they make the tap). A mark that cannot be read or holds no slot is an error naming
-/// it, and so is a tap still in the host's device list `net` ([`NET_DEVICES`]) after a failed delete: the jail and its
+/// it (as is a slot no pool's subnet holds), and so is a tap still in the host's device list `net` ([`NET_DEVICES`]) after a failed delete: the jail and its
 /// mark stay for the next end. A tap a list that is there does not hold is already gone.
 fn end_tap(mark: &Path, net: &Path, ip: &str, pool: &str) -> Result<(), String> {
     let text = match fs::read_to_string(mark) {
@@ -1316,6 +1316,13 @@ fn end_tap(mark: &Path, net: &Path, ip: &str, pool: &str) -> Result<(), String> 
         .trim()
         .parse()
         .map_err(|_| format!("{}: no slot in {text:?}", mark.display()))?;
+    // A start's slot is inside its subnet, and the largest a pool may have, a `/16`, holds [`POOL_USERS`].
+    if slot >= POOL_USERS {
+        return Err(format!(
+            "{}: slot {slot} is outside every pool's subnet",
+            mark.display()
+        ));
+    }
     let tap = tap_name(pool, slot);
     let Err(why) = sh(ip, &["link", "del", &tap]) else {
         return Ok(());
