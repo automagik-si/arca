@@ -1101,3 +1101,30 @@ fn a_held_snapshot_jail_ended_by_a_later_try_frees_its_slot() {
     assert!(!held, "no placeholder of {jail} is left");
     assert_eq!(slots, [0, 1], "every slot is free again");
 }
+
+#[test]
+fn failed_tries_of_a_held_snapshot_jail_boot_nothing_new_while_it_is_held() {
+    let bench = Bench::new();
+    // Two boots fail and so do two ends.
+    bench.helper.fail_boots(2);
+    bench.helper.fail_ends(2);
+    let (jail, held, slots) = two_jobs_after(&bench);
+    let boots: Vec<u32> = bench
+        .helper
+        .commands()
+        .into_iter()
+        .filter_map(|command| match command {
+            Command::JailBoot { slot, .. } => Some(slot),
+            _ => None,
+        })
+        .collect();
+    // Keeping the older entry and freeing the newer slot boots [0, 1, 1]; overwriting it, [0, 1, 2]; overwriting it
+    // and freeing the older, [0, 1, 0].
+    assert_eq!(
+        boots,
+        [0, 0, 0],
+        "no try boots on a new slot while the first one's is held"
+    );
+    assert!(!held, "no placeholder of {jail} is left");
+    assert_eq!(slots, [0, 1], "every slot is free again");
+}
