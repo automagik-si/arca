@@ -1015,8 +1015,8 @@ fn open_root(root: &Path) -> Result<(), String> {
 /// Runs the jailer until the process the helper started exits, which with `--daemonize` is right after its first
 /// fork: its status covers the jail's setup up to that fork, and a failure quotes the first [`JAILER_ERRORS_MAX`]
 /// bytes of what it wrote to its standard error (the rest is read and dropped). A later failure (the second fork, the
-/// PID-namespace clone, the pid file, the exec of Firecracker) is not in that status: the launcher sees it as
-/// Firecracker's API socket that never appears.
+/// PID-namespace clone, the pid file, the exec of Firecracker) is not in that status. A missing API socket at the
+/// launcher is one possible symptom; the helper may instead find the jail's cgroup empty and roll the jail back.
 pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
     use std::io::Read as _;
     let mut jailer = command
