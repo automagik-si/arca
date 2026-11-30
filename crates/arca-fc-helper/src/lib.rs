@@ -1205,7 +1205,8 @@ fn pids(pids: &[u32]) -> String {
 
 /// Ends the pool's jail `name`: its processes, its tap, its folder. `cgroups` is the host's cgroup v2 hierarchy
 /// ([`CGROUPS`]). It kills the jail's cgroup `arca-fc/<name>` by its `cgroup.kill` and answers success only once that
-/// cgroup reads `populated 0` and is removed (see [`END_WAIT`]); otherwise the jail and its tap stay, for the next end.
+/// cgroup reads `populated 0` and is removed (see [`END_WAIT`]), and its tap is gone; otherwise the jail stays, with its
+/// tap and its slot mark, for the next end.
 /// It holds the jail's lock throughout (see [`lock_jail`]), so it waits for a start of the same jail to be placed. With
 /// no jail folder there is nothing to end: a jail's cgroup and tap are made after its folder and removed before it.
 pub fn end_jail(
@@ -1229,22 +1230,47 @@ pub fn end_jail(
 fn end_locked(
     settings: &Settings,
     cgroups: &Path,
-    _net: &Path,
+    net: &Path,
     pool: &str,
     name: &str,
 ) -> Result<(), String> {
     let jail = settings.jail(name);
     end_cgroup(&cgroup(cgroups, name)).map_err(|why| format!("the jail {name}: {why}"))?;
-    if let Some(slot) = fs::read_to_string(jail.join("arca-slot"))
-        .ok()
-        .and_then(|slot| slot.trim().parse().ok())
-    {
-        let _ = sh("ip", &["link", "del", &tap_name(pool, slot)]);
-    }
+    end_tap(&jail.join("arca-slot"), net, pool)?;
     if jail.exists() {
         fs::remove_dir_all(&jail).map_err(|error| format!("{}: {error}", jail.display()))?;
     }
     Ok(())
+}
+
+/// Deletes the tap of the jail whose slot mark is `mark`. No mark: the start never reached its tap (`jail-boot` and
+/// `jail-restore` write it before they make the tap). A mark that cannot be read or holds no slot is an error naming
+/// it, and so is a tap still in the host's device list `net` ([`NET_DEVICES`]) after a failed delete: the jail and its
+/// mark stay for the next end. A tap the list does not hold is already gone.
+fn end_tap(mark: &Path, net: &Path, pool: &str) -> Result<(), String> {
+    let text = match fs::read_to_string(mark) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{}: {error}", mark.display())),
+    };
+    let slot: u32 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("{}: no slot in {text:?}", mark.display()))?;
+    let tap = tap_name(pool, slot);
+    let Err(why) = sh("ip", &["link", "del", &tap]) else {
+        return Ok(());
+    };
+    // Whether the tap is there is the kernel's answer, never the tool's message.
+    let device = net.join(&tap);
+    match fs::symlink_metadata(&device) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "the tap {tap}: {why}; {}: {error}",
+            device.display()
+        )),
+        Ok(_) => Err(format!("the tap {tap} is still there: {why}")),
+    }
 }
 
 /// How long `end` waits, after writing `cgroup.kill`, for the jail's cgroup to read `populated 0` and be removed.

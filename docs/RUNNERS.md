@@ -400,7 +400,7 @@ class's boot: the launcher's drop ends it. The snapshot is a full copy of the cl
    which the host keeps exactly as for an Incus machine. A microVM whose Firecracker process has ended (it crashed, or
    the guest powered off) counts as a runner that exited `-1`: the job record says so, and no read is waited on.
 5. `destroy`: the helper kills the jail's cgroup, deletes the tap and the jail with the job's disk. Nothing is reused.
-   It answers success only once no process of the jail is left (below); while one is, the jail and its tap stay.
+   It answers success only once no process of the jail is left and its tap is gone (below); until then the jail stays.
 6. `existing`: the helper lists the jails marked with the pool's name, less the class boot the snapshot maker has
    under way, so the pool's sweep ends the ones it does not know, as it does Incus machines. At the launcher's start
    every jail of the pool is ended, a class boot of an earlier run too.
@@ -492,8 +492,10 @@ jailer with `--parent-cgroup arca-fc/<name>`: jailer v1.18, with cgroup v2 and n
 pid into that folder's `cgroup.procs` when it exists (`Env::new` in its `env.rs`) and Firecracker inherits it. Named
 `arca-fc` alone, every jail's Firecracker sat in `arca-fc` itself, where ending one jail's cgroup reached none of them.
 `end` writes `1` to that cgroup's `cgroup.kill`, waits up to 5 s for its `cgroup.events` to read `populated 0`, removes
-it, and only then deletes the tap and the jail; any error on the way, a missing `cgroup.kill` or the 5 s passing fails
-naming the file, and the jail stays for the next `end`. A start and an end of the same jail take an exclusive `flock`
+it, then deletes the tap, and only then the jail; any error on the way (a missing `cgroup.kill`, the 5 s passing, a
+slot mark it cannot read, a tap the host still lists in `/sys/class/net` after its delete) fails naming the file or the
+tap, and the jail and its slot mark stay for the next `end`. A tap the host does not list is already gone, and a jail
+with no slot mark never had one: a start writes the mark before it makes the tap. A start and an end of the same jail take an exclusive `flock`
 on its folder: the start from making the folder until the jailer has exited and the jail's cgroup holds a process, the
 end throughout. A start that fails once its jailer was spawned (the jailer's own failure, a cgroup left empty or that
 cannot be read, a root it cannot give its mode) ends the jail under that lock and fails, naming the failure, that end's
