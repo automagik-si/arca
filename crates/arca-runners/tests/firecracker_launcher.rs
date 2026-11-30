@@ -4,7 +4,7 @@
 //! a crash mid-job and a restore that fails are handled; the pool runs jobs through it against the fake GitHub with no
 //! state leaking between jobs; the root helper refuses anything outside its command set; the config is checked.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -983,11 +983,24 @@ fn a_held_snapshot_jail_ended_by_a_retry_frees_its_slot() {
 fn a_second_held_try_of_a_snapshot_jail_keeps_the_first_ones_slot() {
     let dir = scratch();
     let helper = FakeHelper::new(&dir);
-    // Two tries fail and so do their ends; the third try's end ends the jail of that name.
+    // Two boots fail and so do two ends; a later try ends the jail of that name.
     helper.fail_boots(2);
     helper.fail_ends(2);
     let (jail, held, restores) = held_slots_after(&helper);
     assert_eq!(held, None, "no placeholder of {jail} is left");
+    let boots: Vec<u32> = helper
+        .commands()
+        .into_iter()
+        .filter_map(|command| match command {
+            Command::JailBoot { slot, .. } => Some(slot),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        boots,
+        vec![0, 0, 0],
+        "no try boots on a new slot while the first one's is held"
+    );
     assert_eq!(
         restores,
         vec![
@@ -996,6 +1009,44 @@ fn a_second_held_try_of_a_snapshot_jail_keeps_the_first_ones_slot() {
         ],
         "every slot is free again"
     );
+}
+
+/// The slot each listed jail owns: the one its latest boot or restore was given.
+fn owned_slots(helper: &FakeHelper) -> BTreeMap<String, u32> {
+    let listed = helper.jails();
+    let mut owned = BTreeMap::new();
+    for command in helper.commands() {
+        if let Command::JailBoot { name, slot, .. } | Command::JailRestore { name, slot, .. } =
+            command
+            && listed.contains(&name)
+        {
+            owned.insert(name, slot);
+        }
+    }
+    owned
+}
+
+/// Creates the job `name`: the slot it is given is owned by no other listed jail.
+fn create_apart(helper: &FakeHelper, launcher: &FirecrackerLauncher, name: &str) {
+    let others = owned_slots(helper);
+    launcher.create(&spec(name)).expect("create");
+    let slot = owned_slots(helper)[name];
+    assert!(
+        !others.values().any(|&owned| owned == slot),
+        "{name} was given slot {slot}, which a listed jail owns: {others:?}"
+    );
+}
+
+#[test]
+fn no_job_is_given_the_slot_of_a_listed_snapshot_jail() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    // The first try makes no jail and its end fails; so does the next end.
+    helper.fail_boots(1);
+    helper.fail_ends(2);
+    let launcher = launcher(&helper);
+    create_apart(&helper, &launcher, "acme-0-000000f0");
+    create_apart(&helper, &launcher, "acme-0-000000f1");
 }
 
 #[test]
