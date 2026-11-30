@@ -1405,3 +1405,27 @@ fn end_refuses_a_cgroup_path_that_is_not_a_folder() {
         "nothing written through the link"
     );
 }
+
+#[test]
+fn a_start_that_fails_while_making_its_jail_removes_the_folder_it_made() {
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let exec = lab.dir.join("jails/firecracker");
+    // Something is in the way of what the start makes next, as a full disk or an I/O error would fail it: the jail's
+    // root, then its pool mark.
+    for (name, planted) in [("acme-2-1", "root"), ("acme-2-2", "arca-pool")] {
+        let jail = exec.join(name);
+        let error = new_jail_then(&settings, "acme", name, || {
+            fs::create_dir(jail.join(planted))
+                .and_then(|()| fs::write(jail.join(planted).join("x"), ""))
+                .expect("in the way");
+        })
+        .expect_err("the start fails");
+        assert!(error.contains(planted), "the failure is named: {error}");
+        assert!(
+            fs::symlink_metadata(&jail).is_err(),
+            "the folder it made is gone: {error}"
+        );
+        new_jail(&settings, "acme", name).expect("the name can be started again");
+    }
+}
