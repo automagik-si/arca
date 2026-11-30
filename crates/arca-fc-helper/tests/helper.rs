@@ -1302,13 +1302,74 @@ fn a_copy_is_readable_by_the_jails_user_whether_reflinked_or_copied_in_full() {
     fs::write(&image, "kernel").expect("image");
     fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).expect("mode");
     let copy = lab.dir.join("copy");
-    let reflink = clone_file(&image, &copy).expect("copied");
+    let reflink = clone_file(&image, &copy, 0o644).expect("copied");
     assert_eq!(
         mode(&copy),
         0o644,
         "reflink {reflink}: the copy's mode is the helper's"
     );
     assert_eq!(fs::read_to_string(&copy).expect("copy"), "kernel");
+    // A job's disk is its caller's 0600, never wider at any time.
+    let disk = lab.dir.join("disk");
+    clone_file(&image, &disk, 0o600).expect("copied");
+    assert_eq!(mode(&disk), 0o600, "the mode its caller asked");
+    assert_eq!(fs::read_to_string(&disk).expect("disk"), "kernel");
+}
+
+#[test]
+fn a_copy_is_roots_alone_until_it_is_complete() {
+    use std::io::Write as _;
+    let lab = Lab::new();
+    // A source still being written (a FIFO in the lab, which no file system reflinks): the copy fills while the test
+    // holds the writer.
+    let source = lab.dir.join("images/slow");
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &source,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .expect("fifo");
+    let copy = lab.dir.join("copy");
+    let (from, to) = (source.clone(), copy.clone());
+    let cloning = std::thread::spawn(move || clone_file(&from, &to, 0o644));
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .open(&source)
+        .expect("the writer");
+    writer.write_all(b"half").expect("half");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while fs::metadata(&copy).map(|meta| meta.len()).unwrap_or(0) < 4 {
+        assert!(std::time::Instant::now() < until, "the copy has the half");
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        mode(&copy),
+        0o600,
+        "nobody but its owner may open a copy before it is complete"
+    );
+    writer.write_all(b" and the rest").expect("the rest");
+    drop(writer);
+    assert!(
+        !cloning.join().expect("the copy").expect("copied"),
+        "copied in full"
+    );
+    assert_eq!(mode(&copy), 0o644, "its mode once complete");
+    assert_eq!(
+        fs::read_to_string(&copy).expect("copy"),
+        "half and the rest"
+    );
+}
+
+#[test]
+fn a_failed_copy_leaves_no_partial_file() {
+    let lab = Lab::new();
+    // A source that opens and then cannot be read (a folder): the copy fails and leaves no partial file.
+    let failed = lab.dir.join("failed");
+    clone_file(&lab.dir.join("images"), &failed, 0o644).expect_err("a folder is not copied");
+    assert!(
+        fs::symlink_metadata(&failed).is_err(),
+        "no partial copy is left"
+    );
 }
 
 #[test]

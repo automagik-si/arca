@@ -789,7 +789,7 @@ pub fn jail_uid(settings: &Settings, users: u32, slot: u32) -> u32 {
 
 /// Copies `from` to `to` copy-on-write when the file system can (a reflink: no block is copied), else in full.
 /// `true` when it was a reflink.
-pub fn clone_file(from: &Path, to: &Path) -> Result<bool, String> {
+pub fn clone_file(from: &Path, to: &Path, _mode: u32) -> Result<bool, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let source = fs::File::open(from).map_err(|error| format!("{}: {error}", from.display()))?;
     let target = fs::OpenOptions::new()
@@ -815,7 +815,7 @@ fn link_or_clone(from: &Path, to: &Path) -> Result<(), String> {
     if fs::hard_link(from, to).is_ok() {
         return Ok(());
     }
-    clone_file(from, to).map(|_| ())
+    clone_file(from, to, 0o644).map(|_| ())
 }
 
 fn chown(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
@@ -1404,7 +1404,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             fs::write(settings.jail(name).join("arca-slot"), slot.to_string())
                 .map_err(|error| error.to_string())?;
             link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))?;
-            let reflink = clone_file(&settings.images.join(rootfs), &root.join(ROOT_DISK))?;
+            let reflink = clone_file(&settings.images.join(rootfs), &root.join(ROOT_DISK), 0o600)?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
             chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
             fs::set_permissions(root.join(ROOT_DISK), fs::Permissions::from_mode(0o600))
@@ -1438,7 +1438,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             let (root, _lock) = new_jail(settings, pool, name)?;
             fs::write(settings.jail(name).join("arca-slot"), slot.to_string())
                 .map_err(|error| error.to_string())?;
-            let reflink = clone_file(&class.join(ROOT_DISK), &root.join(ROOT_DISK))?;
+            let reflink = clone_file(&class.join(ROOT_DISK), &root.join(ROOT_DISK), 0o600)?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
             chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
             fs::set_permissions(root.join(ROOT_DISK), fs::Permissions::from_mode(0o600))
