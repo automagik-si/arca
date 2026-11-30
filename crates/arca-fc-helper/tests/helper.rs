@@ -758,18 +758,22 @@ fn a_jailer_whose_error_reader_cannot_start_in_its_own_process() {
         },
     )
     .expect("limit");
-    let error = run_jailer(command).expect_err("the reader cannot start");
+    let started = run_jailer(command);
+    // The jailer is collected before any assertion: reaped by the helper already, or this process's one child.
+    let first = wait(WaitOptions::empty());
+    let second = matches!(first, Ok(Some(_))).then(|| wait(WaitOptions::empty()));
+    let error = started.expect_err("the reader cannot start");
     assert!(
         error.starts_with("the jailer's error reader: "),
         "{error} (the address-space limit inherited: {inherited:?})"
     );
-    // The jailer was killed: reaped by the helper already, or this process's one child, ended by SIGKILL.
-    match wait(WaitOptions::empty()) {
+    // The jailer was killed: gone already, or ended by SIGKILL and then no child is left.
+    match first {
         Err(rustix::io::Errno::CHILD) => {}
         Ok(Some((_, status))) => {
             assert_eq!(status.terminating_signal(), Some(9), "{status:?}");
             assert_eq!(
-                wait(WaitOptions::empty()).err(),
+                second.and_then(|second| second.err()),
                 Some(rustix::io::Errno::CHILD)
             );
         }
