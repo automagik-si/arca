@@ -902,7 +902,7 @@ pub fn jailer_command(
 
 /// Starts the jailer on a jail whose files are in place, in the jail's own cgroup `arca-fc/<name>`, made first: the
 /// jailer joins it only when it is there.
-fn start_jail(settings: &Settings, cgroups: &Path, name: &str, uid: u32) -> Result<(), String> {
+pub fn start_jail(settings: &Settings, cgroups: &Path, name: &str, uid: u32) -> Result<(), String> {
     folder(&cgroups.join(PARENT_CGROUP), FOLDER_MODE)?;
     let group = cgroup(cgroups, name);
     folder(&group, FOLDER_MODE)?;

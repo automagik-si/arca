@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arca_fc_helper::{
     FIRECRACKER_LOG, GUEST_MAC, JAILER_ERRORS_MAX, KeyInputs, PARENT_CGROUP, POOL_USERS, POOLS,
     Settings, Subnet, end_jail, forward_blockers, host_cpu, jail_uid, jailer_command, key_of,
-    list_jails, new_jail, nft_rules, pool_tag, run_jailer,
+    list_jails, new_jail, nft_rules, pool_tag, run_jailer, start_jail,
 };
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
@@ -831,6 +831,64 @@ fn end_fails_closed_naming_a_cgroup_interface_file_that_is_missing() {
         "the path is named: {error}"
     );
     assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
+}
+
+#[test]
+fn end_waits_for_the_jails_lock_that_its_start_holds() {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    let lab = Lab::new();
+    let jail = lab.jail("acme-0-6", "acme", &["rootfs.ext4"]);
+    let cgroups = lab.cgroups(&[]);
+    // A start of the same jail holds the jail folder's lock until its placement is verified.
+    let held = rustix::fs::open(
+        &jail,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("the jail");
+    rustix::fs::flock(&held, FlockOperation::LockExclusive).expect("the lock");
+    let settings = lab.settings();
+    let ender = std::thread::spawn(move || end_jail(&settings, &cgroups, "acme", "acme-0-6"));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!ender.is_finished(), "end waits for the start");
+    assert!(
+        jail.join("root/rootfs.ext4").is_file(),
+        "and touches nothing meanwhile"
+    );
+    drop(held);
+    ender
+        .join()
+        .expect("end")
+        .expect("ended once the start let go");
+    assert!(!jail.exists(), "the jail is ended");
+}
+
+#[test]
+fn a_start_whose_jailer_never_joins_the_jails_cgroup_ends_what_it_made() {
+    let lab = Lab::new();
+    let jailer = lab.dir.join("bin/jailer");
+    // A jailer that exits as if it had started Firecracker, and put nothing in the jail's cgroup.
+    write_stub(&jailer, "#!/bin/sh\nexit 0\n");
+    fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
+    let settings = lab.settings();
+    let root = new_jail(&settings, "acme", "acme-0-7").expect("jail");
+    let jail = root.parent().expect("jail").to_path_buf();
+    let cgroups = lab.cgroups(&[]);
+    let group = cgroups.join(PARENT_CGROUP).join("acme-0-7");
+    let kernel =
+        FakeGroup::new(&cgroups, "acme-0-7", Vec::new(), true).empties(std::time::Duration::ZERO);
+    let error = start_jail(&settings, &cgroups, "acme-0-7", 200_007)
+        .expect_err("a start whose placement fails");
+    assert!(
+        error.contains(&group.join("cgroup.procs").display().to_string()),
+        "the cgroup is named: {error}"
+    );
+    assert!(
+        kernel.join().expect("the kernel"),
+        "the jail's cgroup was killed"
+    );
+    assert!(!group.exists(), "and removed");
+    assert!(!jail.exists(), "and so is the jail");
 }
 
 #[test]
