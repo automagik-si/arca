@@ -51,6 +51,16 @@ struct World {
     exit_code: i64,
     jails: BTreeMap<String, Arc<FakeVm>>,
     gate: Option<(String, mpsc::Sender<Command>, mpsc::Receiver<()>)>,
+    panic_end: Option<mpsc::Sender<()>>,
+}
+
+/// A panic's payload that says when it is dropped: once the thread that caught it is done with it.
+struct Unwound(mpsc::Sender<()>);
+
+impl Drop for Unwound {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
 }
 
 struct FakeVm {
@@ -150,6 +160,14 @@ impl FakeHelper {
         let ((reached, on_reached), (go, on_go)) = (mpsc::channel(), mpsc::channel());
         lock(&self.world).gate = Some((word.to_string(), reached, on_go));
         (on_reached, go)
+    }
+
+    /// The next end panics before it takes effect. The returned receiver hears when the panic is dropped: for a
+    /// thread of its own, once that thread has unwound.
+    pub fn panic_on_end(&self) -> mpsc::Receiver<()> {
+        let (unwound, on_unwound) = mpsc::channel();
+        lock(&self.world).panic_end = Some(unwound);
+        on_unwound
     }
 
     /// A new agent answers "not ready" to this many `hello`s first.
@@ -596,6 +614,10 @@ impl FakeHelper {
             Command::End { name, .. } => {
                 {
                     let mut world = lock(&self.world);
+                    if let Some(unwound) = world.panic_end.take() {
+                        drop(world);
+                        std::panic::resume_unwind(Box::new(Unwound(unwound)));
+                    }
                     if world.fail_ends > 0 {
                         world.fail_ends -= 1;
                         return Err(refused("the end failed".to_string()));

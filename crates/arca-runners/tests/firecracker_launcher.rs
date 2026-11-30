@@ -1189,3 +1189,32 @@ fn a_destroy_of_a_snapshot_jail_under_way_leaves_it_alone() {
     assert!(launcher.wait_classes(Duration::from_secs(10)));
     end_all(&helper, &launcher, &["acme-0-000000f0"]);
 }
+
+#[test]
+fn a_snapshot_try_that_unwinds_leaves_its_jail_to_the_sweep_and_its_slot_held() {
+    let helper = FakeHelper::new(&scratch());
+    drop(launcher(&helper));
+    // Class (2, 8192)'s try boots and keeps its snapshot; its end panics, and the maker's thread unwinds.
+    let unwound = helper.panic_on_end();
+    let launcher = launcher_making(&helper, &[(2, 8192)]);
+    unwound
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the maker unwound");
+    let jails = helper.jails();
+    assert_eq!(
+        launcher.existing().expect("existing"),
+        jails,
+        "the sweep sees the jail"
+    );
+    let jail = &jails[0];
+    assert!(launcher.agent_socket(jail).is_some(), "a placeholder holds its slot");
+    assert_eq!(create_apart(&helper, &launcher, "acme-0-000000f0"), 1);
+    launcher.destroy(jail).expect("the sweep's destroy ends it");
+    assert!(!helper.jails().contains(jail), "{jail} is ended");
+    assert_eq!(
+        create_apart(&helper, &launcher, "acme-0-000000f1"),
+        0,
+        "its slot is free again"
+    );
+    end_all(&helper, &launcher, &["acme-0-000000f0", "acme-0-000000f1"]);
+}
