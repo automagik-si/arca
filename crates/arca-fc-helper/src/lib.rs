@@ -1301,7 +1301,7 @@ fn end_locked(
 /// Deletes the tap of the jail whose slot mark is `mark` with the tool `ip` ([`IP`]). No mark: the start never reached its tap (`jail-boot` and
 /// `jail-restore` write it before they make the tap). A mark that cannot be read or holds no slot is an error naming
 /// it, and so is a tap still in the host's device list `net` ([`NET_DEVICES`]) after a failed delete: the jail and its
-/// mark stay for the next end. A tap the list does not hold is already gone.
+/// mark stay for the next end. A tap a list that is there does not hold is already gone.
 fn end_tap(mark: &Path, net: &Path, ip: &str, pool: &str) -> Result<(), String> {
     let text = match fs::read_to_string(mark) {
         Ok(text) => text,
@@ -1319,7 +1319,17 @@ fn end_tap(mark: &Path, net: &Path, ip: &str, pool: &str) -> Result<(), String> 
     // Whether the tap is there is the kernel's answer, never the tool's message.
     let device = net.join(&tap);
     match fs::symlink_metadata(&device) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        // Absent from a list that is there: a missing or partial sysfs is no answer.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(net) {
+                Ok(list) if list.is_dir() => Ok(()),
+                Ok(_) => Err(format!(
+                    "the tap {tap}: {why}; {}: not a folder",
+                    net.display()
+                )),
+                Err(error) => Err(format!("the tap {tap}: {why}; {}: {error}", net.display())),
+            }
+        }
         Err(error) => Err(format!(
             "the tap {tap}: {why}; {}: {error}",
             device.display()
