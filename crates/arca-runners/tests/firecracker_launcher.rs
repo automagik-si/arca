@@ -1387,3 +1387,67 @@ fn a_late_listing_of_a_snapshot_name_never_ends_its_fresh_jail() {
     });
     end_all(helper, &launcher, &[]);
 }
+
+#[test]
+fn a_held_snapshot_jail_whose_ends_keep_failing_is_listed_by_every_sweep() {
+    let bench = Bench::new();
+    let helper = &bench.helper;
+    let (launcher, a, b, go_b) = a_held_b_paused(&bench);
+    let ends_of_a = || {
+        helper
+            .commands()
+            .iter()
+            .filter(|command| matches!(command, Command::End { name, .. } if *name == a))
+            .count()
+    };
+    let go_b = std::thread::scope(|scope| {
+        let (launcher, mut go_b) = (&launcher, go_b);
+        for sweep in 1..=12 {
+            // The sweep's list answers while class a's name is free, and the answer is paused.
+            let (list, go_list) = helper.gate("list");
+            let listing = scope.spawn(move || launcher.existing());
+            reached(&list);
+            // Class b's try ends its jail. Then the maker's next round: class a's try fails to end its old jail and
+            // boots nothing, and class b's boot fails and is paused.
+            let (end, go_end) = helper.gate("end");
+            drop(go_b);
+            let Command::End { name, .. } = reached(&end) else {
+                panic!("class b's end")
+            };
+            assert_eq!(name, b, "class b's end");
+            let ends = ends_of_a();
+            helper.fail_ends(1);
+            helper.fail_boots(1);
+            let (boot, go) = helper.gate("jail-boot");
+            go_b = go;
+            drop(go_end);
+            let Command::JailBoot { name, .. } = reached(&boot) else {
+                panic!("class b's boot")
+            };
+            assert_eq!(name, b, "class a's try booted nothing");
+            assert_eq!(
+                ends_of_a(),
+                ends + 1,
+                "class a's try failed to end its jail"
+            );
+            // The answer is let go once class a's name is free again.
+            drop(go_list);
+            let names = listing.join().expect("the sweep").expect("existing");
+            assert!(names.contains(&a), "sweep {sweep} names {a}: {names:?}");
+        }
+        go_b
+    });
+    let boots = helper
+        .commands()
+        .iter()
+        .filter(|command| matches!(command, Command::JailBoot { name, .. } if *name == a))
+        .count();
+    assert_eq!(boots, 1, "class a's jail is the one its first try booted");
+    assert!(helper.jails().contains(&a), "class a's jail is left");
+    launcher.destroy(&a).expect("the sweep's destroy");
+    assert!(!helper.jails().contains(&a), "{a} is ended");
+    assert!(launcher.agent_socket(&a).is_none(), "no placeholder");
+    drop(go_b);
+    assert!(launcher.wait_classes(Duration::from_secs(10)));
+    end_all(helper, &launcher, &[]);
+}
