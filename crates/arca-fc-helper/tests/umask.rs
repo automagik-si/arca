@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use arca_fc_helper::{Settings, new_jail};
+use arca_fc_helper::{PARENT_CGROUP, Settings, new_jail, start_jail};
 
 const KEY: &str = "0123456789abcdef";
 
@@ -93,6 +93,43 @@ fn the_helpers_folders_have_their_own_modes_under_a_umask_of_077() {
     assert_eq!(
         mode(&dir.join("store/acme").join(KEY).join("snap.mem")),
         0o444
+    );
+
+    // A start runs the jailer under the jail's mask, and the helper's own mask is its own again after it.
+    let cgroups = dir.join("cgroup");
+    let group = cgroups.join(PARENT_CGROUP).join("acme-0-3");
+    fs::create_dir_all(&group).expect("cgroup");
+    fs::write(group.join("cgroup.procs"), "").expect("procs");
+    let jailer = dir.join("bin/jailer");
+    let script = format!(
+        "#!/bin/sh\numask > {dir}/jailer-umask\necho $$ >> {procs}\n",
+        dir = dir.display(),
+        procs = group.join("cgroup.procs").display()
+    );
+    let status = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "rm -f \"$2\" && printf %s \"$1\" > \"$2\" && chmod 0755 \"$2\"",
+        ])
+        .args(["sh", &script])
+        .arg(&jailer)
+        .status()
+        .expect("sh runs");
+    assert!(status.success(), "the stub jailer is written");
+    new_jail(&settings, "acme", "acme-0-3").expect("jail");
+    start_jail(&settings, &cgroups, "acme-0-3", 200_003).expect("started");
+    assert_eq!(
+        fs::read_to_string(dir.join("jailer-umask"))
+            .expect("the jailer's umask")
+            .trim(),
+        "0007",
+        "the jailer's"
+    );
+    let now = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    assert_eq!(
+        now.as_raw_mode(),
+        0o077,
+        "the process's own, after the start"
     );
 
     let _ = fs::remove_dir_all(&dir);
