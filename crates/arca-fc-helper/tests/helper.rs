@@ -1189,3 +1189,30 @@ fn a_copy_is_readable_by_the_jails_user_whether_reflinked_or_copied_in_full() {
     );
     assert_eq!(fs::read_to_string(&copy).expect("copy"), "kernel");
 }
+
+#[test]
+fn end_refuses_a_cgroup_path_that_is_not_a_folder() {
+    let lab = Lab::new();
+    let cgroups = lab.cgroups(&[]);
+    // Another cgroup, which a link at the jail's cgroup would lead the kill to.
+    let victim = FakeGroup::new(&cgroups, "victim", Vec::new(), true);
+    let link = cgroups.join(PARENT_CGROUP).join("acme-1-5");
+    std::os::unix::fs::symlink(&victim.path, &link).expect("link");
+    let file = cgroups.join(PARENT_CGROUP).join("acme-1-6");
+    fs::write(&file, "").expect("file");
+    for (name, group) in [("acme-1-5", &link), ("acme-1-6", &file)] {
+        let jail = lab.jail(name, "acme", &["rootfs.ext4"]);
+        let error = end_jail(&lab.settings(), &cgroups, &lab.net(), "acme", name)
+            .expect_err("never success");
+        assert!(
+            error.contains(&group.display().to_string()),
+            "the path is named: {error}"
+        );
+        assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
+    }
+    assert_eq!(
+        fs::read_to_string(victim.path.join("cgroup.kill")).expect("kill"),
+        "",
+        "nothing written through the link"
+    );
+}
