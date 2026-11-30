@@ -1558,10 +1558,22 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             let store = fs::metadata(&settings.store)
                 .map_err(|error| format!("{}: {error}", settings.store.display()))?;
             let _ = fs::remove_dir_all(&part);
-            // The pool folder gets its mode only when the helper makes it: an existing one keeps its mode and owner.
-            if !settings.store.join(pool).is_dir() {
-                folder(&settings.store.join(pool), FOLDER_MODE)?;
+            // The pool folder gets its mode only from the mkdir that made it: an existing one keeps its mode and owner.
+            use std::os::unix::fs::DirBuilderExt as _;
+            let pool_folder = settings.store.join(pool);
+            match fs::DirBuilder::new().mode(FOLDER_MODE).create(&pool_folder) {
+                Ok(()) => {
+                    fs::set_permissions(&pool_folder, fs::Permissions::from_mode(FOLDER_MODE))
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists
+                        && pool_folder.is_dir() =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(error),
             }
+            .map_err(|error| format!("{}: {error}", pool_folder.display()))?;
             folder(&part, FOLDER_MODE)?;
             let kept = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY]
                 .iter()
