@@ -1125,8 +1125,10 @@ fn a_sweep_ending_an_older_snapshot_jail_never_reaches_the_next_try() {
         // The pool's sweep lists class a's jail and ends it; its destroy is paused before its bookkeeping.
         assert!(launcher.existing().expect("existing").contains(&a));
         let (end, go_end) = helper.gate("end");
-        let (launcher, gone) = (&launcher, a.clone());
-        let destroy = scope.spawn(move || launcher.destroy(&gone));
+        let destroy = scope.spawn({
+            let (launcher, gone) = (&launcher, a.clone());
+            move || launcher.destroy(&gone)
+        });
         reached(&end);
         assert!(!helper.jails().contains(&a), "class a's old jail is gone");
         // The maker's next round: class a's try comes first, then class b's, paused again.
