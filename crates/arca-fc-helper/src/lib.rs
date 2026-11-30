@@ -1143,7 +1143,7 @@ pub fn new_jail_then(
     };
     new_folder(&jail)?;
     between();
-    // From here on a failure removes the folder this start made, under the lock it holds then: the jailer folder's,
+    // From here on a failure removes the folder this start made, under the lock it holds then: [`START_LOCK`]'s,
     // then the jail's own. No Firecracker, cgroup or tap of it is there yet.
     let lock = match lock_jail(&jail) {
         Ok(Some(lock)) => lock,
