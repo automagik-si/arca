@@ -932,6 +932,50 @@ fn a_kept_snapshot_is_used_although_its_boot_jail_did_not_end() {
     launcher.create(&spec("acme-0-00000801")).expect("create");
 }
 
+/// The class's snapshot jail, and the jails the next two jobs restore into, with their slots.
+fn held_slots_after(helper: &FakeHelper) -> (String, Option<std::path::PathBuf>, Vec<(String, u32)>) {
+    let launcher = launcher(helper);
+    let jail = helper
+        .commands()
+        .into_iter()
+        .find_map(|command| match command {
+            Command::JailBoot { name, .. } => Some(name),
+            _ => None,
+        })
+        .expect("a class boot");
+    let held = launcher.agent_socket(&jail);
+    launcher.create(&spec("acme-0-000000f0")).expect("create");
+    launcher.create(&spec("acme-0-000000f1")).expect("create");
+    let restores = helper
+        .commands()
+        .into_iter()
+        .filter_map(|command| match command {
+            Command::JailRestore { name, slot, .. } => Some((name, slot)),
+            _ => None,
+        })
+        .collect();
+    (jail, held, restores)
+}
+
+#[test]
+fn a_held_snapshot_jail_ended_by_a_retry_frees_its_slot() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    // The first try fails and so does its end: its slot is held. The retry's end ends the jail of that name.
+    helper.fail_boots(1);
+    helper.fail_ends(1);
+    let (jail, held, restores) = held_slots_after(&helper);
+    assert_eq!(held, None, "no placeholder of {jail} is left");
+    assert_eq!(
+        restores,
+        vec![
+            ("acme-0-000000f0".to_string(), 0),
+            ("acme-0-000000f1".to_string(), 1)
+        ],
+        "every slot is free again"
+    );
+}
+
 #[test]
 fn a_restore_that_fails_says_what_firecracker_logged() {
     let dir = scratch();
