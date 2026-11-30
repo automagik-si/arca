@@ -293,6 +293,12 @@ impl Shared {
         eprintln!("arca: runners: pool {}: {text}", self.pool);
     }
 
+    /// For a test: how many names the launcher keeps a record of for its claims; none while another holds them.
+    #[cfg(test)]
+    fn claim_records(&self) -> Option<usize> {
+        self.making.try_lock().ok().map(|making| making.len())
+    }
+
     #[cfg(test)]
     fn log_paused(&self, text: &str) {
         let pause = locked(&self.log_pause).take();
@@ -957,6 +963,48 @@ mod tests {
             "its slot is free again"
         );
         launcher.destroy("acme-0-000000f0").expect("destroy");
+        assert_eq!(helper.jails(), Vec::<String>::new(), "no jail is left");
+    }
+
+    #[test]
+    fn a_stuck_list_keeps_nothing_per_job_and_hides_no_live_jail() {
+        let bench = Bench::new();
+        let helper = &bench.helper;
+        let launcher = bench.launcher(&[(2, 4096)]);
+        assert!(launcher.wait_classes(Duration::from_secs(10)));
+        let live = "acme-0-0000a11e";
+        launcher.create(&spec(live, 4096)).expect("create");
+        let kept = launcher.shared.claim_records().expect("the claim records");
+        std::thread::scope(|scope| {
+            // The pool's sweep asks for the list, and the answer is paused.
+            let (list, go_list) = helper.gate("list");
+            let launcher = &launcher;
+            let sweep = scope.spawn(move || launcher.existing());
+            reached(&list);
+            // A destroy of the live job fails, then 32 jobs come and go.
+            helper.fail_ends(1);
+            assert!(launcher.destroy(live).is_err(), "the end failed");
+            for job in 0..32 {
+                let name = format!("acme-0-{job:08x}");
+                launcher.create(&spec(&name, 4096)).expect("create");
+                launcher.destroy(&name).expect("destroy");
+            }
+            assert_eq!(
+                launcher.shared.claim_records(),
+                Some(kept),
+                "nothing is kept per job, and the stuck list holds no record"
+            );
+            assert_eq!(locked(&launcher.shared.jobs).len(), 1, "one job");
+            assert_eq!(locked(&launcher.shared.slots).len(), 1, "one slot");
+            drop(go_list);
+            sweep.join().expect("the sweep").expect("existing");
+        });
+        assert_eq!(
+            launcher.existing().expect("existing"),
+            [live],
+            "a fresh listing names every live jail"
+        );
+        launcher.destroy(live).expect("destroy");
         assert_eq!(helper.jails(), Vec::<String>::new(), "no jail is left");
     }
 }
