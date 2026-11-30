@@ -1457,3 +1457,27 @@ fn a_slot_mark_that_cannot_be_written_is_not_left_empty() {
     .expect("the next end ends the jail");
     assert!(!jail.exists());
 }
+
+#[test]
+fn end_keeps_the_jail_when_the_device_list_itself_is_not_there() {
+    let lab = Lab::new();
+    let cgroups = lab.cgroups(&[]);
+    // The delete fails, and the list that would say the tap is gone is missing, or is no folder: that is no answer.
+    let missing = lab.dir.join("no-net");
+    let file = lab.dir.join("net-file");
+    fs::write(&file, "").expect("a file");
+    for (name, net) in [("acme-2-4", &missing), ("acme-2-5", &file)] {
+        let jail = lab.jail(name, "acme", &["rootfs.ext4"]);
+        fs::write(jail.join("arca-slot"), "4").expect("slot mark");
+        let error = end_jail(&lab.settings(), &cgroups, net, &lab.ip(), "acme", name)
+            .expect_err("never success");
+        assert!(
+            error.contains(&net.display().to_string()),
+            "the device list is named: {error}"
+        );
+        assert!(
+            jail.join("arca-slot").is_file() && jail.join("root/rootfs.ext4").is_file(),
+            "the jail and its mark stay"
+        );
+    }
+}
