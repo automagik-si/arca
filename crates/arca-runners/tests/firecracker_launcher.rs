@@ -5,17 +5,17 @@
 //! state leaking between jobs; the root helper refuses anything outside its command set; the config is checked.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use arca_runners::access::RegistrationAccess;
 use arca_runners::config::{FirecrackerConfig, LauncherKind, PoolConfig};
 use arca_runners::fake::{FakeGitHub, JobSpec};
 use arca_runners::firecracker::fake::FakeHelper;
-use arca_runners::firecracker::helper::{Command, Subnet, tap_name};
+use arca_runners::firecracker::helper::{Command, Helper, Subnet, tap_name};
 use arca_runners::firecracker::{FirecrackerLauncher, MACHINE_ENDED, Waits};
-use arca_runners::launcher::{Launcher, MachineSpec, RunnerStart};
+use arca_runners::launcher::{LaunchError, Launcher, MachineSpec, RunnerStart};
 use arca_runners::record::Recorder;
 use arca_runners::scaleset::{Http, ScaleSetClient};
 use arca_runners::{Pool, Secret, SignInBoard, Timing};
@@ -965,4 +965,139 @@ fn a_machine_that_was_never_made_is_not_dialled() {
     assert!(refused.0.contains("never made"), "{refused}");
     assert!(launcher.ready("acme-0-0000bad6").is_err());
     launcher.destroy("acme-0-0000bad6").expect("destroy");
+}
+
+/// The fake helper a test's launcher is given: it hangs up its sender once the launcher and its snapshot maker are
+/// done with it.
+struct Watched {
+    helper: FakeHelper,
+    _alive: mpsc::Sender<()>,
+}
+
+impl Helper for Watched {
+    fn run(&self, command: &Command) -> Result<String, LaunchError> {
+        self.helper.run(command)
+    }
+}
+
+/// A test's fake helper and its launchers. Dropped, an unwind too, it waits until every launcher it made is dropped
+/// and that launcher's snapshot maker has finished, then ends every jail left: whatever assertion fails, no fake
+/// microVM outlives its test. Made first, it drops after the test's launchers, gates and threads.
+struct Bench {
+    helper: FakeHelper,
+    alive: Option<mpsc::Sender<()>>,
+    gone: mpsc::Receiver<()>,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let dir = scratch();
+        let (alive, gone) = mpsc::channel();
+        Self {
+            helper: FakeHelper::new(&dir),
+            alive: Some(alive),
+            gone,
+        }
+    }
+
+    /// A launcher of `classes`: its snapshot maker makes the missing ones in the background.
+    fn launcher(&self, classes: &[(u32, u64)]) -> FirecrackerLauncher {
+        let alive = self.alive.clone().expect("the bench");
+        FirecrackerLauncher::with_waits(
+            Box::new(Watched {
+                helper: self.helper.clone(),
+                _alive: alive,
+            }),
+            POOL,
+            0,
+            &config(),
+            classes,
+            waits(),
+        )
+        .expect("launcher")
+    }
+
+    /// A launcher whose class (2, 4096) is made, as [`launcher`] makes it.
+    fn made(&self) -> FirecrackerLauncher {
+        let launcher = self.launcher(&[(2, 4096)]);
+        assert!(
+            launcher.wait_classes(Duration::from_secs(10)),
+            "the class's snapshot"
+        );
+        launcher
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        drop(self.alive.take());
+        let finished = self.gone.recv_timeout(Duration::from_secs(10))
+            == Err(mpsc::RecvTimeoutError::Disconnected);
+        self.helper.disarm();
+        for name in self.helper.jails() {
+            let _ = self.helper.run(&Command::End {
+                pool: POOL.to_string(),
+                name,
+            });
+        }
+        if !std::thread::panicking() {
+            assert!(finished, "every snapshot maker finished");
+        }
+    }
+}
+
+/// Creates the job `name` and answers its slot, which no other jail that exists owns.
+fn create_apart(helper: &FakeHelper, launcher: &FirecrackerLauncher, name: &str) -> u32 {
+    launcher.create(&spec(name)).expect("create");
+    let owned = helper.jail_slots();
+    let slot = owned[name];
+    for (other, &taken) in &owned {
+        assert!(
+            other == name || taken != slot,
+            "{name} was given slot {slot}, which {other} owns: {owned:?}"
+        );
+    }
+    slot
+}
+
+/// Destroys the jobs `names`, and no jail is left.
+fn end_all(helper: &FakeHelper, launcher: &FirecrackerLauncher, names: &[&str]) {
+    for name in names {
+        launcher.destroy(name).expect("destroy");
+    }
+    assert_eq!(helper.jails(), Vec::<String>::new(), "no jail is left");
+}
+
+/// Makes class (2, 4096) through the failures armed on the bench's helper, then two jobs, and ends them: the class's
+/// snapshot jail, whether a placeholder of it was left, and the jobs' slots.
+fn two_jobs_after(bench: &Bench) -> (String, bool, Vec<u32>) {
+    let helper = &bench.helper;
+    let launcher = bench.made();
+    let jail = helper
+        .commands()
+        .into_iter()
+        .find_map(|command| match command {
+            Command::JailBoot { name, .. } => Some(name),
+            _ => None,
+        })
+        .expect("a class boot");
+    let held = launcher.agent_socket(&jail).is_some();
+    let jobs = ["acme-0-000000f0", "acme-0-000000f1"];
+    let slots = jobs
+        .iter()
+        .map(|name| create_apart(helper, &launcher, name))
+        .collect();
+    end_all(helper, &launcher, &jobs);
+    (jail, held, slots)
+}
+
+#[test]
+fn a_held_snapshot_jail_ended_by_a_later_try_frees_its_slot() {
+    let bench = Bench::new();
+    // The first try fails and so does its end: its slot is held. A later try ends the jail of that name.
+    bench.helper.fail_boots(1);
+    bench.helper.fail_ends(1);
+    let (jail, held, slots) = two_jobs_after(&bench);
+    assert!(!held, "no placeholder of {jail} is left");
+    assert_eq!(slots, [0, 1], "every slot is free again");
 }
