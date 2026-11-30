@@ -1248,11 +1248,11 @@ fn end_locked(
     Ok(())
 }
 
-/// Deletes the tap of the jail whose slot mark is `mark`. No mark: the start never reached its tap (`jail-boot` and
+/// Deletes the tap of the jail whose slot mark is `mark` with the tool `ip` ([`IP`]). No mark: the start never reached its tap (`jail-boot` and
 /// `jail-restore` write it before they make the tap). A mark that cannot be read or holds no slot is an error naming
 /// it, and so is a tap still in the host's device list `net` ([`NET_DEVICES`]) after a failed delete: the jail and its
 /// mark stay for the next end. A tap the list does not hold is already gone.
-fn end_tap(mark: &Path, net: &Path, _ip: &str, pool: &str) -> Result<(), String> {
+fn end_tap(mark: &Path, net: &Path, ip: &str, pool: &str) -> Result<(), String> {
     let text = match fs::read_to_string(mark) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1263,7 +1263,7 @@ fn end_tap(mark: &Path, net: &Path, _ip: &str, pool: &str) -> Result<(), String>
         .parse()
         .map_err(|_| format!("{}: no slot in {text:?}", mark.display()))?;
     let tap = tap_name(pool, slot);
-    let Err(why) = sh("ip", &["link", "del", &tap]) else {
+    let Err(why) = sh(ip, &["link", "del", &tap]) else {
         return Ok(());
     };
     // Whether the tap is there is the kernel's answer, never the tool's message.
