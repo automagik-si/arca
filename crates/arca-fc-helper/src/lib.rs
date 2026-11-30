@@ -1157,10 +1157,18 @@ fn unmade(made: &Path, why: String) -> String {
 }
 
 /// Writes the jail's slot mark `arca-slot`, which a start writes before it makes the jail's tap and which `end` reads
-/// to delete it.
+/// to delete it. A write that fails removes the mark, so an end reads none (no tap was made) rather than an empty one.
 pub fn mark_slot(jail: &Path, slot: u32) -> Result<(), String> {
     let mark = jail.join("arca-slot");
-    fs::write(&mark, slot.to_string()).map_err(|error| format!("{}: {error}", mark.display()))
+    fs::write(&mark, slot.to_string()).map_err(|error| {
+        let why = format!("{}: {error}", mark.display());
+        match fs::remove_file(&mark) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                format!("{why}; removing it: {error}")
+            }
+            _ => why,
+        }
+    })
 }
 
 /// Moves one file a jail made into the store, owned like the store and read only. A link, or a file with another
