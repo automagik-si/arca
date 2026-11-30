@@ -51,6 +51,16 @@ struct World {
     exit_code: i64,
     jails: BTreeMap<String, Arc<FakeVm>>,
     gate: Option<(String, mpsc::Sender<Command>, mpsc::Receiver<()>)>,
+    panic_end: Option<mpsc::Sender<()>>,
+}
+
+/// A panic's payload that says when it is dropped: once the thread that caught it is done with it.
+struct Unwound(mpsc::Sender<()>);
+
+impl Drop for Unwound {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
 }
 
 struct FakeVm {
@@ -169,13 +179,23 @@ impl FakeHelper {
         (on_reached, go)
     }
 
-    /// Every failure and gate armed and not yet taken is dropped: a reply paused already waits for its own sender.
+    /// The next end panics before it takes effect. The returned receiver hears when the panic is dropped: for a
+    /// thread of its own, once that thread has unwound.
+    pub fn panic_on_end(&self) -> mpsc::Receiver<()> {
+        let (unwound, on_unwound) = mpsc::channel();
+        lock(&self.world).panic_end = Some(unwound);
+        on_unwound
+    }
+
+    /// Every failure, gate and panic armed and not yet taken is dropped: a reply paused already waits for its own
+    /// sender.
     pub fn disarm(&self) {
         let mut world = lock(&self.world);
         world.fail_restores = 0;
         world.fail_boots = 0;
         world.fail_ends = 0;
         world.gate = None;
+        world.panic_end = None;
     }
 
     /// The jails that exist now.
@@ -609,6 +629,10 @@ impl FakeHelper {
             Command::End { name, .. } => {
                 {
                     let mut world = lock(&self.world);
+                    if let Some(unwound) = world.panic_end.take() {
+                        drop(world);
+                        std::panic::resume_unwind(Box::new(Unwound(unwound)));
+                    }
                     if world.fail_ends > 0 {
                         world.fail_ends -= 1;
                         return Err(refused("the end failed".to_string()));
