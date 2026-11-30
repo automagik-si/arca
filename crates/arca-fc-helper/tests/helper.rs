@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arca_fc_helper::{
     FIRECRACKER_LOG, GUEST_MAC, JAILER_ERRORS_MAX, KeyInputs, PARENT_CGROUP, POOL_USERS, POOLS,
-    Settings, Subnet, end_jail, forward_blockers, host_cpu, jail_uid, jailer_command, key_of,
-    list_jails, new_jail, new_jail_then, nft_rules, pool_tag, run_jailer, start_jail, tap_name,
+    Settings, Subnet, clone_file, end_jail, forward_blockers, host_cpu, jail_uid, jailer_command,
+    key_of, list_jails, new_jail, new_jail_then, nft_rules, pool_tag, run_jailer, start_jail,
+    tap_name,
 };
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
@@ -1170,4 +1171,21 @@ fn end_fails_naming_a_slot_mark_it_cannot_read() {
         );
         assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
     }
+}
+
+#[test]
+fn a_copy_is_readable_by_the_jails_user_whether_reflinked_or_copied_in_full() {
+    let lab = Lab::new();
+    // A root-owned kernel image closed to others: the jail's user must still read the copy in its jail.
+    let image = lab.dir.join("images/vmlinux");
+    fs::write(&image, "kernel").expect("image");
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).expect("mode");
+    let copy = lab.dir.join("copy");
+    let reflink = clone_file(&image, &copy).expect("copied");
+    assert_eq!(
+        mode(&copy),
+        0o644,
+        "reflink {reflink}: the copy's mode is the helper's"
+    );
+    assert_eq!(fs::read_to_string(&copy).expect("copy"), "kernel");
 }
