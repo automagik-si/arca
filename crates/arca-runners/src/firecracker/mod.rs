@@ -125,9 +125,22 @@ struct Shared {
     made: Condvar,
     jobs: Mutex<BTreeMap<String, Job>>,
     slots: Mutex<BTreeSet<u32>>,
-    /// The snapshot jails the maker has under way: the pool's sweep must not take them for leftovers.
-    making: Mutex<BTreeSet<String>>,
+    /// The names whose jail and bookkeeping one party is changing: the snapshot maker for a whole try, or a destroy.
+    /// Neither waits for the other: a name claimed already is left alone, and its caller tries again later.
+    claimed: Mutex<BTreeSet<String>>,
     stopping: AtomicBool,
+}
+
+/// A name in [`Shared::claimed`], given back when dropped: an unwind too.
+struct Claim<'a> {
+    claimed: &'a Mutex<BTreeSet<String>>,
+    name: &'a str,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        locked(self.claimed).remove(self.name);
+    }
 }
 
 /// The Firecracker launcher of one pool.
@@ -210,7 +223,7 @@ impl FirecrackerLauncher {
                 made: Condvar::new(),
                 jobs: Mutex::new(BTreeMap::new()),
                 slots: Mutex::new(BTreeSet::new()),
-                making: Mutex::new(BTreeSet::new()),
+                claimed: Mutex::new(BTreeSet::new()),
                 stopping: AtomicBool::new(false),
             }),
             _stop: None,
@@ -386,6 +399,17 @@ impl Shared {
         }
     }
 
+    /// `name`, claimed until the answer is dropped; none when another party has it.
+    fn claim<'a>(&'a self, name: &'a str) -> Option<Claim<'a>> {
+        if !locked(&self.claimed).insert(name.to_string()) {
+            return None;
+        }
+        Some(Claim {
+            claimed: &self.claimed,
+            name,
+        })
+    }
+
     fn take_slot(&self) -> Result<u32, LaunchError> {
         let mut slots = locked(&self.slots);
         let slot = (0..self.subnet.slots())
@@ -434,9 +458,14 @@ impl Shared {
     /// Boots a microVM of the class's size, waits for the agent to say Docker is up, pauses it and keeps its full
     /// snapshot with its root file. The microVM is never resumed after the snapshot.
     fn make_snapshot(&self, cpu: u32, mib: u64, key: &str) -> Result<(), LaunchError> {
-        let slot = self.take_slot()?;
         let name = format!("{}-s-{}", self.pool, &key[..8]);
-        locked(&self.making).insert(name.clone());
+        // Claimed for the whole try, its slot's bookkeeping included.
+        let Some(_claim) = self.claim(&name) else {
+            return Err(LaunchError(format!(
+                "the snapshot jail {name} is being ended"
+            )));
+        };
+        let slot = self.take_slot()?;
         let made = (|| {
             let root = root_of(&self.helper.run(&Command::JailBoot {
                 pool: self.pool.clone(),
@@ -458,9 +487,7 @@ impl Shared {
                 })
                 .map(|_| ())
         })();
-        let ended = self.end(&name);
-        locked(&self.making).remove(&name);
-        match &ended {
+        match self.end(&name) {
             Ok(()) => self.release_slot(slot),
             Err(error) => {
                 self.say(&format!(
@@ -770,7 +797,12 @@ impl Launcher for FirecrackerLauncher {
         }
     }
 
+    /// A name another party has claimed (the snapshot maker's try, another destroy) is left alone: the pool's sweep
+    /// lists it again later.
     fn destroy(&self, name: &str) -> Result<(), LaunchError> {
+        let Some(_claim) = self.shared.claim(name) else {
+            return Ok(());
+        };
         self.shared.end(name)?;
         if let Some(job) = locked(&self.shared.jobs).remove(name) {
             self.shared.release_slot(job.slot);
@@ -778,13 +810,13 @@ impl Launcher for FirecrackerLauncher {
         Ok(())
     }
 
-    /// The pool's jails, less the class boots the snapshot maker has under way: the pool's sweep ends what this
-    /// names, and a class boot is the launcher's own, not a leftover.
+    /// The pool's jails, less the names claimed now: the pool's sweep ends what this names, and a class boot is the
+    /// launcher's own, not a leftover.
     fn existing(&self) -> Result<Vec<String>, LaunchError> {
-        // Held across the list: a class boot starts, or ends, either before it or after this answer.
-        let making = locked(&self.shared.making);
+        // Held across the list: a claim is taken, or given back, either before it or after this answer.
+        let claimed = locked(&self.shared.claimed);
         let mut names = self.shared.list()?;
-        names.retain(|name| !making.contains(name));
+        names.retain(|name| !claimed.contains(name));
         Ok(names)
     }
 }
