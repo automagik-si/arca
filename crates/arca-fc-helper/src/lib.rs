@@ -787,28 +787,34 @@ pub fn jail_uid(settings: &Settings, users: u32, slot: u32) -> u32 {
     settings.uid_base + users * POOL_USERS + slot
 }
 
-/// Copies `from` to `to` copy-on-write when the file system can (a reflink: no block is copied), else in full.
-/// `true` when it was a reflink.
-pub fn clone_file(from: &Path, to: &Path, _mode: u32) -> Result<bool, String> {
+/// Copies `from` to `to` copy-on-write when the file system can (a reflink: no block is copied), else in full, and
+/// gives the copy `mode` once it is complete. `true` when it was a reflink. Until then it is 0600, its owner's alone,
+/// so no one opens it partly filled or with more than its final mode; a copy that fails is removed.
+pub fn clone_file(from: &Path, to: &Path, mode: u32) -> Result<bool, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let source = fs::File::open(from).map_err(|error| format!("{}: {error}", from.display()))?;
     let target = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o644)
+        .mode(0o600)
         .open(to)
         .map_err(|error| format!("{}: {error}", to.display()))?;
-    // Readable by the jail's user whatever the umask (a kernel cloned into a jail); a root disk is closed after.
-    target
-        .set_permissions(fs::Permissions::from_mode(0o644))
-        .map_err(|error| format!("{}: {error}", to.display()))?;
-    if rustix::fs::ioctl_ficlone(&target, &source).is_ok() {
-        return Ok(true);
+    let reflink = rustix::fs::ioctl_ficlone(&target, &source).is_ok();
+    // In full, into the same file, when it was no reflink; then the mode, whatever the umask and never the source's.
+    let filled = if reflink {
+        Ok(0)
+    } else {
+        std::io::copy(&mut &source, &mut &target)
     }
-    // In full, into the same file: it keeps the mode just set, never the source's.
-    std::io::copy(&mut &source, &mut &target)
-        .map_err(|error| format!("{}: {error}", to.display()))?;
-    Ok(false)
+    .and_then(|_| target.set_permissions(fs::Permissions::from_mode(mode)));
+    if let Err(error) = filled {
+        let why = format!("{}: {error}", to.display());
+        return Err(match fs::remove_file(to) {
+            Ok(()) => why,
+            Err(error) => format!("{why}; removing it: {error}"),
+        });
+    }
+    Ok(reflink)
 }
 
 fn link_or_clone(from: &Path, to: &Path) -> Result<(), String> {
@@ -1407,8 +1413,6 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             let reflink = clone_file(&settings.images.join(rootfs), &root.join(ROOT_DISK), 0o600)?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
             chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
-            fs::set_permissions(root.join(ROOT_DISK), fs::Permissions::from_mode(0o600))
-                .map_err(|error| error.to_string())?;
             make_tap(pool, subnet, *slot, uid, settings.gid)?;
             start_jail(
                 settings,
@@ -1441,8 +1445,6 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             let reflink = clone_file(&class.join(ROOT_DISK), &root.join(ROOT_DISK), 0o600)?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
             chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
-            fs::set_permissions(root.join(ROOT_DISK), fs::Permissions::from_mode(0o600))
-                .map_err(|error| error.to_string())?;
             for file in [SNAPSHOT_STATE, SNAPSHOT_MEMORY] {
                 link_or_clone(&class.join(file), &root.join(file))?;
             }
