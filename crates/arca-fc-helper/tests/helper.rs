@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arca_fc_helper::{
     FIRECRACKER_LOG, GUEST_MAC, JAILER_ERRORS_MAX, KeyInputs, PARENT_CGROUP, POOL_USERS, POOLS,
-    Settings, Subnet, clone_file, end_jail, forward_blockers, host_cpu, jail_uid, jailer_command,
-    key_of, list_jails, mark_slot, new_jail, new_jail_then, nft_rules, pool_tag, run_jailer,
-    start_jail, tap_name,
+    START_LOCK, Settings, Subnet, clone_file, end_jail, forward_blockers, host_cpu, jail_uid,
+    jailer_command, key_of, list_jails, mark_slot, new_jail, new_jail_then, nft_rules, pool_tag,
+    run_jailer, start_jail, tap_name,
 };
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
@@ -1480,4 +1480,41 @@ fn end_keeps_the_jail_when_the_device_list_itself_is_not_there() {
             "the jail and its mark stay"
         );
     }
+}
+
+#[test]
+fn a_start_locks_a_file_only_its_owner_opens_never_the_jailers_open_folder() {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let exec = lab.dir.join("jails/firecracker");
+    // Any local user may open the jailer's 0755 folder and hold a lock on it: a start never waits for that.
+    let held = rustix::fs::open(
+        &exec,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("the jailer's folder");
+    rustix::fs::flock(&held, FlockOperation::LockExclusive).expect("held");
+    let start = std::thread::spawn(move || new_jail(&settings, "acme", "acme-2-6").map(|_| ()));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !start.is_finished() && !waited_for(&exec) {
+        assert!(std::time::Instant::now() < until, "the start ran or waited");
+        std::thread::yield_now();
+    }
+    let waited = waited_for(&exec);
+    drop(held);
+    start.join().expect("the start").expect("started");
+    assert!(!waited, "the start did not wait for the jailer's folder");
+    let lock = lab.dir.join("jails").join(START_LOCK);
+    assert_eq!(
+        mode(&lock),
+        0o600,
+        "the start's lock file is its owner's alone"
+    );
+    assert_eq!(
+        fs::metadata(&lock).expect("the lock file").uid(),
+        rustix::process::geteuid().as_raw(),
+        "made by the helper (root on a host)"
+    );
 }

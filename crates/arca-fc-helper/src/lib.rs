@@ -66,6 +66,8 @@ pub const JAIL_UMASK: u32 = 0o007;
 pub const FOLDER_MODE: u32 = 0o755;
 /// A jail's folder and its `root`: root's, with the jails' group.
 pub const JAIL_MODE: u32 = 0o750;
+/// In the jails' folder: the file a start locks while it makes a jail's folder and takes its lock ([`new_jail`]).
+pub const START_LOCK: &str = "arca-fc-start.lock";
 
 /// Sets [`HELPER_UMASK`]: the helper's first step, before it reads or makes anything.
 pub fn set_umask() {
