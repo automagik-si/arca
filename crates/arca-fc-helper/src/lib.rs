@@ -1054,34 +1054,15 @@ fn pids(pids: &[u32]) -> String {
 }
 
 /// Ends the pool's jail `name`: its processes, its tap, its folder. `cgroups` is the host's cgroup v2 hierarchy
-/// ([`CGROUPS`]). It answers success only when no process is left in the jail's cgroup `arca-fc/<name>`; while one is
-/// left the jail and its tap stay, for the next end.
+/// ([`CGROUPS`]). It kills the jail's cgroup `arca-fc/<name>` by its `cgroup.kill` and answers success only once that
+/// cgroup reads `populated 0` and is removed (see [`END_WAIT`]); otherwise the jail and its tap stay, for the next end.
 pub fn end_jail(settings: &Settings, cgroups: &Path, pool: &str, name: &str) -> Result<(), String> {
     let jail = settings.jail(name);
     let marked = fs::read_to_string(jail.join("arca-pool")).ok();
     if jail.exists() && marked.as_deref() != Some(pool) {
         return Err(format!("the jail {name} is not pool {pool}'s"));
     }
-    let group = cgroup(cgroups, name);
-    if group.exists() {
-        let _ = fs::write(group.join("cgroup.kill"), "1");
-        let until = Instant::now() + Duration::from_secs(5);
-        loop {
-            let left = procs(&group);
-            if left.is_empty() {
-                break;
-            }
-            if Instant::now() > until {
-                return Err(format!(
-                    "the jail {name}'s processes did not end, in the cgroup {}: {}",
-                    group.display(),
-                    pids(&left)
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        fs::remove_dir(&group).map_err(|error| format!("{}: {error}", group.display()))?;
-    }
+    end_cgroup(&cgroup(cgroups, name)).map_err(|why| format!("the jail {name}: {why}"))?;
     if let Some(slot) = fs::read_to_string(jail.join("arca-slot"))
         .ok()
         .and_then(|slot| slot.trim().parse().ok())
@@ -1092,6 +1073,74 @@ pub fn end_jail(settings: &Settings, cgroups: &Path, pool: &str, name: &str) -> 
         fs::remove_dir_all(&jail).map_err(|error| format!("{}: {error}", jail.display()))?;
     }
     Ok(())
+}
+
+/// How long `end` waits, after writing `cgroup.kill`, for the jail's cgroup to read `populated 0` and be removed.
+pub const END_WAIT: Duration = Duration::from_secs(5);
+
+/// Kills every process of the cgroup `group` by its `cgroup.kill`, waits until its `cgroup.events` reads
+/// `populated 0`, then removes it. A cgroup that is not there is already ended. It fails closed, naming the path: a
+/// missing `cgroup.kill` (it never creates one), any read or write error, an events file it cannot read, or a cgroup
+/// still populated [`END_WAIT`] after the kill.
+fn end_cgroup(group: &Path) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::FileExt as _;
+    let named = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+    match fs::symlink_metadata(group) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(named(group, error)),
+        Ok(_) => {}
+    }
+    // Opened before the kill, so the wait reads this cgroup's own events even as the kernel tears it down.
+    let events_path = group.join("cgroup.events");
+    let events = fs::File::open(&events_path).map_err(|error| named(&events_path, error))?;
+    let kill = group.join("cgroup.kill");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&kill)
+        .and_then(|mut file| file.write_all(b"1"))
+        .map_err(|error| named(&kill, error))?;
+    let until = Instant::now() + END_WAIT;
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let read = events
+            .read_at(&mut buffer, 0)
+            .map_err(|error| named(&events_path, error))?;
+        let text = String::from_utf8_lossy(&buffer[..read]);
+        match text
+            .lines()
+            .find_map(|line| line.strip_prefix("populated "))
+        {
+            Some("0") => break,
+            Some("1") => {}
+            _ => {
+                return Err(format!(
+                    "{}: no populated 0 or 1 in {text:?}",
+                    events_path.display()
+                ));
+            }
+        }
+        if Instant::now() > until {
+            return Err(format!(
+                "{}: still populated {} s after cgroup.kill",
+                events_path.display(),
+                END_WAIT.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    loop {
+        match fs::remove_dir(group) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.raw_os_error() == Some(rustix::io::Errno::BUSY.raw_os_error())
+                    && Instant::now() <= until =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => return Err(named(group, error)),
+        }
+    }
 }
 
 /// Does one command as root, with the helper's settings. Its answer is what the helper prints.

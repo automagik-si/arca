@@ -489,7 +489,9 @@ Each jail runs in a cgroup of its own, `/sys/fs/cgroup/arca-fc/<name>`, which th
 jailer with `--parent-cgroup arca-fc/<name>`: jailer v1.18, with cgroup v2 and no `--cgroup` property, writes its own
 pid into that folder's `cgroup.procs` when it exists (`Env::new` in its `env.rs`) and Firecracker inherits it. Named
 `arca-fc` alone, every jail's Firecracker sat in `arca-fc` itself, where ending one jail's cgroup reached none of them.
-`end` answers success only when the jail's cgroup is empty and gone. A host that ran a helper from before each jail had
+`end` writes `1` to that cgroup's `cgroup.kill`, waits up to 5 s for its `cgroup.events` to read `populated 0`, removes
+it, and only then deletes the tap and the jail; any error on the way, a missing `cgroup.kill` or the 5 s passing fails
+naming the file, and the jail stays for the next `end`. A host that ran a helper from before each jail had
 a cgroup of its own may still hold a Firecracker directly in `arca-fc`, and the helper does not end it.
 
 A slot is the job machine's `/30` in the pool's subnet: its tap's name and both addresses follow from it. Its jail's
