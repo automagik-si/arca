@@ -287,10 +287,16 @@ impl FirecrackerLauncher {
 }
 
 impl Shared {
+    /// One log line. A failed write is dropped: a panic here would unwind through a caller's bookkeeping.
     fn say(&self, text: &str) {
+        use std::io::Write as _;
         #[cfg(test)]
         self.log_paused(text);
-        eprintln!("arca: runners: pool {}: {text}", self.pool);
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "arca: runners: pool {}: {text}",
+            self.pool
+        );
     }
 
     /// For a test: how many names the launcher keeps a record of for its claims; none while another holds them.
