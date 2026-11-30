@@ -1053,136 +1053,8 @@ fn pids(pids: &[u32]) -> String {
         .join(", ")
 }
 
-/// A process's command line, its words; empty once it has ended (a zombie's is empty).
-fn command_line(pid: u32) -> Vec<String> {
-    fs::read(format!("/proc/{pid}/cmdline"))
-        .unwrap_or_default()
-        .split(|byte| *byte == 0)
-        .filter(|word| !word.is_empty())
-        .map(|word| String::from_utf8_lossy(word).into_owned())
-        .collect()
-}
-
-/// The jail a jailer, or the Firecracker it started, belongs to: the `--id` on its command line.
-fn id_of(words: &[String]) -> Option<&str> {
-    words
-        .windows(2)
-        .find(|pair| pair[0] == "--id")
-        .map(|pair| pair[1].as_str())
-}
-
-/// A process's state and start time (in clock ticks since boot), from `/proc/<pid>/stat`; `None` once it is gone.
-/// Its start time tells it from a process that took its pid since.
-fn stat_of(pid: u32) -> Option<(char, u64)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // After the command's name in parentheses: the state (field 3), ..., the start time (field 22).
-    let fields: Vec<&str> = stat
-        .get(stat.rfind(')')? + 1..)?
-        .split_whitespace()
-        .collect();
-    let state = fields.first()?.chars().next()?;
-    let start = fields.get(19)?.parse().ok()?;
-    Some((state, start))
-}
-
-/// Whether the process found with start time `start` still runs: not gone, not a zombie, not another process.
-fn running(pid: u32, start: u64) -> bool {
-    stat_of(pid).is_some_and(|(state, now)| now == start && !matches!(state, 'Z' | 'X'))
-}
-
-/// A process found in a cgroup: its pid, its start time and its command line.
-struct Found {
-    pid: u32,
-    start: u64,
-    words: Vec<String>,
-}
-
-/// The running processes directly in the parent cgroup `arca-fc` (where the jailer put a jail's Firecracker before
-/// each jail had a cgroup of its own), each with its command line.
-fn in_parent(cgroups: &Path) -> Vec<Found> {
-    procs(&cgroups.join(PARENT_CGROUP))
-        .into_iter()
-        .filter_map(|pid| {
-            let (state, start) = stat_of(pid)?;
-            let words = command_line(pid);
-            (!matches!(state, 'Z' | 'X') && !words.is_empty()).then_some(Found {
-                pid,
-                start,
-                words,
-            })
-        })
-        .collect()
-}
-
-/// Kills `found` and waits until each has ended. Fails naming each one that has not, or could not be signalled. The
-/// signal goes through a pidfd opened before the process's start time is read again, so it reaches the process that
-/// was found, never one that took its pid since.
-fn end_processes(cgroups: &Path, found: Vec<Found>) -> Result<(), String> {
-    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
-    let parent = cgroups.join(PARENT_CGROUP);
-    let mut failed = Vec::new();
-    let mut sent = Vec::new();
-    for process in found {
-        let Some(raw) = i32::try_from(process.pid).ok().and_then(Pid::from_raw) else {
-            continue;
-        };
-        let handle = match pidfd_open(raw, PidfdFlags::empty()) {
-            Ok(handle) => handle,
-            Err(rustix::io::Errno::SRCH) => continue, // ended already
-            Err(error) if running(process.pid, process.start) => {
-                failed.push(format!(
-                    "process {} ({}) could not be reached: {error}",
-                    process.pid,
-                    process.words.join(" ")
-                ));
-                continue;
-            }
-            Err(_) => continue,
-        };
-        if !running(process.pid, process.start) {
-            continue; // ended, or its pid is another process's now
-        }
-        match pidfd_send_signal(&handle, Signal::KILL) {
-            Ok(()) => sent.push(process),
-            Err(rustix::io::Errno::SRCH) => {}
-            Err(error) => failed.push(format!(
-                "process {} ({}) could not be killed: {error}",
-                process.pid,
-                process.words.join(" ")
-            )),
-        }
-    }
-    let until = Instant::now() + Duration::from_secs(5);
-    while sent
-        .iter()
-        .any(|process| running(process.pid, process.start))
-        && Instant::now() < until
-    {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    for process in &sent {
-        if running(process.pid, process.start) {
-            failed.push(format!(
-                "process {} ({}) did not end",
-                process.pid,
-                process.words.join(" ")
-            ));
-        }
-    }
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "in the cgroup {}: {}",
-            parent.display(),
-            failed.join("; ")
-        ))
-    }
-}
-
 /// Ends the pool's jail `name`: its processes, its tap, its folder. `cgroups` is the host's cgroup v2 hierarchy
-/// ([`CGROUPS`]). It answers success only when no process of the jail is left: none in its cgroup `arca-fc/<name>`
-/// and none directly in `arca-fc` carrying its `--id` (a jail a helper of an earlier release started). While one is
+/// ([`CGROUPS`]). It answers success only when no process is left in the jail's cgroup `arca-fc/<name>`; while one is
 /// left the jail and its tap stay, for the next end.
 pub fn end_jail(settings: &Settings, cgroups: &Path, pool: &str, name: &str) -> Result<(), String> {
     let jail = settings.jail(name);
@@ -1210,11 +1082,6 @@ pub fn end_jail(settings: &Settings, cgroups: &Path, pool: &str, name: &str) -> 
         }
         fs::remove_dir(&group).map_err(|error| format!("{}: {error}", group.display()))?;
     }
-    let found = in_parent(cgroups)
-        .into_iter()
-        .filter(|process| id_of(&process.words) == Some(name))
-        .collect();
-    end_processes(cgroups, found).map_err(|why| format!("the jail {name}'s processes: {why}"))?;
     if let Some(slot) = fs::read_to_string(jail.join("arca-slot"))
         .ok()
         .and_then(|slot| slot.trim().parse().ok())
@@ -1359,42 +1226,26 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
         Command::End { pool, name } => {
             end_jail(settings, Path::new(CGROUPS), pool, name).map(|()| String::new())
         }
-        Command::List { pool } => list_jails(settings, Path::new(CGROUPS), pool),
+        Command::List { pool } => list_jails(settings, pool),
     }
 }
 
-/// The pool's jails, as the helper answers `list`: the launcher ends each at its start and its sweep ends those it does
-/// not know. Besides the folders marked with the pool, it names each process directly in the parent cgroup `arca-fc`
-/// whose `--id` is a machine of the pool and no jail folder's: a Firecracker whose jail a helper of an earlier release
-/// deleted while it ran, which `end` of that name reaches. Those processes are read before the folders: a jail's folder
-/// is made before its jailer starts and deleted only after its processes ended. `cgroups` is the host's cgroup v2
-/// hierarchy ([`CGROUPS`]).
-pub fn list_jails(settings: &Settings, cgroups: &Path, pool: &str) -> Result<String, String> {
-    let found = in_parent(cgroups);
-    let folders: Vec<(String, Option<String>)> =
+/// The pool's jails, as the helper answers `list`: the folders marked with the pool's name. The launcher ends each at
+/// its start, and its sweep ends those it does not know.
+pub fn list_jails(settings: &Settings, pool: &str) -> Result<String, String> {
+    let names: std::collections::BTreeSet<String> =
         fs::read_dir(settings.jails.join(settings.exec_name()))
             .into_iter()
             .flatten()
             .flatten()
-            .map(|entry| {
-                (
-                    entry.file_name().to_string_lossy().into_owned(),
-                    fs::read_to_string(entry.path().join("arca-pool")).ok(),
-                )
+            .filter(|entry| {
+                fs::read_to_string(entry.path().join("arca-pool"))
+                    .ok()
+                    .as_deref()
+                    == Some(pool)
             })
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
-    let mut names: std::collections::BTreeSet<String> = folders
-        .iter()
-        .filter(|(_, mark)| mark.as_deref() == Some(pool))
-        .map(|(name, _)| name.clone())
-        .collect();
-    names.extend(
-        found
-            .iter()
-            .filter_map(|process| id_of(&process.words))
-            .filter(|id| name_ok(pool, id).is_ok() && folders.iter().all(|(name, _)| name != id))
-            .map(str::to_string),
-    );
     Ok(json!(names).to_string())
 }
 

@@ -482,17 +482,15 @@ anything else is refused before any action:
 | `jail-restore <pool> <name> <key> <subnet> <slot> <index>` | a jail with a copy-on-write copy of the class's frozen root, the snapshot's files linked and the slot's tap, Firecracker started in it |
 | `keep <pool> <name> <key>` | moves a snapshot jail's root file and snapshot files into the store as the class's snapshot |
 | `prune <pool> <key>...` | deletes the pool's snapshots whose key is not listed |
-| `end <pool> <name>` | kills the jail's cgroup and any process left in `arca-fc` itself with the jail's `--id`, then deletes its tap, its jail and the job's disk; fails naming each process left |
-| `list <pool>` | the pool's jails, and the `--id` of each process of the pool left in `arca-fc` itself whose jail folder is gone |
+| `end <pool> <name>` | kills the jail's cgroup, then deletes its tap, its jail and the job's disk; fails naming what is left |
+| `list <pool>` | the pool's jails |
 
 Each jail runs in a cgroup of its own, `/sys/fs/cgroup/arca-fc/<name>`, which the helper makes before it starts the
 jailer with `--parent-cgroup arca-fc/<name>`: jailer v1.18, with cgroup v2 and no `--cgroup` property, writes its own
 pid into that folder's `cgroup.procs` when it exists (`Env::new` in its `env.rs`) and Firecracker inherits it. Named
 `arca-fc` alone, every jail's Firecracker sat in `arca-fc` itself, where ending one jail's cgroup reached none of them.
-`end` answers success only when the jail's cgroup is empty and gone and no process directly in `arca-fc` carries the
-jail's `--id`; a signal goes through a pidfd, so it reaches the process that was checked. `list` also names each
-process of the pool directly in `arca-fc` whose jail folder is gone (a Firecracker whose jail a helper of an earlier
-release deleted while it ran), so the launcher's start, which ends every name `list` answers, ends it too.
+`end` answers success only when the jail's cgroup is empty and gone. A host that ran a helper from before each jail had
+a cgroup of its own may still hold a Firecracker directly in `arca-fc`, and the helper does not end it.
 
 A slot is the job machine's `/30` in the pool's subnet: its tap's name and both addresses follow from it. Its jail's
 user is `uidBase + index × 16384 + slot`, where `index` is the pool's place among the node's Firecracker pools (in the

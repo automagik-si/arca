@@ -719,9 +719,10 @@ fn list_names_the_pools_jail_folders_only_whatever_the_parent_cgroup_holds() {
     lab.jail("acme-0-1", "acme", &[]);
     // A process directly in `arca-fc` with a machine's `--id` and no folder: only a helper from before each jail had a
     // cgroup of its own left one there, and the helper does not look for it (docs/RUNNERS.md).
-    let stray = Daemon::new("acme-0-5");
-    let cgroups = lab.cgroups(&[stray.pid()]);
-    let answer = list_jails(&lab.settings(), &cgroups, "acme").expect("list");
+    let mut stray = Daemon::new("acme-0-5");
+    lab.cgroups(&[stray.pid()]);
+    let answer = list_jails(&lab.settings(), "acme").expect("list");
+    assert!(stray.running(), "list ends nothing");
     assert_eq!(
         answer, r#"["acme-0-1"]"#,
         "the folders marked with the pool, nothing else"
