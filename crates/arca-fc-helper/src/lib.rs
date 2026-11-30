@@ -26,6 +26,8 @@ pub const SETTINGS_PATH: &str = "/etc/arca/firecracker.json";
 pub const CGROUPS: &str = "/sys/fs/cgroup";
 /// Where the host's kernel lists its network devices, a tap among them.
 pub const NET_DEVICES: &str = "/sys/class/net";
+/// The tool `end` deletes a jail's tap with; a test supplies a stub of its own, as it supplies the device list.
+pub const IP: &str = "ip";
 /// The cgroup every jail is placed under.
 pub const PARENT_CGROUP: &str = "arca-fc";
 /// The most job machines one pool's subnet may hold: four hex digits in a tap's name.
@@ -911,6 +913,7 @@ pub fn start_jail(
     settings: &Settings,
     cgroups: &Path,
     net: &Path,
+    ip: &str,
     name: &str,
     uid: u32,
 ) -> Result<(), String> {
@@ -946,7 +949,7 @@ pub fn start_jail(
     };
     let ended = fs::read_to_string(settings.jail(name).join("arca-pool"))
         .map_err(|error| format!("the jail's mark: {error}"))
-        .and_then(|pool| end_locked(settings, cgroups, net, &pool, name));
+        .and_then(|pool| end_locked(settings, cgroups, net, ip, &pool, name));
     Err(match ended {
         Ok(()) => format!("{why}; the jail is ended"),
         Err(error) => format!("{why}; ending it: {error}"),
@@ -1213,6 +1216,7 @@ pub fn end_jail(
     settings: &Settings,
     cgroups: &Path,
     net: &Path,
+    ip: &str,
     pool: &str,
     name: &str,
 ) -> Result<(), String> {
@@ -1223,7 +1227,7 @@ pub fn end_jail(
     if fs::read_to_string(jail.join("arca-pool")).ok().as_deref() != Some(pool) {
         return Err(format!("the jail {name} is not pool {pool}'s"));
     }
-    end_locked(settings, cgroups, net, pool, name)
+    end_locked(settings, cgroups, net, ip, pool, name)
 }
 
 /// [`end_jail`]'s work, for a caller that holds the jail's lock already and has checked its pool.
@@ -1231,12 +1235,13 @@ fn end_locked(
     settings: &Settings,
     cgroups: &Path,
     net: &Path,
+    ip: &str,
     pool: &str,
     name: &str,
 ) -> Result<(), String> {
     let jail = settings.jail(name);
     end_cgroup(&cgroup(cgroups, name)).map_err(|why| format!("the jail {name}: {why}"))?;
-    end_tap(&jail.join("arca-slot"), net, pool)?;
+    end_tap(&jail.join("arca-slot"), net, ip, pool)?;
     if jail.exists() {
         fs::remove_dir_all(&jail).map_err(|error| format!("{}: {error}", jail.display()))?;
     }
@@ -1247,7 +1252,7 @@ fn end_locked(
 /// `jail-restore` write it before they make the tap). A mark that cannot be read or holds no slot is an error naming
 /// it, and so is a tap still in the host's device list `net` ([`NET_DEVICES`]) after a failed delete: the jail and its
 /// mark stay for the next end. A tap the list does not hold is already gone.
-fn end_tap(mark: &Path, net: &Path, pool: &str) -> Result<(), String> {
+fn end_tap(mark: &Path, net: &Path, _ip: &str, pool: &str) -> Result<(), String> {
     let text = match fs::read_to_string(mark) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1402,6 +1407,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 settings,
                 Path::new(CGROUPS),
                 Path::new(NET_DEVICES),
+                IP,
                 name,
                 uid,
             )?;
@@ -1437,6 +1443,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 settings,
                 Path::new(CGROUPS),
                 Path::new(NET_DEVICES),
+                IP,
                 name,
                 uid,
             )?;
@@ -1492,6 +1499,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             settings,
             Path::new(CGROUPS),
             Path::new(NET_DEVICES),
+            IP,
             pool,
             name,
         )

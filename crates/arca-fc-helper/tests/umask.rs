@@ -117,7 +117,17 @@ fn the_helpers_folders_have_their_own_modes_under_a_umask_of_077() {
         .expect("sh runs");
     assert!(status.success(), "the stub jailer is written");
     new_jail(&settings, "acme", "acme-0-3").expect("jail");
-    start_jail(&settings, &cgroups, &dir.join("net"), "acme-0-3", 200_003).expect("started");
+    // No `ip` is there: a start that succeeds deletes no tap, and a test never runs the host's.
+    let ip = dir.join("bin/ip").display().to_string();
+    start_jail(
+        &settings,
+        &cgroups,
+        &dir.join("net"),
+        &ip,
+        "acme-0-3",
+        200_003,
+    )
+    .expect("started");
     assert_eq!(
         fs::read_to_string(dir.join("jailer-umask"))
             .expect("the jailer's umask")
