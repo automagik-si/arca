@@ -1328,10 +1328,9 @@ fn end_tap(mark: &Path, net: &Path, ip: &str, pool: &str) -> Result<(), String> 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("{}: {error}", mark.display())),
     };
-    let slot: u32 = text
-        .trim()
-        .parse()
-        .map_err(|_| format!("{}: no slot in {text:?}", mark.display()))?;
+    // Read as a start's slot argument is: digits only.
+    let slot: u32 =
+        number(&text, "slot").map_err(|error| format!("{}: {error}", mark.display()))?;
     // A start's slot is inside its subnet, and the largest a pool may have, a `/16`, holds [`POOL_USERS`].
     if slot >= POOL_USERS {
         return Err(format!(
