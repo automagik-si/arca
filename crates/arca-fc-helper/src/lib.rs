@@ -1314,10 +1314,13 @@ fn end_locked(
     let jail = settings.jail(name);
     end_cgroup(cgroups, &cgroup(cgroups, name)).map_err(|why| format!("the jail {name}: {why}"))?;
     end_tap(&jail.join("arca-slot"), net, ip, pool)?;
-    if jail.exists() {
-        fs::remove_dir_all(&jail).map_err(|error| format!("{}: {error}", jail.display()))?;
+    // Only "not found" is a folder removed already: a folder that cannot be examined is no answer.
+    match fs::remove_dir_all(&jail) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{}: {error}", jail.display()))
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Deletes the tap of the jail whose slot mark is `mark` with the tool `ip` ([`IP`]). No mark: the start never reached its tap (`jail-boot` and
