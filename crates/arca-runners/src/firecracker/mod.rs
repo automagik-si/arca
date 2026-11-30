@@ -466,9 +466,21 @@ impl Shared {
     }
 
     /// A placeholder for a jail that could not be ended: its slot stays taken until a destroy of its name ends it
-    /// (the pool's own, or its sweep's).
+    /// (the pool's own, or its sweep's). A name held already keeps its older entry, and `slot` stays taken too: a slot
+    /// lost until a restart is better than one used twice.
     fn hold(&self, name: &str, slot: u32) {
-        locked(&self.jobs).insert(
+        if !self.record_hold(name, slot) {
+            self.say_held_already(name, slot);
+        }
+    }
+
+    /// [`Self::hold`]'s bookkeeping, with nothing logged: false when `name` is held already.
+    fn record_hold(&self, name: &str, slot: u32) -> bool {
+        let mut jobs = locked(&self.jobs);
+        if jobs.contains_key(name) {
+            return false;
+        }
+        jobs.insert(
             name.to_string(),
             Job {
                 slot,
@@ -477,6 +489,13 @@ impl Shared {
                 made: false,
             },
         );
+        true
+    }
+
+    fn say_held_already(&self, name: &str, slot: u32) {
+        self.say(&format!(
+            "{name} is held already: slot {slot} stays taken until a restart"
+        ));
     }
 
     fn end(&self, name: &str) -> Result<(), LaunchError> {
