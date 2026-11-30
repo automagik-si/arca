@@ -245,12 +245,24 @@ fn end_refuses_a_jail_of_another_pool_and_ends_its_own() {
 #[test]
 fn keep_moves_a_snapshot_into_the_store_read_only_and_owned_like_it() {
     let lab = Lab::user();
-    // A missing pool folder is made with the helper's folder mode; one that exists keeps the mode it has.
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(lab.store().join("beta"))
-        .expect("closed pool");
-    for (pool, pool_mode) in [("acme", 0o755), ("beta", 0o700)] {
+    // A missing pool folder is made with the helper's folder mode; one that exists keeps the mode, owner and inode
+    // it has (the helper's mkdir answers "already exists" for it). The existing ones get their mode by chmod, which
+    // no umask masks.
+    let identity = |pool: &str| {
+        let meta = fs::symlink_metadata(lab.store().join(pool)).expect(pool);
+        (meta.mode() & 0o7777, meta.ino(), meta.uid(), meta.gid())
+    };
+    let mut existing = Vec::new();
+    for (pool, pool_mode) in [("beta", 0o700), ("gamma", 0o750)] {
+        fs::create_dir(lab.store().join(pool)).expect("existing pool");
+        fs::set_permissions(
+            lab.store().join(pool),
+            fs::Permissions::from_mode(pool_mode),
+        )
+        .expect("mode");
+        existing.push((pool, identity(pool)));
+    }
+    for (pool, pool_mode) in [("acme", 0o755), ("beta", 0o700), ("gamma", 0o750)] {
         let name = format!("{pool}-s-1");
         let jail = lab.jail(&name, pool, &["rootfs.ext4", "snap.state", "snap.mem"]);
         let output = lab.helper(&["keep", pool, &name, KEY]);
@@ -269,6 +281,43 @@ fn keep_moves_a_snapshot_into_the_store_read_only_and_owned_like_it() {
             assert!(!jail.join("root").join(file).exists());
         }
     }
+    // A pool path that is a file or a dangling link fails the keep, naming it, and is left as it is.
+    fs::write(lab.store().join("file"), "not a pool").expect("file");
+    std::os::unix::fs::symlink(lab.dir.join("nowhere"), lab.store().join("dangling"))
+        .expect("link");
+    existing.push(("file", identity("file")));
+    existing.push(("dangling", identity("dangling")));
+    for pool in ["file", "dangling"] {
+        let name = format!("{pool}-s-1");
+        let jail = lab.jail(&name, pool, &["rootfs.ext4", "snap.state", "snap.mem"]);
+        let output = lab.helper(&["keep", pool, &name, KEY]);
+        assert!(!output.status.success(), "{pool}: {output:?}");
+        let path = lab.store().join(pool).display().to_string();
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&path),
+            "{output:?}"
+        );
+        assert!(
+            jail.join("root/snap.mem").is_file(),
+            "{pool}: the snapshot stays"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(lab.store().join("file")).expect("file"),
+        "not a pool"
+    );
+    for (pool, before) in existing {
+        assert_eq!(
+            identity(pool),
+            before,
+            "{pool}: the same mode, inode and owner"
+        );
+    }
+    assert_eq!(
+        fs::read_link(lab.store().join("dangling")).expect("link"),
+        lab.dir.join("nowhere")
+    );
+    assert!(!lab.dir.join("nowhere").exists());
 }
 
 #[test]
@@ -636,6 +685,142 @@ fn the_jailers_own_errors_are_quoted_and_capped() {
         error.len() <= JAILER_ERRORS_MAX + 256,
         "capped: {} bytes",
         error.len()
+    );
+}
+
+/// The marker of [`a_jailer_whose_error_reader_cannot_start_in_its_own_process`]: its parent's pid.
+const READER_CHILD: &str = "ARCA_FC_HELPER_TEST_READER_CHILD";
+/// What that test prints once its assertions passed.
+const READER_CHILD_RAN: &str = "the reader child ran: the jailer was killed and the start failed";
+/// That test's name.
+const READER_CHILD_TEST: &str = "a_jailer_whose_error_reader_cannot_start_in_its_own_process";
+/// Its whole argument list: that one test alone in its process, on one test thread.
+const READER_CHILD_ARGS: [&str; 5] = [
+    "--ignored",
+    "--exact",
+    READER_CHILD_TEST,
+    "--test-threads=1",
+    "--show-output",
+];
+/// Its thread stack (`RUST_MIN_STACK`), 256 MiB: the limit it sets leaves no room for it.
+const READER_CHILD_STACK: &str = "268435456";
+
+#[test]
+fn a_jailer_whose_error_reader_cannot_start_is_killed_and_the_start_fails() {
+    // The address-space limit is a child's alone: this test binary again, running its ignored child test only,
+    // with a thread stack (`RUST_MIN_STACK`) the limit leaves no room for. This process is never limited.
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args(READER_CHILD_ARGS)
+        .env(READER_CHILD, std::process::id().to_string())
+        .env("RUST_MIN_STACK", READER_CHILD_STACK)
+        .output()
+        .expect("the child runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored")
+            && stdout.contains(READER_CHILD_RAN),
+        "{output:?}"
+    );
+}
+
+/// The child of the test above: it acts only in the process that test starts, where it runs alone.
+#[test]
+#[ignore = "the child of a_jailer_whose_error_reader_cannot_start_is_killed_and_the_start_fails"]
+fn a_jailer_whose_error_reader_cannot_start_in_its_own_process() {
+    use rustix::process::{Resource, Rlimit, WaitOptions, getrlimit, setrlimit, wait};
+    let parent = std::os::unix::process::parent_id().to_string();
+    let refused = if std::env::var(READER_CHILD).ok() != Some(parent) {
+        Some("the marker does not hold this process's parent pid")
+    } else if !std::env::args_os().skip(1).eq(READER_CHILD_ARGS) {
+        Some("this process's arguments are not exactly the child's own")
+    } else if std::env::var("RUST_MIN_STACK").ok().as_deref() != Some(READER_CHILD_STACK) {
+        Some("RUST_MIN_STACK is not the child's stack")
+    } else {
+        None
+    };
+    if let Some(why) = refused {
+        println!("did nothing: {why}");
+        return;
+    }
+    let lab = Lab::new();
+    let jailer = lab.dir.join("bin/jailer");
+    write_stub(&jailer, "#!/bin/sh\nexec sleep 30\n");
+    fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).expect("mode");
+    new_jail(&lab.settings(), "acme", "acme-0-r").expect("jail");
+    let command = jailer_command(&lab.settings(), "acme-0-r", 200_011).expect("command");
+    // Room for the jailer's spawn, none for the reader's stack, and never more than the limit this process has.
+    let status = fs::read_to_string("/proc/self/status").expect("status");
+    let size: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmSize:"))
+        .and_then(|kb| kb.trim().trim_end_matches("kB").trim().parse().ok())
+        .expect("VmSize");
+    let inherited = getrlimit(Resource::As);
+    let current = [
+        Some((size << 10) + (32 << 20)),
+        inherited.current,
+        inherited.maximum,
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    setrlimit(
+        Resource::As,
+        Rlimit {
+            current,
+            maximum: inherited.maximum,
+        },
+    )
+    .expect("limit");
+    let started = run_jailer(command);
+    // The jailer is collected before any assertion: reaped by the helper already, or this process's one child.
+    let first = wait(WaitOptions::empty());
+    let second = matches!(first, Ok(Some(_))).then(|| wait(WaitOptions::empty()));
+    let error = started.expect_err("the reader cannot start");
+    assert!(
+        error.starts_with("the jailer's error reader: "),
+        "{error} (the address-space limit inherited: {inherited:?})"
+    );
+    // The jailer was killed: gone already, or ended by SIGKILL and then no child is left.
+    match first {
+        Err(rustix::io::Errno::CHILD) => {}
+        Ok(Some((_, status))) => {
+            assert_eq!(status.terminating_signal(), Some(9), "{status:?}");
+            assert_eq!(
+                second.and_then(|second| second.err()),
+                Some(rustix::io::Errno::CHILD)
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    println!("{READER_CHILD_RAN}");
+}
+
+#[test]
+fn the_reader_child_does_nothing_in_a_process_started_with_other_arguments() {
+    // The marker and the stack are its parent's, the arguments are not: ignored tests included, the name a filter.
+    let begun = std::time::Instant::now();
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--include-ignored",
+            "--test-threads=1",
+            "--show-output",
+            READER_CHILD_TEST,
+        ])
+        .env(READER_CHILD, std::process::id().to_string())
+        .env("RUST_MIN_STACK", READER_CHILD_STACK)
+        .output()
+        .expect("the child runs");
+    let took = begun.elapsed();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Within the jailer's 10 s start timeout: it waited on no jailer.
+    assert!(
+        output.status.success()
+            && took < std::time::Duration::from_secs(10)
+            && stdout.contains("did nothing: ")
+            && !stdout.contains(READER_CHILD_RAN),
+        "{took:?} {output:?}"
     );
 }
 
@@ -1368,6 +1553,43 @@ fn end_keeps_the_jail_and_its_slot_mark_while_its_tap_is_there() {
     )
     .expect("ended");
     assert!(!jail.exists());
+}
+
+#[test]
+fn end_fails_naming_a_jail_folder_it_cannot_examine() {
+    // As a user: a folder closed to search is closed to it, never to root.
+    let lab = Lab::user();
+    let jail = lab.jail("acme-0-g", "acme", &["rootfs.ext4"]);
+    fs::write(jail.join("arca-slot"), "3").expect("slot mark");
+    let cgroups = lab.cgroups(&[]);
+    // The tap's delete succeeds and leaves the jails' folder closed to search: the jail is there and cannot be examined.
+    let parent = jail.parent().expect("jails").to_path_buf();
+    // The folder's mode comes back on every exit, a panic too, so the lab can be removed.
+    struct Reopen(PathBuf, u32);
+    impl Drop for Reopen {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+    let reopen = Reopen(parent.clone(), mode(&parent));
+    let ip = lab.dir.join("bin/ip-closes");
+    write_stub(&ip, &format!("#!/bin/sh\nchmod 0 {}\n", parent.display()));
+    fs::set_permissions(&ip, fs::Permissions::from_mode(0o755)).expect("mode");
+    let ended = end_jail(
+        &lab.settings(),
+        &cgroups,
+        &lab.net(),
+        &ip.display().to_string(),
+        "acme",
+        "acme-0-g",
+    );
+    drop(reopen);
+    let error = ended.expect_err("never success");
+    assert!(
+        error.contains(&jail.display().to_string()),
+        "the jail is named: {error}"
+    );
+    assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
 }
 
 #[test]
