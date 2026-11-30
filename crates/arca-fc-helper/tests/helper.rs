@@ -246,28 +246,28 @@ fn end_refuses_a_jail_of_another_pool_and_ends_its_own() {
 fn keep_moves_a_snapshot_into_the_store_read_only_and_owned_like_it() {
     let lab = Lab::user();
     // A missing pool folder is made with the helper's folder mode; one that exists keeps the mode, owner and inode
-    // it has (the helper's mkdir answers "already exists" for it).
-    for (pool, pool_mode) in [("beta", 0o700), ("gamma", 0o750)] {
-        fs::DirBuilder::new()
-            .mode(pool_mode)
-            .create(lab.store().join(pool))
-            .expect("existing pool");
-    }
-    let before = |pool: &str| {
-        fs::metadata(lab.store().join(pool))
-            .map(|meta| (meta.ino(), meta.uid(), meta.gid()))
-            .ok()
+    // it has (the helper's mkdir answers "already exists" for it). The existing ones get their mode by chmod, which
+    // no umask masks.
+    let identity = |pool: &str| {
+        let meta = fs::symlink_metadata(lab.store().join(pool)).expect(pool);
+        (meta.mode() & 0o7777, meta.ino(), meta.uid(), meta.gid())
     };
+    let mut existing = Vec::new();
+    for (pool, pool_mode) in [("beta", 0o700), ("gamma", 0o750)] {
+        fs::create_dir(lab.store().join(pool)).expect("existing pool");
+        fs::set_permissions(
+            lab.store().join(pool),
+            fs::Permissions::from_mode(pool_mode),
+        )
+        .expect("mode");
+        existing.push((pool, identity(pool)));
+    }
     for (pool, pool_mode) in [("acme", 0o755), ("beta", 0o700), ("gamma", 0o750)] {
-        let existing = before(pool);
         let name = format!("{pool}-s-1");
         let jail = lab.jail(&name, pool, &["rootfs.ext4", "snap.state", "snap.mem"]);
         let output = lab.helper(&["keep", pool, &name, KEY]);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(mode(&lab.store().join(pool)), pool_mode, "{pool}");
-        if existing.is_some() {
-            assert_eq!(before(pool), existing, "{pool}: the same folder and owner");
-        }
         let class = lab.store().join(pool).join(KEY);
         let owner = fs::metadata(lab.store()).expect("store").uid();
         for file in ["rootfs.ext4", "snap.state", "snap.mem"] {
@@ -283,9 +283,10 @@ fn keep_moves_a_snapshot_into_the_store_read_only_and_owned_like_it() {
     }
     // A pool path that is a file or a dangling link fails the keep, naming it, and is left as it is.
     fs::write(lab.store().join("file"), "not a pool").expect("file");
-    let file_mode = mode(&lab.store().join("file"));
     std::os::unix::fs::symlink(lab.dir.join("nowhere"), lab.store().join("dangling"))
         .expect("link");
+    existing.push(("file", identity("file")));
+    existing.push(("dangling", identity("dangling")));
     for pool in ["file", "dangling"] {
         let name = format!("{pool}-s-1");
         let jail = lab.jail(&name, pool, &["rootfs.ext4", "snap.state", "snap.mem"]);
@@ -305,7 +306,13 @@ fn keep_moves_a_snapshot_into_the_store_read_only_and_owned_like_it() {
         fs::read_to_string(lab.store().join("file")).expect("file"),
         "not a pool"
     );
-    assert_eq!(mode(&lab.store().join("file")), file_mode);
+    for (pool, before) in existing {
+        assert_eq!(
+            identity(pool),
+            before,
+            "{pool}: the same mode, inode and owner"
+        );
+    }
     assert_eq!(
         fs::read_link(lab.store().join("dangling")).expect("link"),
         lab.dir.join("nowhere")
