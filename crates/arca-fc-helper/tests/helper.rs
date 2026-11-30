@@ -692,21 +692,27 @@ fn the_jailers_own_errors_are_quoted_and_capped() {
 const READER_CHILD: &str = "ARCA_FC_HELPER_TEST_READER_CHILD";
 /// What that test prints once its assertions passed.
 const READER_CHILD_RAN: &str = "the reader child ran: the jailer was killed and the start failed";
+/// That test's name.
+const READER_CHILD_TEST: &str = "a_jailer_whose_error_reader_cannot_start_in_its_own_process";
+/// Its whole argument list: that one test alone in its process, on one test thread.
+const READER_CHILD_ARGS: [&str; 5] = [
+    "--ignored",
+    "--exact",
+    READER_CHILD_TEST,
+    "--test-threads=1",
+    "--show-output",
+];
+/// Its thread stack (`RUST_MIN_STACK`), 256 MiB: the limit it sets leaves no room for it.
+const READER_CHILD_STACK: &str = "268435456";
 
 #[test]
 fn a_jailer_whose_error_reader_cannot_start_is_killed_and_the_start_fails() {
     // The address-space limit is a child's alone: this test binary again, running its ignored child test only,
     // with a thread stack (`RUST_MIN_STACK`) the limit leaves no room for. This process is never limited.
     let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-        .args([
-            "--ignored",
-            "--exact",
-            "a_jailer_whose_error_reader_cannot_start_in_its_own_process",
-            "--test-threads=1",
-            "--show-output",
-        ])
+        .args(READER_CHILD_ARGS)
         .env(READER_CHILD, std::process::id().to_string())
-        .env("RUST_MIN_STACK", (256u64 << 20).to_string())
+        .env("RUST_MIN_STACK", READER_CHILD_STACK)
         .output()
         .expect("the child runs");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -780,6 +786,33 @@ fn a_jailer_whose_error_reader_cannot_start_in_its_own_process() {
         other => panic!("{other:?}"),
     }
     println!("{READER_CHILD_RAN}");
+}
+
+#[test]
+fn the_reader_child_does_nothing_in_a_process_started_with_other_arguments() {
+    // The marker and the stack are its parent's, the arguments are not: ignored tests included, the name a filter.
+    let begun = std::time::Instant::now();
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--include-ignored",
+            "--test-threads=1",
+            "--show-output",
+            READER_CHILD_TEST,
+        ])
+        .env(READER_CHILD, std::process::id().to_string())
+        .env("RUST_MIN_STACK", READER_CHILD_STACK)
+        .output()
+        .expect("the child runs");
+    let took = begun.elapsed();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Within the jailer's 10 s start timeout: it waited on no jailer.
+    assert!(
+        output.status.success()
+            && took < std::time::Duration::from_secs(10)
+            && stdout.contains("did nothing: ")
+            && !stdout.contains(READER_CHILD_RAN),
+        "{took:?} {output:?}"
+    );
 }
 
 #[test]
