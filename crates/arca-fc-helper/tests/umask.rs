@@ -78,6 +78,11 @@ fn the_helpers_folders_have_their_own_modes_under_a_umask_of_077() {
     for file in ["rootfs.ext4", "snap.state", "snap.mem"] {
         fs::write(jail.join("root").join(file), file).expect("file");
     }
+    // As root the binary ignores `ARCA_FC_HELPER_SETTINGS` and acts on the host's own settings, jails and store.
+    assert!(
+        !rustix::process::geteuid().is_root(),
+        "the helper's tests run the binary as a user, never as root"
+    );
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_arca-fc-helper"))
         .env("ARCA_FC_HELPER_SETTINGS", &path)
         .args(["keep", "acme", "acme-s-1", KEY])

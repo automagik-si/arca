@@ -76,6 +76,11 @@ impl Lab {
     }
 
     fn helper(&self, args: &[&str]) -> Output {
+        // As root the binary ignores `ARCA_FC_HELPER_SETTINGS` and acts on the host's own settings, jails and store.
+        assert!(
+            !rustix::process::geteuid().is_root(),
+            "the helper's tests run the binary as a user, never as root"
+        );
         std::process::Command::new(env!("CARGO_BIN_EXE_arca-fc-helper"))
             .env("ARCA_FC_HELPER_SETTINGS", &self.settings)
             .args(args)
