@@ -128,6 +128,10 @@ struct Shared {
     /// The snapshot jails the maker has under way: the pool's sweep must not take them for leftovers.
     making: Mutex<BTreeSet<String>>,
     stopping: AtomicBool,
+    /// For a test: the next log line goes to the sender, then waits for the receiver's word or its sender's drop
+    /// before it is written, as a write that stalls.
+    #[cfg(test)]
+    log_pause: Mutex<Option<(mpsc::Sender<String>, mpsc::Receiver<()>)>>,
 }
 
 /// The Firecracker launcher of one pool.
@@ -212,6 +216,8 @@ impl FirecrackerLauncher {
                 slots: Mutex::new(BTreeSet::new()),
                 making: Mutex::new(BTreeSet::new()),
                 stopping: AtomicBool::new(false),
+                #[cfg(test)]
+                log_pause: Mutex::new(None),
             }),
             _stop: None,
         };
@@ -282,7 +288,18 @@ impl FirecrackerLauncher {
 
 impl Shared {
     fn say(&self, text: &str) {
+        #[cfg(test)]
+        self.log_paused(text);
         eprintln!("arca: runners: pool {}: {text}", self.pool);
+    }
+
+    #[cfg(test)]
+    fn log_paused(&self, text: &str) {
+        let pause = locked(&self.log_pause).take();
+        if let Some((reached, go)) = pause {
+            let _ = reached.send(text.to_string());
+            let _ = go.recv();
+        }
     }
 
     /// One log line when the host would drop what the pool's taps forward: the nftables rules accept it, another
@@ -784,5 +801,162 @@ impl Launcher for FirecrackerLauncher {
         let mut names = self.shared.list()?;
         names.retain(|name| !making.contains(name));
         Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fake::FakeHelper;
+
+    /// The fake helper a test's launcher is given: it hangs up its sender once the launcher and its snapshot maker
+    /// are done with it.
+    struct Watched {
+        helper: FakeHelper,
+        _alive: mpsc::Sender<()>,
+    }
+
+    impl Helper for Watched {
+        fn run(&self, command: &Command) -> Result<String, LaunchError> {
+            self.helper.run(command)
+        }
+    }
+
+    /// A test's fake helper and its launchers. Dropped, an unwind too, it waits until every launcher it made is
+    /// dropped and that launcher's snapshot maker has finished, then ends every jail left: no fake microVM outlives
+    /// its test. Made first, it drops after the test's launchers, gates and threads.
+    struct Bench {
+        helper: FakeHelper,
+        alive: Option<mpsc::Sender<()>>,
+        gone: mpsc::Receiver<()>,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            static SCRATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            // A short folder: a jail's sockets live in it.
+            let base = std::env::temp_dir();
+            let base = if base.as_os_str().len() <= 24 {
+                base
+            } else {
+                PathBuf::from("/tmp")
+            };
+            let dir = base.join(format!(
+                "afcu-{}-{}-{}",
+                std::process::id(),
+                crate::time::now_ms(),
+                SCRATCH.fetch_add(1, Ordering::SeqCst)
+            ));
+            let (alive, gone) = mpsc::channel();
+            Self {
+                helper: FakeHelper::new(&dir),
+                alive: Some(alive),
+                gone,
+            }
+        }
+
+        /// A launcher of `classes`: its snapshot maker makes the missing ones in the background.
+        fn launcher(&self, classes: &[(u32, u64)]) -> FirecrackerLauncher {
+            let config = FirecrackerConfig {
+                kernel: "vmlinux-6.18.65".to_string(),
+                rootfs: "rootfs-ubuntu24.ext4".to_string(),
+                subnet: "10.217.0.0/24".to_string(),
+                dns: vec!["192.0.2.53".to_string()],
+                helper: vec!["arca-fc-helper".to_string()],
+            };
+            let waits = Waits {
+                boot: Duration::from_secs(10),
+                retry_first: Duration::from_millis(50),
+                retry_max: Duration::from_millis(200),
+            };
+            let alive = self.alive.clone().expect("the bench");
+            let helper = Box::new(Watched {
+                helper: self.helper.clone(),
+                _alive: alive,
+            });
+            FirecrackerLauncher::with_waits(helper, "acme", 0, &config, classes, waits)
+                .expect("launcher")
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            drop(self.alive.take());
+            let finished = self.gone.recv_timeout(Duration::from_secs(60))
+                == Err(mpsc::RecvTimeoutError::Disconnected);
+            self.helper.disarm();
+            for name in self.helper.jails() {
+                let _ = self.helper.run(&Command::End {
+                    pool: "acme".to_string(),
+                    name,
+                });
+            }
+            if !std::thread::panicking() {
+                assert!(finished, "every snapshot maker finished");
+            }
+        }
+    }
+
+    fn spec(name: &str, mib: u64) -> MachineSpec {
+        MachineSpec {
+            name: name.to_string(),
+            cpu: 2,
+            memory_mib: mib,
+            disk_gib: None,
+        }
+    }
+
+    /// The command a gate of the fake helper holds the reply of.
+    fn reached(gate: &mpsc::Receiver<Command>) -> Command {
+        gate.recv_timeout(Duration::from_secs(10))
+            .expect("the gated command")
+    }
+
+    #[test]
+    fn a_log_line_that_stalls_after_a_failed_end_hides_no_snapshot_jail() {
+        let bench = Bench::new();
+        let helper = &bench.helper;
+        // The class's try boots and keeps its snapshot; its end fails, and its reply is paused.
+        helper.fail_ends(1);
+        let (end, go_end) = helper.gate("end");
+        let launcher = bench.launcher(&[(2, 8192)]);
+        let Command::End { name, .. } = reached(&end) else {
+            panic!("the try's end")
+        };
+        // The maker's next log line stalls: the one saying the jail could not be ended.
+        let (reached_log, logged) = mpsc::channel();
+        let (go_log, on_go_log) = mpsc::channel();
+        *locked(&launcher.shared.log_pause) = Some((reached_log, on_go_log));
+        drop(go_end);
+        let line = logged
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the maker's log line");
+        assert!(line.contains("could not be ended"), "{line}");
+        assert!(
+            launcher.existing().expect("existing").contains(&name),
+            "the sweep sees {name} while the log line is stalled"
+        );
+        assert!(
+            launcher.agent_socket(&name).is_some(),
+            "a placeholder holds its slot"
+        );
+        launcher.destroy(&name).expect("the sweep's destroy");
+        assert!(
+            !helper.jails().contains(&name),
+            "the sweep's destroy ends {name} while the log line is stalled"
+        );
+        assert!(launcher.agent_socket(&name).is_none(), "no placeholder");
+        drop(go_log);
+        assert!(launcher.wait_classes(Duration::from_secs(10)));
+        launcher
+            .create(&spec("acme-0-000000f0", 8192))
+            .expect("create");
+        assert_eq!(
+            locked(&launcher.shared.jobs)["acme-0-000000f0"].slot,
+            0,
+            "its slot is free again"
+        );
+        launcher.destroy("acme-0-000000f0").expect("destroy");
+        assert_eq!(helper.jails(), Vec::<String>::new(), "no jail is left");
     }
 }
