@@ -625,10 +625,20 @@ struct Daemon(std::process::Child);
 
 impl Daemon {
     fn new(id: &str) -> Self {
+        // It holds none of the test's pipes and loops only while the test process lives, so a panicking or
+        // red run, whose threads never drop it, cannot leave it behind holding the run's output open.
         let daemon = Self(
             std::process::Command::new("sh")
-                .args(["-c", "while :; do sleep 1; done", "sh", "--id", id])
+                .args([
+                    "-c",
+                    "while kill -0 \"$PPID\" 2>/dev/null; do sleep 1; done",
+                    "sh",
+                    "--id",
+                    id,
+                ])
                 .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .expect("a process"),
         );
@@ -692,25 +702,135 @@ fn each_jail_is_put_in_a_cgroup_of_its_own() {
     assert!(!args.contains(&"--cgroup".to_string()), "{args:?}");
 }
 
+/// The offset of the digit in `cgroup.events`' first line, `populated 1`.
+const POPULATED_DIGIT: u64 = 10;
+
+/// A jail's cgroup in the lab's cgroup tree, as the kernel shows one: `cgroup.procs`, `cgroup.events` and
+/// `cgroup.kill` (left out when `kill` is false). In the lab the test is the kernel: see [`FakeGroup::empties`].
+struct FakeGroup {
+    path: PathBuf,
+    events: fs::File,
+    daemons: Vec<Daemon>,
+}
+
+impl FakeGroup {
+    /// `arca-fc/<name>` under `cgroups`, populated by `daemons` (none in its `cgroup.procs`: what is left of a cgroup
+    /// whose processes are exiting keeps it populated, and `cgroup.procs` may read empty meanwhile).
+    fn new(cgroups: &Path, name: &str, daemons: Vec<Daemon>, kill: bool) -> Self {
+        let path = cgroups.join(PARENT_CGROUP).join(name);
+        fs::create_dir_all(&path).expect("cgroup");
+        fs::write(path.join("cgroup.procs"), "").expect("procs");
+        fs::write(path.join("cgroup.events"), "populated 1\nfrozen 0\n").expect("events");
+        if kill {
+            fs::write(path.join("cgroup.kill"), "").expect("kill");
+        }
+        let events = fs::OpenOptions::new()
+            .write(true)
+            .open(path.join("cgroup.events"))
+            .expect("events");
+        Self {
+            path,
+            events,
+            daemons,
+        }
+    }
+
+    /// A thread of the test plays the kernel: once `cgroup.kill` reads `1` it kills the daemons, waits `teardown` (the
+    /// cgroup stays populated meanwhile), takes the interface files away so the folder can be removed as an empty
+    /// cgroup's can, and only then turns `cgroup.events`, which the helper holds open, to `populated 0`. It answers
+    /// whether `cgroup.kill` was written.
+    fn empties(self, teardown: std::time::Duration) -> std::thread::JoinHandle<bool> {
+        use std::os::unix::fs::FileExt as _;
+        std::thread::spawn(move || {
+            let kill = self.path.join("cgroup.kill");
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while fs::read_to_string(&kill).unwrap_or_default() != "1" {
+                if std::time::Instant::now() > until {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            drop(self.daemons);
+            std::thread::sleep(teardown);
+            for file in ["cgroup.kill", "cgroup.procs", "cgroup.events"] {
+                fs::remove_file(self.path.join(file)).expect("an interface file");
+            }
+            self.events
+                .write_at(b"0", POPULATED_DIGIT)
+                .expect("populated 0");
+            true
+        })
+    }
+}
+
 #[test]
-fn end_names_a_jail_process_left_and_keeps_the_jail() {
+fn end_kills_the_jails_cgroup_and_removes_it_once_it_reads_populated_0() {
+    let lab = Lab::new();
+    let jail = lab.jail("acme-0-1", "acme", &["rootfs.ext4"]);
+    let cgroups = lab.cgroups(&[]);
+    let group = cgroups.join(PARENT_CGROUP).join("acme-0-1");
+    let kernel = FakeGroup::new(&cgroups, "acme-0-1", vec![Daemon::new("acme-0-1")], true)
+        .empties(std::time::Duration::from_millis(200));
+    end_jail(&lab.settings(), &cgroups, "acme", "acme-0-1").expect("ended");
+    assert!(
+        kernel.join().expect("the kernel"),
+        "cgroup.kill was written"
+    );
+    assert!(!group.exists(), "the jail's cgroup is removed");
+    assert!(!jail.exists(), "and then the jail");
+}
+
+#[test]
+fn end_fails_closed_naming_the_cgroup_that_does_not_empty() {
     let lab = Lab::new();
     let jail = lab.jail("acme-0-2", "acme", &["rootfs.ext4"]);
-    let daemon = Daemon::new("acme-0-2");
     let cgroups = lab.cgroups(&[]);
-    // A cgroup of the jail's that stays populated (in the lab, `cgroup.kill` is a plain file and kills nothing).
-    let group = cgroups.join(PARENT_CGROUP).join("acme-0-2");
-    fs::create_dir_all(&group).expect("cgroup");
-    fs::write(group.join("cgroup.procs"), format!("{}\n", daemon.pid())).expect("procs");
+    // Nothing plays the kernel: the cgroup stays populated.
+    let group = FakeGroup::new(&cgroups, "acme-0-2", vec![Daemon::new("acme-0-2")], true);
     let error = end_jail(&lab.settings(), &cgroups, "acme", "acme-0-2").expect_err("never success");
+    let events = group.path.join("cgroup.events");
     assert!(
-        error.contains(&daemon.pid().to_string()),
-        "the process left is named: {error}"
+        error.contains(&events.display().to_string()),
+        "the path is named: {error}"
     );
+    assert_eq!(
+        fs::read_to_string(group.path.join("cgroup.kill")).expect("kill"),
+        "1"
+    );
+    assert!(group.path.is_dir(), "the cgroup stays");
     assert!(
         jail.join("root/rootfs.ext4").is_file(),
         "the jail stays for the next end"
     );
+}
+
+#[test]
+fn end_fails_closed_naming_a_cgroup_interface_file_that_is_missing() {
+    let lab = Lab::new();
+    let cgroups = lab.cgroups(&[]);
+    // Even a cgroup that reads empty is killed first: one with no `cgroup.kill` cannot be.
+    let jail = lab.jail("acme-0-3", "acme", &["rootfs.ext4"]);
+    let group = FakeGroup::new(&cgroups, "acme-0-3", Vec::new(), false);
+    fs::write(group.path.join("cgroup.events"), "populated 0\nfrozen 0\n").expect("events");
+    let error = end_jail(&lab.settings(), &cgroups, "acme", "acme-0-3").expect_err("never success");
+    let kill = group.path.join("cgroup.kill");
+    assert!(
+        error.contains(&kill.display().to_string()),
+        "the path is named: {error}"
+    );
+    assert!(!kill.exists(), "the helper makes no cgroup.kill of its own");
+    assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
+    // No `cgroup.events` to read.
+    let jail = lab.jail("acme-0-4", "acme", &["rootfs.ext4"]);
+    let group = FakeGroup::new(&cgroups, "acme-0-4", Vec::new(), true);
+    fs::remove_file(group.path.join("cgroup.events")).expect("events");
+    let error = end_jail(&lab.settings(), &cgroups, "acme", "acme-0-4").expect_err("never success");
+    let events = group.path.join("cgroup.events");
+    assert!(
+        error.contains(&events.display().to_string()),
+        "the path is named: {error}"
+    );
+    assert!(jail.join("root/rootfs.ext4").is_file(), "the jail stays");
 }
 
 #[test]
