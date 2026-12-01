@@ -22,6 +22,7 @@ pub const VERSION: u32 = 2;
 pub const MAX_BYTES: usize = 64 * 1024;
 /// A node's slots are 1 to 254.
 pub const MAX_WORKSPACES: usize = 254;
+/// The most link grants the file carries, its workspaces' together.
 pub const MAX_GRANTS: usize = 64;
 pub const MAX_FRONT_PORTS: usize = 8;
 /// What no workspace reaches, whatever its policy: this network, the private ranges, the tailnet's CGNAT range,
@@ -301,6 +302,16 @@ pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
             file.workspaces.len()
         ));
     }
+    let grants = file
+        .workspaces
+        .iter()
+        .map(|ws| ws.incoming.len())
+        .sum::<usize>();
+    if grants > MAX_GRANTS {
+        return Err(format!(
+            "the workspace policy names {grants} links; a file holds at most {MAX_GRANTS}"
+        ));
+    }
     let edge = |ip: Ipv4Addr| matches!(u32::from(ip) & 0xff, 0 | 0xff);
     for ws in &file.workspaces {
         let refuse = |why: &str| Err(format!("workspace {:?}: {why}", ws.svc));
@@ -320,9 +331,6 @@ pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
         };
         if !block.holds(ws.addr) || edge(ws.addr) || ws.addr == gateway || ws.addr == site.front {
             return refuse("its address is not one its block gives a workspace");
-        }
-        if ws.incoming.len() > MAX_GRANTS {
-            return refuse("it has more links than a workspace may");
         }
         let mut grants = BTreeSet::new();
         for grant in &ws.incoming {
