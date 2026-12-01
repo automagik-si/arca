@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state.json");
 const MARK: &str = "user.arcakernel.entry";
+const INCARNATION: &str = "user.arcakernel.incarnation";
 const ENTRY: &str = "ws1";
 const PROJECT: &str = "svc";
 const POOL: &str = "incus";
@@ -140,6 +141,23 @@ fn made_by_hand(fake: &FakeIncus, name: &str, content_type: &str, config: Value)
     );
 }
 
+/// A PATCH of the volume by another hand, with no `If-Match`.
+fn patch_by_hand(fake: &FakeIncus, name: &str, patch: Value) {
+    let patch = patch.to_string();
+    let mut stream = UnixStream::connect(fake.socket()).expect("connect to the fake");
+    stream
+        .write_all(
+            format!(
+                "PATCH {} HTTP/1.1\r\nHost: incus\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{patch}",
+                path(name),
+                patch.len()
+            )
+            .as_bytes(),
+        )
+        .expect("write");
+    let _ = stream.read_to_end(&mut Vec::new());
+}
+
 fn refused<T: std::fmt::Debug>(result: Result<T, IncusError>) -> String {
     match result {
         Err(IncusError::Refused(reason)) => reason,
@@ -183,7 +201,11 @@ fn a_kernel_volume_is_made_block_with_the_entrys_mark_and_classes_as_that_entrys
     );
     let mut keys = writes[0].config_keys.clone();
     keys.sort();
-    assert_eq!(keys, ["size", MARK], "the size and the mark, nothing else");
+    assert_eq!(
+        keys,
+        ["size", MARK, INCARNATION],
+        "the size, the mark and the incarnation, nothing else"
+    );
 
     let read = volumes.read(PROJECT, POOL, "ws-aa").expect("read back");
     assert_eq!(read.size(), made.size());
@@ -223,19 +245,7 @@ fn a_volume_unmarked_another_entrys_or_another_systems_is_neither_read_nor_delet
         .create(PROJECT, POOL, "ws-taken", GIB)
         .expect("made");
     let made_writes = fake.writes().len();
-    let patch = json!({"config": {"user.arca.owner": "x"}}).to_string();
-    let mut stream = UnixStream::connect(fake.socket()).expect("connect to the fake");
-    stream
-        .write_all(
-            format!(
-                "PATCH {} HTTP/1.1\r\nHost: incus\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{patch}",
-                path("ws-taken"),
-                patch.len()
-            )
-            .as_bytes(),
-        )
-        .expect("write");
-    let _ = stream.read_to_end(&mut Vec::new());
+    patch_by_hand(&fake, "ws-taken", json!({"config": {"user.arca.owner": "x"}}));
     let after_patch = fake.writes().len();
     refused(volumes.delete(&made, &removal()));
     assert_eq!(
@@ -394,6 +404,57 @@ fn a_removal_replayed_after_its_volume_is_gone_is_done_and_sends_nothing() {
         .delete(&made, &removal())
         .expect("the replay finds the volume gone, which is what the removal is for");
     assert_eq!(fake.writes().len(), writes, "a replay sends nothing");
+}
+
+#[test]
+fn an_old_removal_never_deletes_a_volume_made_again_or_changed_since_its_read() {
+    let (_dir, fake) = start("again");
+    let volumes = volumes(&fake);
+    let old = volumes
+        .create(PROJECT, POOL, "ws-again", GIB)
+        .expect("made");
+    volumes.delete(&old, &removal()).expect("deleted");
+    // Made again at the same address, by the same entry, with the same size.
+    let again = volumes
+        .create(PROJECT, POOL, "ws-again", GIB)
+        .expect("made again");
+    let writes = fake.writes().len();
+    refused(volumes.delete(&old, &removal()));
+    assert_eq!(fake.writes().len(), writes, "the old removal sends nothing");
+    assert_eq!(
+        volumes.read(PROJECT, POOL, "ws-again").expect("still there"),
+        again,
+        "the volume made again is untouched"
+    );
+
+    // A volume changed since the handle's read is not removed with that handle.
+    let read = volumes
+        .create(PROJECT, POOL, "ws-grown", GIB)
+        .expect("made");
+    patch_by_hand(
+        &fake,
+        "ws-grown",
+        json!({"config": {"size": (2 * GIB).to_string()}}),
+    );
+    let writes = fake.writes().len();
+    refused(volumes.delete(&read, &removal()));
+    assert_eq!(fake.writes().len(), writes, "a stale handle sends nothing");
+    assert!(incus_reads(&fake, "ws-grown").is_ok());
+
+    // A removal that stopped after its retiring mark still finishes from the handle read before the mark.
+    let before = volumes
+        .create(PROJECT, POOL, "ws-marked", GIB)
+        .expect("made");
+    let journal = writer(&fake);
+    let owned = journal.read_owned(&target("ws-marked")).expect("owned");
+    journal.tombstone(&owned, &removal()).expect("retired");
+    volumes
+        .delete(&before, &removal())
+        .expect("the removal finishes");
+    assert!(matches!(
+        incus_reads(&fake, "ws-marked"),
+        Err(IncusError::Status { code: 404, .. })
+    ));
 }
 
 #[test]
