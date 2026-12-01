@@ -3,11 +3,14 @@
 use serde_json::{Value, json};
 
 use super::WsHost;
-use super::claim::{Outcome, fence_answer, read_claim};
+use super::claim::{
+    FenceKind, Outcome, device, fence, fence_answer, fenced, read_claim, split, withdraw,
+};
 use super::host::boot;
-use super::names::svc_ok;
+use super::inventory::inventory;
+use super::names::{svc_ok, token_ok};
 use super::settle::{check_live, other_boot, recover_pending, recover_removing};
-use super::unmap::By;
+use super::unmap::{By, remove};
 
 /// Settles every claim a crash or a reboot left, each by the transition table ([module docs](super)): a pending claim
 /// of this boot withdrawn or fenced, a cut-short unmap's removal finished or fenced, a claim of another boot withdrawn
@@ -73,15 +76,90 @@ pub fn ws_sweep(host: &WsHost<'_>) -> Result<String, String> {
     Ok(json!({ "swept": swept, "fenced": fenced_list }).to_string())
 }
 
-/// Repairs a `crash_orphan` claim. Until its tests come it refuses every release.
+/// Repairs a `crash_orphan` claim, for the caller that knows no guest uses its workspace: refused unless the claim is
+/// that fence, of this boot, of `generation`, and `token` is the fence's. Any mapping of the workspace without the map
+/// token is a `hard_anomaly` first, before anything is removed. The map token still mapped at the lifetime the fence
+/// saw, as the workspace's one mapping, is removed ([`remove`]); with neither the token nor the workspace mapped, the
+/// claim is withdrawn; the token elsewhere is a `hard_anomaly`. A release cut short is resumed or fenced
+/// ([`recover_removing`]).
 pub fn ws_release(
     host: &WsHost<'_>,
     svc: &str,
-    _generation: u64,
-    _token: &str,
+    generation: u64,
+    token: &str,
 ) -> Result<String, String> {
-    let _held = host.hold()?;
-    Err(format!(
-        "workspace {svc}: release refused: it is not that crash_orphan fence"
-    ))
+    let svc = svc_ok(svc)?;
+    let token = token_ok(token)?;
+    let held = host.hold()?;
+    let now = boot(host)?;
+    let mut claim = match read_claim(&held, &svc) {
+        Err(unreadable) => return Err(unreadable.why),
+        Ok(None) => return Err(format!("workspace {svc} has no claim to release")),
+        Ok(Some(claim)) => claim,
+    };
+    let refused = |why: &str| Err(format!("workspace {svc}: release refused: {why}"));
+    let Some(fence_seen) = claim
+        .fence
+        .as_ref()
+        .filter(|fence| fence.kind == FenceKind::CrashOrphan && fence.token == token)
+        .and_then(|fence| fence.seen)
+    else {
+        return refused("it is not that crash_orphan fence");
+    };
+    if claim.boot != now {
+        return refused("its claim is from another boot: a sweep settles it");
+    }
+    if claim.generation != generation {
+        return refused("another generation");
+    }
+    let outcome = if let Some(life) = claim.removing {
+        recover_removing(host, &held, &mut claim, life, Some(By::Release))?
+    } else {
+        let found = inventory(host)?;
+        let (tagged, others) = split(&found, &claim);
+        if let Some(other) = others.first() {
+            let seen = other.lifetime();
+            return Err(fenced(fence(
+                &held,
+                &mut claim,
+                FenceKind::HardAnomaly,
+                "foreign_mapping",
+                Some(seen),
+                &format!("{} maps its workspace without its map token", device(seen)),
+            )));
+        }
+        match tagged.as_slice() {
+            [] => {
+                withdraw(&held, &svc)?;
+                Outcome::Withdrawn
+            }
+            [mine] if mine.lifetime() == fence_seen => {
+                remove(host, &held, &mut claim, fence_seen, By::Release)?
+            }
+            [mine, rest @ ..] => {
+                let seen = mine.lifetime();
+                return Err(fenced(fence(
+                    &held,
+                    &mut claim,
+                    FenceKind::HardAnomaly,
+                    if rest.is_empty() {
+                        "wrong_lifetime"
+                    } else {
+                        "token_twice"
+                    },
+                    Some(seen),
+                    &format!(
+                        "its map token is at {}, not only where the fence saw it",
+                        device(seen)
+                    ),
+                )));
+            }
+        }
+    };
+    let unmapped = match outcome {
+        Outcome::Unmapped(id) => Some(format!("/dev/rbd{id}")),
+        Outcome::Withdrawn => None,
+        Outcome::Fenced(why) | Outcome::Kept(why) => return Err(why),
+    };
+    Ok(json!({ "released": svc, "unmapped": unmapped }).to_string())
 }
