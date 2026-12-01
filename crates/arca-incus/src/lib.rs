@@ -69,7 +69,7 @@ pub use import::{ImportRead, ImportTarget, ImportWriter, import_allowance};
 #[cfg(feature = "write")]
 pub use kernel_volume::{
     Anomaly, BLOCK, Begun, Create, DESCRIPTION, INCARNATION_KEY, KernelVolume, KernelVolumes,
-    Settle, Spec, VolumeName,
+    Settle, Spec, UNSETTLED_ALERT, VolumeName,
 };
 #[cfg(feature = "write")]
 pub use lifecycle::{

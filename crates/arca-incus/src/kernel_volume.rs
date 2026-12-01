@@ -132,9 +132,22 @@ pub enum Create {
     Planned { name: VolumeName, pid: u64 },
     /// Nothing of the POST was written. The name is never posted, and a new incarnation may be planned.
     NotSent { name: VolumeName },
+    /// The daemon answered the POST with success on its connection, so its handler returned with the storage made; the
+    /// read-back decides.
     Made { name: VolumeName },
+    /// The daemon answered the POST with its own error envelope, so its handler returned; a read decides.
     EndedErr { name: VolumeName, code: u16 },
+    /// No answer of the daemon's was read: a timeout, a reset, an answer that is not its envelope, or a plan read back from
+    /// a record. Nothing names the volume again while the daemon of pid `pid` runs; time only raises an alert.
+    Unsettled { name: VolumeName, pid: u64 },
+    /// The read-back is the volume the create sent. Only a live volume is read for use.
     Live { name: VolumeName },
+    /// Incus answered with its own 404 for the volume, under a passing boundary: it holds no row at the name. That says
+    /// nothing of RBD storage a failed create's discarded revert or a surviving child may have left; the name is never
+    /// posted again.
+    Gone { name: VolumeName },
+    /// A row is there that no confirmed create made live: it is retired, never used.
+    Retiring { name: VolumeName },
     /// Something an operator looks at: no request is sent for it again.
     Anomaly { name: VolumeName, why: Anomaly },
 }
@@ -145,6 +158,8 @@ pub enum Create {
 pub enum Anomaly {
     /// The create's read-back is not the volume it sent.
     ReadBack,
+    /// Incus answered the POST at a fresh name with 409: something else holds the name.
+    NameTaken,
 }
 
 /// Where a volume lives and how large it is made: the tenant's project, the pool and the size in bytes.
@@ -224,15 +239,23 @@ impl KernelVolumes {
         })
     }
 
-    /// The next state of a recorded create.
+    /// The next state of a recorded create, from reads alone: a plan read back from a record is unsettled; a made create
+    /// is live when its read-back is the volume it sent and an anomaly otherwise; an ended or unsettled create whose daemon
+    /// is gone is [`Create::Gone`] on Incus's own 404 and [`Create::Retiring`] when a row is there. An unsettled create
+    /// whose daemon still runs stays; `waited`, the time since its POST, only raises `alert`. Every other state stays,
+    /// with no request. A read that fails leaves the state as it was, as an error.
     pub fn advance(
         &self,
         spec: &Spec,
         state: &Create,
         waited: Duration,
     ) -> Result<Settle, IncusError> {
-        let _ = waited;
+        let mut alert = false;
         let next = match state {
+            Create::Planned { name, pid } => Create::Unsettled {
+                name: name.clone(),
+                pid: *pid,
+            },
             Create::Made { name } => {
                 let document = self.get(&volume_url(spec, name))?;
                 match self.owned(spec, name, &document, true) {
@@ -243,12 +266,39 @@ impl KernelVolumes {
                     },
                 }
             }
+            Create::EndedErr { name, code: 409 } => Create::Anomaly {
+                name: name.clone(),
+                why: Anomaly::NameTaken,
+            },
+            Create::EndedErr { name, .. } => self.absence(spec, name)?,
+            Create::Unsettled { name, pid } => {
+                if self.daemon_pid()? == *pid {
+                    alert = waited >= UNSETTLED_ALERT;
+                    state.clone()
+                } else {
+                    self.absence(spec, name)?
+                }
+            }
             other => other.clone(),
         };
-        Ok(Settle {
-            state: next,
-            alert: false,
-        })
+        Ok(Settle { state: next, alert })
+    }
+
+    /// Whether a create whose handler is known to have returned left a row: Incus's own 404 is gone, a row is retiring.
+    fn absence(&self, spec: &Spec, name: &VolumeName) -> Result<Create, IncusError> {
+        let name = name.clone();
+        match self.get(&volume_url(spec, &name)) {
+            Ok(_) => Ok(Create::Retiring { name }),
+            Err(IncusError::Status { code: 404, .. }) => Ok(Create::Gone { name }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The pid of the daemon that answers a fresh connection.
+    fn daemon_pid(&self) -> Result<u64, IncusError> {
+        self.get("/1.0")?["environment"]["server_pid"]
+            .as_u64()
+            .ok_or_else(|| refused("the Incus daemon names no pid"))
     }
 
     /// Reads a live create's volume.
@@ -329,20 +379,24 @@ impl Begun {
         if *recorded != self.state {
             return Err(refused("the record does not hold this create's plan"));
         }
-        let Create::Planned { name, .. } = self.state else {
+        let Create::Planned { name, pid } = self.state else {
             return Err(refused("not a plan"));
         };
         let timeout = self.writer.request_timeout(POST_TIMEOUT);
         let framed = match self.connection.last(&self.request, timeout) {
             Ok(framed) => framed,
             Err(Unanswered::NotSent(_)) => return Ok(Create::NotSent { name }),
-            Err(Unanswered::MaybeSent(error)) => return Err(error),
+            Err(Unanswered::MaybeSent(_)) => return Ok(Create::Unsettled { name, pid }),
         };
-        match checked_envelope(&framed.into_raw()) {
-            Ok(_) => Ok(Create::Made { name }),
-            Err(IncusError::Status { code, .. }) => Ok(Create::EndedErr { name, code }),
-            Err(error) => Err(error),
-        }
+        Ok(match checked_envelope(&framed.into_raw()) {
+            Ok(_) => Create::Made { name },
+            Err(IncusError::Status { code: 409, .. }) => Create::Anomaly {
+                name,
+                why: Anomaly::NameTaken,
+            },
+            Err(IncusError::Status { code, .. }) => Create::EndedErr { name, code },
+            Err(_) => Create::Unsettled { name, pid },
+        })
     }
 }
 
