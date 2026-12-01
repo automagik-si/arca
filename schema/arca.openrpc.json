@@ -10769,6 +10769,11 @@
                     ],
                     "type": "string"
                   },
+                  "passkeyOnly": {
+                    "const": true,
+                    "description": "Only the owner's passkey on the approval page decides it: no terminal or session approves it, and nothing declines it; it ends by that approval or its own expiry.",
+                    "type": "boolean"
+                  },
                   "summary": {
                     "type": "string"
                   },

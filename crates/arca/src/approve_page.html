@@ -810,10 +810,16 @@ function actionCard(plan, current = () => plan) {
 
   const buttons = el("div", "actions");
   const approving = approveButton(plan.summary, (button) => approve(current(), button));
-  const declineButton = el("button", "btn btn-secondary", "Decline");
-  declineButton.type = "button";
-  declineButton.addEventListener("click", () => decline(current(), declineButton));
-  buttons.append(approving, declineButton);
+  buttons.append(approving);
+  // A card only the passkey decides has no decline: Arca refuses one, so the page offers none.
+  if (plan.passkeyOnly) {
+    buttons.append(el("p", "notice-text", "Only your passkey decides this: approve it, or it lapses on its own."));
+  } else {
+    const declineButton = el("button", "btn btn-secondary", "Decline");
+    declineButton.type = "button";
+    declineButton.addEventListener("click", () => decline(current(), declineButton));
+    buttons.append(declineButton);
+  }
 
   card.append(meta, heading, facts, more.box, buttons);
   drawNote(plan, card, false);

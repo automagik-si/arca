@@ -182,6 +182,20 @@ impl ArcaAction {
     fn from_statement(text: &str) -> Option<ArcaAction> {
         Self::from_name(text)
     }
+
+    /// Whether only the owner's passkey on Arca's approval page approves it, never an SSH or hardware-key signature: a host
+    /// setup runs a change list as root on the host.
+    pub fn passkey_only(self) -> bool {
+        matches!(self, Self::HostSetup)
+    }
+
+    /// The refusal of a [`ArcaAction::passkey_only`] action signed any other way. Nothing is spent on it.
+    pub fn passkey_only_refusal(self) -> ApprovalRefusal {
+        ApprovalRefusal::Malformed(format!(
+            "{} is approved only with the owner's passkey on Arca's approval page",
+            self.as_str()
+        ))
+    }
 }
 
 /// The statement the owner signs. Times are UTC in `Date.prototype.toISOString` form, as the statement writes them.

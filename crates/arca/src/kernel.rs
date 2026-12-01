@@ -110,6 +110,9 @@ pub enum ActionApprovalError {
     Unbound(String),
     /// The proposals journal could not be read or made durable.
     Store(KernelError),
+    /// Only the owner's passkey on the approval page decides this proposal: it was asked of a terminal, a session or a
+    /// decline. It still waits, and nothing was spent.
+    PasskeyOnly,
 }
 
 /// The reconciliation and approved plan run of one atomic service removal.
@@ -534,26 +537,45 @@ impl Kernel {
             .propose_labelled(action, args, now_ms, gpu_product, uses, version)
     }
 
-    /// Declines one waiting action proposal, whatever its age. Returns whether one waited under `id`.
-    pub fn decline_action(&mut self, id: &str) -> Result<bool, KernelError> {
+    /// Declines one waiting action proposal, whatever its age. Returns whether one waited under `id`. One only the owner's
+    /// passkey decides has no decline: it is refused and still waits.
+    pub fn decline_action(&mut self, id: &str) -> Result<bool, ActionApprovalError> {
+        if self.passkey_only_waits(id, None) {
+            return Err(ActionApprovalError::PasskeyOnly);
+        }
         self.action_proposals
             .decline(id)
             .map(|proposal| proposal.is_some())
-            .map_err(|error| KernelError::Io {
-                path: ACTION_PROPOSALS_FILE.to_string(),
-                why: error.to_string(),
+            .map_err(|error| {
+                ActionApprovalError::Store(KernelError::Io {
+                    path: ACTION_PROPOSALS_FILE.to_string(),
+                    why: error.to_string(),
+                })
             })
+    }
+
+    /// Whether a proposal only the owner's passkey decides waits under `id` (made at `created_ms`, when given).
+    fn passkey_only_waits(&self, id: &str, created_ms: Option<u64>) -> bool {
+        self.action_proposals.waiting().iter().any(|proposal| {
+            proposal.id == id
+                && created_ms.is_none_or(|created| proposal.created_ms == created)
+                && ActionKind::from_name(&proposal.action).is_some_and(ActionKind::passkey_only)
+        })
     }
 
     /// Declines the waiting action proposal `id` made at `created_ms` because the owner's signed-in session said no;
     /// `by` (the session and its passkey) is journalled. Only a plan that session may approve
-    /// ([`ActionProposal::for_session`]) is declined here: one that erases keeps its card. Answers whether one was.
+    /// ([`ActionProposal::for_session`]) is declined here: one that erases keeps its card. Answers whether one was. One only
+    /// the owner's passkey decides is refused, and still waits.
     pub fn decline_action_in_session(
         &mut self,
         id: &str,
         by: &str,
         created_ms: u64,
-    ) -> Result<bool, KernelError> {
+    ) -> Result<bool, ActionApprovalError> {
+        if self.passkey_only_waits(id, Some(created_ms)) {
+            return Err(ActionApprovalError::PasskeyOnly);
+        }
         if !self.action_proposals.waiting().iter().any(|proposal| {
             proposal.id == id && proposal.created_ms == created_ms && proposal.for_session()
         }) {
@@ -565,9 +587,11 @@ impl Kernel {
                 &format!("declined in the owner's signed-in session {by}"),
             )
             .map(|proposal| proposal.is_some())
-            .map_err(|error| KernelError::Io {
-                path: ACTION_PROPOSALS_FILE.to_string(),
-                why: error.to_string(),
+            .map_err(|error| {
+                ActionApprovalError::Store(KernelError::Io {
+                    path: ACTION_PROPOSALS_FILE.to_string(),
+                    why: error.to_string(),
+                })
             })
     }
 
@@ -627,6 +651,11 @@ impl Kernel {
                 why: "the waiting proposal names an action this build does not allow".to_string(),
             })
         })?;
+        // No terminal answer, the admin token's or a signed-in session's, approves what only the owner's page passkey
+        // decides: no grant is armed and the proposal still waits.
+        if terminal.is_some() && action.passkey_only() {
+            return Err(ActionApprovalError::PasskeyOnly);
+        }
         let digest = action_args_digest(&proposal.action, &proposal.args).ok_or_else(|| {
             ActionApprovalError::Store(KernelError::Io {
                 path: ACTION_PROPOSALS_FILE.to_string(),

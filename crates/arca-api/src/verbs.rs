@@ -7513,7 +7513,8 @@ fn owner_approval_pending_result() -> Value {
             "expiresAt": {"description": "Unix milliseconds, or an ISO time for a request.", "type": ["integer", "string"]},
             "askedHere": {"description": "Whether the owner's signed-in session is asked about it.", "type": "boolean"},
             "heldForSession": {"description": "Whether it stays open past its fifteen minutes because the owner's signed-in session is connected.", "type": "boolean"},
-            "why": {"description": "Why it is not asked here, when it is not.", "maxLength": 300, "type": "string"}
+            "why": {"description": "Why it is not asked here, when it is not.", "maxLength": 300, "type": "string"},
+            "passkeyOnly": {"description": "Only the owner's passkey on the approval page decides it: no terminal or session approves it, and nothing declines it; it ends by that approval or its own expiry.", "const": true, "type": "boolean"}
         },
         "required": ["id", "kind", "summary", "createdAt", "askedHere"],
         "type": "object"
