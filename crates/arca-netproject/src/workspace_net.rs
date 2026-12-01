@@ -357,6 +357,21 @@ mod tests {
         }
     }
 
+    /// A node whose service subnet lies in a private range of the floor: its sixth range's first /24.
+    fn private_site() -> Site {
+        let base = FLOOR[5]
+            .split('/')
+            .next()
+            .unwrap()
+            .parse::<Ipv4Addr>()
+            .unwrap();
+        Site {
+            cidr: format!("{base}/24"),
+            front: Ipv4Addr::from(u32::from(base) + 10),
+            public: vec![],
+        }
+    }
+
     /// The node's own addresses as Incus reports them: an uplink, a tailnet one, the service bridge, an IPv6 one.
     fn hosts() -> Value {
         json!([
@@ -694,5 +709,273 @@ mod tests {
             file
         });
         assert!(open.is_ok() && held == expected, "{held:?}\n{expected:?}");
+    }
+
+    /// The tenant policy renders only when it says what the file and its template say, on the whole block and in its
+    /// own meaning of each field: an empty destination is every address, so a reject naming none denies everything and
+    /// never renders as the internet, and an allow naming none is the internet. Anything else is a render error that
+    /// names the workspace.
+    #[test]
+    fn a_tenant_policy_renders_only_when_it_means_what_the_file_says() {
+        let (public, private) = (site(), private_site());
+        type Edit = fn(&mut TenantPolicy);
+        fn each(policy: &mut TenantPolicy, purpose: Purpose, edit: impl Fn(&mut PolicyRule)) {
+            policy
+                .egress
+                .iter_mut()
+                .filter(|rule| rule.purpose == purpose)
+                .for_each(edit);
+        }
+        fn link(from: &str, protocol: &'static str, ports: &str) -> PolicyRule {
+            PolicyRule::new(Purpose::Link, true, vec![], "a grant")
+                .from_address(from)
+                .on(protocol, ports)
+        }
+        let one = |site: &Site, record: Block, theirs: Block, edit: Edit| {
+            let mut policy = policy(site, theirs, &[], "3082");
+            edit(&mut policy);
+            let source = Source {
+                svc: A,
+                tenant: "aaaaaaaa",
+                block: record,
+                addr: Ipv4Addr::from(u32::from(record.base) + 1),
+                policy: &policy,
+                front_held: false,
+            };
+            render(42, site, &[source]).and_then(|bytes| parse(&bytes, site))
+        };
+        let mut wrong = Vec::new();
+        let none: Edit = |_| {};
+        let (b28, b29) = (block(&public, 240, 28), block(&public, 240, 29));
+        let no_internet: Edit = |p| {
+            p.egress.pop();
+        };
+        for (what, site, b, edit, internet) in [
+            ("a /28", &public, b28, none, true),
+            ("a /29", &public, b29, none, true),
+            ("the top /29", &public, block(&public, 248, 29), none, true),
+            (
+                "a /28 of a private subnet",
+                &private,
+                block(&private, 224, 28),
+                none,
+                true,
+            ),
+            ("no internet rule", &public, b28, no_internet, false),
+        ] {
+            match one(site, b, b, edit) {
+                Ok(file) if file.workspaces[0].internet == internet => {}
+                other => wrong.push(format!("{what}: {other:?}")),
+            }
+        }
+        let cases: Vec<(&str, &Site, Block, Block, Edit)> = vec![
+            ("a /28 record, a /29 policy", &public, b28, b29, none),
+            (
+                "a /28 record, its upper /29's policy",
+                &public,
+                b28,
+                block(&public, 248, 29),
+                none,
+            ),
+            ("a /29 record, a /28 policy", &public, b29, b28, none),
+            (
+                "a record of another block",
+                &public,
+                b28,
+                block(&public, 224, 28),
+                none,
+            ),
+            ("a block reject inside the block", &public, b28, b28, |p| {
+                each(p, Purpose::OutsideBlock, |r| {
+                    r.destination.push("192.0.2.244/32".into())
+                })
+            }),
+            ("a block reject missing a range", &public, b28, b28, |p| {
+                each(p, Purpose::OutsideBlock, |r| {
+                    r.destination.pop();
+                })
+            }),
+            ("a block reject of every address", &public, b28, b28, |p| {
+                each(p, Purpose::OutsideBlock, |r| r.destination.clear())
+            }),
+            ("a block reject on tcp only", &public, b28, b28, |p| {
+                each(p, Purpose::OutsideBlock, |r| r.protocol = "tcp")
+            }),
+            ("a block allow", &public, b28, b28, |p| {
+                each(p, Purpose::OutsideBlock, |r| r.allow = true)
+            }),
+            ("DNS elsewhere", &public, b28, b28, |p| {
+                each(p, Purpose::Dns, |r| {
+                    r.destination = vec!["192.0.2.2/32".into()]
+                })
+            }),
+            ("DNS to every address", &public, b28, b28, |p| {
+                each(p, Purpose::Dns, |r| r.destination.clear())
+            }),
+            ("DNS on another port", &public, b28, b28, |p| {
+                each(p, Purpose::Dns, |r| r.ports = vec!["5353".into()])
+            }),
+            ("a floor range not rejected", &public, b28, b28, |p| {
+                each(p, Purpose::PrivateRanges, |r| {
+                    r.destination.retain(|range| range != FLOOR[2])
+                })
+            }),
+            ("a reject beyond the floor", &public, b28, b28, |p| {
+                each(p, Purpose::PrivateRanges, |r| {
+                    r.destination.push("203.0.113.0/24".into())
+                })
+            }),
+            (
+                "a private reject inside the subnet",
+                &public,
+                b28,
+                b28,
+                |p| {
+                    each(p, Purpose::PrivateRanges, |r| {
+                        r.destination.push("192.0.2.244/32".into())
+                    })
+                },
+            ),
+            (
+                "a private reject of every address",
+                &public,
+                b28,
+                b28,
+                |p| each(p, Purpose::PrivateRanges, |r| r.destination.clear()),
+            ),
+            (
+                "a special reject of every address",
+                &public,
+                b28,
+                b28,
+                |p| each(p, Purpose::Special, |r| r.destination.clear()),
+            ),
+            (
+                "the floor in one reject, every address in the other",
+                &public,
+                b28,
+                b28,
+                |p| {
+                    each(p, Purpose::PrivateRanges, |r| {
+                        r.destination = FLOOR.map(String::from).to_vec()
+                    });
+                    each(p, Purpose::Special, |r| r.destination.clear());
+                },
+            ),
+            ("a special range not rejected", &public, b28, b28, |p| {
+                each(p, Purpose::Special, |r| {
+                    r.destination.retain(|range| range != FLOOR[8])
+                })
+            }),
+            ("a private reject on udp only", &public, b28, b28, |p| {
+                each(p, Purpose::PrivateRanges, |r| r.protocol = "udp")
+            }),
+            (
+                "the subnet left in its private range",
+                &private,
+                block(&private, 224, 28),
+                block(&private, 224, 28),
+                |p| {
+                    each(p, Purpose::PrivateRanges, |r| {
+                        r.destination
+                            .retain(|range| !range.starts_with(&FLOOR[5][..4]));
+                        r.destination.push(FLOOR[5].into());
+                    })
+                },
+            ),
+            ("an IPv6 reject of part of IPv6", &public, b28, b28, |p| {
+                each(p, Purpose::Ipv6, |r| {
+                    r.destination = vec!["2001:db8::/32".into()]
+                })
+            }),
+            ("an IPv6 reject of every address", &public, b28, b28, |p| {
+                each(p, Purpose::Ipv6, |r| r.destination.clear())
+            }),
+            ("a host allow", &public, b28, b28, |p| {
+                each(p, Purpose::Host, |r| r.allow = true)
+            }),
+            ("a host reject of every address", &public, b28, b28, |p| {
+                each(p, Purpose::Host, |r| r.destination.clear())
+            }),
+            ("a host reject of a range", &public, b28, b28, |p| {
+                each(p, Purpose::Host, |r| {
+                    r.destination.push("198.51.100.0/24".into())
+                })
+            }),
+            ("a host reject inside the block", &public, b28, b28, |p| {
+                each(p, Purpose::Host, |r| {
+                    r.destination.push("192.0.2.244/32".into())
+                })
+            }),
+            ("the internet cut", &public, b28, b28, |p| {
+                each(p, Purpose::Internet, |r| {
+                    r.destination = vec!["0.0.0.0/1".into()]
+                })
+            }),
+            (
+                "the internet a reject of every address",
+                &public,
+                b28,
+                b28,
+                |p| each(p, Purpose::Internet, |r| r.allow = false),
+            ),
+            ("the internet on tcp only", &public, b28, b28, |p| {
+                each(p, Purpose::Internet, |r| r.protocol = "tcp")
+            }),
+            (
+                "a reject of every address after the internet",
+                &public,
+                b28,
+                b28,
+                |p| {
+                    p.egress
+                        .push(PolicyRule::new(Purpose::Internet, false, vec![], "nothing"))
+                },
+            ),
+            ("an egress link", &public, b28, b28, |p| {
+                let rule =
+                    PolicyRule::new(Purpose::Link, true, vec!["192.0.2.226/32".into()], "out");
+                p.egress.push(rule.on("tcp", "80"))
+            }),
+            ("egress out of order", &public, b28, b28, |p| {
+                p.egress.swap(4, 6)
+            }),
+            ("a link on a port range", &public, b28, b28, |p| {
+                p.ingress.push(link("192.0.2.243", "tcp", "1-5"))
+            }),
+            ("a link on udp", &public, b28, b28, |p| {
+                p.ingress.push(link("192.0.2.243", "udp", "80"))
+            }),
+            ("a link on every port", &public, b28, b28, |p| {
+                p.ingress.push(link("192.0.2.243", "tcp", ""))
+            }),
+            ("a link from every source", &public, b28, b28, |p| {
+                p.ingress
+                    .push(PolicyRule::new(Purpose::Link, true, vec![], "a grant").on("tcp", "80"))
+            }),
+            ("a link reject", &public, b28, b28, |p| {
+                let mut rule = link("192.0.2.243", "tcp", "80");
+                rule.allow = false;
+                p.ingress.push(rule)
+            }),
+            ("a link from outside its block", &public, b28, b28, |p| {
+                p.ingress.push(link("192.0.2.226", "tcp", "80"))
+            }),
+            ("a front off the receipt's", &public, b28, b28, |p| {
+                p.ingress.last_mut().unwrap().source = "192.0.2.11/32".into()
+            }),
+            ("a second front", &public, b28, b28, |p| {
+                let mut rule = p.ingress.last().unwrap().clone();
+                rule.ports = vec!["443".into()];
+                p.ingress.push(rule)
+            }),
+        ];
+        for (what, site, record, theirs, edit) in cases {
+            match one(site, record, theirs, edit) {
+                Err(why) if why.contains(A) => {}
+                other => wrong.push(format!("{what}: {other:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
