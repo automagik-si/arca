@@ -2,7 +2,8 @@
 //! entry mark, so the ownership classifier names it `Kernel { entry }`.
 //!
 //! The writer sits on the journal writer and adds nothing to what that writer may reach: the project family, the
-//! classifier at every write and a free name at a create (OWNERSHIP Rule 83).
+//! classifier at every write and a free name at a create (OWNERSHIP Rule 83). Every call checks the volume's project
+//! (the family before any request, then its own `features.storage.volumes`) before it names the volume.
 
 use std::fs::File;
 use std::io::Read;
@@ -20,6 +21,9 @@ pub const BLOCK: &str = "block";
 /// The key that names one volume's incarnation: 16 random bytes as hex, set at its create and never changed, so a volume
 /// made again at the same address, even with the same size and mark, is another volume. Incus gives a volume no uuid.
 pub const INCARNATION_KEY: &str = "user.arcakernel.incarnation";
+/// The project feature that gives a project its own custom volumes. Without it, Incus answers a project's volume calls
+/// from the default project's store.
+const OWN_VOLUMES: &str = "features.storage.volumes";
 
 /// A block volume read as the writer's entry's own, with what Incus said uses it at that read.
 #[derive(Clone, PartialEq, Eq)]
@@ -86,6 +90,7 @@ impl KernelVolumes {
             return Err(refused("a volume has a size"));
         }
         let target = volume(project, pool, name);
+        self.boundary(&target)?;
         let incarnation = new_incarnation()?;
         let config = json!({
             "size": format!("{size}B"),
@@ -111,7 +116,9 @@ impl KernelVolumes {
     /// Reads the volume `name` of `pool` in `project`. One that is not this entry's own block volume is refused, and a read
     /// sends no write.
     pub fn read(&self, project: &str, pool: &str, name: &str) -> Result<KernelVolume, IncusError> {
-        self.read_volume(&volume(project, pool, name))
+        let target = volume(project, pool, name);
+        self.boundary(&target)?;
+        self.read_volume(&target)
     }
 
     /// Deletes a volume this entry owns, as the removal `removal`. A handle read for another entry is refused before any
@@ -124,6 +131,7 @@ impl KernelVolumes {
             return Err(refused("the volume was read for another entry"));
         }
         let target = volume.target();
+        self.boundary(target)?;
         let fresh = self.read_volume(target)?;
         if !fresh.used_by.is_empty() {
             return Err(refused(
@@ -137,6 +145,30 @@ impl KernelVolumes {
             Ok(_) => Err(landed(target, "the volume still reads back".to_string())),
             Err(error) => Err(landed(target, format!("the read-back failed: {error}"))),
         }
+    }
+
+    /// Refuses a volume whose project is outside the writer's family, before any request, or does not set
+    /// `features.storage.volumes` to `"true"` in its own config, which a GET of the project shows. Nothing of the volume is
+    /// asked first.
+    fn boundary(&self, target: &Target) -> Result<(), IncusError> {
+        let project = ObjectRef {
+            kind: IncusKind::Project,
+            project: target.project.clone(),
+            parent: None,
+            name: target.project.clone(),
+            uuid: None,
+        };
+        // `read_class` checks the family before it sends anything, as every read of the journal writer does.
+        let own = self
+            .writer
+            .read_class(&project)?
+            .config
+            .get(OWN_VOLUMES)
+            .cloned();
+        if own.as_deref() != Some("true") {
+            return Err(refused("the project does not keep its own volumes"));
+        }
+        Ok(())
     }
 
     /// Reads a volume: its owner first (the family checked before any request), then its document under the same ETag,
