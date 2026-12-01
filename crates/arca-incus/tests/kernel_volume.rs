@@ -23,7 +23,7 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state
 const MARK: &str = "user.arcakernel.entry";
 const ENTRY: &str = "ws1";
 const PROJECT: &str = "svc";
-const POOL: &str = "default";
+const POOL: &str = "incus";
 const GIB: u64 = 1024 * 1024 * 1024;
 
 /// A fresh temporary directory, removed when the test ends.
@@ -48,15 +48,34 @@ impl Drop for Scratch {
     }
 }
 
-/// The fixture, with a stopped virtual machine whose disk `data` is the custom volume `ws-mounted` of the pool.
+/// The fixture, with a Ceph RBD pool, a project that keeps its own volumes, and a stopped virtual machine whose disk
+/// `data` is the custom volume `ws-mounted` of the pool.
 fn start(tag: &str) -> (Scratch, FakeIncus) {
+    start_with(tag, "ceph", true)
+}
+
+/// [`start`], with the pool's driver `driver`, and the project's `features.storage.volumes` set only when `volumes`.
+fn start_with(tag: &str, driver: &str, volumes: bool) -> (Scratch, FakeIncus) {
     let dir = Scratch::new(tag);
     let mut state = FakeState::load(Path::new(FIXTURE)).expect("load the fixture");
+    state.pools.push((
+        POOL.to_string(),
+        json!({"space": {"used": 0, "total": 1u64 << 40}, "inodes": {"used": 0, "total": 1u64 << 20}}),
+    ));
+    if volumes {
+        let project = state
+            .projects
+            .iter_mut()
+            .find(|project| project["name"] == PROJECT)
+            .expect("the project");
+        project["config"]["features.storage.volumes"] = json!("true");
+    }
     state.instances.push(json!({
         "name": "vm1", "project": PROJECT, "type": "virtual-machine", "status": "Stopped", "config": {},
         "devices": {"data": {"type": "disk", "pool": POOL, "source": "ws-mounted"}}
     }));
     let fake = FakeIncus::start(&dir.0, state).expect("start the fake");
+    fake.set_pool_driver(POOL, driver);
     (dir, fake)
 }
 
@@ -308,6 +327,26 @@ fn a_volume_an_instance_mounts_names_it_in_used_by_and_is_not_deleted() {
         metadata["config"].get("user.arcakernel.retiring").is_none(),
         "{metadata}"
     );
+}
+
+#[test]
+fn a_pool_that_is_not_ceph_rbd_neither_takes_nor_gives_a_kernel_volume() {
+    for driver in ["zfs", "dir"] {
+        let (_dir, fake) = start_with(driver, driver, true);
+        made_by_hand(&fake, "ws-there", "block", json!({MARK: ENTRY}));
+        let writes = fake.writes().len();
+        let volumes = volumes(&fake);
+        refused(volumes.create(PROJECT, POOL, "ws-new", GIB));
+        refused(volumes.read(PROJECT, POOL, "ws-there"));
+        assert_eq!(fake.writes().len(), writes, "{driver}: nothing is sent");
+        assert!(
+            matches!(
+                incus_reads(&fake, "ws-new"),
+                Err(IncusError::Status { code: 404, .. })
+            ),
+            "{driver}: no volume is made"
+        );
+    }
 }
 
 #[test]
