@@ -310,6 +310,8 @@ mod tests {
     struct Record {
         files: Mutex<Vec<(String, String)>>,
         steps: Mutex<Vec<String>>,
+        /// Units `systemctl is-active` reports inactive; every other unit is active.
+        inactive: Vec<&'static str>,
     }
 
     impl Record {
@@ -339,7 +341,12 @@ mod tests {
         }
         fn run(&self, program: &str, args: &[&str]) -> Result<(), String> {
             self.step(format!("run {program} {}", args.join(" ")));
-            Ok(())
+            match args.last() {
+                Some(unit) if program == "systemctl" && self.inactive.contains(unit) => {
+                    Err(format!("{unit} is inactive"))
+                }
+                _ => Ok(()),
+            }
         }
         fn read(&self, path: &str) -> Option<String> {
             self.files
@@ -404,5 +411,20 @@ mod tests {
         let guest = SystemGuest::with(Role::Runner, Box::new(Record::default()));
         assert!(guest.ready());
         assert_eq!(ready_unit(Role::Runner), "docker.service");
+    }
+
+    #[test]
+    fn the_workspace_is_ready_once_multi_user_is_active_and_never_waits_for_docker() {
+        let ready = |role, inactive| {
+            let machine = Record {
+                inactive,
+                ..Record::default()
+            };
+            SystemGuest::with(role, Box::new(machine)).ready()
+        };
+        assert!(ready(Role::Workspace, vec!["docker.service"]));
+        assert!(!ready(Role::Workspace, vec!["multi-user.target"]));
+        assert!(!ready(Role::Runner, vec!["docker.service"]));
+        assert!(ready(Role::Runner, vec!["multi-user.target"]));
     }
 }
