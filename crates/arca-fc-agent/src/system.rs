@@ -536,4 +536,16 @@ mod tests {
             assert_eq!(machine.steps(), Vec::<String>::new(), "{installed:?}");
         }
     }
+
+    #[test]
+    fn a_workspace_takes_its_machine_id_in_capitals_as_pid_1_installs_it_in_lowercase() {
+        let machine = Record::with_file("/etc/machine-id", PID1_ID);
+        let capitals = Identity {
+            machine_id: PID1_ID.trim().to_uppercase(),
+            ..identity("192.0.2.10/32", "198.51.100.1")
+        };
+        guest(Role::Workspace, &machine)
+            .identity(&capitals)
+            .expect("the same machine-id");
+    }
 }
