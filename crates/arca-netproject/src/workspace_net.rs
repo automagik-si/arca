@@ -118,12 +118,101 @@ pub fn render(seq: u64, site: &Site, sources: &[Source<'_>]) -> Result<Vec<u8>, 
     Ok(bytes)
 }
 
-fn entry(_site: &Site, source: &Source<'_>) -> Result<Workspace, String> {
+/// The purposes of a workspace's egress, in the order its template keeps them.
+const EGRESS: [Purpose; 7] = [
+    Purpose::OutsideBlock,
+    Purpose::Dns,
+    Purpose::Dns,
+    Purpose::PrivateRanges,
+    Purpose::Ipv6,
+    Purpose::Special,
+    Purpose::Host,
+];
+
+fn entry(site: &Site, source: &Source<'_>) -> Result<Workspace, String> {
+    let gateway = check_cidr(&site.cidr, &[]).map_err(String::from)?;
     let rules = source.policy.workspace_rules();
-    let internet = rules
-        .egress
-        .iter()
-        .any(|rule| rule.purpose == Purpose::Internet && rule.allow);
+    let (fixed, rest) = rules.egress.split_at(EGRESS.len().min(rules.egress.len()));
+    let [outside, udp, tcp, private, ipv6, special, host] = fixed else {
+        return Err("its tenant policy's egress is not a workspace's".into());
+    };
+    if fixed.iter().map(|rule| rule.purpose).ne(EGRESS) {
+        return Err("its tenant policy's egress is not in the order a workspace keeps".into());
+    }
+    // The tenant policy's meaning of each field: an empty source, destination, protocol or port list is any. A
+    // reject of any source, protocol and port rejects what its destination names, and every address when it names
+    // none.
+    let any = |rule: &PolicyRule| {
+        rule.source.is_empty() && rule.protocol.is_empty() && rule.ports.is_empty()
+    };
+    let reject = |rule: &PolicyRule| !rule.allow && any(rule);
+    let dns = |rule: &PolicyRule, protocol| {
+        rule.allow
+            && rule.source.is_empty()
+            && rule.destination == [format!("{gateway}/32")]
+            && rule.protocol == protocol
+            && rule.ports == ["53"]
+    };
+    let block = source.block;
+    if !reject(outside)
+        || named(&[outside.destination.as_slice()]) != named(&[block.outside().as_slice()])
+    {
+        return Err("its tenant policy's block is not its record's".into());
+    }
+    if !dns(udp, "udp") || !dns(tcp, "tcp") {
+        return Err("its tenant policy's DNS is not the gateway's".into());
+    }
+    let (low, high) = (
+        u64::from(u32::from(gateway) & 0xffff_ff00),
+        u64::from(u32::from(gateway) | 0xff),
+    );
+    let mut floor = Vec::new();
+    for (first, last) in named(&[FLOOR.map(String::from).as_slice()]).unwrap_or_default() {
+        if first < low {
+            floor.push((first, last.min(low - 1)));
+        }
+        if last > high {
+            floor.push((first.max(high + 1), last));
+        }
+    }
+    if !reject(private)
+        || !reject(special)
+        || named(&[
+            private.destination.as_slice(),
+            special.destination.as_slice(),
+        ]) != Some(floor)
+    {
+        return Err(
+            "its tenant policy's IPv4 rejects are not the floor without the service subnet".into(),
+        );
+    }
+    if !reject(ipv6) || ipv6.destination != ["::/0"] {
+        return Err("its tenant policy's IPv6 reject is not all of IPv6".into());
+    }
+    let single = |cidr: &String| {
+        let ip = cidr
+            .strip_suffix("/32")
+            .and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+        ip.is_some_and(|ip| !block.holds(ip))
+    };
+    if !reject(host) || host.destination.is_empty() || !host.destination.iter().all(single) {
+        return Err(
+            "its tenant policy's host reject is not single addresses outside its block".into(),
+        );
+    }
+    let internet = match rest {
+        [] => false,
+        // An allow of any destination is the internet; one that names some is not.
+        [rule]
+            if rule.purpose == Purpose::Internet
+                && rule.allow
+                && any(rule)
+                && rule.destination.is_empty() =>
+        {
+            true
+        }
+        _ => return Err("its tenant policy's egress has a rule a workspace cannot carry".into()),
+    };
     let mut incoming = Vec::new();
     let mut front = None;
     for rule in &rules.ingress {
@@ -156,12 +245,39 @@ fn entry(_site: &Site, source: &Source<'_>) -> Result<Workspace, String> {
     Ok(Workspace {
         svc: source.svc.into(),
         tenant: source.tenant.into(),
-        block: source.block.text(),
+        block: block.text(),
         addr: source.addr,
         internet,
         incoming,
         front: front.filter(|_| !source.front_held),
     })
+}
+
+/// The IPv4 addresses `lists` name together, as joined `(first, last)` spans: one form for one set of addresses,
+/// however its ranges are cut. An empty list names every address, as a rule's empty destination does. None when a
+/// range is not `a.b.c.d/n`.
+fn named(lists: &[&[String]]) -> Option<Vec<(u64, u64)>> {
+    let mut spans = Vec::new();
+    for list in lists {
+        if list.is_empty() {
+            spans.push((0, u64::from(u32::MAX)));
+        }
+        for cidr in *list {
+            let (ip, length) = cidr.split_once('/')?;
+            let ip = u64::from(u32::from(ip.parse::<Ipv4Addr>().ok()?));
+            let size = 1u64 << (32 - length.parse::<u32>().ok().filter(|length| *length <= 32)?);
+            spans.push((ip & !(size - 1), (ip & !(size - 1)) + size - 1));
+        }
+    }
+    spans.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::new();
+    for (first, last) in spans {
+        match joined.last_mut() {
+            Some(span) if first <= span.1 + 1 => span.1 = span.1.max(last),
+            _ => joined.push((first, last)),
+        }
+    }
+    Some(joined)
 }
 
 /// The file the helper reads: at most [`MAX_BYTES`], a JSON object of named fields at every level, every field known
