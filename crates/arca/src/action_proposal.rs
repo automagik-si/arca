@@ -320,6 +320,13 @@ impl ActionKind {
         }
     }
 
+    /// Whether only the owner's passkey on Arca's approval page decides it (a host setup): no terminal answer and no session
+    /// approves or declines it, and no terminal is asked about it.
+    pub fn passkey_only(self) -> bool {
+        arca_approval::ArcaAction::from_name(self.as_str())
+            .is_some_and(arca_approval::ArcaAction::passkey_only)
+    }
+
     /// Whether the card says what the action takes of the node: a create from a template does.
     pub fn says_uses(self) -> bool {
         matches!(
@@ -1935,10 +1942,11 @@ pub struct ActionProposal {
 }
 
 impl ActionProposal {
-    /// Whether the owner's signed-in session may approve it: an action that deletes or erases keeps the passkey card, so
-    /// it is neither asked there nor held open for it.
+    /// Whether the owner's signed-in session may approve it: an action that deletes or erases, or that only the page
+    /// passkey decides, keeps the passkey card, so it is neither asked there nor held open for it.
     pub fn for_session(&self) -> bool {
-        ActionKind::from_name(&self.action).is_some_and(|kind| !kind.erases(&self.args))
+        ActionKind::from_name(&self.action)
+            .is_some_and(|kind| !kind.erases(&self.args) && !kind.passkey_only())
     }
 
     /// Whether the owner's signed-in session still holds it open at `now`: one it may approve, less than

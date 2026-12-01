@@ -318,7 +318,16 @@ fn a_host_setup_takes_only_the_page_passkey_never_an_ssh_signature_the_owner_tru
     assert!(check_call(&mut v, action, card, &signed, &passkey).is_ok());
     // Every other action still takes the owner's SSH hardware key.
     let delete = approval(&text_of(&fields(json!({}))));
-    assert!(check_call(&mut verifier(), ArcaAction::Delete, &target(), &args(), &delete).is_ok());
+    assert!(
+        check_call(
+            &mut verifier(),
+            ArcaAction::Delete,
+            &target(),
+            &args(),
+            &delete
+        )
+        .is_ok()
+    );
 }
 
 #[test]

@@ -196,7 +196,10 @@ fn an_ssh_signed_host_setup_statement_is_refused_even_from_a_key_the_owner_trust
     let rig = Rig::new("host-setup-ssh");
     let statement = rig.statement(HOST, &digest_of(&rig.args), 1);
     // The owner's SSH hardware key is trusted for other actions and signed the right statement: refused all the same.
-    assert_eq!(code(rig.submit(approve_statement(&rig.ssh, &statement))), "Malformed");
+    assert_eq!(
+        code(rig.submit(approve_statement(&rig.ssh, &statement))),
+        "Malformed"
+    );
     assert!(rig.waiting(), "the SSH signature spent the proposal");
     // Its nonce was not spent: the same statement under the owner's page passkey approves it.
     let answer = rig.submit(rig.by_passkey(&statement)).expect("approved");
@@ -274,7 +277,9 @@ fn owner_approval_pending_asks_no_terminal_about_a_host_setup() {
             .expect("the card is listed");
         assert_eq!(row["askedHere"], json!(false), "{}: {row}", who.token_id);
         assert!(
-            row["why"].as_str().is_some_and(|why| why.contains("passkey")),
+            row["why"]
+                .as_str()
+                .is_some_and(|why| why.contains("passkey")),
             "{row}"
         );
         assert!(

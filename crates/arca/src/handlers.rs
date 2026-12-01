@@ -2401,6 +2401,15 @@ struct PlanDecline {
 impl ToolHandler for PlanDecline {
     fn call(&self, args: Value, _caller: &Caller) -> Result<Value, CallError> {
         let mut kernel = lock(&self.kernel)?;
+        // What only the owner's page passkey decides is declined only on the approval page: the verb leaves it waiting.
+        if let Ok(PlanRef::Action(id)) = plan_argument(&args)
+            && kernel
+                .action_proposals()
+                .iter()
+                .any(|proposal| proposal.id == id && passkey_only(&json!(proposal.action)))
+        {
+            return Err(passkey_only_refused());
+        }
         decline_plan(&mut kernel, &args)
     }
 }
@@ -2631,12 +2640,38 @@ impl TerminalApproval {
     }
 }
 
-/// Whether a listed or proposed action deletes or erases: such a plan keeps the owner's passkey card.
+/// Whether a listed or proposed action deletes or erases, or only the page passkey decides it: such a plan keeps the
+/// owner's passkey card.
 fn erases(action: &Value, args: &Value) -> bool {
     action
         .as_str()
         .and_then(ActionKind::from_name)
-        .is_none_or(|kind| kind.erases(args))
+        .is_none_or(|kind| kind.erases(args) || kind.passkey_only())
+}
+
+/// Whether only the owner's passkey on the approval page decides a listed or proposed action, for every caller.
+fn passkey_only(action: &Value) -> bool {
+    action
+        .as_str()
+        .and_then(ActionKind::from_name)
+        .is_some_and(ActionKind::passkey_only)
+}
+
+/// Whether `caller`'s terminal is kept from a plan: a signed-in session from one that deletes or erases, and every
+/// terminal from one only the page passkey decides.
+fn keeps_card(action: &Value, args: &Value, caller: &Caller) -> bool {
+    passkey_only(action) || (caller.is_issued() && erases(action, args))
+}
+
+/// Why a plan only the page passkey decides waits.
+const PASSKEY_ONLY_WHY: &str = "only the owner's passkey on the approval page decides it";
+
+/// The refusal of a terminal answer or a decline for a plan only the page passkey decides. It still waits.
+fn passkey_only_refused() -> CallError {
+    CallError::Refused {
+        code: "PasskeyOnly".to_string(),
+        message: format!("{PASSKEY_ONLY_WHY}: it still waits there"),
+    }
 }
 
 impl arca_mcp::TerminalApprover for TerminalApproval {
@@ -2660,8 +2695,9 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
         if verb != "action_propose" || result["kind"] != "action" {
             return None;
         }
-        // The owner's signed-in session is never asked about a plan that deletes or erases: it keeps its passkey card.
-        if caller.is_issued() && erases(&result["action"], &result["args"]) {
+        // The owner's signed-in session is never asked about a plan that deletes or erases, and no terminal about one only
+        // the page passkey decides: it keeps its passkey card.
+        if keeps_card(&result["action"], &result["args"], caller) {
             return None;
         }
         let id = result["id"].as_str().filter(|id| id.starts_with("act-"))?;
@@ -2751,22 +2787,21 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
                 _ => return Err(forbidden()),
             }
         };
-        if caller.is_issued() {
-            let kernel = self.kernel.lock().map_err(|_| internal())?;
-            let proposal = kernel
-                .action_proposals()
-                .iter()
-                .find(|proposal| proposal.id == plan)
-                .cloned();
-            drop(kernel);
-            if let Some(proposal) = proposal
-                && erases(&json!(proposal.action), &proposal.args)
-            {
-                return Err(CallError::Refused {
-                    code: "PasskeyOnly".to_string(),
-                    message: "this plan deletes or erases: it waits for the owner's passkey on the approval page".to_string(),
-                });
+        let proposal = lock(&self.kernel)?
+            .action_proposals()
+            .iter()
+            .find(|proposal| proposal.id == plan)
+            .cloned();
+        if let Some(proposal) = proposal
+            && keeps_card(&json!(proposal.action), &proposal.args, caller)
+        {
+            if passkey_only(&json!(proposal.action)) {
+                return Err(passkey_only_refused());
             }
+            return Err(CallError::Refused {
+                code: "PasskeyOnly".to_string(),
+                message: "this plan deletes or erases: it waits for the owner's passkey on the approval page".to_string(),
+            });
         }
         let now = (self.clock)();
         // The run is made under a caller of its own, so every journal it writes says terminal approval, never the owner's.
@@ -2893,8 +2928,7 @@ impl ToolHandler for OwnerApprovalPending {
             .iter()
             .filter(|proposal| !proposal.expired(now))
         {
-            let passkey_only =
-                caller.is_issued() && erases(&json!(proposal.action), &proposal.args);
+            let passkey_card = keeps_card(&json!(proposal.action), &proposal.args, caller);
             let mut row = json!({
                 "id": proposal.id,
                 "kind": "action",
@@ -2903,10 +2937,12 @@ impl ToolHandler for OwnerApprovalPending {
                 "details": proposal.details,
                 "createdAt": proposal.created_ms,
                 "expiresAt": proposal.expires_at,
-                "askedHere": asks && !passkey_only,
+                "askedHere": asks && !passkey_card,
                 "heldForSession": held && proposal.held(now),
             });
-            if passkey_only {
+            if passkey_only(&json!(proposal.action)) {
+                row["why"] = json!(PASSKEY_ONLY_WHY);
+            } else if passkey_card {
                 row["why"] = json!(
                     "it deletes or erases: it waits for the owner's passkey on the approval page"
                 );
