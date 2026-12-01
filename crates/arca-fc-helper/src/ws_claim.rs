@@ -2204,7 +2204,8 @@ pub fn ws_sweep(host: &WsHost<'_>) -> Result<String, String> {
 /// tenant's name for it, in pool `incus`); a `hard_anomaly` fence is an `anomaly`; any other fence is `fenced`, any
 /// other claim `claimed`; a claim that cannot be read is `unreadable`, with the handle an operator's `ws-forget` names.
 /// An inventory or state folder that cannot be read is an error, never `absent`. The answer names the images it
-/// covers and every mapping of them; never the map token.
+/// covers and every mapping of them, the claim's proven bound lifetime and the lifetime a removal under way is
+/// removing; never the map token.
 pub fn ws_state(host: &WsHost<'_>, svc: &str) -> Result<String, String> {
     let svc = svc_ok(svc)?;
     let mut state = host.state(false)?;
@@ -2281,14 +2282,15 @@ pub fn ws_state(host: &WsHost<'_>, svc: &str) -> Result<String, String> {
     let answer = match claim {
         Err(unreadable) => json!({
             "svc": svc, "state": "unreadable", "covers": covers, "image": null, "imageId": null,
-            "generation": null, "boot": null, "fence": null, "handle": unreadable.handle, "mapped": mapped(None),
+            "generation": null, "boot": null, "bound": null, "removing": null, "fence": null,
+            "handle": unreadable.handle, "mapped": mapped(None),
         }),
         Ok(None) => {
             let mapped = mapped(None);
             json!({
                 "svc": svc, "state": if mapped.is_empty() { "absent" } else { "anomaly" }, "covers": covers,
-                "image": null, "imageId": null, "generation": null, "boot": null, "fence": null, "handle": null,
-                "mapped": mapped,
+                "image": null, "imageId": null, "generation": null, "boot": null, "bound": null, "removing": null,
+                "fence": null, "handle": null, "mapped": mapped,
             })
         }
         Ok(Some(claim)) => {
@@ -2302,8 +2304,8 @@ pub fn ws_state(host: &WsHost<'_>, svc: &str) -> Result<String, String> {
             };
             json!({
                 "svc": svc, "state": state, "covers": covers, "image": claim.image, "imageId": claim.image_id,
-                "generation": claim.generation, "boot": claim.boot, "fence": fence_answer(&claim), "handle": null,
-                "mapped": mapped,
+                "generation": claim.generation, "boot": claim.boot, "bound": claim.bound(),
+                "removing": claim.removing, "fence": fence_answer(&claim), "handle": null, "mapped": mapped,
             })
         }
     };
