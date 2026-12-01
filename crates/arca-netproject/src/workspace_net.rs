@@ -575,7 +575,6 @@ mod tests {
             edit(&mut file);
             (what.to_string(), serde_json::to_vec(&file).unwrap())
         };
-        let ws = |file: &mut Value| file["workspaces"][0].clone();
         let mut cases = vec![
             change("version 3", &|f| f["v"] = json!(3)),
             change("unknown field", &|f| f["x"] = json!(1)),
@@ -600,12 +599,6 @@ mod tests {
             }),
             change("tenant not an id", &|f| {
                 f["workspaces"][0]["tenant"] = json!("AAAAAAAA")
-            }),
-            change("svc twice", &|f| f["workspaces"][1]["svc"] = json!(A)),
-            change("addr twice", &|f| {
-                let first = ws(f);
-                f["workspaces"][1]["block"] = first["block"].clone();
-                f["workspaces"][1]["addr"] = first["addr"].clone();
             }),
             change("9 front ports", &|f| {
                 f["workspaces"][0]["front"]["ports"] = json!([1, 2, 3, 4, 5, 6, 7, 8, 9])
@@ -997,5 +990,46 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// What one entry says of another (a workspace or an address named twice) never fails the file: a stopped or not
+    /// yet claimed workspace proposing a running one's address is skipped and the running one applies; two slots on one
+    /// address, or a slot whose workspace the file names twice, ladder alone.
+    #[test]
+    fn a_stale_entry_on_a_claimed_address_is_skipped_and_the_claim_applies() {
+        let site = site();
+        let d = "d00d0000d00d0000d00d0000d00d0000";
+        let golden: Value = serde_json::from_slice(&golden()).unwrap();
+        let with = |svc: &str| {
+            let mut file = golden.clone();
+            let mut entry = file["workspaces"][0].clone();
+            entry["svc"] = json!(svc);
+            file["workspaces"].as_array_mut().unwrap().push(entry);
+            parse(&serde_json::to_vec(&file).unwrap(), &site)
+        };
+        let slot = |slot, svc: &str| Slot {
+            slot,
+            svc: svc.into(),
+            tenant: "aaaaaaaa".into(),
+            block: "192.0.2.240/28".into(),
+            addr: Ipv4Addr::new(192, 0, 2, 241),
+        };
+        let stale = with(d).expect("a stale entry on a claimed address is read");
+        let got = plan(&stale, &[slot(1, A)]);
+        assert_eq!(got.slots, [(1, Outcome::Apply(0))]);
+        assert_eq!(got.skipped, [B, d]);
+        let both = plan(&stale, &[slot(1, A), slot(2, d)]);
+        assert!(
+            both.slots.iter().all(
+                |(_, outcome)| matches!(outcome, Outcome::Ladder(why) if why.contains("address"))
+            ),
+            "{both:?}"
+        );
+        let twice = with(A).expect("a workspace named twice is read");
+        let got = plan(&twice, &[slot(1, A)]);
+        assert!(
+            matches!(&got.slots[..], [(1, Outcome::Ladder(why))] if why.contains("twice")),
+            "{got:?}"
+        );
     }
 }
