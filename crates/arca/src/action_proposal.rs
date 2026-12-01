@@ -3922,6 +3922,9 @@ mod tests {
         let mut store = ActionProposalStore::open(&dir.0, 1_000, None);
         let proposal = store.propose(kind, args, 1_000, None).expect("proposed");
         assert_eq!(proposal.args_digest, digest);
+        // Only the owner's page passkey decides it: no signed-in session approves it, declines it or holds it open.
+        assert!(!proposal.for_session());
+        assert!(!proposal.held(1_000));
         let reopened = ActionProposalStore::open(&dir.0, 2_000, None);
         assert_eq!(reopened.waiting(), [proposal]);
     }

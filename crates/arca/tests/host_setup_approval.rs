@@ -11,13 +11,19 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use arca::cmd_serve::HostSetupApproved;
-use arca::handlers::{ActionExecutor, run_approved_action};
+use arca::handlers::{
+    ActionExecutor, OWNER_APPROVAL_PENDING, OwnerApprovalPending, TerminalApproval,
+    run_approved_action,
+};
 use arca::kernel::Kernel;
 use arca_api::{Scope, conforms, verb};
 use arca_incus::FakeIncus;
 use arca_kernel::canon::Digest;
-use arca_mcp::{CallError, ToolHandler};
-use common::{HOST, NAMESPACE, NOW, Scratch, SkKey, caller, plan_verbs, verifier_with_passkeys};
+use arca_mcp::{CallError, Caller, TerminalApprover, ToolHandler};
+use common::{
+    HOST, NAMESPACE, NOW, Scratch, SkKey, approve_statement, caller, plan_verbs,
+    verifier_with_passkeys,
+};
 use serde_json::{Value, json};
 use webauthn::{Assert, SoftPasskey, passkey_approval};
 
@@ -43,6 +49,8 @@ struct Rig {
     executor: ActionExecutor,
     ssh: SkKey,
     passkey: SoftPasskey,
+    /// What `action_propose` answered: what a terminal is asked about.
+    proposal: Value,
     id: String,
     created: u64,
     args: Value,
@@ -85,6 +93,7 @@ impl Rig {
             passkey,
             id: proposal["id"].as_str().expect("an id").to_string(),
             created: proposal["createdAt"].as_u64().expect("a creation time"),
+            proposal,
             args,
         }
     }
@@ -162,4 +171,132 @@ fn only_the_page_passkey_statement_for_this_host_change_list_and_operator_runs_a
     assert_eq!(result["state"], "approved");
     assert!(!rig.waiting());
     assert_eq!(code(approve(HOST, &digest_of(&rig.args), 5)), "NoSuchPlan");
+}
+
+/// A caller holding a token: the admin token, a doctor or operator token, or (`oauth:…`) a session the node issued.
+fn token(id: &str, scope: Scope) -> Caller {
+    Caller {
+        token_id: id.to_string(),
+        scope,
+        tools: None,
+        limits: Default::default(),
+    }
+}
+
+/// The page passkey approves after every other way was refused, so the refusals spent nothing.
+fn the_page_passkey_still_approves(rig: &Rig) {
+    let statement = rig.statement(HOST, &digest_of(&rig.args), 9);
+    let answer = rig.submit(rig.by_passkey(&statement)).expect("approved");
+    assert_eq!(answer["result"]["state"], "approved");
+    assert!(!rig.waiting());
+}
+
+#[test]
+fn an_ssh_signed_host_setup_statement_is_refused_even_from_a_key_the_owner_trusts() {
+    let rig = Rig::new("host-setup-ssh");
+    let statement = rig.statement(HOST, &digest_of(&rig.args), 1);
+    // The owner's SSH hardware key is trusted for other actions and signed the right statement: refused all the same.
+    assert_eq!(code(rig.submit(approve_statement(&rig.ssh, &statement))), "Malformed");
+    assert!(rig.waiting(), "the SSH signature spent the proposal");
+    // Its nonce was not spent: the same statement under the owner's page passkey approves it.
+    let answer = rig.submit(rig.by_passkey(&statement)).expect("approved");
+    assert_eq!(answer["result"]["state"], "approved");
+}
+
+#[test]
+fn no_terminal_answer_approves_declines_or_is_asked_about_a_host_setup() {
+    let rig = Rig::new("host-setup-terminal");
+    let terminal = TerminalApproval {
+        kernel: Arc::clone(&rig.kernel),
+        clock: Arc::new(|| NOW),
+        actions: rig.executor.clone(),
+        oauth: None,
+    };
+    let admin = token("admin-1", Scope::Admin);
+    // The admin token's terminal is never asked: the card waits on the approval page.
+    assert!(
+        terminal
+            .pending("action_propose", &rig.proposal, &admin)
+            .is_none()
+    );
+    assert!(terminal.waiting_now(&admin).is_empty());
+    assert!(!terminal.approvable_on_stream(&rig.id, rig.created));
+    // Its yes, had it come, is refused, and the proposal still waits.
+    let answer = terminal.approve(&rig.id, rig.created, &admin);
+    assert_eq!(code(answer), "PasskeyOnly");
+    assert!(rig.waiting(), "the admin token's yes spent the proposal");
+    // The kernel arms no grant for any terminal answer, the admin token's or a signed-in session's, and the session's no
+    // declines nothing.
+    for by in ["admin-1", "oauth:mcpc-session-1"] {
+        let mut kernel = rig.kernel.lock().expect("kernel");
+        let approved = kernel.approve_action_in_terminal(&rig.id, by, rig.created, NOW);
+        assert!(approved.is_err(), "{by} armed a grant");
+        let declined = kernel.decline_action_in_session(&rig.id, by, rig.created);
+        assert_eq!(declined.ok(), Some(false), "{by} declined it");
+        drop(kernel);
+        assert!(rig.waiting(), "{by} spent the proposal");
+    }
+    the_page_passkey_still_approves(&rig);
+}
+
+#[test]
+fn owner_approval_pending_asks_no_terminal_about_a_host_setup() {
+    let rig = Rig::new("host-setup-pending");
+    let requests = rig._scratch.path("requests");
+    std::fs::create_dir(&requests).expect("the requests' directory");
+    let pending = OwnerApprovalPending {
+        kernel: Arc::clone(&rig.kernel),
+        clock: Arc::new(|| NOW),
+        requests: Arc::new(
+            arca::approval_requests::ApprovalRequests::open(&requests, None, NOW)
+                .expect("the requests open"),
+        ),
+        oauth: None,
+        page: None,
+    };
+    let terminal = TerminalApproval {
+        kernel: Arc::clone(&rig.kernel),
+        clock: Arc::new(|| NOW),
+        actions: rig.executor.clone(),
+        oauth: None,
+    };
+    for who in [
+        token("admin-1", Scope::Admin),
+        token("oauth:mcpc-session-1", Scope::Operator),
+    ] {
+        let listed = pending.call(json!({}), &who).expect("listed");
+        let row = listed["plans"]
+            .as_array()
+            .expect("plans")
+            .iter()
+            .find(|plan| plan["id"] == json!(rig.id))
+            .cloned()
+            .expect("the card is listed");
+        assert_eq!(row["askedHere"], json!(false), "{}: {row}", who.token_id);
+        assert!(
+            row["why"].as_str().is_some_and(|why| why.contains("passkey")),
+            "{row}"
+        );
+        assert!(
+            terminal
+                .waiting(OWNER_APPROVAL_PENDING, &listed, &who)
+                .is_empty()
+        );
+    }
+    assert!(rig.waiting());
+}
+
+#[test]
+fn no_token_or_session_declines_a_host_setup_with_plan_decline() {
+    let rig = Rig::new("host-setup-decline");
+    for who in [
+        token("oauth:mcpc-session-1", Scope::Doctor),
+        token("admin-1", Scope::Admin),
+        token("doctor-1", Scope::Doctor),
+    ] {
+        let declined = rig.handlers["plan_decline"].call(json!({ "plan": rig.id }), &who);
+        assert_eq!(code(declined), "PasskeyOnly", "{}", who.token_id);
+        assert!(rig.waiting(), "{} removed the card", who.token_id);
+    }
+    the_page_passkey_still_approves(&rig);
 }

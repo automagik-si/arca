@@ -1432,6 +1432,37 @@ fn action_proposals_are_listed_next_to_delete_plans_and_decline_removes_one() {
     );
 }
 
+/// A host setup card is declined on the approval page, as every other card is: only the verb and the terminals are refused.
+#[test]
+fn the_page_declines_a_host_setup_card() {
+    let (rig, _key) = Rig::new("page-host-setup-decline", true);
+    let now = rig.clock.load(Ordering::SeqCst);
+    let proposal = rig
+        .kernel
+        .lock()
+        .expect("the kernel lock")
+        .propose_action(
+            arca::action_proposal::ActionKind::HostSetup,
+            json!({ "manifest": "e".repeat(64), "executor": "operator-1" }),
+            now,
+            None,
+        )
+        .expect("a host setup proposal");
+    let (status, body) = rig.post(
+        "/approve/decline",
+        Some(ORIGIN),
+        json!({ "plan": proposal.id }),
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        rig.kernel
+            .lock()
+            .expect("the kernel lock")
+            .action_proposals()
+            .is_empty()
+    );
+}
+
 #[test]
 fn a_passkey_approval_runs_an_action_proposal_exactly_once() {
     let (rig, key) = Rig::new("page-action-approve", true);
