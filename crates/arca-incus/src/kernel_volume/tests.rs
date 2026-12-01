@@ -1071,3 +1071,73 @@ fn an_absent_volume_is_gone_only_under_a_passing_boundary() {
         .expect("advance");
     assert_eq!(next.state, Create::Gone { name });
 }
+
+#[test]
+fn a_reply_that_is_not_the_daemons_envelope_leaves_the_create_unsettled() {
+    let lab = Lab::new("foreign");
+    let volumes = lab.volumes(ENTRY);
+    let mismatched = serde_json::to_vec(&json!({"type": "error", "error_code": 500, "error": "x"}))
+        .expect("a body");
+    for (status, body, why) in [
+        (503, b"upstream timed out".to_vec(), "a gateway's 503"),
+        (409, b"<html>conflict</html>".to_vec(), "a 409 page"),
+        (409, mismatched, "an envelope whose code is not the status"),
+        (200, b"{}".to_vec(), "a 200 that is no sync envelope"),
+        (
+            202,
+            serde_json::to_vec(&json!({"type": "async", "status_code": 100, "operation": "/1.0/operations/x"}))
+                .expect("a body"),
+            "an operation",
+        ),
+    ] {
+        let (name, state) = post_meeting(&lab, &volumes, Act::Answer(status, body));
+        assert_eq!(
+            state.as_ref().map(kept),
+            Some(json!({"state": "unsettled", "name": name.as_str(), "pid": PID})),
+            "{why} is not the daemon's answer"
+        );
+    }
+}
+
+#[test]
+fn a_404_that_is_not_the_daemons_envelope_settles_nothing() {
+    let lab = Lab::new("plain-404");
+    let volumes = lab.volumes(ENTRY);
+    let (name, state) = post_meeting(&lab, &volumes, Act::Answer(500, incus_error(500)));
+    let state = state.expect("a state");
+    lab.front.on(
+        "GET",
+        &volume_url(&spec(), &name),
+        Act::Answer(404, b"404 page not found".to_vec()),
+    );
+    let next = volumes.advance(&spec(), &state, Duration::ZERO);
+    assert!(
+        matches!(next, Err(IncusError::Decode(_))),
+        "a 404 without the daemon's envelope is a failed read: {next:?}"
+    );
+    let next = volumes
+        .advance(&spec(), &state, Duration::ZERO)
+        .expect("advance");
+    assert_eq!(next.state, Create::Gone { name });
+}
+
+#[test]
+fn a_boundary_answer_that_is_not_the_daemons_envelope_is_not_believed() {
+    let lab = Lab::new("plain-200");
+    let volumes = lab.volumes(ENTRY);
+    let bare = serde_json::to_vec(&json!({"metadata": {"config": {"features.storage.volumes": "true"}}}))
+        .expect("a body");
+    lab.front.only(
+        "GET",
+        &format!("/1.0/projects/{TENANT}"),
+        Act::Answer(200, bare),
+    );
+    let begun = volumes.begin(&spec(), &VolumeName::fresh(SVC).expect("a name"));
+    assert!(
+        matches!(begun, Err(IncusError::Decode(_))),
+        "a 200 without the sync envelope is not the daemon's: {:?}",
+        begun.err()
+    );
+    assert_eq!(lab.volume_requests(), 0);
+    live(&volumes);
+}
