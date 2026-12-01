@@ -12,7 +12,7 @@
 use crate::check_cidr;
 use crate::tenant::{Block, PolicyRule, Purpose, TenantPolicy, egress_policy, parse_block};
 use arca_kernel::ownership::tenant_id_ok;
-use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -209,8 +209,8 @@ fn entry(site: &Site, hosts: &Value, source: &Source<'_>) -> Result<Workspace, S
 
 /// The file the helper reads. Refused whole only for the file's own faults: over [`MAX_BYTES`], not a JSON object with
 /// exactly `v`, `seq` and `workspaces`, another version, or over the workspace or link budget. Each entry is read on its
-/// own: a key named twice, a field unknown or of the wrong type, or a positional object makes that entry an error, and
-/// the others stand.
+/// own, from its own bytes: a key named twice, a field unknown or of the wrong type, a positional object, or a number or
+/// nesting the decoder cannot hold makes that entry an error, and the others stand.
 pub fn parse(bytes: &[u8]) -> Result<WorkspaceNet, String> {
     if bytes.len() > MAX_BYTES {
         return Err(format!(
@@ -220,16 +220,16 @@ pub fn parse(bytes: &[u8]) -> Result<WorkspaceNet, String> {
     }
     let refuse =
         |why: String| format!("the workspace policy is not a version {VERSION} file: {why}");
+    // The file's own shape only: the decoder steps over each entry without converting a number or counting its depth,
+    // so nothing inside an entry can refuse the file. A derived reader also takes a struct as a positional array.
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct File {
         v: u32,
         seq: u64,
-        workspaces: Vec<Strict>,
+        workspaces: Vec<IgnoredAny>,
     }
-    let whole =
-        serde_json::from_slice::<Value>(bytes).map_err(|error| refuse(error.to_string()))?;
-    if !whole.is_object() {
+    if bytes.trim_ascii_start().first() != Some(&b'{') {
         return Err(refuse("it is not an object".into()));
     }
     let file = serde_json::from_slice::<File>(bytes).map_err(|error| refuse(error.to_string()))?;
@@ -244,43 +244,101 @@ pub fn parse(bytes: &[u8]) -> Result<WorkspaceNet, String> {
             "the workspace policy names more than {MAX_WORKSPACES} workspaces"
         ));
     }
-    // Counted from every entry, read or not, so no entry's fault hides its links from the budget.
-    let grants = whole["workspaces"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|ws| ws["incoming"].as_array().map_or(0, Vec::len))
-        .sum::<usize>();
+    let key = |text: &[u8]| serde_json::from_slice::<String>(text).ok();
+    let list = members(bytes)
+        .chunks_exact(2)
+        .find(|pair| key(pair[0]).as_deref() == Some("workspaces"))
+        .map_or(&b"[]"[..], |pair| pair[1]);
+    let mut grants = 0;
+    let mut entries = Vec::new();
+    for raw in members(list) {
+        // The id and the links as written, whether the entry reads or not. Every link list counts, each time it is
+        // named, so no entry's fault and no list named twice hides links from the budget.
+        let mut svc = None;
+        if raw.starts_with(b"{") {
+            for pair in members(raw).chunks_exact(2) {
+                match key(pair[0]).as_deref() {
+                    Some("svc") => svc = key(pair[1]),
+                    Some("incoming") if pair[1].starts_with(b"[") => {
+                        grants += members(pair[1]).len()
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let read = serde_json::from_slice::<Strict>(raw)
+            .map_err(|error| error.to_string())
+            .and_then(|Strict { value, twice }| {
+                // A derived reader also takes a struct as a positional array; the file names every field.
+                let named = value.is_object()
+                    && value["incoming"]
+                        .as_array()
+                        .is_some_and(|grants| grants.iter().all(Value::is_object))
+                    && value
+                        .get("front")
+                        .is_some_and(|front| front.is_null() || front.is_object());
+                match twice {
+                    Some(key) => Err(format!("its key {key:?} is named twice")),
+                    None if !named => Err("an object or one of its fields is not named".into()),
+                    None => Workspace::deserialize(value).map_err(|error| error.to_string()),
+                }
+            });
+        entries.push(Entry { svc, read });
+    }
     if grants > MAX_GRANTS {
         return Err(format!(
             "the workspace policy names {grants} links; a file holds at most {MAX_GRANTS}"
         ));
     }
-    let entries = file
-        .workspaces
-        .into_iter()
-        .map(|Strict { value, twice }| {
-            let svc = value.get("svc").and_then(Value::as_str).map(String::from);
-            // A derived reader also takes a struct as a positional array; the file names every field.
-            let named = value.is_object()
-                && value["incoming"]
-                    .as_array()
-                    .is_some_and(|grants| grants.iter().all(Value::is_object))
-                && value
-                    .get("front")
-                    .is_some_and(|front| front.is_null() || front.is_object());
-            let read = match twice {
-                Some(key) => Err(format!("its key {key:?} is named twice")),
-                None if !named => Err("an object or one of its fields is not named".into()),
-                None => Workspace::deserialize(value).map_err(|error| error.to_string()),
-            };
-            Entry { svc, read }
-        })
-        .collect();
     Ok(WorkspaceNet {
         seq: file.seq,
         entries,
     })
+}
+
+/// The members of a JSON object or array the decoder has read whole, as the spans of its bytes: an array's items, or an
+/// object's keys and values in turn. Its text is split at its own commas and colons and each part trimmed; strings are
+/// stepped over, so a bracket, comma or colon in one is text. It converts nothing and keeps no stack, over at most
+/// [`MAX_BYTES`].
+fn members(json: &[u8]) -> Vec<&[u8]> {
+    let (mut depth, mut text, mut escaped, mut start) = (0usize, false, false, 0);
+    let mut all = Vec::new();
+    for (at, &byte) in json.iter().enumerate() {
+        if text {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => text = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => text = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth == 1 {
+                    start = at + 1;
+                }
+            }
+            b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    all.push(&json[start..at]);
+                    break;
+                }
+            }
+            b',' | b':' if depth == 1 => {
+                all.push(&json[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    all.into_iter()
+        .map(<[u8]>::trim_ascii)
+        .filter(|part| !part.is_empty())
+        .collect()
 }
 
 /// A JSON value as read, and the first object key it names twice at any depth, if one is.
