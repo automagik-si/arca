@@ -4,6 +4,12 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.55.0 (2026-12-01)
+
+- Merge PR 368: arca-microvm and arca-ws-keeper crate skeletons (#366 C0; Neon SHIP at 517e6e40)
+- Merge PR 370: one structured tenant policy for ACLs and workspace rules (#366 NP1; Neon + Astra SHIP at 1c2c77d2)
+- Merge PR 367: held snapshot jail keeps its slot; sweep list neither blocks nor hides a jail (#361; Neon + Astra SHIP at 09901fb4)
+
 ## 0.54.0 (2026-11-30)
 
 - Merge PR 358: Firecracker helper follow-ups (#355; Neon + Astra SHIP at 652eb568)
