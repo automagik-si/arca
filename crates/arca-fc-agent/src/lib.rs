@@ -276,7 +276,7 @@ fn read_line<R: BufRead>(reader: &mut R) -> io::Result<String> {
 }
 
 /// The shape of an identity, before any of it is applied: the guest runs commands with these values. A workspace also
-/// takes a `/32` address, routed through an on-link gateway.
+/// takes a `/32` address, spelled `/32` and no other way, routed through an on-link gateway.
 pub fn check_identity(identity: &Identity, role: Role) -> Result<(), String> {
     let hostname_ok = !identity.hostname.is_empty()
         && identity.hostname.len() <= 63
@@ -304,7 +304,7 @@ pub fn check_identity(identity: &Identity, role: Role) -> Result<(), String> {
     prefix
         .parse::<u8>()
         .ok()
-        .filter(|bits| (8..=30).contains(bits) || (role == Role::Workspace && *bits == 32))
+        .filter(|bits| (8..=30).contains(bits) || (role == Role::Workspace && prefix == "32"))
         .ok_or(match role {
             Role::Runner => "the address's prefix is not 8 to 30",
             Role::Workspace => "the address's prefix is not 8 to 30 or 32",
