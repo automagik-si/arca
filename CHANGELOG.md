@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.56.0 (2026-12-01)
+
+- Merge PR 374: guest agent workspace role (#366 AG1; Neon SHIP + Astra no code defect at ad15ffa3)
+
 ## 0.55.0 (2026-12-01)
 
 - Merge PR 368: arca-microvm and arca-ws-keeper crate skeletons (#366 C0; Neon SHIP at 517e6e40)
