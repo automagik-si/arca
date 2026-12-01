@@ -6,8 +6,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arca_incus::{
@@ -415,5 +416,104 @@ fn a_removal_never_deletes_a_volume_changed_since_its_read_nor_after_its_own_mar
     assert!(
         deleted.is_empty(),
         "a changed volume was not kept: {deleted:?}"
+    );
+}
+
+/// A socket in front of the fake that hands every request on as Incus 7.6 takes it: Incus decodes a custom volume's POST
+/// and PATCH into structs whose description is a plain string, so one that names no description stores an empty one. The
+/// front adds that empty description before the fake sees the request.
+struct Front {
+    socket: PathBuf,
+}
+
+impl Front {
+    fn start(dir: &Path, fake: &FakeIncus) -> Front {
+        let socket = dir.join("front.sock");
+        let listener = UnixListener::bind(&socket).expect("the front's socket");
+        let behind = fake.socket().to_path_buf();
+        thread::spawn(move || {
+            for client in listener.incoming().map_while(Result::ok) {
+                let behind = behind.clone();
+                thread::spawn(move || pass_on(client, &behind));
+            }
+        });
+        Front { socket }
+    }
+}
+
+/// Reads one request from `client`, hands it to the fake at `behind` as Incus would take it, and sends the answer back.
+fn pass_on(mut client: UnixStream, behind: &Path) {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if client.read(&mut byte).unwrap_or(0) == 0 {
+            return;
+        }
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).expect("a text head");
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Length: "))
+        .map_or(0, |length| length.trim().parse().expect("a length"));
+    let mut body = vec![0u8; length];
+    client.read_exact(&mut body).expect("the body");
+    let mut words = head.split(' ');
+    let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let volume_write = (method == "PATCH" && target.contains("/volumes/custom/"))
+        || (method == "POST" && target.contains("/volumes/custom?"));
+    if volume_write {
+        let mut sent: Value = serde_json::from_slice(&body).expect("a JSON body");
+        let fields = sent.as_object_mut().expect("a JSON object");
+        fields.entry("description").or_insert(json!(""));
+        body = sent.to_string().into_bytes();
+    }
+    let mut lines: Vec<&str> = head.trim_end().split("\r\n").collect();
+    lines.retain(|line| !line.starts_with("Content-Length:"));
+    let length = format!("Content-Length: {}", body.len());
+    if !body.is_empty() {
+        lines.push(&length);
+    }
+    let mut request = format!("{}\r\n\r\n", lines.join("\r\n")).into_bytes();
+    request.extend_from_slice(&body);
+    let mut fake = UnixStream::connect(behind).expect("connect to the fake");
+    fake.write_all(&request).expect("hand the request on");
+    let mut answer = Vec::new();
+    fake.read_to_end(&mut answer).expect("the fake's answer");
+    let _ = client.write_all(&answer);
+}
+
+#[test]
+fn a_removal_keeps_the_volumes_description_through_its_retiring_mark_and_finishes_with_its_handle()
+{
+    let (dir, fake) = start("described");
+    let front = Front::start(&dir.0, &fake);
+    let kept = volumes_at(&front.socket, ENTRY);
+    kept.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
+    by_hand(
+        &fake,
+        "PATCH",
+        &path("ws-aa"),
+        json!({"description": "kept"}),
+    );
+    let handle = kept.read(PROJECT, POOL, "ws-aa").expect("read");
+    fake.set_reject_delete("ws-aa");
+    assert!(
+        kept.delete(&handle, &removal()).is_err(),
+        "the DELETE was refused"
+    );
+    let marked = incus_reads(&fake, "ws-aa").expect("the volume is there");
+    assert_eq!(marked["config"][RETIRING], removal().to_hex());
+    assert_eq!(
+        marked["description"], "kept",
+        "the retiring mark keeps the description"
+    );
+    fake.clear_reject_delete();
+    let finished = kept.delete(&handle, &removal());
+    finished.expect("the same removal finishes with the handle it read");
+    let gone = incus_reads(&fake, "ws-aa");
+    assert!(
+        matches!(gone, Err(IncusError::Status { code: 404, .. })),
+        "{gone:?}"
     );
 }
