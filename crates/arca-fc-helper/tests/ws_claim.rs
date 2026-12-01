@@ -179,7 +179,8 @@ impl Volumes for FakeRbd {
         };
         if let Some((begun, go)) = gate {
             begun.send(()).expect("begun");
-            go.recv().expect("go");
+            // Bounded, so a run that fails while a map waits here still ends.
+            go.recv_timeout(Duration::from_secs(30)).expect("go");
         }
         let (id, _) = self.add(image);
         fs::File::from(out)
