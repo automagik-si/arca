@@ -2041,3 +2041,76 @@ fn an_unmap_retried_after_in_use_leaves_a_readable_claim_wherever_it_stops() {
     assert_eq!(lab.unmap(svc_id()), Ok(json!({ "unmapped": "/dev/rbd0" })));
     assert_eq!(lab.claim(svc_id()), None);
 }
+
+#[test]
+fn a_release_cut_short_after_the_kernel_removed_is_never_withdrawn_blind() {
+    // Cut short after the kernel removed (a death, or mappings that cannot be read): the next sweep, or the same
+    // release again, fences it removal_unconfirmed with the alert and a new token; the old token is spent.
+    for case in [
+        "dies, then a sweep",
+        "dies, then the same release",
+        "cannot read, then a sweep",
+    ] {
+        let lab = Lab::new();
+        lab.crashed_map(svc_id());
+        lab.sweep();
+        let old = lab.fence_token(svc_id());
+        if case.starts_with("cannot read") {
+            lab.unreadable_after_remove();
+        } else {
+            lab.rbd.world().die_in_remove = Some(true);
+        }
+        let released = catch_unwind(AssertUnwindSafe(|| lab.release(svc_id(), 1, &old)));
+        assert!(!matches!(released, Ok(Ok(_))), "{case}");
+        lab.heal();
+        assert_eq!(lab.rbd.removed(), [(0, 1)], "{case}");
+        let why = if case.ends_with("the same release") {
+            lab.release(svc_id(), 1, &old).expect_err(case)
+        } else {
+            let swept = lab.sweep();
+            swept["fenced"][0]["why"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(why.contains("may not have been its own"), "{case}: {why}");
+        let fence = lab.fence(svc_id());
+        assert_eq!(
+            (&fence["kind"], &fence["reason"]),
+            (&json!("crash_orphan"), &json!("removal_unconfirmed")),
+            "{case}"
+        );
+        let new = lab.fence_token(svc_id());
+        assert_ne!(new, old, "{case}: a new token");
+        assert!(
+            lab.release(svc_id(), 1, &old).is_err(),
+            "{case}: the old token"
+        );
+        assert_ne!(lab.state(svc_id())["state"], "absent", "{case}");
+        // The caller, having seen the alert, releases with the new token: neither the token nor the image is mapped.
+        assert_eq!(
+            lab.release(svc_id(), 1, &new),
+            Ok(json!({ "released": svc_id(), "unmapped": null })),
+            "{case}"
+        );
+        assert_eq!(lab.state(svc_id())["state"], "absent", "{case}");
+        assert_eq!(lab.rbd.removed(), [(0, 1)], "{case}");
+    }
+    // Cut short before the kernel removed: the sweep keeps the orphan and its token and unmaps nothing; the release
+    // finishes it.
+    let lab = Lab::new();
+    lab.crashed_map(svc_id());
+    lab.sweep();
+    let token = lab.fence_token(svc_id());
+    lab.rbd.world().die_in_remove = Some(false);
+    assert!(catch_unwind(AssertUnwindSafe(|| lab.release(svc_id(), 1, &token))).is_err());
+    assert_eq!(lab.sweep()["swept"], json!([]));
+    assert_eq!(lab.fence_token(svc_id()), token);
+    assert_eq!(lab.rbd.removed(), []);
+    assert_eq!(
+        lab.release(svc_id(), 1, &token),
+        Ok(json!({ "released": svc_id(), "unmapped": "/dev/rbd0" }))
+    );
+    assert_eq!(lab.rbd.removed(), [(0, 1)]);
+    assert_eq!(lab.claim(svc_id()), None);
+}
