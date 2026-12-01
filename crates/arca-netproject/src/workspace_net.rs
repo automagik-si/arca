@@ -1824,4 +1824,50 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
+
+    /// An entry the decoder cannot convert, a number past its range or nesting past its depth, is that entry's fault:
+    /// unclaimed, it is skipped and both slots keep the plan the file gives without it; in B's entry, B's slot ladders
+    /// and A's keeps its plan.
+    #[test]
+    fn an_entry_the_decoder_cannot_convert_costs_only_its_own_slot() {
+        let site = site();
+        let ledger = [
+            slot(1, A, "aaaaaaaa", "192.0.2.240/28", 241),
+            slot(2, B, "bbbbbbbb", "192.0.2.224/28", 225),
+        ];
+        let healthy = plan(&parse(GOLDEN).unwrap(), &site, &ledger);
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let mut wrong = Vec::new();
+        for (case, value) in [
+            ("a number past its range", "1e400"),
+            ("nesting past its depth", &deep),
+        ] {
+            let unclaimed =
+                golden_text("}]}", &format!(r#"}},{{"svc":"{C}","extra":{value}}}]}}"#));
+            match parse(&unclaimed) {
+                Ok(file)
+                    if file.entries.len() == 3
+                        && file.entries[2].svc.as_deref() == Some(C)
+                        && file.entries[2].read.is_err()
+                        && plan(&file, &site, &ledger)
+                            == Plan {
+                                slots: healthy.slots.clone(),
+                                skipped: vec![2],
+                            } => {}
+                other => wrong.push(format!("unclaimed, {case}: {other:?}")),
+            }
+            let in_b = golden_text(
+                r#""tenant":"bbbbbbbb","#,
+                &format!(r#""tenant":"bbbbbbbb","extra":{value},"#),
+            );
+            match parse(&in_b).map(|file| plan(&file, &site, &ledger)) {
+                Ok(Plan { slots, skipped })
+                    if slots[0] == healthy.slots[0]
+                        && matches!(slots[1], (2, Outcome::Ladder(_)))
+                        && skipped.is_empty() => {}
+                other => wrong.push(format!("in B's entry, {case}: {other:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
