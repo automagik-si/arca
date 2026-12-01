@@ -511,11 +511,56 @@ pub struct Plan {
 /// block or address than the ledger's, and when it shares its workspace or address with another slot. An entry that
 /// names no slot is skipped. None of them touches another slot's outcome.
 pub fn plan(file: &WorkspaceNet, site: &Site, ledger: &[Slot]) -> Plan {
-    let _ = (file, site, ledger);
-    Plan {
-        slots: Vec::new(),
-        skipped: Vec::new(),
-    }
+    let shared = |hit: &dyn Fn(&Slot) -> bool| ledger.iter().filter(|slot| hit(slot)).count() > 1;
+    let slots = ledger
+        .iter()
+        .map(|slot| {
+            let named = file
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.svc.as_deref() == Some(slot.svc.as_str()))
+                .collect::<Vec<_>>();
+            let fault = if shared(&|other| other.svc == slot.svc) {
+                Err("its workspace holds another slot too".to_string())
+            } else if shared(&|other| other.addr == slot.addr) {
+                Err("its address is another slot's too".into())
+            } else {
+                match named[..] {
+                    [] => Err("its workspace is not in the policy".into()),
+                    [(index, entry)] => entry.read.clone().and_then(|ws| {
+                        check(&ws, site)?;
+                        if ws.tenant != slot.tenant {
+                            Err("the policy names another tenant than its claim".into())
+                        } else if ws.block != slot.block {
+                            Err("the policy names another block than its tenant's".into())
+                        } else if ws.addr != slot.addr {
+                            Err("the policy names another address than its slot's".into())
+                        } else {
+                            Ok(index)
+                        }
+                    }),
+                    _ => Err("the policy names its workspace twice".into()),
+                }
+            };
+            (
+                slot.slot,
+                fault.map_or_else(Outcome::Ladder, Outcome::Apply),
+            )
+        })
+        .collect();
+    let skipped = file
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            ledger
+                .iter()
+                .all(|slot| entry.svc.as_deref() != Some(&slot.svc))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    Plan { slots, skipped }
 }
 
 #[cfg(test)]
