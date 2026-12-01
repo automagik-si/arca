@@ -1306,9 +1306,15 @@ fn hard_refusal(claim: &Claim) -> Option<String> {
         })
 }
 
-/// A claim from another boot: no mapping of that boot is left, so it is withdrawn when the workspace image is
-/// unmapped now; a mapping of it now is not the claim's and fences it `hard_anomaly`.
-fn other_boot(host: &WsHost<'_>, state: &State<'_>, claim: &mut Claim) -> Result<(), String> {
+/// A claim from another boot, whatever its state but `hard_anomaly`: no mapping of that boot is left, so it is
+/// withdrawn when the workspace image is unmapped now; a mapping of it now is not the claim's and fences it
+/// `hard_anomaly`. A claim whose removal was cut short is withdrawn with the alert its removal never gave, which the
+/// answer carries ([`cut_short_before_reboot`] keeps every other command from withdrawing it).
+fn other_boot(
+    host: &WsHost<'_>,
+    state: &State<'_>,
+    claim: &mut Claim,
+) -> Result<Option<String>, String> {
     let found = inventory(host)?;
     let (tagged, others) = split(&found, claim);
     if let Some(seen) = tagged.first().or(others.first()) {
@@ -1324,7 +1330,25 @@ fn other_boot(host: &WsHost<'_>, state: &State<'_>, claim: &mut Claim) -> Result
             ),
         ));
     }
-    withdraw(&state.claims, &claim.svc)
+    withdraw(&state.claims, &claim.svc)?;
+    Ok(claim.removing.map(|life| {
+        format!(
+            "workspace {}: a removal was cut short before a reboot: the idle mapping removed at /dev/rbd{} may not \
+             have been its own",
+            claim.svc, life.device
+        )
+    }))
+}
+
+/// A claim of another boot whose removal was cut short is withdrawn only by `ws-sweep`, whose answer carries its alert.
+fn cut_short_before_reboot(claim: &Claim) -> Result<(), String> {
+    match claim.removing {
+        Some(_) => Err(format!(
+            "workspace {}: a removal of it was cut short before a reboot: ws-sweep withdraws it, with its alert",
+            claim.svc
+        )),
+        None => Ok(()),
+    }
 }
 
 /// A pending claim of this boot (its map never bound, a crash or a failure on the way): withdrawn when neither its map
@@ -1689,7 +1713,8 @@ fn admit(host: &WsHost<'_>, state: &State<'_>, claim: &mut Claim, now: &str) -> 
         return Err(refused);
     }
     if claim.boot != now {
-        return other_boot(host, state, claim);
+        cut_short_before_reboot(claim)?;
+        return other_boot(host, state, claim).map(drop);
     }
     if let Some(kind) = claim.kind() {
         return Err(format!(
@@ -1921,6 +1946,7 @@ pub fn ws_unmap(host: &WsHost<'_>, svc: &str) -> Result<String, String> {
         return Err(refused);
     }
     if claim.boot != now {
+        cut_short_before_reboot(&claim)?;
         other_boot(host, &state, &mut claim)?;
         return answer(None);
     }
@@ -2086,7 +2112,7 @@ fn fence_answer(claim: &Claim) -> Value {
 /// Settles every claim a crash or a reboot left: a pending claim of this boot is withdrawn or fenced
 /// ([`recover_pending`]), a cut-short removal finished or fenced ([`recover_removing`]; a crash orphan's is finished
 /// only by its release, and fenced anew with its alert once its map token is gone), a claim of another boot
-/// withdrawn when nothing of it is mapped ([`other_boot`]). A bound claim and every fence of this boot are kept as they
+/// withdrawn when nothing of it is mapped ([`other_boot`], with its alert when its removal was cut short). A bound claim and every fence of this boot are kept as they
 /// are; a mapping no claim names is never touched. The answer lists what was settled and every fence, with its token.
 pub fn ws_sweep(host: &WsHost<'_>) -> Result<String, String> {
     let state = host.writable()?;
@@ -2119,23 +2145,28 @@ pub fn ws_sweep(host: &WsHost<'_>) -> Result<String, String> {
         let settled = if claim.kind() == Some(FenceKind::HardAnomaly) {
             None
         } else if claim.boot != now {
-            Some(other_boot(host, &state, &mut claim).map(|()| Value::Null))
+            Some(other_boot(host, &state, &mut claim).map(|alert| (Value::Null, alert)))
         } else if let Some(life) = claim.removing {
             // An unmap's removal is resumed here; a crash orphan's only by its release.
             let resume = claim.fence.is_none().then_some(By::Unmap);
             match recover_removing(host, &state, &mut claim, life, resume) {
                 Ok(None) => None,
-                settled => Some(settled.map(|id| json!(id.map(|id| format!("/dev/rbd{id}"))))),
+                settled => {
+                    Some(settled.map(|id| (json!(id.map(|id| format!("/dev/rbd{id}"))), None)))
+                }
             }
         } else if claim.fence.is_some() {
             None
         } else if claim.bound().is_none() {
-            Some(recover_pending(host, &state, &mut claim).map(|()| Value::Null))
+            Some(recover_pending(host, &state, &mut claim).map(|()| (Value::Null, None)))
         } else {
             continue;
         };
         match settled {
-            Some(Ok(unmapped)) => swept.push(json!({ "svc": svc, "unmapped": unmapped })),
+            Some(Ok((unmapped, None))) => swept.push(json!({ "svc": svc, "unmapped": unmapped })),
+            Some(Ok((unmapped, Some(alert)))) => {
+                swept.push(json!({ "svc": svc, "unmapped": unmapped, "alert": alert }));
+            }
             Some(Err(why)) => fenced.push(json!({
                 "svc": svc, "fence": fence_answer(&claim), "why": why,
             })),
