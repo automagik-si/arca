@@ -995,4 +995,466 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
     }
+
+    fn slot(slot: u8, svc: &str, tenant: &str, block: &str, last: u8) -> Slot {
+        Slot {
+            slot,
+            svc: svc.into(),
+            tenant: tenant.into(),
+            block: block.into(),
+            addr: Ipv4Addr::new(192, 0, 2, last),
+        }
+    }
+
+    /// A fault costs only the slot it names. Rendering, a workspace whose record or policy the file cannot carry is
+    /// left out and named, and the file is the one the healthy workspace gives alone. Reading and planning, slot 1 (A)
+    /// applies A's entry whatever B's entry, slot or claim says; B's slot ladders for its own reason, or B is skipped
+    /// when it holds no slot. Only a receipt whose front is not an address of its subnet stops both.
+    #[test]
+    fn a_fault_costs_only_the_slot_it_names() {
+        let mut wrong = Vec::new();
+        let site = site();
+        let hosts = hosts(&site, &RECEIPT);
+        let policies = golden_policies(&site, &hosts);
+        let sources = golden_sources(&policies, false);
+        let (b, a) = (sources[0], sources[1]);
+        let alone = render(42, &site, &hosts, &[a]).map(|rendered| rendered.bytes);
+        let stale = policy(&site, &hosts, "192.0.2.224/28", &[], &[3082]);
+        let empty = {
+            let mut empty = stale.clone();
+            empty
+                .egress
+                .iter_mut()
+                .filter(|rule| rule.purpose == Purpose::PrivateRanges)
+                .for_each(|rule| rule.destination.clear());
+            empty
+        };
+        let left = policy(
+            &site,
+            &self::hosts(&site, &RECEIPT[..1]),
+            "192.0.2.224/28",
+            &[],
+            &[3082],
+        );
+        let ranged = {
+            let mut ranged = stale.clone();
+            ranged.ingress.push(
+                PolicyRule::new(Purpose::Link, true, vec![], "")
+                    .from_address("192.0.2.226")
+                    .on("tcp", "8000-8010"),
+            );
+            ranged
+        };
+        let old_front = {
+            let mut old = stale.clone();
+            for rule in &mut old.ingress {
+                if rule.purpose == Purpose::Front {
+                    rule.source = "192.0.2.11/32".into();
+                }
+            }
+            old
+        };
+        let faults: Vec<(&str, Source<'_>)> = vec![
+            (
+                "its block's prefix out of range",
+                Source {
+                    block: "192.0.2.224/99",
+                    ..b
+                },
+            ),
+            (
+                "its block's prefix 0",
+                Source {
+                    block: "192.0.2.224/0",
+                    ..b
+                },
+            ),
+            (
+                "its block spelled /028",
+                Source {
+                    block: "192.0.2.224/028",
+                    ..b
+                },
+            ),
+            (
+                "a block of another subnet",
+                Source {
+                    block: "198.51.100.224/28",
+                    ..b
+                },
+            ),
+            (
+                "an empty private-range destination",
+                Source {
+                    policy: &empty,
+                    ..b
+                },
+            ),
+            (
+                "a policy built while a host address was gone",
+                Source { policy: &left, ..b },
+            ),
+            (
+                "a link on a port range",
+                Source {
+                    policy: &ranged,
+                    ..b
+                },
+            ),
+            (
+                "its front at the receipt's previous address",
+                Source {
+                    policy: &old_front,
+                    ..b
+                },
+            ),
+            (
+                "an address outside its block",
+                Source {
+                    addr: Ipv4Addr::new(192, 0, 2, 200),
+                    ..b
+                },
+            ),
+            (
+                "its address the node's front",
+                Source {
+                    addr: site.front,
+                    ..b
+                },
+            ),
+            ("no workspace id", Source { svc: "B", ..b }),
+        ];
+        for (case, faulty) in faults {
+            let svc = faulty.svc.to_string();
+            match render(42, &site, &hosts, &[a, faulty]) {
+                Ok(rendered)
+                    if Ok(&rendered.bytes) == alone.as_ref()
+                        && rendered.refused.len() == 1
+                        && rendered.refused[0].0 == svc => {}
+                other => wrong.push(format!("render, {case}: {other:?}")),
+            }
+        }
+        // A host address inside B's block is a host reject of both policies, never a refusal.
+        let inside = self::hosts(
+            &site,
+            &[RECEIPT[0], RECEIPT[1], Ipv4Addr::new(192, 0, 2, 226)],
+        );
+        let theirs = golden_policies(&site, &inside);
+        if render(42, &site, &inside, &golden_sources(&theirs, false))
+            .map(|rendered| rendered.bytes)
+            != Ok(GOLDEN.to_vec())
+        {
+            wrong.push("render, a host address inside B's block".into());
+        }
+
+        let ledger = || {
+            vec![
+                slot(1, A, "aaaaaaaa", "192.0.2.240/28", 241),
+                slot(2, B, "bbbbbbbb", "192.0.2.224/28", 225),
+            ]
+        };
+        let ladder = |why: &str| Outcome::Ladder(why.into());
+        let any = Outcome::Ladder("*".into());
+        let b_with =
+            |change: &dyn Fn(&mut Value)| golden_with(|file| change(&mut file["workspaces"][1]));
+        let mut cases: Vec<(
+            &str,
+            Vec<u8>,
+            Site,
+            Vec<Slot>,
+            Vec<(u8, Outcome)>,
+            Vec<usize>,
+        )> = vec![(
+            "both healthy",
+            GOLDEN.to_vec(),
+            site.clone(),
+            ledger(),
+            vec![(1, Outcome::Apply(0)), (2, Outcome::Apply(1))],
+            vec![],
+        )];
+        let mut slot2 = |case, bytes, outcome| {
+            cases.push((
+                case,
+                bytes,
+                site.clone(),
+                ledger(),
+                vec![(1, Outcome::Apply(0)), (2, outcome)],
+                vec![],
+            ))
+        };
+        let not_its = "its address is not one its block gives a workspace";
+        let link = "a link comes from outside its block or from itself";
+        let port = "a link names port 0 or is named twice";
+        let front = "its front is not the node's";
+        let ports = "its front names no port, port 0, a port twice or too many ports";
+        let block = "its block is not a tenant block of the service subnet";
+        slot2(
+            "an address outside its block",
+            b_with(&|b| b["addr"] = json!("192.0.2.200")),
+            ladder(not_its),
+        );
+        slot2(
+            "its address the node's front",
+            b_with(&|b| b["addr"] = json!("192.0.2.10")),
+            ladder(not_its),
+        );
+        slot2(
+            "a link from outside its block",
+            b_with(&|b| b["incoming"] = json!([{"addr": "192.0.2.200", "port": 80}])),
+            ladder(link),
+        );
+        slot2(
+            "a link from itself",
+            b_with(&|b| b["incoming"] = json!([{"addr": "192.0.2.225", "port": 80}])),
+            ladder(link),
+        );
+        slot2(
+            "a link from the subnet's gateway",
+            b_with(&|b| b["incoming"] = json!([{"addr": "192.0.2.1", "port": 80}])),
+            ladder(link),
+        );
+        slot2(
+            "a link on port 0",
+            b_with(&|b| b["incoming"] = json!([{"addr": "192.0.2.226", "port": 0}])),
+            ladder(port),
+        );
+        slot2(
+            "a link named twice",
+            b_with(&|b| {
+                b["incoming"] = json!([{"addr": "192.0.2.226", "port": 80}, {"addr": "192.0.2.226", "port": 80}])
+            }),
+            ladder(port),
+        );
+        slot2(
+            "its front at the receipt's previous address",
+            b_with(&|b| b["front"]["addr"] = json!("192.0.2.11")),
+            ladder(front),
+        );
+        slot2(
+            "its front the subnet's first address",
+            b_with(&|b| b["front"]["addr"] = json!("192.0.2.0")),
+            ladder(front),
+        );
+        slot2(
+            "its front the subnet's last address",
+            b_with(&|b| b["front"]["addr"] = json!("192.0.2.255")),
+            ladder(front),
+        );
+        slot2(
+            "its front the gateway",
+            b_with(&|b| b["front"]["addr"] = json!("192.0.2.1")),
+            ladder(front),
+        );
+        slot2(
+            "its front off the subnet",
+            b_with(&|b| b["front"]["addr"] = json!("198.51.100.10")),
+            ladder(front),
+        );
+        slot2(
+            "no front port",
+            b_with(&|b| b["front"]["ports"] = json!([])),
+            ladder(ports),
+        );
+        slot2(
+            "front port 0",
+            b_with(&|b| b["front"]["ports"] = json!([0])),
+            ladder(ports),
+        );
+        slot2(
+            "a front port twice",
+            b_with(&|b| b["front"]["ports"] = json!([3082, 3082])),
+            ladder(ports),
+        );
+        slot2(
+            "nine front ports",
+            b_with(&|b| b["front"]["ports"] = json!([1, 2, 3, 4, 5, 6, 7, 8, 9])),
+            ladder(ports),
+        );
+        slot2(
+            "its block's prefix out of range",
+            b_with(&|b| b["block"] = json!("192.0.2.224/99")),
+            ladder(block),
+        );
+        slot2(
+            "its block spelled /+28",
+            b_with(&|b| b["block"] = json!("192.0.2.224/+28")),
+            ladder(block),
+        );
+        slot2(
+            "its tenant no tenant id",
+            b_with(&|b| b["tenant"] = json!("B!")),
+            ladder("its tenant is not a tenant id"),
+        );
+        slot2(
+            "another tenant than its claim",
+            b_with(&|b| b["tenant"] = json!("cccccccc")),
+            ladder("the policy names another tenant than its claim"),
+        );
+        slot2(
+            "another block than its tenant's",
+            b_with(&|b| {
+                b["block"] = json!("192.0.2.208/28");
+                b["addr"] = json!("192.0.2.209")
+            }),
+            ladder("the policy names another block than its tenant's"),
+        );
+        slot2(
+            "another address than its slot's",
+            b_with(&|b| b["addr"] = json!("192.0.2.226")),
+            ladder("the policy names another address than its slot's"),
+        );
+        slot2(
+            "the slot's address of A's workspace",
+            b_with(&|b| b["addr"] = json!("192.0.2.241")),
+            ladder(not_its),
+        );
+        slot2(
+            "an unknown field",
+            b_with(&|b| b["extra"] = json!(1)),
+            any.clone(),
+        );
+        slot2(
+            "a positional link",
+            b_with(&|b| b["incoming"] = json!([["192.0.2.226", 80]])),
+            ladder("an object or one of its fields is not named"),
+        );
+        slot2(
+            "a key named twice",
+            golden_text(
+                r#""addr":"192.0.2.225","#,
+                r#""addr":"192.0.2.225","addr":"192.0.2.226","#,
+            ),
+            ladder("its key \"addr\" is named twice"),
+        );
+        slot2(
+            "its workspace named twice",
+            golden_with(|file| {
+                let b = file["workspaces"][1].clone();
+                file["workspaces"].as_array_mut().unwrap().push(b);
+            }),
+            ladder("the policy names its workspace twice"),
+        );
+        slot2(
+            "its workspace left out",
+            golden_with(|file| _ = file["workspaces"].as_array_mut().unwrap().pop()),
+            ladder("its workspace is not in the policy"),
+        );
+        cases.push((
+            "an entry with no workspace id",
+            b_with(&|b| b["svc"] = json!(7)),
+            site.clone(),
+            ledger(),
+            vec![
+                (1, Outcome::Apply(0)),
+                (2, ladder("its workspace is not in the policy")),
+            ],
+            vec![1],
+        ));
+        // B holds no slot: stopped or not claimed yet. Whatever its entry says, it is skipped.
+        for (case, bytes) in [
+            ("healthy", GOLDEN.to_vec()),
+            (
+                "on A's address",
+                b_with(&|b| b["addr"] = json!("192.0.2.241")),
+            ),
+            (
+                "in A's block",
+                b_with(&|b| {
+                    b["block"] = json!("192.0.2.240/28");
+                    b["addr"] = json!("192.0.2.242")
+                }),
+            ),
+            (
+                "its front at the receipt's previous address",
+                b_with(&|b| b["front"]["addr"] = json!("192.0.2.11")),
+            ),
+            ("unreadable", b_with(&|b| b["addr"] = json!(7))),
+            (
+                "named twice",
+                golden_with(|file| {
+                    let b = file["workspaces"][1].clone();
+                    file["workspaces"].as_array_mut().unwrap().push(b);
+                }),
+            ),
+        ] {
+            let skipped = if case == "named twice" {
+                vec![1, 2]
+            } else {
+                vec![1]
+            };
+            cases.push((
+                case,
+                bytes,
+                site.clone(),
+                ledger()[..1].to_vec(),
+                vec![(1, Outcome::Apply(0))],
+                skipped,
+            ));
+        }
+        // Slots that clash: each ladders, A's applies.
+        let mut clash = |case, extra: Slot, outcome: Outcome| {
+            let mut slots = ledger();
+            let number = extra.slot;
+            slots.push(extra);
+            cases.push((
+                case,
+                GOLDEN.to_vec(),
+                site.clone(),
+                slots,
+                vec![
+                    (1, Outcome::Apply(0)),
+                    (2, outcome.clone()),
+                    (number, outcome),
+                ],
+                vec![],
+            ));
+        };
+        clash(
+            "two slots of one workspace",
+            slot(3, B, "bbbbbbbb", "192.0.2.224/28", 226),
+            ladder("its workspace holds another slot too"),
+        );
+        clash(
+            "two slots on one address",
+            slot(3, C, "bbbbbbbb", "192.0.2.224/28", 225),
+            ladder("its address is another slot's too"),
+        );
+        let gone = "the node's front is not an address of its service subnet";
+        cases.push((
+            "a receipt whose front is the gateway",
+            GOLDEN.to_vec(),
+            Site {
+                front: Ipv4Addr::new(192, 0, 2, 1),
+                ..site.clone()
+            },
+            ledger(),
+            vec![(1, ladder(gone)), (2, ladder(gone))],
+            vec![],
+        ));
+        for (case, bytes, receipt, slots, want, skipped) in cases {
+            let Ok(file) = parse(&bytes) else {
+                wrong.push(format!("plan, {case}: the file is refused whole"));
+                continue;
+            };
+            let got = plan(&file, &receipt, &slots);
+            let matches = got.slots.len() == want.len()
+                && got
+                    .slots
+                    .iter()
+                    .zip(&want)
+                    .all(|((slot, got), (number, want))| {
+                        slot == number
+                            && (got == want || (*want == any && matches!(got, Outcome::Ladder(_))))
+                    })
+                && got.skipped == skipped;
+            let applied = got.slots.first().is_some_and(|(_, outcome)| match outcome {
+                Outcome::Apply(index) => file.entries[*index].read == Ok(golden_a()),
+                Outcome::Ladder(_) => case.starts_with("a receipt"),
+            });
+            if !matches || !applied {
+                wrong.push(format!("plan, {case}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
