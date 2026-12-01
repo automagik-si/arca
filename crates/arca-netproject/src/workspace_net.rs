@@ -1,0 +1,381 @@
+//! A workspace's network policy file, version 2: what the kernel writes for the root helper, and the bounds the helper
+//! holds it to. The file is data, never firewall text: addresses and ports, typed, which the helper's fixed templates
+//! print. The kernel renders it from each workspace's tenant policy ([`TenantPolicy::workspace_rules`]) before it
+//! commits a desired document; a render error refuses that commit in words.
+//!
+//! A link grant becomes an `incoming` item, the front a `front` (none while held), the internet a flag. Everything
+//! else a workspace's egress does is the same for every workspace, so the helper's template carries it ([`egress`])
+//! and the render only checks that the tenant policy still says it, in its order: DNS on the gateway, the service
+//! subnet outside the block, and the private, special and IPv6 rejects equal to the [`FLOOR`] per family. The host's
+//! own addresses are skipped: a packet to one is a local delivery, and the helper admits only DNS to the gateway
+//! from a workspace, so the file does not change when they do.
+use crate::check_cidr;
+use crate::destination;
+use crate::tenant::{Block, PolicyRule, Purpose, TenantPolicy, parse_block};
+use arca_kernel::ownership::tenant_id_ok;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+
+pub const VERSION: u32 = 2;
+/// The largest file the helper reads.
+pub const MAX_BYTES: usize = 64 * 1024;
+/// A node's slots are 1 to 254.
+pub const MAX_WORKSPACES: usize = 254;
+pub const MAX_GRANTS: usize = 64;
+pub const MAX_FRONT_PORTS: usize = 8;
+/// What no workspace reaches, whatever its policy: this network, the private ranges, the tailnet's CGNAT range,
+/// loopback, link-local, multicast and reserved. The helper makes each an `unreachable` route in every workspace's
+/// namespace and drops it in egress; the service subnet inside one of them is reached through more specific routes.
+pub const FLOOR: [&str; 9] = [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+
+/// The file: `{v, seq, workspaces}`, the workspaces in the order of their ids.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceNet {
+    pub v: u32,
+    /// The desired document's seq the file was rendered from.
+    pub seq: u64,
+    pub workspaces: Vec<Workspace>,
+}
+
+/// One workspace: its tenant, block and address as the kernel's record has them, and what may reach it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workspace {
+    pub svc: String,
+    pub tenant: String,
+    pub block: String,
+    pub addr: Ipv4Addr,
+    pub internet: bool,
+    pub incoming: Vec<Grant>,
+    pub front: Option<Front>,
+}
+
+/// A linked service at `addr` may open tcp `port`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub addr: Ipv4Addr,
+    pub port: u16,
+}
+
+/// The node's front may open these tcp ports.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Front {
+    pub addr: Ipv4Addr,
+    pub ports: Vec<u16>,
+}
+
+/// What the node's root-owned receipt says of its service subnet.
+#[derive(Clone, Debug)]
+pub struct Site {
+    /// The service /24.
+    pub cidr: String,
+    pub front: Ipv4Addr,
+    /// The host's public IPv4 addresses.
+    pub public: Vec<Ipv4Addr>,
+}
+
+/// One workspace as the kernel's records give it.
+pub struct Source<'a> {
+    pub svc: &'a str,
+    pub tenant: &'a str,
+    pub block: Block,
+    pub addr: Ipv4Addr,
+    pub policy: &'a TenantPolicy,
+    pub front_held: bool,
+}
+
+/// The file's bytes for document `seq`: the same for the same records, whatever the host's own addresses are.
+pub fn render(seq: u64, site: &Site, sources: &[Source<'_>]) -> Result<Vec<u8>, String> {
+    let _ = (seq, site, sources);
+    Err("not rendered yet".into())
+}
+
+/// The file the helper reads: at most [`MAX_BYTES`], every field known and typed, and within [`check`]'s bounds. A
+/// refusal is "no policy": the helper applies nothing of the file, and every table keeps the digest it has.
+pub fn parse(bytes: &[u8], site: &Site) -> Result<WorkspaceNet, String> {
+    let file = serde_json::from_slice::<WorkspaceNet>(bytes).map_err(|error| error.to_string())?;
+    check(&file, site)?;
+    Ok(file)
+}
+
+/// The bounds that need no slot record: ids, a tenant block of the service subnet, an address of that block that is
+/// not the /24's first or last, the gateway or the front, links from the same block on ports 1 to 65535, the
+/// receipt's front with 1 to [`MAX_FRONT_PORTS`] ports, and bounded counts. An entry with no slot is held to them too.
+pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
+    let _ = (file, site);
+    Ok(())
+}
+
+/// One rule of a workspace's egress chain, in order: accept or drop what goes to `to` (every address when empty), on
+/// `protocol` and `port` when named.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EgressRule {
+    pub accept: bool,
+    pub to: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// A checked entry's egress, the order the tenant policy holds it in: DNS on the gateway, its own block but the
+/// /24's last address, then drops of the floor, the rest of the /24 and the host's public addresses, the internet when
+/// the entry has it, and a drop of everything else.
+pub fn egress(ws: &Workspace, site: &Site) -> Result<Vec<EgressRule>, String> {
+    let _ = (ws, site);
+    Ok(Vec::new())
+}
+
+/// A slot as root's ledger records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub slot: u8,
+    pub svc: String,
+    pub tenant: String,
+    pub block: String,
+    pub addr: Ipv4Addr,
+}
+
+/// What the helper does with one slot of a parsed file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Build the slot's tables from the file's workspace at this index.
+    Apply(usize),
+    /// Take this slot alone down the ladder, for this reason; every other slot keeps its tables.
+    Ladder(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// Each ledger slot, in the ledger's order.
+    pub slots: Vec<(u8, Outcome)>,
+    /// The workspaces of the file that hold no slot (stopped, or not claimed yet): nothing is made for them.
+    pub skipped: Vec<String>,
+}
+
+/// Each slot of a parsed file against root's ledger. A slot whose workspace the file leaves out, or names with another
+/// tenant, block or address, ladders alone; a workspace with no slot is skipped. Neither refuses the file.
+pub fn plan(file: &WorkspaceNet, ledger: &[Slot]) -> Plan {
+    let _ = (file, ledger);
+    Plan {
+        slots: Vec::new(),
+        skipped: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tenant::egress_policy;
+    use serde_json::{Value, json};
+
+    const A: &str = "0123456789abcdef0123456789abcdef";
+    const B: &str = "fedcba9876543210fedcba9876543210";
+
+    fn site() -> Site {
+        Site {
+            cidr: "192.0.2.0/24".into(),
+            front: Ipv4Addr::new(192, 0, 2, 10),
+            public: vec![
+                Ipv4Addr::new(198, 51, 100, 7),
+                Ipv4Addr::new(203, 0, 113, 9),
+            ],
+        }
+    }
+
+    /// The node's own addresses as Incus reports them: an uplink, a tailnet address, the service bridge, an IPv6 one.
+    fn hosts() -> Value {
+        json!([
+            "198.51.100.7/24",
+            "203.0.113.9/32",
+            "192.0.2.1/24",
+            "2001:db8::1/64"
+        ])
+    }
+
+    fn block(text: &str, cidr: &str) -> Block {
+        parse_block(text, cidr).unwrap()
+    }
+
+    /// A tenant service's policy as the kernel builds it: the gateway's management port (which a workspace drops),
+    /// each link, the front to `front` ports, and the tenant egress of its block.
+    fn policy(
+        site: &Site,
+        block: Block,
+        links: &[(&str, u16)],
+        front: &str,
+        hosts: &Value,
+    ) -> TenantPolicy {
+        let gateway = check_cidr(&site.cidr, &[]).unwrap();
+        let from = |purpose, address: &str, ports: &str| {
+            PolicyRule::new(purpose, true, vec![], "a grant")
+                .from_address(address)
+                .on("tcp", ports)
+        };
+        let mut ingress = vec![from(Purpose::Management, &gateway.to_string(), "8443")];
+        for (address, port) in links {
+            ingress.push(from(Purpose::Link, address, &port.to_string()));
+        }
+        if !front.is_empty() {
+            ingress.push(from(Purpose::Front, &site.front.to_string(), front));
+        }
+        TenantPolicy {
+            ingress,
+            egress: egress_policy(gateway, hosts, Some(block), &[]),
+        }
+    }
+
+    fn two(hosts: &Value) -> [(TenantPolicy, &'static str, Block, Ipv4Addr); 2] {
+        let cidr = "192.0.2.0/24";
+        let a = block("192.0.2.240/28", cidr);
+        let b = block("192.0.2.224/28", cidr);
+        [
+            (
+                policy(&site(), b, &[], "3082", hosts),
+                "bbbbbbbb",
+                b,
+                Ipv4Addr::new(192, 0, 2, 225),
+            ),
+            (
+                policy(&site(), a, &[("192.0.2.243", 8080)], "3082", hosts),
+                "aaaaaaaa",
+                a,
+                Ipv4Addr::new(192, 0, 2, 241),
+            ),
+        ]
+    }
+
+    fn sources<'a>(
+        two: &'a [(TenantPolicy, &'static str, Block, Ipv4Addr); 2],
+        held: &str,
+    ) -> Vec<Source<'a>> {
+        two.iter()
+            .zip([B, A])
+            .map(|((policy, tenant, block, addr), svc)| Source {
+                svc,
+                tenant,
+                block: *block,
+                addr: *addr,
+                policy,
+                front_held: svc == held,
+            })
+            .collect()
+    }
+
+    fn golden() -> Vec<u8> {
+        include_bytes!("../tests/golden/workspace-net-v2.json")
+            .trim_ascii_end()
+            .to_vec()
+    }
+
+    #[test]
+    fn the_policy_file_refuses_what_root_would_and_reads_the_golden() {
+        let site = site();
+        let file = parse(&golden(), &site).expect("the golden file reads");
+        assert_eq!((file.v, file.seq, file.workspaces.len()), (2, 42, 2));
+        let text: Value = serde_json::from_slice(&golden()).unwrap();
+        let change = |what: &str, edit: &dyn Fn(&mut Value)| {
+            let mut file = text.clone();
+            edit(&mut file);
+            (what.to_string(), serde_json::to_vec(&file).unwrap())
+        };
+        let ws = |file: &mut Value| file["workspaces"][0].clone();
+        let mut cases = vec![
+            change("version 3", &|f| f["v"] = json!(3)),
+            change("unknown field", &|f| f["x"] = json!(1)),
+            change("unknown entry field", &|f| {
+                f["workspaces"][0]["slot"] = json!(1)
+            }),
+            change("addr off the /24", &|f| {
+                f["workspaces"][0]["addr"] = json!("198.51.100.5")
+            }),
+            change("addr .255", &|f| {
+                f["workspaces"][0]["addr"] = json!("192.0.2.255")
+            }),
+            change("lowest /28", &|f| {
+                f["workspaces"][0]["block"] = json!("192.0.2.0/28");
+                f["workspaces"][0]["addr"] = json!("192.0.2.5");
+            }),
+            change("a /27", &|f| {
+                f["workspaces"][1]["block"] = json!("192.0.2.224/27")
+            }),
+            change("svc not an id", &|f| {
+                f["workspaces"][0]["svc"] = json!("ws")
+            }),
+            change("tenant not an id", &|f| {
+                f["workspaces"][0]["tenant"] = json!("AAAAAAAA")
+            }),
+            change("svc twice", &|f| f["workspaces"][1]["svc"] = json!(A)),
+            change("addr twice", &|f| {
+                let first = ws(f);
+                f["workspaces"][1]["block"] = first["block"].clone();
+                f["workspaces"][1]["addr"] = first["addr"].clone();
+            }),
+            change("9 front ports", &|f| {
+                f["workspaces"][0]["front"]["ports"] = json!([1, 2, 3, 4, 5, 6, 7, 8, 9])
+            }),
+            change("no front port", &|f| {
+                f["workspaces"][0]["front"]["ports"] = json!([])
+            }),
+            change("front port twice", &|f| {
+                f["workspaces"][0]["front"]["ports"] = json!([3082, 3082])
+            }),
+            change("front port 0", &|f| {
+                f["workspaces"][0]["front"]["ports"] = json!([0])
+            }),
+            change("front not the receipt's", &|f| {
+                f["workspaces"][0]["front"]["addr"] = json!("192.0.2.11")
+            }),
+            change("port 0", &|f| {
+                f["workspaces"][0]["incoming"][0]["port"] = json!(0)
+            }),
+            change("port 65536", &|f| {
+                f["workspaces"][0]["incoming"][0]["port"] = json!(65536)
+            }),
+            change("grant twice", &|f| {
+                let grant = f["workspaces"][0]["incoming"][0].clone();
+                f["workspaces"][0]["incoming"] = json!([grant.clone(), grant]);
+            }),
+            change("65 grants", &|f| {
+                f["workspaces"][0]["incoming"] = json!(
+                    (1..=65)
+                        .map(|port| json!({"addr": "192.0.2.243", "port": port}))
+                        .collect::<Vec<_>>()
+                );
+            }),
+        ];
+        for from in [
+            "192.0.2.1",
+            "198.51.100.7",
+            "100.64.0.1",
+            "192.0.2.226",
+            "192.0.2.241",
+            "192.0.2.255",
+        ] {
+            let what = format!("link from {from}");
+            cases.push(change(&what, &|f| {
+                f["workspaces"][0]["incoming"][0]["addr"] = json!(from)
+            }));
+        }
+        let mut big = golden();
+        big.resize(MAX_BYTES + 1024, b' ');
+        cases.push(("65 KiB".into(), big));
+        for (what, bytes) in cases {
+            assert!(parse(&bytes, &site).is_err(), "{what} is read");
+        }
+    }
+}

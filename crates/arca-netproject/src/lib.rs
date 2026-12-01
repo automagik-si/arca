@@ -5,6 +5,7 @@
 pub mod destination;
 pub mod routes;
 pub mod tenant;
+pub mod workspace_net;
 
 use arca_kernel::{
     desired::PluginId,
