@@ -5057,7 +5057,7 @@ fn destinations_mismatch(
 
 /// The host's addresses as the service plugin observes them (`Observe::HostAddresses`), so a handler judges a
 /// destination over the very list the rules are built from.
-fn host_observation(read: &dyn arca_incus::IncusRead) -> Result<Value, CallError> {
+pub(crate) fn host_observation(read: &dyn arca_incus::IncusRead) -> Result<Value, CallError> {
     arca_providers::incus::host_networks(read)
         .map(|networks| arca_providers::incus::host_addresses_value(&networks))
         .map_err(|_| internal())
@@ -7504,6 +7504,7 @@ pub(crate) fn adopted_config(
         adopted: true,
         creating: false,
         vm: None,
+        backend: None,
         tenant: None,
         // The device is the instance's own, so a record made again from the instance says it has the access. Only an
         // instance of the node's own project is read for it, and `adopt_services` keeps it only for this node's socket.
@@ -7872,6 +7873,7 @@ fn service_config(parts: ServiceParts<'_>) -> Result<crate::service::ServiceConf
         adopted: false,
         creating: false,
         vm: None,
+        backend: None,
         tenant: None,
         kernel_access: parts.kernel_access,
         destinations: Vec::new(),
@@ -7964,6 +7966,7 @@ fn vm_service_config(
             vendor_data,
             settings: settings.replaced,
         }),
+        backend: None,
         tenant: None,
         kernel_access: None,
         destinations: Vec::new(),
@@ -8078,6 +8081,25 @@ impl ServiceHandler {
         now: u64,
     ) -> Result<Value, CallError> {
         let id = config.entry_id();
+        if config.backend.is_some() {
+            crate::workspace::create(&self.cfg, config)?;
+            let saved = lock(&self.kernel)?.propose(changes, now);
+            if saved.is_err() {
+                let recorded = lock(&self.kernel)?
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.id.0 == id);
+                if !recorded {
+                    crate::workspace::remove(&self.cfg, config)?;
+                }
+                return Err(internal());
+            }
+            if config.start {
+                crate::workspace::start(&self.cfg, config)?;
+            }
+            let live = crate::workspace::live(&self.cfg, config)?;
+            return Ok(crate::service::view(config, Some(&live)));
+        }
         let (outcomes, attempt) = {
             let mut kernel = lock(&self.kernel)?;
             let attempt = if config.start
@@ -8806,7 +8828,14 @@ impl ServiceHandler {
                     if config.function.is_some() {
                         continue;
                     }
-                    let live = service_live_in(&rows, &config.project, &config.instance);
+                    let workspace = config
+                        .backend
+                        .as_ref()
+                        .map(|_| crate::workspace::live(&self.cfg, config))
+                        .transpose()?;
+                    let live = workspace
+                        .as_ref()
+                        .or_else(|| service_live_in(&rows, &config.project, &config.instance));
                     let mut view = lock(&self.kernel)?.service_view(&entry.id, config, live);
                     // A machine on a host bridge takes its address from that network: it is in no record, and the
                     // list reads no live state. Said so, so an empty address is not read as "has none".
@@ -8854,7 +8883,14 @@ impl ServiceHandler {
                     .into_iter()
                     .find(|(_, config)| config.name == name);
                 if let Some((entry, config)) = record {
-                    let live = service_live_in(&rows, &config.project, &config.instance);
+                    let workspace = config
+                        .backend
+                        .as_ref()
+                        .map(|_| crate::workspace::live(&self.cfg, &config))
+                        .transpose()?;
+                    let live = workspace
+                        .as_ref()
+                        .or_else(|| service_live_in(&rows, &config.project, &config.instance));
                     let mut view = lock(&self.kernel)?.service_view(&entry.id, &config, live);
                     // A machine on a host bridge has its address only in its live state, so this one call reads the
                     // state of this one instance, when it runs. A service on the service network has its address
@@ -8984,6 +9020,9 @@ impl ServiceHandler {
                 let Some((entry, config)) = record else {
                     return Err(service_not_found(format!("service {name}: not found")));
                 };
+                if config.backend.is_some() {
+                    return Ok(crate::workspace::logs(&self.cfg, &config, lines as usize));
+                }
                 let row =
                     service_live_in(&rows, &config.project, &config.instance).ok_or_else(|| {
                         service_refused(format!("service {name}: its instance is gone"))
@@ -9163,7 +9202,9 @@ impl ServiceHandler {
                             _ => internal(),
                         })?
                 };
-                self.logout_before_remove(&entry, &config, caller);
+                if config.backend.is_none() {
+                    self.logout_before_remove(&entry, &config, caller);
+                }
                 // The edges this service is linked to, with the addresses they allow the PROXY header from now: the
                 // removal takes its grant off each, and its Caddyfile is written again once the removal ran.
                 let edges = service_entries(&entries)
@@ -9177,6 +9218,21 @@ impl ServiceHandler {
                     .map(|(edge, cfg)| (edge.id, crate::route::linked(&cfg.incoming)))
                     .collect::<Vec<_>>();
                 let _write = self.writes.lock().map_err(|_| internal())?;
+                if config.backend.is_some() {
+                    let current = crate::workspace::record(
+                        lock(&self.kernel)?.entries(),
+                        &config.project,
+                        &config.instance,
+                    );
+                    if current.as_ref().and_then(|current| current.id.as_ref())
+                        != config.id.as_ref()
+                    {
+                        return Err(service_not_found(format!(
+                            "service {name}: its record changed"
+                        )));
+                    }
+                    crate::workspace::remove(&self.cfg, &config)?;
+                }
                 let removal = lock(&self.kernel)?
                     .remove_service_spent(spent, now)
                     .map_err(|error| match error {
@@ -9618,6 +9674,8 @@ impl ServiceHandler {
                     let mut config =
                         vm_service_config(&name, &content, args.get("settings"), place, pool, now)?;
                     config.destinations = destinations.clone();
+                    config.backend =
+                        crate::workspace::select(&self.cfg, tenant_id, &config, &all_entries)?;
                     let deploy =
                         tenants::open_deploy(&self.cfg, tenant.as_ref(), &args, caller, &id, now)?;
                     self.place_in_tenant(&mut config, tenant.as_ref(), &all_entries, deploy);

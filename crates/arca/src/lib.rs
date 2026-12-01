@@ -70,6 +70,7 @@ mod service_rebind;
 pub mod storage;
 pub mod support_reports;
 pub mod vm_import;
+mod workspace;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;

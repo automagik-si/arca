@@ -23,6 +23,7 @@ arca-kernel.workspace = true
 arca-link.workspace = true
 arca-mcp.workspace = true
 arca-metrics.workspace = true
+arca-fc-agent.workspace = true
 arca-microvm.workspace = true
 arca-netproject.workspace = true
 arca-postgres.workspace = true

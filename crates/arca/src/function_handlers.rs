@@ -669,6 +669,7 @@ impl ServiceHandler {
             adopted: false,
             creating: false,
             vm: None,
+            backend: None,
             tenant: None,
             kernel_access: None,
             destinations,

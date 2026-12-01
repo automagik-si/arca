@@ -92,6 +92,9 @@ fn node_config(
             config["listen"][key] = value.clone();
         }
     }
+    if let Some(runners) = node.get("runners") {
+        config["runners"] = runners.clone();
+    }
     if let Some(origin) = node.get("approvalOrigin") {
         config["approvalOrigin"] = origin.clone();
     }
@@ -740,3 +743,70 @@ fn a_machine_gone_before_its_state_is_read_is_no_problem() {
 
 #[path = "tenants/token_binding.rs"]
 mod token_binding;
+
+#[test]
+fn cloud_workspace_create_uses_the_opt_in_and_records_the_backend() {
+    let template_name = "cloud-automagik-workspace";
+    let mut caps = policy();
+    caps["defaultCaps"]["virtualMachines"] = json!(2);
+    let mut rig = two_tenants(caps);
+    rig.kernel_config["workspaceMicrovm"] = json!({"tenant": A, "rootfs": "workspace.ext4"});
+    let subnet = format!("{}/28", std::net::Ipv4Addr::new(10, 0, 0, 0));
+    rig.node["runners"] = json!({"pools": [{
+        "name": "jobs", "binding": "test", "launcher": "firecracker",
+        "budget": {"cpu": 2, "memory": "2GiB"},
+        "classes": [{"labels": ["test"], "cpu": 2, "memory": "2GiB", "max": 1}],
+        "firecracker": {
+            "kernel": "vmlinux", "rootfs": "runner.ext4", "subnet": subnet,
+            "helper": ["sh", "-c", "case \"$1 $2\" in 'workspace create') exit 0;; 'workspace inspect') printf '{\"root\":\"/jail/root\",\"running\":false}';; *) exit 1;; esac", "helper"]
+        }
+    }]});
+    let mut template = vm_template();
+    template["name"] = json!(template_name);
+    template["ports"] = json!([3082]);
+    template["settings"] = json!({"reach": "cloud"});
+    rig.template(template_name, template);
+    let rig = rig.restart();
+    let create = |rig: &Rig, tenant: &str, name: &str| {
+        rig.call_as(
+            "service_create",
+            json!({"tenant": tenant, "name": name, "template": template_name, "start": false}),
+            Some(&["service_create"]),
+        )
+    };
+    let made = create(&rig, A, "workspace").unwrap();
+    assert_eq!(made["state"], "stopped");
+    assert!(made["ipv4"].is_string());
+    assert_eq!(refusal(create(&rig, A, "second")).0, "WorkspaceMicrovm");
+    assert_eq!(create(&rig, B, "workspace").unwrap()["state"], "stopped");
+    let requests = rig.fake().service_requests();
+    let created: Vec<Value> = requests
+        .iter()
+        .filter(|request| request.method == "POST" && request.path.starts_with("/1.0/instances?"))
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert!(
+        created
+            .iter()
+            .any(|body| body["name"] == format!("workspace-{B}"))
+    );
+    assert!(
+        !created
+            .iter()
+            .any(|body| body["name"] == format!("workspace-{A}"))
+    );
+
+    let mut rig = rig;
+    rig.kernel_config
+        .as_object_mut()
+        .unwrap()
+        .remove("workspaceMicrovm");
+    let rig = rig.restart();
+    let usage = rig.call("tenant_usage", json!({"id": A})).unwrap();
+    let workspace = &usage["instances"][0];
+    assert_eq!(workspace["service"], "workspace");
+    assert_eq!(workspace["kind"], "vm");
+    assert_eq!(workspace["limitsCpu"], "2");
+    assert_eq!(workspace["limitsMemory"], "4GiB");
+    assert_eq!(workspace["rootDiskSize"], "20GiB");
+}

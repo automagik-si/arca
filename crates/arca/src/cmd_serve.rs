@@ -601,6 +601,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                 &cfg.state_dir,
             )
             .with_tenants(tenant_projects.clone())
+            .with_workspace(Arc::new(cfg.clone()), Arc::clone(&kernel))
             .with_after_start(Arc::new(move |project, instance| {
                 guest_secrets.deliver(project, instance)
             })),

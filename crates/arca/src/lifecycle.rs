@@ -81,6 +81,7 @@ pub struct InstanceLifecycle {
     gate: Mutex<u64>,
     after_start: Option<AfterStart>,
     after_stop: Option<AfterStop>,
+    workspace: Option<(Arc<crate::config::NodeConfig>, Arc<Mutex<Kernel>>)>,
 }
 
 impl std::fmt::Debug for InstanceLifecycle {
@@ -121,6 +122,7 @@ impl InstanceLifecycle {
             gate: Mutex::new(0),
             after_start: None,
             after_stop: None,
+            workspace: None,
         }
     }
 
@@ -131,6 +133,92 @@ impl InstanceLifecycle {
     ) -> InstanceLifecycle {
         self.tenants = Some(tenants);
         self
+    }
+
+    pub(crate) fn with_workspace(
+        mut self,
+        cfg: Arc<crate::config::NodeConfig>,
+        kernel: Arc<Mutex<Kernel>>,
+    ) -> Self {
+        self.workspace = Some((cfg, kernel));
+        self
+    }
+
+    fn workspace_record(
+        &self,
+        project: &str,
+        instance: &str,
+    ) -> Result<Option<crate::service::ServiceConfig>, CallError> {
+        let Some((_, kernel)) = &self.workspace else {
+            return Ok(None);
+        };
+        let kernel = kernel
+            .lock()
+            .map_err(|_| refused("InstanceUnknown", "could not read the service record"))?;
+        Ok(crate::workspace::record(
+            kernel.entries(),
+            project,
+            instance,
+        ))
+    }
+
+    fn workspace_state(
+        &self,
+        record: &crate::service::ServiceConfig,
+    ) -> Result<InstanceState, CallError> {
+        let (node, _) = self.workspace.as_ref().expect("workspace record");
+        let running = crate::workspace::running(node, record)?;
+        Ok(InstanceState {
+            project: record.project.clone(),
+            name: record.instance.clone(),
+            kind: crate::service::VM_KIND.into(),
+            uuid: None,
+            own_config: Default::default(),
+            own_devices: Default::default(),
+            status: if running { "Running" } else { "Stopped" }.into(),
+        })
+    }
+
+    fn workspace_action(
+        &self,
+        action: StateAction,
+        record: &crate::service::ServiceConfig,
+    ) -> Result<Done, CallError> {
+        let (node, _) = self.workspace.as_ref().expect("workspace record");
+        let (changed, outcome) = match action {
+            StateAction::Stop => {
+                let changed = crate::workspace::stop(node, record)?;
+                (
+                    changed,
+                    if changed {
+                        "stopped"
+                    } else {
+                        "already_stopped"
+                    },
+                )
+            }
+            StateAction::Start => {
+                crate::workspace::start(node, record)?;
+                (true, "started")
+            }
+            StateAction::Restart => {
+                crate::workspace::stop(node, record)?;
+                crate::workspace::start(node, record)?;
+                (true, "restarted")
+            }
+        };
+        let state = self.workspace_state(record)?;
+        let message = format!(
+            "workspace {} is {}",
+            record.name,
+            state.status.to_ascii_lowercase()
+        );
+        Ok(Done {
+            state,
+            changed,
+            outcome,
+            message,
+        })
     }
 
     /// The state writer for this call: the configured family, and the tenant projects as they are now.
@@ -167,6 +255,9 @@ impl InstanceLifecycle {
     /// Reads the instance and checks that it is Arca's: in the kernel's project family, and a kernel object by its own
     /// config at the current retained set. Anything else is refused in plain words.
     pub fn target(&self, project: &str, instance: &str) -> Result<InstanceState, CallError> {
+        if let Some(record) = self.workspace_record(project, instance)? {
+            return self.workspace_state(&record);
+        }
         if !self.changer().allows(project) {
             return Err(not_arca(
                 project,
@@ -249,6 +340,28 @@ impl InstanceLifecycle {
         proposal: Option<&str>,
         now_ms: u64,
     ) -> Result<Value, CallError> {
+        let writes = if self.workspace_record(project, instance)?.is_some() {
+            let (_, kernel) = self.workspace.as_ref().expect("workspace record");
+            Some(
+                kernel
+                    .lock()
+                    .map_err(|_| refused("InstanceUnknown", "could not read the service record"))?
+                    .write_gate(),
+            )
+        } else {
+            None
+        };
+        let _write = writes
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner));
+        let workspace = if writes.is_some() {
+            Some(
+                self.workspace_record(project, instance)?
+                    .ok_or_else(|| refused("InstanceUnknown", "the workspace was removed"))?,
+            )
+        } else {
+            None
+        };
         let mut last = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         *last += 1;
         let id = format!("ia-{now_ms}-{}", *last);
@@ -269,7 +382,16 @@ impl InstanceLifecycle {
                 "the instance action journal could not be written, so nothing was changed",
             )
         })?;
-        let outcome = self.act(action, project, instance, &id);
+        let outcome = if let Some(record) = &workspace {
+            self.workspace_action(action, record)
+                .map_err(|refusal| Stopped {
+                    refusal,
+                    uuid: None,
+                    was: None,
+                })
+        } else {
+            self.act(action, project, instance, &id)
+        };
         // Seen stopped, or stopped and started again by Incus: nothing left running in it runs any more. A restart that
         // left it stopped and was followed by a start saw it stopped too. A restart whose end is not known yet (end word
         // `unknown`, code InstanceRestartUnknown) is an error and clears nothing.
@@ -324,7 +446,8 @@ impl InstanceLifecycle {
             Ok(done) => done,
             Err(stopped) => return Err(stopped.refusal),
         };
-        if action != StateAction::Stop
+        if workspace.is_none()
+            && action != StateAction::Stop
             && done.state.status == "Running"
             && let Some(after_start) = &self.after_start
         {

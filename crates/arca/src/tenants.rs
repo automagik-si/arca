@@ -422,7 +422,17 @@ pub(super) fn sync_front_held(
             open.get(&(tenant.id.clone(), deploy.clone()))
                 .is_some_and(|deploy| deploy.provisional(now))
         });
-        let wanted = if provisional { None } else { front.clone() };
+        let unconfirmed_workspace = record.backend.is_some()
+            && tenant.deploy.as_ref().is_some_and(|id| {
+                !open
+                    .get(&(tenant.id.clone(), id.clone()))
+                    .is_some_and(|deploy| deploy.confirmed)
+            });
+        let wanted = if provisional || unconfirmed_workspace {
+            None
+        } else {
+            front.clone()
+        };
         if tenant.front == wanted {
             continue;
         }
@@ -430,6 +440,9 @@ pub(super) fn sync_front_held(
             front: wanted,
             ..tenant
         });
+        if record.backend.is_some() {
+            crate::workspace::sync_network(cfg, &record)?;
+        }
         // Only the ACL follows: no environment value is rendered again.
         record.environment_patch = Some(BTreeSet::new());
         changes.push(crate::desired_store::EntryChange::Put(service_entry(
@@ -1136,6 +1149,21 @@ fn tenant_rows(read: &UnixIncus, scope: &TenantScope) -> Result<Vec<Value>, Call
     )
 }
 
+fn tenant_instances(
+    node: &NodeConfig,
+    read: &UnixIncus,
+    scope: &TenantScope,
+    entries: &[Entry],
+) -> Result<Vec<Value>, CallError> {
+    let mut rows = tenant_rows(read, scope)?;
+    for (_, config) in service_entries(entries) {
+        if config.project == scope.project && config.backend.is_some() {
+            rows.push(crate::workspace::live(node, &config)?);
+        }
+    }
+    Ok(rows)
+}
+
 fn status_json(scope: &TenantScope, entries: &[Entry], instances: Option<usize>) -> Value {
     let held = used(scope, entries);
     let mut status = json!({
@@ -1315,7 +1343,7 @@ impl ToolHandler for TenantHandler {
             }
             "tenant_status" => {
                 let scope = scope_of(&self.cfg, id_arg(&args)?, &entries)?;
-                let instances = tenant_rows(&read, &scope)?.len();
+                let instances = tenant_instances(&self.cfg, &read, &scope, &entries)?.len();
                 Ok(status_json(&scope, &entries, Some(instances)))
             }
             "tenant_usage" => {
@@ -1337,19 +1365,20 @@ impl ToolHandler for TenantHandler {
                         ))
                     })
                     .collect();
-                let mut instances: Vec<Value> = tenant_rows(&read, &scope)?
-                    .iter()
-                    .filter_map(usage_row)
-                    .map(|mut row| {
-                        let record = row["name"].as_str().and_then(|name| records.get(name));
-                        row["service"] = json!(record.map(|(service, _)| service));
-                        if let Some(deploy) = record.and_then(|(_, deploy)| deploy.as_ref()) {
-                            row["provisional"] = json!(true);
-                            row["deploy"] = json!(deploy);
-                        }
-                        row
-                    })
-                    .collect();
+                let mut instances: Vec<Value> =
+                    tenant_instances(&self.cfg, &read, &scope, &entries)?
+                        .iter()
+                        .filter_map(usage_row)
+                        .map(|mut row| {
+                            let record = row["name"].as_str().and_then(|name| records.get(name));
+                            row["service"] = json!(record.map(|(service, _)| service));
+                            if let Some(deploy) = record.and_then(|(_, deploy)| deploy.as_ref()) {
+                                row["provisional"] = json!(true);
+                                row["deploy"] = json!(deploy);
+                            }
+                            row
+                        })
+                        .collect();
                 instances.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
                 Ok(json!({ "id": scope.id, "instances": instances }))
             }
@@ -1407,6 +1436,7 @@ impl TenantHandler {
         }
         if open.confirmed && !removing {
             if self.verb == "deploy_confirm" {
+                sync_front_held(&self.kernel, &self.cfg, now)?;
                 return Ok(json!({ "confirmed": true, "deploy": id }));
             }
             return Err(service_refused(format!(
@@ -1461,6 +1491,15 @@ impl TenantHandler {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
+            if let Some(config) = crate::workspace::record(
+                entries,
+                &scope.project,
+                &crate::service::instance_name(Some(&scope.id), &name),
+            ) && crate::workspace::remove(&self.cfg, &config).is_err()
+            {
+                left.push(name);
+                continue;
+            }
             let mut kernel = lock(&self.kernel)?;
             let done = if entry.plugin.0 == "arca.service" {
                 // A service's removal also revokes its links among the tenant's services.
@@ -1699,6 +1738,18 @@ impl TenantHandler {
                 .collect())
         };
         let entry = EntryId(tenant_entry(&scope.id));
+        for (_, config) in service_entries(entries) {
+            if config.project == scope.project && config.backend.is_some() {
+                crate::workspace::remove(&self.cfg, &config).map_err(|error| {
+                    partial(
+                        error
+                            .refusal()
+                            .map_or("workspace removal failed", |(_, message)| message)
+                            .to_string(),
+                    )
+                })?;
+            }
+        }
         let mut kernel = lock(&self.kernel)?;
         let mut failed = false;
         if !inside.is_empty() {
