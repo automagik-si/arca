@@ -1886,6 +1886,62 @@ formula_output}` in `crates/arca-incus/src/exec.rs` and `exchange_tail` in `crat
 `crates/arca/src/service_exec.rs`;
 tests in `crates/arca/tests/services/formula_exec.rs`.
 
+## A kernel-marked block volume
+
+**Rule 83.** A block volume a kernel entry keeps for a machine that Incus does not run is an Incus custom volume of
+content type `block` in a Ceph RBD pool whose own config carries `user.arcakernel.entry` set to that entry, so it classes
+as `Kernel { entry }` (Rules 2 and 4), never under `user.arca.`, which would class it as the other system's (Rule 3).
+`KernelVolumes` is its writer. It sits on the journal writer, so nothing it sends escapes that writer's checks: the
+project family (Rule 8), the classifier at every write (Rules 5 and 6) and a free name at a create. Every call, a read
+included, first refuses a project outside the family before any request (Rule 8); then reads the project and refuses it
+unless its own config sets `features.storage.volumes` to `"true"`, as Rule 29 asks of the provider, since without it
+Incus would answer from the default project's store; then reads the pool and refuses it unless its document names the
+driver `ceph`. Both reads are GETs within the writer's remaining budget, and only then does a request name the volume.
+A create is one POST of the name, content type `block`, the size in bytes above zero, the mark and
+`user.arcakernel.incarnation` (16 random bytes as hex that no write changes), and nothing else. Incus gives a volume no
+uuid, so the incarnation tells a volume from one made again at its address with the same size and mark. The read-back
+must be the entry's own block volume with that incarnation, or the create is a write that landed unconfirmed. A read
+returns the volume and Incus's `used_by` only when it classes as the writer's entry's own, is of content type `block`
+and carries an incarnation: no mark, another entry's mark, another system's key (with the kernel's mark or without) and
+another content type are refused, and a read sends no write. A delete reads the volume again. One that answers 404 is
+done and nothing is sent, so a removal replayed after its DELETE landed finishes. Otherwise it is refused before any write
+unless every field Incus stores for the volume (its config with the incarnation, its description and the rest of its
+document, less `used_by`) is what the handle read, save this removal's own retiring mark when the handle was read before
+it; and while `used_by` names anything, so a volume an Incus instance or profile has as a disk stays. Incus 7.6's volume
+ETag covers only the name, the type and the config (`storagePoolVolumeGet`, `storagePoolVolumePut` and
+`storagePoolVolumePatch` in `cmd/incusd/storage_volumes.go`), so the description is compared by the writer itself. It then
+sets the retiring mark to the removal's digest with a PATCH under `If-Match` of the ETag it just verified (Rule 6). Incus
+checks `If-Match` on a volume's PUT and PATCH only, not on its POST or DELETE, so the DELETE is the journal writer's,
+which reads the volume again immediately before and requires that mark (Rule 18). Only this removal sets that mark, and
+only after it compared the incarnation, so a volume made again at the address carries none. A last read must answer
+404, or the delete is a write that landed unconfirmed. A removal stopped after its mark finishes with the same digest,
+and no other digest takes the volume over.
+Concurrent writers: the kernel is the only writer of a tenant project's features (Rules 30, 43 and 62) and, through the
+entry's own writer, of the entry's volumes (Rule 5). A caller holds the kernel's write gate across each call, so no
+other Arca write to the volume or its project lands between this writer's reads and its writes. Against a writer
+outside Arca the guarantee is narrower: a config change between the compared read and the mark is refused by Incus with
+412, but a description change there, or a delete and a create at the address between the last read and the DELETE, is
+not caught (the gap of Rule 18). The project check is a read, not a lock: Incus refuses to turn a feature off while the
+project holds anything but its default profile (`projectChange` in `cmd/incusd/api_project.go`), and a tenant's project
+holds its `arca-service` profile from its create (Rule 62), so only a project that holds nothing could change between
+the check and a create. Mapping the image with its exclusive lock is the host's, not this writer's. Incus's `used_by`
+does not see a map made outside Incus; the caller keeps its own record of that use.
+Source: `KernelVolumes`, `KernelVolume`, `BLOCK` and `INCARNATION_KEY` in `crates/arca-incus/src/kernel_volume.rs`;
+tests `a_kernel_volume_is_made_block_with_the_entrys_mark_and_reads_back_as_that_entrys`,
+`a_volume_unmarked_another_entrys_another_systems_or_not_block_is_not_read`,
+`a_project_outside_the_family_gets_no_request_at_all`,
+`a_volume_an_instance_mounts_is_read_with_its_used_by_and_not_deleted`,
+`a_removal_deletes_the_volume_and_one_stopped_after_its_retiring_mark_finishes_with_its_digest_only`,
+`a_change_between_a_removals_read_and_its_retiring_mark_is_412_and_deletes_nothing`,
+`a_project_that_does_not_keep_its_own_volumes_gets_no_request_on_them`,
+`a_pool_that_is_not_ceph_rbd_neither_takes_nor_gives_a_kernel_volume`,
+`the_pool_lookup_ends_within_the_writers_budget_and_asks_nothing_of_the_volume`,
+`a_removal_replayed_after_its_volume_is_gone_is_done_and_sends_nothing`,
+`an_old_removal_never_deletes_a_volume_made_again_at_its_address`,
+`a_removal_never_deletes_a_volume_changed_since_its_read_nor_after_its_own_mark` and
+`the_ownership_document_states_the_kernel_volume_rule_and_names_each_test_of_it` in
+`crates/arca-incus/tests/kernel_volume.rs`.
+
 ## Out of scope
 
 nftables rules, Caddy routes, tunnels and DNS records carry no Incus mark, so this model does not cover them. Their removal is
@@ -1933,6 +1989,10 @@ must run before any live write.
   behaviour for a stopped instance; the import sends it to a running one.
 - The other manager keeps treating an instance as its own while it also carries `user.arcakernel.entry` (Rule 53). That is
   the other manager's behaviour, not Incus's, and only a run against it can show it.
+- A custom volume `POST` with content type `block` and a size in bytes makes a block volume of that size in a Ceph RBD
+  pool, read back with its own config as sent; its `used_by` names every instance and profile that has it as a disk; and
+  its ETag changes with its config but not with its description, read from Incus 7.6's source (Rule 83). The fake's ETag
+  covers the description too, and its `used_by` lists instances only.
 
 - Incus checks `If-Match` only on PUT and PATCH, so a DELETE has no compare step, and the tombstone is the only one (Rule 18).
 - A PATCH merges the `config` map, and an empty value unsets a key (Rule 16). Confirmed on Incus 7.3 for a profile, an ACL and a
