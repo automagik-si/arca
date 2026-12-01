@@ -1712,6 +1712,23 @@ fn action_json(
     Ok(value)
 }
 
+/// Whether an approval page reaches this kernel's cards: its own page, served by a listener (`http://localhost:<port>` on
+/// the loopback listener, an https origin on the tailnet or proxy listener), or another Arca's page whose approvals it
+/// takes relayed. A linked-only kernel relies on that page, so the page's Arca must be a build that signs every card it
+/// lists.
+fn owner_page_reaches(node: Option<&NodeConfig>) -> bool {
+    let Some(node) = node else {
+        return false;
+    };
+    let own_page = node.approval_origin.is_some()
+        && if crate::config::page_is_local(node) {
+            node.listen.loopback.is_some()
+        } else {
+            node.listen.tailnet.is_some() || node.listen.proxy.is_some()
+        };
+    own_page || crate::cmd_serve::accepts_relayed_approvals(node)
+}
+
 /// `action_propose`: validates one allowed action's arguments, resolves a GPU action's project, type and identity, checks
 /// that an instance start, stop or restart names an instance of Arca's, and records an inert proposal. A disallowed action is an invalid call and leaves no record.
 struct ActionPropose {
@@ -1749,6 +1766,17 @@ impl ToolHandler for ActionPropose {
             .get("args")
             .cloned()
             .ok_or_else(|| CallError::Invalid("args is required".to_string()))?;
+        // A card only the owner's page passkey decides is made only where such a page can reach it: otherwise it could
+        // only lapse.
+        if action.passkey_only() && !owner_page_reaches(self.node.as_deref()) {
+            return Err(CallError::Refused {
+                code: "NoApprovalPage".to_string(),
+                message: format!(
+                    "{} needs the owner's passkey on an approval page, and none reaches this Arca: it serves no approval page of its own (approvalOrigin with a listener that serves it) and takes no approval relayed from another Arca's page. Nothing was proposed",
+                    action.as_str()
+                ),
+            });
+        }
         let is_gpu = matches!(action, ActionKind::GpuAttach | ActionKind::GpuDetach);
         let now = (self.clock)();
         let storage = if action.is_storage() {
