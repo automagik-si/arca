@@ -11,13 +11,17 @@
 //! winner.
 //!
 //! The host carries mappings that are not the helper's. So the claim is published once before the map, naming the
-//! image and its id but no device yet, and recovery acts only on a mapping a claim proves: that image with that id,
-//! the image itself, mapped once (and at the claim's device when it names one). A mapping no claim names is never
-//! unmapped, whatever its image; a device number is never trusted alone, since the kernel reuses numbers; the unmap
-//! names the image, after the number is checked once more; every doubt is refused and reported (`settle`).
+//! image, its id, the host's boot and the largest disk sequence number of the host's mappings then, but no device
+//! yet; the map process holds the host lock until it ends, even past the helper. Recovery acts only on a
+//! mapping a claim proves: that image with that id, the image itself, mapped once, in the claim's boot, and either
+//! the claim's own device and disk sequence number, or, for a map that never named its device, a mapping made after
+//! the claim. A map that failed proves none. A mapping no claim names is never unmapped, whatever its image; a device
+//! number is never trusted alone, since the kernel reuses numbers; the unmap names the device checked once more right
+//! before it; every doubt is refused and reported (`settle`).
 
 use std::fs;
 use std::io::{Read as _, Write as _};
+use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -34,6 +38,10 @@ pub const CLAIMS: &str = "run";
 pub const WS_LOCK: &str = "ws.lock";
 /// Where the host's kernel lists its krbd mappings.
 pub const RBD_DEVICES: &str = "/sys/bus/rbd/devices";
+/// Where the kernel lists its block devices by number, each with its disk sequence number (`diskseq`).
+pub const BLOCKS: &str = "/sys/dev/block";
+/// This boot's id.
+pub const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 /// The tool that maps and unmaps.
 pub const RBD: &str = "rbd";
 /// The Ceph pool a workspace volume is in, and the Ceph client the helper maps as.
@@ -90,9 +98,10 @@ pub struct ImageInfo {
 pub trait Volumes: Sync {
     fn info(&self, image: &str) -> Result<ImageInfo, String>;
     fn enable_exclusive_lock(&self, image: &str) -> Result<(), String>;
-    /// Maps `incus/<image>` exclusively; the device path `rbd` printed.
-    fn map(&self, image: &str) -> Result<String, String>;
-    /// Unmaps `target`, an image spec or a device path.
+    /// Maps `incus/<image>` exclusively; the device path `rbd` printed. The map process keeps `lock`, the host lock,
+    /// until it ends: should the helper die first, no other step runs while that map may still map.
+    fn map(&self, image: &str, lock: BorrowedFd<'_>) -> Result<String, String>;
+    /// Unmaps `target`, a device path.
     fn unmap(&self, target: &str) -> Result<(), String>;
     /// The processes that hold the mapping `id` (its number in [`RBD_DEVICES`]) open.
     fn holders(&self, id: &str) -> Result<Vec<u32>, String>;
@@ -114,12 +123,12 @@ impl RbdTool {
         }
     }
 
-    /// Runs `rbd --id incus <args>` for at most [`RBD_WAIT`]; what it printed.
-    fn run(&self, args: &[&str]) -> Result<String, String> {
+    /// Runs `rbd --id incus <args>` for at most [`RBD_WAIT`], with `stdin`; what it printed.
+    fn run(&self, args: &[&str], stdin: Stdio) -> Result<String, String> {
         let mut child = std::process::Command::new(&self.program)
             .args(["--id", CEPH_ID])
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -158,35 +167,50 @@ impl RbdTool {
 
 impl Volumes for RbdTool {
     fn info(&self, image: &str) -> Result<ImageInfo, String> {
-        let text = self.run(&["info", "--format", "json", &format!("{WS_POOL}/{image}")])?;
+        let text = self.run(
+            &["info", "--format", "json", &format!("{WS_POOL}/{image}")],
+            Stdio::null(),
+        )?;
         serde_json::from_str(&text).map_err(|error| format!("rbd info {image}: {error}"))
     }
 
     fn enable_exclusive_lock(&self, image: &str) -> Result<(), String> {
-        self.run(&[
-            "feature",
-            "enable",
-            &format!("{WS_POOL}/{image}"),
-            "exclusive-lock",
-        ])
+        self.run(
+            &[
+                "feature",
+                "enable",
+                &format!("{WS_POOL}/{image}"),
+                "exclusive-lock",
+            ],
+            Stdio::null(),
+        )
         .map(|_| ())
     }
 
-    fn map(&self, image: &str) -> Result<String, String> {
-        self.run(&[
-            "device",
-            "map",
-            "--exclusive",
-            &format!("{WS_POOL}/{image}"),
-        ])
+    /// The map's standard input is the host lock.
+    fn map(&self, image: &str, lock: BorrowedFd<'_>) -> Result<String, String> {
+        let lock = lock
+            .try_clone_to_owned()
+            .map_err(|error| format!("the host lock: {error}"))?;
+        self.run(
+            &[
+                "device",
+                "map",
+                "--exclusive",
+                &format!("{WS_POOL}/{image}"),
+            ],
+            Stdio::from(lock),
+        )
         .map(|out| out.trim().to_string())
     }
 
     fn unmap(&self, target: &str) -> Result<(), String> {
-        self.run(&["device", "unmap", target]).map(|_| ())
+        self.run(&["device", "unmap", target], Stdio::null())
+            .map(|_| ())
     }
 
-    /// Every process with an open file that is the mapping's block device, by its number, whatever its path.
+    /// Every process with an open file that is the mapping's block device, by its number, whatever its path. A process
+    /// or descriptor gone meanwhile holds nothing; any other failure to look is no answer.
     fn holders(&self, id: &str) -> Result<Vec<u32>, String> {
         let number = |file: &str| -> Result<u32, String> {
             let path = self.devices.join(id).join(file);
@@ -200,7 +224,12 @@ impl Volumes for RbdTool {
         let mut held = Vec::new();
         let processes = fs::read_dir(&self.proc)
             .map_err(|error| format!("{}: {error}", self.proc.display()))?;
-        for process in processes.flatten() {
+        let gone = |error: &std::io::Error| {
+            error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+        };
+        for process in processes {
+            let process = process.map_err(|error| format!("{}: {error}", self.proc.display()))?;
             let Some(pid) = process
                 .file_name()
                 .to_str()
@@ -208,18 +237,26 @@ impl Volumes for RbdTool {
             else {
                 continue;
             };
-            // A process that ended meanwhile holds nothing; any other failure to look is no answer.
             let files = match fs::read_dir(process.path().join("fd")) {
                 Ok(files) => files,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if gone(&error) => continue,
                 Err(error) => return Err(format!("{}: {error}", process.path().display())),
             };
-            let holds = files.flatten().any(|file| {
-                fs::metadata(file.path())
-                    .is_ok_and(|meta| meta.file_type().is_block_device() && meta.rdev() == device)
-            });
-            if holds {
-                held.push(pid);
+            for file in files {
+                let path = match file {
+                    Ok(file) => file.path(),
+                    Err(error) if gone(&error) => break,
+                    Err(error) => return Err(format!("{}: {error}", process.path().display())),
+                };
+                match fs::metadata(&path) {
+                    Ok(meta) if meta.file_type().is_block_device() && meta.rdev() == device => {
+                        held.push(pid);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error) if gone(&error) => {}
+                    Err(error) => return Err(format!("{}: {error}", path.display())),
+                }
             }
         }
         Ok(held)
@@ -230,7 +267,56 @@ impl Volumes for RbdTool {
 pub struct WsHost<'a> {
     pub state: PathBuf,
     pub devices: PathBuf,
+    /// [`BLOCKS`].
+    pub blocks: PathBuf,
+    /// [`BOOT_ID`].
+    pub boot: PathBuf,
     pub volumes: &'a dyn Volumes,
+}
+
+/// Makes folder `path` and its missing parents (0700), each new one's entry fsynced in its parent, so a claim
+/// published in it survives a power cut.
+fn made(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    if fs::symlink_metadata(path).is_ok() {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{}: no parent folder", path.display()))?;
+    made(parent)?;
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("{}: {error}", path.display()));
+        }
+        _ => {}
+    }
+    fs::File::open(parent)
+        .and_then(|folder| folder.sync_all())
+        .map_err(|error| format!("{}: {error}", parent.display()))
+}
+
+/// This boot's id, as the kernel names it.
+fn boot_ok(boot: &str) -> bool {
+    !boot.is_empty()
+        && boot.len() <= 64
+        && boot
+            .bytes()
+            .all(|byte| byte == b'-' || byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn boot(host: &WsHost<'_>) -> Result<String, String> {
+    let text = fs::read_to_string(&host.boot)
+        .map_err(|error| format!("{}: {error}", host.boot.display()))?;
+    let boot = text.trim();
+    if boot_ok(boot) {
+        Ok(boot.to_string())
+    } else {
+        Err(format!(
+            "{}: {boot:?} is not a boot id",
+            host.boot.display()
+        ))
+    }
 }
 
 impl WsHost<'_> {
@@ -238,6 +324,7 @@ impl WsHost<'_> {
     fn ready(&self) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
         use rustix::fs::{FlockOperation, Mode, OFlags};
         let claims = self.state.join(CLAIMS);
+        made(&claims)?;
         crate::folder(&self.state, 0o700)?;
         crate::folder(&claims, 0o700)?;
         let me = rustix::process::geteuid().as_raw();
@@ -272,9 +359,21 @@ pub struct Claim {
     pub pool: String,
     pub image: String,
     pub image_id: String,
-    /// The mapping's device, `/dev/rbd<N>`. None while its map is under way, or after a crash left it: only
-    /// recovery (`settle`) acts on such a claim; no other step may take a device from it.
+    /// The host's boot the map ran in: a mapping of another boot is never this claim's.
+    pub boot: String,
+    /// The largest disk sequence number of the host's mappings when the map began: the map's own mapping has a larger
+    /// one.
+    pub after: u64,
+    /// The mapping's device, `/dev/rbd<N>`. None while its map is under way, after a crash left it, or after it
+    /// failed: only recovery (`settle`) acts on such a claim; no other step may take a device from it.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub device: Option<String>,
+    /// The mapping's disk sequence number, with its device: that mapping's lifetime, not any later one at that number.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub diskseq: Option<u64>,
+    /// The map ended without a mapping proven its own: no mapping is this claim's. Recovery unmaps nothing for it
+    /// and withdraws it once its image is mapped no more.
+    pub fenced: bool,
 }
 
 /// A claim as read from its file.
@@ -336,6 +435,9 @@ pub fn read_claim(claims: &Path, svc: &str) -> ClaimRead {
         || claim.pool != WS_POOL
         || image_ok(svc, &claim.image).is_err()
         || !hex(&claim.image_id)
+        || !boot_ok(&claim.boot)
+        || claim.device.is_some() != claim.diskseq.is_some()
+        || (claim.fenced && claim.device.is_some())
         || claim
             .device
             .as_deref()
@@ -394,11 +496,14 @@ pub struct Mapping {
     pub image: String,
     pub image_id: String,
     pub snap: String,
+    /// Its disk sequence number: the kernel gives each new disk a larger one, so it names this mapping's lifetime
+    /// in this boot, and a later mapping at the same number has a larger one.
+    pub diskseq: u64,
 }
 
-/// The mapping `id` in the list `devices`; `None` when it is not there (any more).
-fn mapping(devices: &Path, id: &str) -> Result<Option<Mapping>, String> {
-    let folder = devices.join(id);
+/// The mapping `id` in the host's list; `None` when it is not there (any more).
+fn mapping(host: &WsHost<'_>, id: &str) -> Result<Option<Mapping>, String> {
+    let folder = host.devices.join(id);
     let read = |file: &str, required: bool| -> Result<Option<String>, String> {
         match fs::read_to_string(folder.join(file)) {
             Ok(text) => Ok(Some(text.trim_end_matches('\n').to_string())),
@@ -412,6 +517,13 @@ fn mapping(devices: &Path, id: &str) -> Result<Option<Mapping>, String> {
         return Ok(None);
     }
     let field = |file: &str| read(file, true).map(Option::unwrap_or_default);
+    let block = format!("{}:{}", field("major")?, field("minor")?);
+    let path = host.blocks.join(block).join("diskseq");
+    let diskseq = fs::read_to_string(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .trim()
+        .parse()
+        .map_err(|_| format!("{}: not a number", path.display()))?;
     Ok(Some(Mapping {
         id: id.to_string(),
         pool: field("pool")?,
@@ -420,11 +532,13 @@ fn mapping(devices: &Path, id: &str) -> Result<Option<Mapping>, String> {
         image: field("name")?,
         image_id: field("image_id")?,
         snap: field("current_snap")?,
+        diskseq,
     }))
 }
 
 /// Every krbd mapping of the host. The list missing from a sysfs that is there means krbd is not loaded: none.
-pub fn mappings(devices: &Path) -> Result<Vec<Mapping>, String> {
+pub fn mappings(host: &WsHost<'_>) -> Result<Vec<Mapping>, String> {
+    let devices = &host.devices;
     let entries = match fs::read_dir(devices) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -449,7 +563,7 @@ pub fn mappings(devices: &Path) -> Result<Vec<Mapping>, String> {
                 devices.display()
             ));
         }
-        found.extend(mapping(devices, &id)?);
+        found.extend(mapping(host, &id)?);
     }
     Ok(found)
 }
@@ -470,14 +584,28 @@ impl Mapping {
 enum Found {
     /// Not at all: the claim is stale.
     Nothing,
-    /// Once, exactly as the claim names it, and at the claim's device when it names one.
+    /// Once, exactly as the claim names it, in its boot, and either at its device and disk sequence number, or made
+    /// after it when it names no device and is not fenced.
     Proven(Mapping),
     /// Some other way: why. Nothing of it is touched.
     Ambiguous(String),
 }
 
-fn find(devices: &Path, claim: &Claim) -> Result<Found, String> {
-    let named: Vec<Mapping> = mappings(devices)?
+fn find(host: &WsHost<'_>, claim: &Claim) -> Result<Found, String> {
+    let boot = boot(host)?;
+    let ours = |mapped: &Mapping| {
+        mapped.is(claim)
+            && boot == claim.boot
+            && !claim.fenced
+            && match (&claim.device, claim.diskseq) {
+                (Some(device), Some(diskseq)) => {
+                    device_number(device) == Some(mapped.id.as_str()) && mapped.diskseq == diskseq
+                }
+                (None, None) => mapped.diskseq > claim.after,
+                _ => false,
+            }
+    };
+    let named: Vec<Mapping> = mappings(host)?
         .into_iter()
         .filter(|mapped| {
             mapped.pool == WS_POOL && mapped.namespace.is_empty() && mapped.image == claim.image
@@ -485,27 +613,20 @@ fn find(devices: &Path, claim: &Claim) -> Result<Found, String> {
         .collect();
     Ok(match named.as_slice() {
         [] => Found::Nothing,
-        [only]
-            if only.is(claim)
-                && claim
-                    .device
-                    .as_deref()
-                    .is_none_or(|device| device_number(device) == Some(only.id.as_str())) =>
-        {
-            Found::Proven(only.clone())
-        }
+        [only] if ours(only) => Found::Proven(only.clone()),
         _ => Found::Ambiguous(format!(
-            "{} is mapped as {named:?}, which its claim (image id {}, device {:?}) does not prove its own",
-            claim.image, claim.image_id, claim.device
+            "{} is mapped as {named:?} in boot {boot}, which its claim {claim:?} does not prove its own",
+            claim.image
         )),
     })
 }
 
 /// Ends what `claim` holds and withdraws it; the device unmapped, if any. Its image's mapping is unmapped only when it
 /// is proven the claim's own ([`find`]), no process holds it, and right before the unmap the kernel still lists that
-/// number as that image; the unmap names the image, never the number, so it can reach no other mapping. A claim whose
-/// image is not mapped is stale and withdrawn, whatever its device number maps now. Anything else is refused and
-/// reported, the mapping and the claim left as they are.
+/// number as that very mapping (its image, id and disk sequence number); the unmap names that device. A claim whose
+/// image is not mapped is stale and withdrawn, whatever its device number maps now; one whose image is still mapped
+/// after the unmap (a mapping that replaced it) is refused. Anything else is refused and reported, the mapping and the
+/// claim left as they are.
 fn settle(host: &WsHost<'_>, claims: &Path, claim: &Claim) -> Result<Option<String>, String> {
     let fenced = |why: String| {
         format!(
@@ -513,7 +634,7 @@ fn settle(host: &WsHost<'_>, claims: &Path, claim: &Claim) -> Result<Option<Stri
             claim.svc
         )
     };
-    let mapped = match find(&host.devices, claim)? {
+    let mapped = match find(host, claim)? {
         Found::Nothing => {
             withdraw(claims, &claim.svc)?;
             return Ok(None);
@@ -526,15 +647,15 @@ fn settle(host: &WsHost<'_>, claims: &Path, claim: &Claim) -> Result<Option<Stri
     if !held.is_empty() {
         return Err(fenced(format!("{device} is held by pids {held:?}")));
     }
-    if mapping(&host.devices, &mapped.id)?.as_ref() != Some(&mapped) {
+    if mapping(host, &mapped.id)?.as_ref() != Some(&mapped) {
         return Err(fenced(format!(
             "{device} changed between the check and the unmap"
         )));
     }
     host.volumes
-        .unmap(&format!("{WS_POOL}/{}", claim.image))
-        .map_err(|why| fenced(format!("the unmap failed: {why}")))?;
-    if !matches!(find(&host.devices, claim)?, Found::Nothing) {
+        .unmap(&device)
+        .map_err(|why| fenced(format!("the unmap of {device} failed: {why}")))?;
+    if !matches!(find(host, claim)?, Found::Nothing) {
         return Err(fenced(format!(
             "{} is still mapped after its unmap",
             claim.image
@@ -547,8 +668,9 @@ fn settle(host: &WsHost<'_>, claims: &Path, claim: &Claim) -> Result<Option<Stri
 /// Maps workspace `svc`'s volume `image` for its `generation`, and publishes its claim; answers the device.
 ///
 /// Before the map, the claim is published without a device: a crash from then on leaves a map that claim proves
-/// (this image, this image id), which the next map of the workspace or [`ws_sweep`] ends. A map that fails, or whose
-/// device the kernel does not list as that image, is ended the same way before the refusal.
+/// (this image, this image id, this boot, made after it), which the next map of the workspace or [`ws_sweep`] ends.
+/// A map that fails, or whose device the kernel does not list as that image made after the claim, proves no mapping
+/// its own: its claim is fenced, and withdrawn once nothing of its image is mapped.
 pub fn ws_map(
     host: &WsHost<'_>,
     svc: &str,
@@ -557,12 +679,12 @@ pub fn ws_map(
 ) -> Result<String, String> {
     let svc = svc_ok(svc)?;
     let image = image_ok(&svc, image)?;
-    let (claims, _lock) = host.ready()?;
+    let (claims, lock) = host.ready()?;
     match read_claim(&claims, &svc) {
         ClaimRead::Unreadable(why) => return Err(why),
         ClaimRead::Absent => {}
         ClaimRead::Claim(claim) => {
-            if claim.device.is_some() && matches!(find(&host.devices, &claim)?, Found::Proven(_)) {
+            if claim.device.is_some() && matches!(find(host, &claim)?, Found::Proven(_)) {
                 return Err(format!(
                     "workspace {svc} has a live claim: {} maps {} for generation {}",
                     claim.device.unwrap_or_default(),
@@ -573,7 +695,7 @@ pub fn ws_map(
             settle(host, &claims, &claim)?;
         }
     }
-    if let Some(mapped) = mappings(&host.devices)?
+    if let Some(mapped) = mappings(host)?
         .iter()
         .find(|mapped| mapped.pool == WS_POOL && mapped.image == image)
     {
@@ -611,28 +733,42 @@ pub fn ws_map(
         pool: WS_POOL.to_string(),
         image: image.clone(),
         image_id: info.id,
+        boot: boot(host)?,
+        after: mappings(host)?
+            .iter()
+            .map(|mapped| mapped.diskseq)
+            .max()
+            .unwrap_or_default(),
         device: None,
+        diskseq: None,
+        fenced: false,
     };
     publish(&claims, &claim)?;
-    let device = match host.volumes.map(&image).and_then(|device| {
-        let number = device_number(&device).unwrap_or_default();
-        if mapping(&host.devices, number)?.is_some_and(|mapped| mapped.is(&claim)) {
-            Ok(device)
-        } else {
-            Err(format!(
-                "rbd mapped {image} at {device:?}, which the kernel does not list as it"
-            ))
+    let checked = host.volumes.map(&image, lock.as_fd()).and_then(|device| {
+        let refused =
+            || format!("rbd mapped {image} at {device:?}, which the kernel does not list as it");
+        let number = device_number(&device).ok_or_else(refused)?;
+        match mapping(host, number)? {
+            Some(mapped) if mapped.is(&claim) && mapped.diskseq > claim.after => Ok(mapped),
+            _ => Err(refused()),
         }
-    }) {
-        Ok(device) => device,
+    });
+    let mapped = match checked {
+        Ok(mapped) => mapped,
         Err(why) => {
-            return Err(match settle(host, &claims, &claim) {
-                Ok(_) => why,
-                Err(also) => format!("{why}; {also}"),
-            });
+            // The map ended without a mapping proven its own: nothing mapped of its image is this claim's.
+            claim.fenced = true;
+            return Err(
+                match publish(&claims, &claim).and_then(|()| settle(host, &claims, &claim)) {
+                    Ok(_) => why,
+                    Err(also) => format!("{why}; {also}"),
+                },
+            );
         }
     };
+    let device = format!("/dev/rbd{}", mapped.id);
     claim.device = Some(device.clone());
+    claim.diskseq = Some(mapped.diskseq);
     publish(&claims, &claim)?;
     Ok(
         json!({ "device": device, "imageId": claim.image_id, "generation": generation })

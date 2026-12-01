@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -198,6 +199,8 @@ impl FakeRbd {
         WsHost {
             state: dir.join("state"),
             devices: self.devices.clone(),
+            blocks: dir.join("sys/dev/block"),
+            boot: dir.join("boot_id"),
             volumes: self,
         }
     }
@@ -222,7 +225,7 @@ impl Volumes for FakeRbd {
         Ok(())
     }
 
-    fn map(&self, image: &str) -> Result<String, String> {
+    fn map(&self, image: &str, _lock: BorrowedFd<'_>) -> Result<String, String> {
         let (gate, crash, id) = {
             let mut world = self.world();
             world.calls.push(format!("map --exclusive {image}"));
@@ -437,11 +440,16 @@ fn a_map_enables_the_exclusive_lock_first_maps_exclusively_and_publishes_its_cla
     let path = claims(&dir.0).join(format!("{SVC}.json"));
     assert_eq!(mode(&claims(&dir.0)), 0o700);
     assert_eq!(mode(&path), 0o600);
-    let claim: Value =
+    let mut claim: Value =
         serde_json::from_str(&fs::read_to_string(&path).expect("claim")).expect("json");
+    // The mapping was made after the claim: its disk sequence number is larger than any the host had before.
+    let (after, diskseq) = (claim["after"].take(), claim["diskseq"].take());
+    assert!(after.as_u64() < diskseq.as_u64(), "{after} {diskseq}");
     assert_eq!(
         claim,
-        json!({"svc": SVC, "generation": 7, "pool": "incus", "image": name, "imageId": "5e6f", "device": "/dev/rbd0"})
+        json!({"svc": SVC, "generation": 7, "pool": "incus", "image": name, "imageId": "5e6f",
+            "boot": "00000000-0000-4000-8000-000000000001", "after": null, "device": "/dev/rbd0", "diskseq": null,
+            "fenced": false})
     );
     let files: Vec<String> = fs::read_dir(claims(&dir.0))
         .expect("claims")
@@ -543,8 +551,9 @@ fn the_rbd_tool_maps_exclusively_as_the_ceph_client_incus() {
         })
     );
     tool.enable_exclusive_lock(&name).expect("enable");
-    assert_eq!(tool.map(&name).as_deref(), Ok("/dev/rbd4"));
-    tool.unmap(&format!("incus/{name}")).expect("unmap");
+    let lock = fs::File::create(dir.0.join("lock")).expect("lock");
+    assert_eq!(tool.map(&name, lock.as_fd()).as_deref(), Ok("/dev/rbd4"));
+    tool.unmap("/dev/rbd4").expect("unmap");
     assert_eq!(
         fs::read_to_string(&calls)
             .expect("calls")
@@ -554,7 +563,7 @@ fn the_rbd_tool_maps_exclusively_as_the_ceph_client_incus() {
             format!("--id incus info --format json incus/{name}"),
             format!("--id incus feature enable incus/{name} exclusive-lock"),
             format!("--id incus device map --exclusive incus/{name}"),
-            format!("--id incus device unmap incus/{name}"),
+            "--id incus device unmap /dev/rbd4".to_string(),
         ]
     );
 }
@@ -694,7 +703,7 @@ fn a_map_after_a_crash_before_its_claim_ends_the_abandoned_map_first() {
         ],
         "{answer}"
     );
-    assert_eq!(rbd.unmaps(), [format!("unmap incus/{}", image(SVC))]);
+    assert_eq!(rbd.unmaps(), ["unmap /dev/rbd1"]);
     match read_claim(&claims(&dir.0), SVC) {
         ClaimRead::Claim(claim) => {
             assert_eq!(
@@ -854,6 +863,8 @@ fn stub_host<'a>(dir: &Path, tool: &'a RbdTool) -> WsHost<'a> {
     WsHost {
         state: dir.join("state"),
         devices: tool.devices.clone(),
+        blocks: dir.join("sys/dev/block"),
+        boot: dir.join("boot_id"),
         volumes: tool,
     }
 }

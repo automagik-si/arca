@@ -1677,6 +1677,8 @@ fn ws_host(tool: &ws_claim::RbdTool) -> ws_claim::WsHost<'_> {
     ws_claim::WsHost {
         state: PathBuf::from(ws_claim::WS_STATE),
         devices: PathBuf::from(ws_claim::RBD_DEVICES),
+        blocks: PathBuf::from(ws_claim::BLOCKS),
+        boot: PathBuf::from(ws_claim::BOOT_ID),
         volumes: tool,
     }
 }
