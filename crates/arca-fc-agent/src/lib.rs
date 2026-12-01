@@ -507,6 +507,26 @@ mod tests {
     }
 
     #[test]
+    fn a_kernel_command_line_that_cannot_be_read_selects_no_role() {
+        let unread = Role::from_kernel(Err(io::Error::other("permission denied")));
+        assert!(unread.is_err(), "an unread line chose {unread:?}");
+    }
+
+    #[test]
+    fn a_kernel_command_line_that_is_not_text_selects_no_role_and_a_read_line_selects_its_role() {
+        let undecoded = Role::from_kernel(Ok(b"ro arca.role=workspace \xff\xfe".to_vec()));
+        assert!(undecoded.is_err(), "a line that is not text chose {undecoded:?}");
+        assert_eq!(
+            Role::from_kernel(Ok(b"console=ttyS0 reboot=k\n".to_vec())),
+            Ok(Role::Runner)
+        );
+        assert_eq!(
+            Role::from_kernel(Ok(b"ro arca.role=workspace\n".to_vec())),
+            Ok(Role::Workspace)
+        );
+    }
+
+    #[test]
     fn a_32_address_is_taken_by_the_workspace_role_only() {
         let routed = Identity {
             address: "192.0.2.10/32".to_string(),
