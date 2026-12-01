@@ -1470,6 +1470,43 @@ fn the_page_never_declines_a_host_setup_card() {
     );
 }
 
+/// The page's list marks a host setup card as one only the passkey decides, so the page offers no decline for it; any other
+/// card carries no such mark.
+#[test]
+fn the_page_lists_a_host_setup_card_as_passkey_only() {
+    let (rig, _key) = Rig::new("page-host-setup-listed", true);
+    let now = rig.clock.load(Ordering::SeqCst);
+    let setup = rig
+        .kernel
+        .lock()
+        .expect("the kernel lock")
+        .propose_action(
+            arca::action_proposal::ActionKind::HostSetup,
+            json!({ "manifest": "e".repeat(64), "executor": "operator-1" }),
+            now,
+            None,
+        )
+        .expect("a host setup proposal")
+        .id;
+    let create = rig.waiting_action()["id"].clone();
+    let (status, body) = rig.get("/approve/plans", None);
+    assert_eq!(status, 200);
+    let body: Value = serde_json::from_slice(&body).expect("plans JSON");
+    let mark = |id: &Value| {
+        body["plans"]
+            .as_array()
+            .expect("plans")
+            .iter()
+            .find(|row| &row["id"] == id)
+            .map(|row| row.get("passkeyOnly").cloned())
+    };
+    assert_eq!(
+        (mark(&json!(setup)), mark(&create)),
+        (Some(Some(json!(true))), Some(None)),
+        "{body}"
+    );
+}
+
 #[test]
 fn a_passkey_approval_runs_an_action_proposal_exactly_once() {
     let (rig, key) = Rig::new("page-action-approve", true);

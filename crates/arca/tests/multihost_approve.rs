@@ -1037,6 +1037,27 @@ fn a_linked_host_setup_card_is_never_declined_through_the_relay() {
     assert!(Pair::waiting(&pair.beta, &id), "the relay removed the card");
 }
 
+/// A linked host's host setup card is listed on this page marked as one only the passkey decides, so the page offers no
+/// decline for it.
+#[test]
+fn a_linked_host_setup_card_is_listed_as_passkey_only() {
+    let (pair, _owner) = Pair::new("mh-host-setup-listed", BetaTrust::AlphaFile);
+    let id = pair
+        .beta
+        .lock()
+        .expect("the kernel lock")
+        .propose_action(
+            arca::action_proposal::ActionKind::HostSetup,
+            json!({ "manifest": "e".repeat(64), "executor": "operator-1" }),
+            NOW,
+            None,
+        )
+        .expect("a host setup proposal")
+        .id;
+    let row = pair.row(&id, Some("beta")).expect("beta's row, labelled");
+    assert_eq!(row.get("passkeyOnly"), Some(&json!(true)), "{row}");
+}
+
 #[test]
 fn a_token_the_linked_host_refuses_relays_nothing() {
     let (pair, owner) = Pair::new("mh-token", BetaTrust::AlphaFile);
