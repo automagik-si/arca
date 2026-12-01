@@ -1055,6 +1055,10 @@ pub(crate) async fn decide(
     match run {
         Ok(Ok(output)) => json!({ "id": plan, "decision": "approved", "result": output }),
         Ok(Err(refused)) => match refused.refusal() {
+            // Nothing was approved: the plan is left on its card, for the owner's passkey alone.
+            Some((code, message)) if code == "PasskeyOnly" => json!({
+                "id": plan, "decision": "left", "code": code, "message": message,
+            }),
             Some((code, message)) => json!({
                 "id": plan, "decision": "refused", "code": code, "message": message,
             }),
