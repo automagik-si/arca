@@ -99,7 +99,8 @@ pub struct Source<'a> {
     pub front_held: bool,
 }
 
-/// The file's bytes for document `seq`: the same for the same records, whatever the host's own addresses are.
+/// The file's bytes for document `seq`, one line of JSON and its newline: the same for the same records, whatever the
+/// host's own addresses are.
 pub fn render(seq: u64, site: &Site, sources: &[Source<'_>]) -> Result<Vec<u8>, String> {
     let mut workspaces = sources
         .iter()
@@ -112,7 +113,8 @@ pub fn render(seq: u64, site: &Site, sources: &[Source<'_>]) -> Result<Vec<u8>, 
         workspaces,
     };
     check(&file, site)?;
-    let bytes = serde_json::to_vec(&file).map_err(|error| error.to_string())?;
+    let mut bytes = serde_json::to_vec(&file).map_err(|error| error.to_string())?;
+    bytes.push(b'\n');
     if bytes.len() > MAX_BYTES {
         return Err(format!(
             "the workspace policy is {} bytes; the helper reads at most {MAX_BYTES}",
