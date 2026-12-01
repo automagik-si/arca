@@ -34,6 +34,7 @@ use arca_kernel::ownership::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::kernel_volume::{INCARNATION_KEY, VolumeName};
 use crate::read::{
     Framed, IncusError, TIMEOUT, Target, Unconfirmed, cap_message, check_path, checked_envelope,
     exchange,
@@ -355,6 +356,13 @@ impl UnixIncusWriter {
         if config.contains_key(KERNEL_RETIRING_KEY) {
             return Err(refused("a create may not carry a retiring tombstone"));
         }
+        let named = fields.get("name").and_then(Value::as_str);
+        if kernel_volume(target, &config)
+            || (target.kind == IncusKind::Volume
+                && named.is_some_and(|name| VolumeName::parse(name).is_some()))
+        {
+            return Err(refused(KERNEL_VOLUME_ONLY));
+        }
         let class = classify_object(target, &config, &self.retained);
         if !kernel_may_write(&class, &self.entry) {
             return Err(refused(
@@ -649,6 +657,9 @@ impl UnixIncusWriter {
             return Err(refused("an object without a uuid cannot be deleted"));
         }
         let fresh = self.read_owned(&owned.target)?;
+        if kernel_volume(&fresh.target, &fresh.config) {
+            return Err(refused(KERNEL_VOLUME_ONLY));
+        }
         if fresh.uuid != owned.uuid || fresh.tombstone.as_deref() != Some(plan) {
             return Err(refused("the object changed after its tombstone"));
         }
@@ -833,12 +844,15 @@ impl UnixIncusWriter {
     }
 
     /// Re-checks an [`Owned`] against this writer before a write: it must name this entry, its project must be in the family,
-    /// and its config must still class as this entry's own.
+    /// it must not be a kernel volume, and its config must still class as this entry's own.
     fn check(&self, owned: &Owned) -> Result<(), IncusError> {
         if owned.entry != self.entry {
             return Err(refused("the object was read for another entry"));
         }
         self.allow_target(&owned.target)?;
+        if kernel_volume(&owned.target, &owned.config) {
+            return Err(refused(KERNEL_VOLUME_ONLY));
+        }
         let class = classify_object(&owned.target, &owned.config, &self.retained);
         if !kernel_may_write(&class, &self.entry) {
             return Err(refused(refusal_reason(&class)));
@@ -1119,6 +1133,17 @@ fn acl_patch(owned: &Owned, config: Value) -> Result<Value, IncusError> {
         "egress": egress,
         "config": config,
     }))
+}
+
+/// Why the generic writer leaves a kernel volume alone: only [`crate::kernel_volume`] creates and reads one, so no
+/// generic change, tombstone or delete can drop its incarnation or its entry's mark.
+const KERNEL_VOLUME_ONLY: &str = "a kernel volume is written only by the kernel volume writer";
+
+/// Whether `target`, with `config`, is a kernel volume: a volume named as a kernel volume's canonical name, or one whose
+/// config carries an incarnation.
+fn kernel_volume(target: &Target, config: &BTreeMap<String, String>) -> bool {
+    target.kind == IncusKind::Volume
+        && (VolumeName::parse(&target.name).is_some() || config.contains_key(INCARNATION_KEY))
 }
 
 fn urls(target: &Target) -> Result<Urls, IncusError> {
