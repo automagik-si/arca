@@ -2,8 +2,10 @@
 //! carries the kernel's entry mark, so the ownership classifier names it `Kernel { entry }`.
 //!
 //! The writer sits on the journal writer and adds nothing to what that writer may reach: the project family, the
-//! classifier at every write and a free name at a create (OWNERSHIP Rule 83). It sends a POST of the volume, a PATCH of
-//! its retiring mark under the ETag it verified, and a DELETE; every other request is a GET.
+//! classifier at every write and a free name at a create (OWNERSHIP Rule 83). Every call checks the volume's project
+//! (the family before any request, then its own `features.storage.volumes`) and its pool (Ceph RBD) before it names the
+//! volume. It sends a POST of the volume, a PATCH of its retiring mark under the ETag it verified, and a DELETE; every
+//! other request is a GET.
 
 use std::fs::File;
 use std::io::Read;
@@ -123,10 +125,11 @@ impl KernelVolumes {
         self.read_volume(&target)
     }
 
-    /// Deletes a volume this entry owns, as the removal `removal`: it is read again and refused, before any write, unless
-    /// that read is the volume the handle read (see [`same_volume`]), and while Incus names anything in its `used_by`. It is then marked as retiring with `removal` under the ETag of that read,
-    /// deleted through the journal writer, which reads it again immediately before its DELETE, and read once more: only a
-    /// 404 is done.
+    /// Deletes a volume this entry owns, as the removal `removal`. It is read again: a volume already gone is done, and
+    /// one that is not the volume the handle read (every stored field, save this removal's own retiring mark), or that
+    /// Incus names anything in the `used_by` of, is refused before any write. It is then marked as retiring with `removal`
+    /// under the ETag of that read, deleted through the journal writer, which reads it again immediately before its
+    /// DELETE and requires that mark, and read once more: only a 404 is done.
     pub fn delete(&self, volume: &KernelVolume, removal: &Digest) -> Result<(), IncusError> {
         let target = volume.target();
         self.boundary(target)?;
