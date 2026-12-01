@@ -477,7 +477,9 @@ impl Volumes for RbdTool {
     fn pin(&self, id: u32) -> Result<Pin, String> {
         let path = self.dev.join(format!("rbd{id}"));
         let failed = |why: &dyn Display| format!("{}: {why}", path.display());
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        // Never waits: whatever is at the path, a pipe included, is opened at once and refused below unless it is
+        // the mapping's block device.
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let handle =
             rustix::fs::open(&path, flags, Mode::empty()).map_err(|error| failed(&error))?;
         let stat = rustix::fs::fstat(&handle).map_err(|error| failed(&error))?;
