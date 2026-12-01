@@ -5,14 +5,13 @@
 //!
 //! A link grant becomes an `incoming` item, the front a `front` (none while held), the internet a flag. The rest of a
 //! workspace's egress is the same for every workspace, so the helper's template carries it ([`egress`]), and the
-//! render only checks that the tenant policy says exactly that, rule by rule and in each field's own meaning (an empty
-//! source, destination, protocol or port list is any): DNS on the gateway; rejects of the service subnet outside the
-//! record's block, of the [`FLOOR`] without the service subnet, of all IPv6 and of single host addresses; then the
-//! internet, or nothing. A policy that says anything else does not render. The host's addresses are not in the file:
-//! the helper drops the receipt's public ones, so the file stays the same when they change.
+//! render only checks that the tenant policy's egress is, rule for rule, the one the tenant's own builder
+//! ([`egress_policy`]) gives its block and the host's addresses, and that each host address it rejects is one the
+//! template drops. A policy that says anything else does not render. The host's addresses are not in the file: the
+//! helper drops the receipt's public ones, so the file stays the same when they change with the receipt.
 use crate::check_cidr;
 use crate::destination;
-use crate::tenant::{Block, PolicyRule, Purpose, TenantPolicy, parse_block};
+use crate::tenant::{Block, Purpose, TenantPolicy, egress_policy, parse_block};
 use arca_kernel::ownership::tenant_id_ok;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -100,11 +99,19 @@ pub struct Source<'a> {
     pub front_held: bool,
 }
 
-/// The file's bytes for document `seq`, one line of JSON and its newline, exactly as the helper reads them.
-pub fn render(seq: u64, site: &Site, sources: &[Source<'_>]) -> Result<Vec<u8>, String> {
+/// The file's bytes for document `seq`, one line of JSON and its newline, exactly as the helper reads them. `hosts` are
+/// the node's own addresses as Incus reports them, the list each tenant policy's egress was built from.
+pub fn render(
+    seq: u64,
+    site: &Site,
+    hosts: &Value,
+    sources: &[Source<'_>],
+) -> Result<Vec<u8>, String> {
     let mut workspaces = sources
         .iter()
-        .map(|source| entry(site, source).map_err(|why| format!("workspace {}: {why}", source.svc)))
+        .map(|source| {
+            entry(site, hosts, source).map_err(|why| format!("workspace {}: {why}", source.svc))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     workspaces.sort_by(|a, b| a.svc.cmp(&b.svc));
     let file = WorkspaceNet {
@@ -118,105 +125,28 @@ pub fn render(seq: u64, site: &Site, sources: &[Source<'_>]) -> Result<Vec<u8>, 
     Ok(bytes)
 }
 
-/// The purposes of a workspace's egress, in the order its template keeps them.
-const EGRESS: [Purpose; 7] = [
-    Purpose::OutsideBlock,
-    Purpose::Dns,
-    Purpose::Dns,
-    Purpose::PrivateRanges,
-    Purpose::Ipv6,
-    Purpose::Special,
-    Purpose::Host,
-];
-
-fn entry(site: &Site, source: &Source<'_>) -> Result<Workspace, String> {
+fn entry(site: &Site, hosts: &Value, source: &Source<'_>) -> Result<Workspace, String> {
     let gateway = check_cidr(&site.cidr, &[]).map_err(String::from)?;
     // The record's block is one of the subnet's tenant blocks before any arithmetic on it runs.
     if parse_block(&source.block.text(), &site.cidr) != Some(source.block) {
         return Err("its record's block is not a tenant block of the service subnet".into());
     }
-    let rules = source.policy.workspace_rules();
-    let (fixed, rest) = rules.egress.split_at(EGRESS.len().min(rules.egress.len()));
-    let [outside, udp, tcp, private, ipv6, special, host] = fixed else {
-        return Err("its tenant policy's egress is not a workspace's".into());
-    };
-    if fixed.iter().map(|rule| rule.purpose).ne(EGRESS) {
-        return Err("its tenant policy's egress is not in the order a workspace keeps".into());
-    }
-    // The tenant policy's meaning of each field: an empty source, destination, protocol or port list is any. A
-    // reject of any source, protocol and port rejects what its destination names, and every address when it names
-    // none.
-    let any = |rule: &PolicyRule| {
-        rule.source.is_empty() && rule.protocol.is_empty() && rule.ports.is_empty()
-    };
-    let reject = |rule: &PolicyRule| !rule.allow && any(rule);
-    let dns = |rule: &PolicyRule, protocol| {
-        rule.allow
-            && rule.source.is_empty()
-            && rule.destination == [format!("{gateway}/32")]
-            && rule.protocol == protocol
-            && rule.ports == ["53"]
-    };
     let block = source.block;
-    if !reject(outside)
-        || named(&[outside.destination.as_slice()]) != named(&[block.outside().as_slice()])
-    {
-        return Err("its tenant policy's block is not its record's".into());
+    // The egress is the one the tenant's own builder gives its block and the host's addresses, rule for rule, so the
+    // template's meaning is the builder's, never a second reading of it. That builder ends with the allow of every
+    // address no reject closes, which is also what lets the workspace reach its own block.
+    let built = TenantPolicy {
+        ingress: Vec::new(),
+        egress: egress_policy(gateway, hosts, Some(block), &[]),
     }
-    if !dns(udp, "udp") || !dns(tcp, "tcp") {
-        return Err("its tenant policy's DNS is not the gateway's".into());
-    }
-    let (low, high) = (
-        u64::from(u32::from(gateway) & 0xffff_ff00),
-        u64::from(u32::from(gateway) | 0xff),
-    );
-    let mut floor = Vec::new();
-    for (first, last) in named(&[FLOOR.map(String::from).as_slice()]).unwrap_or_default() {
-        if first < low {
-            floor.push((first, last.min(low - 1)));
-        }
-        if last > high {
-            floor.push((first.max(high + 1), last));
-        }
-    }
-    if !reject(private)
-        || !reject(special)
-        || named(&[
-            private.destination.as_slice(),
-            special.destination.as_slice(),
-        ]) != Some(floor)
-    {
+    .workspace_rules();
+    let rules = source.policy.workspace_rules();
+    if rules.egress != built.egress {
         return Err(
-            "its tenant policy's IPv4 rejects are not the floor without the service subnet".into(),
+            "its tenant policy's egress is not the one its block and the host's addresses give"
+                .into(),
         );
     }
-    if !reject(ipv6) || ipv6.destination != ["::/0"] {
-        return Err("its tenant policy's IPv6 reject is not all of IPv6".into());
-    }
-    let single = |cidr: &String| {
-        let ip = cidr
-            .strip_suffix("/32")
-            .and_then(|ip| ip.parse::<Ipv4Addr>().ok());
-        ip.is_some_and(|ip| !block.holds(ip))
-    };
-    if !reject(host) || host.destination.is_empty() || !host.destination.iter().all(single) {
-        return Err(
-            "its tenant policy's host reject is not single addresses outside its block".into(),
-        );
-    }
-    let internet = match rest {
-        [] => false,
-        // An allow of any destination is the internet; one that names some is not.
-        [rule]
-            if rule.purpose == Purpose::Internet
-                && rule.allow
-                && any(rule)
-                && rule.destination.is_empty() =>
-        {
-            true
-        }
-        _ => return Err("its tenant policy's egress has a rule a workspace cannot carry".into()),
-    };
     let mut incoming = Vec::new();
     let mut front = None;
     for rule in &rules.ingress {
@@ -246,42 +176,53 @@ fn entry(site: &Site, source: &Source<'_>) -> Result<Workspace, String> {
             }
         }
     }
-    Ok(Workspace {
+    let ws = Workspace {
         svc: source.svc.into(),
         tenant: source.tenant.into(),
         block: block.text(),
         addr: source.addr,
-        internet,
+        internet: true,
         incoming,
         front: front.filter(|_| !source.front_held),
-    })
+    };
+    // Each host address the builder rejects is one the template drops before its allow of the internet: in the
+    // floor, the service subnet or the receipt's public addresses.
+    let template = egress(&ws, site)?;
+    for rule in built
+        .egress
+        .iter()
+        .filter(|rule| rule.purpose == Purpose::Host)
+    {
+        for cidr in &rule.destination {
+            let ip = cidr.strip_suffix("/32").and_then(|ip| ip.parse().ok());
+            let first = ip.and_then(|ip| {
+                template.iter().find(|step| {
+                    step.protocol.is_none()
+                        && (step.to.is_empty() || step.to.iter().any(|to| covers(to, ip)))
+                })
+            });
+            if !first.is_some_and(|step| !step.accept) {
+                return Err(format!(
+                    "the host address {cidr} is one the receipt's addresses leave open"
+                ));
+            }
+        }
+    }
+    Ok(ws)
 }
 
-/// The IPv4 addresses `lists` name together, as joined `(first, last)` spans: one form for one set of addresses,
-/// however its ranges are cut. An empty list names every address, as a rule's empty destination does. None when a
-/// range is not `a.b.c.d/n`.
-fn named(lists: &[&[String]]) -> Option<Vec<(u64, u64)>> {
-    let mut spans = Vec::new();
-    for list in lists {
-        if list.is_empty() {
-            spans.push((0, u64::from(u32::MAX)));
+/// Whether the range `cidr` (`a.b.c.d/n`) holds `ip`.
+fn covers(cidr: &str, ip: Ipv4Addr) -> bool {
+    let Some((base, length)) = cidr.split_once('/') else {
+        return false;
+    };
+    match (base.parse::<Ipv4Addr>(), length.parse::<u32>()) {
+        (Ok(base), Ok(length)) if length <= 32 => {
+            let mask = u32::MAX.checked_shl(32 - length).unwrap_or(0);
+            u32::from(base) & mask == u32::from(ip) & mask
         }
-        for cidr in *list {
-            let (ip, length) = cidr.split_once('/')?;
-            let ip = u64::from(u32::from(ip.parse::<Ipv4Addr>().ok()?));
-            let size = 1u64 << (32 - length.parse::<u32>().ok().filter(|length| *length <= 32)?);
-            spans.push((ip & !(size - 1), (ip & !(size - 1)) + size - 1));
-        }
+        _ => false,
     }
-    spans.sort_unstable();
-    let mut joined: Vec<(u64, u64)> = Vec::new();
-    for (first, last) in spans {
-        match joined.last_mut() {
-            Some(span) if first <= span.1 + 1 => span.1 = span.1.max(last),
-            _ => joined.push((first, last)),
-        }
-    }
-    Some(joined)
 }
 
 /// The file the helper reads: at most [`MAX_BYTES`], a JSON object of named fields at every level, every field known
@@ -533,7 +474,7 @@ pub fn plan(file: &WorkspaceNet, ledger: &[Slot]) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tenant::egress_policy;
+    use crate::tenant::PolicyRule;
     use serde_json::json;
 
     const A: &str = "0123456789abcdef0123456789abcdef";
@@ -576,6 +517,17 @@ mod tests {
         ])
     }
 
+    /// `site`'s own addresses as Incus reports them: the receipt's public ones and the service bridge's.
+    fn hosts_of(site: &Site) -> Value {
+        let mut all = site
+            .public
+            .iter()
+            .map(|ip| format!("{ip}/32"))
+            .collect::<Vec<_>>();
+        all.push(format!("{}/24", check_cidr(&site.cidr, &[]).unwrap()));
+        json!(all)
+    }
+
     /// The block of `site`'s /24 at `last` with prefix `prefix`.
     fn block(site: &Site, last: u32, prefix: u32) -> Block {
         let base = u32::from(check_cidr(&site.cidr, &[]).unwrap()) & 0xffff_ff00;
@@ -604,7 +556,7 @@ mod tests {
         }
         TenantPolicy {
             ingress,
-            egress: egress_policy(gateway, &hosts(), Some(block), &[]),
+            egress: egress_policy(gateway, &hosts_of(site), Some(block), &[]),
         }
     }
 
@@ -846,7 +798,7 @@ mod tests {
     fn two_workspaces_render_the_golden_bytes_and_their_egress_order() {
         let site = site();
         let mut wrong = Vec::new();
-        let rendered = render(42, &site, &sources(&two(&hosts()), ""));
+        let rendered = render(42, &site, &hosts(), &sources(&two(&hosts()), ""));
         if rendered.as_deref() != Ok(GOLDEN) {
             wrong.push(format!(
                 "the render is not the golden file: {:?}",
@@ -897,7 +849,7 @@ mod tests {
             "203.0.113.30/32",
             "2001:db8::2/64"
         ]);
-        let first = render(42, &site, &sources(&two(&hosts()), ""));
+        let first = render(42, &site, &hosts(), &sources(&two(&hosts()), ""));
         let mut wrong = Vec::new();
         for (what, site, hosts) in [
             ("host addresses in the floor and the subnet", &site, &inside),
@@ -905,12 +857,12 @@ mod tests {
         ] {
             let pair = two(hosts);
             assert_ne!(pair[0].0.egress, two(&json!([]))[0].0.egress);
-            let again = render(42, site, &sources(&pair, ""));
+            let again = render(42, site, hosts, &sources(&pair, ""));
             if !(first.is_ok() && again == first) {
                 wrong.push(format!("{what}: {again:?}"));
             }
         }
-        match render(42, &site, &sources(&two(&other), "")) {
+        match render(42, &site, &other, &sources(&two(&other), "")) {
             Err(why) if why.contains(B) => {}
             other => wrong.push(format!(
                 "a public address the receipt does not name: {other:?}"
@@ -924,7 +876,8 @@ mod tests {
     fn a_held_front_is_a_new_seq_without_its_front() {
         let (site, two) = (site(), two(&hosts()));
         let read = |seq, held| {
-            render(seq, &site, &sources(&two, held)).and_then(|bytes| parse(&bytes, &site))
+            render(seq, &site, &hosts(), &sources(&two, held))
+                .and_then(|bytes| parse(&bytes, &site))
         };
         let (open, held) = (read(42, ""), read(43, A));
         let expected = open.clone().map(|mut file| {
@@ -966,7 +919,7 @@ mod tests {
                 policy: &policy,
                 front_held: false,
             };
-            render(42, site, &[source]).and_then(|bytes| parse(&bytes, site))
+            render(42, site, &hosts_of(site), &[source]).and_then(|bytes| parse(&bytes, site))
         };
         let mut wrong = Vec::new();
         let none: Edit = |_| {};
@@ -1328,7 +1281,7 @@ mod tests {
                     policy: &policy,
                     front_held: false,
                 };
-                render(42, &site, &[source])
+                render(42, &site, &hosts_of(&site), &[source])
             }));
             match rendered {
                 Ok(Err(why)) if why.contains(A) => {}
@@ -1581,7 +1534,9 @@ mod tests {
                 policy: &policy,
                 front_held: false,
             };
-            let file = match render(42, site, &[source]).and_then(|bytes| parse(&bytes, site)) {
+            let file = match render(42, site, &case.hosts, &[source])
+                .and_then(|bytes| parse(&bytes, site))
+            {
                 Ok(file) => file,
                 Err(why) if !renders && why.contains(A) => continue,
                 Err(why) => {
