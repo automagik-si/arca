@@ -987,8 +987,18 @@ fn read_claim(claims: &OwnedFd, svc: &str) -> Result<Option<Claim>, Unreadable> 
 /// helper's own with one name; anything else there is refused), written, fsynced, renamed over the claim, the folder
 /// fsynced.
 fn publish(state: &State<'_>, claim: &Claim) -> Result<(), String> {
+    publish_at(state, claim).map_err(|(_, why)| why)
+}
+
+/// [`publish`], and on failure whether the claim was renamed into place already (only the folder sync failed).
+fn publish_at(state: &State<'_>, claim: &Claim) -> Result<(), (bool, String)> {
     let claims = &state.claims;
-    let failed = |why: &dyn Display| format!("the claim of workspace {}: {why}", claim.svc);
+    let failed = |why: &dyn Display| {
+        (
+            false,
+            format!("the claim of workspace {}: {why}", claim.svc),
+        )
+    };
     let part = format!(".{}.part", claim.svc);
     match rustix::fs::openat(claims, &part, READ, Mode::empty()) {
         Ok(stale) => {
@@ -1016,7 +1026,7 @@ fn publish(state: &State<'_>, claim: &Claim) -> Result<(), String> {
     state
         .volumes
         .sync_claims(claims.as_fd())
-        .map_err(|error| failed(&error))
+        .map_err(|error| (true, failed(&error).1))
 }
 
 /// Removes workspace `svc`'s claim durably.
@@ -1857,8 +1867,19 @@ fn bind(
     let mut bound = claim.clone();
     bound.device = Some(mine.device);
     bound.diskseq = Some(mine.diskseq);
-    publish(state, &bound)
-        .map_err(|why| format!("{why}: the claim stays pending; a sweep settles it"))?;
+    // Failed before the rename: the claim on disk is the pending one. Failed at the folder sync after it: the bound
+    // claim is in place and stands (a crash of the host that lost it would end the mapping too).
+    if let Err((renamed, why)) = publish_at(state, &bound) {
+        return Err(if renamed {
+            format!(
+                "{why}: its claim is bound to {} all the same (renamed into place, the folder not synced): the \
+                 mapping stands and ws-unmap removes it",
+                device(mine)
+            )
+        } else {
+            format!("{why}: the claim stays pending; a sweep settles it")
+        });
+    }
     drop(pin);
     Ok(json!({
         "device": format!("/dev/rbd{}", mine.device),
