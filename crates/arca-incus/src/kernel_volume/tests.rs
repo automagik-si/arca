@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::fake::{FakeIncus, FakeState};
-use crate::write::{ProjectFamily, UnixIncusWriter};
+use crate::write::{Owned, ProjectFamily, UnixIncusWriter};
 
 thread_local! {
     /// The socket a test's writer is built on, standing for the local daemon's own socket in that test.
@@ -398,6 +398,16 @@ impl Lab {
     fn volumes(&self, entry: &str) -> KernelVolumes {
         KernelVolumes::new(self.writer_at(&self.front.socket, entry), None)
             .expect("the local endpoint")
+    }
+
+    /// The document at `url` as the fake keeps it.
+    fn stored_at(&self, url: &str) -> Value {
+        let framed = self
+            .writer_at(self.fake.socket(), ENTRY)
+            .send_checked("GET", url, None, None, TIMEOUT)
+            .expect("the fake answers");
+        crate::read::checked_envelope(&framed.into_raw()).expect("the fake's envelope")["metadata"]
+            .clone()
     }
 
     /// The volume's document as the fake keeps it.
@@ -1227,4 +1237,139 @@ fn the_daemon_must_be_a_lone_incus_naming_its_pid() {
         .0
         .expect("a lone local incus");
     live(&volumes);
+}
+
+/// A volume target in the tenant's store on the pool.
+fn volume_target(name: &str) -> Target {
+    ObjectRef {
+        kind: IncusKind::Volume,
+        project: TENANT.to_string(),
+        parent: Some(POOL.to_string()),
+        name: name.to_string(),
+        uuid: None,
+    }
+}
+
+/// How many writes reached the fake.
+fn writes(lab: &Lab) -> usize {
+    ["POST", "PUT", "PATCH", "DELETE"]
+        .iter()
+        .map(|method| lab.reached(method))
+        .sum()
+}
+
+fn plan() -> arca_kernel::canon::Digest {
+    arca_kernel::canon::Digest::of(b"a retirement plan")
+}
+
+#[test]
+fn the_generic_writer_neither_changes_nor_retires_a_kernel_volume() {
+    let lab = Lab::new("generic");
+    let volumes = lab.volumes(ENTRY);
+    let generic = lab.writer_at(&lab.front.socket, ENTRY);
+    let ordinary = volume_target("data");
+    let body = json!({"name": "data", "type": "custom", "content_type": "block",
+        "config": {"size": "1GiB", KERNEL_ENTRY_KEY: ENTRY}});
+    let owned = generic.create(&ordinary, &body).expect("an ordinary volume");
+    let owned = generic
+        .patch(&owned, &BTreeMap::from([("user.note".to_string(), Some("x".to_string()))]))
+        .expect("an ordinary volume takes a change");
+    let owned = generic.tombstone(&owned, &plan()).expect("and a tombstone");
+    generic.delete(&owned).expect("and goes");
+
+    let (name, _) = live(&volumes);
+    let marked = "data-marked";
+    let body = json!({"name": marked, "type": "custom", "content_type": "block",
+        "config": {"size": "1GiB", KERNEL_ENTRY_KEY: ENTRY, INCARNATION_KEY: name.incarnation()}});
+    assert_eq!(lab.raw("POST", &collection(), Some(&body)), 200);
+    for target in [volume_target(name.as_str()), volume_target(marked)] {
+        let owned = generic.read_owned(&target).expect("the generic read");
+        let before = writes(&lab);
+        let refused = |result: Result<Owned, IncusError>, why: &str| {
+            assert!(
+                matches!(result, Err(IncusError::Refused(_))),
+                "{why} of {}: {:?}",
+                target.name,
+                result.err()
+            );
+        };
+        let drop_key = BTreeMap::from([(INCARNATION_KEY.to_string(), None)]);
+        refused(generic.patch(&owned, &drop_key), "a PATCH dropping the incarnation");
+        let drop_mark = BTreeMap::from([(KERNEL_ENTRY_KEY.to_string(), None)]);
+        refused(generic.patch(&owned, &drop_mark), "a PATCH dropping the mark");
+        let note = BTreeMap::from([("user.note".to_string(), Some("x".to_string()))]);
+        refused(generic.patch(&owned, &note), "any PATCH");
+        refused(generic.tombstone(&owned, &plan()), "a tombstone");
+        assert_eq!(writes(&lab), before, "nothing written to {}", target.name);
+        let url = format!(
+            "/1.0/storage-pools/{POOL}/volumes/custom/{}?project={TENANT}",
+            target.name
+        );
+        let mark = json!({"config": {KERNEL_RETIRING_KEY: plan().to_hex()}});
+        assert_eq!(lab.raw("PATCH", &url, Some(&mark)), 200);
+        let before_delete = writes(&lab);
+        let owned = generic.read_owned(&target).expect("the generic read");
+        let deleted = generic.delete(&owned);
+        assert!(
+            matches!(deleted, Err(IncusError::Refused(_))),
+            "a DELETE of {}: {deleted:?}",
+            target.name
+        );
+        assert_eq!(writes(&lab), before_delete, "nothing deleted {}", target.name);
+        assert_eq!(lab.stored_at(&url)["name"], target.name.as_str());
+    }
+}
+
+#[test]
+fn the_generic_writer_does_not_delete_a_volume_that_became_a_kernel_volume() {
+    let lab = Lab::new("generic-late");
+    let generic = lab.writer_at(&lab.front.socket, ENTRY);
+    let target = volume_target("data");
+    let body = json!({"name": "data", "type": "custom", "content_type": "block",
+        "config": {"size": "1GiB", KERNEL_ENTRY_KEY: ENTRY}});
+    let owned = generic.create(&target, &body).expect("an ordinary volume");
+    let owned = generic.tombstone(&owned, &plan()).expect("a tombstone");
+    let url = format!("/1.0/storage-pools/{POOL}/volumes/custom/data?project={TENANT}");
+    let incarnation = json!({"config": {INCARNATION_KEY: "aaaaaaaaaaaaaaaaaaaaaaaaaa"}});
+    assert_eq!(lab.raw("PATCH", &url, Some(&incarnation)), 200);
+    let deleted = generic.delete(&owned);
+    assert!(
+        matches!(deleted, Err(IncusError::Refused(_))),
+        "the fresh read shows a kernel volume: {deleted:?}"
+    );
+    assert_eq!(lab.reached("DELETE"), 0);
+}
+
+#[test]
+fn the_generic_writer_does_not_create_a_kernel_volume() {
+    let lab = Lab::new("generic-create");
+    let generic = lab.writer_at(&lab.front.socket, ENTRY);
+    let name = VolumeName::fresh(SVC).expect("a name");
+    let before = lab.reached("POST");
+    for (target, config, why) in [
+        (
+            volume_target(name.as_str()),
+            json!({"size": "1GiB", KERNEL_ENTRY_KEY: ENTRY}),
+            "a kernel volume's name",
+        ),
+        (
+            volume_target("data"),
+            json!({"size": "1GiB", KERNEL_ENTRY_KEY: ENTRY, INCARNATION_KEY: name.incarnation()}),
+            "an incarnation key",
+        ),
+    ] {
+        let body = json!({"name": target.name, "type": "custom", "content_type": "block", "config": config});
+        let created = generic.create(&target, &body);
+        assert!(
+            matches!(created, Err(IncusError::Refused(_))),
+            "{why}: {:?}",
+            created.err()
+        );
+    }
+    assert_eq!(lab.reached("POST"), before, "nothing is created");
+    let body = json!({"name": "data", "type": "custom", "content_type": "block",
+        "config": {"size": "1GiB", KERNEL_ENTRY_KEY: ENTRY}});
+    generic
+        .create(&volume_target("data"), &body)
+        .expect("an ordinary volume is created");
 }
