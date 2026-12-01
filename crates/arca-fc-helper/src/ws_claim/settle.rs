@@ -21,7 +21,9 @@ fn fenced(
 }
 
 /// A claim from another boot, whatever its state but `hard_anomaly` (no mapping of that boot is left): withdrawn when
-/// nothing of the workspace is mapped now. A mapping of the workspace now is not the claim's: a `hard_anomaly`.
+/// nothing of the workspace is mapped now. A removal mark means a removal cut short before the reboot: a `hard_anomaly`
+/// `removal_unconfirmed`, with its alert, whatever is mapped. A mapping of the workspace now is not the claim's: a
+/// `hard_anomaly`.
 pub(crate) fn other_boot(
     host: &WsHost<'_>,
     held: &Held<'_>,
@@ -29,6 +31,16 @@ pub(crate) fn other_boot(
 ) -> Result<Outcome, String> {
     let found = inventory(host)?;
     let (tagged, others) = split(&found, claim);
+    if let Some(life) = claim.removing {
+        return fenced(
+            held,
+            claim,
+            FenceKind::HardAnomaly,
+            UNCONFIRMED,
+            Some(life),
+            "a removal of it was cut short before a reboot",
+        );
+    }
     if let Some(seen) = tagged.first().or(others.first()) {
         let seen = seen.lifetime();
         return fenced(
