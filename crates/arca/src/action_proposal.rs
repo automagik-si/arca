@@ -3840,6 +3840,70 @@ mod tests {
         assert_eq!(reopened.waiting()[0].uses, None);
     }
 
+    /// A host setup binds the digest of the change list the owner is shown and the operator token that runs it: either
+    /// changed is another proposal, with another digest and id. Its card shows exactly that, and a restart keeps it.
+    #[test]
+    fn a_host_setup_binds_its_change_list_and_its_operator_token() {
+        assert_eq!(
+            ActionKind::from_name("host_setup").map(ActionKind::as_str),
+            Some("host_setup"),
+            "host_setup is an action"
+        );
+        let kind = ActionKind::from_name("host_setup").expect("host_setup");
+        let manifest = "c".repeat(64);
+        let args = json!({ "manifest": manifest, "executor": "operator-1" });
+        assert_eq!(kind.prepare(&args, None).as_ref(), Ok(&args));
+        for (bad, field) in [
+            (json!({ "executor": "operator-1" }), "manifest"),
+            (
+                json!({ "manifest": "C".repeat(64), "executor": "operator-1" }),
+                "manifest",
+            ),
+            (json!({ "manifest": manifest }), "executor"),
+            (
+                json!({ "manifest": manifest, "executor": "Operator" }),
+                "executor",
+            ),
+            (
+                json!({ "manifest": manifest, "executor": "op", "host": "node2" }),
+                "host",
+            ),
+        ] {
+            let why = kind.prepare(&bad, None).expect_err("refused");
+            assert!(why.contains(field), "{bad}: {why}");
+        }
+        let digest = action_args_digest("host_setup", &args).expect("a digest");
+        for changed in [
+            json!({ "manifest": "d".repeat(64), "executor": "operator-1" }),
+            json!({ "manifest": manifest, "executor": "operator-2" }),
+        ] {
+            let other = action_args_digest("host_setup", &changed).expect("a digest");
+            assert_ne!(action_id(&other), action_id(&digest), "{changed}");
+        }
+        let rows: Vec<(String, String)> = kind
+            .details(&args)
+            .into_iter()
+            .map(|row| (row.label, row.value))
+            .collect();
+        let labels: Vec<&str> = rows.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["Host", "Change list", "Run by", "Effect"]);
+        assert_eq!(
+            (rows[0].1.as_str(), rows[1].1.as_str(), rows[2].1.as_str()),
+            ("this host", manifest.as_str(), "operator-1")
+        );
+        assert!(rows[3].1.contains("changes nothing on the host"), "{}", rows[3].1);
+        assert_eq!(
+            kind.summary(&args),
+            "Let operator-1 set up this host as root with the change list cccccccccccc"
+        );
+        let dir = Temp::new("host-setup");
+        let mut store = ActionProposalStore::open(&dir.0, 1_000, None);
+        let proposal = store.propose(kind, args, 1_000, None).expect("proposed");
+        assert_eq!(proposal.args_digest, digest);
+        let reopened = ActionProposalStore::open(&dir.0, 2_000, None);
+        assert_eq!(reopened.waiting(), [proposal]);
+    }
+
     /// Storage is added from a folder as well as from a disk: the undo line claims no erased disk for a folder.
     #[test]
     fn storage_add_undo_claims_no_erase_for_a_folder() {
