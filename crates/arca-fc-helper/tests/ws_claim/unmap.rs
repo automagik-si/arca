@@ -2,11 +2,20 @@
 //! `in_use`; a removal cut short is finished or fenced, never withdrawn blind.
 
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use arca_fc_helper::ws_claim::Refusal;
 use serde_json::{Value, json};
 
 use crate::lab::{FakeRbd, Lab, MapEnd, UNRELATED, image, image_of, svc_id};
+
+/// A claim whose removal was refused for a held device: `in_use`.
+fn in_use(lab: &Lab) {
+    lab.map(&svc_id()).expect("map");
+    lab.rbd.world().refuse = Some(Refusal::Busy);
+    assert!(lab.unmap(&svc_id()).is_err());
+    assert_eq!(lab.fence(&svc_id())["kind"], "in_use");
+}
 
 /// A hard fence refuses a map and an unmap, with no map or removal.
 fn both_refuse(lab: &Lab, case: &str) {
@@ -160,6 +169,90 @@ fn a_removal_needs_its_own_event_and_no_trace_of_the_workspace() {
         }
         both_refuse(&lab, case);
     }
+}
+
+#[test]
+fn an_unmap_retried_after_in_use_leaves_a_readable_claim_wherever_it_stops() {
+    type Stop = fn(&Lab);
+    let stops: [(&str, Stop, bool); 4] = [
+        (
+            "dies holding the device, after the mark",
+            |lab| {
+                lab.rbd.world().during_pin = Some(Box::new(|_: &FakeRbd| {
+                    panic!("the helper died holding the device");
+                }));
+            },
+            false,
+        ),
+        (
+            "dies before the kernel removes",
+            |lab| lab.rbd.world().die_in_remove = Some(false),
+            false,
+        ),
+        (
+            "dies after the kernel removed",
+            |lab| lab.rbd.world().die_in_remove = Some(true),
+            true,
+        ),
+        (
+            "cannot read the mappings after the kernel removed",
+            Lab::unreadable_after_remove,
+            true,
+        ),
+    ];
+    for (case, stop, removed) in stops {
+        let lab = Lab::new();
+        let svc = svc_id();
+        in_use(&lab);
+        stop(&lab);
+        let retried = catch_unwind(AssertUnwindSafe(|| lab.unmap(&svc)));
+        assert!(!matches!(retried, Ok(Ok(_))), "{case}");
+        lab.heal();
+        // The in_use fence gave way before the mark: a readable claim marked removing, no fence.
+        let claim = lab.claim(&svc).expect(case);
+        assert_eq!(
+            (&claim["removing"], &claim["fence"]),
+            (&json!({ "device": 0, "diskseq": 1 }), &Value::Null),
+            "{case}"
+        );
+        assert!(lab.map(&svc).is_err(), "{case}: a map waits for the unmap");
+        // The next unmap finishes the removal, or, when the kernel already removed, fences it hard with its alert.
+        let again = lab.unmap(&svc);
+        assert_eq!(lab.rbd.removed(), [(0, 1)], "{case}: one removal only");
+        if removed {
+            assert!(
+                again.is_err_and(|why| why.contains("possible wrong removal")),
+                "{case}"
+            );
+            let fence = lab.fence(&svc);
+            assert_eq!(
+                (&fence["kind"], &fence["reason"]),
+                (&json!("hard_anomaly"), &json!("removal_unconfirmed"))
+            );
+        } else {
+            assert_eq!(again, Ok(json!({ "unmapped": "/dev/rbd0" })), "{case}");
+            assert_eq!(lab.claim(&svc), None, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_removal_cut_short_beside_a_foreign_mapping_removes_nothing() {
+    let lab = Lab::new();
+    let svc = svc_id();
+    lab.map(&svc).expect("map");
+    lab.rbd.world().die_in_remove = Some(false);
+    lab.dies(|| lab.unmap(&svc));
+    let (other, _) = lab.rbd.add(&image_of(&svc, 2), None, false);
+    let refused = lab.unmap(&svc);
+    assert!(refused.is_err_and(|why| why.contains("hard_anomaly")));
+    let fence = lab.fence(&svc);
+    assert_eq!(
+        (&fence["reason"], &fence["seen"]["device"]),
+        (&json!("foreign_mapping"), &json!(other))
+    );
+    assert_eq!(lab.rbd.removed(), []);
+    assert!(lab.rbd.image_at(0).is_some() && lab.rbd.image_at(other).is_some());
 }
 
 #[test]
