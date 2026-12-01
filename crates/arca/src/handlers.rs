@@ -1464,6 +1464,12 @@ pub fn plan_handlers_versioned(
             }) as Arc<dyn ToolHandler>,
         ),
         (
+            "host_setup",
+            Arc::new(crate::cmd_serve::HostSetupApproved {
+                kernel: Arc::clone(&kernel),
+            }) as Arc<dyn ToolHandler>,
+        ),
+        (
             "plan_list",
             Arc::new(PlanList {
                 kernel: Arc::clone(&kernel),
@@ -3091,6 +3097,7 @@ impl ActionExecutor {
                 | "function_create"
                 | "function_remove"
                 | "host_network_restore"
+                | "host_setup"
                 | "instance_import"
                 | "instance_import_undo"
                 | "instance_move"
