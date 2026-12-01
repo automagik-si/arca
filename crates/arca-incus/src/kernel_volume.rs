@@ -6,8 +6,11 @@
 //! (the family before any request, then its own `features.storage.volumes`) and its pool (Ceph RBD) before it names the
 //! volume.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use arca_kernel::canon::Digest;
@@ -97,6 +100,7 @@ impl KernelVolumes {
             return Err(refused("a volume has a size"));
         }
         let target = volume(project, pool, name);
+        let _turn = self.turn(&target)?;
         self.boundary(&target)?;
         let incarnation = new_incarnation()?;
         let config = json!({
@@ -139,6 +143,7 @@ impl KernelVolumes {
             return Err(refused("the volume was read for another entry"));
         }
         let target = volume.target();
+        let _turn = self.turn(target)?;
         self.boundary(target)?;
         // A volume already gone is done, as the last read below rules, so a removal replayed after its DELETE finishes.
         let fresh = match self.read_volume(target) {
@@ -205,6 +210,24 @@ impl KernelVolumes {
             ));
         }
         Ok(marked.owned)
+    }
+
+    /// Takes the turn of the volume's address, shared by every writer in this process however it was built, or refuses
+    /// before any request while another call holds it.
+    fn turn(&self, target: &Target) -> Result<Turn, IncusError> {
+        let address = (
+            self.writer.socket.clone(),
+            target.project.clone(),
+            target.parent.clone().unwrap_or_default(),
+            target.name.clone(),
+        );
+        let mut slots = slots().lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = slots.entry(address.clone()).or_default();
+        if slot.held {
+            return Err(refused("another call holds the volume's address"));
+        }
+        slot.held = true;
+        Ok(Turn(address))
     }
 
     /// Refuses, before any request, a volume or pool name that is not plain (letters, digits and `-_.`, 1 to 128 bytes,
@@ -278,6 +301,35 @@ impl KernelVolumes {
             stored,
             used_by,
         })
+    }
+}
+
+/// One volume address as this process names it: the Incus socket, the project, the pool and the volume name.
+type Address = (PathBuf, String, String, String);
+
+/// What this process knows of one address.
+#[derive(Default)]
+struct Slot {
+    /// A call holds the address: a create from its first request to its read-back, a delete from its first read of the
+    /// volume through its DELETE and the read after it.
+    held: bool,
+}
+
+/// Every address a call holds or this process keeps something of, shared by every writer however it was built.
+fn slots() -> &'static Mutex<HashMap<Address, Slot>> {
+    static SLOTS: OnceLock<Mutex<HashMap<Address, Slot>>> = OnceLock::new();
+    SLOTS.get_or_init(Mutex::default)
+}
+
+/// A call's hold on one address, let go when the call ends, however it ends.
+struct Turn(Address);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut slots = slots().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = slots.get_mut(&self.0) {
+            slot.held = false;
+        }
     }
 }
 
