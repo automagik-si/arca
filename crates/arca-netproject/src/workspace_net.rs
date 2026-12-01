@@ -131,6 +131,10 @@ const EGRESS: [Purpose; 7] = [
 
 fn entry(site: &Site, source: &Source<'_>) -> Result<Workspace, String> {
     let gateway = check_cidr(&site.cidr, &[]).map_err(String::from)?;
+    // The record's block is one of the subnet's tenant blocks before any arithmetic on it runs.
+    if parse_block(&source.block.text(), &site.cidr) != Some(source.block) {
+        return Err("its record's block is not a tenant block of the service subnet".into());
+    }
     let rules = source.policy.workspace_rules();
     let (fixed, rest) = rules.egress.split_at(EGRESS.len().min(rules.egress.len()));
     let [outside, udp, tcp, private, ipv6, special, host] = fixed else {
