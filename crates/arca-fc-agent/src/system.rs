@@ -165,7 +165,7 @@ impl Guest for SystemGuest {
     }
 
     fn ready(&self) -> bool {
-        if self.ready.load(Ordering::SeqCst) {
+        if self.role == Role::Runner && self.ready.load(Ordering::SeqCst) {
             return true;
         }
         let ready = self
