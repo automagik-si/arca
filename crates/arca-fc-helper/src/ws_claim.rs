@@ -28,12 +28,21 @@
 //! **One complete, fresh inventory** of the host's mappings governs every withdrawal, every removal's success, every
 //! crash repair and every change of boot: a visible mapping of the workspace image that does not hold the claim's T is
 //! a `hard_anomaly`, never withdrawn and never answered as absent; an inventory that cannot be read whole proves
-//! nothing. A mapping of another image is never touched, at whatever number.
+//! nothing. The helper never chooses a mapping of another image to act on, at whatever number; the one the kernel can
+//! still hand it is below.
 //!
 //! **Removal** is the kernel's plain removal by number, never `force`: the kernel refuses it while anything holds the
 //! device open (a process, a mount in any namespace, a device-mapper holder, the helper's own handle) and from then on
 //! refuses new opens. The helper checks the one mapping right before, with the device held open, closes it, writes N,
 //! and then needs the mapping gone and the kernel's own `remove` event for that lifetime.
+//!
+//! **What the kernel leaves open.** The removal names a number, not a lifetime. If, in the microseconds between the
+//! helper closing its handle and writing N, another root process removes the helper's idle mapping and completes a
+//! whole new map that the kernel numbers N, the kernel removes that one instead, if it is idle (an open one refuses).
+//! It may be another image's, another tenant's. The helper cannot undo it; it sees it only through the kernel's events
+//! (another lifetime's `remove` at N is a `hard_anomaly`), and the kernel may drop events before they are sent, so it
+//! may not see it at all. A removal whose end is not seen (a crash, lost events) is kept as a `crash_orphan` with the
+//! alert that the idle mapping removed at N may not have been the workspace's own.
 
 use std::ffi::OsStr;
 use std::fmt::Display;
