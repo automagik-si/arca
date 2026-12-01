@@ -645,6 +645,10 @@ impl FakeHelper {
                 Ok(String::new())
             }
             Command::List { .. } => Ok(json!(self.jails()).to_string()),
+            // The launcher maps no workspace volume.
+            Command::WsMap { .. } | Command::WsUnmap { .. } | Command::WsSweep => Err(refused(
+                "the fake helper keeps no workspace volume".to_string(),
+            )),
         }
     }
 }

@@ -6,7 +6,9 @@
 //! outside the private ranges, a slot the subnet does not hold). [`Command::args`] is its inverse, which the launcher
 //! uses. The helper's paths and the jail's user come from its own root-owned settings file ([`Settings`]), never from
 //! its arguments. [`execute`] does the work as root; the binary `arca-fc-helper` is `parse` then `execute`. It is a
-//! crate of its own, with four dependencies, so the program that runs as root is small and builds static.
+//! crate of its own, with four dependencies, so the program that runs as root is small and builds static. The
+//! workspace volume commands take no path either: [`ws_claim`] names the state folder, the kernel lists and the one
+//! Ceph pool and client they use.
 
 use std::fs;
 use std::net::Ipv4Addr;
@@ -19,6 +21,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
+
+pub mod ws_claim;
 
 /// Where the helper's settings are.
 pub const SETTINGS_PATH: &str = "/etc/arca/firecracker.json";
@@ -300,6 +304,17 @@ pub enum Command {
     End { pool: String, name: String },
     /// The pool's jails.
     List { pool: String },
+    /// Maps workspace `svc`'s volume, the RBD image `image`, for its `generation`, and publishes its claim
+    /// ([`ws_claim`]).
+    WsMap {
+        svc: String,
+        generation: u64,
+        image: String,
+    },
+    /// Unmaps workspace `svc`'s volume once nothing holds it, and withdraws its claim.
+    WsUnmap { svc: String },
+    /// Settles the claims a crash or a reboot left.
+    WsSweep,
 }
 
 fn plain(text: &str, max: usize) -> bool {
@@ -540,6 +555,18 @@ impl Command {
             }
             Self::End { pool, name } => vec!["end".into(), pool.clone(), name.clone()],
             Self::List { pool } => vec!["list".into(), pool.clone()],
+            Self::WsMap {
+                svc,
+                generation,
+                image,
+            } => vec![
+                "ws-map".into(),
+                svc.clone(),
+                generation.to_string(),
+                image.clone(),
+            ],
+            Self::WsUnmap { svc } => vec!["ws-unmap".into(), svc.clone()],
+            Self::WsSweep => vec!["ws-sweep".into()],
         };
         words
     }
@@ -1621,6 +1648,20 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
         )
         .map(|()| String::new()),
         Command::List { pool } => list_jails(settings, pool),
+        Command::WsMap {
+            svc,
+            generation,
+            image,
+        } => ws_claim::ws_map(
+            &ws_claim::WsHost::new(&ws_claim::RbdTool::host()),
+            svc,
+            *generation,
+            image,
+        ),
+        Command::WsUnmap { svc } => {
+            ws_claim::ws_unmap(&ws_claim::WsHost::new(&ws_claim::RbdTool::host()), svc)
+        }
+        Command::WsSweep => ws_claim::ws_sweep(&ws_claim::WsHost::new(&ws_claim::RbdTool::host())),
     }
 }
 
