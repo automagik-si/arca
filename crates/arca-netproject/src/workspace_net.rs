@@ -563,4 +563,20 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
+
+    /// The host's own addresses are not in the file: two lists of them render the same bytes.
+    #[test]
+    fn two_host_address_lists_render_the_same_bytes() {
+        let other = json!([
+            "198.51.100.8/24",
+            "192.0.2.1/24",
+            "203.0.113.30/32",
+            "2001:db8::2/64"
+        ]);
+        let (one, two_) = (two(&hosts()), two(&other));
+        assert_ne!(one[0].0.egress, two_[0].0.egress, "the host rules differ");
+        let first = render(42, &site(), &sources(&one, ""));
+        let second = render(42, &site(), &sources(&two_, ""));
+        assert!(first.is_ok() && first == second, "{first:?} {second:?}");
+    }
 }
