@@ -489,6 +489,41 @@ mod tests {
     }
 
     #[test]
+    fn each_role_refuses_the_other_roles_requests() {
+        let start = Start {
+            script: "#!/bin/sh".to_string(),
+            jit: "{}".to_string(),
+            runner_dir: "/r".to_string(),
+            work_folder: "/w".to_string(),
+        };
+        let workspace = Recorded {
+            workspace: true,
+            ..Recorded::default()
+        };
+        for request in [
+            Request::Start(start),
+            Request::Wait { ms: 1 },
+            Request::Logs,
+            Request::Status,
+        ] {
+            let (answer, body) = round(&workspace, &request);
+            assert!(!answer.ok, "{request:?}");
+            assert!(
+                answer
+                    .error
+                    .is_some_and(|error| error.contains("workspace"))
+            );
+            assert_eq!((answer.exit, answer.log_bytes, body), (None, None, None));
+        }
+        let (hello, _) = round(&workspace, &Request::Hello);
+        assert_eq!(hello.ready, Some(true));
+        let runner = Recorded::default();
+        for request in [Request::Wait { ms: 1 }, Request::Logs, Request::Status] {
+            assert!(round(&runner, &request).0.ok, "{request:?}");
+        }
+    }
+
+    #[test]
     fn a_start_never_prints_its_configuration() {
         let start = Start {
             script: "#!/bin/sh".to_string(),
