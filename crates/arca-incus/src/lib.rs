@@ -7,7 +7,9 @@
 //! `arcak-snapshots` project after the owner approved it (a host folder through a short-lived copy helper container
 //! there), and writes nowhere else. The
 //! service exec module adds only closed commands, fixed file destinations and exact recording cleanup; it is called by
-//! serve's audited seam, never by Provider or plugins.
+//! serve's audited seam, never by Provider or plugins. The kernel volume writer makes and reads a workspace's block data
+//! volume through the local daemon's own socket, settling each create only by the daemon's answer or a new daemon; the
+//! journal writer refuses to write one.
 //! The recording shim refuses every method except GET. The fake serves fixtures and accepts writes only in memory.
 
 #[cfg(feature = "write")]

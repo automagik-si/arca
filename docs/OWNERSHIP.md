@@ -1886,6 +1886,49 @@ formula_output}` in `crates/arca-incus/src/exec.rs` and `exchange_tail` in `crat
 `crates/arca/src/service_exec.rs`;
 tests in `crates/arca/tests/services/formula_exec.rs`.
 
+## A kernel volume
+
+**Rule 83.** A workspace's data volume is an Incus custom volume of content type `block` that a kernel entry keeps for a
+machine Incus does not run. Its own config carries `user.arcakernel.entry` set to that entry, so it classes as
+`Kernel { entry }` (Rules 2 and 4), and `user.arcakernel.incarnation`; its description warns an operator not to attach,
+copy, change or delete it by hand. `KernelVolumes` makes and reads one; it does not remove one. Its name is
+`ws-<service>-<incarnation>`: 62 bytes, the service as 32 lowercase hex characters and the incarnation as 16 random bytes
+in 26 lowercase unpadded base32 characters, which Incus takes as a volume name. The name is made once and kept in the
+caller's record; the incarnation the create sends is read from that name, never composed again.
+The writer works only through the local Incus daemon's own socket, `/var/lib/incus/unix.socket`: a writer built on any
+other path, on a link or a file at that path, or with `incus.local` set to false is refused before any request. The
+daemon there must name itself `incus`, say `server_clustered` false and name its `server_pid`, or the writer is refused.
+Every call then checks its boundary before any request names the volume: a pool name that is not plain and a project
+outside the family (Rule 8) are refused before any request at all; the project's own config must set
+`features.storage.volumes` to `"true"` (Rule 29), since without it Incus answers from the default project's store; the
+pool must be driver `ceph` with `ceph.osd.pool_name` `incus` and `ceph.cluster_name` `ceph`, and `ceph.rbd.backend`
+unset or `krbd`, so the hosts map it through the kernel's RBD client (`librbd`, a literal `rbd` and any other value are
+refused). Each is a GET within the writer's budget. Every answer the writer reads must be the daemon's own: a 200 with
+its sync envelope, or a 4xx or 5xx whose error envelope carries the same code; anything else is a failed read.
+A create is planned on one connection: a GET of `/1.0` reads the daemon's pid, and the caller records the plan
+(`Planned`, with that pid) before the one POST, which goes on that same connection and is never sent again. A POST
+handed any other record is refused before a byte is written. When the connection was closed, said it closes, or holds
+bytes no request asked for, nothing is sent and the create is `NotSent`. The POST carries the name, content type `block`,
+the size in bytes with its `B` suffix, the description, the mark and the incarnation. The daemon's success makes it
+`Made`; its read-back must then be the entry's own block volume of that incarnation in the tenant's own store (Incus's
+`project` field), with the size and description sent and no retiring mark, for `Live`, or it is an `Anomaly`. Incus's
+409 at a fresh name is an `Anomaly` of its own; another error envelope is `EndedErr`, whose handler returned, so a read
+settles it: Incus's 404, with the boundary passing again after it, is `Gone`, and a row there is `Retiring`. A POST
+with no answer of the daemon's read (a timeout, a reset, an answer that is not its envelope) is `Unsettled` with the pid,
+and so is a `Planned` read back from a record, without a request. While that daemon runs, nothing names the volume
+again and time only raises an alert after 15 minutes; once the pid changes, a 404 is `Gone` and a row is `Retiring`.
+`Gone` says only that Incus holds no row at the name, never that no RBD image is left; the name is never posted again.
+A read takes only a `Live` create's volume, under the same boundary, and returns it with Incus's `used_by` only when it
+is the entry's own block volume of the name's incarnation in the tenant's store with no retiring mark; another entry's,
+a retained entry's, another system's key, another incarnation and no mark are refused, and a read sends no write.
+The journal writer leaves a kernel volume alone: a volume with a kernel volume's name, or whose config carries an
+incarnation, is refused by its create, by its check before every PATCH, tombstone and delete, and by its delete's fresh
+read, so no generic write drops the incarnation or the mark.
+Source: `VolumeName`, `Create`, `KernelVolumes::{new, begin, advance, read}` and `Begun::post` in
+`crates/arca-incus/src/kernel_volume.rs`; `Kept` and `strict_envelope` in `crates/arca-incus/src/read.rs`;
+`kernel_volume` and `UnixIncusWriter::{request_bytes, check}` in `crates/arca-incus/src/write.rs`; tests in
+`crates/arca-incus/src/kernel_volume/tests.rs`: `a_name_is_ws_svc_and_a_canonical_incarnation_within_64_bytes`, `the_fake_refuses_a_name_incus_refuses`, `a_made_volume_classes_as_the_entrys_kernel_volume`, `the_size_is_sent_in_bytes_with_its_suffix`, `a_create_sets_the_operator_warning_description`, `a_create_posts_on_the_connection_that_read_the_daemon_pid`, `a_connection_closed_before_the_post_sends_nothing`, `a_post_goes_only_with_its_own_plan_recorded`, `a_lost_create_reply_is_unsettled_though_the_row_reads_back`, `a_400_reply_ends_the_create`, `a_409_reply_ends_the_create`, `a_500_reply_ends_the_create`, `a_503_reply_ends_the_create`, `an_ended_create_whose_row_reads_back_goes_to_retirement`, `an_unanswered_create_stays_unsettled_while_the_pid_holds`, `an_unanswered_create_settles_once_the_pid_changes`, `a_recovered_plan_is_never_posted`, `a_read_back_in_another_store_is_refused`, `a_read_refuses_a_volume_carrying_a_retiring_mark`, `a_volume_not_the_entrys_own_block_volume_is_not_read`, `a_project_outside_the_family_gets_no_request_at_all`, `a_project_that_does_not_keep_its_own_volumes_gets_no_request_on_them`, `a_pool_that_is_not_ceph_rbd_neither_takes_nor_gives_a_kernel_volume`, `the_pool_must_be_the_ceph_pool_the_hosts_map_from`, `the_pool_maps_through_the_kernels_rbd_client`, `the_pool_lookup_ends_within_the_writers_budget_and_asks_nothing_of_the_volume`, `an_absent_volume_is_gone_only_under_a_passing_boundary`, `a_reply_that_is_not_the_daemons_envelope_leaves_the_create_unsettled`, `a_404_that_is_not_the_daemons_envelope_settles_nothing`, `a_boundary_answer_that_is_not_the_daemons_envelope_is_not_believed`, `only_the_local_daemons_own_socket_is_an_endpoint`, `a_link_or_a_file_at_the_daemons_socket_path_is_not_its_socket`, `the_daemon_must_be_a_lone_incus_naming_its_pid`, `the_generic_writer_neither_changes_nor_retires_a_kernel_volume`, `the_generic_writer_does_not_delete_a_volume_that_became_a_kernel_volume`, `the_generic_writer_does_not_create_a_kernel_volume`, `the_ownership_document_states_the_kernel_volume_rule_and_names_each_test`.
+
 ## Out of scope
 
 nftables rules, Caddy routes, tunnels and DNS records carry no Incus mark, so this model does not cover them. Their removal is
@@ -1931,6 +1974,12 @@ must run before any live write.
 - An instance's config PATCH that names one `user.*` key leaves every other key, device and profile as it was, does not
   restart the instance, and is refused with 412 under a stale `If-Match` (Rule 52). The adoption's Mark step relies on the same
   behaviour for a stopped instance; the import sends it to a running one.
+- Incus 7.5.1 answers a custom volume create with no source in its handler, as a sync 200, after the storage is made,
+  and every answer the daemon renders itself is its sync or error envelope with the error code equal to the status; it
+  names `server_pid` and `server_clustered` under `/1.0`, takes a volume name of up to 64 bytes, answers a project's volume
+  calls from the default project's store unless `features.storage.volumes` is set, and names the store in a volume's
+  `project` field; a Ceph pool's `ceph.rbd.backend` is unset or `krbd` when the hosts map through the kernel's RBD
+  client (Rule 83). Read from its source; the fake models each, and a live check must confirm them before a live write.
 - The other manager keeps treating an instance as its own while it also carries `user.arcakernel.entry` (Rule 53). That is
   the other manager's behaviour, not Incus's, and only a run against it can show it.
 
