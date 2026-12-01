@@ -887,6 +887,22 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             assert!(action.undo_words().contains("nothing to undo"));
             continue;
         }
+        if action == ActionKind::HostSetup {
+            let shown: Vec<(&str, &str)> = details
+                .iter()
+                .map(|row| (row.label.as_str(), row.value.as_str()))
+                .collect();
+            assert_eq!(
+                shown[..3],
+                [
+                    ("Host", "this host"),
+                    ("Change list", "a".repeat(64).as_str()),
+                    ("Run by", "operator-1"),
+                ]
+            );
+            assert_eq!(shown[3].0, "Effect");
+            continue;
+        }
         if action == ActionKind::DeployRemove {
             let shown: Vec<(&str, &str)> = details
                 .iter()
@@ -2536,7 +2552,7 @@ fn arguments_the_action_does_not_take_are_an_is_error_result_in_words_with_the_n
         .iter()
         .map(|action| action.as_str().expect("a name"))
         .collect();
-    assert_eq!(all.len(), 36);
+    assert_eq!(all.len(), 37);
     assert_eq!(
         failure(json!({ "action": "postgres_creat", "args": { "name": "orders" } })),
         format!(
