@@ -554,6 +554,23 @@ mod tests {
     }
 
     #[test]
+    fn an_identity_without_a_machine_id_is_refused_by_the_apply_itself() {
+        let empty = Identity {
+            machine_id: String::new(),
+            ..identity("192.0.2.10/32")
+        };
+        for (role, machine) in [
+            (Role::Workspace, Record::default()),
+            (Role::Workspace, Record::with_file("/etc/machine-id", "\n")),
+            (Role::Runner, Record::default()),
+        ] {
+            let refused = apply_identity(role, &empty, &machine).expect_err("refused");
+            assert!(refused.contains("machine-id"), "{refused}");
+            assert_eq!(machine.steps(), Vec::<String>::new(), "{role:?}");
+        }
+    }
+
+    #[test]
     fn the_workspace_routes_a_32_address_through_an_onlink_gateway() {
         let route = |address| {
             let machine = Record::with_file("/etc/machine-id", PID1_ID);
