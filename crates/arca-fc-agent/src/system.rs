@@ -47,8 +47,8 @@ impl Default for SystemGuest {
 impl SystemGuest {
     /// The agent of the machine it runs in, in the role its kernel command line names.
     pub fn new() -> Self {
-        let line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
-        Self::with(Role::from_cmdline(&line), Box::new(Host))
+        let role = Role::from_kernel(fs::read("/proc/cmdline")).unwrap_or(Role::Runner);
+        Self::with(role, Box::new(Host))
     }
 
     /// The agent in `role`, acting through `machine`.

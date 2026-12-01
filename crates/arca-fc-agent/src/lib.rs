@@ -148,6 +148,15 @@ impl Role {
             _ => Self::Runner,
         }
     }
+
+    /// The role named by the kernel command line, given as the result of reading it.
+    pub fn from_kernel(read: io::Result<Vec<u8>>) -> Result<Self, String> {
+        let line = read
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default();
+        Ok(Self::from_cmdline(&line))
+    }
 }
 
 /// What the agent does on the machine it runs in.
