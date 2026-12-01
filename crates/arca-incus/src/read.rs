@@ -386,6 +386,40 @@ impl Kept {
     }
 }
 
+/// An answer as the Incus daemon itself renders it, and nothing else: a 200 carrying its sync envelope (`type` `sync`,
+/// `status_code` 200), or a 4xx/5xx carrying its error envelope (`type` `error`, `error_code` equal to the status). The
+/// first is returned whole and the second is [`IncusError::Status`]. Any other answer, such as a gateway's page, an empty
+/// object or an operation, is [`IncusError::Decode`]: it says nothing of what the daemon did.
+#[cfg(feature = "write")]
+pub(crate) fn strict_envelope(response: &RawResponse) -> Result<Value, IncusError> {
+    let foreign = || decode_error("the answer is not the Incus daemon's own envelope");
+    let envelope: Value = serde_json::from_slice(&response.body).map_err(|_| foreign())?;
+    let object = envelope.as_object().ok_or_else(foreign)?;
+    let kind = object.get("type").and_then(Value::as_str);
+    match response.status {
+        200 if kind == Some("sync")
+            && object.get("status_code").and_then(Value::as_u64) == Some(200) =>
+        {
+            Ok(envelope)
+        }
+        400..=599
+            if kind == Some("error")
+                && object.get("error_code").and_then(Value::as_u64)
+                    == Some(u64::from(response.status)) =>
+        {
+            let message = object
+                .get("error")
+                .and_then(Value::as_str)
+                .ok_or_else(foreign)?;
+            Err(IncusError::Status {
+                code: response.status,
+                message: cap_message(message.to_string()),
+            })
+        }
+        _ => Err(foreign()),
+    }
+}
+
 /// Why [`exchange`] refuses a PATCH to a project.
 const PROJECT_PATCH: &str = "a project is never sent a PATCH";
 

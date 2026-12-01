@@ -12,7 +12,7 @@ use arca_kernel::ownership::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
-use crate::read::{IncusError, Kept, TIMEOUT, Target, Unanswered, checked_envelope};
+use crate::read::{IncusError, Kept, TIMEOUT, Target, Unanswered, strict_envelope};
 use crate::snapshot::plain_name;
 use crate::write::{UnixIncusWriter, own_config};
 
@@ -217,7 +217,7 @@ impl KernelVolumes {
         let mut connection = Kept::open(&self.writer.socket)?;
         let read = self.writer.request_bytes("GET", "/1.0", None, None, true)?;
         let framed = connection.ask(&read, self.writer.request_timeout(TIMEOUT))?;
-        let server = checked_envelope(&framed.into_raw())?;
+        let server = strict_envelope(&framed.into_raw())?;
         let pid = server["metadata"]["environment"]["server_pid"]
             .as_u64()
             .ok_or_else(|| refused("the Incus daemon names no pid"))?;
@@ -409,7 +409,7 @@ impl KernelVolumes {
 
     fn get(&self, url: &str) -> Result<Value, IncusError> {
         let framed = self.writer.send_checked("GET", url, None, None, TIMEOUT)?;
-        Ok(checked_envelope(&framed.into_raw())?["metadata"].clone())
+        Ok(strict_envelope(&framed.into_raw())?["metadata"].clone())
     }
 }
 
@@ -442,7 +442,7 @@ impl Begun {
             Err(Unanswered::NotSent(_)) => return Ok(Create::NotSent { name }),
             Err(Unanswered::MaybeSent(_)) => return Ok(Create::Unsettled { name, pid }),
         };
-        Ok(match checked_envelope(&framed.into_raw()) {
+        Ok(match strict_envelope(&framed.into_raw()) {
             Ok(_) => Create::Made { name },
             Err(IncusError::Status { code: 409, .. }) => Create::Anomaly {
                 name,
