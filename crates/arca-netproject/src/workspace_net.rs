@@ -1056,4 +1056,41 @@ mod tests {
             assert!(with(a, b).is_err(), "{a} + {b} grants are read");
         }
     }
+
+    /// The front is an address of the service subnet that is not its first, its last or the gateway, even when the
+    /// receipt and the tenant policy name the same one.
+    #[test]
+    fn a_front_off_the_subnet_its_edges_or_the_gateway_is_refused() {
+        let mut wrong = Vec::new();
+        for last in [0, 255, 1] {
+            let fronts = [
+                Ipv4Addr::new(192, 0, 2, last),
+                Ipv4Addr::new(198, 51, 100, 10),
+            ];
+            for front in fronts {
+                let site = Site { front, ..site() };
+                let b = block("192.0.2.240/28", &site.cidr);
+                let policy = policy(&site, b, &[], "3082", &hosts());
+                let source = Source {
+                    svc: A,
+                    tenant: "aaaaaaaa",
+                    block: b,
+                    addr: Ipv4Addr::new(192, 0, 2, 241),
+                    policy: &policy,
+                    front_held: false,
+                };
+                if render(42, &site, &[source]).is_ok() {
+                    wrong.push(format!("a front at {front} renders"));
+                }
+                let mut file: Value = serde_json::from_slice(&golden()).unwrap();
+                for ws in file["workspaces"].as_array_mut().unwrap() {
+                    ws["front"]["addr"] = json!(front);
+                }
+                if parse(&serde_json::to_vec(&file).unwrap(), &site).is_ok() {
+                    wrong.push(format!("a front at {front} is read"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
