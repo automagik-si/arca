@@ -2,7 +2,8 @@
 //! checks. The adoption writer has its separate closed migration table. The device assigner changes only one existing
 //! instance's `devices` map, only for a kernel-family instance after the owner approved an action proposal; it is not part
 //! of the desired-state journal. The import writer sets or clears one key, the kernel's entry mark, on an instance the
-//! configuration allowlists in another manager's project, and sends nothing else. The state changer starts, gracefully stops or gracefully restarts one existing kernel-family
+//! configuration allowlists in another manager's project, and sends nothing else. The kernel volume writer makes, reads
+//! and deletes block volumes that carry its entry's mark, through the journal writer. The state changer starts, gracefully stops or gracefully restarts one existing kernel-family
 //! instance, and takes, restores and removes the Incus snapshots of a service's instance and of its custom volumes. The snapshot writer adds snapshot pools and copies apps and data volumes into its own
 //! `arcak-snapshots` project after the owner approved it (a host folder through a short-lived copy helper container
 //! there), and writes nowhere else. The
@@ -27,6 +28,9 @@ pub mod function_run;
 pub mod image;
 #[cfg(feature = "write")]
 pub mod import;
+/// Kernel-marked block volumes: made, read with their `used_by` and deleted only as the writer's entry's own.
+#[cfg(feature = "write")]
+pub mod kernel_volume;
 #[cfg(feature = "write")]
 pub mod lifecycle;
 /// The move writer: the migration push between two Incus daemons, the start, stop and delete a move needs, and nothing else.
@@ -63,6 +67,8 @@ pub use fake::{
 };
 #[cfg(feature = "write")]
 pub use import::{ImportRead, ImportTarget, ImportWriter, import_allowance};
+#[cfg(feature = "write")]
+pub use kernel_volume::{BLOCK, KernelVolume, KernelVolumes};
 #[cfg(feature = "write")]
 pub use lifecycle::{
     CALL_BUDGET, ChangeFailure, FetchedImage, GRACE_SECONDS, InstanceSnapshot, InstanceState,
