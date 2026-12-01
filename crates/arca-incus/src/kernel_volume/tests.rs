@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arca_kernel::desired::EntryId;
+use arca_kernel::ownership::{KERNEL_ENTRY_KEY, OwnerClass, classify_object};
 use serde_json::{Value, json};
 
 use super::*;
@@ -36,6 +37,9 @@ const POOL: &str = "incus";
 const ENTRY: &str = "ws-entry";
 const GIB: u64 = 1 << 30;
 const PID: u64 = 4242;
+/// The warning every made volume carries for an operator who finds it in Incus.
+const WARNING: &str =
+    "Arca workspace data. Arca maps it to one microVM: do not attach, copy, change or delete it by hand.";
 
 /// A fresh temporary directory, removed when the test ends.
 struct Scratch(PathBuf);
@@ -373,6 +377,27 @@ impl Lab {
             .expect("the local endpoint")
     }
 
+    /// The volume's document as the fake keeps it.
+    fn stored(&self, name: &VolumeName) -> Value {
+        let framed = self
+            .writer_at(self.fake.socket(), ENTRY)
+            .send_checked("GET", &volume_url(&spec(), name), None, None, TIMEOUT)
+            .expect("the fake answers");
+        crate::read::checked_envelope(&framed.into_raw()).expect("the volume")["metadata"].clone()
+    }
+
+    /// The body of the one POST the front saw.
+    fn posted(&self) -> Value {
+        let posts: Vec<Seen> = self
+            .front
+            .seen()
+            .into_iter()
+            .filter(|seen| seen.method == "POST")
+            .collect();
+        assert_eq!(posts.len(), 1, "one POST: {posts:?}");
+        serde_json::from_slice(&posts[0].body).expect("a JSON body")
+    }
+
     /// Sends one request straight to the fake, as a writer outside this module would, and returns its status.
     fn raw(&self, method: &str, url: &str, body: Option<&Value>) -> u16 {
         self.writer_at(self.fake.socket(), ENTRY)
@@ -380,6 +405,31 @@ impl Lab {
             .expect("the fake answers")
             .status
     }
+}
+
+fn spec() -> Spec {
+    Spec {
+        project: TENANT.to_string(),
+        pool: POOL.to_string(),
+        size: GIB,
+    }
+}
+
+/// Begins a create of a fresh name and posts it, recording the plan first, as a caller does.
+fn post(volumes: &KernelVolumes, spec: &Spec) -> (VolumeName, Create) {
+    let name = VolumeName::fresh(SVC).expect("a name");
+    let begun = volumes.begin(spec, &name).expect("begin");
+    let recorded = begun.state().clone();
+    (name, begun.post(&recorded).expect("post"))
+}
+
+fn config_of(document: &Value) -> BTreeMap<String, String> {
+    document["config"]
+        .as_object()
+        .expect("a config object")
+        .iter()
+        .map(|(key, value)| (key.clone(), value.as_str().expect("text").to_string()))
+        .collect()
 }
 
 #[test]
@@ -427,4 +477,61 @@ fn the_fake_refuses_a_name_incus_refuses() {
     ] {
         assert_eq!(lab.raw("POST", &url, Some(&body(&wrong))), 400, "{why}");
     }
+}
+
+#[test]
+fn a_made_volume_classes_as_the_entrys_kernel_volume() {
+    let lab = Lab::new("made");
+    let volumes = lab.volumes(ENTRY);
+    let (name, made) = post(&volumes, &spec());
+    let body = lab.posted();
+    assert_eq!(
+        classify_object(&volume(&spec(), &name), &config_of(&body), &BTreeMap::new()),
+        OwnerClass::Kernel {
+            entry: EntryId(ENTRY.to_string())
+        },
+        "the POST body classes as the entry's own"
+    );
+    assert_eq!(
+        body,
+        json!({"name": name.as_str(), "type": "custom", "content_type": "block", "description": WARNING,
+            "config": {"size": "1073741824B", KERNEL_ENTRY_KEY: ENTRY,
+                "user.arcakernel.incarnation": name.incarnation()}})
+    );
+    assert_eq!(made, Create::Made { name: name.clone() });
+    let live = volumes
+        .advance(&spec(), &made, Duration::ZERO)
+        .expect("the read-back")
+        .state;
+    assert_eq!(live, Create::Live { name: name.clone() });
+    let read = volumes.read(&spec(), &live).expect("the live volume");
+    assert_eq!(read.entry, EntryId(ENTRY.to_string()));
+    assert_eq!(read.size.as_deref(), Some("1073741824B"));
+    assert!(read.used_by.is_empty());
+}
+
+#[test]
+fn the_size_is_sent_in_bytes_with_its_suffix() {
+    let lab = Lab::new("size");
+    let (name, _) = post(&lab.volumes(ENTRY), &spec());
+    assert_eq!(lab.posted()["config"]["size"], "1073741824B");
+    assert_eq!(lab.stored(&name)["config"]["size"], "1073741824B");
+}
+
+#[test]
+fn a_create_sets_the_operator_warning_description() {
+    let lab = Lab::new("warning");
+    let volumes = lab.volumes(ENTRY);
+    let (name, made) = post(&volumes, &spec());
+    assert_eq!(lab.stored(&name)["description"], WARNING);
+    lab.front.on(
+        "GET",
+        &volume_url(&spec(), &name),
+        Act::Rewrite(|envelope| envelope["metadata"]["description"] = json!("")),
+    );
+    let read_back = volumes.advance(&spec(), &made, Duration::ZERO);
+    assert!(
+        !matches!(read_back, Ok(Settle { state: Create::Live { .. }, .. })),
+        "a read-back without the warning is not live: {read_back:?}"
+    );
 }
