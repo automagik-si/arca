@@ -154,8 +154,11 @@ fn write(path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
 }
 
 /// The unit whose activity means the machine can take its work.
-pub fn ready_unit(_role: Role) -> &'static str {
-    "docker.service"
+pub fn ready_unit(role: Role) -> &'static str {
+    match role {
+        Role::Runner => "docker.service",
+        Role::Workspace => "multi-user.target",
+    }
 }
 
 /// Applies an identity: the seed, the clock, the hostname, the machine-id, the card's address and route, the DNS.
