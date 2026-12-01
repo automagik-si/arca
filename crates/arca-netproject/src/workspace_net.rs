@@ -1308,4 +1308,311 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
+
+    /// Whether `cidr` (`a.b.c.d/n`) holds `ip`; never for an IPv6 range.
+    fn inside(cidr: &str, ip: Ipv4Addr) -> bool {
+        cidr.split_once('/')
+            .and_then(|(base, length)| {
+                let length = length.parse::<u32>().ok().filter(|length| *length <= 32)?;
+                let base = u32::from(base.parse::<Ipv4Addr>().ok()?);
+                Some(destination::holds(base, length, u32::from(ip)))
+            })
+            .unwrap_or(false)
+    }
+
+    /// The first and last address of `cidr`.
+    fn span(cidr: &str) -> (u32, u32) {
+        let (base, length) = cidr.split_once('/').unwrap();
+        let base = u32::from(base.parse::<Ipv4Addr>().unwrap());
+        (base, base | (u32::MAX >> length.parse::<u32>().unwrap()))
+    }
+
+    /// A packet, out of the workspace to `to` or into it from `from`.
+    #[derive(Clone, Copy, Debug)]
+    enum Probe {
+        Out(Ipv4Addr),
+        In(Ipv4Addr),
+    }
+
+    /// What the tenant policy's rules decide for a packet, as Incus weighs them: a reject before an allow whatever
+    /// their order, and a packet no rule matches rejected. The gateway's DNS passes by the rules Incus keeps for the
+    /// bridge's own address, which the policy's DNS allows state.
+    fn by_policy(
+        policy: &TenantPolicy,
+        gateway: Ipv4Addr,
+        probe: Probe,
+        protocol: &str,
+        port: u16,
+    ) -> bool {
+        let rules = policy.workspace_rules();
+        let (rules, from, to) = match probe {
+            Probe::Out(to) => (rules.egress, None, Some(to)),
+            Probe::In(from) => (rules.ingress, Some(from), None),
+        };
+        let matches = |rule: &&PolicyRule| {
+            (rule.source.is_empty() || from.is_some_and(|from| inside(&rule.source, from)))
+                && (rule.destination.is_empty()
+                    || to.is_some_and(|to| rule.destination.iter().any(|cidr| inside(cidr, to))))
+                && (rule.protocol.is_empty() || rule.protocol == protocol)
+                && (rule.ports.is_empty()
+                    || rule.ports.iter().any(|range| {
+                        let (first, last) = range.split_once('-').unwrap_or((range, range));
+                        matches!((first.parse::<u16>(), last.parse::<u16>()),
+                            (Ok(first), Ok(last)) if (first..=last).contains(&port))
+                    }))
+        };
+        if to == Some(gateway) {
+            return rules
+                .iter()
+                .filter(matches)
+                .any(|rule| rule.allow && rule.purpose == Purpose::Dns);
+        }
+        let hit = |allow: bool| rules.iter().filter(matches).any(|rule| rule.allow == allow);
+        !hit(false) && hit(true)
+    }
+
+    /// What the file's entry and the template decide for the same packet: out, the first egress rule that matches;
+    /// in, tcp from a granted address to its port or from the front to one of its ports.
+    fn by_file(ws: &Workspace, site: &Site, probe: Probe, protocol: &str, port: u16) -> bool {
+        match probe {
+            Probe::Out(to) => egress(ws, site)
+                .unwrap()
+                .into_iter()
+                .find(|rule| {
+                    (rule.to.is_empty() || rule.to.iter().any(|cidr| inside(cidr, to)))
+                        && rule.protocol.is_none_or(|wanted| wanted == protocol)
+                        && rule.port.is_none_or(|wanted| wanted == port)
+                })
+                .is_some_and(|rule| rule.accept),
+            Probe::In(from) => {
+                protocol == "tcp"
+                    && (ws.incoming.contains(&Grant { addr: from, port })
+                        || ws
+                            .front
+                            .as_ref()
+                            .is_some_and(|front| front.addr == from && front.ports.contains(&port)))
+            }
+        }
+    }
+
+    /// The file says what the tenant policy says, packet for packet: for each policy, from the one the kernel builds to
+    /// ones cut or emptied, every packet out to each address of the block, the host's addresses, a neighbour, the
+    /// gateway, the front, the floor's edges and the internet, and in from each grant, the front, a neighbour, the
+    /// gateway and the internet, is decided by the rendered entry and its template as by the policy, or the policy does
+    /// not render. The one address the template closes beyond the policy is the subnet's last, which no instance holds.
+    #[test]
+    fn the_rendered_rules_decide_every_packet_as_the_tenant_policy_does() {
+        let (public, private) = (site(), private_site());
+        let cgnat = |n: u32| Ipv4Addr::from(span(FLOOR[2]).0 + n);
+        let gateway_of = |site: &Site| check_cidr(&site.cidr, &[]).unwrap();
+        let ip = |site: &Site, last: u32| {
+            Ipv4Addr::from(u32::from(gateway_of(site)) & 0xffff_ff00 | last)
+        };
+        let with_hosts = |hosts: &[String]| json!(hosts);
+        type Edit = fn(&mut TenantPolicy);
+        let none: Edit = |_| {};
+        struct Case {
+            what: &'static str,
+            site: Site,
+            block: Block,
+            links: Vec<(String, u16)>,
+            front: &'static str,
+            hosts: Value,
+            edit: Edit,
+            renders: bool,
+        }
+        let base = |what, site: &Site, block| Case {
+            what,
+            site: site.clone(),
+            block,
+            links: vec![],
+            front: "3082",
+            hosts: hosts(),
+            edit: none,
+            renders: true,
+        };
+        let b28 = block(&public, 240, 28);
+        let cases = [
+            base("the default", &public, b28),
+            Case {
+                links: vec![
+                    ("192.0.2.243".into(), 8080),
+                    ("192.0.2.243".into(), 9090),
+                    ("192.0.2.244".into(), 5432),
+                ],
+                front: "3082,443",
+                ..base("several grants", &public, b28)
+            },
+            Case {
+                links: vec![("192.0.2.250".into(), 22)],
+                ..base("the top /29", &public, block(&public, 248, 29))
+            },
+            Case {
+                front: "",
+                hosts: with_hosts(&[
+                    "192.0.2.1/24".into(),
+                    format!("{}/32", cgnat(7)),
+                    "198.51.100.7/24".into(),
+                    "203.0.113.9/32".into(),
+                ]),
+                ..base(
+                    "host addresses inside the floor and the subnet",
+                    &public,
+                    block(&public, 224, 28),
+                )
+            },
+            Case {
+                links: vec![(ip(&private, 230).to_string(), 8080)],
+                hosts: with_hosts(&[
+                    format!("{}/24", gateway_of(&private)),
+                    format!("{}/32", cgnat(9)),
+                ]),
+                ..base("a private subnet", &private, block(&private, 224, 28))
+            },
+            Case {
+                hosts: with_hosts(&["198.51.100.8/24".into(), "192.0.2.1/24".into()]),
+                renders: false,
+                ..base("a host address the receipt does not name", &public, b28)
+            },
+            Case {
+                links: vec![("192.0.2.243".into(), 8080)],
+                edit: |p| {
+                    p.egress.pop();
+                },
+                renders: false,
+                ..base("no last allow", &public, b28)
+            },
+            Case {
+                edit: |p| {
+                    p.egress
+                        .iter_mut()
+                        .filter(|r| !r.allow)
+                        .for_each(|r| r.destination.clear())
+                },
+                renders: false,
+                ..base("empty destinations", &public, b28)
+            },
+            Case {
+                edit: |p| {
+                    p.egress = vec![PolicyRule::new(Purpose::Internet, false, vec![], "nothing")]
+                },
+                renders: false,
+                ..base("a deny-all", &public, b28)
+            },
+        ];
+        let mut probes_out = Vec::new();
+        for cidr in FLOOR {
+            let (first, last) = span(cidr);
+            probes_out.extend([
+                first.wrapping_sub(1),
+                first,
+                first + 7,
+                last,
+                last.wrapping_add(1),
+            ]);
+        }
+        probes_out.extend(
+            [
+                "198.51.100.7",
+                "198.51.100.8",
+                "203.0.113.9",
+                "198.51.100.200",
+                "203.0.113.200",
+            ]
+            .map(|ip| u32::from(ip.parse::<Ipv4Addr>().unwrap())),
+        );
+        probes_out.extend([u32::from(cgnat(7)), u32::from(cgnat(9))]);
+        let mut wrong = Vec::new();
+        for case in cases {
+            let Case {
+                what,
+                block: b,
+                front,
+                edit,
+                renders,
+                ..
+            } = case;
+            let site = &case.site;
+            let gateway = gateway_of(site);
+            let links = case
+                .links
+                .iter()
+                .map(|(a, p)| (a.as_str(), *p))
+                .collect::<Vec<_>>();
+            let mut policy = policy(site, b, &links, front);
+            policy.egress = egress_policy(gateway, &case.hosts, Some(b), &[]);
+            edit(&mut policy);
+            let addr = Ipv4Addr::from(u32::from(b.base) + 1);
+            let source = Source {
+                svc: A,
+                tenant: "aaaaaaaa",
+                block: b,
+                addr,
+                policy: &policy,
+                front_held: false,
+            };
+            let file = match render(42, site, &[source]).and_then(|bytes| parse(&bytes, site)) {
+                Ok(file) => file,
+                Err(why) if !renders && why.contains(A) => continue,
+                Err(why) => {
+                    wrong.push(format!("{what}: {why}"));
+                    continue;
+                }
+            };
+            let ws = &file.workspaces[0];
+            let last = Ipv4Addr::from(u32::from(gateway) | 0xff);
+            let mut out = (0..b.size())
+                .map(|n| u32::from(b.base) + n)
+                .collect::<Vec<_>>();
+            out.extend(probes_out.iter().copied());
+            out.extend([1, 5, 10, 226, 239, 255].map(|n| u32::from(ip(site, n))));
+            let mut packets = Vec::new();
+            for to in out.into_iter().map(Ipv4Addr::from) {
+                packets.push(Probe::Out(to));
+            }
+            for from in [
+                ip(site, 243),
+                ip(site, 244),
+                ip(site, 250),
+                ip(site, 230),
+                ip(site, 226),
+            ]
+            .into_iter()
+            .chain([site.front, gateway, Ipv4Addr::from(u32::from(b.base) + 5)])
+            .chain(["198.51.100.200".parse().unwrap()])
+            {
+                packets.push(Probe::In(from));
+            }
+            for probe in packets {
+                for (protocol, port) in [
+                    ("tcp", 53),
+                    ("udp", 53),
+                    ("udp", 67),
+                    ("tcp", 22),
+                    ("tcp", 80),
+                    ("tcp", 443),
+                    ("tcp", 3082),
+                    ("tcp", 5432),
+                    ("tcp", 8080),
+                    ("tcp", 8443),
+                    ("tcp", 9090),
+                    ("udp", 8080),
+                    ("icmp4", 0),
+                ] {
+                    let policy_says = by_policy(&policy, gateway, probe, protocol, port)
+                        && !matches!(probe, Probe::Out(to) if to == last);
+                    if by_file(ws, site, probe, protocol, port) != policy_says {
+                        wrong.push(format!(
+                            "{what}: {probe:?} {protocol}/{port}: the policy says {policy_says}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} packets decided apart: {wrong:#?}",
+            wrong.len()
+        );
+    }
 }
