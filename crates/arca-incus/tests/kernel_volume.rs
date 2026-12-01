@@ -382,6 +382,21 @@ fn a_project_that_does_not_keep_its_own_volumes_gets_no_call_on_its_volumes() {
 }
 
 #[test]
+fn a_removal_replayed_after_its_volume_is_gone_is_done_and_sends_nothing() {
+    let (_dir, fake) = start("replay");
+    let volumes = volumes(&fake);
+    let made = volumes
+        .create(PROJECT, POOL, "ws-replay", GIB)
+        .expect("made");
+    volumes.delete(&made, &removal()).expect("deleted");
+    let writes = fake.writes().len();
+    volumes
+        .delete(&made, &removal())
+        .expect("the replay finds the volume gone, which is what the removal is for");
+    assert_eq!(fake.writes().len(), writes, "a replay sends nothing");
+}
+
+#[test]
 fn the_ownership_document_names_the_kernel_volume_writer_and_every_test_of_it() {
     let doc = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
