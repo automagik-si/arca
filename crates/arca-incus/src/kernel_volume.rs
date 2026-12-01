@@ -2,8 +2,8 @@
 //! entry mark (`user.arcakernel.entry`), so the ownership classifier names it `Kernel { entry }`.
 //!
 //! The writer sits on the journal writer ([`UnixIncusWriter`]) and adds nothing to what that writer may reach: the project
-//! family, the classifier and the free-name check gate every create, the volume's pool must report the Ceph RBD driver
-//! before a create, a read or a delete, a read returns a volume only when it classes as the
+//! family, the classifier and the free-name check gate every create, the volume's project must keep its own volumes
+//! (`features.storage.volumes`) and its pool must report the Ceph RBD driver before a create, a read or a delete, a read returns a volume only when it classes as the
 //! writer's entry's own and is of content type `block`, and a delete is refused while Incus names anything in the volume's
 //! `used_by`, and is otherwise that writer's retiring mark followed by its checked DELETE. What it sends: a POST
 //! of the volume (its size and the mark, nothing else), a PATCH that adds the retiring mark and a DELETE. Every read is a
@@ -22,6 +22,9 @@ use crate::write::{Owned, UnixIncusWriter};
 pub const BLOCK: &str = "block";
 /// The driver of the only pool a kernel volume lives in: Ceph RBD, so the volume is an RBD image a host can map.
 pub const CEPH: &str = "ceph";
+/// The project feature that gives a project its own custom volumes. Without it, Incus answers a project's volume calls
+/// from the default project's store.
+const OWN_VOLUMES: &str = "features.storage.volumes";
 
 /// A block volume read as the writer's entry's own, with what Incus said uses it at that read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,9 +133,22 @@ impl KernelVolumes {
         }
     }
 
-    /// Refuses, before any call on the volume, a target whose pool does not report the Ceph RBD driver. The pool is read
-    /// with a GET.
+    /// Refuses, before any call on the volume, a target whose project does not set `features.storage.volumes` to
+    /// `"true"` in its own config, and one whose pool does not report the Ceph RBD driver. Both are read with a GET.
     fn boundary(&self, target: &Target) -> Result<(), IncusError> {
+        let project = ObjectRef {
+            kind: IncusKind::Project,
+            project: target.project.clone(),
+            parent: None,
+            name: target.project.clone(),
+            uuid: None,
+        };
+        let (metadata, _) = self.writer.get_etag(&project)?;
+        if metadata["config"][OWN_VOLUMES].as_str() != Some("true") {
+            return Err(IncusError::Refused(
+                "the project does not keep its own volumes".to_string(),
+            ));
+        }
         let pool = target
             .parent
             .as_deref()
