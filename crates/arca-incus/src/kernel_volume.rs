@@ -20,29 +20,83 @@ pub const UNSETTLED_ALERT: Duration = Duration::from_secs(15 * 60);
 /// The cap on the one POST of a create.
 const POST_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// A workspace volume's name, the only one this writer makes or reads.
+/// The lowercase RFC 4648 base32 alphabet an incarnation is written in.
+const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+/// A workspace volume's name, the only one this writer makes or reads: `ws-`, the 32 lowercase hex characters of the
+/// service id, `-`, and the incarnation, 16 random bytes as 26 lowercase unpadded base32 characters. 62 bytes, under
+/// Incus's 64-byte name cap, and both parts keep all 128 bits. It is made once per incarnation, kept in the caller's record
+/// before any request names it, and read back from there; [`VolumeName::parse`] is its one parser.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct VolumeName(String);
 
 impl VolumeName {
-    /// A name for a new incarnation of the service `svc`.
+    /// A name for a new incarnation of the service `svc` (32 lowercase hex characters), from the kernel's random source.
     pub fn fresh(svc: &str) -> Result<Self, IncusError> {
+        if !lower_hex(svc) {
+            return Err(refused("a service id is 32 lowercase hex characters"));
+        }
         let mut bytes = [0u8; 16];
         File::open("/dev/urandom")
             .and_then(|mut source| source.read_exact(&mut bytes))
             .map_err(|error| IncusError::Io(format!("no random incarnation: {error}")))?;
-        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        Ok(Self(format!("ws-{svc}-{hex}")))
+        Ok(Self(format!("ws-{svc}-{}", base32(&bytes))))
     }
 
-    /// The name `text`, when it is one.
+    /// The name `text`, when it is one: it is decoded and encoded again, and must come out the same.
     pub fn parse(text: &str) -> Option<Self> {
-        text.starts_with("ws-").then(|| Self(text.to_string()))
+        let (svc, incarnation) = text.strip_prefix("ws-")?.split_once('-')?;
+        let bytes = unbase32(incarnation)?;
+        (lower_hex(svc) && base32(&bytes) == incarnation).then(|| Self(text.to_string()))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The incarnation part, as the volume's `user.arcakernel.incarnation` carries it.
+    pub fn incarnation(&self) -> &str {
+        &self.0[36..]
+    }
+}
+
+fn lower_hex(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn base32(bytes: &[u8; 16]) -> String {
+    let (mut text, mut bits, mut held) = (String::with_capacity(26), 0u32, 0u32);
+    for &byte in bytes {
+        held = (held << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            text.push(char::from(BASE32[((held >> bits) & 31) as usize]));
+        }
+        held &= (1 << bits) - 1;
+    }
+    text.push(char::from(BASE32[((held << (5 - bits)) & 31) as usize]));
+    text
+}
+
+/// The 16 bytes of 26 base32 characters. The two bits left over are checked by the caller's encoding again.
+fn unbase32(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 26 {
+        return None;
+    }
+    let (mut bytes, mut at, mut bits, mut held) = ([0u8; 16], 0, 0u32, 0u32);
+    for letter in text.bytes() {
+        let value = BASE32.iter().position(|known| *known == letter)?;
+        held = (held << 5) | value as u32;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            *bytes.get_mut(at)? = (held >> bits) as u8;
+            at += 1;
+            held &= (1 << bits) - 1;
+        }
+    }
+    Some(bytes)
 }
 
 impl std::fmt::Debug for VolumeName {

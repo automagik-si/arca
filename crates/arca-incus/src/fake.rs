@@ -3001,6 +3001,11 @@ fn create(
             }
         }
     }
+    if kind == "volume"
+        && let Some(reason) = api_name_refusal(&name)
+    {
+        return (400, String::new(), error_envelope(400, reason));
+    }
     let parent = address.parent.clone();
     if matches!(kind, "volume" | "bucket") && !store.pools.iter().any(|(pool, _)| *pool == parent) {
         return (
@@ -3140,6 +3145,23 @@ fn create(
         }
     }
     answered(shared, store, kind, "POST", Ok(()))
+}
+
+/// Why Incus 7.5.1's API name check (`IsAPIName` in `shared/validate`) refuses a custom volume's name, or `None`: over 64
+/// bytes, white space, a reserved URL character, or a first or last character that is not an ASCII letter or digit.
+fn api_name_refusal(name: &str) -> Option<&'static str> {
+    let alphanumeric = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_alphanumeric);
+    if name.len() > 64 {
+        Some("Maximum name length is 64 characters")
+    } else if name.chars().any(char::is_whitespace) {
+        Some("Name cannot contain white space")
+    } else if name.contains(['$', '?', '&', '+', '"', '\'', '`', '*', '/']) {
+        Some("Name contains an invalid character")
+    } else if !alphanumeric(name.as_bytes().first()) || !alphanumeric(name.as_bytes().last()) {
+        Some("Names must start and end with an alphanumeric character")
+    } else {
+        None
+    }
 }
 
 /// The project config keys that are features. Incus refuses a write that turns one off on a project in use.
