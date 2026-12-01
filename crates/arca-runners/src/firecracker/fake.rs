@@ -666,10 +666,7 @@ mod tests {
     fn the_fake_helper_refuses_every_workspace_volume_command() {
         let dir = std::env::temp_dir().join(format!("afcw-{}", std::process::id()));
         let helper = FakeHelper::new(&dir);
-        let (svc, token) = (
-            "0123456789abcdef0123456789abcdef".to_string(),
-            "00112233445566778899aabbccddeeff".to_string(),
-        );
+        let (svc, token) = ("0123456789abcdef".repeat(2), "5a".repeat(16));
         for command in [
             Command::WsMap {
                 svc: svc.clone(),

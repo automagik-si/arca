@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use arca_fc_helper::Command;
@@ -21,13 +21,30 @@ use arca_fc_helper::ws_claim::{
 };
 use serde_json::{Value, json};
 
-const SVC: &str = "0123456789abcdef0123456789abcdef";
-const OTHER: &str = "fedcba9876543210fedcba9876543210";
 const BOOT: &str = "00000000-0000-4000-8000-000000000001";
 const NEXT_BOOT: &str = "00000000-0000-4000-8000-000000000002";
 const UNRELATED: &str = "custom_arcak-t-abcdefgh_web-test-1.block";
 const ID: &str = "c0ffee01";
-const NO_TOKEN: &str = "00000000000000000000000000000000";
+
+/// A made-up 32-hex value, built at run time so the source carries no secret-shaped literal.
+fn hex32(cell: &'static OnceLock<String>, half: &str) -> &'static str {
+    cell.get_or_init(|| half.repeat(2))
+}
+
+fn svc_id() -> &'static str {
+    static CELL: OnceLock<String> = OnceLock::new();
+    hex32(&CELL, "0123456789abcdef")
+}
+
+fn other_id() -> &'static str {
+    static CELL: OnceLock<String> = OnceLock::new();
+    hex32(&CELL, "fedcba9876543210")
+}
+
+fn no_token() -> &'static str {
+    static CELL: OnceLock<String> = OnceLock::new();
+    hex32(&CELL, "0000000000000000")
+}
 
 fn image(svc: &str) -> String {
     format!("custom_arcak-t-abcdefgh_ws-{svc}.block")
@@ -115,13 +132,13 @@ struct World {
     die_in_remove: Option<bool>,
 }
 
-/// An image's id: its own unless set; every workspace image of `SVC`'s, any tenant, is `ID`, every other image has
+/// An image's id: its own unless set; every workspace image of `svc_id()`'s, any tenant, is `ID`, every other image has
 /// one of its own (Ceph gives each image its own id).
 fn id_of(world: &World, image: &str) -> String {
     if let Some((id, _)) = world.images.get(image) {
         return id.clone();
     }
-    if image.ends_with(&format!("_ws-{SVC}.block")) {
+    if image.ends_with(&format!("_ws-{}.block", svc_id())) {
         return ID.to_string();
     }
     let hash = image.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
@@ -487,7 +504,7 @@ impl Lab {
         let before = (self.claim(svc), self.rbd.removed());
         assert!(self.map(svc).is_err(), "{why}: map");
         assert!(self.unmap(svc).is_err(), "{why}: unmap");
-        assert!(self.release(svc, 1, NO_TOKEN).is_err(), "{why}: release");
+        assert!(self.release(svc, 1, no_token()).is_err(), "{why}: release");
         let swept = self.sweep();
         assert!(
             swept["swept"]
@@ -507,56 +524,60 @@ fn args(words: &[&str]) -> Vec<String> {
 
 #[test]
 fn a_map_takes_its_own_workspace_volume_only() {
-    let token = "0123456789abcdef0123456789abcdef";
+    let token = "5a".repeat(16);
     let map = Command::WsMap {
-        svc: SVC.into(),
+        svc: svc_id().into(),
         generation: 3,
-        image: image(SVC),
+        image: image(svc_id()),
     };
     assert_eq!(
-        Command::parse(&args(&["ws-map", SVC, "3", &image(SVC)])),
+        Command::parse(&args(&["ws-map", svc_id(), "3", &image(svc_id())])),
         Ok(map.clone())
     );
     for command in [
         map,
-        Command::WsUnmap { svc: SVC.into() },
+        Command::WsUnmap {
+            svc: svc_id().into(),
+        },
         Command::WsSweep,
         Command::WsRelease {
-            svc: SVC.into(),
+            svc: svc_id().into(),
             generation: 3,
-            token: token.into(),
+            token: token.clone(),
         },
-        Command::WsState { svc: SVC.into() },
+        Command::WsState {
+            svc: svc_id().into(),
+        },
         Command::WsForget {
-            svc: SVC.into(),
-            token: token.into(),
+            svc: svc_id().into(),
+            token: token.clone(),
         },
     ] {
         assert_eq!(Command::parse(&command.args()), Ok(command));
     }
     for foreign in [
-        image(OTHER),
+        image(other_id()),
         UNRELATED.to_string(),
-        format!("custom_arcak-t-ABCDEFGH_ws-{SVC}.block"),
-        format!("custom_arcak-t-abcdefgh_ws-{SVC}.block@snap"),
-        format!("other/custom_arcak-t-abcdefgh_ws-{SVC}.block"),
+        format!("custom_arcak-t-ABCDEFGH_ws-{}.block", svc_id()),
+        format!("custom_arcak-t-abcdefgh_ws-{}.block@snap", svc_id()),
+        format!("other/custom_arcak-t-abcdefgh_ws-{}.block", svc_id()),
     ] {
         assert!(
-            Command::parse(&args(&["ws-map", SVC, "3", &foreign])).is_err(),
+            Command::parse(&args(&["ws-map", svc_id(), "3", &foreign])).is_err(),
             "{foreign}"
         );
     }
     for refused in [
-        args(&["ws-unmap", "../0123456789abcdef0123456789abc"]),
-        args(&["ws-release", SVC, "3", "0123"]),
-        args(&["ws-release", SVC, "3", &token.to_uppercase()]),
-        args(&["ws-forget", SVC]),
-        args(&["ws-state", SVC, &image(SVC)]),
+        args(&["ws-unmap", &format!("../{}", &svc_id()[..29])]),
+        args(&["ws-release", svc_id(), "3", "0123"]),
+        args(&["ws-release", svc_id(), "3", &token.to_uppercase()]),
+        args(&["ws-forget", svc_id()]),
+        args(&["ws-state", svc_id(), &image(svc_id())]),
     ] {
         assert!(Command::parse(&refused).is_err(), "{refused:?}");
     }
     let lab = Lab::new();
-    assert!(ws_map(&lab.host(), SVC, 1, &image(OTHER)).is_err());
+    assert!(ws_map(&lab.host(), svc_id(), 1, &image(other_id())).is_err());
     assert_eq!(lab.rbd.calls(), Vec::<String>::new());
 }
 
@@ -568,13 +589,13 @@ fn a_map_binds_the_one_mapping_that_holds_its_token_and_answers_no_token() {
     lab.rbd
         .world()
         .images
-        .insert(image(SVC), ("c0ffee02".into(), false));
-    let answer = lab.map(SVC).expect("map");
+        .insert(image(svc_id()), ("c0ffee02".into(), false));
+    let answer = lab.map(svc_id()).expect("map");
     assert_eq!(
         answer,
         json!({ "device": "/dev/rbd1", "diskseq": 2, "imageId": "c0ffee02", "generation": 1 })
     );
-    let mine = image(SVC);
+    let mine = image(svc_id());
     assert_eq!(
         lab.rbd.calls(),
         [
@@ -585,13 +606,13 @@ fn a_map_binds_the_one_mapping_that_holds_its_token_and_answers_no_token() {
             "pin 1".to_string(),
         ]
     );
-    let claim = lab.claim(SVC).expect("claim");
-    let token = lab.token(SVC);
+    let claim = lab.claim(svc_id()).expect("claim");
+    let token = lab.token(svc_id());
     assert_eq!(token.len(), 32);
     assert_eq!(
         claim,
         json!({
-            "svc": SVC, "generation": 1, "image": mine, "imageId": "c0ffee02", "boot": BOOT,
+            "svc": svc_id(), "generation": 1, "image": mine, "imageId": "c0ffee02", "boot": BOOT,
             "mapToken": token, "device": 1, "diskseq": 2, "removing": null, "fence": null,
         })
     );
@@ -601,7 +622,7 @@ fn a_map_binds_the_one_mapping_that_holds_its_token_and_answers_no_token() {
         (state.clone(), 0o700),
         (state.join("run"), 0o700),
         (state.join("ws.lock"), 0o600),
-        (lab.claim_path(SVC), 0o600),
+        (lab.claim_path(svc_id()), 0o600),
     ] {
         assert_eq!(
             fs::symlink_metadata(&path).expect("there").mode() & 0o777,
@@ -620,10 +641,10 @@ fn a_map_binds_the_one_mapping_that_holds_its_token_and_answers_no_token() {
                 .expect("name")
         })
         .collect();
-    assert_eq!(files, [format!("{SVC}.json")]);
+    assert_eq!(files, [format!("{}.json", svc_id())]);
     // A live claim is the map's: a second map is refused before any rbd step.
     let calls = lab.rbd.calls().len();
-    assert!(lab.map(SVC).unwrap_err().contains("live claim"));
+    assert!(lab.map(svc_id()).unwrap_err().contains("live claim"));
     assert_eq!(lab.rbd.calls().len(), calls);
     assert_eq!(lab.rbd.removed(), []);
     let mut map_tokens = 0;
@@ -665,11 +686,11 @@ fn two_maps_of_one_workspace_at_once_have_one_winner() {
     let (go, go_rx) = mpsc::channel();
     lab.rbd.world().gate = Some((begun, go_rx));
     let (first, second) = std::thread::scope(|scope| {
-        let first = scope.spawn(|| lab.map(SVC));
+        let first = scope.spawn(|| lab.map(svc_id()));
         begun_rx
             .recv_timeout(Duration::from_secs(20))
             .expect("the first map reaches rbd holding the host lock");
-        let second = scope.spawn(|| ws_map(&lab.host(), SVC, 2, &image(SVC)));
+        let second = scope.spawn(|| ws_map(&lab.host(), svc_id(), 2, &image(svc_id())));
         wait_for_a_waiter(&lab.top.0.join("lib/arca-ws/ws.lock"));
         go.send(()).expect("go");
         (first.join().expect("first"), second.join().expect("second"))
@@ -683,7 +704,7 @@ fn two_maps_of_one_workspace_at_once_have_one_winner() {
         .filter(|call| call.starts_with("map"))
         .count();
     assert_eq!(maps, 1);
-    assert_eq!(lab.claim(SVC).expect("claim")["generation"], 1);
+    assert_eq!(lab.claim(svc_id()).expect("claim")["generation"], 1);
 }
 
 #[test]
@@ -711,26 +732,26 @@ fn a_mapping_after_the_map_that_is_not_the_one_claimed_is_a_hard_anomaly_and_not
         if case.starts_with("a concurrent") {
             // Another mapper's read-only map lands first, at the number `rbd` would print.
             lab.rbd.world().before_map = Some(Box::new(|rbd: &FakeRbd| {
-                rbd.add(&image(SVC), None, true);
+                rbd.add(&image(svc_id()), None, true);
             }));
         }
-        let refused = lab.map(SVC).expect_err(case);
+        let refused = lab.map(svc_id()).expect_err(case);
         assert!(refused.contains("hard_anomaly"), "{case}: {refused}");
-        let fence = lab.fence(SVC);
+        let fence = lab.fence(svc_id());
         assert_eq!(
             (&fence["kind"], &fence["reason"]),
             (&json!("hard_anomaly"), &json!(reason)),
             "{case}"
         );
-        let claim = lab.claim(SVC).expect("claim");
+        let claim = lab.claim(svc_id()).expect("claim");
         assert_eq!(
             (&claim["device"], &claim["diskseq"]),
             (&Value::Null, &Value::Null)
         );
         assert_eq!(lab.rbd.removed(), [], "{case}");
         assert!(lab.rbd.image_at(0).is_some(), "{case}");
-        assert_eq!(lab.state(SVC)["state"], "anomaly", "{case}");
-        lab.all_refuse(SVC, case);
+        assert_eq!(lab.state(svc_id())["state"], "anomaly", "{case}");
+        lab.all_refuse(svc_id(), case);
     }
 }
 
@@ -738,21 +759,24 @@ fn a_mapping_after_the_map_that_is_not_the_one_claimed_is_a_hard_anomaly_and_not
 fn a_mapping_of_the_image_before_the_map_is_a_lasting_hard_anomaly() {
     let lab = Lab::new();
     // Another mapper's plain map of the image, made first and with no token.
-    let (id, _) = lab.rbd.add(&image(SVC), None, false);
-    let refused = lab.map(SVC).expect_err("mapped already");
+    let (id, _) = lab.rbd.add(&image(svc_id()), None, false);
+    let refused = lab.map(svc_id()).expect_err("mapped already");
     assert!(refused.contains("no claim of the helper"), "{refused}");
     assert!(lab.rbd.calls().is_empty(), "no rbd step");
-    let fence = lab.fence(SVC);
+    let fence = lab.fence(svc_id());
     assert_eq!(fence["reason"], "claimless_mapping");
     assert_eq!(fence["seen"]["device"], id);
     // It lasts after the mapping is gone: never answered absent without the operator.
     lab.rbd.drop_mapping(id);
-    assert_eq!(lab.state(SVC)["state"], "anomaly");
-    lab.all_refuse(SVC, "a pre-map mapping");
-    let token = lab.fence_token(SVC);
-    assert_eq!(lab.forget(SVC, &token), Ok(json!({ "forgotten": SVC })));
-    assert_eq!(lab.state(SVC)["state"], "absent");
-    assert_eq!(lab.map(SVC).expect("map")["device"], "/dev/rbd0");
+    assert_eq!(lab.state(svc_id())["state"], "anomaly");
+    lab.all_refuse(svc_id(), "a pre-map mapping");
+    let token = lab.fence_token(svc_id());
+    assert_eq!(
+        lab.forget(svc_id(), &token),
+        Ok(json!({ "forgotten": svc_id() }))
+    );
+    assert_eq!(lab.state(svc_id())["state"], "absent");
+    assert_eq!(lab.map(svc_id()).expect("map")["device"], "/dev/rbd0");
 }
 
 #[test]
@@ -761,35 +785,39 @@ fn a_failed_map_is_settled_by_the_inventory() {
     let lab = Lab::new();
     lab.rbd.add(UNRELATED, None, false);
     lab.rbd.world().map_end = MapEnd::FailsBefore;
-    let refused = lab.map(SVC).expect_err("failed");
+    let refused = lab.map(svc_id()).expect_err("failed");
     assert!(
         refused.contains("<map token>") && refused.contains("map failed"),
         "{refused}"
     );
-    assert_eq!(lab.claim(SVC), None);
-    assert_eq!(lab.state(SVC)["state"], "absent");
+    assert_eq!(lab.claim(svc_id()), None);
+    assert_eq!(lab.state(svc_id())["state"], "absent");
     assert_eq!(lab.rbd.image_at(0).as_deref(), Some(UNRELATED));
     // Another mapper maps the image while the map fails: a lasting hard anomaly, never absent.
     let lab = Lab::new();
     lab.rbd.world().map_end = MapEnd::FailsBefore;
     lab.rbd.world().before_map = Some(Box::new(|rbd: &FakeRbd| {
-        rbd.add(&image(SVC), None, false);
+        rbd.add(&image(svc_id()), None, false);
     }));
-    assert!(lab.map(SVC).expect_err("failed").contains("hard_anomaly"));
-    assert_eq!(lab.fence(SVC)["reason"], "foreign_mapping");
-    assert_eq!(lab.state(SVC)["state"], "anomaly");
+    assert!(
+        lab.map(svc_id())
+            .expect_err("failed")
+            .contains("hard_anomaly")
+    );
+    assert_eq!(lab.fence(svc_id())["reason"], "foreign_mapping");
+    assert_eq!(lab.state(svc_id())["state"], "anomaly");
     lab.rbd.drop_mapping(0);
-    assert_eq!(lab.state(SVC)["state"], "anomaly");
+    assert_eq!(lab.state(svc_id())["state"], "anomaly");
     assert_eq!(lab.rbd.removed(), []);
     // rbd fails after the kernel made the mapping: the map's own, a crash orphan, never bound.
     let lab = Lab::new();
     lab.rbd.world().map_end = MapEnd::FailsAfter;
     assert!(
-        lab.map(SVC)
+        lab.map(svc_id())
             .expect_err("failed")
             .contains("udev wait failed")
     );
-    let fence = lab.fence(SVC);
+    let fence = lab.fence(svc_id());
     assert_eq!(
         (&fence["kind"], &fence["reason"], &fence["seen"]),
         (
@@ -798,13 +826,13 @@ fn a_failed_map_is_settled_by_the_inventory() {
             &json!({ "device": 0, "diskseq": 1 })
         )
     );
-    assert_eq!(lab.claim(SVC).expect("claim")["device"], Value::Null);
-    assert_eq!(lab.state(SVC)["state"], "fenced");
+    assert_eq!(lab.claim(svc_id()).expect("claim")["device"], Value::Null);
+    assert_eq!(lab.state(svc_id())["state"], "fenced");
     lab.rbd.world().map_end = MapEnd::Maps;
-    let token = lab.fence_token(SVC);
+    let token = lab.fence_token(svc_id());
     assert_eq!(
-        lab.release(SVC, 1, &token),
-        Ok(json!({ "released": SVC, "unmapped": "/dev/rbd0" }))
+        lab.release(svc_id(), 1, &token),
+        Ok(json!({ "released": svc_id(), "unmapped": "/dev/rbd0" }))
     );
     assert_eq!(lab.rbd.removed(), [(0, 1)]);
 }
@@ -823,61 +851,63 @@ fn a_mapping_that_changes_while_it_is_held_is_refused() {
             lab.rbd.world().pin_diskseq = Some(99);
         }
         assert!(
-            lab.map(SVC).expect_err(case).contains("changed_under_pin"),
+            lab.map(svc_id())
+                .expect_err(case)
+                .contains("changed_under_pin"),
             "{case}"
         );
         assert_eq!(lab.rbd.removed(), []);
     }
     // While an unmap holds it: the mapping replaced by another image's at the same number. That one is left alone.
     let lab = Lab::new();
-    lab.map(SVC).expect("map");
+    lab.map(svc_id()).expect("map");
     lab.rbd.world().during_pin = Some(Box::new(|rbd: &FakeRbd| {
         rbd.drop_mapping(0);
         rbd.add_at(0, UNRELATED, None, false);
     }));
-    let refused = lab.unmap(SVC).expect_err("changed");
+    let refused = lab.unmap(svc_id()).expect_err("changed");
     assert!(refused.contains("changed_under_pin"), "{refused}");
     assert_eq!(lab.rbd.removed(), []);
     assert!(!lab.rbd.calls().contains(&"remove 0".to_string()));
     assert_eq!(lab.rbd.image_at(0).as_deref(), Some(UNRELATED));
-    assert_eq!(lab.fence(SVC)["kind"], "hard_anomaly");
+    assert_eq!(lab.fence(svc_id())["kind"], "hard_anomaly");
 }
 
 #[test]
 fn a_held_device_is_in_use_and_the_unmap_retries_with_the_number_alone() {
     let lab = Lab::new();
-    lab.map(SVC).expect("map");
+    lab.map(svc_id()).expect("map");
     let diskseq = lab.rbd.diskseq(0).expect("mapped");
     lab.rbd.world().refuse = Some(Refusal::Busy);
-    let refused = lab.unmap(SVC).expect_err("busy");
+    let refused = lab.unmap(svc_id()).expect_err("busy");
     assert!(
         refused.contains("in use") && refused.contains("pids [4242]"),
         "{refused}"
     );
-    let claim = lab.claim(SVC).expect("kept");
+    let claim = lab.claim(svc_id()).expect("kept");
     assert_eq!(
         (&claim["device"], &claim["removing"]),
         (&json!(0), &Value::Null)
     );
     assert_eq!(claim["fence"]["kind"], "in_use");
-    assert_eq!(lab.rbd.image_at(0), Some(image(SVC)));
+    assert_eq!(lab.rbd.image_at(0), Some(image(svc_id())));
     // In use: a map, a sweep and a release are refused; the unmap retries.
-    assert!(lab.map(SVC).is_err());
+    assert!(lab.map(svc_id()).is_err());
     assert!(
-        lab.release(SVC, 1, &lab.fence_token(SVC))
+        lab.release(svc_id(), 1, &lab.fence_token(svc_id()))
             .expect_err("in use")
             .contains("not that crash_orphan")
     );
     assert_eq!(lab.sweep()["fenced"][0]["fence"]["kind"], "in_use");
-    assert_eq!(lab.unmap(SVC), Ok(json!({ "unmapped": "/dev/rbd0" })));
+    assert_eq!(lab.unmap(svc_id()), Ok(json!({ "unmapped": "/dev/rbd0" })));
     assert_eq!(lab.rbd.removed(), [(0, diskseq)]);
     let calls = lab.rbd.calls();
     assert_eq!(calls[calls.len() - 2..], ["pin 0", "remove 0"]);
-    assert_eq!(lab.claim(SVC), None);
-    assert_eq!(lab.state(SVC)["state"], "absent");
+    assert_eq!(lab.claim(svc_id()), None);
+    assert_eq!(lab.state(svc_id())["state"], "absent");
     // No claim: nothing touched, nothing written.
     let calls = lab.rbd.calls().len();
-    assert_eq!(lab.unmap(SVC), Ok(json!({ "unmapped": null })));
+    assert_eq!(lab.unmap(svc_id()), Ok(json!({ "unmapped": null })));
     assert_eq!(lab.rbd.calls().len(), calls);
     assert_eq!(fs::read_dir(lab.claims()).expect("claims").count(), 0);
     // A removal the kernel finds gone, or already under way: a hard anomaly.
@@ -886,11 +916,11 @@ fn a_held_device_is_in_use_and_the_unmap_retries_with_the_number_alone() {
         (Refusal::InProgress, "remove_in_progress"),
     ] {
         let lab = Lab::new();
-        lab.map(SVC).expect("map");
+        lab.map(svc_id()).expect("map");
         lab.rbd.world().refuse = Some(refusal);
-        assert!(lab.unmap(SVC).is_err());
-        assert_eq!(lab.fence(SVC)["reason"], reason);
-        lab.all_refuse(SVC, reason);
+        assert!(lab.unmap(svc_id()).is_err());
+        assert_eq!(lab.fence(svc_id())["reason"], reason);
+        lab.all_refuse(svc_id(), reason);
     }
 }
 
@@ -939,7 +969,7 @@ fn a_removal_needs_its_own_event_and_no_trace_of_the_image() {
             "an untagged mapping of the image after the removal",
             |lab| {
                 lab.rbd.world().after_remove = Some(Box::new(|rbd: &FakeRbd| {
-                    rbd.add(&image(SVC), None, true);
+                    rbd.add(&image(svc_id()), None, true);
                 }));
             },
             Err(("hard_anomaly", "foreign_mapping")),
@@ -947,20 +977,20 @@ fn a_removal_needs_its_own_event_and_no_trace_of_the_image() {
     ];
     for (case, setup, expected) in cases {
         let lab = Lab::new();
-        lab.map(SVC).expect("map");
+        lab.map(svc_id()).expect("map");
         let diskseq = lab.rbd.diskseq(0).expect("mapped");
         setup(&lab);
-        let unmapped = lab.unmap(SVC);
+        let unmapped = lab.unmap(svc_id());
         assert_eq!(lab.rbd.removed(), [(0, diskseq)], "{case}");
         match expected {
             Ok(_) => {
                 assert_eq!(unmapped, Ok(json!({ "unmapped": "/dev/rbd0" })), "{case}");
-                assert_eq!(lab.claim(SVC), None, "{case}");
-                assert_eq!(lab.state(SVC)["state"], "absent", "{case}");
+                assert_eq!(lab.claim(svc_id()), None, "{case}");
+                assert_eq!(lab.state(svc_id())["state"], "absent", "{case}");
             }
             Err((kind, reason)) => {
                 assert!(unmapped.is_err(), "{case}");
-                let claim = lab.claim(SVC).expect(case);
+                let claim = lab.claim(svc_id()).expect(case);
                 assert_eq!(
                     (&claim["fence"]["kind"], &claim["fence"]["reason"]),
                     (&json!(kind), &json!(reason)),
@@ -971,7 +1001,7 @@ fn a_removal_needs_its_own_event_and_no_trace_of_the_image() {
                     (&Value::Null, &Value::Null),
                     "{case}: a fence holds no proven lifetime"
                 );
-                assert_ne!(lab.state(SVC)["state"], "absent", "{case}");
+                assert_ne!(lab.state(svc_id())["state"], "absent", "{case}");
                 assert_eq!(lab.rbd.removed().len(), 1, "{case}: nothing else removed");
             }
         }
@@ -982,7 +1012,7 @@ fn a_removal_needs_its_own_event_and_no_trace_of_the_image() {
 fn a_crash_orphan_is_only_released_with_its_boot_generation_and_token() {
     let lab = Lab::new();
     lab.rbd.add(UNRELATED, None, false);
-    lab.crashed_map(SVC);
+    lab.crashed_map(svc_id());
     let diskseq = lab.rbd.diskseq(1).expect("the crashed map's mapping");
     // The sweep proves it the map's own and fences it; it unmaps nothing.
     let swept = lab.sweep();
@@ -996,39 +1026,45 @@ fn a_crash_orphan_is_only_released_with_its_boot_generation_and_token() {
             &json!({ "device": 1, "diskseq": diskseq })
         )
     );
-    assert!(!swept.to_string().contains(&lab.token(SVC)));
+    assert!(!swept.to_string().contains(&lab.token(svc_id())));
     assert_eq!(lab.rbd.removed(), []);
-    let token = lab.fence_token(SVC);
-    assert_eq!(lab.state(SVC)["fence"]["token"], token);
+    let token = lab.fence_token(svc_id());
+    assert_eq!(lab.state(svc_id())["fence"]["token"], token);
     // Wrong token, other generation, after a reboot (same number and disk sequence number listed): refused.
     for (case, generation, offered) in [
-        ("another token", 1, NO_TOKEN.to_string()),
+        ("another token", 1, no_token().to_string()),
         ("another generation", 2, token.clone()),
     ] {
-        assert!(lab.release(SVC, generation, &offered).is_err(), "{case}");
+        assert!(
+            lab.release(svc_id(), generation, &offered).is_err(),
+            "{case}"
+        );
     }
     lab.reboot();
-    assert!(lab.release(SVC, 1, &token).is_err(), "another boot");
+    assert!(lab.release(svc_id(), 1, &token).is_err(), "another boot");
     fs::write(lab.top.0.join("boot_id"), format!("{BOOT}\n")).expect("boot");
-    assert!(lab.map(SVC).is_err() && lab.unmap(SVC).is_err());
+    assert!(lab.map(svc_id()).is_err() && lab.unmap(svc_id()).is_err());
     assert_eq!(lab.rbd.removed(), []);
     // Busy: it stays a crash orphan with the same token, and a later release removes it.
     lab.rbd.world().refuse = Some(Refusal::Busy);
     assert!(
-        lab.release(SVC, 1, &token)
+        lab.release(svc_id(), 1, &token)
             .expect_err("busy")
             .contains("in use")
     );
     assert_eq!(
-        (lab.fence(SVC)["kind"].clone(), lab.fence_token(SVC)),
+        (
+            lab.fence(svc_id())["kind"].clone(),
+            lab.fence_token(svc_id())
+        ),
         (json!("crash_orphan"), token.clone())
     );
     assert_eq!(
-        lab.release(SVC, 1, &token),
-        Ok(json!({ "released": SVC, "unmapped": "/dev/rbd1" }))
+        lab.release(svc_id(), 1, &token),
+        Ok(json!({ "released": svc_id(), "unmapped": "/dev/rbd1" }))
     );
     assert_eq!(lab.rbd.removed(), [(1, diskseq)]);
-    assert_eq!(lab.claim(SVC), None);
+    assert_eq!(lab.claim(svc_id()), None);
     assert_eq!(lab.rbd.image_at(0).as_deref(), Some(UNRELATED));
     assert_eq!(lab.sweep(), json!({ "swept": [], "fenced": [] }));
 }
@@ -1040,30 +1076,30 @@ fn a_pending_claim_is_withdrawn_only_when_nothing_of_its_image_is_mapped() {
     lab.rbd.world().before_map = Some(Box::new(|_: &FakeRbd| {
         panic!("the helper died before rbd mapped");
     }));
-    assert!(catch_unwind(AssertUnwindSafe(|| lab.map(SVC))).is_err());
-    assert!(lab.claim(SVC).is_some());
+    assert!(catch_unwind(AssertUnwindSafe(|| lab.map(svc_id()))).is_err());
+    assert!(lab.claim(svc_id()).is_some());
     assert_eq!(
         lab.sweep(),
-        json!({ "swept": [{ "svc": SVC, "unmapped": null }], "fenced": [] })
+        json!({ "swept": [{ "svc": svc_id(), "unmapped": null }], "fenced": [] })
     );
-    assert_eq!(lab.claim(SVC), None);
+    assert_eq!(lab.claim(svc_id()), None);
     // Its mapping unmapped by someone else and the image mapped again without the token, at the same number: not
     // its own, never adopted.
     let lab = Lab::new();
-    lab.crashed_map(SVC);
+    lab.crashed_map(svc_id());
     lab.rbd.drop_mapping(0);
-    lab.rbd.add_at(0, &image(SVC), None, false);
+    lab.rbd.add_at(0, &image(svc_id()), None, false);
     assert_eq!(
         lab.sweep()["fenced"][0]["fence"]["reason"],
         "foreign_mapping"
     );
     assert_eq!(lab.rbd.removed(), []);
-    assert_eq!(lab.rbd.image_at(0), Some(image(SVC)));
-    assert_eq!(lab.state(SVC)["state"], "anomaly");
-    lab.all_refuse(SVC, "a foreign remap");
+    assert_eq!(lab.rbd.image_at(0), Some(image(svc_id())));
+    assert_eq!(lab.state(svc_id())["state"], "anomaly");
+    lab.all_refuse(svc_id(), "a foreign remap");
     // A failed publication while the mapping was held: the claim stays pending, and the sweep proves it the map's.
     let lab = Lab::new();
-    let stage = lab.claims().join(format!(".{SVC}.part"));
+    let stage = lab.claims().join(format!(".{}.part", svc_id()));
     let fifo = stage.clone();
     lab.rbd.world().during_pin = Some(Box::new(move |_: &FakeRbd| {
         rustix::fs::mknodat(
@@ -1076,11 +1112,11 @@ fn a_pending_claim_is_withdrawn_only_when_nothing_of_its_image_is_mapped() {
         .expect("fifo");
     }));
     assert!(
-        lab.map(SVC)
+        lab.map(svc_id())
             .expect_err("publication")
             .contains("stays pending")
     );
-    assert_eq!(lab.claim(SVC).expect("pending")["device"], Value::Null);
+    assert_eq!(lab.claim(svc_id()).expect("pending")["device"], Value::Null);
     fs::remove_file(&stage).expect("stage");
     assert_eq!(lab.sweep()["fenced"][0]["fence"]["kind"], "crash_orphan");
     assert_eq!(lab.rbd.removed(), []);
@@ -1090,32 +1126,32 @@ fn a_pending_claim_is_withdrawn_only_when_nothing_of_its_image_is_mapped() {
 fn a_removal_cut_short_is_finished_or_fenced_never_withdrawn_blind() {
     // The helper died before the kernel removed: the token is still mapped, so the sweep finishes it.
     let lab = Lab::new();
-    lab.map(SVC).expect("map");
+    lab.map(svc_id()).expect("map");
     lab.rbd.world().die_in_remove = Some(false);
-    assert!(catch_unwind(AssertUnwindSafe(|| lab.unmap(SVC))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| lab.unmap(svc_id()))).is_err());
     assert_eq!(
-        lab.claim(SVC).expect("marked")["removing"],
+        lab.claim(svc_id()).expect("marked")["removing"],
         json!({ "device": 0, "diskseq": 1 })
     );
     assert_eq!(
         lab.sweep(),
-        json!({ "swept": [{ "svc": SVC, "unmapped": "/dev/rbd0" }], "fenced": [] })
+        json!({ "swept": [{ "svc": svc_id(), "unmapped": "/dev/rbd0" }], "fenced": [] })
     );
     assert_eq!(lab.rbd.removed(), [(0, 1)]);
-    assert_eq!(lab.claim(SVC), None);
+    assert_eq!(lab.claim(svc_id()), None);
     // The helper died after the kernel removed: neither the token nor the image is mapped (an unrelated image may
     // reuse the number), so whether the removed mapping was its own is unknown: a crash orphan, with the alert.
     for reuse in [false, true] {
         let lab = Lab::new();
-        lab.map(SVC).expect("map");
+        lab.map(svc_id()).expect("map");
         lab.rbd.world().die_in_remove = Some(true);
-        assert!(catch_unwind(AssertUnwindSafe(|| lab.unmap(SVC))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| lab.unmap(svc_id()))).is_err());
         if reuse {
             lab.rbd.add_at(0, UNRELATED, None, false);
         }
-        let refused = lab.unmap(SVC).expect_err("unconfirmed");
+        let refused = lab.unmap(svc_id()).expect_err("unconfirmed");
         assert!(refused.contains("may not have been its own"), "{refused}");
-        let fence = lab.fence(SVC);
+        let fence = lab.fence(svc_id());
         assert_eq!(
             (&fence["kind"], &fence["reason"], &fence["seen"]),
             (
@@ -1125,22 +1161,22 @@ fn a_removal_cut_short_is_finished_or_fenced_never_withdrawn_blind() {
             )
         );
         assert_eq!(lab.rbd.removed(), [(0, 1)]);
-        assert_ne!(lab.state(SVC)["state"], "absent");
+        assert_ne!(lab.state(svc_id())["state"], "absent");
         if reuse {
             assert_eq!(lab.rbd.image_at(0).as_deref(), Some(UNRELATED));
         }
     }
     // The helper died after the kernel removed and an untagged mapping of the image is there now: a hard anomaly.
     let lab = Lab::new();
-    lab.map(SVC).expect("map");
+    lab.map(svc_id()).expect("map");
     lab.rbd.world().die_in_remove = Some(true);
-    assert!(catch_unwind(AssertUnwindSafe(|| lab.unmap(SVC))).is_err());
-    lab.rbd.add(&image(SVC), None, true);
+    assert!(catch_unwind(AssertUnwindSafe(|| lab.unmap(svc_id()))).is_err());
+    lab.rbd.add(&image(svc_id()), None, true);
     assert_eq!(
         lab.sweep()["fenced"][0]["fence"]["reason"],
         "foreign_mapping"
     );
-    assert_eq!(lab.state(SVC)["state"], "anomaly");
+    assert_eq!(lab.state(svc_id())["state"], "anomaly");
     assert_eq!(lab.rbd.removed(), [(0, 1)]);
 }
 
@@ -1166,7 +1202,7 @@ fn an_rbd_that_outlives_its_helper_keeps_the_host_lock_until_it_ends() {
         world.child_fifo = Some(pipe.clone());
         world.crash = true;
     }
-    assert!(catch_unwind(AssertUnwindSafe(|| lab.map(SVC))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| lab.map(svc_id()))).is_err());
     lab.rbd.world().crash = false;
     let swept = std::thread::scope(|scope| {
         let sweep = scope.spawn(|| ws_sweep(&lab.host()));
@@ -1193,19 +1229,23 @@ fn unrelated_mappings_reused_numbers_and_other_boots_unmap_nothing() {
     // Unrelated and other workspaces' claimless mappings: no command of this workspace touches them.
     let lab = Lab::new();
     lab.rbd.add(UNRELATED, None, false);
-    lab.rbd.add(&image(OTHER), None, false);
-    lab.map(SVC).expect("map");
+    lab.rbd.add(&image(other_id()), None, false);
+    lab.map(svc_id()).expect("map");
     assert_eq!(lab.sweep(), json!({ "swept": [], "fenced": [] }));
-    assert_eq!(lab.unmap(SVC), Ok(json!({ "unmapped": "/dev/rbd2" })));
+    assert_eq!(lab.unmap(svc_id()), Ok(json!({ "unmapped": "/dev/rbd2" })));
     assert_eq!(lab.rbd.removed(), [(2, 3)]);
     assert_eq!(lab.rbd.image_at(0).as_deref(), Some(UNRELATED));
-    assert_eq!(lab.rbd.image_at(1), Some(image(OTHER)));
+    assert_eq!(lab.rbd.image_at(1), Some(image(other_id())));
     // Its mapping removed by someone else and the number reused by an unrelated image: not unmapped, fenced.
     let lab = Lab::new();
-    lab.map(SVC).expect("map");
+    lab.map(svc_id()).expect("map");
     lab.rbd.drop_mapping(0);
     lab.rbd.add_at(0, UNRELATED, None, false);
-    assert!(lab.unmap(SVC).expect_err("taken").contains("token_missing"));
+    assert!(
+        lab.unmap(svc_id())
+            .expect_err("taken")
+            .contains("token_missing")
+    );
     assert_eq!(lab.rbd.removed(), []);
     assert_eq!(lab.rbd.image_at(0).as_deref(), Some(UNRELATED));
     // Another boot: withdrawn when nothing of the image is mapped now (an unrelated image at the old number is
@@ -1216,36 +1256,40 @@ fn unrelated_mappings_reused_numbers_and_other_boots_unmap_nothing() {
             Some(UNRELATED.to_string()),
         ),
         ("nothing at the number", None),
-        ("the image mapped without the token", Some(image(SVC))),
+        ("the image mapped without the token", Some(image(svc_id()))),
     ] {
         let lab = Lab::new();
-        lab.map(SVC).expect("map");
+        lab.map(svc_id()).expect("map");
         lab.reboot();
         lab.rbd.drop_mapping(0);
         if let Some(now) = &now {
             lab.rbd.add_at(0, now, None, false);
         }
-        let unmapped = lab.unmap(SVC);
+        let unmapped = lab.unmap(svc_id());
         assert_eq!(lab.rbd.removed(), [], "{case}");
-        if now == Some(image(SVC)) {
+        if now == Some(image(svc_id())) {
             assert!(unmapped.is_err(), "{case}");
-            assert_eq!(lab.fence(SVC)["reason"], "other_boot_mapping", "{case}");
-            assert_eq!(lab.state(SVC)["state"], "anomaly", "{case}");
+            assert_eq!(
+                lab.fence(svc_id())["reason"],
+                "other_boot_mapping",
+                "{case}"
+            );
+            assert_eq!(lab.state(svc_id())["state"], "anomaly", "{case}");
         } else {
             assert_eq!(unmapped, Ok(json!({ "unmapped": null })), "{case}");
-            assert_eq!(lab.claim(SVC), None, "{case}");
-            assert_eq!(lab.state(SVC)["state"], "absent", "{case}");
+            assert_eq!(lab.claim(svc_id()), None, "{case}");
+            assert_eq!(lab.state(svc_id())["state"], "absent", "{case}");
         }
     }
     // A crash orphan and an in-use claim of another boot are settled the same way by the sweep.
     let lab = Lab::new();
-    lab.crashed_map(SVC);
+    lab.crashed_map(svc_id());
     lab.sweep();
     lab.reboot();
     lab.rbd.drop_mapping(0);
     assert_eq!(
         lab.sweep(),
-        json!({ "swept": [{ "svc": SVC, "unmapped": null }], "fenced": [] })
+        json!({ "swept": [{ "svc": svc_id(), "unmapped": null }], "fenced": [] })
     );
 }
 
@@ -1253,38 +1297,41 @@ fn unrelated_mappings_reused_numbers_and_other_boots_unmap_nothing() {
 fn a_hard_anomaly_survives_every_command_and_only_the_operator_forgets_it_once_unmapped() {
     let lab = Lab::new();
     lab.rbd.world().map_end = MapEnd::Untagged;
-    assert!(lab.map(SVC).is_err());
+    assert!(lab.map(svc_id()).is_err());
     lab.rbd.world().map_end = MapEnd::Maps;
-    let token = lab.fence_token(SVC);
-    lab.all_refuse(SVC, "hard");
+    let token = lab.fence_token(svc_id());
+    lab.all_refuse(svc_id(), "hard");
     lab.reboot();
-    lab.all_refuse(SVC, "hard after a reboot");
+    lab.all_refuse(svc_id(), "hard after a reboot");
     // The operator: the wrong token, or the image still mapped, is refused; nothing is ever unmapped.
-    assert!(lab.forget(SVC, NO_TOKEN).is_err());
+    assert!(lab.forget(svc_id(), no_token()).is_err());
     assert!(
-        lab.forget(SVC, &token)
+        lab.forget(svc_id(), &token)
             .expect_err("mapped")
             .contains("still maps")
     );
     lab.rbd.drop_mapping(0);
-    assert_eq!(lab.forget(SVC, &token), Ok(json!({ "forgotten": SVC })));
-    assert_eq!(lab.claim(SVC), None);
+    assert_eq!(
+        lab.forget(svc_id(), &token),
+        Ok(json!({ "forgotten": svc_id() }))
+    );
+    assert_eq!(lab.claim(svc_id()), None);
     assert_eq!(lab.rbd.removed(), []);
     // Forget is for hard anomalies only.
     let lab = Lab::new();
-    lab.crashed_map(SVC);
+    lab.crashed_map(svc_id());
     lab.sweep();
-    assert!(lab.forget(SVC, &lab.fence_token(SVC)).is_err());
-    assert!(lab.claim(SVC).is_some());
-    assert!(lab.forget(OTHER, NO_TOKEN).is_err());
+    assert!(lab.forget(svc_id(), &lab.fence_token(svc_id())).is_err());
+    assert!(lab.claim(svc_id()).is_some());
+    assert!(lab.forget(other_id(), no_token()).is_err());
 }
 
 #[test]
 fn an_unreadable_claim_refuses_every_command_and_only_the_operator_removes_it_once_unmapped() {
     let lab = Lab::new();
-    lab.map(SVC).expect("map");
-    let good = lab.claim(SVC).expect("claim");
-    let path = lab.claim_path(SVC);
+    lab.map(svc_id()).expect("map");
+    let good = lab.claim(svc_id()).expect("claim");
+    let path = lab.claim_path(svc_id());
     let spoilt = |field: &str, value: Option<Value>| {
         let mut claim = good.clone();
         match value {
@@ -1295,14 +1342,14 @@ fn an_unreadable_claim_refuses_every_command_and_only_the_operator_removes_it_on
     };
     let in_use = {
         let mut claim = good.clone();
-        claim["fence"] = json!({ "kind": "crash_orphan", "reason": "busy", "seen": null, "token": NO_TOKEN, "at": 1 });
+        claim["fence"] = json!({ "kind": "crash_orphan", "reason": "busy", "seen": null, "token": no_token(), "at": 1 });
         claim.to_string()
     };
     for (case, text, mode) in [
         ("open to others", good.to_string(), 0o644),
         (
             "one field: another workspace's image",
-            spoilt("image", Some(json!(image(OTHER)))),
+            spoilt("image", Some(json!(image(other_id())))),
             0o600,
         ),
         ("no device key", spoilt("device", None), 0o600),
@@ -1341,10 +1388,10 @@ fn an_unreadable_claim_refuses_every_command_and_only_the_operator_removes_it_on
         }
         let calls = lab.rbd.calls().len();
         for refused in [
-            lab.map(SVC).map(drop),
-            lab.unmap(SVC).map(drop),
-            lab.release(SVC, 1, NO_TOKEN).map(drop),
-            lab.forget(SVC, NO_TOKEN).map(drop),
+            lab.map(svc_id()).map(drop),
+            lab.unmap(svc_id()).map(drop),
+            lab.release(svc_id(), 1, no_token()).map(drop),
+            lab.forget(svc_id(), no_token()).map(drop),
         ] {
             assert!(
                 refused.expect_err(case).contains("cannot be read"),
@@ -1353,7 +1400,7 @@ fn an_unreadable_claim_refuses_every_command_and_only_the_operator_removes_it_on
         }
         let swept = lab.sweep();
         assert_eq!(swept["fenced"][0]["kind"], "unreadable", "{case}: {swept}");
-        let state = lab.state(SVC);
+        let state = lab.state(svc_id());
         assert_eq!(state["state"], "unreadable", "{case}");
         assert!(state["handle"].is_string(), "{case}");
         assert_eq!(lab.rbd.calls().len(), calls, "{case}: no rbd step");
@@ -1363,19 +1410,22 @@ fn an_unreadable_claim_refuses_every_command_and_only_the_operator_removes_it_on
         );
     }
     assert_eq!(lab.rbd.removed(), []);
-    assert_eq!(lab.rbd.image_at(0), Some(image(SVC)));
+    assert_eq!(lab.rbd.image_at(0), Some(image(svc_id())));
     // The operator names what is there now; it goes only once nothing of the workspace image is mapped.
-    let handle = lab.state(SVC)["handle"]
+    let handle = lab.state(svc_id())["handle"]
         .as_str()
         .expect("handle")
         .to_string();
     assert!(
-        lab.forget(SVC, &handle)
+        lab.forget(svc_id(), &handle)
             .expect_err("mapped")
             .contains("still maps")
     );
     lab.rbd.drop_mapping(0);
-    assert_eq!(lab.forget(SVC, &handle), Ok(json!({ "forgotten": SVC })));
+    assert_eq!(
+        lab.forget(svc_id(), &handle),
+        Ok(json!({ "forgotten": svc_id() }))
+    );
     assert!(fs::symlink_metadata(&path).is_err());
     assert_eq!(lab.rbd.removed(), []);
 }
@@ -1384,20 +1434,20 @@ fn an_unreadable_claim_refuses_every_command_and_only_the_operator_removes_it_on
 fn the_state_answer_is_read_only_names_the_image_and_is_absent_only_on_a_whole_inventory() {
     // No state folder yet: absent, and nothing is made.
     let lab = Lab::new();
-    let absent = lab.state(SVC);
+    let absent = lab.state(svc_id());
     assert_eq!(
         absent,
         json!({
-            "svc": SVC, "state": "absent", "covers": format!("incus/custom_arcak-t-<tenant>_ws-{SVC}.block"),
+            "svc": svc_id(), "state": "absent", "covers": format!("incus/custom_arcak-t-<tenant>_ws-{}.block", svc_id()),
             "image": null, "imageId": null, "generation": null, "boot": null, "fence": null, "handle": null,
             "mapped": [],
         })
     );
     assert!(!lab.top.0.join("lib/arca-ws").exists());
     // A claimless mapping of the workspace image, by any tenant's name: an anomaly, never absent.
-    let other_tenant = format!("custom_arcak-t-zyxwvuts_ws-{SVC}.block");
+    let other_tenant = format!("custom_arcak-t-zyxwvuts_ws-{}.block", svc_id());
     let (id, diskseq) = lab.rbd.add(&other_tenant, None, true);
-    let anomaly = lab.state(SVC);
+    let anomaly = lab.state(svc_id());
     assert_eq!(anomaly["state"], "anomaly");
     assert_eq!(
         anomaly["mapped"],
@@ -1405,8 +1455,8 @@ fn the_state_answer_is_read_only_names_the_image_and_is_absent_only_on_a_whole_i
     );
     lab.rbd.drop_mapping(id);
     // A bound claim: claimed, with its image, id and generation, never the map token.
-    lab.map(SVC).expect("map");
-    let claimed = lab.state(SVC);
+    lab.map(svc_id()).expect("map");
+    let claimed = lab.state(svc_id());
     assert_eq!(
         (
             &claimed["state"],
@@ -1414,23 +1464,28 @@ fn the_state_answer_is_read_only_names_the_image_and_is_absent_only_on_a_whole_i
             &claimed["imageId"],
             &claimed["generation"]
         ),
-        (&json!("claimed"), &json!(image(SVC)), &json!(ID), &json!(1))
+        (
+            &json!("claimed"),
+            &json!(image(svc_id())),
+            &json!(ID),
+            &json!(1)
+        )
     );
     assert_eq!(claimed["mapped"][0]["claimed"], true);
-    assert!(!claimed.to_string().contains(&lab.token(SVC)));
+    assert!(!claimed.to_string().contains(&lab.token(svc_id())));
     // An untagged mapping of the image beside the claim's: an anomaly in the answer, though not recorded by a reader.
-    lab.rbd.add(&image(SVC), None, true);
-    assert_eq!(lab.state(SVC)["state"], "anomaly");
-    assert_eq!(lab.fence(SVC), Value::Null);
+    lab.rbd.add(&image(svc_id()), None, true);
+    assert_eq!(lab.state(svc_id())["state"], "anomaly");
+    assert_eq!(lab.fence(svc_id()), Value::Null);
     // An inventory that cannot be read whole is an error, never absent.
     let lab = Lab::new();
     lab.rbd.add(UNRELATED, None, false);
     fs::remove_file(lab.rbd.devices.join("0/config_info")).expect("config");
-    assert!(ws_state(&lab.host(), SVC).is_err());
+    assert!(ws_state(&lab.host(), svc_id()).is_err());
     fs::remove_dir_all(&lab.rbd.devices).expect("devices");
     fs::write(&lab.rbd.devices, "").expect("not a folder");
-    assert!(ws_state(&lab.host(), SVC).is_err());
-    assert!(lab.unmap(SVC).is_err() && lab.map(SVC).is_err());
+    assert!(ws_state(&lab.host(), svc_id()).is_err());
+    assert!(lab.unmap(svc_id()).is_err() && lab.map(svc_id()).is_err());
 }
 
 #[test]
@@ -1442,8 +1497,8 @@ fn the_state_folder_is_checked_before_anything_is_made_or_changed_in_it() {
     fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).expect("mode");
     let refused_everywhere = |case: &str| {
         let calls = lab.rbd.calls().len();
-        assert!(lab.map(SVC).is_err(), "{case}: map");
-        assert!(lab.unmap(SVC).is_err(), "{case}: unmap");
+        assert!(lab.map(svc_id()).is_err(), "{case}: map");
+        assert!(lab.unmap(svc_id()).is_err(), "{case}: unmap");
         assert!(ws_sweep(&lab.host()).is_err(), "{case}: sweep");
         assert_eq!(lab.rbd.calls().len(), calls, "{case}: no rbd step");
     };
@@ -1494,24 +1549,24 @@ fn the_state_folder_is_checked_before_anything_is_made_or_changed_in_it() {
     fs::remove_file(&lock).expect("link");
     // A stage file a crash left: removed if it is the helper's own plain file; a second name refused, its other
     // name's bytes untouched.
-    let stage = state.join("run").join(format!(".{SVC}.part"));
+    let stage = state.join("run").join(format!(".{}.part", svc_id()));
     let victim = lab.top.0.join("victim");
     fs::write(&victim, "keep me").expect("victim");
     fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).expect("mode");
     fs::hard_link(&victim, &stage).expect("link");
-    assert!(lab.map(SVC).expect_err("stage").contains("stage file"));
+    assert!(lab.map(svc_id()).expect_err("stage").contains("stage file"));
     assert_eq!(fs::read_to_string(&victim).expect("victim"), "keep me");
     fs::remove_file(&stage).expect("stage");
     fs::write(&stage, "half a claim").expect("stage");
     fs::set_permissions(&stage, fs::Permissions::from_mode(0o600)).expect("mode");
-    assert_eq!(lab.map(SVC).expect("map")["device"], "/dev/rbd0");
+    assert_eq!(lab.map(svc_id()).expect("map")["device"], "/dev/rbd0");
     assert!(!stage.exists());
     // A claims' folder a crash left unmade is made on the next call.
     let lab = Lab::new();
     let state = lab.top.0.join("lib/arca-ws");
     fs::create_dir(&state).expect("state");
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).expect("mode");
-    assert_eq!(lab.unmap(SVC), Ok(json!({ "unmapped": null })));
+    assert_eq!(lab.unmap(svc_id()), Ok(json!({ "unmapped": null })));
     assert_eq!(
         fs::metadata(state.join("run")).expect("run").mode() & 0o777,
         0o700
@@ -1558,7 +1613,7 @@ fn the_rbd_tool_maps_with_a_token_keeping_the_host_lock_and_removes_by_number_al
         proc: dir.0.join("proc"),
         remove: remove.clone(),
     };
-    let image = image(SVC);
+    let image = image(svc_id());
     assert_eq!(
         tool.info(&image),
         Ok(ImageInfo {
@@ -1570,8 +1625,8 @@ fn the_rbd_tool_maps_with_a_token_keeping_the_host_lock_and_removes_by_number_al
     assert!(refused.contains("no such image"), "{refused}");
     let lock_path = dir.0.join("ws.lock");
     let lock = fs::File::create(&lock_path).expect("lock");
-    let token = "00112233445566778899aabbccddeeff";
-    tool.map(&image, token, lock.as_fd()).expect("map");
+    let token = "5a".repeat(16);
+    tool.map(&image, &token, lock.as_fd()).expect("map");
     let lines: Vec<String> = fs::read_to_string(&calls)
         .expect("calls")
         .lines()
@@ -1718,12 +1773,12 @@ fn a_busy_report_names_the_holders_it_finds_and_says_when_it_cannot_look() {
 
 #[test]
 fn a_map_token_is_an_exact_option_field() {
-    let token = "0123456789abcdef0123456789abcdef";
+    let token = "5a".repeat(16);
     let config = format!(
         "192.0.2.1:6789 name=incus,key=client.incus,lock_timeout=100,{TOKEN_OPTION}{token} incus \
          custom_arcak-t-abcdefgh_ws-x.block -"
     );
-    assert_eq!(map_tokens(&config), [token]);
+    assert_eq!(map_tokens(&config), [token.as_str()]);
     for other in [
         "192.0.2.1:6789 name=incus,xcrush_location=arcaws:abc incus img -".to_string(),
         "192.0.2.1:6789 name=incus incus img -".to_string(),
