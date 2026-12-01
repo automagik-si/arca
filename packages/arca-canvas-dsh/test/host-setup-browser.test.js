@@ -137,3 +137,31 @@ test('a decline Arca refuses because only the passkey decides the card is told i
     text,
   );
 });
+
+test("a linked card this page's Arca cannot sign is shown as unsupported, with no Approve or Decline", async (t) => {
+  const unsupported = card({
+    id: 'act-00aa11bb22d0',
+    action: 'a_future_action',
+    summary: 'Do the future thing on beta',
+    args: {},
+    details: [{ label: 'Thing', value: 'future' }],
+    host: 'beta.example',
+    linkedHost: 'beta',
+    unsupported: true,
+  });
+  const { page } = await open(t, plans([unsupported]));
+  const shown = page.locator('article.card.plan.action', { hasText: 'Do the future thing on beta' });
+  await shown.waitFor();
+  const text = await shown.innerText();
+  assert.deepEqual(
+    [
+      await shown.locator('button.approve').count(),
+      await shown.getByRole('button', { name: 'Decline' }).count(),
+      /Upgrade this page's Arca, or approve it on beta's own page if it serves one/.test(text),
+    ],
+    [0, 0, true],
+    text,
+  );
+  // The cards beside it are drawn as ever.
+  assert.equal((await offered(page, 'Create the service nats')).decline, 1);
+});

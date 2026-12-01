@@ -2773,6 +2773,55 @@ mod test_passkey;
 mod tests {
     use super::*;
 
+    /// A linked host's action row whose statement this page cannot build (a host setup row with no card, or an action
+    /// this build does not know) is listed as unsupported, with no statement, never left out; one it can build gets a
+    /// fresh statement of its own in place of any the row carried.
+    #[test]
+    fn a_linked_row_this_page_cannot_sign_is_listed_as_unsupported_never_left_out() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let row = |action: &str, card: Option<&str>| {
+            let mut row = json!({
+                "kind": "action", "id": "act-0123456789ab", "action": action, "host": "beta.example",
+                "argsDigest": "a".repeat(64), "summary": "a card", "statement": "{\"stray\":true}"
+            });
+            if let Some(card) = card {
+                row["card"] = json!(card);
+            }
+            row
+        };
+        let shown = |row: Value| {
+            linked_action_row(&row, "beta", 1_000, nonce).map(|row| {
+                (
+                    row["linkedHost"].clone(),
+                    row.get("unsupported").cloned(),
+                    row["statement"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                        .map(|statement| statement["target"].clone()),
+                )
+            })
+        };
+        let card = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            [
+                shown(row("host_setup", None)),
+                shown(row("a_future_action", None)),
+                shown(row("host_setup", Some(card))),
+                shown(row("service_remove", None)),
+            ],
+            [
+                Some((json!("beta"), Some(json!(true)), None)),
+                Some((json!("beta"), Some(json!(true)), None)),
+                Some((
+                    json!("beta"),
+                    None,
+                    Some(json!(format!("act-0123456789ab.{card}")))
+                )),
+                Some((json!("beta"), None, Some(json!("act-0123456789ab")))),
+            ]
+        );
+    }
+
     #[test]
     fn a_linked_approval_waits_as_long_as_its_card_was_listed_to_take_and_an_unread_host_keeps_its_waits()
      {
