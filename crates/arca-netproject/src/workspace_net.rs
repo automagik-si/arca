@@ -985,7 +985,6 @@ mod tests {
                 none,
                 true,
             ),
-            ("no internet rule", &public, b28, no_internet, false),
         ] {
             match one(site, b, b, edit) {
                 Ok(file) if file.workspaces[0].internet == internet => {}
@@ -994,6 +993,7 @@ mod tests {
         }
         let cases: Vec<(&str, &Site, Block, Block, Edit)> = vec![
             ("a /28 record, a /29 policy", &public, b28, b29, none),
+            ("no internet rule", &public, b28, b28, no_internet),
             (
                 "a /28 record, its upper /29's policy",
                 &public,
