@@ -199,6 +199,10 @@ pub trait Volumes: Sync {
     fn remove(&self, id: u32) -> Result<(), Refusal>;
     /// Who seems to hold mapping `id`'s device: advice for a person, never a decision.
     fn busy_report(&self, id: u32) -> String;
+    /// Syncs the claims' folder after a claim file is renamed into it.
+    fn sync_claims(&self, claims: BorrowedFd<'_>) -> Result<(), String> {
+        rustix::fs::fsync(claims).map_err(|error| error.to_string())
+    }
 }
 
 /// The real [`Volumes`]: `rbd` as the Ceph client [`CEPH_ID`], the kernel's mapping list, `/dev` and `/proc`.
@@ -573,10 +577,11 @@ impl<'a> WsHost<'a> {
 }
 
 /// The claims' folder, opened, and the host lock, held until this is dropped (none for a reader when there is no lock
-/// file yet).
-struct State {
+/// file yet); and who syncs the folder.
+struct State<'a> {
     claims: OwnedFd,
     lock: Option<OwnedFd>,
+    volumes: &'a dyn Volumes,
 }
 
 const DIRECTORY: OFlags = OFlags::RDONLY
@@ -692,7 +697,7 @@ impl WsHost<'_> {
     /// and checked before anything is made or changed in it; makes only a missing state or claims folder (when
     /// `create`), syncs the state folder's parent, the state folder and the claims' folder, and takes the host lock.
     /// A reader (`create` false) makes, syncs and locks nothing it does not find: no state folder is no claim.
-    fn state(&self, create: bool) -> Result<Option<State>, String> {
+    fn state(&self, create: bool) -> Result<Option<State<'_>>, String> {
         let below = self.state.strip_prefix(&self.root).map_err(|_| {
             format!(
                 "{} is not below {}",
@@ -751,11 +756,15 @@ impl WsHost<'_> {
             }
         }
         let lock = host_lock(&state, &self.state.join(WS_LOCK), create)?;
-        Ok(Some(State { claims, lock }))
+        Ok(Some(State {
+            claims,
+            lock,
+            volumes: self.volumes,
+        }))
     }
 
     /// The state for a command that may change it: always there, locked.
-    fn writable(&self) -> Result<State, String> {
+    fn writable(&self) -> Result<State<'_>, String> {
         self.state(true)?
             .ok_or_else(|| format!("{}: not made", self.state.display()))
     }
@@ -976,7 +985,8 @@ fn read_claim(claims: &OwnedFd, svc: &str) -> Result<Option<Claim>, Unreadable> 
 /// Writes `claim` durably: a stage file made new (a stage a crash left is removed first, if it is a plain file of the
 /// helper's own with one name; anything else there is refused), written, fsynced, renamed over the claim, the folder
 /// fsynced.
-fn publish(claims: &OwnedFd, claim: &Claim) -> Result<(), String> {
+fn publish(state: &State<'_>, claim: &Claim) -> Result<(), String> {
+    let claims = &state.claims;
     let failed = |why: &dyn Display| format!("the claim of workspace {}: {why}", claim.svc);
     let part = format!(".{}.part", claim.svc);
     match rustix::fs::openat(claims, &part, READ, Mode::empty()) {
@@ -1001,7 +1011,10 @@ fn publish(claims: &OwnedFd, claim: &Claim) -> Result<(), String> {
         .and_then(|()| file.sync_all())
         .map_err(|error| failed(&error))?;
     rustix::fs::renameat(claims, &part, claims, format!("{}.json", claim.svc))
-        .and_then(|()| rustix::fs::fsync(claims))
+        .map_err(|error| failed(&error))?;
+    state
+        .volumes
+        .sync_claims(claims.as_fd())
         .map_err(|error| failed(&error))
 }
 
@@ -1192,7 +1205,7 @@ fn device(life: Lifetime) -> String {
 /// Records a fence on `claim` (a fresh fence token; only an `in_use` fence keeps the bound lifetime) and answers the
 /// refusal: `why`, the fence, and whether it could be recorded.
 fn fence(
-    state: &State,
+    state: &State<'_>,
     claim: &mut Claim,
     kind: FenceKind,
     reason: &str,
@@ -1221,7 +1234,7 @@ fn fence(
         claim.diskseq = None;
     }
     claim.removing = None;
-    let recorded = match publish(&state.claims, claim) {
+    let recorded = match publish(state, claim) {
         Ok(()) => String::new(),
         Err(error) => format!("; the fence could not be recorded ({error})"),
     };
@@ -1247,7 +1260,7 @@ fn hard_refusal(claim: &Claim) -> Option<String> {
 
 /// A claim from another boot: no mapping of that boot is left, so it is withdrawn when the workspace image is
 /// unmapped now; a mapping of it now is not the claim's and fences it `hard_anomaly`.
-fn other_boot(host: &WsHost<'_>, state: &State, claim: &mut Claim) -> Result<(), String> {
+fn other_boot(host: &WsHost<'_>, state: &State<'_>, claim: &mut Claim) -> Result<(), String> {
     let found = inventory(host)?;
     let (tagged, others) = split(&found, claim);
     if let Some(seen) = tagged.first().or(others.first()) {
@@ -1269,7 +1282,7 @@ fn other_boot(host: &WsHost<'_>, state: &State, claim: &mut Claim) -> Result<(),
 /// A pending claim of this boot (its map never bound, a crash or a failure on the way): withdrawn when neither its map
 /// token nor its image is mapped; its map's own mapping, the image's only one and as claimed, fences it
 /// `crash_orphan`; anything else of the image fences it `hard_anomaly`. Never unmaps.
-fn recover_pending(host: &WsHost<'_>, state: &State, claim: &mut Claim) -> Result<(), String> {
+fn recover_pending(host: &WsHost<'_>, state: &State<'_>, claim: &mut Claim) -> Result<(), String> {
     let found = inventory(host)?;
     let (tagged, others) = split(&found, claim);
     match (tagged.as_slice(), others.first()) {
@@ -1328,7 +1341,7 @@ enum By {
 /// number for another. A lost or missing event is `crash_orphan`; anything else unexpected is `hard_anomaly`.
 fn remove(
     host: &WsHost<'_>,
-    state: &State,
+    state: &State<'_>,
     claim: &mut Claim,
     life: Lifetime,
     by: By,
@@ -1356,7 +1369,7 @@ fn remove(
     }
     let mut watch = host.volumes.watch()?;
     claim.removing = Some(life);
-    publish(&state.claims, claim)?;
+    publish(state, claim)?;
     let pin = match host.volumes.pin(life.device) {
         Ok(pin) => pin,
         Err(why) => {
@@ -1401,7 +1414,7 @@ fn remove(
                     ),
                 ),
                 By::Release => {
-                    let kept = match publish(&state.claims, claim) {
+                    let kept = match publish(state, claim) {
                         Ok(()) => String::new(),
                         Err(error) => format!("; its claim could not be rewritten ({error})"),
                     };
@@ -1511,7 +1524,7 @@ fn remove(
 /// known and it is a `crash_orphan`, never withdrawn here.
 fn recover_removing(
     host: &WsHost<'_>,
-    state: &State,
+    state: &State<'_>,
     claim: &mut Claim,
     life: Lifetime,
 ) -> Result<Option<u32>, String> {
@@ -1548,7 +1561,7 @@ fn recover_removing(
 
 /// A mapping of workspace `svc`'s image with no claim: recorded as a `hard_anomaly` claim when its name and image id
 /// can be (so the fence lasts), and refused either way.
-fn claimless(state: &State, svc: &str, now: &str, found: &Mapping) -> String {
+fn claimless(state: &State<'_>, svc: &str, now: &str, found: &Mapping) -> String {
     let why = format!(
         "{} maps its image with no claim of the helper",
         device(found.lifetime())
@@ -1613,7 +1626,7 @@ fn exclusive(host: &WsHost<'_>, image: &str) -> Result<String, String> {
 /// What stands before a new map: an existing claim of the workspace. Withdrawn (and the map goes on) only when it is
 /// from another boot or a pending claim of this boot, and the inventory proves nothing of it is mapped; every other
 /// claim refuses the map. A hard fence is looked at first.
-fn admit(host: &WsHost<'_>, state: &State, claim: &mut Claim, now: &str) -> Result<(), String> {
+fn admit(host: &WsHost<'_>, state: &State<'_>, claim: &mut Claim, now: &str) -> Result<(), String> {
     if let Some(refused) = hard_refusal(claim) {
         return Err(refused);
     }
@@ -1651,7 +1664,7 @@ fn admit(host: &WsHost<'_>, state: &State, claim: &mut Claim, now: &str) -> Resu
 /// claimed is a `hard_anomaly`. An inventory that cannot be read leaves the claim pending, for a sweep.
 fn bind(
     host: &WsHost<'_>,
-    state: &State,
+    state: &State<'_>,
     claim: &mut Claim,
     mapped: Result<(), String>,
 ) -> Result<String, String> {
@@ -1761,7 +1774,7 @@ fn bind(
     let mut bound = claim.clone();
     bound.device = Some(mine.device);
     bound.diskseq = Some(mine.diskseq);
-    publish(&state.claims, &bound)
+    publish(state, &bound)
         .map_err(|why| format!("{why}: the claim stays pending; a sweep settles it"))?;
     drop(pin);
     Ok(json!({
@@ -1811,7 +1824,7 @@ pub fn ws_map(
         removing: None,
         fence: None,
     };
-    publish(&state.claims, &claim)?;
+    publish(&state, &claim)?;
     let lock = state
         .lock
         .as_ref()
