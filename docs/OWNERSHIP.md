@@ -1898,11 +1898,16 @@ A create, a read and a delete are each refused before any call on the volume unl
 answer from the default project's store. They are refused as well unless its pool's own document names the Ceph RBD
 driver (`ceph`), so the volume is an RBD image; a pool of any other driver takes no kernel volume and gives none. The
 project and the pool are each read with a GET. Mapping the image with its exclusive lock is the host's, not this writer's.
-A create is one POST of the name, content type `block`, its size in bytes above zero and the entry's mark, and nothing
-else; the volume is read back and must class as the entry's own. A read returns the volume, its size and Incus's
-`used_by` only when it classes as the writer's entry's own and is a block volume: one with no mark, another entry's
+A create is one POST of the name, content type `block`, its size in bytes above zero, the entry's mark and
+`user.arcakernel.incarnation`, 16 random bytes as hex that no write changes, and nothing else; the volume is read back
+and must class as the entry's own and carry that incarnation. Incus gives a custom volume no uuid, so the incarnation
+tells a volume from one made again at its address with the same size and mark. A read returns the volume, its size
+and Incus's `used_by` only when it classes as the writer's entry's own, is a block volume and carries an incarnation: one with no mark, another entry's
 mark, a key under another system's namespace (with or without the kernel's mark), or another content type is refused,
-and a read sends no write. A delete reads the volume again and is refused, before any write, while that read names
+and a read sends no write. A delete reads the volume again and is refused, before any write, unless that read is the
+volume its handle read: the same incarnation, and either the same ETag or, for a handle read before any retiring mark,
+the same config with only this removal's retiring mark added. So a removal held back from an old handle never deletes
+a volume made again at the address, nor one changed since the handle's read. It is refused as well while the read names
 anything in `used_by`, so a volume an Incus instance or profile has as a disk stays. Otherwise it adds the retiring
 mark with the removal's digest (Rule 2), deletes through the journal writer's checked DELETE (Rule 6) and reads the
 volume once more, which must answer 404; any other answer is a write that landed unconfirmed. A volume that already
@@ -1919,7 +1924,8 @@ Source: `KernelVolumes`, `KernelVolume` and `BLOCK` in `crates/arca-incus/src/ke
 `a_volume_an_instance_mounts_names_it_in_used_by_and_is_not_deleted`,
 `a_pool_that_is_not_ceph_rbd_neither_takes_nor_gives_a_kernel_volume`,
 `a_project_that_does_not_keep_its_own_volumes_gets_no_call_on_its_volumes`,
-`a_removal_replayed_after_its_volume_is_gone_is_done_and_sends_nothing` and
+`a_removal_replayed_after_its_volume_is_gone_is_done_and_sends_nothing`,
+`an_old_removal_never_deletes_a_volume_made_again_or_changed_since_its_read` and
 `the_ownership_document_names_the_kernel_volume_writer_and_every_test_of_it` in
 `crates/arca-incus/tests/kernel_volume.rs`.
 

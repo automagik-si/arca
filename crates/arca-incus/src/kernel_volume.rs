@@ -2,16 +2,20 @@
 //! entry mark (`user.arcakernel.entry`), so the ownership classifier names it `Kernel { entry }`.
 //!
 //! The writer sits on the journal writer ([`UnixIncusWriter`]) and adds nothing to what that writer may reach: the project
-//! family, the classifier and the free-name check gate every create, the volume's project must keep its own volumes
-//! (`features.storage.volumes`) and its pool must report the Ceph RBD driver before a create, a read or a delete, a read returns a volume only when it classes as the
-//! writer's entry's own and is of content type `block`, and a delete is refused while Incus names anything in the volume's
-//! `used_by`, and is otherwise that writer's retiring mark followed by its checked DELETE. What it sends: a POST
-//! of the volume (its size and the mark, nothing else), a PATCH that adds the retiring mark and a DELETE. Every read is a
-//! GET. The volume's `used_by` is read with it.
+//! family, the classifier and the free-name check gate every create. Before a create, a read or a delete, the volume's
+//! project must keep its own volumes (`features.storage.volumes`) and its pool must report the Ceph RBD driver. A read
+//! returns a volume only when it classes as the writer's entry's own, is of content type `block` and carries its
+//! incarnation. A delete removes only the incarnation its handle read, is refused while Incus names anything in the
+//! volume's `used_by`, and is otherwise that writer's retiring mark followed by its checked DELETE. What it sends: a POST
+//! of the volume (its size, the mark and its incarnation, nothing else), a PATCH that adds the retiring mark and a
+//! DELETE. Every read is a GET. The volume's `used_by` is read with it.
+
+use std::fs::File;
+use std::io::Read;
 
 use arca_kernel::canon::Digest;
 use arca_kernel::desired::EntryId;
-use arca_kernel::ownership::{IncusKind, KERNEL_ENTRY_KEY, ObjectRef};
+use arca_kernel::ownership::{IncusKind, KERNEL_ENTRY_KEY, KERNEL_RETIRING_KEY, ObjectRef};
 use serde_json::{Value, json};
 
 use crate::read::{IncusError, IncusRead, Target, Unconfirmed, UnixIncus};
@@ -25,12 +29,16 @@ pub const CEPH: &str = "ceph";
 /// The project feature that gives a project its own custom volumes. Without it, Incus answers a project's volume calls
 /// from the default project's store.
 const OWN_VOLUMES: &str = "features.storage.volumes";
+/// The key that names one volume's incarnation: random text set at its create and never changed, so a volume made again
+/// at the same address, even with the same size and mark, is another volume. Incus gives a custom volume no uuid.
+pub const INCARNATION_KEY: &str = "user.arcakernel.incarnation";
 
 /// A block volume read as the writer's entry's own, with what Incus said uses it at that read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelVolume {
     owned: Owned,
     size: Option<String>,
+    incarnation: String,
     used_by: Vec<String>,
 }
 
@@ -67,8 +75,9 @@ impl KernelVolumes {
         Self { writer }
     }
 
-    /// Makes the block volume `name` of `size` bytes in `pool` of `project`, carrying this entry's mark and nothing
-    /// else, and reads it back. The name must be free and the size above zero.
+    /// Makes the block volume `name` of `size` bytes in `pool` of `project`, carrying this entry's mark and a new
+    /// incarnation and nothing else, and reads it back with that incarnation. The name must be free and the size above
+    /// zero.
     pub fn create(
         &self,
         project: &str,
@@ -81,13 +90,25 @@ impl KernelVolumes {
         }
         let target = volume(project, pool, name);
         self.boundary(&target)?;
+        let incarnation = new_incarnation()?;
         let body = json!({
             "content_type": BLOCK,
-            "config": { "size": size.to_string(), KERNEL_ENTRY_KEY: self.writer.entry().0 },
+            "config": {
+                "size": size.to_string(),
+                KERNEL_ENTRY_KEY: self.writer.entry().0,
+                INCARNATION_KEY: incarnation,
+            },
         });
         self.writer.create(&target, &body)?;
         // The create landed, so whatever the read finds is said as a write that landed, never as one refused.
-        self.read_target(&target).map_err(|error| {
+        let read = self.read_target(&target).and_then(|made| {
+            if made.incarnation == incarnation {
+                Ok(made)
+            } else {
+                Err(IncusError::Refused("another incarnation".to_string()))
+            }
+        });
+        read.map_err(|error| {
             IncusError::AppliedUnconfirmed(Box::new(Unconfirmed {
                 target: target.clone(),
                 uuid: None,
@@ -104,7 +125,9 @@ impl KernelVolumes {
         self.read_target(&target)
     }
 
-    /// Deletes a volume this entry owns. It is read again first, and one that Incus names as used by anything is refused
+    /// Deletes a volume this entry owns. It is read again first, and it must be what the handle read: the same ETag, or
+    /// the same config with only this removal's retiring mark added. A volume made again at the address carries another
+    /// incarnation, so it is never what an older handle read. One that Incus names as used by anything is refused
     /// before any write. It is then marked as retiring with `removal` (the digest the caller keeps for this removal, so a
     /// removal that stopped half way finishes with the same digest and no other) and deleted through the journal writer's
     /// checked DELETE, then read once more: only a 404 is done, and any other answer is a write that landed unconfirmed.
@@ -116,6 +139,11 @@ impl KernelVolumes {
             Err(IncusError::Status { code: 404, .. }) => return Ok(()),
             other => other?,
         };
+        if !read_by(volume, &fresh, removal) {
+            return Err(IncusError::Refused(
+                "the volume is not the one the handle read".to_string(),
+            ));
+        }
         if !fresh.used_by.is_empty() {
             return Err(IncusError::Refused(
                 "the volume is in use by an Incus instance or profile".to_string(),
@@ -193,12 +221,43 @@ impl KernelVolumes {
                 return Err(IncusError::Decode("used_by is not a list".to_string()));
             }
         };
+        let incarnation = owned
+            .config()
+            .get(INCARNATION_KEY)
+            .filter(|incarnation| !incarnation.is_empty())
+            .cloned()
+            .ok_or_else(|| IncusError::Refused("the volume carries no incarnation".to_string()))?;
         Ok(KernelVolume {
             size: owned.config().get("size").cloned(),
+            incarnation,
             owned,
             used_by,
         })
     }
+}
+
+/// Whether `fresh` is the volume `handle` read: the same incarnation, and either the same ETag or, for a handle read
+/// before any retiring mark, the same config with only this removal's mark added since.
+fn read_by(handle: &KernelVolume, fresh: &KernelVolume, removal: &Digest) -> bool {
+    if fresh.incarnation != handle.incarnation {
+        return false;
+    }
+    if fresh.owned.etag() == handle.owned.etag() {
+        return true;
+    }
+    let mut before = fresh.owned.config().clone();
+    handle.owned.tombstone().is_none()
+        && before.remove(KERNEL_RETIRING_KEY) == Some(removal.to_hex())
+        && &before == handle.owned.config()
+}
+
+/// A new incarnation: 16 random bytes from the kernel's random source, as hex.
+fn new_incarnation() -> Result<String, IncusError> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .map_err(|error| IncusError::Io(format!("no random incarnation: {error}")))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn volume(project: &str, pool: &str, name: &str) -> Target {
