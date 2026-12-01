@@ -1,14 +1,28 @@
 //! A workspace's data volume on this host: the helper's claim on its mapped RBD image (`ws-map`, `ws-unmap`,
 //! `ws-sweep`).
+//!
+//! A workspace volume is the Incus custom block volume `ws-<svc>` of its tenant's project, the RBD image
+//! `custom_arcak-t-<tenant>_ws-<svc>.block` in pool `incus` ([`image_ok`]). `ws-map` maps it with krbd `--exclusive`,
+//! after enabling the image's `exclusive-lock` when it lacks it, so no other Ceph client writes it while it is mapped;
+//! it checks in the kernel's mapping list that the device is that image, then publishes the workspace's claim
+//! `<svc>.json` ([`Claim`]): written, fsynced, renamed into place, its folder fsynced. The claim is what every later
+//! step of that workspace reads its device from. A claim that cannot be read refuses every map and unmap of its
+//! workspace, touching nothing. Every step holds one host lock ([`WS_LOCK`]), so two maps of one workspace have one
+//! winner.
 
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 /// The helper's workspace state, root's alone (0700).
 pub const WS_STATE: &str = "/var/lib/arca-ws";
-/// In [`WS_STATE`]: the claims, one `<svc>.json` per mapped (or being mapped) workspace volume.
+/// In [`WS_STATE`]: the claims, one `<svc>.json` per mapped (or being mapped) workspace volume, root's alone (0700).
 pub const CLAIMS: &str = "run";
 /// In [`WS_STATE`]: the lock every map, unmap and sweep holds throughout.
 pub const WS_LOCK: &str = "ws.lock";
@@ -19,17 +33,44 @@ pub const RBD: &str = "rbd";
 /// The Ceph pool a workspace volume is in, and the Ceph client the helper maps as.
 pub const WS_POOL: &str = "incus";
 pub const CEPH_ID: &str = "incus";
-/// The longest one `rbd` call may take.
+/// The longest one `rbd` call may take: a map waits while Ceph breaks a dead client's lock.
 pub const RBD_WAIT: Duration = Duration::from_secs(120);
+/// The largest claim file read.
+const CLAIM_MAX: u64 = 4096;
+
+fn hex(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 
 /// A workspace's id as the helper takes it: 32 lowercase hex digits.
 pub fn svc_ok(svc: &str) -> Result<String, String> {
-    Err(format!("{svc:?}: not built yet"))
+    if svc.len() == 32 && hex(svc) {
+        Ok(svc.to_string())
+    } else {
+        Err(format!("{svc:?} is not a workspace id"))
+    }
 }
 
-/// The image of workspace `svc`'s volume: `custom_arcak-t-<tenant>_ws-<svc>.block`, nothing else.
+/// The image of workspace `svc`'s volume: `custom_arcak-t-<tenant>_ws-<svc>.block`, the tenant id 8 characters of
+/// lowercase base32; nothing else, so no other image of the pool can be named.
 pub fn image_ok(svc: &str, image: &str) -> Result<String, String> {
-    Err(format!("{svc} {image}: not built yet"))
+    let tenant = image
+        .strip_prefix("custom_arcak-t-")
+        .and_then(|rest| rest.strip_suffix(&format!("_ws-{svc}.block")));
+    let tenant_ok = tenant.is_some_and(|id| {
+        id.len() == 8
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
+    });
+    if tenant_ok && svc_ok(svc).is_ok() {
+        Ok(image.to_string())
+    } else {
+        Err(format!("{image:?} is not workspace {svc}'s volume image"))
+    }
 }
 
 /// What `rbd info` says of an image.
@@ -66,23 +107,116 @@ impl RbdTool {
             proc: PathBuf::from("/proc"),
         }
     }
+
+    /// Runs `rbd --id incus <args>` for at most [`RBD_WAIT`]; what it printed.
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let mut child = std::process::Command::new(&self.program)
+            .args(["--id", CEPH_ID])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("{}: {error}", self.program.display()))?;
+        let until = Instant::now() + RBD_WAIT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "rbd {}: no answer in {} s",
+                        args.join(" "),
+                        RBD_WAIT.as_secs()
+                    ));
+                }
+                Err(error) => return Err(format!("rbd {}: {error}", args.join(" "))),
+            }
+        };
+        let (mut out, mut err) = (String::new(), String::new());
+        if let Some(mut pipe) = child.stdout.take() {
+            let _ = pipe.read_to_string(&mut out);
+        }
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = pipe.read_to_string(&mut err);
+        }
+        if status.success() {
+            Ok(out)
+        } else {
+            Err(format!("rbd {} ({status}): {}", args.join(" "), err.trim()))
+        }
+    }
 }
 
 impl Volumes for RbdTool {
-    fn info(&self, _image: &str) -> Result<ImageInfo, String> {
-        Err("not built yet".to_string())
+    fn info(&self, image: &str) -> Result<ImageInfo, String> {
+        let text = self.run(&["info", "--format", "json", &format!("{WS_POOL}/{image}")])?;
+        serde_json::from_str(&text).map_err(|error| format!("rbd info {image}: {error}"))
     }
-    fn enable_exclusive_lock(&self, _image: &str) -> Result<(), String> {
-        Err("not built yet".to_string())
+
+    fn enable_exclusive_lock(&self, image: &str) -> Result<(), String> {
+        self.run(&[
+            "feature",
+            "enable",
+            &format!("{WS_POOL}/{image}"),
+            "exclusive-lock",
+        ])
+        .map(|_| ())
     }
-    fn map(&self, _image: &str) -> Result<String, String> {
-        Err("not built yet".to_string())
+
+    fn map(&self, image: &str) -> Result<String, String> {
+        self.run(&[
+            "device",
+            "map",
+            "--exclusive",
+            &format!("{WS_POOL}/{image}"),
+        ])
+        .map(|out| out.trim().to_string())
     }
-    fn unmap(&self, _target: &str) -> Result<(), String> {
-        Err("not built yet".to_string())
+
+    fn unmap(&self, target: &str) -> Result<(), String> {
+        self.run(&["device", "unmap", target]).map(|_| ())
     }
-    fn holders(&self, _id: &str) -> Result<Vec<u32>, String> {
-        Err("not built yet".to_string())
+
+    /// Every process with an open file that is the mapping's block device, by its number, whatever its path.
+    fn holders(&self, id: &str) -> Result<Vec<u32>, String> {
+        let number = |file: &str| -> Result<u32, String> {
+            let path = self.devices.join(id).join(file);
+            fs::read_to_string(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?
+                .trim()
+                .parse()
+                .map_err(|_| format!("{}: not a number", path.display()))
+        };
+        let device = rustix::fs::makedev(number("major")?, number("minor")?);
+        let mut held = Vec::new();
+        let processes = fs::read_dir(&self.proc)
+            .map_err(|error| format!("{}: {error}", self.proc.display()))?;
+        for process in processes.flatten() {
+            let Some(pid) = process
+                .file_name()
+                .to_str()
+                .and_then(|pid| pid.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            // A process that ended meanwhile holds nothing; any other failure to look is no answer.
+            let files = match fs::read_dir(process.path().join("fd")) {
+                Ok(files) => files,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("{}: {error}", process.path().display())),
+            };
+            let holds = files.flatten().any(|file| {
+                fs::metadata(file.path())
+                    .is_ok_and(|meta| meta.file_type().is_block_device() && meta.rdev() == device)
+            });
+            if holds {
+                held.push(pid);
+            }
+        }
+        Ok(held)
     }
 }
 
@@ -93,7 +227,37 @@ pub struct WsHost<'a> {
     pub volumes: &'a dyn Volumes,
 }
 
-/// A workspace's claim on its volume's mapping.
+impl WsHost<'_> {
+    /// The claims' folder, made root's alone when missing, and the host lock, held until the answer is dropped.
+    fn ready(&self) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
+        use rustix::fs::{FlockOperation, Mode, OFlags};
+        let claims = self.state.join(CLAIMS);
+        crate::folder(&self.state, 0o700)?;
+        crate::folder(&claims, 0o700)?;
+        let me = rustix::process::geteuid().as_raw();
+        for folder in [&self.state, &claims] {
+            let meta = fs::symlink_metadata(folder)
+                .map_err(|error| format!("{}: {error}", folder.display()))?;
+            if !meta.is_dir() || meta.uid() != me {
+                return Err(format!(
+                    "{} must be a folder of the helper's own",
+                    folder.display()
+                ));
+            }
+        }
+        let path = self.state.join(WS_LOCK);
+        let lock = rustix::fs::open(
+            &path,
+            OFlags::RDONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .and_then(|lock| rustix::fs::flock(&lock, FlockOperation::LockExclusive).map(|()| lock))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok((claims, lock))
+    }
+}
+
+/// A workspace's claim on its volume's mapping, `<svc>.json` in [`CLAIMS`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Claim {
@@ -102,6 +266,7 @@ pub struct Claim {
     pub pool: String,
     pub image: String,
     pub image_id: String,
+    /// The mapping's device, `/dev/rbd<N>`.
     pub device: Option<String>,
 }
 
@@ -110,26 +275,325 @@ pub struct Claim {
 pub enum ClaimRead {
     Absent,
     Claim(Claim),
+    /// There, but not a claim this helper wrote for that workspace: why.
     Unreadable(String),
 }
 
-pub fn read_claim(_claims: &Path, _svc: &str) -> ClaimRead {
-    ClaimRead::Absent
+/// The number of a device path `/dev/rbd<N>`.
+fn device_number(device: &str) -> Option<&str> {
+    device
+        .strip_prefix("/dev/rbd")
+        .filter(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// Workspace `svc`'s claim in the folder `claims`. A file that is not a plain file of the helper's, closed to everyone
+/// else, or does not hold a claim of that workspace's own image, is unreadable, never absent.
+pub fn read_claim(claims: &Path, svc: &str) -> ClaimRead {
+    use rustix::fs::{Mode, OFlags};
+    let path = claims.join(format!("{svc}.json"));
+    let unreadable = |why: &dyn std::fmt::Display| {
+        ClaimRead::Unreadable(format!(
+            "the claim {} cannot be read ({why}): every map and unmap of workspace {svc} is refused until it is repaired",
+            path.display()
+        ))
+    };
+    let file = match rustix::fs::open(
+        &path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(file) => fs::File::from(file),
+        Err(rustix::io::Errno::NOENT) => return ClaimRead::Absent,
+        Err(error) => return unreadable(&error),
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => return unreadable(&error),
+    };
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+        || meta.len() > CLAIM_MAX
+    {
+        return unreadable(&"not a plain file of the helper's own, closed to others");
+    }
+    let mut text = String::new();
+    if let Err(error) = (&file).take(CLAIM_MAX).read_to_string(&mut text) {
+        return unreadable(&error);
+    }
+    let claim: Claim = match serde_json::from_str(&text) {
+        Ok(claim) => claim,
+        Err(error) => return unreadable(&error),
+    };
+    if claim.svc != svc
+        || claim.pool != WS_POOL
+        || image_ok(svc, &claim.image).is_err()
+        || !hex(&claim.image_id)
+        || claim
+            .device
+            .as_deref()
+            .is_some_and(|device| device_number(device).is_none())
+    {
+        return unreadable(&"it is not a claim of this workspace's own volume");
+    }
+    ClaimRead::Claim(claim)
+}
+
+/// Writes `claim` durably: a new file, fsynced, renamed over the old one, the folder fsynced.
+fn publish(claims: &Path, claim: &Claim) -> Result<(), String> {
+    let path = claims.join(format!("{}.json", claim.svc));
+    let part = claims.join(format!(".{}.part", claim.svc));
+    let failed = |error: &dyn std::fmt::Display| format!("the claim {}: {error}", path.display());
+    let _ = fs::remove_file(&part);
+    let text = serde_json::to_string(claim).map_err(|error| failed(&error))?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&part)
+        .map_err(|error| failed(&error))?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&part, &path))
+        .and_then(|()| fs::File::open(claims)?.sync_all())
+        .map_err(|error| {
+            let _ = fs::remove_file(&part);
+            failed(&error)
+        })
+}
+
+/// Removes workspace `svc`'s claim durably.
+fn withdraw(claims: &Path, svc: &str) -> Result<(), String> {
+    let path = claims.join(format!("{svc}.json"));
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("the claim {}: {error}", path.display()));
+        }
+        _ => {}
+    }
+    fs::File::open(claims)
+        .and_then(|folder| folder.sync_all())
+        .map_err(|error| format!("{}: {error}", claims.display()))
+}
+
+/// One krbd mapping as the kernel lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapping {
+    /// Its number: the device is `/dev/rbd<id>`.
+    pub id: String,
+    pub pool: String,
+    pub namespace: String,
+    pub image: String,
+    pub image_id: String,
+    pub snap: String,
+}
+
+/// The mapping `id` in the list `devices`; `None` when it is not there (any more).
+fn mapping(devices: &Path, id: &str) -> Result<Option<Mapping>, String> {
+    let folder = devices.join(id);
+    let read = |file: &str, required: bool| -> Result<Option<String>, String> {
+        match fs::read_to_string(folder.join(file)) {
+            Ok(text) => Ok(Some(text.trim_end_matches('\n').to_string())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => Ok(None),
+            Err(error) => Err(format!("{}: {error}", folder.join(file).display())),
+        }
+    };
+    if fs::symlink_metadata(&folder)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    let field = |file: &str| read(file, true).map(Option::unwrap_or_default);
+    Ok(Some(Mapping {
+        id: id.to_string(),
+        pool: field("pool")?,
+        // A kernel without namespaces has the default one only.
+        namespace: read("pool_ns", false)?.unwrap_or_default(),
+        image: field("name")?,
+        image_id: field("image_id")?,
+        snap: field("current_snap")?,
+    }))
+}
+
+/// Every krbd mapping of the host. The list missing from a sysfs that is there means krbd is not loaded: none.
+pub fn mappings(devices: &Path) -> Result<Vec<Mapping>, String> {
+    let entries = match fs::read_dir(devices) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let bus = devices.parent().and_then(Path::parent);
+            return match bus.map(fs::symlink_metadata) {
+                Some(Ok(meta)) if meta.is_dir() => Ok(Vec::new()),
+                _ => Err(format!(
+                    "{}: {error}, and no sysfs bus above it",
+                    devices.display()
+                )),
+            };
+        }
+        Err(error) => return Err(format!("{}: {error}", devices.display())),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("{}: {error}", devices.display()))?;
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(format!(
+                "{}: {id:?} is not a mapping's number",
+                devices.display()
+            ));
+        }
+        found.extend(mapping(devices, &id)?);
+    }
+    Ok(found)
+}
+
+impl Mapping {
+    /// Whether this is the claim's image as mapped by a workspace: its pool, the default namespace, its name and id,
+    /// the image itself (no snapshot).
+    fn is(&self, claim: &Claim) -> bool {
+        self.pool == WS_POOL
+            && self.namespace.is_empty()
+            && self.image == claim.image
+            && self.image_id == claim.image_id
+            && self.snap == "-"
+    }
+}
+
+/// Maps workspace `svc`'s volume `image` for its `generation`, and publishes its claim; answers the device.
 pub fn ws_map(
-    _host: &WsHost<'_>,
-    _svc: &str,
-    _generation: u64,
-    _image: &str,
+    host: &WsHost<'_>,
+    svc: &str,
+    generation: u64,
+    image: &str,
 ) -> Result<String, String> {
-    Err("not built yet".to_string())
+    let svc = svc_ok(svc)?;
+    let image = image_ok(&svc, image)?;
+    let (claims, _lock) = host.ready()?;
+    match read_claim(&claims, &svc) {
+        ClaimRead::Unreadable(why) => return Err(why),
+        ClaimRead::Absent => {}
+        ClaimRead::Claim(claim) => {
+            let number = claim
+                .device
+                .as_deref()
+                .and_then(device_number)
+                .unwrap_or_default();
+            if mapping(&host.devices, number)?.is_some_and(|mapped| mapped.is(&claim)) {
+                return Err(format!(
+                    "workspace {svc} has a live claim: {} maps {} for generation {}",
+                    claim.device.unwrap_or_default(),
+                    claim.image,
+                    claim.generation
+                ));
+            }
+            withdraw(&claims, &svc)?;
+        }
+    }
+    if let Some(mapped) = mappings(&host.devices)?
+        .iter()
+        .find(|mapped| mapped.image == image)
+    {
+        return Err(format!(
+            "{image} is mapped already at /dev/rbd{} with no claim of workspace {svc}",
+            mapped.id
+        ));
+    }
+    let mut info = host.volumes.info(&image)?;
+    if !info
+        .features
+        .iter()
+        .any(|feature| feature == "exclusive-lock")
+    {
+        host.volumes.enable_exclusive_lock(&image)?;
+        let again = host.volumes.info(&image)?;
+        if again.id != info.id
+            || !again
+                .features
+                .iter()
+                .any(|feature| feature == "exclusive-lock")
+        {
+            return Err(format!(
+                "{image}: its exclusive lock is not enabled after enabling it"
+            ));
+        }
+        info = again;
+    }
+    if !hex(&info.id) {
+        return Err(format!("{image}: rbd names the image id {:?}", info.id));
+    }
+    let mut claim = Claim {
+        svc: svc.clone(),
+        generation,
+        pool: WS_POOL.to_string(),
+        image: image.clone(),
+        image_id: info.id,
+        device: None,
+    };
+    let device = host.volumes.map(&image)?;
+    let number = device_number(&device).unwrap_or_default();
+    if !mapping(&host.devices, number)?.is_some_and(|mapped| mapped.is(&claim)) {
+        let unmapped = host
+            .volumes
+            .unmap(&device)
+            .err()
+            .map(|error| format!("; {error}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "rbd mapped {image} at {device:?}, which the kernel does not list as it{unmapped}"
+        ));
+    }
+    claim.device = Some(device.clone());
+    publish(&claims, &claim)?;
+    Ok(
+        json!({ "device": device, "imageId": claim.image_id, "generation": generation })
+            .to_string(),
+    )
 }
 
-pub fn ws_unmap(_host: &WsHost<'_>, _svc: &str) -> Result<String, String> {
-    Err("not built yet".to_string())
+/// Unmaps workspace `svc`'s volume once nothing holds it, and removes its claim.
+pub fn ws_unmap(host: &WsHost<'_>, svc: &str) -> Result<String, String> {
+    let svc = svc_ok(svc)?;
+    let (claims, _lock) = host.ready()?;
+    let claim = match read_claim(&claims, &svc) {
+        ClaimRead::Unreadable(why) => return Err(why),
+        ClaimRead::Absent => return Ok(json!({ "unmapped": null }).to_string()),
+        ClaimRead::Claim(claim) => claim,
+    };
+    let device = claim.device.clone().unwrap_or_default();
+    let number = device_number(&device).unwrap_or_default();
+    let held = host.volumes.holders(number)?;
+    if !held.is_empty() {
+        return Err(format!(
+            "{device} is held by pids {held:?}: workspace {svc} stays mapped"
+        ));
+    }
+    host.volumes.unmap(&device)?;
+    withdraw(&claims, &svc)?;
+    Ok(json!({ "unmapped": device }).to_string())
 }
 
-pub fn ws_sweep(_host: &WsHost<'_>) -> Result<String, String> {
-    Err("not built yet".to_string())
+/// Unmaps every mapping of pool `incus` that no claim names and nothing holds.
+pub fn ws_sweep(host: &WsHost<'_>) -> Result<String, String> {
+    let (claims, _lock) = host.ready()?;
+    let mut named = Vec::new();
+    for entry in fs::read_dir(&claims).map_err(|error| format!("{}: {error}", claims.display()))? {
+        let entry = entry.map_err(|error| format!("{}: {error}", claims.display()))?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if let Some(svc) = file.strip_suffix(".json")
+            && let ClaimRead::Claim(claim) = read_claim(&claims, svc)
+        {
+            named.push(claim.image);
+        }
+    }
+    let mut swept = Vec::new();
+    for mapped in mappings(&host.devices)? {
+        if mapped.pool != WS_POOL || named.contains(&mapped.image) {
+            continue;
+        }
+        if host.volumes.holders(&mapped.id)?.is_empty() {
+            host.volumes.unmap(&format!("/dev/rbd{}", mapped.id))?;
+            swept.push(mapped.image);
+        }
+    }
+    Ok(json!({ "swept": swept }).to_string())
 }

@@ -52,6 +52,8 @@ struct World {
     jails: BTreeMap<String, Arc<FakeVm>>,
     gate: Option<(String, mpsc::Sender<Command>, mpsc::Receiver<()>)>,
     panic_end: Option<mpsc::Sender<()>>,
+    ws_claims: BTreeMap<String, String>,
+    ws_maps: u32,
 }
 
 /// A panic's payload that says when it is dropped: once the thread that caught it is done with it.
@@ -645,6 +647,24 @@ impl FakeHelper {
                 Ok(String::new())
             }
             Command::List { .. } => Ok(json!(self.jails()).to_string()),
+            // A workspace volume: one claim per workspace, as the real helper's, and nothing to sweep.
+            Command::WsMap {
+                svc, generation, ..
+            } => {
+                let mut world = lock(&self.world);
+                if world.ws_claims.contains_key(svc) {
+                    return Err(refused(format!("workspace {svc} has a live claim")));
+                }
+                let device = format!("/dev/rbd{}", world.ws_maps);
+                world.ws_maps += 1;
+                world.ws_claims.insert(svc.clone(), device.clone());
+                Ok(json!({ "device": device, "generation": generation }).to_string())
+            }
+            Command::WsUnmap { svc } => {
+                let unmapped = lock(&self.world).ws_claims.remove(svc);
+                Ok(json!({ "unmapped": unmapped }).to_string())
+            }
+            Command::WsSweep => Ok(json!({ "swept": [], "fenced": [] }).to_string()),
         }
     }
 }
