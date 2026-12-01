@@ -4697,3 +4697,109 @@ mod redaction_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tenant_policy_tests {
+    use super::*;
+
+    /// The node's own addresses as Incus reports them: an uplink, a tailnet address, the service bridge and an IPv6 one.
+    fn hosts() -> Value {
+        json!([
+            "198.51.100.7/24",
+            "203.0.113.9/32",
+            "192.0.2.1/24",
+            "2001:db8::1/64"
+        ])
+    }
+
+    /// Four services of two tenants on one service subnet: a workspace and its Incus peer, each granting a sibling one
+    /// port, the sibling granting both its database port, and a service of another tenant with no link.
+    fn shapes() -> Vec<(&'static str, ServiceConfig)> {
+        let service = |name: &str,
+                       tenant: &str,
+                       block: &str,
+                       ip: &str,
+                       port: u16,
+                       from: &[(&str, u16)]| {
+            let incoming = from
+                .iter()
+                .map(|(address, port)| json!({"consumer":"c", "address":address, "port":port, "uuid":"u", "providerUuid":"p"}))
+                .collect::<Vec<_>>();
+            serde_json::from_value::<ServiceConfig>(json!({
+                "name":name, "template":"app", "instance":format!("{name}-{tenant}"), "ipv4":ip, "ports":[port],
+                "incoming":incoming, "created":0, "source":{}, "pool":"default",
+                "project":format!("arcak-t-{tenant}"), "bridge":BRIDGE, "gateway":"192.0.2.1",
+                "tenant":{"id":tenant, "block":block, "front":"192.0.2.10"}
+            }))
+            .unwrap()
+        };
+        vec![
+            (
+                "workspace",
+                service(
+                    "ws",
+                    "aaaaaaaa",
+                    "192.0.2.240/28",
+                    "192.0.2.241",
+                    3082,
+                    &[("192.0.2.243", 8080)],
+                ),
+            ),
+            (
+                "peer",
+                service(
+                    "peer",
+                    "aaaaaaaa",
+                    "192.0.2.240/28",
+                    "192.0.2.242",
+                    3082,
+                    &[("192.0.2.243", 8080)],
+                ),
+            ),
+            (
+                "sibling",
+                service(
+                    "db",
+                    "aaaaaaaa",
+                    "192.0.2.240/28",
+                    "192.0.2.243",
+                    5432,
+                    &[("192.0.2.241", 5432), ("192.0.2.242", 5432)],
+                ),
+            ),
+            (
+                "other",
+                service(
+                    "app",
+                    "bbbbbbbb",
+                    "192.0.2.224/28",
+                    "192.0.2.225",
+                    3082,
+                    &[],
+                ),
+            ),
+        ]
+    }
+
+    /// Today's ACL of each shape, as the kernel gave it to Incus before the structured policy: one rule a line.
+    fn golden() -> Value {
+        serde_json::from_str(include_str!("../tests/golden/tenant-acl.json")).unwrap()
+    }
+
+    #[test]
+    fn four_tenant_service_shapes_keep_their_acl_byte_for_byte() {
+        let golden = golden();
+        for (name, cfg) in shapes() {
+            for (direction, rules) in [
+                ("ingress", ingress(&cfg)),
+                ("egress", egress(&cfg, &hosts())),
+            ] {
+                assert_eq!(
+                    serde_json::to_string(&rules).unwrap(),
+                    serde_json::to_string(&golden[name][direction]).unwrap(),
+                    "{name} {direction}"
+                );
+            }
+        }
+    }
+}
