@@ -3925,6 +3925,29 @@ mod tests {
         assert_eq!(reopened.waiting(), [proposal]);
     }
 
+    /// Only the owner's page passkey decides a host setup: the signed-in session may not approve it, so it is not held open
+    /// for that session either, and it lapses at its own fifteen minutes.
+    #[test]
+    fn a_host_setup_is_not_held_open_for_the_signed_in_session() {
+        let kind = ActionKind::from_name("host_setup").expect("host_setup");
+        let dir = Temp::new("host-setup-hold");
+        let mut store = ActionProposalStore::open(&dir.0, 1_000, None);
+        let args = json!({ "manifest": "c".repeat(64), "executor": "operator-1" });
+        let proposal = store.propose(kind, args, 1_000, None).expect("proposed");
+        // Past half of its time: a plan the session may approve would move on.
+        let late = 1_000 + PLAN_TTL_MS * 3 / 4;
+        let moved = store.hold(late);
+        assert_eq!(
+            (
+                proposal.for_session(),
+                proposal.held(1_000),
+                moved,
+                store.waiting()[0].expires_at
+            ),
+            (false, false, 0, proposal.expires_at)
+        );
+    }
+
     /// Storage is added from a folder as well as from a disk: the undo line claims no erased disk for a folder.
     #[test]
     fn storage_add_undo_claims_no_erase_for_a_folder() {
