@@ -1416,6 +1416,11 @@ fn remove(
         ));
     }
     let mut watch = host.volumes.watch()?;
+    // A retry after `in_use`: the mark takes the fence's place, so whatever step a crash stops at leaves a claim the
+    // reader takes (bound and marked; in use again; or settled).
+    if claim.kind() == Some(FenceKind::InUse) {
+        claim.fence = None;
+    }
     claim.removing = Some(life);
     publish(state, claim)?;
     let pin = match host.volumes.pin(life.device) {
