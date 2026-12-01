@@ -495,6 +495,24 @@ impl Lab {
         );
     }
 
+    /// After the kernel removed: an unrelated mapping at the freed number whose option string cannot be read, so the
+    /// next inventory fails until [`Lab::heal`].
+    fn unreadable_after_remove(&self) {
+        self.rbd.world().after_remove = Some(Box::new(|rbd: &FakeRbd| {
+            let (id, _) = rbd.add(UNRELATED, None, false);
+            fs::remove_file(rbd.devices.join(format!("{id}/config_info"))).expect("config");
+        }));
+    }
+
+    fn heal(&self) {
+        for entry in fs::read_dir(&self.rbd.devices).expect("devices") {
+            let config = entry.expect("entry").path().join("config_info");
+            if !config.exists() {
+                fs::write(&config, "192.0.2.1:6789 name=incus incus x -\n").expect("config");
+            }
+        }
+    }
+
     fn sweep(&self) -> Value {
         serde_json::from_str(&ws_sweep(&self.host()).expect("sweep")).expect("json")
     }
@@ -1930,4 +1948,96 @@ fn a_mapping_of_the_image_without_the_claims_token_is_recorded_once_seen_and_out
         lab.all_refuse(svc_id(), case);
         assert_eq!(lab.rbd.removed(), [], "{case}");
     }
+}
+
+#[test]
+fn an_unmap_retried_after_in_use_leaves_a_readable_claim_wherever_it_stops() {
+    let in_use = |lab: &Lab| {
+        lab.map(svc_id()).expect("map");
+        lab.rbd.world().refuse = Some(Refusal::Busy);
+        assert!(lab.unmap(svc_id()).is_err());
+        assert_eq!(lab.fence(svc_id())["kind"], "in_use");
+    };
+    type Stop = fn(&Lab);
+    let stops: [(&str, Stop, bool); 4] = [
+        (
+            "dies holding the device, after the mark",
+            |lab| {
+                lab.rbd.world().during_pin = Some(Box::new(|_: &FakeRbd| {
+                    panic!("the helper died holding the device");
+                }));
+            },
+            false,
+        ),
+        (
+            "dies before the kernel removes",
+            |lab| lab.rbd.world().die_in_remove = Some(false),
+            false,
+        ),
+        (
+            "dies after the kernel removed",
+            |lab| lab.rbd.world().die_in_remove = Some(true),
+            true,
+        ),
+        (
+            "cannot read the mappings after the kernel removed",
+            Lab::unreadable_after_remove,
+            true,
+        ),
+    ];
+    for (case, stop, removed) in stops {
+        let lab = Lab::new();
+        in_use(&lab);
+        stop(&lab);
+        let retried = catch_unwind(AssertUnwindSafe(|| lab.unmap(svc_id())));
+        assert!(!matches!(retried, Ok(Ok(_))), "{case}");
+        lab.heal();
+        assert_ne!(
+            lab.state(svc_id())["state"],
+            "unreadable",
+            "{case}: the claim the retry left is readable"
+        );
+        let claim = lab.claim(svc_id()).expect(case);
+        assert_eq!(
+            (&claim["removing"], &claim["fence"]),
+            (&json!({ "device": 0, "diskseq": 1 }), &Value::Null),
+            "{case}"
+        );
+        let swept = lab.sweep();
+        assert_eq!(lab.rbd.removed(), [(0, 1)], "{case}");
+        if removed {
+            let fenced = &swept["fenced"][0];
+            assert_eq!(
+                fenced["fence"]["reason"], "removal_unconfirmed",
+                "{case}: {swept}"
+            );
+            assert!(
+                fenced["why"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("may not have been its own")),
+                "{case}: {swept}"
+            );
+        } else {
+            assert_eq!(
+                swept,
+                json!({ "swept": [{ "svc": svc_id(), "unmapped": "/dev/rbd0" }], "fenced": [] }),
+                "{case}"
+            );
+            assert_eq!(lab.claim(svc_id()), None, "{case}");
+        }
+    }
+    // Refused again: in use again, with a fresh fence token, and the next retry removes it.
+    let lab = Lab::new();
+    in_use(&lab);
+    let first = lab.fence_token(svc_id());
+    lab.rbd.world().refuse = Some(Refusal::Busy);
+    assert!(lab.unmap(svc_id()).expect_err("busy").contains("in use"));
+    let claim = lab.claim(svc_id()).expect("kept");
+    assert_eq!(
+        (&claim["fence"]["kind"], &claim["removing"]),
+        (&json!("in_use"), &Value::Null)
+    );
+    assert_ne!(lab.fence_token(svc_id()), first);
+    assert_eq!(lab.unmap(svc_id()), Ok(json!({ "unmapped": "/dev/rbd0" })));
+    assert_eq!(lab.claim(svc_id()), None);
 }
