@@ -397,3 +397,19 @@ fn a_removal_never_deletes_a_volume_changed_since_its_read_nor_after_its_own_mar
         "a changed volume was not kept: {deleted:?}"
     );
 }
+
+#[test]
+fn the_ownership_document_states_the_kernel_volume_rule_and_names_each_test_of_it() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/OWNERSHIP.md");
+    let doc = fs::read_to_string(path).expect("the document");
+    let rule = doc.split("**Rule 83.**").nth(1).expect("Rule 83");
+    let rule = rule.split("\n## ").next().expect("its section");
+    assert!(rule.contains("`KernelVolumes`"), "Rule 83 names the writer");
+    assert!(rule.contains("`crates/arca-incus/src/kernel_volume.rs`"));
+    let tests = include_str!("kernel_volume.rs")
+        .split("#[test]\nfn ")
+        .skip(1);
+    for name in tests.map(|rest| &rest[..rest.find('(').expect("a name")]) {
+        assert!(rule.contains(&format!("`{name}`")), "Rule 83 names {name}");
+    }
+}
