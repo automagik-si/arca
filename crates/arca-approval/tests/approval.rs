@@ -236,6 +236,82 @@ fn an_enroll_statement_carries_a_code_of_6_to_12_uppercase_letters_and_digits() 
     }
 }
 
+/// A host setup's call as the kernel checks it: the digest of the change list and the operator token that runs it.
+fn host_setup_call(manifest: &str, executor: &str) -> Value {
+    json!({ "action": "host_setup", "args": { "manifest": manifest, "executor": executor } })
+}
+
+/// Accepts every signature, so only the statement's own fields decide.
+fn any_signature() -> Recorder {
+    Recorder {
+        seen: Arc::new(Mutex::new(Vec::new())),
+    }
+}
+
+#[test]
+fn a_host_setup_statement_binds_this_host_the_change_list_and_the_operator_token() {
+    assert_eq!(
+        ArcaAction::from_name("host_setup").map(ArcaAction::as_str),
+        Some("host_setup"),
+        "host_setup is an action the owner approves"
+    );
+    let action = ArcaAction::from_name("host_setup").expect("host_setup");
+    let (card, manifest) = ("act-0123456789ab.0123456789abcdef0123456789abcdef", "a".repeat(64));
+    let signed = host_setup_call(&manifest, "operator-1");
+    let text = text_of(&fields(json!({
+        "action": "host_setup",
+        "target": card,
+        "paramsDigest": params_digest(&signed).expect("an object"),
+    })));
+    assert_eq!(parse_statement(text.as_bytes()).map(|s| s.action), Ok(action));
+    let approval = approval(&text);
+    let refusal = |host: &str, target: &str, call: &Value| {
+        ApprovalVerifier::new(host.to_string(), any_signature(), MemNonces::default())
+            .preview(action, target, call, &approval, NOW)
+            .expect_err("refused")
+    };
+    // The same approval on another host, for another change list, another operator token or another card approves
+    // nothing.
+    assert_eq!(
+        [
+            refusal("node2", card, &signed),
+            refusal(HOST, card, &host_setup_call(&"b".repeat(64), "operator-1")),
+            refusal(HOST, card, &host_setup_call(&manifest, "operator-2")),
+            refusal(HOST, "act-0123456789ab", &signed),
+        ],
+        [
+            ApprovalRefusal::WrongHost,
+            ApprovalRefusal::WrongParams,
+            ApprovalRefusal::WrongParams,
+            ApprovalRefusal::WrongTarget,
+        ]
+    );
+}
+
+/// A statement whose action is not one Arca knows is refused in words that name every action it does know.
+#[test]
+fn an_unknown_action_is_refused_in_words_that_name_every_action() {
+    let refusal = statement_refusal(&text_of(&fields(json!({ "action": "install" }))));
+    let ApprovalRefusal::Malformed(why) = refusal else {
+        panic!("not malformed: {refusal:?}");
+    };
+    for name in [
+        "delete",
+        "peer_keys_set",
+        "tenant_create",
+        "host_network_restore",
+        "instance_move_finish",
+        "mcp_authorize",
+        "reach_sign_in",
+        "route_remove",
+        "instance_import_undo",
+        "github_link",
+        "host_setup",
+    ] {
+        assert!(why.contains(name), "{name} is not named: {why}");
+    }
+}
+
 #[test]
 fn a_nonce_of_32_or_64_lowercase_hex_digits_parses() {
     for nonce in ["0".repeat(32), "f".repeat(64)] {
