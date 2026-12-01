@@ -9,6 +9,12 @@
 //! step of that workspace reads its device from. A claim that cannot be read refuses every map and unmap of its
 //! workspace, touching nothing. Every step holds one host lock ([`WS_LOCK`]), so two maps of one workspace have one
 //! winner.
+//!
+//! The host carries mappings that are not the helper's. So the claim is published once before the map, naming the
+//! image and its id but no device yet, and recovery acts only on a mapping a claim proves: that image with that id,
+//! the image itself, mapped once (and at the claim's device when it names one). A mapping no claim names is never
+//! unmapped, whatever its image; a device number is never trusted alone, since the kernel reuses numbers; the unmap
+//! names the image, after the number is checked once more; every doubt is refused and reported ([`settle`]).
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -459,7 +465,89 @@ impl Mapping {
     }
 }
 
+/// How a claim's image is mapped on this host.
+enum Found {
+    /// Not at all: the claim is stale.
+    Nothing,
+    /// Once, exactly as the claim names it, and at the claim's device when it names one.
+    Proven(Mapping),
+    /// Some other way: why. Nothing of it is touched.
+    Ambiguous(String),
+}
+
+fn find(devices: &Path, claim: &Claim) -> Result<Found, String> {
+    let named: Vec<Mapping> = mappings(devices)?
+        .into_iter()
+        .filter(|mapped| {
+            mapped.pool == WS_POOL && mapped.namespace.is_empty() && mapped.image == claim.image
+        })
+        .collect();
+    Ok(match named.as_slice() {
+        [] => Found::Nothing,
+        [only]
+            if only.is(claim)
+                && claim
+                    .device
+                    .as_deref()
+                    .is_none_or(|device| device_number(device) == Some(only.id.as_str())) =>
+        {
+            Found::Proven(only.clone())
+        }
+        _ => Found::Ambiguous(format!(
+            "{} is mapped as {named:?}, which its claim (image id {}, device {:?}) does not prove its own",
+            claim.image, claim.image_id, claim.device
+        )),
+    })
+}
+
+/// Ends what `claim` holds and withdraws it; the device unmapped, if any. Its image's mapping is unmapped only when it
+/// is proven the claim's own ([`find`]), no process holds it, and right before the unmap the kernel still lists that
+/// number as that image; the unmap names the image, never the number, so it can reach no other mapping. A claim whose
+/// image is not mapped is stale and withdrawn, whatever its device number maps now. Anything else is refused and
+/// reported, the mapping and the claim left as they are.
+fn settle(host: &WsHost<'_>, claims: &Path, claim: &Claim) -> Result<Option<String>, String> {
+    let fenced = |why: String| {
+        format!(
+            "workspace {}: {why}: left mapped, its claim kept",
+            claim.svc
+        )
+    };
+    let mapped = match find(&host.devices, claim)? {
+        Found::Nothing => {
+            withdraw(claims, &claim.svc)?;
+            return Ok(None);
+        }
+        Found::Ambiguous(why) => return Err(fenced(why)),
+        Found::Proven(mapped) => mapped,
+    };
+    let device = format!("/dev/rbd{}", mapped.id);
+    let held = host.volumes.holders(&mapped.id)?;
+    if !held.is_empty() {
+        return Err(fenced(format!("{device} is held by pids {held:?}")));
+    }
+    if mapping(&host.devices, &mapped.id)?.as_ref() != Some(&mapped) {
+        return Err(fenced(format!(
+            "{device} changed between the check and the unmap"
+        )));
+    }
+    host.volumes
+        .unmap(&format!("{WS_POOL}/{}", claim.image))
+        .map_err(|why| fenced(format!("the unmap failed: {why}")))?;
+    if !matches!(find(&host.devices, claim)?, Found::Nothing) {
+        return Err(fenced(format!(
+            "{} is still mapped after its unmap",
+            claim.image
+        )));
+    }
+    withdraw(claims, &claim.svc)?;
+    Ok(Some(device))
+}
+
 /// Maps workspace `svc`'s volume `image` for its `generation`, and publishes its claim; answers the device.
+///
+/// Before the map, the claim is published without a device: a crash from then on leaves a map that claim proves
+/// (this image, this image id), which the next map of the workspace or [`ws_sweep`] ends. A map that fails, or whose
+/// device the kernel does not list as that image, is ended the same way before the refusal.
 pub fn ws_map(
     host: &WsHost<'_>,
     svc: &str,
@@ -473,12 +561,7 @@ pub fn ws_map(
         ClaimRead::Unreadable(why) => return Err(why),
         ClaimRead::Absent => {}
         ClaimRead::Claim(claim) => {
-            let number = claim
-                .device
-                .as_deref()
-                .and_then(device_number)
-                .unwrap_or_default();
-            if mapping(&host.devices, number)?.is_some_and(|mapped| mapped.is(&claim)) {
+            if claim.device.is_some() && matches!(find(&host.devices, &claim)?, Found::Proven(_)) {
                 return Err(format!(
                     "workspace {svc} has a live claim: {} maps {} for generation {}",
                     claim.device.unwrap_or_default(),
@@ -486,15 +569,15 @@ pub fn ws_map(
                     claim.generation
                 ));
             }
-            withdraw(&claims, &svc)?;
+            settle(host, &claims, &claim)?;
         }
     }
     if let Some(mapped) = mappings(&host.devices)?
         .iter()
-        .find(|mapped| mapped.image == image)
+        .find(|mapped| mapped.pool == WS_POOL && mapped.image == image)
     {
         return Err(format!(
-            "{image} is mapped already at /dev/rbd{} with no claim of workspace {svc}",
+            "{image} is mapped already at /dev/rbd{} with no claim of workspace {svc}: left alone",
             mapped.id
         ));
     }
@@ -529,19 +612,25 @@ pub fn ws_map(
         image_id: info.id,
         device: None,
     };
-    let device = host.volumes.map(&image)?;
-    let number = device_number(&device).unwrap_or_default();
-    if !mapping(&host.devices, number)?.is_some_and(|mapped| mapped.is(&claim)) {
-        let unmapped = host
-            .volumes
-            .unmap(&device)
-            .err()
-            .map(|error| format!("; {error}"))
-            .unwrap_or_default();
-        return Err(format!(
-            "rbd mapped {image} at {device:?}, which the kernel does not list as it{unmapped}"
-        ));
-    }
+    publish(&claims, &claim)?;
+    let device = match host.volumes.map(&image).and_then(|device| {
+        let number = device_number(&device).unwrap_or_default();
+        if mapping(&host.devices, number)?.is_some_and(|mapped| mapped.is(&claim)) {
+            Ok(device)
+        } else {
+            Err(format!(
+                "rbd mapped {image} at {device:?}, which the kernel does not list as it"
+            ))
+        }
+    }) {
+        Ok(device) => device,
+        Err(why) => {
+            return Err(match settle(host, &claims, &claim) {
+                Ok(_) => why,
+                Err(also) => format!("{why}; {also}"),
+            });
+        }
+    };
     claim.device = Some(device.clone());
     publish(&claims, &claim)?;
     Ok(
@@ -550,50 +639,50 @@ pub fn ws_map(
     )
 }
 
-/// Unmaps workspace `svc`'s volume once nothing holds it, and removes its claim.
+/// Unmaps workspace `svc`'s volume and removes its claim, as [`settle`] does: only its own proven mapping, once
+/// nothing holds it. No claim: nothing of it is mapped by the helper, and nothing is touched.
 pub fn ws_unmap(host: &WsHost<'_>, svc: &str) -> Result<String, String> {
     let svc = svc_ok(svc)?;
     let (claims, _lock) = host.ready()?;
-    let claim = match read_claim(&claims, &svc) {
-        ClaimRead::Unreadable(why) => return Err(why),
-        ClaimRead::Absent => return Ok(json!({ "unmapped": null }).to_string()),
-        ClaimRead::Claim(claim) => claim,
-    };
-    let device = claim.device.clone().unwrap_or_default();
-    let number = device_number(&device).unwrap_or_default();
-    let held = host.volumes.holders(number)?;
-    if !held.is_empty() {
-        return Err(format!(
-            "{device} is held by pids {held:?}: workspace {svc} stays mapped"
-        ));
+    match read_claim(&claims, &svc) {
+        ClaimRead::Unreadable(why) => Err(why),
+        ClaimRead::Absent => Ok(json!({ "unmapped": null }).to_string()),
+        ClaimRead::Claim(claim) => {
+            let unmapped = settle(host, &claims, &claim)?;
+            Ok(json!({ "unmapped": unmapped }).to_string())
+        }
     }
-    host.volumes.unmap(&device)?;
-    withdraw(&claims, &svc)?;
-    Ok(json!({ "unmapped": device }).to_string())
 }
 
-/// Unmaps every mapping of pool `incus` that no claim names and nothing holds.
+/// Ends the maps a crash left before their claim named a device: [`settle`] for each claim without one. A claim with
+/// a device is never this verb's, and a mapping no claim names is never touched, whatever its image or number. The
+/// answer names the workspaces swept and those refused (an unreadable claim among them), with why.
 pub fn ws_sweep(host: &WsHost<'_>) -> Result<String, String> {
     let (claims, _lock) = host.ready()?;
-    let mut named = Vec::new();
+    let mut files = Vec::new();
     for entry in fs::read_dir(&claims).map_err(|error| format!("{}: {error}", claims.display()))? {
         let entry = entry.map_err(|error| format!("{}: {error}", claims.display()))?;
-        let file = entry.file_name().to_string_lossy().into_owned();
-        if let Some(svc) = file.strip_suffix(".json")
-            && let ClaimRead::Claim(claim) = read_claim(&claims, svc)
-        {
-            named.push(claim.image);
-        }
+        files.push(entry.file_name().to_string_lossy().into_owned());
     }
-    let mut swept = Vec::new();
-    for mapped in mappings(&host.devices)? {
-        if mapped.pool != WS_POOL || named.contains(&mapped.image) {
+    files.sort();
+    let (mut swept, mut fenced) = (Vec::new(), Vec::new());
+    // A `.part` file a crash left is no claim: the claim it would have replaced stands.
+    for svc in files.iter().filter_map(|file| file.strip_suffix(".json")) {
+        let claim = match svc_ok(svc).map(|svc| read_claim(&claims, &svc)) {
+            Err(why) | Ok(ClaimRead::Unreadable(why)) => {
+                fenced.push(json!({ "svc": svc, "why": why }));
+                continue;
+            }
+            Ok(ClaimRead::Absent) => continue,
+            Ok(ClaimRead::Claim(claim)) => claim,
+        };
+        if claim.device.is_some() {
             continue;
         }
-        if host.volumes.holders(&mapped.id)?.is_empty() {
-            host.volumes.unmap(&format!("/dev/rbd{}", mapped.id))?;
-            swept.push(mapped.image);
+        match settle(host, &claims, &claim) {
+            Ok(_) => swept.push(claim.svc),
+            Err(why) => fenced.push(json!({ "svc": claim.svc, "why": why })),
         }
     }
-    Ok(json!({ "swept": swept }).to_string())
+    Ok(json!({ "swept": swept, "fenced": fenced }).to_string())
 }
