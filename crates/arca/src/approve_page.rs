@@ -1593,26 +1593,9 @@ fn linked_cards(linked: &[LinkedHost], now: u64) -> LinkedCards {
                 }
                 continue;
             }
-            let (Some(target), Some(id), Some(action), Some(digest)) = (
-                row["host"].as_str(),
-                row["id"].as_str(),
-                row["action"].as_str(),
-                row["argsDigest"].as_str(),
-            ) else {
-                continue;
-            };
-            let Some(card) =
-                crate::action_proposal::statement_target(id, action, row["card"].as_str())
-            else {
-                continue;
-            };
-            let Ok(statement) = action_statement(target, &card, action, digest, now, &nonce) else {
-                continue;
-            };
-            let mut row = row.clone();
-            row["linkedHost"] = json!(host.name);
-            row["statement"] = json!(statement);
-            cards.plans.push(row);
+            if let Some(row) = linked_action_row(row, &host.name, now, &nonce) {
+                cards.plans.push(row);
+            }
         }
         if deletes.is_empty() {
             continue;
@@ -1631,6 +1614,25 @@ fn linked_cards(linked: &[LinkedHost], now: u64) -> LinkedCards {
         }
     }
     cards
+}
+
+/// A linked kernel's action row as the page lists it: the row, `linkedHost` naming the kernel `host`, and a fresh statement
+/// minted here with `nonce` for the host the row names. `None` for a row whose statement this page cannot build.
+fn linked_action_row(row: &Value, host: &str, now: u64, nonce: &str) -> Option<Value> {
+    let (Some(target), Some(id), Some(action), Some(digest)) = (
+        row["host"].as_str(),
+        row["id"].as_str(),
+        row["action"].as_str(),
+        row["argsDigest"].as_str(),
+    ) else {
+        return None;
+    };
+    let card = crate::action_proposal::statement_target(id, action, row["card"].as_str())?;
+    let statement = action_statement(target, &card, action, digest, now, nonce).ok()?;
+    let mut row = row.clone();
+    row["linkedHost"] = json!(host);
+    row["statement"] = json!(statement);
+    Some(row)
 }
 
 /// A linked kernel's delete plan as the page lists it: its row with a fresh statement minted here, for the host its own
