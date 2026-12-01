@@ -894,4 +894,108 @@ mod tests {
             "{twice:?}"
         );
     }
+
+    /// The record's block and its tenant policy's are one block: a policy of a block nested in the record's or holding
+    /// it, or one rejecting an address of the block, says otherwise of addresses the file's own-block accept opens.
+    #[test]
+    fn the_record_and_its_tenant_policy_agree_on_the_whole_block() {
+        let public = site();
+        let inside = Site {
+            cidr: "10.20.30.0/24".into(),
+            front: Ipv4Addr::new(10, 20, 30, 10),
+            public: vec![],
+        };
+        type Edit = fn(&mut TenantPolicy);
+        fn each(policy: &mut TenantPolicy, purpose: Purpose, edit: impl Fn(&mut Vec<String>)) {
+            for rule in policy
+                .egress
+                .iter_mut()
+                .filter(|rule| rule.purpose == purpose)
+            {
+                edit(&mut rule.destination);
+            }
+        }
+        let one = |site: &Site, record: &str, theirs: &str, edit: Edit| {
+            let record = block(record, &site.cidr);
+            let mut policy = policy(site, block(theirs, &site.cidr), &[], "3082", &hosts());
+            edit(&mut policy);
+            let source = Source {
+                svc: A,
+                tenant: "aaaaaaaa",
+                block: record,
+                addr: Ipv4Addr::from(u32::from(record.base) + 1),
+                policy: &policy,
+                front_held: false,
+            };
+            render(42, site, &[source])
+        };
+        let none: Edit = |_| {};
+        let mut wrong = Vec::new();
+        for (site, b) in [
+            (&public, "192.0.2.240/28"),
+            (&public, "192.0.2.240/29"),
+            (&inside, "10.20.30.224/28"),
+        ] {
+            if let Err(why) = one(site, b, b, none) {
+                wrong.push(format!("{b} with its own policy is refused: {why}"));
+            }
+        }
+        let (b28, b29) = ("192.0.2.240/28", "192.0.2.240/29");
+        let cases: [(&str, &Site, &str, &str, Edit); 7] = [
+            ("a /28 record, a /29 policy", &public, b28, b29, none),
+            (
+                "a /28 record, its upper /29's policy",
+                &public,
+                b28,
+                "192.0.2.248/29",
+                none,
+            ),
+            ("a /29 record, a /28 policy", &public, b29, b28, none),
+            ("a reject inside the block", &public, b28, b28, |p| {
+                each(p, Purpose::OutsideBlock, |to| {
+                    to.push("192.0.2.244/32".into())
+                })
+            }),
+            (
+                "a reject outside the block missing",
+                &public,
+                b28,
+                b28,
+                |p| {
+                    each(p, Purpose::OutsideBlock, |to| {
+                        to.pop();
+                    })
+                },
+            ),
+            (
+                "a private reject inside the subnet",
+                &public,
+                b28,
+                b28,
+                |p| {
+                    each(p, Purpose::PrivateRanges, |to| {
+                        to.push("192.0.2.244/32".into())
+                    })
+                },
+            ),
+            (
+                "the subnet left in 10/8",
+                &inside,
+                "10.20.30.224/28",
+                "10.20.30.224/28",
+                |p| {
+                    each(p, Purpose::PrivateRanges, |to| {
+                        to.retain(|range| !range.starts_with("10."));
+                        to.push("10.0.0.0/8".into());
+                    })
+                },
+            ),
+        ];
+        for (what, site, record, theirs, edit) in cases {
+            if one(site, record, theirs, edit).is_ok() {
+                wrong.push(format!("{what} renders"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
