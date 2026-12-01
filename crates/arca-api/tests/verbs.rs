@@ -110,6 +110,7 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "registry_list",
             "registry_secret_remove",
             "host_network_restore",
+            "host_setup",
             "instance_move_preflight",
             "instance_move_plan",
             "instance_move",
@@ -267,6 +268,7 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
             true,
             false,
         ),
+        ("host_setup", VerbClass::L, Scope::Operator, true, false),
         (
             "instance_move_preflight",
             VerbClass::L,
@@ -488,6 +490,7 @@ fn plan_verb_schemas_equal_their_table_rows() {
         "function_create",
         "function_remove",
         "host_network_restore",
+        "host_setup",
         "instance_move",
         "instance_move_finish",
         "route_add",
@@ -2084,7 +2087,7 @@ fn action_propose_describes_the_args_of_every_action_with_an_example_it_takes() 
         .iter()
         .map(|action| action.as_str().expect("a name"))
         .collect();
-    assert_eq!(actions.len(), 36);
+    assert_eq!(actions.len(), 37);
     let args = &params["properties"]["args"];
     assert_eq!(args["type"], json!("object"));
     assert_eq!(args["x-arca-by"], json!("action"));
@@ -2586,6 +2589,36 @@ fn tenant_image_import_exposes_closed_success_and_refusal_outcomes() {
         assert!(conforms(refusals, &bad).is_err());
     }
     conforms(refusals, &json!({ "refusal": "NotApproved" })).unwrap();
+}
+
+#[test]
+fn host_setup_takes_a_change_list_digest_and_an_operator_token_and_answers_what_was_approved() {
+    let v = verb("host_setup").expect("host_setup is in the table");
+    assert_eq!(v.target, arca_api::limits::Target::Node);
+    let params = (v.params)();
+    let manifest = "a".repeat(64);
+    let call = json!({ "manifest": manifest, "executor": "operator-1", "approval": "grant" });
+    assert_eq!(conforms(&params, &call), Ok(()));
+    for bad in [
+        json!({ "manifest": "A".repeat(64), "executor": "operator-1", "approval": "g" }),
+        json!({ "manifest": "a".repeat(63), "executor": "operator-1", "approval": "g" }),
+        json!({ "manifest": manifest, "executor": "-operator", "approval": "g" }),
+        json!({ "manifest": manifest, "executor": "e".repeat(65), "approval": "g" }),
+        json!({ "manifest": manifest, "approval": "g" }),
+        json!({ "manifest": manifest, "executor": "operator-1" }),
+        json!({ "manifest": manifest, "executor": "operator-1", "approval": "g", "host": "x" }),
+    ] {
+        assert!(conforms(&params, &bad).is_err(), "{bad}");
+    }
+    let answer = json!({
+        "proposal": "act-0123456789ab",
+        "manifest": manifest,
+        "executor": "operator-1",
+        "state": "approved",
+        "message": "approved",
+    });
+    assert_eq!(conforms(&(v.result)(), &answer), Ok(()));
+    assert_eq!((v.summary_text)(&answer), "approved");
 }
 
 #[test]

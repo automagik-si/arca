@@ -1,6 +1,9 @@
 //! Owner approvals through the public API: the statement's canonical form, the order of the checks, and the spend-once rule.
 //! Each refusal was tested before the code that refuses it existed.
 
+#[path = "common/webauthn.rs"]
+mod webauthn;
+
 use std::sync::{Arc, Mutex};
 
 use arca_approval::{
@@ -234,6 +237,62 @@ fn an_enroll_statement_carries_a_code_of_6_to_12_uppercase_letters_and_digits() 
             assert!(parse_statement(text.as_bytes()).is_ok(), "{code}");
         }
     }
+}
+
+/// A host setup's call as the kernel checks it: the change list's digest and the operator token that runs it.
+fn host_setup_call(manifest: &str, executor: &str) -> Value {
+    json!({ "action": "host_setup", "args": { "manifest": manifest, "executor": executor } })
+}
+
+/// The statement for a host setup proposal `target` whose call is `call`, and the owner's page passkey proof over it.
+fn host_setup_statement(target: &str, call: &Value) -> (String, String) {
+    let text = text_of(&fields(json!({
+        "action": "host_setup",
+        "target": target,
+        "paramsDigest": params_digest(call).expect("an object"),
+    })));
+    let proof = webauthn::SoftPasskey::from_seed(1)
+        .assert(&webauthn::Assert::over(ARCA_NAMESPACE, text.as_bytes()));
+    let approval = approval_signed(&text, &proof);
+    (text, approval)
+}
+
+/// Accepts every signature: the statement's own fields decide.
+fn any_key() -> Recorder {
+    Recorder {
+        seen: Arc::new(Mutex::new(Vec::new())),
+    }
+}
+
+#[test]
+fn a_host_setup_statement_binds_the_host_the_change_list_and_who_runs_it() {
+    let action = ArcaAction::from_name("host_setup").expect("host_setup is an approved action");
+    assert_eq!(action.as_str(), "host_setup");
+    let (manifest, executor, target) = ("a".repeat(64), "operator-1", "act-0123456789ab");
+    let signed = host_setup_call(&manifest, executor);
+    let (text, passkey) = host_setup_statement(target, &signed);
+    assert_eq!(
+        parse_statement(text.as_bytes()).expect("it parses").action,
+        action
+    );
+    let refused = |host: &str, call: &Value| {
+        ApprovalVerifier::new(host.to_string(), any_key(), MemNonces::default())
+            .preview(action, target, call, &passkey, NOW)
+            .expect_err("the statement is refused")
+    };
+    // The same approval on another host, for another change list or for another operator token is refused.
+    assert_eq!(refused("node2", &signed), ApprovalRefusal::WrongHost);
+    let other_manifest = host_setup_call(&"b".repeat(64), executor);
+    assert_eq!(refused(HOST, &other_manifest), ApprovalRefusal::WrongParams);
+    let other_executor = host_setup_call(&manifest, "operator-2");
+    assert_eq!(refused(HOST, &other_executor), ApprovalRefusal::WrongParams);
+    // The call it was signed for passes, once.
+    let mut v = ApprovalVerifier::new(HOST.to_string(), any_key(), MemNonces::default());
+    assert!(check_call(&mut v, action, target, &signed, &passkey).is_ok());
+    assert_eq!(
+        check_call(&mut v, action, target, &signed, &passkey),
+        Err(ApprovalRefusal::Replayed)
+    );
 }
 
 #[test]
