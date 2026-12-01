@@ -477,6 +477,15 @@ impl Command {
             ["list", pool] => Self::List {
                 pool: pool_ok(pool)?,
             },
+            ["ws-map", svc, generation, image] => Self::WsMap {
+                svc: ws_claim::svc_ok(svc)?,
+                generation: number(generation, "generation")?,
+                image: ws_claim::image_ok(svc, image)?,
+            },
+            ["ws-unmap", svc] => Self::WsUnmap {
+                svc: ws_claim::svc_ok(svc)?,
+            },
+            ["ws-sweep"] => Self::WsSweep,
             [] => return Err("no command".to_string()),
             [word, ..] => {
                 return Err(format!(
