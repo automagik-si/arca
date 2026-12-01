@@ -1359,6 +1359,17 @@ mod tests {
         assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
     }
 
+    /// One planning case: its name, the file's bytes, the receipt, the ledger, each slot's outcome and the skipped
+    /// entries.
+    type PlanCase<'a> = (
+        &'a str,
+        Vec<u8>,
+        Site,
+        Vec<Slot>,
+        Vec<(u8, Outcome)>,
+        Vec<usize>,
+    );
+
     fn slot(slot: u8, svc: &str, tenant: &str, block: &str, last: u8) -> Slot {
         Slot {
             slot,
@@ -1520,14 +1531,7 @@ mod tests {
         let any = Outcome::Ladder("*".into());
         let b_with =
             |change: &dyn Fn(&mut Value)| golden_with(|file| change(&mut file["workspaces"][1]));
-        let mut cases: Vec<(
-            &str,
-            Vec<u8>,
-            Site,
-            Vec<Slot>,
-            Vec<(u8, Outcome)>,
-            Vec<usize>,
-        )> = vec![(
+        let mut cases: Vec<PlanCase<'_>> = vec![(
             "both healthy",
             GOLDEN.to_vec(),
             site.clone(),
