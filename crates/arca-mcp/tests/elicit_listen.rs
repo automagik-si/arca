@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use arca_api::{Scope, verbs};
 use arca_mcp::{
-    Asking, CallError, Caller, IssuedTokens, PendingPlan, Server, TerminalApprover, TokenStore,
+    Asking, CallError, Caller, Decline, IssuedTokens, PendingPlan, Server, TerminalApprover,
+    TokenStore,
     ToolHandler, serve_unix,
 };
 use common::{
@@ -149,9 +150,9 @@ impl TerminalApprover for Node {
         Ok(json!({ "plan": plan }))
     }
 
-    fn decline(&self, plan: &str, created_at: u64, caller: &Caller) -> bool {
+    fn decline(&self, plan: &str, created_at: u64, caller: &Caller) -> Decline {
         if self.may_ask(caller) != Asking::Yes {
-            return false;
+            return Decline::NotWaiting;
         }
         self.decided(plan);
         self.declined.lock().expect("lock").push((
@@ -159,7 +160,7 @@ impl TerminalApprover for Node {
             created_at,
             caller.token_id.clone(),
         ));
-        true
+        Decline::Declined
     }
 }
 

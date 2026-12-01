@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use arca_api::{Scope, conforms, verb, verbs};
 use arca_mcp::{
-    CallError, Caller, PendingPlan, Server, TerminalApprover, TokenStore, ToolHandler, serve_unix,
+    CallError, Caller, Decline, PendingPlan, Server, TerminalApprover, TokenStore, ToolHandler,
+    serve_unix,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -92,16 +93,16 @@ impl TerminalApprover for Approver {
         )
     }
 
-    fn decline(&self, plan: &str, created_at: u64, caller: &Caller) -> bool {
+    fn decline(&self, plan: &str, created_at: u64, caller: &Caller) -> Decline {
         if !self.declines.load(Ordering::SeqCst) {
-            return false;
+            return Decline::NotWaiting;
         }
         self.declined.lock().expect("lock").push((
             plan.to_string(),
             created_at,
             caller.token_id.clone(),
         ));
-        true
+        Decline::Declined
     }
 }
 

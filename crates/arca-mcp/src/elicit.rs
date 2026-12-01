@@ -70,6 +70,19 @@ pub enum Asking {
     No,
 }
 
+/// What became of a caller's no to a plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decline {
+    /// The plan is declined.
+    Declined,
+    /// Nothing was declined: no plan waits under that id and time, or this caller's no does not decline it. Whatever
+    /// waits stays on its card.
+    NotWaiting,
+    /// The node refused the no, in a code and words a caller tells apart from a plan that is not waiting. The plan still
+    /// waits on its card.
+    Refused { code: String, message: String },
+}
+
 /// What the server asks of the node to approve from the terminal. The node supplies it; this crate only asks.
 pub trait TerminalApprover: Send + Sync {
     /// Whether `caller`'s terminal may be asked. By default only the admin token's.
@@ -112,10 +125,10 @@ pub trait TerminalApprover: Send + Sync {
         false
     }
 
-    /// Declines plan `plan`, made at `created_at`, because `caller` answered no. Answers whether it was declined. By
-    /// default nothing is: a no leaves the plan waiting on its card, as the admin token's always did.
-    fn decline(&self, _plan: &str, _created_at: u64, _caller: &Caller) -> bool {
-        false
+    /// Declines plan `plan`, made at `created_at`, because `caller` answered no. Answers what became of it. By default
+    /// nothing is declined: a no leaves the plan waiting on its card, as the admin token's always did.
+    fn decline(&self, _plan: &str, _created_at: u64, _caller: &Caller) -> Decline {
+        Decline::NotWaiting
     }
 }
 

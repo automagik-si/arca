@@ -110,6 +110,9 @@ pub enum ActionApprovalError {
     Unbound(String),
     /// The proposals journal could not be read or made durable.
     Store(KernelError),
+    /// Only the owner's passkey on the approval page decides this proposal, and it was asked of a terminal, a session or a
+    /// decline. It still waits, and nothing was spent.
+    PasskeyOnly,
 }
 
 /// The reconciliation and approved plan run of one atomic service removal.
@@ -535,14 +538,11 @@ impl Kernel {
     }
 
     /// Declines one waiting action proposal, whatever its age. Returns whether one waited under `id`.
-    pub fn decline_action(&mut self, id: &str) -> Result<bool, KernelError> {
+    pub fn decline_action(&mut self, id: &str) -> Result<bool, ActionApprovalError> {
         self.action_proposals
             .decline(id)
             .map(|proposal| proposal.is_some())
-            .map_err(|error| KernelError::Io {
-                path: ACTION_PROPOSALS_FILE.to_string(),
-                why: error.to_string(),
-            })
+            .map_err(proposals_store_error)
     }
 
     /// Declines the waiting action proposal `id` made at `created_ms` because the owner's signed-in session said no;
@@ -553,7 +553,7 @@ impl Kernel {
         id: &str,
         by: &str,
         created_ms: u64,
-    ) -> Result<bool, KernelError> {
+    ) -> Result<bool, ActionApprovalError> {
         if !self.action_proposals.waiting().iter().any(|proposal| {
             proposal.id == id && proposal.created_ms == created_ms && proposal.for_session()
         }) {
@@ -565,10 +565,7 @@ impl Kernel {
                 &format!("declined in the owner's signed-in session {by}"),
             )
             .map(|proposal| proposal.is_some())
-            .map_err(|error| KernelError::Io {
-                path: ACTION_PROPOSALS_FILE.to_string(),
-                why: error.to_string(),
-            })
+            .map_err(proposals_store_error)
     }
 
     /// Checks the owner's approval for the action proposal `id`, spends its nonce, retires the proposal and arms one
@@ -656,10 +653,21 @@ impl Kernel {
                 why: "a one-shot execution grant could not be generated".to_string(),
             })
         })?;
+        let target = crate::action_proposal::statement_target(
+            &proposal.id,
+            &proposal.action,
+            proposal.card.as_deref(),
+        )
+        .ok_or_else(|| {
+            ActionApprovalError::Store(KernelError::Io {
+                path: ACTION_PROPOSALS_FILE.to_string(),
+                why: "the waiting proposal names no target a statement can carry".to_string(),
+            })
+        })?;
         let payload = json!({ "action": proposal.action.clone(), "args": proposal.args.clone() });
         if let Some(approval) = approval {
             self.verifier
-                .check(statement_action, id, &payload, approval, now_ms)
+                .check(statement_action, &target, &payload, approval, now_ms)
                 .map_err(ActionApprovalError::Approval)?;
         }
         let by = terminal.map(|(token, _)| {
@@ -1427,6 +1435,14 @@ fn retained_failure(_refusal: arca_kernel::plugin::EffectRefusal) -> KernelError
         path: STATE_FILE.to_string(),
         why: "the retained set could not be read".to_string(),
     }
+}
+
+/// A proposals journal failure, as an approval or a decline reports it.
+fn proposals_store_error(error: std::io::Error) -> ActionApprovalError {
+    ActionApprovalError::Store(KernelError::Io {
+        path: ACTION_PROPOSALS_FILE.to_string(),
+        why: error.to_string(),
+    })
 }
 
 /// A random one-shot token for an approved action. It is not the owner's approval and carries no secret.

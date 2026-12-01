@@ -462,7 +462,9 @@ async fn call_tool(
                         )));
                     }
                     let created_at = proposal["createdAt"].as_u64().unwrap_or(0);
-                    if decline(terminal, caller, &plan, created_at).await {
+                    if decline(terminal, caller, &plan, created_at).await
+                        == crate::elicit::Decline::Declined
+                    {
                         let approving = Approving {
                             verb: *verb,
                             proposal,
@@ -964,18 +966,18 @@ fn ask_many_on_stream(
     Some(rx)
 }
 
-/// Asks the node to decline `plan`, made at `created_at`, after `caller` said no. Answers whether it was declined.
+/// Asks the node to decline `plan`, made at `created_at`, after `caller` said no. Answers what became of it.
 async fn decline(
     terminal: &crate::elicit::Terminal,
     caller: &Caller,
     plan: &str,
     created_at: u64,
-) -> bool {
+) -> crate::elicit::Decline {
     let approver = Arc::clone(&terminal.approver);
     let (owned_caller, owned_plan) = (caller.clone(), plan.to_string());
     tokio::task::spawn_blocking(move || approver.decline(&owned_plan, created_at, &owned_caller))
         .await
-        .unwrap_or(false)
+        .unwrap_or(crate::elicit::Decline::NotWaiting)
 }
 
 /// The reply of a call whose plan the owner's signed-in session said no to, and the node declined: the proposal as the
@@ -1015,7 +1017,9 @@ pub(crate) async fn decide(
     match answer {
         crate::elicit::Answer::Yes => {}
         crate::elicit::Answer::No => {
-            let decision = if decline(terminal, caller, plan, created_at).await {
+            let decision = if decline(terminal, caller, plan, created_at).await
+                == crate::elicit::Decline::Declined
+            {
                 "declined"
             } else {
                 "left"
@@ -1117,7 +1121,8 @@ fn ask_on_stream(
                 approved_reply(terminal, &caller, id, &plan.id, approving).await
             }
             crate::elicit::Answer::No
-                if decline(terminal, &caller, &plan.id, plan.created_at).await =>
+                if decline(terminal, &caller, &plan.id, plan.created_at).await
+                    == crate::elicit::Decline::Declined =>
             {
                 declined_reply(id, &caller, approving)
             }

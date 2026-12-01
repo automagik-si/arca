@@ -1451,7 +1451,7 @@ fn grants_survive_a_restart_of_the_store() {
 use arca::action_proposal::ActionKind;
 use arca::handlers::{OwnerApprovalPending, TerminalApproval};
 use arca::mcp_oauth::{STEP_UP_MS, Session};
-use arca_mcp::{Asking, CallError, Caller, TerminalApprover, ToolHandler};
+use arca_mcp::{Asking, CallError, Caller, Decline, TerminalApprover, ToolHandler};
 
 impl Rig {
     fn clock_fn(&self) -> Clock {
@@ -1911,18 +1911,21 @@ fn a_no_in_the_owners_session_declines_the_plan_and_the_admin_tokens_no_leaves_i
         limits: Default::default(),
     };
     assert!(
-        !terminal.decline(&stop, created(&rig, &stop), &admin),
+        terminal.decline(&stop, created(&rig, &stop), &admin) == Decline::NotWaiting,
         "the admin token's no leaves it waiting"
     );
     assert!(
-        !terminal.decline(&stop, created(&rig, &stop) + 1, &session),
+        terminal.decline(&stop, created(&rig, &stop) + 1, &session) == Decline::NotWaiting,
         "another record is not declined"
     );
     assert!(
-        !terminal.decline(&remove, created(&rig, &remove), &session),
+        terminal.decline(&remove, created(&rig, &remove), &session) == Decline::NotWaiting,
         "a plan that erases keeps its card"
     );
-    assert!(terminal.decline(&stop, created(&rig, &stop), &session));
+    assert_eq!(
+        terminal.decline(&stop, created(&rig, &stop), &session),
+        Decline::Declined
+    );
     let waiting: Vec<String> = rig
         .kernel
         .lock()
@@ -1961,7 +1964,10 @@ fn a_no_in_the_owners_session_declines_the_plan_and_the_admin_tokens_no_leaves_i
         rig.oauth.session(&session),
         Session::StepUp { .. }
     ));
-    assert!(!terminal.decline(&again, created(&rig, &again), &session));
+    assert_eq!(
+        terminal.decline(&again, created(&rig, &again), &session),
+        Decline::NotWaiting
+    );
 }
 
 #[test]

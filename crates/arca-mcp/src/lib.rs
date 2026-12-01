@@ -27,7 +27,7 @@ pub use auth::{
     Caller, HELD_PREFIX, ISSUED_PREFIX, IssuedTokens, Limits, TokenStore, TokenStoreError,
     admin_token_ids, mint, mint_limited, mint_with_tools,
 };
-pub use elicit::{Asking, PendingPlan, TerminalApprover};
+pub use elicit::{Asking, Decline, PendingPlan, TerminalApprover};
 pub use http::{
     GetHandler, GetReply, PostHandler, Server, loopback_addr_ok, peer_allowed, proxy_addr_ok,
     serve_filtered, serve_loopback, serve_loopback_with, serve_proxy, serve_services,

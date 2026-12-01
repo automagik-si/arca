@@ -1601,7 +1601,12 @@ fn linked_cards(linked: &[LinkedHost], now: u64) -> LinkedCards {
             ) else {
                 continue;
             };
-            let Ok(statement) = action_statement(target, id, action, digest, now, &nonce) else {
+            let Some(card) =
+                crate::action_proposal::statement_target(id, action, row["card"].as_str())
+            else {
+                continue;
+            };
+            let Ok(statement) = action_statement(target, &card, action, digest, now, &nonce) else {
                 continue;
             };
             let mut row = row.clone();

@@ -1911,6 +1911,15 @@ pub struct ActionProposal {
     pub details: Vec<ActionDetail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uses: Option<String>,
+    /// A random 32-hex nonce of this one card, for an action whose statement names the card as well as its id
+    /// ([`statement_target`]). `None` for every other action. It is never written to or read from the journal.
+    #[serde(skip)]
+    pub card: Option<String>,
+}
+
+/// The target the owner's statement names for the proposal `id` of `action` whose card nonce is `card`: the id.
+pub fn statement_target(id: &str, _action: &str, _card: Option<&str>) -> Option<String> {
+    Some(id.to_string())
 }
 
 impl ActionProposal {
@@ -2312,6 +2321,7 @@ impl ActionProposalStore {
             args_digest: digest,
             created_ms: now,
             expires_at: now.saturating_add(PLAN_TTL_MS),
+            card: None,
         };
         self.append(ActionEvent {
             event: "proposed".to_string(),
@@ -2493,6 +2503,7 @@ impl ActionProposalStore {
                         args_digest: digest,
                         created_ms: proposal.created_ms,
                         expires_at: proposal.expires_at,
+                        card: None,
                     });
                 }
                 "approved" | "declined" | "result" => {

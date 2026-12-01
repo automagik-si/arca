@@ -1637,6 +1637,18 @@ pub(crate) fn list_plans(
     Ok(json!({ "plans": plans }))
 }
 
+/// Why a plan only the owner's page passkey decides still waits: no terminal, session or decline ends it.
+const PASSKEY_ONLY_WHY: &str = "only the owner's passkey on the approval page decides it";
+
+/// The refusal of a terminal answer, a session's no or any decline of a plan only the owner's page passkey decides. It
+/// does not say the plan waits: one past its time is gone however it is asked.
+fn passkey_only_refused() -> CallError {
+    CallError::Refused {
+        code: "PasskeyOnly".to_string(),
+        message: format!("{PASSKEY_ONLY_WHY}: nothing else approves or declines it"),
+    }
+}
+
 /// The card's words beside an action's rows: what a create takes of the node (`uses`, when the node read it from the
 /// template) and how the owner undoes the action (`undo`).
 fn card_words(value: &mut Value, proposal: &ActionProposal) {
@@ -1669,9 +1681,15 @@ fn action_json(
     });
     card_words(&mut value, proposal);
     if statement {
+        let target = crate::action_proposal::statement_target(
+            &proposal.id,
+            &proposal.action,
+            proposal.card.as_deref(),
+        )
+        .ok_or_else(internal)?;
         value["statement"] = json!(action_statement(
             host,
-            &proposal.id,
+            &target,
             &proposal.action,
             &proposal.args_digest,
             now,
@@ -2415,9 +2433,10 @@ pub(crate) fn decline_plan(kernel: &mut Kernel, args: &Value) -> Result<Value, C
                 "retained": objects_json(&objects)?,
             })),
         },
-        PlanRef::Action(id) => match kernel.decline_action(&id).map_err(|_| internal())? {
-            false => Err(no_such_plan()),
-            true => Ok(json!({ "plan": id, "retained": [] })),
+        PlanRef::Action(id) => match kernel.decline_action(&id) {
+            Ok(false) => Err(no_such_plan()),
+            Ok(true) => Ok(json!({ "plan": id, "retained": [] })),
+            Err(error) => Err(action_approval_failure(error)),
         },
     }
 }
@@ -2779,22 +2798,24 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
         })
     }
 
-    fn decline(&self, plan: &str, created_at: u64, caller: &Caller) -> bool {
+    fn decline(&self, plan: &str, created_at: u64, caller: &Caller) -> arca_mcp::Decline {
+        use arca_mcp::Decline;
         // Only the owner's signed-in session, whose passkey still counts, declines with a no; the admin token's no leaves
         // the plan waiting, as it always did.
         if !caller.is_issued() {
-            return false;
+            return Decline::NotWaiting;
         }
         let crate::mcp_oauth::Session::Ready { key } = self.session(caller) else {
-            return false;
+            return Decline::NotWaiting;
         };
         let by = format!("{} (passkey {key})", caller.token_id);
         let Ok(mut kernel) = self.kernel.lock() else {
-            return false;
+            return Decline::NotWaiting;
         };
-        kernel
-            .decline_action_in_session(plan, &by, created_at)
-            .unwrap_or(false)
+        match kernel.decline_action_in_session(plan, &by, created_at) {
+            Ok(true) => Decline::Declined,
+            _ => Decline::NotWaiting,
+        }
     }
 }
 
@@ -3027,6 +3048,7 @@ fn action_approval_failure(error: ActionApprovalError) -> CallError {
             "this card was shown before this node bound a create to the content of its template ({template}), so it cannot be approved. Nothing was created and the approval was not used; propose it again"
         )),
         ActionApprovalError::Store(_) => internal(),
+        ActionApprovalError::PasskeyOnly => passkey_only_refused(),
     }
 }
 
