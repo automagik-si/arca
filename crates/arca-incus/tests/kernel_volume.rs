@@ -350,6 +350,38 @@ fn a_pool_that_is_not_ceph_rbd_neither_takes_nor_gives_a_kernel_volume() {
 }
 
 #[test]
+fn a_project_that_does_not_keep_its_own_volumes_gets_no_call_on_its_volumes() {
+    // A handle read where the project keeps its own volumes.
+    let (_on, enabled) = start("volumes-on");
+    let kept = volumes(&enabled);
+    let handle = kept
+        .create(PROJECT, POOL, "ws-proj", GIB)
+        .expect("made where the project keeps its own volumes");
+
+    // The same project without `features.storage.volumes`: Incus would answer from the default project's store.
+    let (_off, fake) = start_with("volumes-off", "ceph", false);
+    made_by_hand(&fake, "ws-proj", "block", json!({MARK: ENTRY}));
+    let seen = fake.requests().len();
+    let writes = fake.writes().len();
+    let volumes = volumes(&fake);
+    refused(volumes.create(PROJECT, POOL, "ws-new", GIB));
+    refused(volumes.read(PROJECT, POOL, "ws-proj"));
+    refused(volumes.delete(&handle, &removal()));
+    let custom: Vec<String> = fake.requests()[seen..]
+        .iter()
+        .map(|request| format!("{} {}", request.method, request.path))
+        .filter(|line| line.contains("/volumes/custom"))
+        .collect();
+    assert!(custom.is_empty(), "no call on the volumes: {custom:?}");
+    assert_eq!(fake.writes().len(), writes, "nothing is sent");
+    assert!(incus_reads(&fake, "ws-proj").is_ok());
+
+    // Where the project keeps its own volumes, the same handle reads and is removed.
+    kept.read(PROJECT, POOL, "ws-proj").expect("read");
+    kept.delete(&handle, &removal()).expect("removed");
+}
+
+#[test]
 fn the_ownership_document_names_the_kernel_volume_writer_and_every_test_of_it() {
     let doc = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
