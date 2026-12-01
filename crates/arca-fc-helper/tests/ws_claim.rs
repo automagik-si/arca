@@ -1308,7 +1308,7 @@ fn unrelated_mappings_reused_numbers_and_other_boots_unmap_nothing() {
             assert_eq!(lab.state(svc_id())["state"], "absent", "{case}");
         }
     }
-    // A crash orphan and an in-use claim of another boot are settled the same way by the sweep.
+    // A crash orphan of another boot is settled the same way by the sweep (every other state: the reboot test below).
     let lab = Lab::new();
     lab.crashed_map(svc_id());
     lab.sweep();
@@ -1733,10 +1733,35 @@ fn block_node(dir: &Path) -> Option<PathBuf> {
 }
 
 #[test]
-fn a_busy_report_names_the_holders_it_finds_and_says_when_it_cannot_look() {
+fn a_busy_report_says_when_it_cannot_look() {
+    // No block device node is needed: the mapping's device number is read from its sysfs folder.
+    let dir = Scratch::new();
+    fs::create_dir_all(dir.0.join("devices/5")).expect("mapping");
+    fs::write(dir.0.join("devices/5/major"), "251\n").expect("major");
+    fs::write(dir.0.join("devices/5/minor"), "80\n").expect("minor");
+    let tool = RbdTool {
+        program: PathBuf::from("/nonexistent"),
+        devices: dir.0.join("devices"),
+        blocks: dir.0.join("blocks"),
+        dev: dir.0.join("dev"),
+        proc: dir.0.join("proc"),
+        remove: dir.0.join("remove"),
+    };
+    assert!(tool.holders(5).is_err());
+    let report = tool.busy_report(5);
+    assert!(
+        report.contains("the process scan failed") && report.contains("may be incomplete"),
+        "{report}"
+    );
+}
+
+/// Needs a block device node, made or found: where there is none, this test says so and checks nothing (its error
+/// case is [`a_busy_report_says_when_it_cannot_look`]).
+#[test]
+fn a_busy_report_names_the_holders_it_finds_given_a_block_device_node() {
     let dir = Scratch::new();
     let Some(node) = block_node(&dir.0) else {
-        eprintln!("skipped: no block device node can be made or found here");
+        eprintln!("not run: no block device node can be made or found here");
         return;
     };
     let rdev = fs::metadata(&node).expect("node").rdev();
@@ -1793,13 +1818,6 @@ fn a_busy_report_names_the_holders_it_finds_and_says_when_it_cannot_look() {
     ] {
         assert!(report.contains(part), "{part}: {report}");
     }
-    // The process scan fails: said so, never a refusal of its own.
-    fs::remove_dir_all(dir.0.join("proc")).expect("proc");
-    let report = tool.busy_report(5);
-    assert!(
-        report.contains("the process scan failed") && report.contains("may be incomplete"),
-        "{report}"
-    );
 }
 
 #[test]
@@ -2315,4 +2333,33 @@ fn the_pin_never_waits_on_a_pipe_at_the_device_path() {
             .is_err_and(|why| why.contains("not the block device"))),
         "{pinned:?}"
     );
+}
+
+#[test]
+fn a_mapping_that_cannot_be_held_open_is_never_bound_or_removed() {
+    // At the map: a hard anomaly, never bound, the mapping left.
+    let lab = Lab::new();
+    lab.rbd.world().pin_fails = true;
+    let refused = lab.map(svc_id()).expect_err("no pin");
+    assert!(refused.contains("cannot be held open"), "{refused}");
+    let claim = lab.claim(svc_id()).expect("claim");
+    assert_eq!(
+        (
+            &claim["fence"]["kind"],
+            &claim["fence"]["reason"],
+            &claim["device"]
+        ),
+        (&json!("hard_anomaly"), &json!("pin_failed"), &Value::Null)
+    );
+    assert_eq!(lab.rbd.removed(), []);
+    assert_eq!(lab.rbd.image_at(0), Some(image(svc_id())));
+    // At an unmap: a hard anomaly, nothing written to the kernel.
+    let lab = Lab::new();
+    lab.map(svc_id()).expect("map");
+    lab.rbd.world().pin_fails = true;
+    let refused = lab.unmap(svc_id()).expect_err("no pin");
+    assert!(refused.contains("cannot be held open"), "{refused}");
+    assert_eq!(lab.fence(svc_id())["reason"], "pin_failed");
+    assert!(!lab.rbd.calls().contains(&"remove 0".to_string()));
+    assert_eq!(lab.rbd.removed(), []);
 }
