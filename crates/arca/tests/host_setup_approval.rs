@@ -310,7 +310,7 @@ fn no_token_or_session_declines_a_host_setup_with_plan_decline() {
 /// setup card: it ends only by the owner's passkey approval or by its own expiry.
 #[test]
 fn the_kernel_never_declines_a_host_setup() {
-    let rig = Rig::new("host-setup-kernel-decline");
+    let rig = Rig::new("hs-kernel-decline");
     let declined = rig.kernel.lock().expect("kernel").decline_action(&rig.id);
     // One comparison, so a failing run shows the answer and whether the card still waits together.
     assert_eq!(

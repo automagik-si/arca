@@ -1014,7 +1014,7 @@ fn a_decline_is_relayed_to_the_linked_host_only() {
 /// page itself gives, and the card still waits there.
 #[test]
 fn a_linked_host_setup_card_is_never_declined_through_the_relay() {
-    let (pair, _owner) = Pair::new("mh-host-setup-decline", BetaTrust::AlphaFile);
+    let (pair, _owner) = Pair::new("mh-hs-decline", BetaTrust::AlphaFile);
     let id = pair
         .beta
         .lock()
@@ -1048,7 +1048,7 @@ fn a_linked_host_setup_card_is_never_declined_through_the_relay() {
 /// decline for it.
 #[test]
 fn a_linked_host_setup_card_is_listed_as_passkey_only() {
-    let (pair, _owner) = Pair::new("mh-host-setup-listed", BetaTrust::AlphaFile);
+    let (pair, _owner) = Pair::new("mh-hs-listed", BetaTrust::AlphaFile);
     let id = pair
         .beta
         .lock()

@@ -1436,7 +1436,7 @@ fn action_proposals_are_listed_next_to_delete_plans_and_decline_removes_one() {
 /// card still waits for the owner's passkey or its own expiry.
 #[test]
 fn the_page_never_declines_a_host_setup_card() {
-    let (rig, _key) = Rig::new("page-host-setup-decline", true);
+    let (rig, _key) = Rig::new("page-hs-decline", true);
     let now = rig.clock.load(Ordering::SeqCst);
     let proposal = rig
         .kernel
@@ -1474,7 +1474,7 @@ fn the_page_never_declines_a_host_setup_card() {
 /// card carries no such mark.
 #[test]
 fn the_page_lists_a_host_setup_card_as_passkey_only() {
-    let (rig, _key) = Rig::new("page-host-setup-listed", true);
+    let (rig, _key) = Rig::new("page-hs-listed", true);
     let now = rig.clock.load(Ordering::SeqCst);
     let setup = rig
         .kernel
