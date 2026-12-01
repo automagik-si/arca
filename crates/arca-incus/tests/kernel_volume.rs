@@ -6,8 +6,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -426,15 +429,60 @@ struct Front {
     socket: PathBuf,
 }
 
+/// The first DELETE the front takes is held: the front says so on `arrived`, cuts the writer off without an answer when
+/// `lose_answer`, and waits for `release`, or 30 seconds at most, before it hands the DELETE to the fake. It says on
+/// `landed` once the fake answered.
+struct Hold {
+    lose_answer: bool,
+    arrived: Sender<()>,
+    release: Receiver<()>,
+    landed: Sender<()>,
+}
+
+/// The test's side of a [`Hold`].
+struct Held {
+    arrived: Receiver<()>,
+    release: Sender<()>,
+    landed: Receiver<()>,
+}
+
+/// The longest a test waits on the front.
+const WAIT: Duration = Duration::from_secs(10);
+
 impl Front {
     fn start(dir: &Path, fake: &FakeIncus) -> Front {
+        Front::with(dir, fake, None)
+    }
+
+    /// A front that holds the first DELETE it takes.
+    fn holding(dir: &Path, fake: &FakeIncus, lose_answer: bool) -> (Front, Held) {
+        let (arrived, arrived_at) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (landed, landed_at) = mpsc::channel();
+        let hold = Hold {
+            lose_answer,
+            arrived,
+            release: released,
+            landed,
+        };
+        let held = Held {
+            arrived: arrived_at,
+            release,
+            landed: landed_at,
+        };
+        (Front::with(dir, fake, Some(hold)), held)
+    }
+
+    fn with(dir: &Path, fake: &FakeIncus, hold: Option<Hold>) -> Front {
         let socket = dir.join("front.sock");
         let listener = UnixListener::bind(&socket).expect("the front's socket");
         let behind = fake.socket().to_path_buf();
+        let hold = Arc::new(Mutex::new(hold));
         thread::spawn(move || {
             for client in listener.incoming().map_while(Result::ok) {
                 let behind = behind.clone();
-                thread::spawn(move || pass_on(client, &behind));
+                let hold = Arc::clone(&hold);
+                thread::spawn(move || pass_on(client, &behind, &hold));
             }
         });
         Front { socket }
@@ -442,7 +490,7 @@ impl Front {
 }
 
 /// Reads one request from `client`, hands it to the fake at `behind` as Incus would take it, and sends the answer back.
-fn pass_on(mut client: UnixStream, behind: &Path) {
+fn pass_on(mut client: UnixStream, behind: &Path, hold: &Mutex<Option<Hold>>) {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
@@ -476,11 +524,26 @@ fn pass_on(mut client: UnixStream, behind: &Path) {
     }
     let mut request = format!("{}\r\n\r\n", lines.join("\r\n")).into_bytes();
     request.extend_from_slice(&body);
+    let held = if method == "DELETE" {
+        hold.lock().expect("the hold").take()
+    } else {
+        None
+    };
+    if let Some(held) = &held {
+        if held.lose_answer {
+            let _ = client.shutdown(Shutdown::Both);
+        }
+        let _ = held.arrived.send(());
+        let _ = held.release.recv_timeout(Duration::from_secs(30));
+    }
     let mut fake = UnixStream::connect(behind).expect("connect to the fake");
     fake.write_all(&request).expect("hand the request on");
     let mut answer = Vec::new();
     fake.read_to_end(&mut answer).expect("the fake's answer");
     let _ = client.write_all(&answer);
+    if let Some(held) = held {
+        let _ = held.landed.send(());
+    }
 }
 
 #[test]
@@ -536,4 +599,27 @@ fn a_volume_name_create_refuses_is_refused_by_every_call_before_any_request_and_
         matches!(gone, Err(IncusError::Status { code: 404, .. })),
         "{gone:?}"
     );
+}
+
+#[test]
+fn a_writer_built_apart_gets_no_request_through_while_a_removal_holds_the_address() {
+    let (dir, fake) = start("turn");
+    let (front, held) = Front::holding(&dir.0, &fake, false);
+    let first = volumes_at(&front.socket, ENTRY);
+    let made = first.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
+    let handle = made.clone();
+    let removing = thread::spawn(move || first.delete(&handle, &removal()));
+    held.arrived.recv_timeout(WAIT).expect("the DELETE is on its way");
+    let other = volumes_at(&front.socket, ENTRY);
+    let before = fake.requests();
+    let create = other.create(PROJECT, POOL, "ws-aa", GIB);
+    let delete = other.delete(&made, &removal());
+    let after = fake.requests();
+    held.release.send(()).expect("the front holds the DELETE");
+    held.landed.recv_timeout(WAIT).expect("the DELETE landed");
+    let removed = removing.join().expect("the first removal ends");
+    refused(create);
+    refused(delete);
+    assert_eq!(after.len(), before.len(), "{:?}", &after[before.len()..]);
+    removed.expect("the first removal finishes");
 }
