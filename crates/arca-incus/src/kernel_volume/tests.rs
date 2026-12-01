@@ -1373,3 +1373,36 @@ fn the_generic_writer_does_not_create_a_kernel_volume() {
         .create(&volume_target("data"), &body)
         .expect("an ordinary volume is created");
 }
+
+#[test]
+fn the_ownership_document_states_the_kernel_volume_rule_and_names_each_test() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/OWNERSHIP.md");
+    let text = fs::read_to_string(path).expect("docs/OWNERSHIP.md exists");
+    let rule = text
+        .split("**Rule ")
+        .find(|rule| rule.starts_with("83.**"))
+        .expect("the kernel volume rule");
+    for named in [
+        INCUS_SOCKET,
+        "features.storage.volumes",
+        "ceph.rbd.backend",
+        "krbd",
+        INCARNATION_KEY,
+        "Unsettled",
+    ] {
+        assert!(rule.contains(named), "the rule names {named}");
+    }
+    let source = rule
+        .split_once("\nSource:")
+        .and_then(|(_, source)| source.split("\n\n").next())
+        .expect("its Source line");
+    let tests: Vec<&str> = include_str!("tests.rs")
+        .split("#[test]\nfn ")
+        .skip(1)
+        .filter_map(|rest| rest.split('(').next())
+        .collect();
+    assert!(tests.len() > 30, "{}", tests.len());
+    for test in tests {
+        assert!(source.contains(test), "the Source line names {test}");
+    }
+}
