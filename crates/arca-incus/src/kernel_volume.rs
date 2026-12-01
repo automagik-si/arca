@@ -10,7 +10,7 @@ use std::io::Read;
 
 use arca_kernel::canon::Digest;
 use arca_kernel::desired::EntryId;
-use arca_kernel::ownership::{IncusKind, KERNEL_ENTRY_KEY, ObjectRef};
+use arca_kernel::ownership::{IncusKind, KERNEL_ENTRY_KEY, KERNEL_RETIRING_KEY, ObjectRef};
 use serde_json::{Value, json};
 
 use crate::read::{IncusError, TIMEOUT, Target, Unconfirmed, checked_envelope};
@@ -32,6 +32,9 @@ const OWN_VOLUMES: &str = "features.storage.volumes";
 #[derive(Clone, PartialEq, Eq)]
 pub struct KernelVolume {
     owned: Owned,
+    /// The volume's document as read under the owner read's ETag, less `used_by`, which Incus works out from other
+    /// objects: every field Incus stores for the volume, its config with the incarnation, and its description.
+    stored: Value,
     used_by: Vec<String>,
 }
 
@@ -120,8 +123,8 @@ impl KernelVolumes {
         self.read_volume(&target)
     }
 
-    /// Deletes a volume this entry owns, as the removal `removal`: it is read again and refused, before any write, while
-    /// Incus names anything in its `used_by`. It is then marked as retiring with `removal` under the ETag of that read,
+    /// Deletes a volume this entry owns, as the removal `removal`: it is read again and refused, before any write, unless
+    /// that read is the volume the handle read (see [`same_volume`]), and while Incus names anything in its `used_by`. It is then marked as retiring with `removal` under the ETag of that read,
     /// deleted through the journal writer, which reads it again immediately before its DELETE, and read once more: only a
     /// 404 is done.
     pub fn delete(&self, volume: &KernelVolume, removal: &Digest) -> Result<(), IncusError> {
@@ -132,6 +135,9 @@ impl KernelVolumes {
             Err(IncusError::Status { code: 404, .. }) => return Ok(()),
             read => read?,
         };
+        if !same_volume(volume, &fresh, removal) {
+            return Err(refused("the volume is not the one the handle read"));
+        }
         if !fresh.used_by.is_empty() {
             return Err(refused(
                 "the volume is in use by an Incus instance or profile",
@@ -208,8 +214,27 @@ impl KernelVolumes {
                 .ok_or_else(|| IncusError::Decode("a used_by item is not text".to_string()))?,
             Some(_) => return Err(IncusError::Decode("used_by is not a list".to_string())),
         };
-        Ok(KernelVolume { owned, used_by })
+        Ok(KernelVolume {
+            owned,
+            stored,
+            used_by,
+        })
     }
+}
+
+/// Whether `fresh` is the volume `handle` read: every stored field the same, the incarnation and the description
+/// included, save this removal's own retiring mark, which `fresh` may carry when `handle` was read before it. The
+/// description is compared here because Incus's volume ETag covers only the name, the type and the config.
+fn same_volume(handle: &KernelVolume, fresh: &KernelVolume, removal: &Digest) -> bool {
+    let mut seen = fresh.stored.clone();
+    let own_mark = fresh.owned.tombstone() == Some(removal.to_hex().as_str());
+    if handle.owned.tombstone().is_none()
+        && own_mark
+        && let Some(config) = seen["config"].as_object_mut()
+    {
+        config.remove(KERNEL_RETIRING_KEY);
+    }
+    seen == handle.stored
 }
 
 /// A new incarnation: 16 random bytes from the kernel's random source, as hex.
