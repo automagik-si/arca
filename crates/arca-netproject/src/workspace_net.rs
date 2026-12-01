@@ -107,7 +107,15 @@ pub fn render(seq: u64, site: &Site, sources: &[Source<'_>]) -> Result<Vec<u8>, 
 /// The file the helper reads: at most [`MAX_BYTES`], every field known and typed, and within [`check`]'s bounds. A
 /// refusal is "no policy": the helper applies nothing of the file, and every table keeps the digest it has.
 pub fn parse(bytes: &[u8], site: &Site) -> Result<WorkspaceNet, String> {
-    let file = serde_json::from_slice::<WorkspaceNet>(bytes).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_BYTES {
+        return Err(format!(
+            "the workspace policy is {} bytes; the helper reads at most {MAX_BYTES}",
+            bytes.len()
+        ));
+    }
+    let file = serde_json::from_slice::<WorkspaceNet>(bytes).map_err(|error| {
+        format!("the workspace policy is not a version {VERSION} file: {error}")
+    })?;
     check(&file, site)?;
     Ok(file)
 }
@@ -116,7 +124,72 @@ pub fn parse(bytes: &[u8], site: &Site) -> Result<WorkspaceNet, String> {
 /// not the /24's first or last, the gateway or the front, links from the same block on ports 1 to 65535, the
 /// receipt's front with 1 to [`MAX_FRONT_PORTS`] ports, and bounded counts. An entry with no slot is held to them too.
 pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
-    let _ = (file, site);
+    let gateway = check_cidr(&site.cidr, &[]).map_err(String::from)?;
+    if file.v != VERSION {
+        return Err(format!(
+            "the workspace policy is version {}, not {VERSION}",
+            file.v
+        ));
+    }
+    if file.workspaces.len() > MAX_WORKSPACES {
+        return Err(format!(
+            "the workspace policy names {} workspaces; a node holds at most {MAX_WORKSPACES}",
+            file.workspaces.len()
+        ));
+    }
+    let edge = |ip: Ipv4Addr| matches!(u32::from(ip) & 0xff, 0 | 0xff);
+    let mut svcs = BTreeSet::new();
+    let mut addrs = BTreeSet::new();
+    for ws in &file.workspaces {
+        let refuse = |why: &str| Err(format!("workspace {:?}: {why}", ws.svc));
+        let svc_ok = ws.svc.len() == 32
+            && ws
+                .svc
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if !svc_ok {
+            return refuse("not a workspace id");
+        }
+        if !svcs.insert(ws.svc.as_str()) {
+            return refuse("named twice");
+        }
+        if !tenant_id_ok(&ws.tenant) {
+            return refuse("its tenant is not a tenant id");
+        }
+        let Some(block) = parse_block(&ws.block, &site.cidr) else {
+            return refuse("its block is not a tenant block of the service subnet");
+        };
+        if !block.holds(ws.addr) || edge(ws.addr) || ws.addr == gateway || ws.addr == site.front {
+            return refuse("its address is not one its block gives a workspace");
+        }
+        if !addrs.insert(ws.addr) {
+            return refuse("its address is another workspace's");
+        }
+        if ws.incoming.len() > MAX_GRANTS {
+            return refuse("it has more links than a workspace may");
+        }
+        let mut grants = BTreeSet::new();
+        for grant in &ws.incoming {
+            if !block.holds(grant.addr) || edge(grant.addr) || grant.addr == ws.addr {
+                return refuse("a link comes from outside its block or from itself");
+            }
+            if grant.port == 0 || !grants.insert((grant.addr, grant.port)) {
+                return refuse("a link names port 0 or is named twice");
+            }
+        }
+        if let Some(front) = &ws.front {
+            let ports = front.ports.iter().collect::<BTreeSet<_>>();
+            if front.addr != site.front {
+                return refuse("its front is not the node's");
+            }
+            if !(1..=MAX_FRONT_PORTS).contains(&front.ports.len())
+                || ports.len() != front.ports.len()
+                || ports.contains(&0)
+            {
+                return refuse("its front names no port, port 0, a port twice or too many ports");
+            }
+        }
+    }
     Ok(())
 }
 
