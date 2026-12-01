@@ -552,4 +552,62 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
+
+    const GOLDEN_EGRESS: &str = include_str!("../tests/golden/workspace-net-v2-egress.json");
+
+    /// Two workspaces render the golden file byte for byte and, with the host's addresses, the golden egress order. Other
+    /// host addresses give other tenant policies and the same file; a held front is a new seq without the front.
+    #[test]
+    fn two_workspaces_render_the_golden_file_and_egress_order() {
+        let site = site();
+        let hosts = hosts(&site, &RECEIPT);
+        let policies = golden_policies(&site, &hosts);
+        let rendered = render(42, &site, &hosts, &golden_sources(&policies, false));
+        assert_eq!(
+            rendered,
+            Ok(Rendered {
+                bytes: GOLDEN.to_vec(),
+                refused: Vec::new(),
+            })
+        );
+        let egress_all = parse(GOLDEN).and_then(|file| {
+            file.entries
+                .into_iter()
+                .map(|entry| {
+                    let ws = entry.read?;
+                    Ok((ws.svc.clone(), json!(egress(&ws, &site, &hosts)?)))
+                })
+                .collect::<Result<serde_json::Map<_, _>, String>>()
+        });
+        assert_eq!(
+            egress_all.map(Value::Object),
+            Ok(serde_json::from_str::<Value>(GOLDEN_EGRESS).unwrap())
+        );
+        for public in [&RECEIPT[..1], &[RECEIPT[0], RECEIPT[1], NEW], &[]] {
+            let other = self::hosts(&site, public);
+            let theirs = golden_policies(&site, &other);
+            // The control: each alternate's policies differ from the ones the golden was rendered from.
+            assert!(
+                theirs
+                    .iter()
+                    .zip(&policies)
+                    .all(|(theirs, ours)| theirs != ours)
+            );
+            let rendered = render(42, &site, &other, &golden_sources(&theirs, false));
+            assert_eq!(rendered.map(|rendered| rendered.bytes), Ok(GOLDEN.to_vec()));
+        }
+        let held = render(43, &site, &hosts, &golden_sources(&policies, true))
+            .and_then(|rendered| parse(&rendered.bytes));
+        let unheld = parse(GOLDEN).map(|mut file| {
+            file.seq = 43;
+            for entry in &mut file.entries {
+                if let Ok(ws) = &mut entry.read {
+                    ws.front = None;
+                }
+            }
+            file
+        });
+        assert!(held.is_ok());
+        assert_eq!(held, unheld);
+    }
 }
