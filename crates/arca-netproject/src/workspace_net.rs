@@ -194,16 +194,20 @@ fn entry(site: &Site, hosts: &Value, source: &Source<'_>) -> Result<Workspace, S
             }
         }
     }
-    let ws = Workspace {
+    let mut ws = Workspace {
         svc: source.svc.into(),
         tenant: source.tenant.into(),
         block: block.text(),
         addr: source.addr,
         internet,
         incoming,
-        front: front.filter(|_| !source.front_held),
+        front,
     };
     check(&ws, site)?;
+    // A held front is held to the front's bounds like any other, then left out: the file opens nothing for it.
+    if source.front_held {
+        ws.front = None;
+    }
     Ok(ws)
 }
 
