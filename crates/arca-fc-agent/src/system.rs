@@ -548,4 +548,21 @@ mod tests {
             .identity(&capitals)
             .expect("the same machine-id");
     }
+
+    #[test]
+    fn an_identity_without_a_machine_id_is_refused_by_the_guest_itself_before_any_step() {
+        let empty = Identity {
+            machine_id: String::new(),
+            ..identity("192.0.2.10/30", "192.0.2.9")
+        };
+        for (role, machine) in [
+            (Role::Workspace, Record::default()),
+            (Role::Workspace, Record::with_file("/etc/machine-id", "\n")),
+            (Role::Runner, Record::default()),
+        ] {
+            let refused = guest(role, &machine).identity(&empty).expect_err("refused");
+            assert!(refused.contains("machine-id"), "{refused}");
+            assert_eq!(machine.steps(), Vec::<String>::new(), "{role:?}");
+        }
+    }
 }
