@@ -1083,6 +1083,11 @@ pub fn ingress(cfg: &ServiceConfig) -> Vec<Value> {
 
 use arca_netproject::tenant::rule;
 
+/// The structured policy of a service's NIC: its ACL is written from it, and a workspace's table from its rule list.
+pub fn policy(_cfg: &ServiceConfig, _hosts: &Value) -> arca_netproject::tenant::TenantPolicy {
+    arca_netproject::tenant::TenantPolicy::default()
+}
+
 /// Reject private ranges outside this service /24 before allowing internet traffic. A tenant's service also rejects
 /// the service /24 outside its tenant's block.
 pub fn egress(cfg: &ServiceConfig, hosts: &Value) -> Vec<Value> {
@@ -4793,6 +4798,24 @@ mod tenant_policy_tests {
             for (direction, rules) in [
                 ("ingress", ingress(&cfg)),
                 ("egress", egress(&cfg, &hosts())),
+            ] {
+                assert_eq!(
+                    serde_json::to_string(&rules).unwrap(),
+                    serde_json::to_string(&golden[name][direction]).unwrap(),
+                    "{name} {direction}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_tenant_policy_writes_the_acl_of_four_tenant_service_shapes_byte_for_byte() {
+        let golden = golden();
+        for (name, cfg) in shapes() {
+            let policy = policy(&cfg, &hosts());
+            for (direction, rules) in [
+                ("ingress", policy.acl_ingress()),
+                ("egress", policy.acl_egress()),
             ] {
                 assert_eq!(
                     serde_json::to_string(&rules).unwrap(),

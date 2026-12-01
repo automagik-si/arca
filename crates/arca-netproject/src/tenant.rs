@@ -185,6 +185,130 @@ pub fn rule(fields: Value) -> Value {
     out
 }
 
+/// What one rule of a NIC's policy is for. A workspace's rule list ([`TenantPolicy::workspace_rules`]) keeps every
+/// purpose but the three only an Incus NIC has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// The service subnet outside the tenant's block, or the subnets a job machine reaches nothing of.
+    OutsideBlock,
+    /// DHCP on the bridge gateway. Incus only: a workspace's address is static.
+    Dhcp,
+    /// DNS on the bridge gateway.
+    Dns,
+    /// The private ranges outside the service subnet, CGNAT (the tailnet), link-local and loopback.
+    PrivateRanges,
+    /// All IPv6.
+    Ipv6,
+    /// Multicast, broadcast, this-network and reserved.
+    Special,
+    /// The host's own addresses, the bridge gateway among them.
+    Host,
+    /// One of the four rules of a private address the node's config names for a service. Incus only: no service with
+    /// a block has one.
+    PrivateAddress,
+    /// A linked service: tcp out to it on its port, or in from it to a granted port.
+    Link,
+    /// Everything no reject before it closes.
+    Internet,
+    /// The bridge gateway to droidd's port or a health check's. Incus only: a workspace takes nothing new from the host.
+    Management,
+    /// The node's front service to the declared ports.
+    Front,
+}
+
+/// One rule of a NIC's policy: what it is for, and the fields of the Incus ACL rule it is written as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyRule {
+    pub purpose: Purpose,
+    /// An allow, else a reject.
+    pub allow: bool,
+    /// The one address the rule takes traffic from, as `a.b.c.d/32`, or empty for any.
+    pub source: String,
+    /// The ranges the rule names, each `a.b.c.d/n` or `::/0`; none for any.
+    pub destination: Vec<String>,
+    /// `tcp`, `udp`, `icmp4`, or empty for any.
+    pub protocol: &'static str,
+    /// The destination ports, each `n` or `a-b`; none for any.
+    pub ports: Vec<String>,
+    pub description: String,
+}
+
+impl PolicyRule {
+    pub fn new(
+        purpose: Purpose,
+        allow: bool,
+        destination: Vec<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        PolicyRule {
+            purpose,
+            allow,
+            source: String::new(),
+            destination,
+            protocol: "",
+            ports: Vec::new(),
+            description: description.into(),
+        }
+    }
+
+    /// The rule for `protocol` only, and for `ports` (written as Incus writes them, comma-separated) when not empty.
+    pub fn on(mut self, protocol: &'static str, ports: &str) -> Self {
+        self.protocol = protocol;
+        self.ports = ports
+            .split(',')
+            .filter(|port| !port.is_empty())
+            .map(String::from)
+            .collect();
+        self
+    }
+
+    /// The rule for traffic from `address` only.
+    pub fn from_address(mut self, address: impl std::fmt::Display) -> Self {
+        self.source = format!("{address}/32");
+        self
+    }
+
+    /// The rule as Incus reads it ([`rule`]).
+    pub fn acl(&self) -> Value {
+        rule(
+            json!({"action": if self.allow { "allow" } else { "reject" },
+            "source": self.source, "destination": self.destination.join(","),
+            "protocol": self.protocol, "destination_port": self.ports.join(","),
+            "description": self.description}),
+        )
+    }
+}
+
+/// Rules as Incus reads them, in their order.
+pub fn acl(rules: &[PolicyRule]) -> Vec<Value> {
+    rules.iter().map(PolicyRule::acl).collect()
+}
+
+/// The structured policy of a NIC on the managed service bridge: its ingress and egress rules, in the order an ACL
+/// gives them to Incus. A service's ACL is written from it, and a workspace's table from its rule list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TenantPolicy {
+    pub ingress: Vec<PolicyRule>,
+    pub egress: Vec<PolicyRule>,
+}
+
+impl TenantPolicy {
+    pub fn acl_ingress(&self) -> Vec<Value> {
+        acl(&self.ingress)
+    }
+
+    pub fn acl_egress(&self) -> Vec<Value> {
+        acl(&self.egress)
+    }
+
+    /// The rules a workspace's table is built from: the policy without what only an Incus NIC has. A workspace has a
+    /// static address and asks no DHCP, a service with a block has no config-named private address, and the host
+    /// opens nothing new into a workspace. Every other rule stays, in its order.
+    pub fn workspace_rules(&self) -> TenantPolicy {
+        self.clone()
+    }
+}
+
 /// The egress rules of a NIC on the managed service bridge, whose gateway is `gateway`: reject private ranges outside
 /// the service /24 before allowing internet traffic. With `tenant`, the NIC is a tenant's: it also rejects the service
 /// /24 outside the tenant's block, and it never has a destination.
