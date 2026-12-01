@@ -138,3 +138,76 @@ fn a_statement_for_another_host_change_list_or_operator_token_approves_no_host_s
     );
     assert!(rig.waiting(), "a refused statement spent the card");
 }
+
+#[test]
+fn the_owners_page_passkey_approves_a_host_setup_once_and_the_answer_names_what_was_approved() {
+    let rig = Rig::new("hs-approve");
+    let statement = rig.statement(HOST, &digest_of(&rig.args), 1);
+    let answer = rig.submit(rig.by_passkey(&statement));
+    let result = answer.as_ref().map(|a| a["result"].clone()).unwrap_or_default();
+    assert_eq!(
+        (
+            result["state"].clone(),
+            result["proposal"].clone(),
+            result["manifest"].clone(),
+            result["executor"].clone(),
+        ),
+        (
+            json!("approved"),
+            json!(rig.id),
+            json!("e".repeat(64)),
+            json!("operator-1")
+        ),
+        "{answer:?}"
+    );
+    conforms(&(verb("host_setup").expect("the verb").result)(), &result).expect("its schema");
+    assert!(!rig.waiting(), "the approved card still waits");
+    // The same statement again finds no card: it ran once.
+    let again = rig.statement(HOST, &digest_of(&rig.args), 2);
+    assert_eq!(code(&rig.submit(rig.by_passkey(&again))), "NoSuchPlan");
+}
+
+#[test]
+fn host_setup_answers_only_from_its_own_live_grant_and_only_once() {
+    let rig = Rig::new("hs-grant");
+    let operator = caller(Scope::Operator);
+    // A direct call carries no grant: refused before anything is read.
+    let direct = rig
+        .handlers
+        .get("host_setup")
+        .map(|handler| handler.call(rig.args.clone(), &operator));
+    assert!(
+        matches!(direct, Some(Err(CallError::Invalid(_)))),
+        "{direct:?}"
+    );
+    // A made-up grant is not one.
+    assert_eq!(
+        code(&rig.executor.run("host_setup", &rig.args, "forged")),
+        "NotApproved"
+    );
+    // The owner's approval arms one grant for these arguments. Another change list or token does not take it, and it
+    // stays for its own.
+    let statement = rig.statement(HOST, &digest_of(&rig.args), 1);
+    let approved = rig
+        .kernel
+        .lock()
+        .expect("kernel")
+        .approve_action(&rig.id, &rig.by_passkey(&statement), NOW)
+        .expect("approved");
+    let other = json!({ "manifest": "e".repeat(64), "executor": "operator-2" });
+    assert_eq!(
+        code(&rig.executor.run("host_setup", &other, &approved.grant)),
+        "NotApproved"
+    );
+    let first = rig.executor.run("host_setup", &rig.args, &approved.grant);
+    assert_eq!(
+        first.as_ref().map(|a| a["state"].clone()).ok(),
+        Some(json!("approved")),
+        "{first:?}"
+    );
+    // The grant is spent: the same call again is not approved.
+    assert_eq!(
+        code(&rig.executor.run("host_setup", &rig.args, &approved.grant)),
+        "NotApproved"
+    );
+}
