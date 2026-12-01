@@ -95,10 +95,12 @@
 
 mod adapter;
 mod answer;
+mod claim;
 mod host;
 mod inventory;
 mod map;
 mod names;
+mod settle;
 mod sweep;
 mod unmap;
 
