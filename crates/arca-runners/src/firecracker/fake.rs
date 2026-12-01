@@ -656,9 +656,13 @@ impl FakeHelper {
                     return Err(refused(format!("workspace {svc} has a live claim")));
                 }
                 let device = format!("/dev/rbd{}", world.ws_maps);
+                let image_id = format!("{:08x}", world.ws_maps);
                 world.ws_maps += 1;
                 world.ws_claims.insert(svc.clone(), device.clone());
-                Ok(json!({ "device": device, "generation": generation }).to_string())
+                Ok(
+                    json!({ "device": device, "imageId": image_id, "generation": generation })
+                        .to_string(),
+                )
             }
             Command::WsUnmap { svc } => {
                 let unmapped = lock(&self.world).ws_claims.remove(svc);
