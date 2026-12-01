@@ -146,13 +146,52 @@ impl KernelVolumes {
                 "the volume is in use by an Incus instance or profile",
             ));
         }
-        let retiring = self.writer.tombstone(&fresh.owned, removal)?;
+        let retiring = self.retire(&fresh, removal)?;
         self.writer.delete(&retiring)?;
         match self.writer.get_etag(target) {
             Err(IncusError::Status { code: 404, .. }) => Ok(()),
             Ok(_) => Err(landed(target, "the volume still reads back".to_string())),
             Err(error) => Err(landed(target, format!("the read-back failed: {error}"))),
         }
+    }
+
+    /// Marks `fresh` as retiring with `removal` under the ETag of the read that compared it, and reads the mark back with
+    /// every other stored field unchanged. Incus 7.6 decodes a volume's PATCH into a struct whose description is a plain
+    /// string and stores it as sent, so the PATCH names the description that read showed; it merges only the config.
+    fn retire(&self, fresh: &KernelVolume, removal: &Digest) -> Result<Owned, IncusError> {
+        let mark = removal.to_hex();
+        match fresh.owned.tombstone() {
+            Some(own) if own == mark => return Ok(fresh.owned.clone()),
+            Some(_) => return Err(refused("the volume carries another removal's mark")),
+            None => {}
+        }
+        let target = fresh.target();
+        let (project, name) = (target.project.as_str(), target.name.as_str());
+        let pool = target.parent.as_deref().unwrap_or_default();
+        if ![project, pool, name].into_iter().all(plain_name) {
+            return Err(refused("a volume name is not plain"));
+        }
+        let url = format!("/1.0/storage-pools/{pool}/volumes/custom/{name}?project={project}");
+        let mut body = json!({ "config": { KERNEL_RETIRING_KEY: mark } });
+        if let Some(description) = fresh.stored.get("description") {
+            body["description"] = description.clone();
+        }
+        let etag = Some(fresh.owned.etag());
+        let framed = self
+            .writer
+            .send_checked("PATCH", &url, etag, Some(&body), TIMEOUT)?;
+        checked_envelope(&framed.into_raw())?;
+        let marked = self
+            .read_volume(target)
+            .map_err(|error| landed(target, format!("the read-back failed: {error}")))?;
+        if marked.owned.tombstone() != Some(mark.as_str()) || !same_volume(fresh, &marked, removal)
+        {
+            return Err(landed(
+                target,
+                "the read-back is not the volume with its retiring mark".to_string(),
+            ));
+        }
+        Ok(marked.owned)
     }
 
     /// Refuses a volume whose project is outside the writer's family, before any request, or does not set

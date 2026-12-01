@@ -1911,6 +1911,8 @@ it; and while `used_by` names anything, so a volume an Incus instance or profile
 ETag covers only the name, the type and the config (`storagePoolVolumeGet`, `storagePoolVolumePut` and
 `storagePoolVolumePatch` in `cmd/incusd/storage_volumes.go`), so the description is compared by the writer itself. It then
 sets the retiring mark to the removal's digest with a PATCH under `If-Match` of the ETag it just verified (Rule 6). Incus
+7.6 stores a volume PATCH's description as sent, an omitted one as empty, and merges only its config, so the PATCH names
+the description that read showed, and the mark's read-back must show every other stored field unchanged. Incus
 checks `If-Match` on a volume's PUT and PATCH only, not on its POST or DELETE, so the DELETE is the journal writer's,
 which reads the volume again immediately before and requires that mark (Rule 18). Only this removal sets that mark, and
 only after it compared the incarnation, so a volume made again at the address carries none. A last read must answer
@@ -1938,8 +1940,9 @@ tests `a_kernel_volume_is_made_block_with_the_entrys_mark_and_reads_back_as_that
 `the_pool_lookup_ends_within_the_writers_budget_and_asks_nothing_of_the_volume`,
 `a_removal_replayed_after_its_volume_is_gone_is_done_and_sends_nothing`,
 `an_old_removal_never_deletes_a_volume_made_again_at_its_address`,
-`a_removal_never_deletes_a_volume_changed_since_its_read_nor_after_its_own_mark` and
-`the_ownership_document_states_the_kernel_volume_rule_and_names_each_test_of_it` in
+`a_removal_never_deletes_a_volume_changed_since_its_read_nor_after_its_own_mark`,
+`the_ownership_document_states_the_kernel_volume_rule_and_names_each_test_of_it` and
+`a_removal_keeps_the_volumes_description_through_its_retiring_mark_and_finishes_with_its_handle` in
 `crates/arca-incus/tests/kernel_volume.rs`.
 
 ## Out of scope
