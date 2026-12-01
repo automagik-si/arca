@@ -127,7 +127,11 @@ impl KernelVolumes {
     pub fn delete(&self, volume: &KernelVolume, removal: &Digest) -> Result<(), IncusError> {
         let target = volume.target();
         self.boundary(target)?;
-        let fresh = self.read_volume(target)?;
+        // A volume already gone is done, as the last read below rules, so a removal replayed after its DELETE finishes.
+        let fresh = match self.read_volume(target) {
+            Err(IncusError::Status { code: 404, .. }) => return Ok(()),
+            read => read?,
+        };
         if !fresh.used_by.is_empty() {
             return Err(refused(
                 "the volume is in use by an Incus instance or profile",
