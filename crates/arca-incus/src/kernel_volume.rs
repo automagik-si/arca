@@ -9,6 +9,7 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use arca_kernel::canon::Digest;
 use arca_kernel::desired::EntryId;
@@ -74,16 +75,35 @@ impl KernelVolume {
 #[derive(Debug, Clone)]
 pub struct KernelVolumes {
     writer: UnixIncusWriter,
+    /// The turn of this entry's writes, one at a time, shared by every clone: a create, or a delete from its first read
+    /// through its DELETE and the read that shows it done.
+    turn: Arc<Mutex<()>>,
 }
 
 impl KernelVolumes {
     /// A writer for the entry `writer` writes for, within its project family.
     pub fn new(writer: UnixIncusWriter) -> Self {
-        Self { writer }
+        Self {
+            writer,
+            turn: Arc::default(),
+        }
+    }
+
+    /// Takes the turn of this entry's writes. One that another call holds is refused before any request: no second
+    /// removal or create at a volume's address runs between a removal's last read and its DELETE.
+    fn turn(&self) -> Result<MutexGuard<'_, ()>, IncusError> {
+        match self.turn.try_lock() {
+            Ok(turn) => Ok(turn),
+            // A call that panicked left nothing in memory to repair: the next one reads Incus again.
+            Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => Err(refused(
+                "another write of this entry's volumes is in flight",
+            )),
+        }
     }
 
     /// Makes the block volume `name` of `size` bytes (above zero) in `pool` of `project`, carrying this entry's mark and
-    /// a new incarnation and nothing else, and reads it back with that incarnation.
+    /// a new incarnation and nothing else, and reads it back with that incarnation. It runs in the entry's turn.
     pub fn create(
         &self,
         project: &str,
@@ -94,6 +114,7 @@ impl KernelVolumes {
         if size == 0 {
             return Err(refused("a volume has a size"));
         }
+        let _turn = self.turn()?;
         let target = volume(project, pool, name);
         self.boundary(&target)?;
         let incarnation = new_incarnation()?;
@@ -126,7 +147,7 @@ impl KernelVolumes {
     }
 
     /// Deletes a volume this entry owns, as the removal `removal`. A handle read for another entry is refused before any
-    /// request. The volume is read again: a volume already gone is done, and
+    /// request. The rest runs in the entry's turn. The volume is read again: a volume already gone is done, and
     /// one that is not the volume the handle read (every stored field, save this removal's own retiring mark), or that
     /// Incus names anything in the `used_by` of, is refused before any write. It is then marked as retiring with `removal`
     /// under the ETag of that read, deleted through the journal writer, which reads it again immediately before its
@@ -135,6 +156,7 @@ impl KernelVolumes {
         if volume.entry() != self.writer.entry() {
             return Err(refused("the volume was read for another entry"));
         }
+        let _turn = self.turn()?;
         let target = volume.target();
         self.boundary(target)?;
         // A volume already gone is done, as the last read below rules, so a removal replayed after its DELETE finishes.

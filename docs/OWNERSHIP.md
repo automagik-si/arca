@@ -1920,8 +1920,13 @@ only after it compared the incarnation, so a volume made again at the address ca
 404, or the delete is a write that landed unconfirmed. A removal stopped after its mark finishes with the same digest,
 and no other digest takes the volume over.
 Concurrent writers: the kernel is the only writer of a tenant project's features (Rules 30, 43 and 62) and, through the
-entry's own writer, of the entry's volumes (Rule 5). A caller holds the kernel's write gate across each call, so no
-other Arca write to the volume or its project lands between this writer's reads and its writes. Against a writer
+entry's own writer, of the entry's volumes (Rule 5). The writer runs its entry's writes one at a time, a turn shared by
+every clone of it: a create holds it throughout, and a delete from its first read of the volume through its DELETE and
+the read that answers 404. A call that finds the turn held is refused before any request, so no second removal and no
+create at the address runs between a removal's last read and its DELETE, and a DELETE that has not answered keeps the
+turn. A create also needs the name free, so it cannot follow a DELETE whose answer was lost until Incus no longer has
+the volume. A caller holds the kernel's write gate across each call, so no other Arca write to the volume or its project
+lands between this writer's reads and its writes. Against a writer
 outside Arca the guarantee is narrower: a config change between the compared read and the mark is refused by Incus with
 412, but a description change there, or a delete and a create at the address between the last read and the DELETE, is
 not caught (the gap of Rule 18). The project check is a read, not a lock: Incus refuses to turn a feature off while the
@@ -1943,8 +1948,9 @@ tests `a_kernel_volume_is_made_block_with_the_entrys_mark_and_reads_back_as_that
 `an_old_removal_never_deletes_a_volume_made_again_at_its_address`,
 `a_removal_never_deletes_a_volume_changed_since_its_read_nor_after_its_own_mark`,
 `the_ownership_document_states_the_kernel_volume_rule_and_names_each_test_of_it`,
-`a_removal_keeps_the_volumes_description_through_its_retiring_mark_and_finishes_with_its_handle` and
-`a_handle_read_for_another_entry_is_refused_by_delete_before_any_request` in
+`a_removal_keeps_the_volumes_description_through_its_retiring_mark_and_finishes_with_its_handle`,
+`a_handle_read_for_another_entry_is_refused_by_delete_before_any_request` and
+`a_late_delete_never_removes_a_volume_made_again_while_it_was_on_its_way` in
 `crates/arca-incus/tests/kernel_volume.rs`.
 
 ## Out of scope
