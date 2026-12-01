@@ -1324,7 +1324,9 @@ impl FakeIncus {
     /// is a sync 200 with empty metadata and names no operation. Until a test calls this, such a create is answered 202 with
     /// an operation, as the older suites expect.
     pub fn answer_volume_creates_sync(&self) {
-        self.shared.sync_volume_creates.store(true, Ordering::SeqCst);
+        self.shared
+            .sync_volume_creates
+            .store(true, Ordering::SeqCst);
     }
 
     /// Replaces the server document `GET /1.0` answers, as a change of the daemon's addresses or certificate does.

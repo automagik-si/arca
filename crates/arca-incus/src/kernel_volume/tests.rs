@@ -38,8 +38,7 @@ const ENTRY: &str = "ws-entry";
 const GIB: u64 = 1 << 30;
 const PID: u64 = 4242;
 /// The warning every made volume carries for an operator who finds it in Incus.
-const WARNING: &str =
-    "Arca workspace data. Arca maps it to one microVM: do not attach, copy, change or delete it by hand.";
+const WARNING: &str = "Arca workspace data. Arca maps it to one microVM: do not attach, copy, change or delete it by hand.";
 
 /// A fresh temporary directory, removed when the test ends.
 struct Scratch(PathBuf);
@@ -50,10 +49,8 @@ impl Scratch {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .subsec_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "arca-kvol-{}-{nanos}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("arca-kvol-{}-{nanos}-{tag}", std::process::id()));
         fs::create_dir_all(&dir).expect("create the scratch directory");
         Scratch(dir)
     }
@@ -323,7 +320,8 @@ fn serve(
                 .iter()
                 .position(|rule| {
                     rule.method == method
-                        && (target == rule.prefix || !rule.exact && target.starts_with(&rule.prefix))
+                        && (target == rule.prefix
+                            || !rule.exact && target.starts_with(&rule.prefix))
                 })
                 .map(|at| table.remove(at).act)
         };
@@ -481,8 +479,10 @@ fn collection() -> String {
 
 /// The body of an error Incus renders itself: its envelope, with the status as its code.
 fn incus_error(status: u16) -> Vec<u8> {
-    serde_json::to_vec(&json!({"type": "error", "status": "", "status_code": 0, "operation": "",
-        "error_code": status, "error": "refused by the test", "metadata": null}))
+    serde_json::to_vec(
+        &json!({"type": "error", "status": "", "status_code": 0, "operation": "",
+        "error_code": status, "error": "refused by the test", "metadata": null}),
+    )
     .expect("an envelope")
 }
 
@@ -529,7 +529,10 @@ fn a_name_is_ws_svc_and_a_canonical_incarnation_within_64_bytes() {
     assert_eq!(text.len(), 62, "{text}");
     assert!(text.starts_with(&format!("ws-{SVC}-")), "{text}");
     assert!(
-        matches!(text.as_bytes()[61], b'a' | b'e' | b'i' | b'm' | b'q' | b'u' | b'y' | b'4'),
+        matches!(
+            text.as_bytes()[61],
+            b'a' | b'e' | b'i' | b'm' | b'q' | b'u' | b'y' | b'4'
+        ),
         "{text}"
     );
     assert_eq!(VolumeName::parse(text), Some(name.clone()));
@@ -560,8 +563,14 @@ fn the_fake_refuses_a_name_incus_refuses() {
     assert_eq!(lab.raw("POST", &url, Some(&body(name.as_str()))), 200);
     for (wrong, why) in [
         (format!("{}abc", name.as_str()), "over 64 bytes"),
-        (format!("{}-", &name.as_str()[..40]), "a last character that is not alphanumeric"),
-        ("-ws".to_string(), "a first character that is not alphanumeric"),
+        (
+            format!("{}-", &name.as_str()[..40]),
+            "a last character that is not alphanumeric",
+        ),
+        (
+            "-ws".to_string(),
+            "a first character that is not alphanumeric",
+        ),
         ("ws one".to_string(), "white space"),
         ("ws$one".to_string(), "a reserved character"),
     ] {
@@ -621,7 +630,13 @@ fn a_create_sets_the_operator_warning_description() {
     );
     let read_back = volumes.advance(&spec(), &made, Duration::ZERO);
     assert!(
-        !matches!(read_back, Ok(Settle { state: Create::Live { .. }, .. })),
+        !matches!(
+            read_back,
+            Ok(Settle {
+                state: Create::Live { .. },
+                ..
+            })
+        ),
         "a read-back without the warning is not live: {read_back:?}"
     );
 }
@@ -673,7 +688,10 @@ fn a_post_goes_only_with_its_own_plan_recorded() {
         pid: PID,
     };
     let refused = begun.post(&other);
-    assert!(matches!(refused, Err(IncusError::Refused(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(IncusError::Refused(_))),
+        "{refused:?}"
+    );
     assert_eq!(lab.reached("POST"), 0);
     let (name, made) = post(&volumes, &spec());
     assert_eq!(made, Create::Made { name });
@@ -689,12 +707,19 @@ fn a_lost_create_reply_is_unsettled_though_the_row_reads_back() {
         Some(json!({"state": "unsettled", "name": name.as_str(), "pid": PID})),
         "a lost reply is unsettled"
     );
-    assert_eq!(lab.stored(&name)["name"], name.as_str(), "the row reads back");
+    assert_eq!(
+        lab.stored(&name)["name"],
+        name.as_str(),
+        "the row reads back"
+    );
     let state = state.expect("a state");
     let next = volumes
         .advance(&spec(), &state, Duration::ZERO)
         .expect("advance");
-    assert_eq!(next.state, state, "a row that reads back never makes it live");
+    assert_eq!(
+        next.state, state,
+        "a row that reads back never makes it live"
+    );
 }
 
 /// An error envelope from Incus to the POST ends the create: with no row it is gone, and a 409 is an anomaly.
@@ -705,7 +730,11 @@ fn a_reply_ends_the_create(status: u16) {
     let state = state.expect("a state");
     if status == 409 {
         let anomaly = json!({"state": "anomaly", "name": name.as_str(), "why": "name_taken"});
-        assert_eq!(kept(&state), anomaly, "a 409 at a fresh name is its own anomaly");
+        assert_eq!(
+            kept(&state),
+            anomaly,
+            "a 409 at a fresh name is its own anomaly"
+        );
         let read: Create = serde_json::from_value(anomaly).expect("the record reads back");
         assert_eq!(read, state);
         let before = lab.fake.requests().len();
@@ -714,12 +743,14 @@ fn a_reply_ends_the_create(status: u16) {
             code: 409,
         };
         for recorded in [&state, &ended] {
-            let next = volumes
-                .advance(&spec(), recorded, DAY)
-                .expect("advance");
+            let next = volumes.advance(&spec(), recorded, DAY).expect("advance");
             assert_eq!(kept(&next.state), kept(&state));
         }
-        assert_eq!(lab.fake.requests().len(), before, "an anomaly sends nothing");
+        assert_eq!(
+            lab.fake.requests().len(),
+            before,
+            "an anomaly sends nothing"
+        );
         return;
     }
     assert_eq!(
@@ -789,7 +820,11 @@ fn an_unanswered_create_stays_unsettled_while_the_pid_holds() {
         "a day later, with the same daemon, it stays unsettled and only alerts"
     );
     let early = volumes
-        .advance(&spec(), state.as_ref().expect("a state"), Duration::from_secs(60))
+        .advance(
+            &spec(),
+            state.as_ref().expect("a state"),
+            Duration::from_secs(60),
+        )
         .expect("advance");
     assert!(!early.alert);
     assert_eq!(lab.reached("POST"), 0, "no request names the volume again");
@@ -840,7 +875,11 @@ fn a_recovered_plan_is_never_posted() {
         json!({"state": "unsettled", "name": name.as_str(), "pid": PID}),
         "a plan read back from a record may have been posted, so it is unsettled"
     );
-    assert_eq!(lab.fake.requests().len(), before, "and nothing is sent for it");
+    assert_eq!(
+        lab.fake.requests().len(),
+        before,
+        "and nothing is sent for it"
+    );
 }
 
 #[test]
@@ -879,7 +918,10 @@ fn a_read_refuses_a_volume_carrying_a_retiring_mark() {
     let (name, state) = live(&volumes);
     assert!(volumes.read(&spec(), &state).is_ok());
     let mark = json!({"config": {"user.arcakernel.retiring": "0".repeat(64)}});
-    assert_eq!(lab.raw("PATCH", &volume_url(&spec(), &name), Some(&mark)), 200);
+    assert_eq!(
+        lab.raw("PATCH", &volume_url(&spec(), &name), Some(&mark)),
+        200
+    );
     let read = volumes.read(&spec(), &state);
     assert!(
         matches!(read, Err(IncusError::Refused(_))),
@@ -896,7 +938,10 @@ fn a_volume_not_the_entrys_own_block_volume_is_not_read() {
     assert_eq!(read.entry, EntryId(ENTRY.to_string()));
     let refused = |volumes: &KernelVolumes, why: &str| {
         let read = volumes.read(&spec(), &state);
-        assert!(matches!(read, Err(IncusError::Refused(_))), "{why}: {read:?}");
+        assert!(
+            matches!(read, Err(IncusError::Refused(_))),
+            "{why}: {read:?}"
+        );
     };
     refused(&lab.volumes("another-entry"), "another entry's");
     let retained = KernelVolumes::new(
@@ -919,10 +964,16 @@ fn a_volume_not_the_entrys_own_block_volume_is_not_read() {
     let url = volume_url(&spec(), &name);
     for (change, why) in [
         (json!({"user.arca.template": "x"}), "another system's key"),
-        (json!({"user.arcakernel.incarnation": "aaaa"}), "another incarnation"),
+        (
+            json!({"user.arcakernel.incarnation": "aaaa"}),
+            "another incarnation",
+        ),
         (json!({KERNEL_ENTRY_KEY: ""}), "no mark"),
     ] {
-        assert_eq!(lab.raw("PATCH", &url, Some(&json!({"config": change}))), 200);
+        assert_eq!(
+            lab.raw("PATCH", &url, Some(&json!({"config": change}))),
+            200
+        );
         refused(&volumes, why);
     }
     let filesystem = VolumeName::fresh(SVC).expect("a name");
@@ -930,7 +981,10 @@ fn a_volume_not_the_entrys_own_block_volume_is_not_read() {
         "config": {KERNEL_ENTRY_KEY: ENTRY, "user.arcakernel.incarnation": filesystem.incarnation()}});
     assert_eq!(lab.raw("POST", &collection(), Some(&body)), 200);
     let read = volumes.read(&spec(), &Create::Live { name: filesystem });
-    assert!(matches!(read, Err(IncusError::Refused(_))), "not a block volume: {read:?}");
+    assert!(
+        matches!(read, Err(IncusError::Refused(_))),
+        "not a block volume: {read:?}"
+    );
     for state in [
         Create::Made { name: name.clone() },
         Create::Retiring { name: name.clone() },
@@ -953,7 +1007,11 @@ fn refused_on_every_call(lab: &Lab, volumes: &KernelVolumes, spec: &Spec, why: &
     let name = VolumeName::fresh(SVC).expect("a name");
     let (before, posts) = (lab.volume_requests(), lab.reached("POST"));
     let begun = volumes.begin(spec, &name);
-    assert!(matches!(begun, Err(IncusError::Refused(_))), "begin, {why}: {:?}", begun.err());
+    assert!(
+        matches!(begun, Err(IncusError::Refused(_))),
+        "begin, {why}: {:?}",
+        begun.err()
+    );
     for state in [
         Create::Made { name: name.clone() },
         Create::EndedErr {
@@ -962,11 +1020,21 @@ fn refused_on_every_call(lab: &Lab, volumes: &KernelVolumes, spec: &Spec, why: &
         },
     ] {
         let next = volumes.advance(spec, &state, Duration::ZERO);
-        assert!(matches!(next, Err(IncusError::Refused(_))), "advance, {why}: {next:?}");
+        assert!(
+            matches!(next, Err(IncusError::Refused(_))),
+            "advance, {why}: {next:?}"
+        );
     }
     let read = volumes.read(spec, &Create::Live { name });
-    assert!(matches!(read, Err(IncusError::Refused(_))), "read, {why}: {read:?}");
-    assert_eq!(lab.volume_requests(), before, "{why}: no request names a volume");
+    assert!(
+        matches!(read, Err(IncusError::Refused(_))),
+        "read, {why}: {read:?}"
+    );
+    assert_eq!(
+        lab.volume_requests(),
+        before,
+        "{why}: no request names a volume"
+    );
     assert_eq!(lab.reached("POST"), posts, "{why}");
 }
 
@@ -975,7 +1043,12 @@ fn a_project_outside_the_family_gets_no_request_at_all() {
     let lab = Lab::new("outside");
     let volumes = lab.volumes(ENTRY);
     let before = lab.fake.requests().len();
-    refused_on_every_call(&lab, &volumes, &spec_in(OUTSIDE, POOL), "outside the family");
+    refused_on_every_call(
+        &lab,
+        &volumes,
+        &spec_in(OUTSIDE, POOL),
+        "outside the family",
+    );
     assert_eq!(
         lab.fake.requests().len(),
         before,
@@ -1007,9 +1080,11 @@ fn the_pool_must_be_the_ceph_pool_the_hosts_map_from() {
     let lab = Lab::new("osd");
     let volumes = lab.volumes(ENTRY);
     live(&volumes);
-    lab.fake.set_pool_config(POOL, "ceph.osd.pool_name", "other");
+    lab.fake
+        .set_pool_config(POOL, "ceph.osd.pool_name", "other");
     refused_on_every_call(&lab, &volumes, &spec(), "another OSD pool");
-    lab.fake.set_pool_config(POOL, "ceph.osd.pool_name", "incus");
+    lab.fake
+        .set_pool_config(POOL, "ceph.osd.pool_name", "incus");
     lab.fake.set_pool_config(POOL, "ceph.cluster_name", "other");
     refused_on_every_call(&lab, &volumes, &spec(), "another Ceph cluster");
 }
@@ -1095,8 +1170,10 @@ fn a_reply_that_is_not_the_daemons_envelope_leaves_the_create_unsettled() {
         (200, b"{}".to_vec(), "a 200 that is no sync envelope"),
         (
             202,
-            serde_json::to_vec(&json!({"type": "async", "status_code": 100, "operation": "/1.0/operations/x"}))
-                .expect("a body"),
+            serde_json::to_vec(
+                &json!({"type": "async", "status_code": 100, "operation": "/1.0/operations/x"}),
+            )
+            .expect("a body"),
             "an operation",
         ),
     ] {
@@ -1135,8 +1212,9 @@ fn a_404_that_is_not_the_daemons_envelope_settles_nothing() {
 fn a_boundary_answer_that_is_not_the_daemons_envelope_is_not_believed() {
     let lab = Lab::new("plain-200");
     let volumes = lab.volumes(ENTRY);
-    let bare = serde_json::to_vec(&json!({"metadata": {"config": {"features.storage.volumes": "true"}}}))
-        .expect("a body");
+    let bare =
+        serde_json::to_vec(&json!({"metadata": {"config": {"features.storage.volumes": "true"}}}))
+            .expect("a body");
     lab.front.only(
         "GET",
         &format!("/1.0/projects/{TENANT}"),
@@ -1153,7 +1231,11 @@ fn a_boundary_answer_that_is_not_the_daemons_envelope_is_not_believed() {
 }
 
 /// Builds the module on a writer at `socket` with `local` as configured, and counts the requests that reached the fake.
-fn endpoint(lab: &Lab, socket: &Path, local: Option<bool>) -> (Result<KernelVolumes, IncusError>, usize) {
+fn endpoint(
+    lab: &Lab,
+    socket: &Path,
+    local: Option<bool>,
+) -> (Result<KernelVolumes, IncusError>, usize) {
     let before = lab.fake.requests().len();
     let built = KernelVolumes::new(lab.writer_at(socket, ENTRY), local);
     (built, lab.fake.requests().len() - before)
@@ -1163,13 +1245,25 @@ fn endpoint(lab: &Lab, socket: &Path, local: Option<bool>) -> (Result<KernelVolu
 fn only_the_local_daemons_own_socket_is_an_endpoint() {
     let lab = Lab::new("socket");
     let (built, _) = endpoint(&lab, &lab.front.socket, Some(true));
-    assert!(built.is_ok(), "the local daemon's own socket: {:?}", built.err());
+    assert!(
+        built.is_ok(),
+        "the local daemon's own socket: {:?}",
+        built.err()
+    );
     let user = lab.front.socket.with_extension("sock.user");
     UnixListener::bind(&user).expect("a second socket");
     for (socket, local, why) in [
-        (lab.fake.socket().to_path_buf(), Some(true), "another socket, said local"),
+        (
+            lab.fake.socket().to_path_buf(),
+            Some(true),
+            "another socket, said local",
+        ),
         (user, None, "the daemon's other socket"),
-        (lab.front.socket.clone(), Some(false), "a socket configured as not local"),
+        (
+            lab.front.socket.clone(),
+            Some(false),
+            "a socket configured as not local",
+        ),
     ] {
         let (built, reached) = endpoint(&lab, &socket, local);
         assert!(
@@ -1270,9 +1364,14 @@ fn the_generic_writer_neither_changes_nor_retires_a_kernel_volume() {
     let ordinary = volume_target("data");
     let body = json!({"name": "data", "type": "custom", "content_type": "block",
         "config": {"size": "1GiB", KERNEL_ENTRY_KEY: ENTRY}});
-    let owned = generic.create(&ordinary, &body).expect("an ordinary volume");
     let owned = generic
-        .patch(&owned, &BTreeMap::from([("user.note".to_string(), Some("x".to_string()))]))
+        .create(&ordinary, &body)
+        .expect("an ordinary volume");
+    let owned = generic
+        .patch(
+            &owned,
+            &BTreeMap::from([("user.note".to_string(), Some("x".to_string()))]),
+        )
         .expect("an ordinary volume takes a change");
     let owned = generic.tombstone(&owned, &plan()).expect("and a tombstone");
     generic.delete(&owned).expect("and goes");
@@ -1294,9 +1393,15 @@ fn the_generic_writer_neither_changes_nor_retires_a_kernel_volume() {
             );
         };
         let drop_key = BTreeMap::from([(INCARNATION_KEY.to_string(), None)]);
-        refused(generic.patch(&owned, &drop_key), "a PATCH dropping the incarnation");
+        refused(
+            generic.patch(&owned, &drop_key),
+            "a PATCH dropping the incarnation",
+        );
         let drop_mark = BTreeMap::from([(KERNEL_ENTRY_KEY.to_string(), None)]);
-        refused(generic.patch(&owned, &drop_mark), "a PATCH dropping the mark");
+        refused(
+            generic.patch(&owned, &drop_mark),
+            "a PATCH dropping the mark",
+        );
         let note = BTreeMap::from([("user.note".to_string(), Some("x".to_string()))]);
         refused(generic.patch(&owned, &note), "any PATCH");
         refused(generic.tombstone(&owned, &plan()), "a tombstone");
@@ -1315,7 +1420,12 @@ fn the_generic_writer_neither_changes_nor_retires_a_kernel_volume() {
             "a DELETE of {}: {deleted:?}",
             target.name
         );
-        assert_eq!(writes(&lab), before_delete, "nothing deleted {}", target.name);
+        assert_eq!(
+            writes(&lab),
+            before_delete,
+            "nothing deleted {}",
+            target.name
+        );
         assert_eq!(lab.stored_at(&url)["name"], target.name.as_str());
     }
 }

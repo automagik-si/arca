@@ -293,7 +293,11 @@ impl UnixIncusWriter {
     }
 
     /// The class `config` gives `target` for this writer: its retained entries are retained.
-    pub(crate) fn owner_class(&self, target: &Target, config: &BTreeMap<String, String>) -> OwnerClass {
+    pub(crate) fn owner_class(
+        &self,
+        target: &Target,
+        config: &BTreeMap<String, String>,
+    ) -> OwnerClass {
         classify_object(target, config, &self.retained)
     }
 
@@ -1054,8 +1058,9 @@ impl UnixIncusWriter {
             return Err(refused("the write body is over the size cap"));
         }
         let connection = if keep { "" } else { "Connection: close\r\n" };
-        let mut head =
-            format!("{method} {url} HTTP/1.1\r\nHost: incus\r\nAccept: application/json\r\n{connection}");
+        let mut head = format!(
+            "{method} {url} HTTP/1.1\r\nHost: incus\r\nAccept: application/json\r\n{connection}"
+        );
         if let Some(tag) = if_match {
             if !plain(tag) {
                 return Err(refused("an ETag that is not plain text"));

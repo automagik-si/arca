@@ -2,9 +2,9 @@
 //! read only as the writer's entry's own (OWNERSHIP Rule 83). This module makes and reads; it never changes or removes one.
 
 use std::fs::{self, File};
+use std::io::Read;
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
-use std::io::Read;
 use std::time::Duration;
 
 use arca_kernel::desired::EntryId;
@@ -23,8 +23,7 @@ pub const BLOCK: &str = "block";
 /// The key that carries a volume's incarnation, the last part of its name. Incus gives a volume no uuid.
 pub const INCARNATION_KEY: &str = "user.arcakernel.incarnation";
 /// The description every made volume carries, for an operator who finds it in Incus.
-pub const DESCRIPTION: &str =
-    "Arca workspace data. Arca maps it to one microVM: do not attach, copy, change or delete it by hand.";
+pub const DESCRIPTION: &str = "Arca workspace data. Arca maps it to one microVM: do not attach, copy, change or delete it by hand.";
 /// The local Incus daemon's own socket: the only endpoint a kernel volume is written through.
 pub const INCUS_SOCKET: &str = "/var/lib/incus/unix.socket";
 /// Past this long, an unsettled create is worth an alert. Time never settles one.
@@ -79,7 +78,10 @@ impl VolumeName {
 }
 
 fn lower_hex(text: &str) -> bool {
-    text.len() == 32 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn base32(bytes: &[u8; 16]) -> String {
@@ -215,7 +217,9 @@ impl KernelVolumes {
             return Err(refused("the Incus endpoint is configured as not local"));
         }
         if writer.socket != local_socket() {
-            return Err(refused("the Incus endpoint is not the local daemon's own socket"));
+            return Err(refused(
+                "the Incus endpoint is not the local daemon's own socket",
+            ));
         }
         let kind = fs::symlink_metadata(&writer.socket)
             .map_err(|_| refused("the local daemon's socket is not there"))?
@@ -230,9 +234,7 @@ impl KernelVolumes {
             || environment["server_clustered"] != Value::Bool(false)
             || !environment["server_pid"].is_u64()
         {
-            return Err(refused(
-                "the daemon is not a lone Incus that names its pid",
-            ));
+            return Err(refused("the daemon is not a lone Incus that names its pid"));
         }
         Ok(volumes)
     }
@@ -468,8 +470,8 @@ impl Begun {
         let timeout = self.writer.request_timeout(POST_TIMEOUT);
         let framed = match self.connection.last(&self.request, timeout) {
             Ok(framed) => framed,
-            Err(Unanswered::NotSent(_)) => return Ok(Create::NotSent { name }),
-            Err(Unanswered::MaybeSent(_)) => return Ok(Create::Unsettled { name, pid }),
+            Err(Unanswered::NotSent) => return Ok(Create::NotSent { name }),
+            Err(Unanswered::MaybeSent) => return Ok(Create::Unsettled { name, pid }),
         };
         Ok(match strict_envelope(&framed.into_raw()) {
             Ok(_) => Create::Made { name },

@@ -317,8 +317,8 @@ impl Read for Timed {
 #[cfg(feature = "write")]
 #[derive(Debug)]
 pub(crate) enum Unanswered {
-    NotSent(IncusError),
-    MaybeSent(IncusError),
+    NotSent,
+    MaybeSent,
 }
 
 #[cfg(feature = "write")]
@@ -348,17 +348,15 @@ impl Kept {
     /// Sends the last request and reads its answer, which ends the connection. Before a byte of it is written, a
     /// connection the daemon closed or said it closes, or one holding bytes no request asked for, sends nothing.
     pub(crate) fn last(mut self, request: &[u8], timeout: Duration) -> Result<Framed, Unanswered> {
-        guard_request(request).map_err(Unanswered::NotSent)?;
-        if timeout.is_zero() {
-            return Err(Unanswered::NotSent(IncusError::Timeout));
+        if guard_request(request).is_err() || timeout.is_zero() {
+            return Err(Unanswered::NotSent);
         }
         if self.closing || !self.reader.buffer().is_empty() || !self.open_and_quiet() {
-            return Err(Unanswered::NotSent(IncusError::Io(
-                "the connection ended or spoke before the request".to_string(),
-            )));
+            return Err(Unanswered::NotSent);
         }
-        self.send(request, timeout).map_err(Unanswered::MaybeSent)?;
-        read_framed(&mut self.reader, MAX_BODY).map_err(Unanswered::MaybeSent)
+        self.send(request, timeout)
+            .map_err(|_| Unanswered::MaybeSent)?;
+        read_framed(&mut self.reader, MAX_BODY).map_err(|_| Unanswered::MaybeSent)
     }
 
     fn send(&mut self, request: &[u8], timeout: Duration) -> Result<(), IncusError> {
