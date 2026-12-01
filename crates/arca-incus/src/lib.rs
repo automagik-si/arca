@@ -27,6 +27,9 @@ pub mod function_run;
 pub mod image;
 #[cfg(feature = "write")]
 pub mod import;
+/// Kernel-marked block volumes: a workspace's data volume, made and read only as the writer's entry's own.
+#[cfg(feature = "write")]
+pub mod kernel_volume;
 #[cfg(feature = "write")]
 pub mod lifecycle;
 /// The move writer: the migration push between two Incus daemons, the start, stop and delete a move needs, and nothing else.
@@ -63,6 +66,8 @@ pub use fake::{
 };
 #[cfg(feature = "write")]
 pub use import::{ImportRead, ImportTarget, ImportWriter, import_allowance};
+#[cfg(feature = "write")]
+pub use kernel_volume::{BLOCK, Begun, Create, KernelVolume, KernelVolumes, Settle, Spec, VolumeName};
 #[cfg(feature = "write")]
 pub use lifecycle::{
     CALL_BUDGET, ChangeFailure, FetchedImage, GRACE_SECONDS, InstanceSnapshot, InstanceState,

@@ -237,6 +237,8 @@ struct Shared {
     /// What `/os/1.0/system/network` answers, as incus-osd does on IncusOS; `None` answers 404, as any other host does.
     os_network: Mutex<Option<Value>>,
     operations_unreadable: AtomicBool,
+    /// A custom volume create with no source is answered sync, as Incus 7.5.1 answers it after the storage work.
+    sync_volume_creates: AtomicBool,
     /// Reads the fake answers badly: each a path prefix, how many reads are left, and what happens to them.
     read_faults: Mutex<Vec<(String, u32, ReadFault)>>,
     /// The operations whose wait answers 404 while the listing still shows them running.
@@ -544,6 +546,7 @@ impl Shared {
             os_network: Mutex::new(None),
             host_netmasks: Mutex::new(BTreeMap::new()),
             operations_unreadable: AtomicBool::new(false),
+            sync_volume_creates: AtomicBool::new(false),
             read_faults: Mutex::new(Vec::new()),
             waits_ended: Mutex::new(Vec::new()),
             console: Mutex::new(BTreeMap::new()),
@@ -1315,6 +1318,13 @@ impl FakeIncus {
             })
             .unwrap_or_else(|| panic!("no instance {project}/{name} to set the status of"));
         object.body["status"] = json!(status);
+    }
+
+    /// Answers every custom volume create with no source as Incus 7.5.1 does: the storage work runs before the answer, which
+    /// is a sync 200 with empty metadata and names no operation. Until a test calls this, such a create is answered 202 with
+    /// an operation, as the older suites expect.
+    pub fn answer_volume_creates_sync(&self) {
+        self.shared.sync_volume_creates.store(true, Ordering::SeqCst);
     }
 
     /// Replaces the server document `GET /1.0` answers, as a change of the daemon's addresses or certificate does.
@@ -3055,6 +3065,9 @@ fn create(
         }
         _ => {}
     }
+    let sync = kind == "volume"
+        && !body.contains_key("source")
+        && shared.sync_volume_creates.load(Ordering::SeqCst);
     let stored = Stored {
         kind: kind.to_string(),
         project,
@@ -3090,6 +3103,9 @@ fn create(
         return (202, String::new(), async_envelope(&armed.id, operation));
     }
     store.objects.push(stored);
+    if sync {
+        return (200, String::new(), sync_envelope(json!({})));
+    }
     if kind == "instance" {
         let at = store.objects.len() - 1;
         let key = (

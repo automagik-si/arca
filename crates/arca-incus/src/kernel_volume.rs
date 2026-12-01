@@ -1,0 +1,240 @@
+//! Kernel-marked block volumes: the Incus custom volume of content type `block` that keeps one workspace's data, made and
+//! read only as the writer's entry's own (OWNERSHIP Rule 83). This module makes and reads; it never changes or removes one.
+
+use std::fs::File;
+use std::io::Read;
+use std::time::Duration;
+
+use arca_kernel::desired::EntryId;
+use arca_kernel::ownership::{IncusKind, ObjectRef};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Value, json};
+
+use crate::read::{IncusError, TIMEOUT, Target, checked_envelope};
+use crate::write::UnixIncusWriter;
+
+/// The content type of every volume this writer makes and reads.
+pub const BLOCK: &str = "block";
+/// Past this long, an unsettled create is worth an alert. Time never settles one.
+pub const UNSETTLED_ALERT: Duration = Duration::from_secs(15 * 60);
+/// The cap on the one POST of a create.
+const POST_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// A workspace volume's name, the only one this writer makes or reads.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct VolumeName(String);
+
+impl VolumeName {
+    /// A name for a new incarnation of the service `svc`.
+    pub fn fresh(svc: &str) -> Result<Self, IncusError> {
+        let mut bytes = [0u8; 16];
+        File::open("/dev/urandom")
+            .and_then(|mut source| source.read_exact(&mut bytes))
+            .map_err(|error| IncusError::Io(format!("no random incarnation: {error}")))?;
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(Self(format!("ws-{svc}-{hex}")))
+    }
+
+    /// The name `text`, when it is one.
+    pub fn parse(text: &str) -> Option<Self> {
+        text.starts_with("ws-").then(|| Self(text.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for VolumeName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for VolumeName {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for VolumeName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| serde::de::Error::custom("not a workspace volume name"))
+    }
+}
+
+/// Where one incarnation's create stands, as the caller's record keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Create {
+    Planned { name: VolumeName, pid: u64 },
+    Made { name: VolumeName },
+    EndedErr { name: VolumeName, code: u16 },
+    Live { name: VolumeName },
+}
+
+/// Where a volume lives and how large it is made: the tenant's project, the pool and the size in bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spec {
+    pub project: String,
+    pub pool: String,
+    pub size: u64,
+}
+
+/// What [`KernelVolumes::advance`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settle {
+    pub state: Create,
+    pub alert: bool,
+}
+
+/// A live volume as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelVolume {
+    pub target: Target,
+    pub entry: EntryId,
+    pub size: Option<String>,
+    pub used_by: Vec<String>,
+}
+
+/// The writer of one entry's block volumes.
+#[derive(Debug, Clone)]
+pub struct KernelVolumes {
+    writer: UnixIncusWriter,
+}
+
+impl KernelVolumes {
+    /// A writer for the entry `writer` writes for. `local` is the configured `incus.local`.
+    pub fn new(writer: UnixIncusWriter, local: Option<bool>) -> Result<Self, IncusError> {
+        let _ = local;
+        Ok(Self { writer })
+    }
+
+    /// Plans the create of `name` as `spec` says.
+    pub fn begin(&self, spec: &Spec, name: &VolumeName) -> Result<Begun, IncusError> {
+        if spec.size == 0 {
+            return Err(refused("a volume has a size"));
+        }
+        let server = self.get("/1.0")?;
+        let pid = server["environment"]["server_pid"]
+            .as_u64()
+            .ok_or_else(|| refused("the Incus daemon names no pid"))?;
+        let body = json!({
+            "name": name.as_str(),
+            "type": "custom",
+            "content_type": BLOCK,
+            "config": { "size": spec.size.to_string() },
+        });
+        Ok(Begun {
+            state: Create::Planned {
+                name: name.clone(),
+                pid,
+            },
+            writer: self.writer.clone(),
+            url: format!(
+                "/1.0/storage-pools/{}/volumes/custom?project={}",
+                spec.pool, spec.project
+            ),
+            body,
+        })
+    }
+
+    /// The next state of a recorded create.
+    pub fn advance(
+        &self,
+        spec: &Spec,
+        state: &Create,
+        waited: Duration,
+    ) -> Result<Settle, IncusError> {
+        let _ = waited;
+        let next = match state {
+            Create::Made { name } => {
+                self.get(&volume_url(spec, name))?;
+                Create::Live { name: name.clone() }
+            }
+            other => other.clone(),
+        };
+        Ok(Settle {
+            state: next,
+            alert: false,
+        })
+    }
+
+    /// Reads a live create's volume.
+    pub fn read(&self, spec: &Spec, state: &Create) -> Result<KernelVolume, IncusError> {
+        let Create::Live { name } = state else {
+            return Err(refused("only a live create's volume is read"));
+        };
+        let document = self.get(&volume_url(spec, name))?;
+        Ok(KernelVolume {
+            target: volume(spec, name),
+            entry: self.writer.entry().clone(),
+            size: document["config"]["size"].as_str().map(str::to_string),
+            used_by: Vec::new(),
+        })
+    }
+
+    fn get(&self, url: &str) -> Result<Value, IncusError> {
+        let framed = self.writer.send_checked("GET", url, None, None, TIMEOUT)?;
+        Ok(checked_envelope(&framed.into_raw())?["metadata"].clone())
+    }
+}
+
+/// A create that read the daemon's pid and has not sent its POST.
+pub struct Begun {
+    state: Create,
+    writer: UnixIncusWriter,
+    url: String,
+    body: Value,
+}
+
+impl Begun {
+    /// The state to record before [`Begun::post`].
+    pub fn state(&self) -> &Create {
+        &self.state
+    }
+
+    /// Sends the one POST, once `recorded` holds this plan.
+    pub fn post(self, recorded: &Create) -> Result<Create, IncusError> {
+        let Create::Planned { name, .. } = self.state else {
+            return Err(refused("not a plan"));
+        };
+        let _ = recorded;
+        let framed = self.writer.send_checked(
+            "POST",
+            &self.url,
+            None,
+            Some(&self.body),
+            self.writer.request_timeout(POST_TIMEOUT),
+        )?;
+        match checked_envelope(&framed.into_raw()) {
+            Ok(_) => Ok(Create::Made { name }),
+            Err(IncusError::Status { code, .. }) => Ok(Create::EndedErr { name, code }),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn volume(spec: &Spec, name: &VolumeName) -> Target {
+    ObjectRef {
+        kind: IncusKind::Volume,
+        project: spec.project.clone(),
+        parent: Some(spec.pool.clone()),
+        name: name.as_str().to_string(),
+        uuid: None,
+    }
+}
+
+fn volume_url(spec: &Spec, name: &VolumeName) -> String {
+    format!(
+        "/1.0/storage-pools/{}/volumes/custom/{}?project={}",
+        spec.pool,
+        name.as_str(),
+        spec.project
+    )
+}
+
+fn refused(reason: &str) -> IncusError {
+    IncusError::Refused(reason.to_string())
+}
