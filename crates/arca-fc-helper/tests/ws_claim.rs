@@ -2114,3 +2114,122 @@ fn a_release_cut_short_after_the_kernel_removed_is_never_withdrawn_blind() {
     assert_eq!(lab.rbd.removed(), [(0, 1)]);
     assert_eq!(lab.claim(svc_id()), None);
 }
+
+#[test]
+fn every_claim_state_is_settled_after_a_reboot_and_a_cut_short_removal_keeps_its_alert() {
+    type Make = fn(&Lab);
+    let states: [(&str, Make); 8] = [
+        ("pending", |lab| {
+            lab.rbd.world().before_map = Some(Box::new(|_: &FakeRbd| {
+                panic!("the helper died before rbd mapped");
+            }));
+            assert!(catch_unwind(AssertUnwindSafe(|| lab.map(svc_id()))).is_err());
+        }),
+        ("bound", |lab| drop(lab.map(svc_id()).expect("map"))),
+        ("in use", |lab| {
+            lab.map(svc_id()).expect("map");
+            lab.rbd.world().refuse = Some(Refusal::Busy);
+            assert!(lab.unmap(svc_id()).is_err());
+        }),
+        ("crash orphan", |lab| {
+            lab.crashed_map(svc_id());
+            lab.sweep();
+        }),
+        ("removal unconfirmed", |lab| {
+            lab.map(svc_id()).expect("map");
+            lab.rbd.world().lose_events = true;
+            assert!(lab.unmap(svc_id()).is_err());
+            lab.rbd.world().lose_events = false;
+        }),
+        ("hard anomaly", |lab| {
+            lab.rbd.world().map_end = MapEnd::Untagged;
+            assert!(lab.map(svc_id()).is_err());
+            lab.rbd.world().map_end = MapEnd::Maps;
+        }),
+        ("an unmap cut short after the kernel removed", |lab| {
+            lab.map(svc_id()).expect("map");
+            lab.rbd.world().die_in_remove = Some(true);
+            assert!(catch_unwind(AssertUnwindSafe(|| lab.unmap(svc_id()))).is_err());
+        }),
+        ("a release cut short after the kernel removed", |lab| {
+            lab.crashed_map(svc_id());
+            lab.sweep();
+            let token = lab.fence_token(svc_id());
+            lab.rbd.world().die_in_remove = Some(true);
+            assert!(catch_unwind(AssertUnwindSafe(|| lab.release(svc_id(), 1, &token))).is_err());
+        }),
+    ];
+    for (case, make) in states {
+        let cut_short = case.contains("cut short");
+        let hard = case == "hard anomaly";
+        for after in ["a sweep", "the image mapped now", "a map or unmap first"] {
+            let case = format!("{case}, then {after}");
+            let lab = Lab::new();
+            make(&lab);
+            let removed = lab.rbd.removed();
+            // A reboot ends every mapping.
+            lab.reboot();
+            let ids: Vec<u32> = fs::read_dir(&lab.rbd.devices)
+                .expect("devices")
+                .map(|entry| {
+                    let name = entry.expect("entry").file_name();
+                    name.to_str().expect("name").parse().expect("number")
+                })
+                .collect();
+            for id in ids {
+                lab.rbd.drop_mapping(id);
+            }
+            if let Some(token) = lab.fence(svc_id())["token"].as_str() {
+                assert!(
+                    lab.release(svc_id(), 1, token).is_err(),
+                    "{case}: a release after a reboot"
+                );
+            }
+            match after {
+                "a sweep" => {
+                    let swept = lab.sweep();
+                    if hard {
+                        assert_eq!(swept["swept"], json!([]), "{case}");
+                        assert_eq!(lab.fence(svc_id())["kind"], "hard_anomaly", "{case}");
+                    } else {
+                        assert_eq!(swept["swept"][0]["svc"], svc_id(), "{case}: {swept}");
+                        let alert = swept["swept"][0]["alert"]
+                            .as_str()
+                            .is_some_and(|alert| alert.contains("may not have been its own"));
+                        assert_eq!(alert, cut_short, "{case}: {swept}");
+                        assert_eq!(lab.state(svc_id())["state"], "absent", "{case}");
+                    }
+                }
+                "the image mapped now" => {
+                    lab.rbd.add(&image(svc_id()), None, false);
+                    lab.sweep();
+                    let reason = if hard {
+                        "token_missing"
+                    } else {
+                        "other_boot_mapping"
+                    };
+                    assert_eq!(lab.fence(svc_id())["reason"], reason, "{case}");
+                    assert_eq!(lab.state(svc_id())["state"], "anomaly", "{case}");
+                }
+                _ => {
+                    // A cut-short removal is withdrawn only by the sweep, whose answer carries its alert.
+                    let before = lab.claim(svc_id());
+                    let unmapped = lab.unmap(svc_id());
+                    if hard || cut_short {
+                        assert!(unmapped.is_err(), "{case}");
+                        assert!(lab.map(svc_id()).is_err(), "{case}");
+                        assert_eq!(lab.claim(svc_id()), before, "{case}");
+                    } else {
+                        assert_eq!(unmapped, Ok(json!({ "unmapped": null })), "{case}");
+                        assert_eq!(lab.claim(svc_id()), None, "{case}");
+                    }
+                }
+            }
+            assert_eq!(
+                lab.rbd.removed(),
+                removed,
+                "{case}: nothing removed after the reboot"
+            );
+        }
+    }
+}
