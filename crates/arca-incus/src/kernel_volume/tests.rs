@@ -115,6 +115,8 @@ enum Act {
     Last,
     /// Asks the fake, then answers with this status and body in place of its answer.
     Replace(u16, Vec<u8>),
+    /// Passes the request and its answer as they are: it only takes its turn among the rules.
+    Pass,
 }
 
 struct Rule {
@@ -348,7 +350,7 @@ fn serve(
                 let (status, headers, body) = ask(upstream, &request);
                 (answer(status, &headers, &body, true), true)
             }
-            None => {
+            Some(Act::Pass) | None => {
                 let (status, headers, body) = ask(upstream, &request);
                 (answer(status, &headers, &body, close), close)
             }
@@ -417,6 +419,15 @@ impl Lab {
             .collect();
         assert_eq!(posts.len(), 1, "one POST: {posts:?}");
         serde_json::from_slice(&posts[0].body).expect("a JSON body")
+    }
+
+    /// How many requests reached the fake that name a volume.
+    fn volume_requests(&self) -> usize {
+        self.fake
+            .requests()
+            .iter()
+            .filter(|request| request.path.contains("/volumes"))
+            .count()
     }
 
     /// How many requests of `method` reached the fake.
@@ -917,4 +928,146 @@ fn a_volume_not_the_entrys_own_block_volume_is_not_read() {
         let read = volumes.read(&spec(), &state);
         assert!(matches!(read, Err(IncusError::Refused(_))), "{read:?}");
     }
+}
+
+fn spec_in(project: &str, pool: &str) -> Spec {
+    Spec {
+        project: project.to_string(),
+        pool: pool.to_string(),
+        size: GIB,
+    }
+}
+
+/// Every call for `spec` is refused, and none of them sends a request that names a volume.
+fn refused_on_every_call(lab: &Lab, volumes: &KernelVolumes, spec: &Spec, why: &str) {
+    let name = VolumeName::fresh(SVC).expect("a name");
+    let before = lab.volume_requests();
+    let begun = volumes.begin(spec, &name);
+    assert!(matches!(begun, Err(IncusError::Refused(_))), "begin, {why}: {:?}", begun.err());
+    for state in [
+        Create::Made { name: name.clone() },
+        Create::EndedErr {
+            name: name.clone(),
+            code: 500,
+        },
+    ] {
+        let next = volumes.advance(spec, &state, Duration::ZERO);
+        assert!(matches!(next, Err(IncusError::Refused(_))), "advance, {why}: {next:?}");
+    }
+    let read = volumes.read(spec, &Create::Live { name });
+    assert!(matches!(read, Err(IncusError::Refused(_))), "read, {why}: {read:?}");
+    assert_eq!(lab.volume_requests(), before, "{why}: no request names a volume");
+    assert_eq!(lab.reached("POST"), 0, "{why}");
+}
+
+#[test]
+fn a_project_outside_the_family_gets_no_request_at_all() {
+    let lab = Lab::new("outside");
+    let volumes = lab.volumes(ENTRY);
+    let before = lab.fake.requests().len();
+    refused_on_every_call(&lab, &volumes, &spec_in(OUTSIDE, POOL), "outside the family");
+    assert_eq!(
+        lab.fake.requests().len(),
+        before,
+        "the family is checked before any request"
+    );
+    live(&volumes);
+}
+
+#[test]
+fn a_project_that_does_not_keep_its_own_volumes_gets_no_request_on_them() {
+    let lab = Lab::new("bare");
+    let volumes = lab.volumes(ENTRY);
+    refused_on_every_call(&lab, &volumes, &spec_in(BARE, POOL), "no own volumes");
+    live(&volumes);
+}
+
+#[test]
+fn a_pool_that_is_not_ceph_rbd_neither_takes_nor_gives_a_kernel_volume() {
+    let lab = Lab::new("driver");
+    let volumes = lab.volumes(ENTRY);
+    live(&volumes);
+    refused_on_every_call(&lab, &volumes, &spec_in(TENANT, "local"), "a dir pool");
+    lab.fake.set_pool_driver(POOL, "cephfs");
+    refused_on_every_call(&lab, &volumes, &spec(), "a CephFS pool");
+}
+
+#[test]
+fn the_pool_must_be_the_ceph_pool_the_hosts_map_from() {
+    let lab = Lab::new("osd");
+    let volumes = lab.volumes(ENTRY);
+    live(&volumes);
+    lab.fake.set_pool_config(POOL, "ceph.osd.pool_name", "other");
+    refused_on_every_call(&lab, &volumes, &spec(), "another OSD pool");
+    lab.fake.set_pool_config(POOL, "ceph.osd.pool_name", "incus");
+    lab.fake.set_pool_config(POOL, "ceph.cluster_name", "other");
+    refused_on_every_call(&lab, &volumes, &spec(), "another Ceph cluster");
+}
+
+#[test]
+fn the_pool_maps_through_the_kernels_rbd_client() {
+    let lab = Lab::new("backend");
+    let volumes = lab.volumes(ENTRY);
+    live(&volumes);
+    lab.fake.set_pool_config(POOL, "ceph.rbd.backend", "krbd");
+    live(&volumes);
+    for backend in ["librbd", "rbd", "nbd", ""] {
+        lab.fake.set_pool_config(POOL, "ceph.rbd.backend", backend);
+        refused_on_every_call(&lab, &volumes, &spec(), backend);
+    }
+}
+
+#[test]
+fn the_pool_lookup_ends_within_the_writers_budget_and_asks_nothing_of_the_volume() {
+    let lab = Lab::new("budget");
+    LOCAL.with(|local| *local.borrow_mut() = Some(lab.fake.socket().to_path_buf()));
+    let writer = lab
+        .writer_at(lab.fake.socket(), ENTRY)
+        .with_total_budget(Duration::from_millis(300));
+    let volumes = KernelVolumes::new(writer, None).expect("the local endpoint");
+    lab.fake
+        .unanswered_reads(&format!("/1.0/storage-pools/{POOL}"), 1);
+    let started = std::time::Instant::now();
+    let begun = volumes.begin(&spec(), &VolumeName::fresh(SVC).expect("a name"));
+    assert!(
+        matches!(begun, Err(IncusError::Timeout)),
+        "the pool lookup outlived the budget: {:?}",
+        begun.err()
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(lab.volume_requests(), 0);
+}
+
+#[test]
+fn an_absent_volume_is_gone_only_under_a_passing_boundary() {
+    let lab = Lab::new("absent");
+    let volumes = lab.volumes(ENTRY);
+    let (name, state) = post_meeting(&lab, &volumes, Act::Answer(500, incus_error(500)));
+    let state = state.expect("a state");
+    let project = format!("/1.0/projects/{TENANT}");
+    lab.front.only("GET", &project, Act::Pass);
+    lab.front
+        .only("GET", &project, Act::Answer(404, incus_error(404)));
+    let next = volumes.advance(&spec(), &state, Duration::ZERO);
+    assert!(
+        next.is_err(),
+        "a 404 met by a project that answers 404 settles nothing: {next:?}"
+    );
+    lab.front.only("GET", &project, Act::Pass);
+    lab.front.only(
+        "GET",
+        &project,
+        Act::Rewrite(|envelope| {
+            envelope["metadata"]["config"]["features.storage.volumes"] = json!("false")
+        }),
+    );
+    let next = volumes.advance(&spec(), &state, Duration::ZERO);
+    assert!(
+        matches!(next, Err(IncusError::Refused(_))),
+        "a 404 met by a project that stopped keeping its own volumes settles nothing: {next:?}"
+    );
+    let next = volumes
+        .advance(&spec(), &state, Duration::ZERO)
+        .expect("advance");
+    assert_eq!(next.state, Create::Gone { name });
 }
