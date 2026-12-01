@@ -568,4 +568,19 @@ mod tests {
             assert_eq!(machine.steps(), Vec::<String>::new(), "{role:?}");
         }
     }
+
+    #[test]
+    fn a_workspace_takes_a_32_address_and_routes_it_through_an_onlink_gateway() {
+        let machine = Record::with_file("/etc/machine-id", PID1_ID);
+        let request = Request::Identity(identity("192.0.2.10/32", "198.51.100.1"));
+        let answer = round(&guest(Role::Workspace, &machine), &request);
+        assert!(answer.ok, "{:?}", answer.error);
+        let steps = machine.steps();
+        assert!(
+            steps.contains(
+                &"run ip route replace default via 198.51.100.1 dev eth0 onlink".to_string()
+            ),
+            "{steps:?}"
+        );
+    }
 }
