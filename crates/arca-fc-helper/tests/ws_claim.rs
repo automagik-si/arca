@@ -1480,7 +1480,11 @@ fn the_state_answer_is_read_only_names_the_image_and_is_absent_only_on_a_whole_i
         anomaly["mapped"],
         json!([{ "device": "/dev/rbd0", "diskseq": diskseq, "image": other_tenant, "imageId": ID, "ro": true, "claimed": false }])
     );
+    // Recorded once seen: once it is gone a map is still refused, until the operator forgets it.
     lab.rbd.drop_mapping(id);
+    assert!(lab.map(svc_id()).is_err());
+    let token = lab.fence_token(svc_id());
+    lab.forget(svc_id(), &token).expect("forget");
     // A bound claim: claimed, with its image, id and generation, never the map token.
     lab.map(svc_id()).expect("map");
     let claimed = lab.state(svc_id());
