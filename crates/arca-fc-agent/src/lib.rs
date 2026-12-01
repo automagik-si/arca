@@ -515,7 +515,10 @@ mod tests {
     #[test]
     fn a_kernel_command_line_that_is_not_text_selects_no_role_and_a_read_line_selects_its_role() {
         let undecoded = Role::from_kernel(Ok(b"ro arca.role=workspace \xff\xfe".to_vec()));
-        assert!(undecoded.is_err(), "a line that is not text chose {undecoded:?}");
+        assert!(
+            undecoded.is_err(),
+            "a line that is not text chose {undecoded:?}"
+        );
         assert_eq!(
             Role::from_kernel(Ok(b"console=ttyS0 reboot=k\n".to_vec())),
             Ok(Role::Runner)
