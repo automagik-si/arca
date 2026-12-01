@@ -1032,4 +1032,30 @@ mod tests {
             "{got:?}"
         );
     }
+
+    /// The file carries at most 64 link grants, its workspaces' together.
+    #[test]
+    fn the_grant_budget_is_the_files() {
+        let site = site();
+        let golden: Value = serde_json::from_slice(&golden()).unwrap();
+        let with = |a: u16, b: u16| {
+            let grants = |from: &str, count: u16| {
+                json!(
+                    (1..=count)
+                        .map(|port| json!({"addr": from, "port": port}))
+                        .collect::<Vec<_>>()
+                )
+            };
+            let mut file = golden.clone();
+            file["workspaces"][0]["incoming"] = grants("192.0.2.243", a);
+            file["workspaces"][1]["incoming"] = grants("192.0.2.226", b);
+            parse(&serde_json::to_vec(&file).unwrap(), &site)
+        };
+        for (a, b) in [(32, 32), (64, 0), (0, 64)] {
+            assert!(with(a, b).is_ok(), "{a} + {b} grants: {:?}", with(a, b));
+        }
+        for (a, b) in [(32, 33), (33, 32), (1, 64)] {
+            assert!(with(a, b).is_err(), "{a} + {b} grants are read");
+        }
+    }
 }
