@@ -430,4 +430,30 @@ mod tests {
         assert!(!ready(Role::Runner, vec!["docker.service"]));
         assert!(ready(Role::Runner, vec!["multi-user.target"]));
     }
+
+    const PID1_ID: &str = "0123456789abcdef0123456789abcdef\n";
+
+    #[test]
+    fn the_workspace_identity_writes_into_run_arca_etc_and_nothing_under_etc() {
+        let machine = Record::with_file("/etc/machine-id", PID1_ID);
+        apply_identity(Role::Workspace, &identity("192.0.2.10/32"), &machine).expect("applied");
+        let steps = machine.steps();
+        let writes: Vec<&String> = steps
+            .iter()
+            .filter(|step| step.starts_with("write ") || step.starts_with("mkdir "))
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                "mkdir /run/arca-etc 755",
+                r#"write /run/arca-etc/hostname 644 "ws-0123abcd\n""#,
+                r#"write /run/arca-etc/hosts 644 "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n127.0.1.1 ws-0123abcd\n""#,
+                r#"write /run/arca-etc/resolv.conf 644 "nameserver 192.0.2.53\n""#,
+            ]
+        );
+        assert!(
+            !steps.iter().any(|step| step.contains(" /etc/")),
+            "{steps:?}"
+        );
+    }
 }
