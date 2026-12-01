@@ -427,11 +427,36 @@ pub struct Plan {
 /// Each slot of a parsed file against root's ledger. A slot whose workspace the file leaves out, or names with another
 /// tenant, block or address, ladders alone; a workspace with no slot is skipped. Neither refuses the file.
 pub fn plan(file: &WorkspaceNet, ledger: &[Slot]) -> Plan {
-    let _ = (file, ledger);
-    Plan {
-        slots: Vec::new(),
-        skipped: Vec::new(),
-    }
+    let slots = ledger
+        .iter()
+        .map(|slot| {
+            let index = file.workspaces.iter().position(|ws| ws.svc == slot.svc);
+            let outcome = match index.map(|index| (index, &file.workspaces[index])) {
+                _ if ledger.iter().filter(|other| other.svc == slot.svc).count() > 1 => {
+                    Outcome::Ladder("its workspace holds another slot too".into())
+                }
+                None => Outcome::Ladder("its workspace is not in the policy".into()),
+                Some((_, ws)) if ws.tenant != slot.tenant => {
+                    Outcome::Ladder("the policy names another tenant than its claim".into())
+                }
+                Some((_, ws)) if ws.block != slot.block => {
+                    Outcome::Ladder("the policy names another block than its tenant's".into())
+                }
+                Some((_, ws)) if ws.addr != slot.addr => {
+                    Outcome::Ladder("the policy names another address than its slot's".into())
+                }
+                Some((index, _)) => Outcome::Apply(index),
+            };
+            (slot.slot, outcome)
+        })
+        .collect();
+    let skipped = file
+        .workspaces
+        .iter()
+        .filter(|ws| ledger.iter().all(|slot| slot.svc != ws.svc))
+        .map(|ws| ws.svc.clone())
+        .collect();
+    Plan { slots, skipped }
 }
 
 #[cfg(test)]
