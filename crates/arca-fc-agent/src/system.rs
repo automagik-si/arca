@@ -472,4 +472,24 @@ mod tests {
             "{steps:?}"
         );
     }
+
+    #[test]
+    fn the_workspace_refuses_a_machine_id_pid_1_did_not_install_before_it_changes_anything() {
+        for installed in [None, Some(""), Some("ffffffffffffffffffffffffffffffff\n")] {
+            let machine = Record::default();
+            if let Some(text) = installed {
+                machine
+                    .files
+                    .lock()
+                    .expect("lock")
+                    .push(("/etc/machine-id".to_string(), text.to_string()));
+            }
+            let refused = apply_identity(Role::Workspace, &identity("192.0.2.10/32"), &machine)
+                .expect_err("refused");
+            assert!(refused.contains("machine-id"), "{refused}");
+            assert_eq!(machine.steps(), Vec::<String>::new(), "{installed:?}");
+        }
+        let upper = Record::with_file("/etc/machine-id", &PID1_ID.to_uppercase());
+        apply_identity(Role::Workspace, &identity("192.0.2.10/32"), &upper).expect("same id");
+    }
 }
