@@ -452,6 +452,42 @@ pub fn egress(ws: &Workspace, site: &Site) -> Result<Vec<EgressRule>, String> {
     Ok(rules)
 }
 
+/// A slot as root's ledger records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub slot: u8,
+    pub svc: String,
+    pub tenant: String,
+    pub block: String,
+    pub addr: Ipv4Addr,
+}
+
+/// What the helper does with one slot of a read file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Build the slot's tables from the file's workspace at this index.
+    Apply(usize),
+    /// Take this slot alone down the ladder, for this reason; every other slot keeps its tables.
+    Ladder(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// Each ledger slot, in the ledger's order.
+    pub slots: Vec<(u8, Outcome)>,
+    /// The file's workspaces that hold no slot (stopped, or not claimed yet), in the file's order: nothing is made for
+    /// them, whatever they propose.
+    pub skipped: Vec<String>,
+}
+
+/// Each slot of a read file against root's ledger.
+pub fn plan(_file: &WorkspaceNet, _ledger: &[Slot]) -> Plan {
+    Plan {
+        slots: Vec::new(),
+        skipped: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1090,6 +1126,107 @@ mod tests {
             match one(site, record, theirs, edit) {
                 Err(why) if why.contains(A) => {}
                 other => wrong.push(format!("{what}: {other:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A stopped, unclaimed or stale entry never fails the file: it is skipped whatever it proposes, and each ledger
+    /// slot the file leaves out, names twice or names with another tenant, block or address ladders alone.
+    #[test]
+    fn each_slot_is_planned_alone_and_an_entry_without_one_is_skipped() {
+        let site = site();
+        let (c, d, e, g) = (
+            "c0ffee00c0ffee00c0ffee00c0ffee00",
+            "d00d0000d00d0000d00d0000d00d0000",
+            "eeee0000eeee0000eeee0000eeee0000",
+            "0000ffff0000ffff0000ffff0000ffff",
+        );
+        let a = golden()["workspaces"][0].clone();
+        let with = |more: &[(&str, &str)]| {
+            let mut file = golden();
+            for (svc, addr) in more {
+                let mut ws = a.clone();
+                ws["svc"] = json!(svc);
+                ws["addr"] = json!(format!("192.0.2.{addr}"));
+                file["workspaces"].as_array_mut().unwrap().push(ws);
+            }
+            parse(&serde_json::to_vec(&file).unwrap(), &site)
+        };
+        let slot = |slot, svc: &str, tenant: &str, block: &str, last| Slot {
+            slot,
+            svc: svc.into(),
+            tenant: tenant.into(),
+            block: format!("192.0.2.{block}"),
+            addr: Ipv4Addr::new(192, 0, 2, last),
+        };
+        let (sa, sb) = (
+            slot(1, A, "aaaaaaaa", "240/28", 241),
+            slot(5, B, "bbbbbbbb", "224/28", 225),
+        );
+        let ladder = |why: &str| Outcome::Ladder(why.into());
+        let mut wrong = Vec::new();
+        // d is stopped and proposes A's address twice over; c's slot is at another address; e's slot has no entry; B's
+        // claim names another tenant, g's another block.
+        let stale = [(c, "244"), (d, "241"), (d, "241"), (g, "245")];
+        let ledger = [
+            sa.clone(),
+            slot(2, c, "aaaaaaaa", "240/28", 246),
+            slot(3, e, "aaaaaaaa", "240/28", 247),
+            slot(5, B, "cccccccc", "224/28", 225),
+            slot(6, g, "aaaaaaaa", "208/28", 245),
+        ];
+        let expected = Plan {
+            slots: vec![
+                (1, Outcome::Apply(0)),
+                (
+                    2,
+                    ladder("the policy names another address than its slot's"),
+                ),
+                (3, ladder("its workspace is not in the policy")),
+                (5, ladder("the policy names another tenant than its claim")),
+                (
+                    6,
+                    ladder("the policy names another block than its tenant's"),
+                ),
+            ],
+            skipped: vec![d.into(), d.into()],
+        };
+        // A named twice ladders, B applies; two slots on one address both ladder, B applies.
+        let twice = Plan {
+            slots: vec![
+                (1, ladder("the policy names its workspace twice")),
+                (5, Outcome::Apply(1)),
+            ],
+            skipped: vec![],
+        };
+        let shared = Plan {
+            slots: vec![
+                (1, ladder("its address is another slot's too")),
+                (2, ladder("its address is another slot's too")),
+                (5, Outcome::Apply(1)),
+            ],
+            skipped: vec![],
+        };
+        for (what, file, ledger, expected) in [
+            ("stale entries", with(&stale), ledger.to_vec(), expected),
+            (
+                "a workspace twice",
+                with(&[(A, "242")]),
+                vec![sa.clone(), sb.clone()],
+                twice,
+            ),
+            (
+                "two slots on one address",
+                with(&[(c, "241")]),
+                vec![sa, slot(2, c, "aaaaaaaa", "240/28", 241), sb],
+                shared,
+            ),
+        ] {
+            match file {
+                Ok(file) if plan(&file, &ledger) == expected => {}
+                Ok(file) => wrong.push(format!("{what}: {:#?}", plan(&file, &ledger))),
+                Err(why) => wrong.push(format!("{what} fails the file: {why}")),
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
