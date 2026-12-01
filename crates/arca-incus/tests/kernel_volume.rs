@@ -254,3 +254,42 @@ fn a_deleted_kernel_volume_reads_back_absent_and_a_retry_after_a_crash_finishes(
         Err(IncusError::Status { code: 404, .. })
     ));
 }
+
+#[test]
+fn a_filesystem_volume_with_the_entrys_mark_is_not_a_kernel_volume() {
+    let (_dir, fake) = start("filesystem");
+    let journal = writer(&fake);
+    journal
+        .create(
+            &target("ws-fs"),
+            &json!({"content_type": "filesystem", "config": {MARK: ENTRY}}),
+        )
+        .expect("a filesystem volume of the entry's");
+    let writes = fake.writes().len();
+    let volumes = volumes(&fake);
+    refused(volumes.read(PROJECT, POOL, "ws-fs"));
+    assert_eq!(fake.writes().len(), writes, "a read sends nothing");
+    assert!(incus_reads(&fake, "ws-fs").is_ok());
+}
+
+#[test]
+fn a_volume_an_instance_mounts_names_it_in_used_by_and_is_not_deleted() {
+    let (_dir, fake) = start("used");
+    let volumes = volumes(&fake);
+    let made = volumes
+        .create(PROJECT, POOL, "ws-mounted", GIB)
+        .expect("made");
+    assert_eq!(
+        made.used_by(),
+        [format!("/1.0/instances/vm1?project={PROJECT}")],
+        "the machine whose disk it is"
+    );
+    let writes = fake.writes().len();
+    refused(volumes.delete(&made, &removal()));
+    assert_eq!(fake.writes().len(), writes, "a volume in use is not retired");
+    let metadata = incus_reads(&fake, "ws-mounted").expect("still there");
+    assert!(
+        metadata["config"].get("user.arcakernel.retiring").is_none(),
+        "{metadata}"
+    );
+}
