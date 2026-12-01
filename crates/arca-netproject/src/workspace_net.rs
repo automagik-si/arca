@@ -96,6 +96,13 @@ pub struct Rendered {
     pub refused: Vec<(String, String)>,
 }
 
+#[derive(Serialize)]
+struct Written<'a> {
+    v: u32,
+    seq: u64,
+    workspaces: &'a [Workspace],
+}
+
 /// The file's bytes for document `seq`, one line of JSON and its newline, exactly as the helper reads them. `hosts` are
 /// the node's own addresses as Incus reports them, the list each tenant policy was built from. A workspace whose policy
 /// the file cannot carry is left out and named; only the file's own budgets refuse the whole render.
@@ -105,8 +112,99 @@ pub fn render(
     hosts: &Value,
     sources: &[Source<'_>],
 ) -> Result<Rendered, String> {
-    let _ = (seq, site, hosts, sources);
-    Err("not rendered yet".into())
+    let mut workspaces = Vec::new();
+    let mut refused = Vec::new();
+    for source in sources {
+        match entry(site, hosts, source) {
+            Ok(ws) => workspaces.push(ws),
+            Err(why) => refused.push((source.svc.to_string(), why)),
+        }
+    }
+    workspaces.sort_by(|a, b| a.svc.cmp(&b.svc));
+    let written = Written {
+        v: VERSION,
+        seq,
+        workspaces: &workspaces,
+    };
+    let mut bytes = serde_json::to_vec(&written).map_err(|error| error.to_string())?;
+    bytes.push(b'\n');
+    parse(&bytes)?;
+    Ok(Rendered { bytes, refused })
+}
+
+/// The tenant builder's egress for a workspace in `block`: its rules without the ones only an Incus NIC has.
+fn tenant_egress(gateway: Ipv4Addr, hosts: &Value, block: Block) -> Vec<PolicyRule> {
+    TenantPolicy {
+        ingress: Vec::new(),
+        egress: egress_policy(gateway, hosts, Some(block), &[]),
+    }
+    .workspace_rules()
+    .egress
+}
+
+/// `text` as a tenant block of the site's subnet, written as root writes it. The prefix is checked before any
+/// arithmetic on it runs.
+fn block_of(text: &str, site: &Site) -> Option<Block> {
+    parse_block(text, &site.cidr).filter(|block| block.text() == text)
+}
+
+fn entry(site: &Site, hosts: &Value, source: &Source<'_>) -> Result<Workspace, String> {
+    let gateway = check_cidr(&site.cidr, &[]).map_err(String::from)?;
+    let block = block_of(source.block, site)
+        .ok_or("its record's block is not a tenant block of the service subnet")?;
+    // The file carries the builder's egress for the block, with or without its last allow, and nothing else.
+    let rules = source.policy.workspace_rules();
+    let built = tenant_egress(gateway, hosts, block);
+    let internet = rules.egress == built;
+    let closed = built
+        .iter()
+        .filter(|rule| rule.purpose != Purpose::Internet);
+    if !internet && !rules.egress.iter().eq(closed) {
+        return Err(
+            "its tenant policy's egress is not the one its block and the host's addresses give"
+                .into(),
+        );
+    }
+    let mut incoming = Vec::new();
+    let mut front = None;
+    for rule in &rules.ingress {
+        // tcp from one address to the workspace on single ports: a range, every port or every source is no grant.
+        let from = rule
+            .source
+            .strip_suffix("/32")
+            .and_then(|ip| ip.parse().ok());
+        let ports = rule
+            .ports
+            .iter()
+            .map(|port| port.parse::<u16>().ok())
+            .collect::<Option<Vec<_>>>()
+            .filter(|ports| !ports.is_empty());
+        let carried = rule.allow && rule.protocol == "tcp" && rule.destination.is_empty();
+        match (rule.purpose, from, ports) {
+            (Purpose::Link, Some(addr), Some(ports)) if carried => {
+                incoming.extend(ports.into_iter().map(|port| Grant { addr, port }))
+            }
+            (Purpose::Front, Some(addr), Some(ports)) if carried && front.is_none() => {
+                front = Some(Front { addr, ports })
+            }
+            _ => {
+                return Err(
+                    "its tenant policy's ingress has a rule a workspace cannot carry".into(),
+                );
+            }
+        }
+    }
+    let ws = Workspace {
+        svc: source.svc.into(),
+        tenant: source.tenant.into(),
+        block: block.text(),
+        addr: source.addr,
+        internet,
+        incoming,
+        front: front.filter(|_| !source.front_held),
+    };
+    check(&ws, site)?;
+    Ok(ws)
 }
 
 /// The file the helper reads. Refused whole only for the file's own faults: over [`MAX_BYTES`], not a JSON object with
@@ -262,8 +360,50 @@ impl<'de> Deserialize<'de> for Strict {
 /// node's front with 1 to [`MAX_FRONT_PORTS`] distinct ports, none 0. A receipt whose front is not an address of its
 /// subnet (or is its first, last or gateway) fails every entry.
 pub fn check(ws: &Workspace, site: &Site) -> Result<(), String> {
-    let _ = (ws, site);
-    Err("not checked yet".into())
+    let gateway = check_cidr(&site.cidr, &[]).map_err(String::from)?;
+    let usable = |ip: Ipv4Addr| {
+        u32::from(ip) >> 8 == u32::from(gateway) >> 8
+            && !matches!(u32::from(ip) & 0xff, 0 | 0xff)
+            && ip != gateway
+    };
+    if !usable(site.front) {
+        return Err("the node's front is not an address of its service subnet".into());
+    }
+    let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+    if ws.svc.len() != 32 || !ws.svc.bytes().all(hex) {
+        return Err("not a workspace id".into());
+    }
+    if !tenant_id_ok(&ws.tenant) {
+        return Err("its tenant is not a tenant id".into());
+    }
+    let block =
+        block_of(&ws.block, site).ok_or("its block is not a tenant block of the service subnet")?;
+    let inside = |ip: Ipv4Addr| block.holds(ip) && usable(ip) && ip != site.front;
+    if !inside(ws.addr) {
+        return Err("its address is not one its block gives a workspace".into());
+    }
+    let mut seen = BTreeSet::new();
+    for grant in &ws.incoming {
+        if !inside(grant.addr) || grant.addr == ws.addr {
+            return Err("a link comes from outside its block or from itself".into());
+        }
+        if grant.port == 0 || !seen.insert((grant.addr, grant.port)) {
+            return Err("a link names port 0 or is named twice".into());
+        }
+    }
+    if let Some(front) = &ws.front {
+        if front.addr != site.front {
+            return Err("its front is not the node's".into());
+        }
+        let ports = front.ports.iter().collect::<BTreeSet<_>>();
+        if !(1..=MAX_FRONT_PORTS).contains(&ports.len())
+            || ports.len() != front.ports.len()
+            || ports.contains(&0)
+        {
+            return Err("its front names no port, port 0, a port twice or too many ports".into());
+        }
+    }
+    Ok(())
 }
 
 /// One rule of a workspace's egress chain, first match wins: accept or drop what goes to `to` (every address when
@@ -294,8 +434,48 @@ pub struct EgressRule {
 ///    the helper routes it nowhere. A NIC on the bridge sends there as a broadcast the bridge handles, so its policy
 ///    names no reject of it; a workspace is routed, and its namespace has no broadcast.
 pub fn egress(ws: &Workspace, site: &Site, hosts: &Value) -> Result<Vec<EgressRule>, String> {
-    let _ = (ws, site, hosts);
-    Err("not built yet".into())
+    let gateway = check_cidr(&site.cidr, &[]).map_err(String::from)?;
+    let block = block_of(&ws.block, site)
+        .ok_or_else(|| format!("workspace {}: its block is not a tenant block", ws.svc))?;
+    let tenant = tenant_egress(gateway, hosts, block)
+        .into_iter()
+        .filter(|rule| ws.internet || rule.purpose != Purpose::Internet);
+    let (dns, rest): (Vec<_>, Vec<_>) = tenant.partition(|rule| rule.purpose == Purpose::Dns);
+    let (allows, rejects): (Vec<_>, Vec<_>) = rest.into_iter().partition(|rule| rule.allow);
+    let last = Ipv4Addr::from(u32::from(gateway) | 0xff);
+    let broadcast = PolicyRule::new(Purpose::Special, false, vec![format!("{last}/32")], "");
+    let mut rules = dns
+        .iter()
+        .chain(&rejects)
+        .chain([&broadcast])
+        .chain(&allows)
+        .map(step)
+        .collect::<Result<Vec<_>, _>>()?;
+    rules.push(EgressRule {
+        accept: false,
+        to: Vec::new(),
+        protocol: None,
+        port: None,
+    });
+    Ok(rules)
+}
+
+/// A policy rule as one step of the chain, with every field it has.
+fn step(rule: &PolicyRule) -> Result<EgressRule, String> {
+    let port = match &rule.ports[..] {
+        [] => None,
+        [port] => Some(port.parse::<u16>().map_err(|_| "an egress port range")?),
+        _ => return Err("an egress rule names several ports".into()),
+    };
+    if !rule.source.is_empty() {
+        return Err("an egress rule names a source".into());
+    }
+    Ok(EgressRule {
+        accept: rule.allow,
+        to: rule.destination.clone(),
+        protocol: (!rule.protocol.is_empty()).then_some(rule.protocol),
+        port,
+    })
 }
 
 /// A slot as root's ledger records it.
