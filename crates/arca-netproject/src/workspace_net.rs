@@ -451,4 +451,168 @@ mod tests {
             assert!(parse(&bytes, &site).is_err(), "{what} is read");
         }
     }
+
+    #[test]
+    fn two_workspaces_render_the_golden_file_and_egress_order() {
+        let site = site();
+        let two = two(&hosts());
+        let bytes = render(42, &site, &sources(&two, "")).expect("the two render");
+        assert_eq!(
+            String::from_utf8(bytes.clone()).unwrap(),
+            String::from_utf8(golden()).unwrap()
+        );
+        let file = parse(&bytes, &site).unwrap();
+        let egress = file
+            .workspaces
+            .iter()
+            .map(|ws| {
+                (
+                    ws.svc.clone(),
+                    serde_json::to_value(egress(ws, &site).unwrap()).unwrap(),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let golden: Value =
+            serde_json::from_str(include_str!("../tests/golden/workspace-net-v2-egress.json"))
+                .unwrap();
+        assert_eq!(Value::Object(egress), golden);
+    }
+
+    #[test]
+    fn two_host_address_lists_render_the_same_bytes() {
+        let other = json!([
+            "198.51.100.8/24",
+            "192.0.2.1/24",
+            "10.9.0.1/16",
+            "2001:db8::2/64"
+        ]);
+        let (one, two_) = (two(&hosts()), two(&other));
+        assert_ne!(one[0].0.egress, two_[0].0.egress, "the host rules differ");
+        let first = render(42, &site(), &sources(&one, "")).unwrap();
+        assert_eq!(first, render(42, &site(), &sources(&two_, "")).unwrap());
+        assert_eq!(first, golden());
+    }
+
+    #[test]
+    fn a_held_front_is_a_new_seq_without_its_front() {
+        let site = site();
+        let two = two(&hosts());
+        let open = parse(&render(42, &site, &sources(&two, "")).unwrap(), &site).unwrap();
+        let held = parse(&render(43, &site, &sources(&two, A)).unwrap(), &site).unwrap();
+        assert_eq!(held.seq, 43);
+        assert_eq!(held.workspaces[0].front, None);
+        let mut expected = open.workspaces.clone();
+        expected[0].front = None;
+        assert_eq!(held.workspaces, expected);
+    }
+
+    /// The floor holds per family whether the service subnet lies in a private range (which the tenant policy cuts it
+    /// out of) or not; a policy whose IPv4 or IPv6 rejects say anything else does not render.
+    #[test]
+    fn the_tenant_rejects_must_equal_the_floor_per_family() {
+        let inside = Site {
+            cidr: "10.20.30.0/24".into(),
+            front: Ipv4Addr::new(10, 20, 30, 10),
+            public: vec![],
+        };
+        let b = block("10.20.30.224/28", &inside.cidr);
+        let policy_ = policy(&inside, b, &[], "3082", &hosts());
+        let one = |policy: &TenantPolicy, site: &Site, block| {
+            let source = Source {
+                svc: A,
+                tenant: "aaaaaaaa",
+                block,
+                addr: Ipv4Addr::from(u32::from(block.base) + 1),
+                policy,
+                front_held: false,
+            };
+            render(7, site, &[source])
+        };
+        assert!(
+            one(&policy_, &inside, b).is_ok(),
+            "{:?}",
+            one(&policy_, &inside, b)
+        );
+        let both = two(&hosts());
+        let outside = &both[1];
+        assert!(one(&outside.0, &site(), outside.2).is_ok());
+        type Edit = fn(&mut PolicyRule);
+        let edits: [(Purpose, Edit); 5] = [
+            (Purpose::PrivateRanges, |rule| {
+                rule.destination.retain(|range| range != "100.64.0.0/10")
+            }),
+            (Purpose::PrivateRanges, |rule| {
+                rule.destination.push("198.18.0.0/15".into())
+            }),
+            (Purpose::Special, |rule| {
+                rule.destination.retain(|range| range != "240.0.0.0/4")
+            }),
+            (Purpose::Ipv6, |rule| {
+                rule.destination = vec!["2000::/3".into()]
+            }),
+            (Purpose::OutsideBlock, |rule| {
+                rule.destination.pop();
+            }),
+        ];
+        for (purpose, edit) in edits {
+            for (policy, site, block) in [(&policy_, &inside, b), (&outside.0, &site(), outside.2)]
+            {
+                let mut policy = policy.clone();
+                policy
+                    .egress
+                    .iter_mut()
+                    .filter(|rule| rule.purpose == purpose)
+                    .for_each(edit);
+                let refused = one(&policy, site, block).expect_err("a changed floor renders");
+                assert!(refused.contains(A), "{refused}");
+            }
+        }
+    }
+
+    /// A tenant policy a workspace's template cannot hold is a render error in words, and the kernel commits nothing.
+    #[test]
+    fn a_policy_a_workspace_cannot_carry_is_a_render_error() {
+        let both = two(&hosts());
+        let base = &both[1];
+        let render_with = |edit: &dyn Fn(&mut TenantPolicy)| {
+            let mut policy = base.0.clone();
+            edit(&mut policy);
+            let source = Source {
+                svc: A,
+                tenant: base.1,
+                block: base.2,
+                addr: base.3,
+                policy: &policy,
+                front_held: false,
+            };
+            render(42, &site(), &[source])
+        };
+        assert!(render_with(&|_| {}).is_ok());
+        type Edit<'a> = &'a dyn Fn(&mut TenantPolicy);
+        let cases: [(&str, Edit); 7] = [
+            ("egress out of order", &|p| p.egress.swap(2, 4)),
+            ("an extra egress allow", &|p| {
+                let rule =
+                    PolicyRule::new(Purpose::Link, true, vec!["192.0.2.226/32".into()], "out");
+                p.egress.insert(8, rule.on("tcp", "80"));
+            }),
+            ("DNS elsewhere", &|p| {
+                p.egress[2].destination = vec!["192.0.2.2/32".into()]
+            }),
+            ("internet cut", &|p| {
+                p.egress.last_mut().unwrap().destination = vec!["0.0.0.0/1".into()]
+            }),
+            ("a link on a range", &|p| {
+                p.ingress[1].ports = vec!["1-5".into()]
+            }),
+            ("a link on udp", &|p| p.ingress[1].protocol = "udp"),
+            ("a front off the receipt's", &|p| {
+                p.ingress[2].source = "192.0.2.11/32".into()
+            }),
+        ];
+        for (what, edit) in cases {
+            let refused = render_with(edit).expect_err(what);
+            assert!(refused.contains(A), "{what}: {refused}");
+        }
+    }
 }
