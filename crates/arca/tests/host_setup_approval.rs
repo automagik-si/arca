@@ -88,6 +88,7 @@ fn served(
 /// A kernel whose owner has enrolled one page passkey and also trusts one SSH hardware key, served with the plan verbs on
 /// a node with its own approval page, and one host setup proposed for a change list and an operator token.
 struct Rig {
+    tag: String,
     scratch: Scratch,
     /// Kept for the life of the rig: the kernel talks to it.
     _fake: FakeIncus,
@@ -131,6 +132,7 @@ impl Rig {
         );
         let proposal = proposal.expect("proposed");
         Rig {
+            tag: tag.to_string(),
             scratch,
             _fake: fake,
             kernel,
@@ -148,6 +150,20 @@ impl Rig {
 
     fn now(&self) -> u64 {
         self.clock.load(Ordering::SeqCst)
+    }
+
+    /// The kernel restarts over the same state directory, with the same owner keys, at the clock's time.
+    fn restart(&self) {
+        let enrolled = format!("{}\n", self.passkey.line(NAMESPACE));
+        let verifier = verifier_with_passkeys(&self.scratch, &[&self.ssh], &enrolled, &self.tag);
+        *self.kernel.lock().expect("kernel") =
+            common::kernel(&self.scratch, &self._fake, verifier, self.now()).expect("kernel");
+    }
+
+    /// The proposals journal as it is on disk now; empty when there is none.
+    fn journal(&self) -> String {
+        std::fs::read_to_string(self.scratch.path(arca::action_proposal::ACTION_PROPOSALS_FILE))
+            .unwrap_or_default()
     }
 
     /// The row `plan_list` lists for this rig's card now, if one is listed.
@@ -733,4 +749,88 @@ fn a_statement_for_a_lapsed_card_approves_no_later_card_with_the_same_id_and_tim
         Some(json!("approved")),
         "{answer:?}"
     );
+}
+
+/// A restart drops a waiting host setup card: nothing runs, no grant is armed, the card is gone from every list, and no
+/// journal line names it. Proposed again, it is a new card: a statement taken before the restart is refused as for another
+/// card, spending nothing, and the new card's own statement approves it.
+#[test]
+fn a_restart_drops_a_waiting_host_setup_card_and_proposing_again_makes_a_new_card() {
+    let rig = Rig::new("hs-restart");
+    let before = rig.statement(HOST, &digest_of(&rig.args), 1);
+    let card = rig.proposal["card"].clone();
+    rig.restart();
+    let gone = rig
+        .kernel
+        .lock()
+        .expect("kernel")
+        .action_proposals()
+        .iter()
+        .all(|proposal| proposal.action != "host_setup");
+    assert_eq!(
+        (gone, rig.listed().is_none(), rig.journal().contains("host_setup")),
+        (true, true, false),
+        "{}",
+        rig.journal()
+    );
+    assert_eq!(code(&rig.submit(rig.by_passkey(&before))), "NoSuchPlan");
+    let again = rig.handlers["action_propose"]
+        .call(
+            json!({ "action": "host_setup", "args": rig.args }),
+            &caller(Scope::Viewer),
+        )
+        .expect("proposed again");
+    assert_eq!(
+        (again["id"].clone(), again["card"] != card, is_card(&again["card"])),
+        (json!(rig.id), true, true)
+    );
+    assert_eq!(code(&rig.submit(rig.by_passkey(&before))), "WrongTarget");
+    let fresh = rig.statement(HOST, &digest_of(&rig.args), 1);
+    let answer = rig.submit(rig.by_passkey(&fresh));
+    assert_eq!(
+        answer.as_ref().map(|a| a["result"]["state"].clone()).ok(),
+        Some(json!("approved")),
+        "{answer:?}"
+    );
+    assert!(!rig.journal().contains("host_setup"), "{}", rig.journal());
+}
+
+/// Every way a host setup card ends leaves no trace in the journal: approved and run, declined by nobody, lapsed, or
+/// dropped by a restart. The waiting count the updater reads still counts a waiting host setup card.
+#[test]
+fn no_journal_line_ever_names_a_host_setup_card_and_the_waiting_count_includes_it() {
+    let rig = Rig::new("hs-journal");
+    let requests = rig.scratch.path("requests");
+    std::fs::create_dir(&requests).expect("the requests' directory");
+    let requests = arca::approval_requests::ApprovalRequests::open(&requests, None, NOW)
+        .expect("the requests open");
+    assert_eq!(
+        arca::handlers::waiting_cards(&rig.kernel, &requests, NOW),
+        Some(1)
+    );
+    rig.kernel
+        .lock()
+        .expect("kernel")
+        .propose_action(
+            arca::action_proposal::ActionKind::ServiceRemove,
+            json!({ "name": "demo" }),
+            NOW,
+            None,
+        )
+        .expect("a service card");
+    let statement = rig.statement(HOST, &digest_of(&rig.args), 1);
+    let answer = rig.submit(rig.by_passkey(&statement));
+    assert!(answer.is_ok(), "{answer:?}");
+    let journal = rig.journal();
+    assert_eq!(
+        (
+            journal.contains("host_setup"),
+            journal.contains(&rig.id),
+            journal.lines().count()
+        ),
+        (false, false, 1),
+        "{journal}"
+    );
+    rig.restart();
+    assert!(!rig.journal().contains("host_setup"), "{}", rig.journal());
 }

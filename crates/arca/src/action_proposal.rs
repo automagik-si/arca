@@ -3071,6 +3071,90 @@ mod tests {
         assert!(quarantined, "the large file was quarantined");
     }
 
+    /// A host setup card lives in memory alone: proposing, approving and declining one, compacting beside it and the
+    /// result of its run write no line, and the journal another kind keeps never names it.
+    #[test]
+    fn a_host_setup_card_never_reaches_the_journal() {
+        let dir = Temp::new("host-setup-memory");
+        let path = dir.0.join(ACTION_PROPOSALS_FILE);
+        let mut store = ActionProposalStore::open(&dir.0, 1_000, None);
+        let setup = |manifest: char| json!({ "manifest": manifest.to_string().repeat(64), "executor": "operator-1" });
+        let first = store
+            .propose(ActionKind::HostSetup, setup('a'), 1_000, None)
+            .expect("proposed");
+        let created = path.exists();
+        let service = store
+            .propose(ActionKind::ServiceCreate, create_args("kept"), 1_000, None)
+            .expect("the service card");
+        let second = store
+            .propose(ActionKind::HostSetup, setup('b'), 1_000, None)
+            .expect("proposed");
+        store.approve(&first.id).expect("approved");
+        store.decline(&second.id).expect("declined");
+        store
+            .journal_result(&first.id, true, None, None, None)
+            .expect("its result");
+        store.compact();
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(
+            (
+                created,
+                text.contains("host_setup"),
+                text.contains(&first.id),
+                text.contains(&second.id),
+                text.lines().count()
+            ),
+            (false, false, false, false, 1),
+            "{text}"
+        );
+        assert_eq!(store.waiting().len(), 1);
+        assert_eq!(store.waiting()[0].id, service.id);
+    }
+
+    /// The same, in a compaction while a host setup card waits: the journal keeps the other kinds' cards alone.
+    #[test]
+    fn a_compaction_while_a_host_setup_card_waits_writes_only_the_other_cards() {
+        let dir = Temp::new("host-setup-compact");
+        let path = write_journal(&dir.0, &format!("{}\n", proposed_line("service_create", &create_args("kept"), 1_000)));
+        let mut store = ActionProposalStore::open(&dir.0, 1_000, None);
+        store
+            .propose(
+                ActionKind::HostSetup,
+                json!({ "manifest": "c".repeat(64), "executor": "operator-1" }),
+                1_000,
+                None,
+            )
+            .expect("proposed");
+        store.compact();
+        let text = fs::read_to_string(&path).expect("the journal");
+        assert_eq!(
+            (text.contains("host_setup"), text.lines().count(), store.waiting().len()),
+            (false, 1, 2),
+            "{text}"
+        );
+    }
+
+    /// A journal that holds a host setup card, from any build, is not trusted: it is quarantined whole and no card is
+    /// loaded from it, so no journal ever brings a host setup card back.
+    #[test]
+    fn a_journal_that_holds_a_host_setup_card_is_quarantined_and_loads_nothing() {
+        let dir = Temp::new("host-setup-read");
+        let setup = json!({ "manifest": "d".repeat(64), "executor": "operator-1" });
+        write_journal(
+            &dir.0,
+            &format!(
+                "{}\n{}\n",
+                proposed_line("service_create", &create_args("kept"), 1_000),
+                proposed_line("host_setup", &setup, 1_000)
+            ),
+        );
+        let store = ActionProposalStore::open(&dir.0, 1_000, None);
+        assert_eq!(
+            (store.waiting().len(), quarantined(&dir.0)),
+            (0, true)
+        );
+    }
+
     #[test]
     fn a_decline_line_survives_a_hold_tick() {
         let dir = Temp::new("hold-keeps-lines");
