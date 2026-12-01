@@ -6,7 +6,9 @@
 //! outside the private ranges, a slot the subnet does not hold). [`Command::args`] is its inverse, which the launcher
 //! uses. The helper's paths and the jail's user come from its own root-owned settings file ([`Settings`]), never from
 //! its arguments. [`execute`] does the work as root; the binary `arca-fc-helper` is `parse` then `execute`. It is a
-//! crate of its own, with four dependencies, so the program that runs as root is small and builds static.
+//! crate of its own, with four dependencies, so the program that runs as root is small and builds static. The
+//! workspace volume commands take no path either: [`ws_claim`] names the state folder, the kernel lists and the one
+//! Ceph pool and client they use.
 
 use std::fs;
 use std::net::Ipv4Addr;
@@ -19,6 +21,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
+
+pub mod ws_claim;
 
 /// Where the helper's settings are.
 pub const SETTINGS_PATH: &str = "/etc/arca/firecracker.json";
@@ -300,6 +304,33 @@ pub enum Command {
     End { pool: String, name: String },
     /// The pool's jails.
     List { pool: String },
+    /// Maps workspace `svc`'s volume, the RBD image `image` in `pool`, for its `generation`, and publishes its claim
+    /// ([`ws_claim`]).
+    WsMap {
+        svc: String,
+        generation: u64,
+        pool: String,
+        image: String,
+    },
+    /// Unmaps workspace `svc`'s volume once nothing holds it, and withdraws its claim.
+    WsUnmap { svc: String },
+    /// Settles the claims a crash or a reboot left.
+    WsSweep,
+    /// Repairs workspace `svc`'s `crash_orphan` claim of `generation`, named by its fence token.
+    WsRelease {
+        svc: String,
+        generation: u64,
+        token: String,
+    },
+    /// Workspace `svc`'s claim and mappings, for its volume `image` in `pool`. Not read-only: it takes the host lock
+    /// (making the state folder when missing) and records a mapping that is not the claim's as a `hard_anomaly`.
+    WsState {
+        svc: String,
+        pool: String,
+        image: String,
+    },
+    /// An operator's repair of workspace `svc`'s `hard_anomaly` (or unreadable) claim, named by its token.
+    WsForget { svc: String, token: String },
 }
 
 fn plain(text: &str, max: usize) -> bool {
@@ -462,6 +493,36 @@ impl Command {
             ["list", pool] => Self::List {
                 pool: pool_ok(pool)?,
             },
+            ["ws-map", svc, generation, pool, image] => {
+                let target = ws_claim::target_ok(svc, pool, image)?;
+                Self::WsMap {
+                    generation: number(generation, "generation")?,
+                    svc: target.svc,
+                    pool: target.pool,
+                    image: target.image,
+                }
+            }
+            ["ws-unmap", svc] => Self::WsUnmap {
+                svc: ws_claim::svc_ok(svc)?,
+            },
+            ["ws-sweep"] => Self::WsSweep,
+            ["ws-release", svc, generation, token] => Self::WsRelease {
+                svc: ws_claim::svc_ok(svc)?,
+                generation: number(generation, "generation")?,
+                token: ws_claim::token_ok(token)?,
+            },
+            ["ws-state", svc, pool, image] => {
+                let target = ws_claim::target_ok(svc, pool, image)?;
+                Self::WsState {
+                    svc: target.svc,
+                    pool: target.pool,
+                    image: target.image,
+                }
+            }
+            ["ws-forget", svc, token] => Self::WsForget {
+                svc: ws_claim::svc_ok(svc)?,
+                token: ws_claim::token_ok(token)?,
+            },
             [] => return Err("no command".to_string()),
             [word, ..] => {
                 return Err(format!(
@@ -540,6 +601,34 @@ impl Command {
             }
             Self::End { pool, name } => vec!["end".into(), pool.clone(), name.clone()],
             Self::List { pool } => vec!["list".into(), pool.clone()],
+            Self::WsMap {
+                svc,
+                generation,
+                pool,
+                image,
+            } => vec![
+                "ws-map".into(),
+                svc.clone(),
+                generation.to_string(),
+                pool.clone(),
+                image.clone(),
+            ],
+            Self::WsUnmap { svc } => vec!["ws-unmap".into(), svc.clone()],
+            Self::WsSweep => vec!["ws-sweep".into()],
+            Self::WsRelease {
+                svc,
+                generation,
+                token,
+            } => vec![
+                "ws-release".into(),
+                svc.clone(),
+                generation.to_string(),
+                token.clone(),
+            ],
+            Self::WsState { svc, pool, image } => {
+                vec!["ws-state".into(), svc.clone(), pool.clone(), image.clone()]
+            }
+            Self::WsForget { svc, token } => vec!["ws-forget".into(), svc.clone(), token.clone()],
         };
         words
     }
@@ -1621,6 +1710,45 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
         )
         .map(|()| String::new()),
         Command::List { pool } => list_jails(settings, pool),
+        Command::WsMap {
+            svc,
+            generation,
+            pool,
+            image,
+        } => {
+            let volumes = ws_claim::RbdTool::host();
+            ws_claim::ws_map(
+                &ws_claim::WsHost::new(&volumes),
+                svc,
+                *generation,
+                pool,
+                image,
+            )
+        }
+        Command::WsUnmap { svc } => {
+            let volumes = ws_claim::RbdTool::host();
+            ws_claim::ws_unmap(&ws_claim::WsHost::new(&volumes), svc)
+        }
+        Command::WsSweep => {
+            let volumes = ws_claim::RbdTool::host();
+            ws_claim::ws_sweep(&ws_claim::WsHost::new(&volumes))
+        }
+        Command::WsRelease {
+            svc,
+            generation,
+            token,
+        } => {
+            let volumes = ws_claim::RbdTool::host();
+            ws_claim::ws_release(&ws_claim::WsHost::new(&volumes), svc, *generation, token)
+        }
+        Command::WsState { svc, pool, image } => {
+            let volumes = ws_claim::RbdTool::host();
+            ws_claim::ws_state(&ws_claim::WsHost::new(&volumes), svc, pool, image)
+        }
+        Command::WsForget { svc, token } => {
+            let volumes = ws_claim::RbdTool::host();
+            ws_claim::ws_forget(&ws_claim::WsHost::new(&volumes), svc, token)
+        }
     }
 }
 

@@ -645,6 +645,12 @@ impl FakeHelper {
                 Ok(String::new())
             }
             Command::List { .. } => Ok(json!(self.jails()).to_string()),
+            Command::WsMap { .. }
+            | Command::WsUnmap { .. }
+            | Command::WsSweep
+            | Command::WsRelease { .. }
+            | Command::WsState { .. }
+            | Command::WsForget { .. } => Ok(String::new()),
         }
     }
 }
