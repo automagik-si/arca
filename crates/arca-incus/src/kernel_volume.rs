@@ -207,11 +207,17 @@ impl KernelVolumes {
         Ok(marked.owned)
     }
 
-    /// Refuses a volume whose project is outside the writer's family, before any request, or does not set
-    /// `features.storage.volumes` to `"true"` in its own config, and one whose pool's document does not name the Ceph RBD
-    /// driver. The project and the pool are each read with a GET within the writer's budget. Nothing of the volume is
-    /// asked first.
+    /// Refuses, before any request, a volume or pool name that is not plain (letters, digits and `-_.`, 1 to 128 bytes,
+    /// not `.` or `..`), the one name rule of every call, so a name a create takes is one its removal takes; and a
+    /// project outside the writer's family. Then refuses a project that does not set `features.storage.volumes` to
+    /// `"true"` in its own config, and a pool whose document does not name the Ceph RBD driver. The project and the pool
+    /// are each read with a GET within the writer's budget. Nothing of the volume is asked first.
     fn boundary(&self, target: &Target) -> Result<(), IncusError> {
+        let pool = target.parent.as_deref().filter(|pool| plain_name(pool));
+        let pool = pool.ok_or_else(|| refused("the pool name is not plain"))?;
+        if !plain_name(&target.name) {
+            return Err(refused("the volume name is not plain"));
+        }
         let project = ObjectRef {
             kind: IncusKind::Project,
             project: target.project.clone(),
@@ -229,8 +235,6 @@ impl KernelVolumes {
         if own.as_deref() != Some("true") {
             return Err(refused("the project does not keep its own volumes"));
         }
-        let pool = target.parent.as_deref().filter(|pool| plain_name(pool));
-        let pool = pool.ok_or_else(|| refused("the pool name is not plain"))?;
         let url = format!("/1.0/storage-pools/{pool}");
         let framed = self.writer.send_checked("GET", &url, None, None, TIMEOUT)?;
         if checked_envelope(&framed.into_raw())?["metadata"]["driver"] != CEPH {
