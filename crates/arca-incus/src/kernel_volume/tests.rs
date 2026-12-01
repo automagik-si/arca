@@ -941,7 +941,7 @@ fn spec_in(project: &str, pool: &str) -> Spec {
 /// Every call for `spec` is refused, and none of them sends a request that names a volume.
 fn refused_on_every_call(lab: &Lab, volumes: &KernelVolumes, spec: &Spec, why: &str) {
     let name = VolumeName::fresh(SVC).expect("a name");
-    let before = lab.volume_requests();
+    let (before, posts) = (lab.volume_requests(), lab.reached("POST"));
     let begun = volumes.begin(spec, &name);
     assert!(matches!(begun, Err(IncusError::Refused(_))), "begin, {why}: {:?}", begun.err());
     for state in [
@@ -957,7 +957,7 @@ fn refused_on_every_call(lab: &Lab, volumes: &KernelVolumes, spec: &Spec, why: &
     let read = volumes.read(spec, &Create::Live { name });
     assert!(matches!(read, Err(IncusError::Refused(_))), "read, {why}: {read:?}");
     assert_eq!(lab.volume_requests(), before, "{why}: no request names a volume");
-    assert_eq!(lab.reached("POST"), 0, "{why}");
+    assert_eq!(lab.reached("POST"), posts, "{why}");
 }
 
 #[test]

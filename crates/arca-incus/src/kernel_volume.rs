@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use crate::read::{IncusError, Kept, TIMEOUT, Target, Unanswered, checked_envelope};
+use crate::snapshot::plain_name;
 use crate::write::{UnixIncusWriter, own_config};
 
 /// The content type of every volume this writer makes and reads.
@@ -26,6 +27,12 @@ pub const DESCRIPTION: &str =
 pub const UNSETTLED_ALERT: Duration = Duration::from_secs(15 * 60);
 /// The cap on the one POST of a create.
 const POST_TIMEOUT: Duration = Duration::from_secs(600);
+/// The project feature that gives a project its own custom volumes. Without it, Incus answers a project's volume calls
+/// from the default project's store.
+const OWN_VOLUMES: &str = "features.storage.volumes";
+/// The Ceph pool and cluster the hosts map workspace images from.
+const OSD_POOL: &str = "incus";
+const CLUSTER: &str = "ceph";
 
 /// The lowercase RFC 4648 base32 alphabet an incarnation is written in.
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -206,6 +213,7 @@ impl KernelVolumes {
         if spec.size == 0 {
             return Err(refused("a volume has a size"));
         }
+        self.boundary(spec, name)?;
         let mut connection = Kept::open(&self.writer.socket)?;
         let read = self.writer.request_bytes("GET", "/1.0", None, None, true)?;
         let framed = connection.ask(&read, self.writer.request_timeout(TIMEOUT))?;
@@ -259,6 +267,7 @@ impl KernelVolumes {
                 pid: *pid,
             },
             Create::Made { name } => {
+                self.boundary(spec, name)?;
                 let document = self.get(&volume_url(spec, name))?;
                 match self.owned(spec, name, &document, true) {
                     Ok(_) => Create::Live { name: name.clone() },
@@ -286,14 +295,47 @@ impl KernelVolumes {
         Ok(Settle { state: next, alert })
     }
 
-    /// Whether a create whose handler is known to have returned left a row: Incus's own 404 is gone, a row is retiring.
+    /// Whether a create whose handler is known to have returned left a row: Incus's own 404, met by a boundary read again
+    /// after it, is gone; a row is retiring.
     fn absence(&self, spec: &Spec, name: &VolumeName) -> Result<Create, IncusError> {
-        let name = name.clone();
-        match self.get(&volume_url(spec, &name)) {
-            Ok(_) => Ok(Create::Retiring { name }),
-            Err(IncusError::Status { code: 404, .. }) => Ok(Create::Gone { name }),
+        self.boundary(spec, name)?;
+        match self.get(&volume_url(spec, name)) {
+            Ok(_) => Ok(Create::Retiring { name: name.clone() }),
+            Err(IncusError::Status { code: 404, .. }) => {
+                self.boundary(spec, name)?;
+                Ok(Create::Gone { name: name.clone() })
+            }
             Err(error) => Err(error),
         }
+    }
+
+    /// Refuses, before any request names the volume: a pool name that is not plain and a project outside the writer's
+    /// family, before any request at all; then a project whose own config does not set `features.storage.volumes` to
+    /// `"true"`, and a pool that is not the Ceph RBD pool the hosts map from (driver `ceph`, OSD pool `incus`, cluster
+    /// `ceph`) through the kernel's RBD client (`ceph.rbd.backend` unset or `krbd`). Each is a GET within the writer's budget.
+    fn boundary(&self, spec: &Spec, name: &VolumeName) -> Result<(), IncusError> {
+        if !plain_name(&spec.pool) {
+            return Err(refused("the pool name is not plain"));
+        }
+        self.writer.allow_target(&volume(spec, name))?;
+        let project = self.get(&format!("/1.0/projects/{}", spec.project))?;
+        if project["config"][OWN_VOLUMES] != "true" {
+            return Err(refused("the project does not keep its own volumes"));
+        }
+        let pool = self.get(&format!("/1.0/storage-pools/{}", spec.pool))?;
+        let config = &pool["config"];
+        if pool["driver"] != "ceph" {
+            return Err(refused("the pool is not a Ceph RBD pool"));
+        }
+        if config["ceph.osd.pool_name"] != OSD_POOL || config["ceph.cluster_name"] != CLUSTER {
+            return Err(refused("the pool is not the Ceph pool the hosts map from"));
+        }
+        if config.get("ceph.rbd.backend").is_some() && config["ceph.rbd.backend"] != "krbd" {
+            return Err(refused(
+                "the pool does not map through the kernel's RBD client",
+            ));
+        }
+        Ok(())
     }
 
     /// The pid of the daemon that answers a fresh connection.
@@ -310,6 +352,7 @@ impl KernelVolumes {
         let Create::Live { name } = state else {
             return Err(refused("only a live create's volume is read"));
         };
+        self.boundary(spec, name)?;
         let document = self.get(&volume_url(spec, name))?;
         self.owned(spec, name, &document, false).map_err(refused)
     }

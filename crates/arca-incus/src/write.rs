@@ -731,7 +731,7 @@ impl UnixIncusWriter {
     }
 
     /// Refuses a target whose kind and project are outside the family, before any request is made.
-    fn allow_target(&self, target: &Target) -> Result<(), IncusError> {
+    pub(crate) fn allow_target(&self, target: &Target) -> Result<(), IncusError> {
         if self.family.allows(target.kind, &target.project) {
             Ok(())
         } else {
