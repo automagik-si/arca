@@ -918,8 +918,10 @@ mod tests {
 
     const GOLDEN_EGRESS: &str = include_str!("../tests/golden/workspace-net-v2-egress.json");
 
-    /// Two workspaces render the golden file byte for byte and, with the host's addresses, the golden egress order. Other
-    /// host addresses give other tenant policies and the same file; a held front is a new seq without the front.
+    /// Two workspaces render the golden file byte for byte and, with the host's addresses, the golden egress order, also
+    /// byte for byte: each workspace's chain under its id, one line of JSON and its newline, as the file itself is
+    /// written. Other host addresses give other tenant policies and the same file; a held front is a new seq without the
+    /// front.
     #[test]
     fn two_workspaces_render_the_golden_file_and_egress_order() {
         let site = site();
@@ -943,8 +945,10 @@ mod tests {
                 .collect::<Result<serde_json::Map<_, _>, String>>()
         });
         assert_eq!(
-            egress_all.map(Value::Object),
-            Ok(serde_json::from_str::<Value>(GOLDEN_EGRESS).unwrap())
+            egress_all
+                .map(|all| format!("{}\n", Value::Object(all)))
+                .as_deref(),
+            Ok(GOLDEN_EGRESS)
         );
         for public in [&RECEIPT[..1], &[RECEIPT[0], RECEIPT[1], NEW], &[]] {
             let other = self::hosts(&site, public);
