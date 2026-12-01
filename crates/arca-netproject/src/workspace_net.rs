@@ -263,17 +263,16 @@ pub fn parse(bytes: &[u8], site: &Site) -> Result<WorkspaceNet, String> {
 
 /// The bounds that need no slot record: a front of the receipt that is an address of the service subnet but not its
 /// first, its last or the gateway; for each workspace, ids, a tenant block of the service subnet written as root
-/// writes it, an address of that block that is not the subnet's first or last, the gateway or the front, links from
-/// the same block on ports 1 to 65535, and the receipt's front with 1 to [`MAX_FRONT_PORTS`] ports; and bounded
-/// counts. Every entry is held to them, with a slot or not. What one entry says of another (a workspace or an address
-/// named twice) is [`plan`]'s, slot by slot: a stopped, unclaimed or stale entry never fails the file.
+/// writes it, an address of that block that is not the subnet's first or last or the gateway, links from the same
+/// block on ports 1 to 65535, and a front at such an address of the subnet with 1 to [`MAX_FRONT_PORTS`] ports; and
+/// bounded counts. Every entry is held to them, with a slot or not. What one entry says of another (a workspace or an
+/// address named twice) or of the receipt's front is [`plan`]'s, slot by slot: a stopped, unclaimed or stale entry
+/// never fails the file, a front recreated at another address since its record was written included.
 pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
     let gateway = check_cidr(&site.cidr, &[]).map_err(String::from)?;
     let edge = |ip: Ipv4Addr| matches!(u32::from(ip) & 0xff, 0 | 0xff);
-    if u32::from(site.front) >> 8 != u32::from(gateway) >> 8
-        || edge(site.front)
-        || site.front == gateway
-    {
+    let subnet = |ip: Ipv4Addr| u32::from(ip) >> 8 == u32::from(gateway) >> 8;
+    if !subnet(site.front) || edge(site.front) || site.front == gateway {
         return Err("the node's front is not an address of the service subnet".into());
     }
     if file.v != VERSION {
@@ -311,7 +310,7 @@ pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
         else {
             return refuse("its block is not a tenant block of the service subnet");
         };
-        if !block.holds(ws.addr) || edge(ws.addr) || ws.addr == gateway || ws.addr == site.front {
+        if !block.holds(ws.addr) || edge(ws.addr) || ws.addr == gateway {
             return refuse("its address is not one its block gives a workspace");
         }
         let mut seen = BTreeSet::new();
@@ -325,8 +324,8 @@ pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
         }
         if let Some(front) = &ws.front {
             let ports = front.ports.iter().collect::<BTreeSet<_>>();
-            if front.addr != site.front {
-                return refuse("its front is not the node's");
+            if !subnet(front.addr) || edge(front.addr) || front.addr == gateway {
+                return refuse("its front is not an address of the service subnet");
             }
             if !(1..=MAX_FRONT_PORTS).contains(&ports.len())
                 || ports.len() != front.ports.len()
@@ -425,10 +424,11 @@ pub struct Plan {
     pub skipped: Vec<String>,
 }
 
-/// Each slot of a read file against root's ledger. A slot whose workspace the file leaves out or names twice, or names
-/// with another tenant, block or address than the ledger's, ladders alone, and so do slots that share a workspace or an
-/// address; a workspace with no slot is skipped. None of them refuses the file.
-pub fn plan(file: &WorkspaceNet, ledger: &[Slot]) -> Plan {
+/// Each slot of a read file against root's ledger and the receipt's front. A slot whose workspace the file leaves out or
+/// names twice, or names with another tenant, block or address than the ledger's, on the node's front or with another
+/// front than the node's, ladders alone, and so do slots that share a workspace or an address; a workspace with no slot
+/// is skipped. None of them refuses the file.
+pub fn plan(file: &WorkspaceNet, site: &Site, ledger: &[Slot]) -> Plan {
     let shared = |hit: &dyn Fn(&Slot) -> bool| ledger.iter().filter(|slot| hit(slot)).count() > 1;
     let slots = ledger
         .iter()
@@ -454,6 +454,15 @@ pub fn plan(file: &WorkspaceNet, ledger: &[Slot]) -> Plan {
                     }
                     [(_, ws)] if ws.addr != slot.addr => {
                         ladder("the policy names another address than its slot's")
+                    }
+                    [(_, ws)] if ws.addr == site.front => ladder("its address is the node's front"),
+                    [(_, ws)]
+                        if ws
+                            .front
+                            .as_ref()
+                            .is_some_and(|front| front.addr != site.front) =>
+                    {
+                        ladder("its front is not the node's")
                     }
                     [(index, _)] => Outcome::Apply(index),
                     _ => ladder("the policy names its workspace twice"),
@@ -739,8 +748,8 @@ mod tests {
             ),
             ("front port 0", ws(|w| w["front"]["ports"] = json!([0]))),
             (
-                "a front not the receipt's",
-                ws(|w| w["front"]["addr"] = json!("192.0.2.11")),
+                "a front off the subnet",
+                ws(|w| w["front"]["addr"] = json!("198.51.100.10")),
             ),
             ("65 KiB", big),
         ]
@@ -763,7 +772,7 @@ mod tests {
             }
         }
         // A front the receipt and every entry agree on is still an address of the service subnet, not its first, its
-        // last or the gateway; and a workspace's own address is never the front.
+        // last or the gateway.
         for front in ["192.0.2.0", "192.0.2.255", "192.0.2.1", "198.51.100.10"] {
             let site = Site {
                 front: front.parse().unwrap(),
@@ -776,17 +785,6 @@ mod tests {
             if parse(&bytes, &site).is_ok() {
                 wrong.push(format!("a front at {front} is read"));
             }
-        }
-        let on_front = Site {
-            front: Ipv4Addr::new(192, 0, 2, 241),
-            ..site.clone()
-        };
-        let held = edited(&|f| {
-            f["workspaces"][0]["front"] = Value::Null;
-            f["workspaces"][1]["front"] = Value::Null;
-        });
-        if parse(&held, &on_front).is_ok() {
-            wrong.push("a workspace on the front's address is read".into());
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
@@ -1138,8 +1136,8 @@ mod tests {
             ("a link from outside its block", &public, b28, b28, |p| {
                 p.ingress.push(link("192.0.2.226", "tcp", "80"))
             }),
-            ("a front off the receipt's", &public, b28, b28, |p| {
-                p.ingress.last_mut().unwrap().source = "192.0.2.11/32".into()
+            ("a front off the subnet", &public, b28, b28, |p| {
+                p.ingress.last_mut().unwrap().source = "198.51.100.11/32".into()
             }),
             ("a second front", &public, b28, b28, |p| {
                 let mut rule = p.ingress.last().unwrap().clone();
@@ -1249,8 +1247,8 @@ mod tests {
             ),
         ] {
             match file {
-                Ok(file) if plan(&file, &ledger) == expected => {}
-                Ok(file) => wrong.push(format!("{what}: {:#?}", plan(&file, &ledger))),
+                Ok(file) if plan(&file, &site, &ledger) == expected => {}
+                Ok(file) => wrong.push(format!("{what}: {:#?}", plan(&file, &site, &ledger))),
                 Err(why) => wrong.push(format!("{what} fails the file: {why}")),
             }
         }
@@ -1356,10 +1354,9 @@ mod tests {
                 },
             ),
         ] {
-            let _ = site;
             match file {
-                Ok(file) if plan(&file, &ledger) == expected => {}
-                Ok(file) => wrong.push(format!("{what}: {:#?}", plan(&file, &ledger))),
+                Ok(file) if plan(&file, site, &ledger) == expected => {}
+                Ok(file) => wrong.push(format!("{what}: {:#?}", plan(&file, site, &ledger))),
                 Err(why) => wrong.push(format!("{what} fails the file: {why}")),
             }
         }
