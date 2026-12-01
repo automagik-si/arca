@@ -20,6 +20,8 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
+pub mod ws_claim;
+
 /// Where the helper's settings are.
 pub const SETTINGS_PATH: &str = "/etc/arca/firecracker.json";
 /// Where the host's cgroup v2 hierarchy is mounted.
