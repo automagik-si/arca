@@ -127,8 +127,12 @@ pub enum Role {
 }
 
 impl Role {
-    /// The role the kernel command line names, given as the result of reading it. Today every machine is a runner.
-    pub fn from_kernel(_read: io::Result<Vec<u8>>) -> Result<Self, String> {
+    /// The role the kernel command line names, given as the result of reading it. A line that could not be read or is
+    /// not text names no role; a line that was read is a runner's.
+    pub fn from_kernel(read: io::Result<Vec<u8>>) -> Result<Self, String> {
+        let bytes = read.map_err(|error| format!("the kernel command line: {error}"))?;
+        String::from_utf8(bytes)
+            .map_err(|error| format!("the kernel command line is not text: {error}"))?;
         Ok(Self::Runner)
     }
 }
