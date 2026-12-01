@@ -1903,7 +1903,8 @@ uuid, so the incarnation tells a volume from one made again at its address with 
 must be the entry's own block volume with that incarnation, or the create is a write that landed unconfirmed. A read
 returns the volume and Incus's `used_by` only when it classes as the writer's entry's own, is of content type `block`
 and carries an incarnation: no mark, another entry's mark, another system's key (with the kernel's mark or without) and
-another content type are refused, and a read sends no write. A delete reads the volume again. One that answers 404 is
+another content type are refused, and a read sends no write. A delete with a handle read for another entry is refused
+before any request, a volume already gone included. A delete reads the volume again. One that answers 404 is
 done and nothing is sent, so a removal replayed after its DELETE landed finishes. Otherwise it is refused before any write
 unless every field Incus stores for the volume (its config with the incarnation, its description and the rest of its
 document, less `used_by`) is what the handle read, save this removal's own retiring mark when the handle was read before
@@ -1941,8 +1942,9 @@ tests `a_kernel_volume_is_made_block_with_the_entrys_mark_and_reads_back_as_that
 `a_removal_replayed_after_its_volume_is_gone_is_done_and_sends_nothing`,
 `an_old_removal_never_deletes_a_volume_made_again_at_its_address`,
 `a_removal_never_deletes_a_volume_changed_since_its_read_nor_after_its_own_mark`,
-`the_ownership_document_states_the_kernel_volume_rule_and_names_each_test_of_it` and
-`a_removal_keeps_the_volumes_description_through_its_retiring_mark_and_finishes_with_its_handle` in
+`the_ownership_document_states_the_kernel_volume_rule_and_names_each_test_of_it`,
+`a_removal_keeps_the_volumes_description_through_its_retiring_mark_and_finishes_with_its_handle` and
+`a_handle_read_for_another_entry_is_refused_by_delete_before_any_request` in
 `crates/arca-incus/tests/kernel_volume.rs`.
 
 ## Out of scope

@@ -125,12 +125,16 @@ impl KernelVolumes {
         self.read_volume(&target)
     }
 
-    /// Deletes a volume this entry owns, as the removal `removal`. It is read again: a volume already gone is done, and
+    /// Deletes a volume this entry owns, as the removal `removal`. A handle read for another entry is refused before any
+    /// request. The volume is read again: a volume already gone is done, and
     /// one that is not the volume the handle read (every stored field, save this removal's own retiring mark), or that
     /// Incus names anything in the `used_by` of, is refused before any write. It is then marked as retiring with `removal`
     /// under the ETag of that read, deleted through the journal writer, which reads it again immediately before its
     /// DELETE and requires that mark, and read once more: only a 404 is done.
     pub fn delete(&self, volume: &KernelVolume, removal: &Digest) -> Result<(), IncusError> {
+        if volume.entry() != self.writer.entry() {
+            return Err(refused("the volume was read for another entry"));
+        }
         let target = volume.target();
         self.boundary(target)?;
         // A volume already gone is done, as the last read below rules, so a removal replayed after its DELETE finishes.
