@@ -221,18 +221,19 @@ pub fn apply_identity(
     machine.run("ip", &["addr", "flush", "dev", &card])?;
     machine.run("ip", &["addr", "add", &identity.address, "dev", &card])?;
     machine.run("ip", &["link", "set", &card, "up"])?;
-    machine.run(
-        "ip",
-        &[
-            "route",
-            "replace",
-            "default",
-            "via",
-            &identity.gateway,
-            "dev",
-            &card,
-        ],
-    )?;
+    let mut route = vec![
+        "route",
+        "replace",
+        "default",
+        "via",
+        &identity.gateway,
+        "dev",
+        &card,
+    ];
+    if role == Role::Workspace && identity.address.ends_with("/32") {
+        route.push("onlink");
+    }
+    machine.run("ip", &route)?;
     let resolv: String = identity
         .dns
         .iter()

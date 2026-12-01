@@ -172,7 +172,7 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
             ..Response::done()
         },
         Ok(Request::Identity(identity)) => {
-            match check_identity(&identity).and_then(|()| guest.identity(&identity)) {
+            match check_identity(&identity, guest.role()).and_then(|()| guest.identity(&identity)) {
                 Ok(()) => Response::done(),
                 Err(error) => Response::failed(error),
             }
@@ -271,8 +271,9 @@ fn read_line<R: BufRead>(reader: &mut R) -> io::Result<String> {
     String::from_utf8(line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-/// The shape of an identity, before any of it is applied: the guest runs commands with these values.
-pub fn check_identity(identity: &Identity) -> Result<(), String> {
+/// The shape of an identity, before any of it is applied: the guest runs commands with these values. A workspace also
+/// takes a `/32` address, routed through an on-link gateway.
+pub fn check_identity(identity: &Identity, role: Role) -> Result<(), String> {
     let hostname_ok = !identity.hostname.is_empty()
         && identity.hostname.len() <= 63
         && identity
@@ -299,8 +300,11 @@ pub fn check_identity(identity: &Identity) -> Result<(), String> {
     prefix
         .parse::<u8>()
         .ok()
-        .filter(|prefix| (8..=30).contains(prefix))
-        .ok_or("the address's prefix is not 8 to 30")?;
+        .filter(|prefix| (8..=30).contains(prefix) || (role == Role::Workspace && *prefix == 32))
+        .ok_or(match role {
+            Role::Runner => "the address's prefix is not 8 to 30",
+            Role::Workspace => "the address's prefix is not 8 to 30 or 32",
+        })?;
     identity
         .gateway
         .parse::<std::net::Ipv4Addr>()
