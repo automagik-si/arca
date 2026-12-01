@@ -21,6 +21,9 @@ pub const BLOCK: &str = "block";
 /// The key that names one volume's incarnation: 16 random bytes as hex, set at its create and never changed, so a volume
 /// made again at the same address, even with the same size and mark, is another volume. Incus gives a volume no uuid.
 pub const INCARNATION_KEY: &str = "user.arcakernel.incarnation";
+/// The project feature that gives a project its own custom volumes. Without it, Incus answers a project's volume calls
+/// from the default project's store.
+const OWN_VOLUMES: &str = "features.storage.volumes";
 
 /// A block volume read as the writer's entry's own, with what Incus said uses it at that read.
 #[derive(Clone, PartialEq, Eq)]
@@ -84,6 +87,7 @@ impl KernelVolumes {
             return Err(refused("a volume has a size"));
         }
         let target = volume(project, pool, name);
+        self.boundary(&target)?;
         let incarnation = new_incarnation()?;
         let config = json!({
             "size": format!("{size}B"),
@@ -109,6 +113,7 @@ impl KernelVolumes {
     /// Reads the volume `name` of `pool` in `project`. One that is not this entry's own block volume is refused.
     pub fn read(&self, project: &str, pool: &str, name: &str) -> Result<KernelVolume, IncusError> {
         let target = volume(project, pool, name);
+        self.boundary(&target)?;
         self.read_volume(&target)
     }
 
@@ -118,6 +123,7 @@ impl KernelVolumes {
     /// 404 is done.
     pub fn delete(&self, volume: &KernelVolume, removal: &Digest) -> Result<(), IncusError> {
         let target = volume.target();
+        self.boundary(target)?;
         let fresh = self.read_volume(target)?;
         if !fresh.used_by.is_empty() {
             return Err(refused(
@@ -131,6 +137,29 @@ impl KernelVolumes {
             Ok(_) => Err(landed(target, "the volume still reads back".to_string())),
             Err(error) => Err(landed(target, format!("the read-back failed: {error}"))),
         }
+    }
+
+    /// Refuses a volume whose project is outside the writer's family, before any request, or does not set
+    /// `features.storage.volumes` to `"true"` in its own config, read with a GET. Nothing of the volume is asked first.
+    fn boundary(&self, target: &Target) -> Result<(), IncusError> {
+        let project = ObjectRef {
+            kind: IncusKind::Project,
+            project: target.project.clone(),
+            parent: None,
+            name: target.project.clone(),
+            uuid: None,
+        };
+        // `read_class` checks the family before it sends anything, as every read of the journal writer does.
+        let own = self
+            .writer
+            .read_class(&project)?
+            .config
+            .get(OWN_VOLUMES)
+            .cloned();
+        if own.as_deref() != Some("true") {
+            return Err(refused("the project does not keep its own volumes"));
+        }
+        Ok(())
     }
 
     /// Reads a volume: its owner first, then its document under the same ETag, which must be a block volume with an
