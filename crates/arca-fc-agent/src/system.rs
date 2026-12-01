@@ -573,4 +573,23 @@ mod tests {
             "run ip route replace default via 169.254.1.1 dev eth0"
         );
     }
+
+    #[test]
+    fn a_workspace_takes_32_in_its_one_spelling_and_routes_it_onlink() {
+        for spelling in ["192.0.2.10/032", "192.0.2.10/+32"] {
+            let refused = crate::check_identity(&identity(spelling), Role::Workspace);
+            assert!(refused.is_err(), "{spelling} was taken");
+        }
+        let canonical = identity("192.0.2.10/32");
+        crate::check_identity(&canonical, Role::Workspace).expect("/32 taken");
+        let machine = Record::with_file("/etc/machine-id", PID1_ID);
+        apply_identity(Role::Workspace, &canonical, &machine).expect("applied");
+        assert!(
+            machine.steps().contains(
+                &"run ip route replace default via 169.254.1.1 dev eth0 onlink".to_string()
+            ),
+            "{:?}",
+            machine.steps()
+        );
+    }
 }
