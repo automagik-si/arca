@@ -2401,20 +2401,11 @@ struct PlanDecline {
 impl ToolHandler for PlanDecline {
     fn call(&self, args: Value, _caller: &Caller) -> Result<Value, CallError> {
         let mut kernel = lock(&self.kernel)?;
-        // What only the owner's page passkey decides is declined only on the approval page: the verb leaves it waiting.
-        if let Ok(PlanRef::Action(id)) = plan_argument(&args)
-            && kernel
-                .action_proposals()
-                .iter()
-                .any(|proposal| proposal.id == id && passkey_only(&json!(proposal.action)))
-        {
-            return Err(passkey_only_refused());
-        }
         decline_plan(&mut kernel, &args)
     }
 }
 
-/// The decline path shared by the verb and the approval page.
+/// The decline path shared by the verb and the approval page (and so a linked page's relay, which calls the verb).
 pub(crate) fn decline_plan(kernel: &mut Kernel, args: &Value) -> Result<Value, CallError> {
     match plan_argument(args)? {
         PlanRef::Delete(digest) => match kernel.decline(&digest).map_err(|_| internal())? {
@@ -2424,9 +2415,12 @@ pub(crate) fn decline_plan(kernel: &mut Kernel, args: &Value) -> Result<Value, C
                 "retained": objects_json(&objects)?,
             })),
         },
-        PlanRef::Action(id) => match kernel.decline_action(&id).map_err(|_| internal())? {
-            false => Err(no_such_plan()),
-            true => Ok(json!({ "plan": id, "retained": [] })),
+        PlanRef::Action(id) => match kernel.decline_action(&id) {
+            Ok(false) => Err(no_such_plan()),
+            Ok(true) => Ok(json!({ "plan": id, "retained": [] })),
+            // A card only the owner's page passkey decides has no decline, wherever it is asked for: it still waits.
+            Err(ActionApprovalError::Approval(_)) => Err(passkey_only_refused()),
+            Err(_) => Err(internal()),
         },
     }
 }

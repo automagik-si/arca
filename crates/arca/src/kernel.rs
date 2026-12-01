@@ -534,14 +534,27 @@ impl Kernel {
             .propose_labelled(action, args, now_ms, gpu_product, uses, version)
     }
 
-    /// Declines one waiting action proposal, whatever its age. Returns whether one waited under `id`.
-    pub fn decline_action(&mut self, id: &str) -> Result<bool, KernelError> {
+    /// Declines one waiting action proposal, whatever its age. Returns whether one waited under `id`. One only the owner's
+    /// page passkey decides has no decline: it ends by that approval or by its own expiry, so it is refused and still waits.
+    pub fn decline_action(&mut self, id: &str) -> Result<bool, ActionApprovalError> {
+        if let Some(action) = self
+            .action_proposals
+            .waiting()
+            .iter()
+            .filter(|proposal| proposal.id == id)
+            .find_map(|proposal| ArcaAction::from_name(&proposal.action))
+            .filter(|action| action.passkey_only())
+        {
+            return Err(ActionApprovalError::Approval(action.passkey_only_refusal()));
+        }
         self.action_proposals
             .decline(id)
             .map(|proposal| proposal.is_some())
-            .map_err(|error| KernelError::Io {
-                path: ACTION_PROPOSALS_FILE.to_string(),
-                why: error.to_string(),
+            .map_err(|error| {
+                ActionApprovalError::Store(KernelError::Io {
+                    path: ACTION_PROPOSALS_FILE.to_string(),
+                    why: error.to_string(),
+                })
             })
     }
 
