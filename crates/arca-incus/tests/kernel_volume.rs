@@ -279,3 +279,31 @@ fn a_change_between_a_removals_read_and_its_retiring_mark_is_412_and_deletes_not
         .collect();
     assert_eq!(methods, ["POST", "PATCH"], "no DELETE");
 }
+
+/// How many requests named a custom volume.
+fn volume_requests(fake: &FakeIncus) -> usize {
+    let requests = fake.requests().into_iter();
+    requests
+        .filter(|request| request.path.contains("/volumes/"))
+        .count()
+}
+
+#[test]
+fn a_project_that_does_not_keep_its_own_volumes_gets_no_request_on_them() {
+    let (_dir, fake) = start_with("own", false);
+    let first = volumes(&fake);
+    refused(first.create(PROJECT, POOL, "ws-aa", GIB));
+    refused(first.read(PROJECT, POOL, "ws-aa"));
+    assert_eq!(volume_requests(&fake), 0, "{:?}", fake.requests());
+    assert!(fake.writes().is_empty());
+
+    // Incus refuses to turn the feature off while the project holds the volume, so the project's answer says it here.
+    let (_dir, fake) = start("own-handle");
+    let second = volumes(&fake);
+    let made = second.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
+    let before = (volume_requests(&fake), writes(&fake));
+    let project = json!({"name": PROJECT, "config": {}});
+    fake.answer_reads(&format!("/1.0/projects/{PROJECT}"), 1, project);
+    assert!(second.delete(&made, &removal()).is_err());
+    assert_eq!((volume_requests(&fake), writes(&fake)), before);
+}
