@@ -305,3 +305,18 @@ fn no_token_or_session_declines_a_host_setup_with_plan_decline() {
     }
     the_page_passkey_still_approves(&rig);
 }
+
+/// The kernel's own decline, under every decline the page, the verb and a linked page's relay make, never ends a host
+/// setup card: it ends only by the owner's passkey approval or by its own expiry.
+#[test]
+fn the_kernel_never_declines_a_host_setup() {
+    let rig = Rig::new("host-setup-kernel-decline");
+    let declined = rig.kernel.lock().expect("kernel").decline_action(&rig.id);
+    // One comparison, so a failing run shows the answer and whether the card still waits together.
+    assert_eq!(
+        (format!("{declined:?}").contains("passkey"), rig.waiting()),
+        (true, true),
+        "the kernel declined it: {declined:?}"
+    );
+    the_page_passkey_still_approves(&rig);
+}

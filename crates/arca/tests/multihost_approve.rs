@@ -1010,6 +1010,33 @@ fn a_decline_is_relayed_to_the_linked_host_only() {
     );
 }
 
+/// A host setup card on a linked host has no decline either: the page's relay is refused by that host with the reason the
+/// page itself gives, and the card still waits there.
+#[test]
+fn a_linked_host_setup_card_is_never_declined_through_the_relay() {
+    let (pair, _owner) = Pair::new("mh-host-setup-decline", BetaTrust::AlphaFile);
+    let id = pair
+        .beta
+        .lock()
+        .expect("the kernel lock")
+        .propose_action(
+            arca::action_proposal::ActionKind::HostSetup,
+            json!({ "manifest": "e".repeat(64), "executor": "operator-1" }),
+            NOW,
+            None,
+        )
+        .expect("a host setup proposal")
+        .id;
+    let (status, answer) = pair.request(
+        "POST",
+        "/approve/decline",
+        Some(json!({ "plan": id, "host": "beta" })),
+    );
+    assert_eq!(status, 403, "{answer}");
+    assert_eq!(answer["refusal"], json!("PasskeyOnly"), "{answer}");
+    assert!(Pair::waiting(&pair.beta, &id), "the relay removed the card");
+}
+
 #[test]
 fn a_token_the_linked_host_refuses_relays_nothing() {
     let (pair, owner) = Pair::new("mh-token", BetaTrust::AlphaFile);

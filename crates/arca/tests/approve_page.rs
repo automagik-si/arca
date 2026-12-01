@@ -1432,9 +1432,10 @@ fn action_proposals_are_listed_next_to_delete_plans_and_decline_removes_one() {
     );
 }
 
-/// A host setup card is declined on the approval page, as every other card is: only the verb and the terminals are refused.
+/// A host setup card has no decline: the approval page's decline refuses it with the reason every other way gives, and the
+/// card still waits for the owner's passkey or its own expiry.
 #[test]
-fn the_page_declines_a_host_setup_card() {
+fn the_page_never_declines_a_host_setup_card() {
     let (rig, _key) = Rig::new("page-host-setup-decline", true);
     let now = rig.clock.load(Ordering::SeqCst);
     let proposal = rig
@@ -1453,13 +1454,19 @@ fn the_page_declines_a_host_setup_card() {
         Some(ORIGIN),
         json!({ "plan": proposal.id }),
     );
-    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-    assert!(
-        rig.kernel
-            .lock()
-            .expect("the kernel lock")
-            .action_proposals()
-            .is_empty()
+    let refusal = serde_json::from_slice::<Value>(&body).unwrap_or_default()["refusal"].clone();
+    let waiting = rig
+        .kernel
+        .lock()
+        .expect("the kernel lock")
+        .action_proposals()
+        .to_vec();
+    // One comparison, so a failing run shows the answer and what still waits together.
+    assert_eq!(
+        (status, refusal, waiting),
+        (403, json!("PasskeyOnly"), vec![proposal]),
+        "{}",
+        String::from_utf8_lossy(&body)
     );
 }
 
