@@ -1,4 +1,4 @@
-//! The agent inside a Firecracker job machine, and the protocol the host speaks to it.
+//! The agent inside a Firecracker job machine or workspace ([`Role`]), and the protocol the host speaks to it.
 //!
 //! The agent listens on vsock port [`PORT`]. The host reaches it through Firecracker's vsock socket (it writes
 //! `CONNECT 52\n` and reads `OK <port>\n`), then sends one [`Request`] per connection as one JSON line and reads one
@@ -80,6 +80,16 @@ impl std::fmt::Debug for Start {
     }
 }
 
+impl Request {
+    /// The one role that takes this request; `None` when both do. Every new request names its role here.
+    pub fn role(&self) -> Option<Role> {
+        match self {
+            Self::Hello | Self::Identity(_) => None,
+            Self::Start(_) | Self::Wait { .. } | Self::Logs | Self::Status => Some(Role::Runner),
+        }
+    }
+}
+
 /// One answer. Fields a request does not use are absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,9 +129,38 @@ impl Response {
     }
 }
 
+/// Which machine the agent runs in: a job machine's runner, or a person's workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Runner,
+    Workspace,
+}
+
+impl Role {
+    /// The role the kernel command line names with its last `arca.role=`, given as the result of reading it. A line
+    /// that could not be read or is not text names no role; a line that was read and names no workspace is a runner's.
+    pub fn from_kernel(read: io::Result<Vec<u8>>) -> Result<Self, String> {
+        let bytes = read.map_err(|error| format!("the kernel command line: {error}"))?;
+        let line = String::from_utf8(bytes)
+            .map_err(|error| format!("the kernel command line is not text: {error}"))?;
+        let last = line
+            .split_whitespace()
+            .filter_map(|word| word.strip_prefix("arca.role="))
+            .next_back();
+        Ok(match last {
+            Some("workspace") => Self::Workspace,
+            _ => Self::Runner,
+        })
+    }
+}
+
 /// What the agent does on the machine it runs in.
 pub trait Guest: Send + Sync {
-    /// Whether the machine has come far enough to start a runner (Docker is active).
+    /// The machine's role; a runner unless the guest says otherwise.
+    fn role(&self) -> Role {
+        Role::Runner
+    }
+    /// Whether the machine has come far enough to take its work (a runner: Docker is active; a workspace: multi-user).
     fn ready(&self) -> bool;
     fn identity(&self, identity: &Identity) -> Result<(), String>;
     fn start(&self, start: &Start) -> Result<(), String>;
@@ -141,13 +180,20 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
     let mut body = None;
     let answer = match request {
         Err(error) => Response::failed(format!("not a request: {error}")),
+        Ok(request) if request.role().is_some_and(|role| role != guest.role()) => Response::failed(
+            match guest.role() {
+                Role::Runner => "a job machine takes no workspace request",
+                Role::Workspace => "a workspace machine runs no job runner",
+            }
+            .to_string(),
+        ),
         Ok(Request::Hello) => Response {
             ready: Some(guest.ready()),
             version: Some(VERSION.to_string()),
             ..Response::done()
         },
         Ok(Request::Identity(identity)) => {
-            match check_identity(&identity).and_then(|()| guest.identity(&identity)) {
+            match check_identity(&identity, guest.role()).and_then(|()| guest.identity(&identity)) {
                 Ok(()) => Response::done(),
                 Err(error) => Response::failed(error),
             }
@@ -246,8 +292,9 @@ fn read_line<R: BufRead>(reader: &mut R) -> io::Result<String> {
     String::from_utf8(line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-/// The shape of an identity, before any of it is applied: the guest runs commands with these values.
-pub fn check_identity(identity: &Identity) -> Result<(), String> {
+/// The shape of an identity, before any of it is applied: the guest runs commands with these values. A workspace also
+/// takes a `/32` address, spelled `/32` and no other way, routed through an on-link gateway.
+pub fn check_identity(identity: &Identity, role: Role) -> Result<(), String> {
     let hostname_ok = !identity.hostname.is_empty()
         && identity.hostname.len() <= 63
         && identity
@@ -274,8 +321,11 @@ pub fn check_identity(identity: &Identity) -> Result<(), String> {
     prefix
         .parse::<u8>()
         .ok()
-        .filter(|prefix| (8..=30).contains(prefix))
-        .ok_or("the address's prefix is not 8 to 30")?;
+        .filter(|bits| (8..=30).contains(bits) || (role == Role::Workspace && prefix == "32"))
+        .ok_or(match role {
+            Role::Runner => "the address's prefix is not 8 to 30",
+            Role::Workspace => "the address's prefix is not 8 to 30 or 32",
+        })?;
     identity
         .gateway
         .parse::<std::net::Ipv4Addr>()
@@ -339,6 +389,33 @@ mod tests {
         }
     }
 
+    /// The recorded guest, in a workspace.
+    struct InWorkspace(Recorded);
+
+    impl Guest for InWorkspace {
+        fn role(&self) -> Role {
+            Role::Workspace
+        }
+        fn ready(&self) -> bool {
+            self.0.ready()
+        }
+        fn identity(&self, identity: &Identity) -> Result<(), String> {
+            self.0.identity(identity)
+        }
+        fn start(&self, start: &Start) -> Result<(), String> {
+            self.0.start(start)
+        }
+        fn wait(&self, wait: Duration) -> Result<Option<i64>, String> {
+            self.0.wait(wait)
+        }
+        fn logs(&self) -> Result<Option<Vec<u8>>, String> {
+            self.0.logs()
+        }
+        fn log_bytes(&self) -> u64 {
+            self.0.log_bytes()
+        }
+    }
+
     fn identity() -> Identity {
         Identity {
             hostname: "acme-0-0123abcd".to_string(),
@@ -351,7 +428,7 @@ mod tests {
         }
     }
 
-    fn round(guest: &Recorded, request: &Request) -> (Response, Option<Vec<u8>>) {
+    fn round(guest: &dyn Guest, request: &Request) -> (Response, Option<Vec<u8>>) {
         let (host, agent) = UnixStream::pair().expect("pair");
         std::thread::scope(|scope| {
             scope.spawn(|| serve(agent, guest).expect("serve"));
@@ -404,6 +481,117 @@ mod tests {
             assert!(!answer.ok, "refused");
         }
         assert_eq!(*guest.identity.lock().expect("lock"), None);
+    }
+
+    /// One raw line to `guest`, and its answer.
+    fn raw(guest: &dyn Guest, line: &str) -> Response {
+        let (mut host, agent) = UnixStream::pair().expect("pair");
+        std::thread::scope(|scope| {
+            scope.spawn(|| serve(agent, guest).expect("serve"));
+            host.write_all(line.as_bytes()).expect("write");
+            let answer = read_line(&mut BufReader::new(host)).expect("answer");
+            serde_json::from_str(&answer).expect("an answer")
+        })
+    }
+
+    #[test]
+    fn characterize_a_guest_is_a_runner_by_the_traits_default() {
+        assert_eq!(Recorded::default().role(), Role::Runner);
+    }
+
+    #[test]
+    fn characterize_a_read_command_line_that_names_no_workspace_selects_runner() {
+        for line in [
+            &b"console=ttyS0 reboot=k panic=1 pci=off\n"[..],
+            b"",
+            b"ro arca.role=workspaces",
+            b"ro xarca.role=workspace",
+            b"ro arca.role=workspace arca.role=runner",
+        ] {
+            assert_eq!(
+                Role::from_kernel(Ok(line.to_vec())),
+                Ok(Role::Runner),
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn a_kernel_command_line_that_cannot_be_read_selects_no_role() {
+        let unread = Role::from_kernel(Err(io::Error::other("permission denied")));
+        assert!(unread.is_err(), "an unread line chose {unread:?}");
+    }
+
+    #[test]
+    fn a_kernel_command_line_that_is_not_text_selects_no_role() {
+        let undecoded = Role::from_kernel(Ok(b"ro arca.role=workspace \xff\xfe".to_vec()));
+        assert!(
+            undecoded.is_err(),
+            "a line that is not text chose {undecoded:?}"
+        );
+    }
+
+    #[test]
+    fn a_read_kernel_command_line_whose_last_role_is_workspace_selects_workspace() {
+        for line in [
+            &b"reboot=k ro root=/dev/vda arca.role=workspace systemd.hostname=ws\n"[..],
+            b"arca.role=runner arca.role=workspace",
+        ] {
+            assert_eq!(
+                Role::from_kernel(Ok(line.to_vec())),
+                Ok(Role::Workspace),
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn characterize_a_runner_refuses_a_32_address_and_a_request_it_does_not_know() {
+        let guest = Recorded::default();
+        let routed = Identity {
+            address: "192.0.2.10/32".to_string(),
+            ..identity()
+        };
+        let (answer, _) = round(&guest, &Request::Identity(routed));
+        assert_eq!(
+            answer.error.as_deref(),
+            Some("the address's prefix is not 8 to 30")
+        );
+        assert_eq!(*guest.identity.lock().expect("lock"), None);
+        let unknown = raw(&guest, "{\"op\":\"format\"}\n");
+        assert!(!unknown.ok);
+        assert!(
+            unknown
+                .error
+                .is_some_and(|error| error.starts_with("not a request:"))
+        );
+    }
+
+    #[test]
+    fn a_workspace_refuses_the_runners_requests_before_its_guest_sees_them() {
+        let workspace = InWorkspace(Recorded::default());
+        let start = Start {
+            script: "#!/bin/sh".to_string(),
+            jit: "{}".to_string(),
+            runner_dir: "/r".to_string(),
+            work_folder: "/w".to_string(),
+        };
+        for request in [
+            Request::Start(start),
+            Request::Wait { ms: 1 },
+            Request::Logs,
+            Request::Status,
+        ] {
+            let (answer, body) = round(&workspace, &request);
+            assert_eq!(
+                (answer.ok, answer.error.as_deref()),
+                (false, Some("a workspace machine runs no job runner")),
+                "{request:?}"
+            );
+            assert_eq!((answer.exit, answer.log_bytes, body), (None, None, None));
+        }
     }
 
     #[test]

@@ -7,6 +7,11 @@
 //! - `start`: the script goes to `/usr/local/sbin/arca-job` (0755) and the configuration to `/run/arca-job-jit` (memory,
 //!   0600), and the script runs as root with the runner's folders in its environment.
 //! - `wait`, `logs`: the script's exit code, and `/var/log/arca-job/logs.tar.gz`, which it writes when the runner exits.
+//!
+//! In a workspace (`arca.role=workspace` on the kernel command line), `ready` asks each time whether
+//! `multi-user.target` is active, and `identity` first checks that `/etc/machine-id` is the one PID 1 installed from
+//! `systemd.machine_id=`, then writes the hostname, hosts and DNS into [`RUN_ETC`] (the read-only root links its `/etc`
+//! files there) and never into `/etc`; a `/32` address gets an on-link default route.
 
 use std::fs;
 use std::io::Write as _;
@@ -17,24 +22,101 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::{Guest, Identity, Start, unhex};
+use crate::{Guest, Identity, Role, Start, unhex};
 
 pub const SCRIPT_PATH: &str = "/usr/local/sbin/arca-job";
 pub const JIT_PATH: &str = "/run/arca-job-jit";
 pub const LOGS_PATH: &str = "/var/log/arca-job/logs.tar.gz";
 pub const EXIT_PATH: &str = "/var/log/arca-job/exit";
 pub const RUNNER_LOG_PATH: &str = "/var/log/arca-job/runner.log";
+/// Where a workspace's identity files live: its read-only root links `/etc/{hostname,hosts,resolv.conf}` here.
+pub const RUN_ETC: &str = "/run/arca-etc";
 
 /// The machine the agent runs in.
-#[derive(Default)]
 pub struct SystemGuest {
+    role: Role,
+    machine: Box<dyn Machine>,
     ready: AtomicBool,
     child: Mutex<Option<Child>>,
 }
 
+impl Default for SystemGuest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SystemGuest {
+    /// The agent of the machine it runs in, in the role its kernel command line names. When the line names no role,
+    /// the agent serves nothing: it ends the process rather than guess one.
     pub fn new() -> Self {
-        Self::default()
+        match Role::from_kernel(fs::read("/proc/cmdline")) {
+            Ok(role) => Self::with(role, Box::new(Host)),
+            Err(error) => {
+                eprintln!("arca-fc-agent: no role, serving nothing: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    /// The agent in `role`, acting through `machine`.
+    pub fn with(role: Role, machine: Box<dyn Machine>) -> Self {
+        Self {
+            role,
+            machine,
+            ready: AtomicBool::new(false),
+            child: Mutex::new(None),
+        }
+    }
+}
+
+/// The actions `ready` and `identity` take on the machine: the real one, or a test's record.
+pub trait Machine: Send + Sync {
+    /// Mixes bytes into the kernel's random pool.
+    fn seed(&self, bytes: &[u8]) -> Result<(), String>;
+    fn run(&self, program: &str, args: &[&str]) -> Result<(), String>;
+    /// A file's text; `None` when it cannot be read.
+    fn read(&self, path: &str) -> Option<String>;
+    /// Writes `<path>.part` and renames it to `path`.
+    fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), String>;
+    /// Makes a folder and its parents, and gives the folder `mode`.
+    fn create_dir(&self, path: &str, mode: u32) -> Result<(), String>;
+    /// The machine's one network card.
+    fn card(&self) -> Result<String, String>;
+}
+
+/// The machine the agent runs in.
+pub struct Host;
+
+impl Machine for Host {
+    fn seed(&self, bytes: &[u8]) -> Result<(), String> {
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/urandom")
+            .and_then(|mut random| random.write_all(bytes))
+            .map_err(|error| format!("/dev/urandom: {error}"))
+    }
+
+    fn run(&self, program: &str, args: &[&str]) -> Result<(), String> {
+        run(program, args)
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        fs::read_to_string(path).ok()
+    }
+
+    fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
+        write(path, bytes, mode)
+    }
+
+    fn create_dir(&self, path: &str, mode: u32) -> Result<(), String> {
+        fs::create_dir_all(path)
+            .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(mode)))
+            .map_err(|error| format!("{path}: {error}"))
+    }
+
+    fn card(&self) -> Result<String, String> {
+        card()
     }
 }
 
@@ -84,12 +166,30 @@ fn write(path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
     fs::rename(&part, path).map_err(|error| format!("{path}: {error}"))
 }
 
+/// The unit whose activity means the machine can take its work.
+fn ready_unit(role: Role) -> &'static str {
+    match role {
+        Role::Runner => "docker.service",
+        Role::Workspace => "multi-user.target",
+    }
+}
+
 impl Guest for SystemGuest {
+    fn role(&self) -> Role {
+        self.role
+    }
+
     fn ready(&self) -> bool {
-        if self.ready.load(Ordering::SeqCst) {
+        if self.role == Role::Runner && self.ready.load(Ordering::SeqCst) {
             return true;
         }
-        let ready = run("systemctl", &["is-active", "--quiet", "docker.service"]).is_ok();
+        let ready = self
+            .machine
+            .run(
+                "systemctl",
+                &["is-active", "--quiet", ready_unit(self.role)],
+            )
+            .is_ok();
         if ready {
             self.ready.store(true, Ordering::SeqCst);
         }
@@ -97,56 +197,78 @@ impl Guest for SystemGuest {
     }
 
     fn identity(&self, identity: &Identity) -> Result<(), String> {
+        let machine = self.machine.as_ref();
+        if identity.machine_id.trim().is_empty() {
+            return Err("the identity has no machine-id".to_string());
+        }
+        if self.role == Role::Workspace {
+            let installed = machine.read("/etc/machine-id").unwrap_or_default();
+            if !installed.trim().eq_ignore_ascii_case(&identity.machine_id) {
+                return Err(format!(
+                    "the machine-id PID 1 installed ({:?}) is not the identity's: the machine booted without its systemd.machine_id=",
+                    installed.trim()
+                ));
+            }
+        }
         let seed = unhex(&identity.seed).ok_or("the seed is not hex")?;
-        fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/urandom")
-            .and_then(|mut random| random.write_all(&seed))
-            .map_err(|error| format!("/dev/urandom: {error}"))?;
+        machine.seed(&seed)?;
         let seconds = identity.unix_ms / 1000;
         let millis = identity.unix_ms % 1000;
-        run("date", &["-u", "-s", &format!("@{seconds}.{millis:03}")])?;
-        run("hostname", &[&identity.hostname])?;
-        write(
-            "/etc/hostname",
-            format!("{}\n", identity.hostname).as_bytes(),
-            0o644,
-        )?;
-        let hosts = fs::read_to_string("/etc/hosts").unwrap_or_default();
-        let mut kept: String = hosts
-            .lines()
-            .filter(|line| !line.starts_with("127.0.1.1"))
-            .map(|line| format!("{line}\n"))
-            .collect();
-        kept.push_str(&format!("127.0.1.1 {}\n", identity.hostname));
-        write("/etc/hosts", kept.as_bytes(), 0o644)?;
-        write(
-            "/etc/machine-id",
-            format!("{}\n", identity.machine_id).as_bytes(),
-            0o444,
-        )?;
-        let card = card()?;
-        run("ip", &["addr", "flush", "dev", &card])?;
-        run("ip", &["addr", "add", &identity.address, "dev", &card])?;
-        run("ip", &["link", "set", &card, "up"])?;
-        run(
-            "ip",
-            &[
-                "route",
-                "replace",
-                "default",
-                "via",
-                &identity.gateway,
-                "dev",
-                &card,
-            ],
-        )?;
+        machine.run("date", &["-u", "-s", &format!("@{seconds}.{millis:03}")])?;
+        machine.run("hostname", &[&identity.hostname])?;
+        let hostname = format!("{}\n", identity.hostname);
+        let etc = match self.role {
+            Role::Runner => {
+                machine.write("/etc/hostname", hostname.as_bytes(), 0o644)?;
+                let hosts = machine.read("/etc/hosts").unwrap_or_default();
+                let mut kept: String = hosts
+                    .lines()
+                    .filter(|line| !line.starts_with("127.0.1.1"))
+                    .map(|line| format!("{line}\n"))
+                    .collect();
+                kept.push_str(&format!("127.0.1.1 {}\n", identity.hostname));
+                machine.write("/etc/hosts", kept.as_bytes(), 0o644)?;
+                machine.write(
+                    "/etc/machine-id",
+                    format!("{}\n", identity.machine_id).as_bytes(),
+                    0o444,
+                )?;
+                "/etc"
+            }
+            Role::Workspace => {
+                machine.create_dir(RUN_ETC, 0o755)?;
+                machine.write(&format!("{RUN_ETC}/hostname"), hostname.as_bytes(), 0o644)?;
+                let hosts = format!(
+                    "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n127.0.1.1 {}\n",
+                    identity.hostname
+                );
+                machine.write(&format!("{RUN_ETC}/hosts"), hosts.as_bytes(), 0o644)?;
+                RUN_ETC
+            }
+        };
+        let card = machine.card()?;
+        machine.run("ip", &["addr", "flush", "dev", &card])?;
+        machine.run("ip", &["addr", "add", &identity.address, "dev", &card])?;
+        machine.run("ip", &["link", "set", &card, "up"])?;
+        let mut route = vec![
+            "route",
+            "replace",
+            "default",
+            "via",
+            &identity.gateway,
+            "dev",
+            &card,
+        ];
+        if self.role == Role::Workspace && identity.address.ends_with("/32") {
+            route.push("onlink");
+        }
+        machine.run("ip", &route)?;
         let resolv: String = identity
             .dns
             .iter()
             .map(|server| format!("nameserver {server}\n"))
             .collect();
-        write("/etc/resolv.conf", resolv.as_bytes(), 0o644)
+        machine.write(&format!("{etc}/resolv.conf"), resolv.as_bytes(), 0o644)
     }
 
     fn start(&self, start: &Start) -> Result<(), String> {
@@ -209,5 +331,273 @@ impl Guest for SystemGuest {
         fs::read(LOGS_PATH)
             .map(Some)
             .map_err(|error| format!("{LOGS_PATH}: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Request, Response};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    /// A machine that records every action and changes nothing.
+    #[derive(Clone, Default)]
+    struct Record {
+        files: Vec<(&'static str, String)>,
+        steps: Arc<Mutex<Vec<String>>>,
+        /// Units `systemctl is-active` finds inactive; every other unit is active.
+        inactive: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Record {
+        fn with_file(path: &'static str, text: &str) -> Self {
+            Self {
+                files: vec![(path, text.to_string())],
+                ..Self::default()
+            }
+        }
+
+        fn steps(&self) -> Vec<String> {
+            self.steps.lock().expect("lock").clone()
+        }
+
+        fn step(&self, step: String) {
+            self.steps.lock().expect("lock").push(step);
+        }
+
+        fn set_inactive(&self, units: &[&'static str]) {
+            *self.inactive.lock().expect("lock") = units.to_vec();
+        }
+    }
+
+    impl Machine for Record {
+        fn seed(&self, bytes: &[u8]) -> Result<(), String> {
+            self.step(format!("seed {}", bytes.len()));
+            Ok(())
+        }
+        fn run(&self, program: &str, args: &[&str]) -> Result<(), String> {
+            self.step(format!("run {program} {}", args.join(" ")));
+            match args.last() {
+                Some(unit)
+                    if program == "systemctl"
+                        && self.inactive.lock().expect("lock").contains(unit) =>
+                {
+                    Err(format!("{unit} is inactive"))
+                }
+                _ => Ok(()),
+            }
+        }
+        fn read(&self, path: &str) -> Option<String> {
+            self.files
+                .iter()
+                .find(|(name, _)| *name == path)
+                .map(|(_, text)| text.clone())
+        }
+        fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
+            self.step(format!(
+                "write {path} {mode:o} {:?}",
+                String::from_utf8_lossy(bytes)
+            ));
+            Ok(())
+        }
+        fn create_dir(&self, path: &str, mode: u32) -> Result<(), String> {
+            self.step(format!("mkdir {path} {mode:o}"));
+            Ok(())
+        }
+        fn card(&self) -> Result<String, String> {
+            self.step("card".to_string());
+            Ok("eth0".to_string())
+        }
+    }
+
+    fn guest(role: Role, machine: &Record) -> SystemGuest {
+        SystemGuest::with(role, Box::new(machine.clone()))
+    }
+
+    /// One request to `guest` through the protocol, as the host sends it.
+    fn round(guest: &SystemGuest, request: &Request) -> Response {
+        let (host, agent) = UnixStream::pair().expect("pair");
+        std::thread::scope(|scope| {
+            scope.spawn(|| crate::serve(agent, guest).expect("serve"));
+            crate::call(host, request).expect("call").0
+        })
+    }
+
+    fn identity(address: &str, gateway: &str) -> Identity {
+        Identity {
+            hostname: "ws-0123abcd".to_string(),
+            machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+            seed: "ab".repeat(64),
+            unix_ms: 1_700_000_000_123,
+            address: address.to_string(),
+            gateway: gateway.to_string(),
+            dns: vec!["192.0.2.53".to_string()],
+        }
+    }
+
+    #[test]
+    fn characterize_the_runner_identity_steps_and_their_order() {
+        let machine = Record::with_file("/etc/hosts", "127.0.0.1 localhost\n127.0.1.1 old\n");
+        guest(Role::Runner, &machine)
+            .identity(&identity("192.0.2.10/30", "192.0.2.9"))
+            .expect("applied");
+        assert_eq!(
+            machine.steps(),
+            [
+                "seed 64",
+                "run date -u -s @1700000000.123",
+                "run hostname ws-0123abcd",
+                r#"write /etc/hostname 644 "ws-0123abcd\n""#,
+                r#"write /etc/hosts 644 "127.0.0.1 localhost\n127.0.1.1 ws-0123abcd\n""#,
+                r#"write /etc/machine-id 444 "0123456789abcdef0123456789abcdef\n""#,
+                "card",
+                "run ip addr flush dev eth0",
+                "run ip addr add 192.0.2.10/30 dev eth0",
+                "run ip link set eth0 up",
+                "run ip route replace default via 192.0.2.9 dev eth0",
+                r#"write /etc/resolv.conf 644 "nameserver 192.0.2.53\n""#,
+            ]
+        );
+    }
+
+    #[test]
+    fn characterize_a_runner_hello_asks_for_docker_and_keeps_its_first_yes() {
+        let machine = Record::default();
+        machine.set_inactive(&["docker.service"]);
+        let runner = guest(Role::Runner, &machine);
+        assert_eq!(round(&runner, &Request::Hello).ready, Some(false));
+        machine.set_inactive(&[]);
+        assert_eq!(round(&runner, &Request::Hello).ready, Some(true));
+        machine.set_inactive(&["docker.service", "multi-user.target"]);
+        assert_eq!(round(&runner, &Request::Hello).ready, Some(true));
+        assert_eq!(
+            machine.steps(),
+            ["run systemctl is-active --quiet docker.service"; 2]
+        );
+    }
+
+    #[test]
+    fn a_workspace_is_ready_once_multi_user_is_active_without_docker() {
+        let machine = Record::default();
+        machine.set_inactive(&["docker.service"]);
+        assert!(guest(Role::Workspace, &machine).ready());
+    }
+
+    #[test]
+    fn a_workspace_is_not_ready_while_multi_user_is_inactive() {
+        let machine = Record::default();
+        machine.set_inactive(&["multi-user.target"]);
+        assert!(!guest(Role::Workspace, &machine).ready());
+    }
+
+    #[test]
+    fn a_workspace_hello_asks_each_time_and_says_no_once_multi_user_is_inactive() {
+        let machine = Record::default();
+        let workspace = guest(Role::Workspace, &machine);
+        assert_eq!(round(&workspace, &Request::Hello).ready, Some(true));
+        machine.set_inactive(&["docker.service", "multi-user.target"]);
+        assert_eq!(
+            round(&workspace, &Request::Hello).ready,
+            Some(false),
+            "multi-user.target went inactive"
+        );
+    }
+
+    const PID1_ID: &str = "0123456789abcdef0123456789abcdef\n";
+
+    #[test]
+    fn a_workspace_identity_writes_into_run_arca_etc_and_nothing_under_etc() {
+        let machine = Record::with_file("/etc/machine-id", PID1_ID);
+        guest(Role::Workspace, &machine)
+            .identity(&identity("192.0.2.10/32", "198.51.100.1"))
+            .expect("applied");
+        let steps = machine.steps();
+        let writes: Vec<&String> = steps
+            .iter()
+            .filter(|step| step.starts_with("write ") || step.starts_with("mkdir "))
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                "mkdir /run/arca-etc 755",
+                r#"write /run/arca-etc/hostname 644 "ws-0123abcd\n""#,
+                r#"write /run/arca-etc/hosts 644 "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n127.0.1.1 ws-0123abcd\n""#,
+                r#"write /run/arca-etc/resolv.conf 644 "nameserver 192.0.2.53\n""#,
+            ]
+        );
+        assert!(
+            !steps.iter().any(|step| step.contains(" /etc/")),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_refuses_a_machine_id_its_pid_1_did_not_install_before_any_step() {
+        for installed in [None, Some(""), Some("ffffffffffffffffffffffffffffffff\n")] {
+            let machine = installed.map_or_else(Record::default, |text| {
+                Record::with_file("/etc/machine-id", text)
+            });
+            let refused = guest(Role::Workspace, &machine)
+                .identity(&identity("192.0.2.10/32", "198.51.100.1"))
+                .expect_err("refused");
+            assert!(refused.contains("machine-id"), "{refused}");
+            assert_eq!(machine.steps(), Vec::<String>::new(), "{installed:?}");
+        }
+    }
+
+    #[test]
+    fn a_workspace_takes_its_machine_id_in_capitals_as_pid_1_installs_it_in_lowercase() {
+        let machine = Record::with_file("/etc/machine-id", PID1_ID);
+        let capitals = Identity {
+            machine_id: PID1_ID.trim().to_uppercase(),
+            ..identity("192.0.2.10/32", "198.51.100.1")
+        };
+        guest(Role::Workspace, &machine)
+            .identity(&capitals)
+            .expect("the same machine-id");
+    }
+
+    #[test]
+    fn an_identity_without_a_machine_id_is_refused_by_the_guest_itself_before_any_step() {
+        let empty = Identity {
+            machine_id: String::new(),
+            ..identity("192.0.2.10/30", "192.0.2.9")
+        };
+        for (role, machine) in [
+            (Role::Workspace, Record::default()),
+            (Role::Workspace, Record::with_file("/etc/machine-id", "\n")),
+            (Role::Runner, Record::default()),
+        ] {
+            let refused = guest(role, &machine).identity(&empty).expect_err("refused");
+            assert!(refused.contains("machine-id"), "{refused}");
+            assert_eq!(machine.steps(), Vec::<String>::new(), "{role:?}");
+        }
+    }
+
+    #[test]
+    fn a_workspace_takes_a_32_address_and_routes_it_through_an_onlink_gateway() {
+        let machine = Record::with_file("/etc/machine-id", PID1_ID);
+        let request = Request::Identity(identity("192.0.2.10/32", "198.51.100.1"));
+        let answer = round(&guest(Role::Workspace, &machine), &request);
+        assert!(answer.ok, "{:?}", answer.error);
+        let steps = machine.steps();
+        assert!(
+            steps.contains(
+                &"run ip route replace default via 198.51.100.1 dev eth0 onlink".to_string()
+            ),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_refuses_a_32_prefix_spelled_any_other_way_before_any_step() {
+        for spelling in ["192.0.2.10/032", "192.0.2.10/+32"] {
+            let machine = Record::with_file("/etc/machine-id", PID1_ID);
+            let request = Request::Identity(identity(spelling, "198.51.100.1"));
+            let answer = round(&guest(Role::Workspace, &machine), &request);
+            assert!(!answer.ok, "{spelling} was taken");
+            assert_eq!(machine.steps(), Vec::<String>::new(), "{spelling}");
+        }
     }
 }
