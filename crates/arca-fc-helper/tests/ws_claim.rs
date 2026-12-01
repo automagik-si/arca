@@ -1473,10 +1473,10 @@ fn the_state_answer_is_read_only_names_the_image_and_is_absent_only_on_a_whole_i
     );
     assert_eq!(claimed["mapped"][0]["claimed"], true);
     assert!(!claimed.to_string().contains(&lab.token(svc_id())));
-    // An untagged mapping of the image beside the claim's: an anomaly in the answer, though not recorded by a reader.
+    // An untagged mapping of the image beside the claim's: an anomaly in the answer, and recorded as one.
     lab.rbd.add(&image(svc_id()), None, true);
     assert_eq!(lab.state(svc_id())["state"], "anomaly");
-    assert_eq!(lab.fence(svc_id()), Value::Null);
+    assert_eq!(lab.fence(svc_id())["kind"], "hard_anomaly");
     // An inventory that cannot be read whole is an error, never absent.
     let lab = Lab::new();
     lab.rbd.add(UNRELATED, None, false);
@@ -1876,5 +1876,58 @@ fn a_missing_device_list_is_no_answer_unless_krbd_is_not_loaded() {
         fs::rename(&at, &to).expect("hide");
         assert!(ws_state(&lab.host(), svc_id()).is_err(), "{hidden} missing");
         fs::rename(&to, &at).expect("back");
+    }
+}
+
+#[test]
+fn a_mapping_of_the_image_without_the_claims_token_is_recorded_once_seen_and_outlasts_the_mapping()
+{
+    // No claim: the state answer records it; once it is gone the answer is still an anomaly, until the operator.
+    let lab = Lab::new();
+    let other_tenant = format!("custom_arcak-t-zyxwvuts_ws-{}.block", svc_id());
+    let (id, _) = lab.rbd.add(&other_tenant, None, true);
+    assert_eq!(lab.state(svc_id())["state"], "anomaly");
+    assert_eq!(
+        lab.claim(svc_id())
+            .map(|claim| claim["fence"]["kind"].clone()),
+        Some(json!("hard_anomaly")),
+        "recorded once seen"
+    );
+    lab.rbd.drop_mapping(id);
+    assert_eq!(lab.state(svc_id())["state"], "anomaly");
+    lab.all_refuse(svc_id(), "a claimless mapping seen once");
+    let token = lab.fence_token(svc_id());
+    assert_eq!(
+        lab.forget(svc_id(), &token),
+        Ok(json!({ "forgotten": svc_id() }))
+    );
+    assert_eq!(lab.state(svc_id())["state"], "absent");
+    // Beside a bound claim, or a crash orphan: recorded hard, so the orphan's release token no longer releases it.
+    for case in ["bound", "crash orphan"] {
+        let lab = Lab::new();
+        if case == "bound" {
+            lab.map(svc_id()).expect("map");
+        } else {
+            lab.crashed_map(svc_id());
+            lab.sweep();
+        }
+        let release = lab.fence(svc_id())["token"].as_str().map(str::to_string);
+        let (id, _) = lab.rbd.add(&image(svc_id()), None, true);
+        assert_eq!(lab.state(svc_id())["state"], "anomaly", "{case}");
+        assert_eq!(
+            lab.fence(svc_id())["kind"],
+            "hard_anomaly",
+            "{case}: recorded once seen"
+        );
+        lab.rbd.drop_mapping(id);
+        assert_eq!(lab.state(svc_id())["state"], "anomaly", "{case}");
+        if let Some(token) = release {
+            assert!(
+                lab.release(svc_id(), 1, &token).is_err(),
+                "{case}: the old token"
+            );
+        }
+        lab.all_refuse(svc_id(), case);
+        assert_eq!(lab.rbd.removed(), [], "{case}");
     }
 }
