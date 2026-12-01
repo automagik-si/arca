@@ -194,3 +194,100 @@ fn a_project_outside_the_family_gets_no_request_at_all() {
     }
     assert!(fake.requests().is_empty(), "{:?}", fake.requests());
 }
+
+fn removal() -> Digest {
+    Digest::of(b"the removal of one workspace")
+}
+
+fn methods(fake: &FakeIncus) -> Vec<String> {
+    writes(fake).into_iter().map(|(method, _)| method).collect()
+}
+
+#[test]
+fn a_volume_an_instance_mounts_is_read_with_its_used_by_and_not_deleted() {
+    let (_dir, fake) = start("mounted");
+    let volumes = volumes(&fake);
+    let made = volumes
+        .create(PROJECT, POOL, "ws-mounted", GIB)
+        .expect("made");
+    let mounted = [format!("/1.0/instances/vm1?project={PROJECT}")];
+    assert_eq!(made.used_by(), mounted);
+    let before = writes(&fake);
+    refused(volumes.delete(&made, &removal()));
+    assert_eq!(
+        writes(&fake),
+        before,
+        "neither a retiring mark nor a DELETE"
+    );
+    assert!(incus_reads(&fake, "ws-mounted").is_ok());
+}
+
+#[test]
+fn a_removal_deletes_the_volume_and_one_stopped_after_its_retiring_mark_finishes_with_its_digest_only()
+ {
+    let (_dir, fake) = start("remove");
+    let volumes = volumes(&fake);
+    let made = volumes.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
+    fake.set_reject_delete("ws-aa");
+    let stopped = volumes.delete(&made, &removal());
+    assert!(
+        matches!(stopped, Err(IncusError::Status { code: 400, .. })),
+        "{stopped:?}"
+    );
+    let mark = config_of(&fake, "ws-aa").get(RETIRING).cloned();
+    assert_eq!(mark, Some(removal().to_hex()), "the retiring mark stays");
+
+    let before = writes(&fake);
+    refused(volumes.delete(&made, &Digest::of(b"another removal")));
+    assert_eq!(writes(&fake), before, "another digest takes nothing over");
+    fake.clear_reject_delete();
+    volumes
+        .delete(&made, &removal())
+        .expect("the same removal finishes");
+    let gone = incus_reads(&fake, "ws-aa");
+    assert!(
+        matches!(gone, Err(IncusError::Status { code: 404, .. })),
+        "{gone:?}"
+    );
+    assert_eq!(methods(&fake), ["POST", "PATCH", "DELETE", "DELETE"]);
+}
+
+#[test]
+fn a_change_between_a_removals_read_and_its_retiring_mark_is_412_and_deletes_nothing() {
+    let (_dir, fake) = start("race");
+    let volumes = volumes(&fake);
+    let made = volumes.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
+    let object = format!("/1.0/storage-pools/{POOL}/volumes/custom/ws-aa");
+    fake.race_patch_config(&object, "user.note", "late");
+    let result = volumes.delete(&made, &removal());
+    assert!(
+        matches!(result, Err(IncusError::Status { code: 412, .. })),
+        "{result:?}"
+    );
+    assert!(!config_of(&fake, "ws-aa").contains_key(RETIRING));
+    assert_eq!(methods(&fake), ["POST", "PATCH"], "no DELETE");
+}
+
+#[test]
+fn a_handle_read_for_another_entry_or_outside_the_family_is_refused_by_delete_before_any_request() {
+    let (_dir, fake) = start("entry");
+    let own = volumes(&fake);
+    let made = own.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
+    let family = ProjectFamily::new(["k2"], ["droid"]).expect("the family");
+    let entry = EntryId(ENTRY.to_string());
+    let elsewhere = UnixIncusWriter::new(fake.socket().into(), entry, BTreeMap::new(), family);
+    let others = [
+        volumes_at(fake.socket(), "ws2"),
+        KernelVolumes::new(elsewhere),
+    ];
+    for state in ["live", "gone"] {
+        if state == "gone" {
+            own.delete(&made, &removal()).expect("removed");
+        }
+        for (n, other) in others.iter().enumerate() {
+            let before = fake.requests().len();
+            refused(other.delete(&made, &removal()));
+            assert_eq!(fake.requests().len(), before, "{state} {n}: no request");
+        }
+    }
+}
