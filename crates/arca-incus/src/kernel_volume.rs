@@ -6,7 +6,9 @@ use std::io::Read;
 use std::time::Duration;
 
 use arca_kernel::desired::EntryId;
-use arca_kernel::ownership::{IncusKind, KERNEL_ENTRY_KEY, ObjectRef, OwnerClass};
+use arca_kernel::ownership::{
+    IncusKind, KERNEL_ENTRY_KEY, KERNEL_RETIRING_KEY, ObjectRef, OwnerClass,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
@@ -301,18 +303,15 @@ impl KernelVolumes {
             .ok_or_else(|| refused("the Incus daemon names no pid"))
     }
 
-    /// Reads a live create's volume.
+    /// Reads a live create's volume, with what Incus names as using it. Any other state is refused before any request,
+    /// and so is a volume that is not the entry's own block volume of that incarnation in the tenant's own store, or that
+    /// carries a retiring mark.
     pub fn read(&self, spec: &Spec, state: &Create) -> Result<KernelVolume, IncusError> {
         let Create::Live { name } = state else {
             return Err(refused("only a live create's volume is read"));
         };
         let document = self.get(&volume_url(spec, name))?;
-        Ok(KernelVolume {
-            target: volume(spec, name),
-            entry: self.writer.entry().clone(),
-            size: document["config"]["size"].as_str().map(str::to_string),
-            used_by: Vec::new(),
-        })
+        self.owned(spec, name, &document, false).map_err(refused)
     }
 
     /// The volume `document` read at `name`, when it is the entry's own block volume of that incarnation. A create's
@@ -338,6 +337,18 @@ impl KernelVolumes {
         if document["content_type"] != BLOCK {
             return Err("the volume is not a block volume");
         }
+        // Incus names the store that answered: another project's when the tenant's stopped keeping its own volumes.
+        if document["project"] != spec.project.as_str() {
+            return Err("the volume was read from another project's store");
+        }
+        if config.contains_key(KERNEL_RETIRING_KEY) {
+            return Err("the volume carries a retiring mark");
+        }
+        let used_by = match document.get("used_by") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(users) => serde_json::from_value(users.clone())
+                .map_err(|_| "the volume's used_by is not a list of text")?,
+        };
         let size = config.get("size").cloned();
         if made
             && (size.as_deref() != Some(format!("{}B", spec.size).as_str())
@@ -349,7 +360,7 @@ impl KernelVolumes {
             target,
             entry: self.writer.entry().clone(),
             size,
-            used_by: Vec::new(),
+            used_by,
         })
     }
 

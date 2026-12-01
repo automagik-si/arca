@@ -847,7 +847,7 @@ fn a_read_back_in_another_store_is_refused() {
         &volume_url(&spec(), &name),
         Act::Rewrite(|envelope| envelope["metadata"]["project"] = json!("default")),
     );
-    let read = volumes.read(&spec(), &state);
+    let read = volumes.read(&spec(), &Create::Live { name });
     assert!(matches!(read, Err(IncusError::Refused(_))), "{read:?}");
 }
 
