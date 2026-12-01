@@ -579,4 +579,20 @@ mod tests {
         let second = render(42, &site(), &sources(&two_, ""));
         assert!(first.is_ok() && first == second, "{first:?} {second:?}");
     }
+
+    /// Holding a workspace's front is a new seq whose entry has no front; every other field stays.
+    #[test]
+    fn a_held_front_is_a_new_seq_without_its_front() {
+        let (site, two) = (site(), two(&hosts()));
+        let read = |seq, held| {
+            render(seq, &site, &sources(&two, held)).and_then(|bytes| parse(&bytes, &site))
+        };
+        let (open, held) = (read(42, ""), read(43, A));
+        let expected = open.clone().map(|mut file| {
+            file.seq = 43;
+            file.workspaces[0].front = None;
+            file
+        });
+        assert!(open.is_ok() && held == expected, "{held:?}\n{expected:?}");
+    }
 }
