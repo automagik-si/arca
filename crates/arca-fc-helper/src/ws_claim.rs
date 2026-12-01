@@ -3,8 +3,9 @@
 //!
 //! A workspace volume is the RBD image `custom_arcak-t-<tenant>_ws-<svc>.block` in pool `incus` ([`image_ok`]). The
 //! helper is the only mapper of these images on the host. It maps one with krbd `--exclusive` after enabling the
-//! image's exclusive lock, so no other Ceph client writes it while it is mapped. Every command but `ws-state` holds one
-//! host lock throughout; the map's own `rbd` keeps that lock until it ends, even past the helper.
+//! image's exclusive lock, so no other Ceph client writes it while it is mapped. Every command holds one host lock
+//! throughout (`ws-state` once the state folder is there); the map's own `rbd` keeps that lock until it ends, even past
+//! the helper.
 //!
 //! **One mapping lifetime** is named by three kernel values and one of the helper's. Each map attempt draws a fresh
 //! 128-bit map token T and passes it to the kernel as the map option `crush_location=arcaws:<T>`; the kernel keeps the
@@ -54,7 +55,7 @@ use sha2::{Digest as _, Sha256};
 pub const WS_STATE: &str = "/var/lib/arca-ws";
 /// In [`WS_STATE`]: the claims' folder.
 pub const CLAIMS: &str = "run";
-/// In [`WS_STATE`]: the lock every command but `ws-state` holds throughout.
+/// In [`WS_STATE`]: the lock every command holds throughout.
 pub const WS_LOCK: &str = "ws.lock";
 /// Where the kernel lists its krbd mappings, by number.
 pub const RBD_DEVICES: &str = "/sys/bus/rbd/devices";
@@ -2123,20 +2124,64 @@ pub fn ws_sweep(host: &WsHost<'_>) -> Result<String, String> {
     Ok(json!({ "swept": swept, "fenced": fenced }).to_string())
 }
 
-/// Workspace `svc`'s state, read only: nothing is made, changed or synced. `absent` only when no claim is there and one
-/// complete inventory shows no mapping of the workspace image (any tenant's name for it, in pool `incus`); a mapping of
-/// it without the claim's map token is an `anomaly`, as is a `hard_anomaly` fence; any other fence is `fenced`, any
+/// Workspace `svc`'s state. It changes one thing only: a mapping of the workspace image without the claim's map token
+/// is recorded, under the host lock, as a `hard_anomaly` fence on the claim (a claim made for it when there is none),
+/// so the anomaly outlasts the mapping until an operator's `ws-forget`; if it cannot be recorded, the answer is an
+/// error. `absent` only when no claim is there and one complete inventory shows no mapping of the workspace image (any
+/// tenant's name for it, in pool `incus`); a `hard_anomaly` fence is an `anomaly`; any other fence is `fenced`, any
 /// other claim `claimed`; a claim that cannot be read is `unreadable`, with the handle an operator's `ws-forget` names.
 /// An inventory or state folder that cannot be read is an error, never `absent`. The answer names the images it
 /// covers and every mapping of them; never the map token.
 pub fn ws_state(host: &WsHost<'_>, svc: &str) -> Result<String, String> {
     let svc = svc_ok(svc)?;
-    let state = host.state(false)?;
-    let claim = match &state {
-        Some(state) => read_claim(&state.claims, &svc),
-        None => Ok(None),
+    let mut state = host.state(false)?;
+    let (found, claim) = loop {
+        let found = inventory(host)?;
+        let mut claim = match &state {
+            Some(state) => read_claim(&state.claims, &svc),
+            None => Ok(None),
+        };
+        // A mapping of the workspace image that is not the claim's, unless the claim is a hard anomaly already.
+        let untagged = match &claim {
+            Ok(None) => found
+                .iter()
+                .find(|mapping| mapping.of_workspace(&svc, None)),
+            Ok(Some(claim)) if claim.kind() != Some(FenceKind::HardAnomaly) => {
+                found.iter().find(|mapping| {
+                    !mapping.holds(&claim.map_token)
+                        && mapping.of_workspace(&svc, Some(&claim.image_id))
+                })
+            }
+            _ => None,
+        };
+        let Some(seen) = untagged else {
+            break (found, claim);
+        };
+        // Recorded under the host lock, looked at again once it is held.
+        let Some(locked) = state.as_ref().filter(|state| state.lock.is_some()) else {
+            state = Some(host.writable()?);
+            continue;
+        };
+        let why = match &mut claim {
+            Ok(Some(claim)) => fence(
+                locked,
+                claim,
+                FenceKind::HardAnomaly,
+                "foreign_mapping",
+                Some(seen.lifetime()),
+                &format!(
+                    "{} maps its image without its map token",
+                    device(seen.lifetime())
+                ),
+            ),
+            _ => claimless(locked, &svc, &boot(host)?, seen),
+        };
+        let claim = read_claim(&locked.claims, &svc);
+        if !matches!(&claim, Ok(Some(claim)) if claim.kind() == Some(FenceKind::HardAnomaly)) {
+            return Err(why);
+        }
+        break (found, claim);
     };
-    let found = inventory(host)?;
     let covers = format!("{WS_POOL}/custom_arcak-t-<tenant>_ws-{svc}.block");
     let mapped = |claim: Option<&Claim>| -> Vec<Value> {
         found
