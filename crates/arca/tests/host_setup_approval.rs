@@ -154,10 +154,18 @@ impl Rig {
 
     /// The kernel restarts over the same state directory, with the same owner keys, at the clock's time.
     fn restart(&self) {
+        let mut kernel = self.kernel.lock().expect("kernel");
+        // The old kernel holds the state directory's files until it is dropped: a placeholder stands in meanwhile.
+        let stand_in = Scratch::new(&format!("{}-stand-in", self.tag));
+        let stand_in_fake = common::start_fake(&stand_in);
+        let stand_in_verifier = common::verifier_for(&stand_in, &[], "stand-in");
+        drop(std::mem::replace(
+            &mut *kernel,
+            common::kernel(&stand_in, &stand_in_fake, stand_in_verifier, NOW).expect("stand-in"),
+        ));
         let enrolled = format!("{}\n", self.passkey.line(NAMESPACE));
         let verifier = verifier_with_passkeys(&self.scratch, &[&self.ssh], &enrolled, &self.tag);
-        *self.kernel.lock().expect("kernel") =
-            common::kernel(&self.scratch, &self._fake, verifier, self.now()).expect("kernel");
+        *kernel = common::kernel(&self.scratch, &self._fake, verifier, self.now()).expect("kernel");
     }
 
     /// The proposals journal as it is on disk now; empty when there is none.
