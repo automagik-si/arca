@@ -513,4 +513,18 @@ mod tests {
             "{steps:?}"
         );
     }
+
+    #[test]
+    fn a_workspace_refuses_a_machine_id_its_pid_1_did_not_install_before_any_step() {
+        for installed in [None, Some(""), Some("ffffffffffffffffffffffffffffffff\n")] {
+            let machine = installed.map_or_else(Record::default, |text| {
+                Record::with_file("/etc/machine-id", text)
+            });
+            let refused = guest(Role::Workspace, &machine)
+                .identity(&identity("192.0.2.10/32", "198.51.100.1"))
+                .expect_err("refused");
+            assert!(refused.contains("machine-id"), "{refused}");
+            assert_eq!(machine.steps(), Vec::<String>::new(), "{installed:?}");
+        }
+    }
 }
