@@ -724,4 +724,275 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
+
+    /// One packet a workspace sends.
+    #[derive(Debug)]
+    struct Probe {
+        to: Ipv4Addr,
+        protocol: &'static str,
+        port: Option<u16>,
+    }
+
+    /// Whether the range `cidr` (`a.b.c.d/n`) holds `ip`. An IPv6 range holds none.
+    fn covers(cidr: &str, ip: Ipv4Addr) -> bool {
+        let Some((base, length)) = cidr.split_once('/') else {
+            return false;
+        };
+        match (base.parse::<Ipv4Addr>(), length.parse::<u32>()) {
+            (Ok(base), Ok(length)) if length <= 32 => {
+                let mask = u32::MAX.checked_shl(32 - length).unwrap_or(0);
+                u32::from(base) & mask == u32::from(ip) & mask
+            }
+            _ => false,
+        }
+    }
+
+    /// What an Incus NIC with these egress rules does with the probe: any matching reject outweighs every allow, and
+    /// what nothing matches meets the NIC's default, reject. An empty field matches anything.
+    fn incus(rules: &[PolicyRule], probe: &Probe) -> bool {
+        let hit = |rule: &PolicyRule| {
+            (rule.protocol.is_empty() || rule.protocol == probe.protocol)
+                && (rule.ports.is_empty()
+                    || probe.port.is_some_and(|port| {
+                        rule.ports.iter().any(|named| named.parse() == Ok(port))
+                    }))
+                && (rule.destination.is_empty()
+                    || rule.destination.iter().any(|to| covers(to, probe.to)))
+        };
+        !rules.iter().any(|rule| !rule.allow && hit(rule))
+            && rules.iter().any(|rule| rule.allow && hit(rule))
+    }
+
+    /// What a first-match chain of these steps does with the probe.
+    fn first_match(rules: &[EgressRule], probe: &Probe) -> bool {
+        rules
+            .iter()
+            .find(|rule| {
+                rule.protocol
+                    .is_none_or(|protocol| protocol == probe.protocol)
+                    && rule.port.is_none_or(|port| probe.port == Some(port))
+                    && (rule.to.is_empty() || rule.to.iter().any(|to| covers(to, probe.to)))
+            })
+            .is_some_and(|rule| rule.accept)
+    }
+
+    /// The verdict an addition gives the probe, where one applies: DNS on the gateway passes, and the subnet's last
+    /// address is dropped.
+    fn addition(site: &Site, probe: &Probe) -> Option<bool> {
+        if probe.to == gateway(site)
+            && probe.port == Some(53)
+            && matches!(probe.protocol, "udp" | "tcp")
+        {
+            Some(true)
+        } else {
+            (probe.to == at(site, 255)).then_some(false)
+        }
+    }
+
+    /// Every packet the test sends: each address of the workspace's block, neighbours, the gateway and the subnet's
+    /// edges, the front, the receipt's addresses and a new public one, every host address, the special and private
+    /// ranges, and the internet; each on DNS, https and icmp.
+    fn probes(site: &Site, block: Block, hosts: &Value) -> Vec<Probe> {
+        let mut to = block.addresses();
+        to.push(Ipv4Addr::from(u32::from(block.base) + block.size() - 1));
+        to.extend([17, 200, 225, 1, 0, 255].map(|last| at(site, last)));
+        to.push(site.front);
+        to.extend(RECEIPT);
+        to.push(NEW);
+        to.extend(
+            hosts
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|host| host.as_str()?.split('/').next()?.parse::<Ipv4Addr>().ok()),
+        );
+        to.extend([
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::new(239, 255, 255, 250),
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(0, 0, 0, 1),
+            Ipv4Addr::new(240, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(172, 16, 5, 1),
+            Ipv4Addr::new(192, 168, 0, 1),
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(169, 254, 0, 1),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(198, 51, 100, 200),
+            Ipv4Addr::new(203, 0, 113, 200),
+        ]);
+        to.into_iter()
+            .flat_map(|to| {
+                [
+                    ("udp", Some(53)),
+                    ("tcp", Some(53)),
+                    ("tcp", Some(443)),
+                    ("icmp4", None),
+                ]
+                .map(|(protocol, port)| Probe { to, protocol, port })
+            })
+            .collect()
+    }
+
+    /// The tenant policies the test renders, each with whether the file can carry it: the builder's, the builder's without
+    /// its last allow, one with several links; and ones that say something else, which no file carries.
+    fn policies(
+        site: &Site,
+        hosts: &Value,
+        block: Block,
+    ) -> Vec<(&'static str, TenantPolicy, bool)> {
+        let text = block.text();
+        let base =
+            |links: &[(Ipv4Addr, u16)], front: &[u16]| policy(site, hosts, &text, links, front);
+        let near = |offset: u32| Ipv4Addr::from(u32::from(block.base) + offset);
+        let changed = |change: &dyn Fn(&mut Vec<PolicyRule>)| {
+            let mut policy = base(&[], &[3082]);
+            change(&mut policy.egress);
+            policy
+        };
+        let of = |purpose| move |rule: &PolicyRule| rule.purpose == purpose;
+        vec![
+            ("the builder's", base(&[], &[3082]), true),
+            (
+                "the builder's without its last allow",
+                changed(&|egress| egress.retain(|rule| rule.purpose != Purpose::Internet)),
+                true,
+            ),
+            (
+                "several links and front ports",
+                base(
+                    &[(near(3), 8080), (near(4), 8080), (near(4), 9000)],
+                    &[3082, 8443],
+                ),
+                true,
+            ),
+            (
+                "an empty destination on the private-range reject: every address",
+                changed(&|egress| {
+                    egress
+                        .iter_mut()
+                        .filter(|rule| of(Purpose::PrivateRanges)(rule))
+                        .for_each(|rule| rule.destination.clear())
+                }),
+                false,
+            ),
+            (
+                "deny-all: every reject's destination emptied",
+                changed(&|egress| {
+                    egress
+                        .iter_mut()
+                        .filter(|rule| !rule.allow)
+                        .for_each(|rule| rule.destination.clear())
+                }),
+                false,
+            ),
+            (
+                "the special ranges moved into the private-range reject",
+                changed(&|egress| {
+                    let special = egress
+                        .iter()
+                        .find(|rule| of(Purpose::Special)(rule))
+                        .unwrap()
+                        .destination
+                        .clone();
+                    for rule in egress.iter_mut() {
+                        if of(Purpose::PrivateRanges)(rule) {
+                            rule.destination.extend(special.clone());
+                        } else if of(Purpose::Special)(rule) {
+                            rule.destination.clear();
+                        }
+                    }
+                }),
+                false,
+            ),
+            (
+                "the host reject left out",
+                changed(&|egress| egress.retain(|rule| rule.purpose != Purpose::Host)),
+                false,
+            ),
+            (
+                "a reject inside its block",
+                changed(&|egress| {
+                    egress.insert(
+                        0,
+                        PolicyRule::new(
+                            Purpose::OutsideBlock,
+                            false,
+                            vec![format!("{}/32", near(3))],
+                            "",
+                        ),
+                    )
+                }),
+                false,
+            ),
+            (
+                "the last allow narrowed to one range",
+                changed(&|egress| {
+                    egress
+                        .iter_mut()
+                        .filter(|rule| of(Purpose::Internet)(rule))
+                        .for_each(|rule| rule.destination = vec!["198.51.100.0/24".into()])
+                }),
+                false,
+            ),
+        ]
+    }
+
+    /// Over every node, block, host address list and tenant policy, every packet meets the verdict the tenant policy
+    /// gives it on an Incus NIC, but where an addition names another; a policy no file carries is left out of the file
+    /// and named.
+    #[test]
+    fn every_probe_meets_its_tenant_policys_verdict_but_where_an_addition_says_otherwise() {
+        let mut wrong = Vec::new();
+        for site in [site(), private_site(), special_site()] {
+            for (text, addr) in blocks(&site) {
+                let block = parse_block(&text, &site.cidr).unwrap();
+                for (input, hosts) in host_inputs(&site, Ipv4Addr::from(u32::from(addr) + 1)) {
+                    for (case, policy, carried) in policies(&site, &hosts, block) {
+                        let source = Source {
+                            svc: A,
+                            tenant: "aaaaaaaa",
+                            block: &text,
+                            addr,
+                            policy: &policy,
+                            front_held: false,
+                        };
+                        let what = format!("{} {text} {input}, {case}", site.cidr);
+                        let rendered = render(7, &site, &hosts, &[source]);
+                        let rules = match (carried, rendered) {
+                            (true, Ok(rendered)) if rendered.refused.is_empty() => {
+                                parse(&rendered.bytes)
+                                    .and_then(|file| file.entries[0].read.clone())
+                                    .and_then(|ws| egress(&ws, &site, &hosts))
+                            }
+                            (false, Ok(rendered))
+                                if rendered.refused.len() == 1
+                                    && rendered.bytes
+                                        == b"{\"v\":2,\"seq\":7,\"workspaces\":[]}\n" =>
+                            {
+                                continue;
+                            }
+                            (_, other) => Err(format!("rendered {other:?}")),
+                        };
+                        let rules = match rules {
+                            Ok(rules) => rules,
+                            Err(why) => {
+                                wrong.push(format!("{what}: {why}"));
+                                continue;
+                            }
+                        };
+                        let tenant = policy.workspace_rules().egress;
+                        for probe in probes(&site, block, &hosts) {
+                            let want =
+                                addition(&site, &probe).unwrap_or_else(|| incus(&tenant, &probe));
+                            if first_match(&rules, &probe) != want {
+                                wrong.push(format!("{what}: {probe:?} should be {want}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    }
 }
