@@ -593,7 +593,8 @@ fn a_volume_name_create_refuses_is_refused_by_every_call_before_any_request_and_
     assert!(fake.requests().is_empty(), "{:?}", fake.requests());
     let longest = "w".repeat(128);
     let made = kept.create(PROJECT, POOL, &longest, GIB).expect("made");
-    kept.delete(&made, &removal()).expect("the name create took is removed");
+    kept.delete(&made, &removal())
+        .expect("the name create took is removed");
     let gone = incus_reads(&fake, &longest);
     assert!(
         matches!(gone, Err(IncusError::Status { code: 404, .. })),
@@ -609,7 +610,9 @@ fn a_writer_built_apart_gets_no_request_through_while_a_removal_holds_the_addres
     let made = first.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
     let handle = made.clone();
     let removing = thread::spawn(move || first.delete(&handle, &removal()));
-    held.arrived.recv_timeout(WAIT).expect("the DELETE is on its way");
+    held.arrived
+        .recv_timeout(WAIT)
+        .expect("the DELETE is on its way");
     let other = volumes_at(&front.socket, ENTRY);
     let before = fake.requests();
     let create = other.create(PROJECT, POOL, "ws-aa", GIB);
@@ -625,13 +628,16 @@ fn a_writer_built_apart_gets_no_request_through_while_a_removal_holds_the_addres
 }
 
 #[test]
-fn a_removal_whose_delete_went_unanswered_finishes_and_no_create_at_its_address_meets_the_late_delete() {
+fn a_removal_whose_delete_went_unanswered_finishes_and_no_create_at_its_address_meets_the_late_delete()
+ {
     let (dir, fake) = start("lost");
     let (front, held) = Front::holding(&dir.0, &fake, true);
     let kept = volumes_at(&front.socket, ENTRY);
     let made = kept.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
     let lost = kept.delete(&made, &removal());
-    held.arrived.recv_timeout(WAIT).expect("the DELETE was sent");
+    held.arrived
+        .recv_timeout(WAIT)
+        .expect("the DELETE was sent");
     let answered = matches!(
         lost,
         Ok(()) | Err(IncusError::Refused(_) | IncusError::Status { .. })
@@ -647,7 +653,9 @@ fn a_removal_whose_delete_went_unanswered_finishes_and_no_create_at_its_address_
     let apart = volumes_at(&front.socket, ENTRY).create(PROJECT, POOL, "ws-aa", GIB);
     let after = fake.requests().len();
     held.release.send(()).expect("the front holds the DELETE");
-    held.landed.recv_timeout(WAIT).expect("the late DELETE landed");
+    held.landed
+        .recv_timeout(WAIT)
+        .expect("the late DELETE landed");
     refused(again);
     refused(apart);
     assert_eq!(after, before, "a refused create sends no request");
@@ -664,8 +672,13 @@ fn the_ownership_document_states_the_kernel_volume_rule_and_names_every_test_of_
     let source = rule.split("\nSource: ").nth(1).expect("its Source line");
     assert!(source.contains("`KernelVolumes`"), "{source}");
     assert!(source.contains("`crates/arca-incus/src/kernel_volume.rs`"));
-    let tests = include_str!("kernel_volume.rs").split("#[test]\nfn ").skip(1);
+    let tests = include_str!("kernel_volume.rs")
+        .split("#[test]\nfn ")
+        .skip(1);
     for name in tests.map(|rest| &rest[..rest.find('(').expect("a test name")]) {
-        assert!(source.contains(&format!("`{name}`")), "Rule 83 names {name}");
+        assert!(
+            source.contains(&format!("`{name}`")),
+            "Rule 83 names {name}"
+        );
     }
 }
