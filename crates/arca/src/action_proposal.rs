@@ -2524,11 +2524,14 @@ impl ActionProposalStore {
                         expires_at: proposal.expires_at,
                     });
                 }
-                "approved" | "declined" | "result" => {
+                "approved" | "declined" => {
                     if let Some(id) = event.id {
                         waiting.retain(|proposal| proposal.id != id);
                     }
                 }
+                // A result follows the approval that already retired its card, maybe much later: it ends nothing, so a
+                // card proposed again under the same id after that approval keeps waiting.
+                "result" => {}
                 _ => return Err("it holds an unknown event".to_string()),
             }
         }
