@@ -238,3 +238,6 @@ fn volume_url(spec: &Spec, name: &VolumeName) -> String {
 fn refused(reason: &str) -> IncusError {
     IncusError::Refused(reason.to_string())
 }
+
+#[cfg(test)]
+mod tests;
