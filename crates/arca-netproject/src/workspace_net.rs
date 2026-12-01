@@ -873,20 +873,50 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The host's own addresses are not in the file: two lists of them render the same bytes.
+    /// The host's own addresses are not in the file. Host addresses the template closes anyway, inside the floor or the
+    /// service subnet, or new public ones the receipt names too, render the same bytes. A public address the receipt
+    /// does not name is one the tenant policy rejects and the template would let out: that policy does not render.
     #[test]
     fn two_host_address_lists_render_the_same_bytes() {
+        let site = site();
+        let moved = Site {
+            public: vec![
+                Ipv4Addr::new(198, 51, 100, 8),
+                Ipv4Addr::new(203, 0, 113, 30),
+            ],
+            ..site.clone()
+        };
+        let mut inside = hosts();
+        inside.as_array_mut().unwrap().extend([
+            json!(format!("{}/32", Ipv4Addr::from(span(FLOOR[2]).0 + 7))),
+            json!("192.0.2.2/24"),
+        ]);
         let other = json!([
             "198.51.100.8/24",
             "192.0.2.1/24",
             "203.0.113.30/32",
             "2001:db8::2/64"
         ]);
-        let (one, two_) = (two(&hosts()), two(&other));
-        assert_ne!(one[0].0.egress, two_[0].0.egress, "the host rules differ");
-        let first = render(42, &site(), &sources(&one, ""));
-        let second = render(42, &site(), &sources(&two_, ""));
-        assert!(first.is_ok() && first == second, "{first:?} {second:?}");
+        let first = render(42, &site, &sources(&two(&hosts()), ""));
+        let mut wrong = Vec::new();
+        for (what, site, hosts) in [
+            ("host addresses in the floor and the subnet", &site, &inside),
+            ("new public addresses the receipt names", &moved, &other),
+        ] {
+            let pair = two(hosts);
+            assert_ne!(pair[0].0.egress, two(&json!([]))[0].0.egress);
+            let again = render(42, site, &sources(&pair, ""));
+            if !(first.is_ok() && again == first) {
+                wrong.push(format!("{what}: {again:?}"));
+            }
+        }
+        match render(42, &site, &sources(&two(&other), "")) {
+            Err(why) if why.contains(B) => {}
+            other => wrong.push(format!(
+                "a public address the receipt does not name: {other:?}"
+            )),
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Holding a workspace's front is a new seq whose entry has no front; every other field stays.
