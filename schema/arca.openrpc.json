@@ -2767,6 +2767,7 @@
                           "function_create",
                           "function_remove",
                           "host_network_restore",
+                          "host_setup",
                           "instance_move",
                           "instance_move_finish",
                           "route_add",
@@ -2912,6 +2913,7 @@
               "function_create",
               "function_remove",
               "host_network_restore",
+              "host_setup",
               "instance_move",
               "instance_move_finish",
               "route_add",
@@ -4339,6 +4341,38 @@
               },
               {
                 "additionalProperties": false,
+                "description": "The args of host_setup: Answers an owner-approved host setup: one operator token may run one change list as root on this host. It runs only from an action proposal the owner approved with the passkey on Arca's approval page. The proposal names the change list by its SHA-256 (manifest) and the operator token that runs it (executor); the owner's statement binds this host, that one card, that digest and that token, so a change to any of them fails it. It changes nothing on the host: the answer is what was approved. Example: {\"executor\":\"operator-1\",\"manifest\":\"0000000000000000000000000000000000000000000000000000000000000000\"}",
+                "examples": [
+                  {
+                    "executor": "operator-1",
+                    "manifest": "0000000000000000000000000000000000000000000000000000000000000000"
+                  }
+                ],
+                "properties": {
+                  "executor": {
+                    "description": "The id of the operator token that runs the change list: a lowercase letter or digit, then lowercase letters, digits and hyphens.",
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+                    "type": "string"
+                  },
+                  "manifest": {
+                    "description": "The SHA-256 of the change list the owner is shown, as 64 lowercase hex digits.",
+                    "maxLength": 64,
+                    "minLength": 64,
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "manifest",
+                  "executor"
+                ],
+                "title": "host_setup",
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "description": "The args of instance_move: Move a frozen plan's instances to its linked host, only from the owner's approved card, once. It refuses a plan that expired, ran, is not the approved one, or whose instances changed, another move holds, or have a copy that may run. Incus pushes a container in rounds while it runs (later ones as deltas), stops it, sends the last round, starts the copy once the source reads Stopped, and checks it. A stopped virtual machine is copied once as it stays stopped (an Incus push, or rbd into an empty machine), started there, and counts once its guest answers. A failure rolls it back, never deleting the only copy or leaving both running. The source is kept, stopped, until instance_move_finish. Example: {\"instances\":[{\"name\":\"web\",\"project\":\"shop\"}],\"plan\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"target\":\"node-b\"}",
                 "examples": [
                   {
@@ -4780,6 +4814,7 @@
                 "function_create",
                 "function_remove",
                 "host_network_restore",
+                "host_setup",
                 "instance_move",
                 "instance_move_finish",
                 "route_add",
@@ -5290,6 +5325,7 @@
                 "function_create",
                 "function_remove",
                 "host_network_restore",
+                "host_setup",
                 "instance_move",
                 "instance_move_finish",
                 "route_add",
@@ -14653,6 +14689,90 @@
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
       "x-arca-scope": "doctor",
+      "x-arca-writes": true
+    },
+    {
+      "name": "host_setup",
+      "params": [
+        {
+          "name": "approval",
+          "required": true,
+          "schema": {
+            "description": "The one-shot execution grant an approved action proposal arms. A direct call carries none that works.",
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        {
+          "name": "executor",
+          "required": true,
+          "schema": {
+            "description": "The id of the operator token that runs the change list: a lowercase letter or digit, then lowercase letters, digits and hyphens.",
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "manifest",
+          "required": true,
+          "schema": {
+            "description": "The SHA-256 of the change list the owner is shown, as 64 lowercase hex digits.",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "executor": {
+              "description": "The id of the operator token that runs the change list: a lowercase letter or digit, then lowercase letters, digits and hyphens.",
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+              "type": "string"
+            },
+            "manifest": {
+              "description": "The SHA-256 of the change list the owner is shown, as 64 lowercase hex digits.",
+              "maxLength": 64,
+              "minLength": 64,
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "proposal": {
+              "type": "string"
+            },
+            "state": {
+              "enum": [
+                "approved"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "proposal",
+            "manifest",
+            "executor",
+            "state",
+            "message"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Answers an owner-approved host setup: one operator token may run one change list as root on this host. It runs only from an action proposal the owner approved with the passkey on Arca's approval page. The proposal names the change list by its SHA-256 (manifest) and the operator token that runs it (executor); the owner's statement binds this host, that one card, that digest and that token, so a change to any of them fails it. It changes nothing on the host: the answer is what was approved.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "operator",
       "x-arca-writes": true
     },
     {

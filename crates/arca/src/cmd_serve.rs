@@ -1490,6 +1490,57 @@ pub fn accepts_relayed_approvals(cfg: &NodeConfig) -> bool {
     })
 }
 
+/// `host_setup`: answers only from an approved action proposal's grant, once, and changes nothing on the host. The owner's
+/// statement bound this host, the card, the change list's digest and the operator token that runs it; the answer names
+/// them.
+pub struct HostSetupApproved {
+    pub kernel: Arc<Mutex<Kernel>>,
+}
+
+impl arca_mcp::ToolHandler for HostSetupApproved {
+    fn call(&self, args: Value, caller: &arca_mcp::Caller) -> Result<Value, arca_mcp::CallError> {
+        use arca_mcp::CallError;
+        let kind = crate::action_proposal::ActionKind::HostSetup;
+        if caller.scope < arca_api::Scope::Operator {
+            return Err(CallError::Forbidden {
+                verb: kind.as_str().to_string(),
+            });
+        }
+        let mut args = args;
+        let grant = args
+            .as_object_mut()
+            .and_then(|object| object.remove("approval"))
+            .and_then(|value| value.as_str().map(str::to_string))
+            .ok_or_else(|| CallError::Invalid("approval is required".to_string()))?;
+        let args = kind.prepare(&args, None).map_err(CallError::Invalid)?;
+        let mut kernel = self.kernel.lock().map_err(|_| {
+            CallError::Internal("the kernel could not complete the call".to_string())
+        })?;
+        let proposal = kernel.action_grant_id(&grant);
+        let (Some(proposal), true) = (
+            proposal,
+            kernel.consume_action_grant(kind.as_str(), &args, &grant),
+        ) else {
+            return Err(CallError::Refused {
+                code: "NotApproved".to_string(),
+                message: "a host setup answers only from an approved proposal: propose it with action_propose, and the owner approves it with the passkey on Arca's approval page".to_string(),
+            });
+        };
+        let (manifest, executor) = (&args["manifest"], &args["executor"]);
+        Ok(serde_json::json!({
+            "proposal": proposal,
+            "manifest": manifest,
+            "executor": executor,
+            "state": "approved",
+            "message": format!(
+                "approved: {} may run the change list {} on this host as root, once; nothing on the host has changed",
+                executor.as_str().unwrap_or_default(),
+                manifest.as_str().unwrap_or_default()
+            ),
+        }))
+    }
+}
+
 /// The verbs this kernel serves: the whole table, less `action_approve` when it accepts no relayed approval and less
 /// `peer_keys_sync` when it keeps no peer passkeys. A smaller table is built once at start and lives as long as the process.
 fn served_verbs(relayed: bool, peer_keys: bool) -> &'static [arca_api::Verb] {

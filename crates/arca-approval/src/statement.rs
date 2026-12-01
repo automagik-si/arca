@@ -66,6 +66,10 @@ pub enum ArcaAction {
     InstanceImportUndo,
     /// Begins a GitHub App connection on this node, or disconnects one (`github_link`), from its approval host's page.
     GithubLink,
+    /// Lets one operator token run one change list as root on this host (`host_setup`). The statement names the host and
+    /// the one card the owner was shown, and its params digest covers the change list's SHA-256 and the operator token: a
+    /// change to any of them fails it.
+    HostSetup,
 }
 
 impl ArcaAction {
@@ -118,60 +122,64 @@ impl ArcaAction {
             Self::InstanceImport => "instance_import",
             Self::InstanceImportUndo => "instance_import_undo",
             Self::GithubLink => "github_link",
+            Self::HostSetup => "host_setup",
         }
     }
 
+    /// Every action, in the order the enum declares them.
+    pub const ALL: [ArcaAction; 47] = [
+        Self::Delete,
+        Self::Publish,
+        Self::Spend,
+        Self::PasskeyAdd,
+        Self::PasskeyRemove,
+        Self::PeerKeysSet,
+        Self::ServiceCreate,
+        Self::ServiceRemove,
+        Self::ServiceUpdate,
+        Self::ServiceReconfigure,
+        Self::ServiceImport,
+        Self::ServiceRebind,
+        Self::ServiceRelease,
+        Self::ServicePublish,
+        Self::ServiceUnpublish,
+        Self::ServiceConnect,
+        Self::ServiceDisconnect,
+        Self::PostgresCreate,
+        Self::PostgresDelete,
+        Self::GpuAttach,
+        Self::GpuDetach,
+        Self::StorageAdd,
+        Self::SnapshotCreate,
+        Self::SnapshotDelete,
+        Self::InstanceStart,
+        Self::InstanceStop,
+        Self::InstanceRestart,
+        Self::Enroll,
+        Self::TenantCreate,
+        Self::TenantRemove,
+        Self::TenantImageImport,
+        Self::DeployRemove,
+        Self::FunctionCreate,
+        Self::FunctionRemove,
+        Self::HostNetworkRestore,
+        Self::InstanceMove,
+        Self::InstanceMoveFinish,
+        Self::McpAuthorize,
+        Self::ReachConnect,
+        Self::ReachDisconnect,
+        Self::ReachSignIn,
+        Self::RouteAdd,
+        Self::RouteRemove,
+        Self::InstanceImport,
+        Self::InstanceImportUndo,
+        Self::GithubLink,
+        Self::HostSetup,
+    ];
+
     /// The action a verb name writes, or `None` when no approval admits it.
     pub fn from_name(text: &str) -> Option<ArcaAction> {
-        match text {
-            "delete" => Some(Self::Delete),
-            "publish" => Some(Self::Publish),
-            "spend" => Some(Self::Spend),
-            "passkey_add" => Some(Self::PasskeyAdd),
-            "passkey_remove" => Some(Self::PasskeyRemove),
-            "peer_keys_set" => Some(Self::PeerKeysSet),
-            "service_create" => Some(Self::ServiceCreate),
-            "service_remove" => Some(Self::ServiceRemove),
-            "service_update" => Some(Self::ServiceUpdate),
-            "service_reconfigure" => Some(Self::ServiceReconfigure),
-            "service_import" => Some(Self::ServiceImport),
-            "service_rebind" => Some(Self::ServiceRebind),
-            "service_release" => Some(Self::ServiceRelease),
-            "service_publish" => Some(Self::ServicePublish),
-            "service_unpublish" => Some(Self::ServiceUnpublish),
-            "service_connect" => Some(Self::ServiceConnect),
-            "service_disconnect" => Some(Self::ServiceDisconnect),
-            "postgres_create" => Some(Self::PostgresCreate),
-            "postgres_delete" => Some(Self::PostgresDelete),
-            "gpu_attach" => Some(Self::GpuAttach),
-            "gpu_detach" => Some(Self::GpuDetach),
-            "storage_add" => Some(Self::StorageAdd),
-            "snapshot_create" => Some(Self::SnapshotCreate),
-            "snapshot_delete" => Some(Self::SnapshotDelete),
-            "instance_start" => Some(Self::InstanceStart),
-            "instance_stop" => Some(Self::InstanceStop),
-            "instance_restart" => Some(Self::InstanceRestart),
-            "enroll" => Some(Self::Enroll),
-            "tenant_create" => Some(Self::TenantCreate),
-            "tenant_remove" => Some(Self::TenantRemove),
-            "tenant_image_import" => Some(Self::TenantImageImport),
-            "deploy_remove" => Some(Self::DeployRemove),
-            "function_create" => Some(Self::FunctionCreate),
-            "function_remove" => Some(Self::FunctionRemove),
-            "host_network_restore" => Some(Self::HostNetworkRestore),
-            "instance_move" => Some(Self::InstanceMove),
-            "instance_move_finish" => Some(Self::InstanceMoveFinish),
-            "mcp_authorize" => Some(Self::McpAuthorize),
-            "reach_connect" => Some(Self::ReachConnect),
-            "reach_disconnect" => Some(Self::ReachDisconnect),
-            "reach_sign_in" => Some(Self::ReachSignIn),
-            "route_add" => Some(Self::RouteAdd),
-            "route_remove" => Some(Self::RouteRemove),
-            "instance_import" => Some(Self::InstanceImport),
-            "instance_import_undo" => Some(Self::InstanceImportUndo),
-            "github_link" => Some(Self::GithubLink),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|action| action.as_str() == text)
     }
 
     fn from_statement(text: &str) -> Option<ArcaAction> {
@@ -350,10 +358,9 @@ pub fn parse_statement(bytes: &[u8]) -> Result<OwnerApproval, ApprovalRefusal> {
         return Err(bad("host", "the droidd host's name"));
     }
     let action = ArcaAction::from_statement(field("action")).ok_or_else(|| {
-        bad(
-            "action",
-            "delete, publish, spend, passkey_add, passkey_remove, service_create, service_remove, service_import, service_rebind, service_release, service_publish, service_unpublish, service_connect, service_disconnect, postgres_create, postgres_delete, gpu_attach, gpu_detach, storage_add, snapshot_create, snapshot_delete, instance_start, instance_stop, instance_restart or enroll",
-        )
+        let names: Vec<&str> = ArcaAction::ALL.iter().map(|action| action.as_str()).collect();
+        let (last, rest) = names.split_last().expect("at least one action");
+        bad("action", &format!("{} or {last}", rest.join(", ")))
     })?;
     let target = field("target");
     if !valid_target(target) {

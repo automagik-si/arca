@@ -90,7 +90,11 @@ pub enum ActionKind {
     InstanceImport,
     InstanceImportUndo,
     GithubLink,
+    HostSetup,
 }
+
+/// What approving a host setup does, on its card.
+const HOST_SETUP_EFFECT: &str = "Approving records that this operator token may run the change list with this digest on this host as root, once. Approving changes nothing on the host. Another change list, host or token is not approved.";
 
 /// `text` as one line of a card: control characters become spaces, and past `max` characters it ends in an ellipsis.
 fn shown(text: &str, max: usize) -> String {
@@ -149,7 +153,7 @@ fn setting_words(value: &Value) -> String {
 
 impl ActionKind {
     /// Every allowed action, in the order the table documents them.
-    pub const ALL: [ActionKind; 36] = [
+    pub const ALL: [ActionKind; 37] = [
         Self::ServiceCreate,
         Self::ServiceRemove,
         Self::ServiceUpdate,
@@ -186,6 +190,7 @@ impl ActionKind {
         Self::InstanceImport,
         Self::InstanceImportUndo,
         Self::GithubLink,
+        Self::HostSetup,
     ];
 
     /// How the owner undoes this action once it has run, in the owner's words: the card says it beside what the action
@@ -266,6 +271,7 @@ impl ActionKind {
             Self::GithubLink => {
                 "Nothing is made until you create the App on GitHub. Once it is, disconnect it on Arca's GitHub page, and delete the App in the organisation's settings on GitHub."
             }
+            Self::HostSetup => "Approving changes nothing on the host, so there is nothing to undo.",
         }
     }
 
@@ -359,6 +365,7 @@ impl ActionKind {
             Self::InstanceImport => "instance_import",
             Self::InstanceImportUndo => "instance_import_undo",
             Self::GithubLink => "github_link",
+            Self::HostSetup => "host_setup",
         }
     }
 
@@ -1058,6 +1065,13 @@ impl ActionKind {
                 }
                 Err(why) => vec![row("Source", &shown(&why, 400))],
             },
+            // The digest names the exact change list the owner is shown; the token is the one operator that may run it.
+            Self::HostSetup => vec![
+                row("Host", "this host"),
+                row("Change list", text("manifest")),
+                row("Run by", text("executor")),
+                row("Effect", HOST_SETUP_EFFECT),
+            ],
             Self::GithubLink => crate::github_handlers::link_rows(args)
                 .into_iter()
                 .map(|(label, value)| row(label, &shown(&value, 400)))
@@ -1316,6 +1330,11 @@ impl ActionKind {
                 text("project")
             ),
             Self::GithubLink => crate::github_handlers::link_summary(args),
+            Self::HostSetup => format!(
+                "Let {} set up this host as root with the change list {}",
+                text("executor"),
+                text("manifest").get(..12).unwrap_or_default()
+            ),
         };
         let says_service_access = self == Self::ServiceCreate
             || (self == Self::PostgresCreate && args.get("template").is_some());

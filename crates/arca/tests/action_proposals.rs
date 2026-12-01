@@ -405,6 +405,9 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 "step": "begin", "origin": "https://page.example.com", "org": "acme",
                 "purpose": "runners", "labelSets": [["self-hosted", "linux"], ["gpu"]],
             }),
+            ActionKind::HostSetup => {
+                json!({ "manifest": "a".repeat(64), "executor": "operator-1" })
+            }
         }
     }
 
@@ -870,6 +873,25 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             assert_eq!(details[0].label, "Move");
             assert_eq!(details[0].value, "mv-0123456789ab");
             assert!(action.undo_words().contains("cannot be undone"));
+            continue;
+        }
+        // A host setup's card shows the host, the change list's digest and the token that runs it, each exactly.
+        if action == ActionKind::HostSetup {
+            let manifest = "a".repeat(64);
+            let shown: Vec<(&str, &str)> = details
+                .iter()
+                .map(|row| (row.label.as_str(), row.value.as_str()))
+                .collect();
+            assert_eq!(
+                shown[..3],
+                [
+                    ("Host", "this host"),
+                    ("Change list", manifest.as_str()),
+                    ("Run by", "operator-1")
+                ]
+            );
+            assert_eq!(shown.len(), 4);
+            assert_eq!(shown[3].0, "Effect");
             continue;
         }
         if action == ActionKind::HostNetworkRestore {
