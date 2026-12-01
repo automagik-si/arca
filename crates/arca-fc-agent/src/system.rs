@@ -26,15 +26,72 @@ pub const EXIT_PATH: &str = "/var/log/arca-job/exit";
 pub const RUNNER_LOG_PATH: &str = "/var/log/arca-job/runner.log";
 
 /// The machine the agent runs in.
-#[derive(Default)]
 pub struct SystemGuest {
+    machine: Box<dyn Machine>,
     ready: AtomicBool,
     child: Mutex<Option<Child>>,
 }
 
+impl Default for SystemGuest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SystemGuest {
     pub fn new() -> Self {
-        Self::default()
+        Self::with(Box::new(Host))
+    }
+
+    /// The agent acting through `machine`.
+    pub fn with(machine: Box<dyn Machine>) -> Self {
+        Self {
+            machine,
+            ready: AtomicBool::new(false),
+            child: Mutex::new(None),
+        }
+    }
+}
+
+/// The actions `ready` and `identity` take on the machine: the real one, or a test's record.
+pub trait Machine: Send + Sync {
+    /// Mixes bytes into the kernel's random pool.
+    fn seed(&self, bytes: &[u8]) -> Result<(), String>;
+    fn run(&self, program: &str, args: &[&str]) -> Result<(), String>;
+    /// A file's text; `None` when it cannot be read.
+    fn read(&self, path: &str) -> Option<String>;
+    /// Writes `<path>.part` and renames it to `path`.
+    fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), String>;
+    /// The machine's one network card.
+    fn card(&self) -> Result<String, String>;
+}
+
+/// The machine the agent runs in.
+pub struct Host;
+
+impl Machine for Host {
+    fn seed(&self, bytes: &[u8]) -> Result<(), String> {
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/urandom")
+            .and_then(|mut random| random.write_all(bytes))
+            .map_err(|error| format!("/dev/urandom: {error}"))
+    }
+
+    fn run(&self, program: &str, args: &[&str]) -> Result<(), String> {
+        run(program, args)
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        fs::read_to_string(path).ok()
+    }
+
+    fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
+        write(path, bytes, mode)
+    }
+
+    fn card(&self) -> Result<String, String> {
+        card()
     }
 }
 
@@ -89,7 +146,10 @@ impl Guest for SystemGuest {
         if self.ready.load(Ordering::SeqCst) {
             return true;
         }
-        let ready = run("systemctl", &["is-active", "--quiet", "docker.service"]).is_ok();
+        let ready = self
+            .machine
+            .run("systemctl", &["is-active", "--quiet", "docker.service"])
+            .is_ok();
         if ready {
             self.ready.store(true, Ordering::SeqCst);
         }
@@ -97,39 +157,36 @@ impl Guest for SystemGuest {
     }
 
     fn identity(&self, identity: &Identity) -> Result<(), String> {
+        let machine = self.machine.as_ref();
         let seed = unhex(&identity.seed).ok_or("the seed is not hex")?;
-        fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/urandom")
-            .and_then(|mut random| random.write_all(&seed))
-            .map_err(|error| format!("/dev/urandom: {error}"))?;
+        machine.seed(&seed)?;
         let seconds = identity.unix_ms / 1000;
         let millis = identity.unix_ms % 1000;
-        run("date", &["-u", "-s", &format!("@{seconds}.{millis:03}")])?;
-        run("hostname", &[&identity.hostname])?;
-        write(
+        machine.run("date", &["-u", "-s", &format!("@{seconds}.{millis:03}")])?;
+        machine.run("hostname", &[&identity.hostname])?;
+        machine.write(
             "/etc/hostname",
             format!("{}\n", identity.hostname).as_bytes(),
             0o644,
         )?;
-        let hosts = fs::read_to_string("/etc/hosts").unwrap_or_default();
+        let hosts = machine.read("/etc/hosts").unwrap_or_default();
         let mut kept: String = hosts
             .lines()
             .filter(|line| !line.starts_with("127.0.1.1"))
             .map(|line| format!("{line}\n"))
             .collect();
         kept.push_str(&format!("127.0.1.1 {}\n", identity.hostname));
-        write("/etc/hosts", kept.as_bytes(), 0o644)?;
-        write(
+        machine.write("/etc/hosts", kept.as_bytes(), 0o644)?;
+        machine.write(
             "/etc/machine-id",
             format!("{}\n", identity.machine_id).as_bytes(),
             0o444,
         )?;
-        let card = card()?;
-        run("ip", &["addr", "flush", "dev", &card])?;
-        run("ip", &["addr", "add", &identity.address, "dev", &card])?;
-        run("ip", &["link", "set", &card, "up"])?;
-        run(
+        let card = machine.card()?;
+        machine.run("ip", &["addr", "flush", "dev", &card])?;
+        machine.run("ip", &["addr", "add", &identity.address, "dev", &card])?;
+        machine.run("ip", &["link", "set", &card, "up"])?;
+        machine.run(
             "ip",
             &[
                 "route",
@@ -146,7 +203,7 @@ impl Guest for SystemGuest {
             .iter()
             .map(|server| format!("nameserver {server}\n"))
             .collect();
-        write("/etc/resolv.conf", resolv.as_bytes(), 0o644)
+        machine.write("/etc/resolv.conf", resolv.as_bytes(), 0o644)
     }
 
     fn start(&self, start: &Start) -> Result<(), String> {
