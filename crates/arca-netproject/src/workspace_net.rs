@@ -199,3 +199,357 @@ pub fn plan(file: &WorkspaceNet, site: &Site, ledger: &[Slot]) -> Plan {
         skipped: Vec::new(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const A: &str = "0123456789abcdef0123456789abcdef";
+    const B: &str = "fedcba9876543210fedcba9876543210";
+    const C: &str = "00112233445566778899aabbccddeeff";
+    const GOLDEN: &[u8] = include_bytes!("../tests/golden/workspace-net-v2.json");
+    /// The receipt's public addresses.
+    const RECEIPT: [Ipv4Addr; 2] = [
+        Ipv4Addr::new(198, 51, 100, 7),
+        Ipv4Addr::new(203, 0, 113, 9),
+    ];
+    /// A public address the node gains after the receipt was written.
+    const NEW: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 8);
+
+    fn site_at(base: Ipv4Addr) -> Site {
+        Site {
+            cidr: format!("{base}/24"),
+            front: Ipv4Addr::from(u32::from(base) | 10),
+        }
+    }
+
+    fn site() -> Site {
+        site_at(Ipv4Addr::new(192, 0, 2, 0))
+    }
+
+    /// A node whose service subnet is the first /24 of a private range: the policy cuts it out of that range's reject.
+    fn private_site() -> Site {
+        site_at(Ipv4Addr::new(172, 16, 0, 0))
+    }
+
+    /// A node whose service subnet is inside one of the policy's special ranges, which it never cuts.
+    fn special_site() -> Site {
+        site_at(Ipv4Addr::new(240, 0, 1, 0))
+    }
+
+    /// The address of `site`'s subnet whose last byte is `last`.
+    fn at(site: &Site, last: u8) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(gateway(site)) & 0xffff_ff00 | u32::from(last))
+    }
+
+    fn gateway(site: &Site) -> Ipv4Addr {
+        check_cidr(&site.cidr, &[]).unwrap()
+    }
+
+    /// The node's own addresses as Incus reports them: `public`, the service bridge's, an IPv6 one.
+    fn hosts(site: &Site, public: &[Ipv4Addr]) -> Value {
+        let mut all = public
+            .iter()
+            .map(|ip| format!("{ip}/32"))
+            .collect::<Vec<_>>();
+        all.push(format!("{}/24", gateway(site)));
+        all.push("2001:db8::1/64".into());
+        json!(all)
+    }
+
+    /// A tenant service's policy as the kernel builds it: the gateway's management port (which a workspace drops), each
+    /// link, the front to `front` ports when there are some, and the tenant egress of `block` with `hosts`.
+    fn policy(
+        site: &Site,
+        hosts: &Value,
+        block: &str,
+        links: &[(Ipv4Addr, u16)],
+        front: &[u16],
+    ) -> TenantPolicy {
+        let gateway = gateway(site);
+        let from = |purpose, address: Ipv4Addr, ports: String| {
+            PolicyRule::new(purpose, true, vec![], "a grant")
+                .from_address(address)
+                .on("tcp", &ports)
+        };
+        let mut ingress = vec![from(Purpose::Management, gateway, "8443".into())];
+        for (address, port) in links {
+            ingress.push(from(Purpose::Link, *address, port.to_string()));
+        }
+        if !front.is_empty() {
+            let ports = front.iter().map(u16::to_string).collect::<Vec<_>>();
+            ingress.push(from(Purpose::Front, site.front, ports.join(",")));
+        }
+        TenantPolicy {
+            ingress,
+            egress: egress_policy(gateway, hosts, parse_block(block, &site.cidr), &[]),
+        }
+    }
+
+    /// The two workspaces of the golden file: A in 192.0.2.240/28 with a link, B in 192.0.2.224/28, both with the front.
+    fn golden_policies(site: &Site, hosts: &Value) -> [TenantPolicy; 2] {
+        [
+            policy(
+                site,
+                hosts,
+                "192.0.2.240/28",
+                &[(at(site, 243), 8080)],
+                &[3082],
+            ),
+            policy(site, hosts, "192.0.2.224/28", &[], &[3082]),
+        ]
+    }
+
+    fn golden_sources(policies: &[TenantPolicy; 2], front_held: bool) -> Vec<Source<'_>> {
+        vec![
+            Source {
+                svc: B,
+                tenant: "bbbbbbbb",
+                block: "192.0.2.224/28",
+                addr: Ipv4Addr::new(192, 0, 2, 225),
+                policy: &policies[1],
+                front_held,
+            },
+            Source {
+                svc: A,
+                tenant: "aaaaaaaa",
+                block: "192.0.2.240/28",
+                addr: Ipv4Addr::new(192, 0, 2, 241),
+                policy: &policies[0],
+                front_held,
+            },
+        ]
+    }
+
+    /// The golden file as a value, changed by `change`, as bytes.
+    fn golden_with(change: impl FnOnce(&mut Value)) -> Vec<u8> {
+        let mut file = serde_json::from_slice::<Value>(GOLDEN).unwrap();
+        change(&mut file);
+        let mut bytes = serde_json::to_vec(&file).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    /// The golden file with `from` replaced by `to` in its text.
+    fn golden_text(from: &str, to: &str) -> Vec<u8> {
+        let text = std::str::from_utf8(GOLDEN).unwrap();
+        assert!(text.contains(from), "{from}");
+        text.replacen(from, to, 1).into_bytes()
+    }
+
+    fn grants(count: u8) -> Value {
+        json!(
+            (0..count)
+                .map(|n| json!({"addr": "192.0.2.243", "port": 1000 + u16::from(n)}))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    fn golden_a() -> Workspace {
+        Workspace {
+            svc: A.into(),
+            tenant: "aaaaaaaa".into(),
+            block: "192.0.2.240/28".into(),
+            addr: Ipv4Addr::new(192, 0, 2, 241),
+            internet: true,
+            incoming: vec![Grant {
+                addr: Ipv4Addr::new(192, 0, 2, 243),
+                port: 8080,
+            }],
+            front: Some(Front {
+                addr: Ipv4Addr::new(192, 0, 2, 10),
+                ports: vec![3082],
+            }),
+        }
+    }
+
+    /// The reader refuses a whole file only for what is the file's own; every other fault stays in its entry, and the
+    /// other entry reads as it did.
+    #[test]
+    fn the_reader_refuses_a_whole_file_only_for_its_own_faults() {
+        let mut wrong = Vec::new();
+        let whole_entries = |bytes: &[u8]| {
+            parse(bytes).is_ok_and(|file| {
+                file.entries
+                    .iter()
+                    .all(|entry| entry.read.as_ref().ok().map(|ws| &ws.svc) == entry.svc.as_ref())
+            })
+        };
+        if !parse(GOLDEN).is_ok_and(|file| file.seq == 42 && file.entries.len() == 2)
+            || !whole_entries(GOLDEN)
+        {
+            wrong.push(format!("the golden: {:?}", parse(GOLDEN)));
+        }
+        let exactly = golden_with(|file| {
+            let base = serde_json::to_vec(file).unwrap().len() + 1 - B.len();
+            file["workspaces"][1]["svc"] = json!("x".repeat(MAX_BYTES - base));
+        });
+        let read = [
+            ("exactly the byte budget", exactly.clone()),
+            (
+                "64 links, 32 and 32",
+                golden_with(|file| {
+                    file["workspaces"][0]["incoming"] = grants(32);
+                    file["workspaces"][1]["incoming"] = grants(32);
+                }),
+            ),
+            (
+                "254 workspaces",
+                golden_with(|file| file["workspaces"] = json!(vec![json!({}); 254])),
+            ),
+        ];
+        for (case, bytes) in read {
+            if parse(&bytes).is_err() {
+                wrong.push(format!("refused: {case}: {:?}", parse(&bytes)));
+            }
+        }
+        let mut over = exactly;
+        over.insert(1, b' ');
+        let refused = [
+            ("an array", b"[2,42,[]]\n".to_vec()),
+            ("not JSON", b"{\"v\":2,".to_vec()),
+            ("version 3", golden_with(|file| file["v"] = json!(3))),
+            (
+                "the version as text",
+                golden_with(|file| file["v"] = json!("2")),
+            ),
+            (
+                "an unknown field",
+                golden_with(|file| file["extra"] = json!(1)),
+            ),
+            (
+                "no seq",
+                golden_with(|file| _ = file.as_object_mut().unwrap().remove("seq")),
+            ),
+            (
+                "seq named twice",
+                golden_text("\"seq\":42,", "\"seq\":42,\"seq\":43,"),
+            ),
+            (
+                "the workspaces not a list",
+                golden_with(|file| file["workspaces"] = json!({})),
+            ),
+            ("one byte over the budget", over),
+            (
+                "255 workspaces",
+                golden_with(|file| file["workspaces"] = json!(vec![json!({}); 255])),
+            ),
+            (
+                "65 links, 32 and 33",
+                golden_with(|file| {
+                    file["workspaces"][0]["incoming"] = grants(32);
+                    file["workspaces"][1]["incoming"] = grants(33);
+                }),
+            ),
+            (
+                "65 links, 64 of them in an unreadable entry",
+                golden_with(|file| {
+                    file["workspaces"][1]["incoming"] = grants(64);
+                    file["workspaces"][1]["addr"] = json!(7);
+                }),
+            ),
+        ];
+        for (case, bytes) in refused {
+            if parse(&bytes).is_ok() {
+                wrong.push(format!("read: {case}"));
+            }
+        }
+        // B's own faults: B's entry is an error, A's reads as the golden's.
+        let b = r#""svc":"fedcba9876543210fedcba9876543210","tenant":"bbbbbbbb","block":"192.0.2.224/28","addr":"192.0.2.225","internet":true,"incoming":[]"#;
+        let entry_faults: Vec<(&str, Vec<u8>, Option<&str>)> = vec![
+            (
+                "an unknown field",
+                golden_with(|file| file["workspaces"][1]["extra"] = json!(1)),
+                Some(B),
+            ),
+            (
+                "a key named twice",
+                golden_text(b, &format!(r#"{b},"addr":"192.0.2.226""#)),
+                Some(B),
+            ),
+            (
+                "a key named twice in a link",
+                golden_text(
+                    b,
+                    &b.replace(
+                        r#""incoming":[]"#,
+                        r#""incoming":[{"addr":"192.0.2.226","port":1,"port":2}]"#,
+                    ),
+                ),
+                Some(B),
+            ),
+            (
+                "a positional workspace",
+                golden_with(|file| {
+                    file["workspaces"][1] = json!([
+                        B,
+                        "bbbbbbbb",
+                        "192.0.2.224/28",
+                        "192.0.2.225",
+                        true,
+                        [],
+                        null
+                    ])
+                }),
+                None,
+            ),
+            (
+                "a positional link",
+                golden_with(|file| {
+                    file["workspaces"][1]["incoming"] = json!([["192.0.2.226", 80]])
+                }),
+                Some(B),
+            ),
+            (
+                "a positional front",
+                golden_with(|file| file["workspaces"][1]["front"] = json!(["192.0.2.10", [3082]])),
+                Some(B),
+            ),
+            (
+                "no front",
+                golden_with(|file| {
+                    _ = file["workspaces"][1]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("front")
+                }),
+                Some(B),
+            ),
+            (
+                "an address that is no address",
+                golden_with(|file| file["workspaces"][1]["addr"] = json!("192.0.2.300")),
+                Some(B),
+            ),
+            (
+                "port 65536",
+                golden_with(|file| {
+                    file["workspaces"][1]["incoming"] =
+                        json!([{"addr": "192.0.2.226", "port": 65536}])
+                }),
+                Some(B),
+            ),
+            (
+                "internet as text",
+                golden_with(|file| file["workspaces"][1]["internet"] = json!("true")),
+                Some(B),
+            ),
+            (
+                "an id that is a number",
+                golden_with(|file| file["workspaces"][1]["svc"] = json!(7)),
+                None,
+            ),
+        ];
+        for (case, bytes, svc) in entry_faults {
+            match parse(&bytes) {
+                Ok(file)
+                    if file.entries.len() == 2
+                        && file.entries[0].read == Ok(golden_a())
+                        && file.entries[1].read.is_err()
+                        && file.entries[1].svc.as_deref() == svc => {}
+                other => wrong.push(format!("{case}: {other:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}
