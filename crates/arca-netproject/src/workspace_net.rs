@@ -287,7 +287,8 @@ pub fn parse(bytes: &[u8], site: &Site) -> Result<WorkspaceNet, String> {
 
 /// The bounds that need no slot record: ids, a tenant block of the service subnet, an address of that block that is
 /// not the /24's first or last, the gateway or the front, links from the same block on ports 1 to 65535, the
-/// receipt's front with 1 to [`MAX_FRONT_PORTS`] ports, and bounded counts. An entry with no slot is held to them too.
+/// receipt's front, an address of the /24 that is not its first, its last or the gateway, with 1 to
+/// [`MAX_FRONT_PORTS`] ports, and bounded counts. An entry with no slot is held to them too.
 /// What one entry says of another (a workspace or an address named twice) is [`plan`]'s, slot by slot: a stopped or
 /// unclaimed entry never fails the file.
 pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
@@ -345,8 +346,15 @@ pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
         }
         if let Some(front) = &ws.front {
             let ports = front.ports.iter().collect::<BTreeSet<_>>();
-            if front.addr != site.front {
-                return refuse("its front is not the node's");
+            let subnet = |ip: Ipv4Addr| u32::from(ip) >> 8 == u32::from(gateway) >> 8;
+            if front.addr != site.front
+                || !subnet(front.addr)
+                || edge(front.addr)
+                || front.addr == gateway
+            {
+                return refuse(
+                    "its front is not the node's, or not an address of the service subnet",
+                );
             }
             if !(1..=MAX_FRONT_PORTS).contains(&front.ports.len())
                 || ports.len() != front.ports.len()
