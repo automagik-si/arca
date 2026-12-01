@@ -1489,3 +1489,42 @@ fn a_listing_of_a_snapshot_name_never_ends_a_try_under_way_or_a_job() {
     assert!(launcher.wait_classes(Duration::from_secs(10)));
     end_all(helper, &launcher, &[job]);
 }
+
+#[test]
+fn the_fake_helper_keeps_no_workspace_volume_and_refuses_every_workspace_command() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let svc = format!("{:032x}", 0x5e00_0001_u128);
+    let token = format!("{:032x}", 7_u128);
+    let image = format!("custom_arcak-t-abcdefgh_ws-{svc}-{}.block", "a".repeat(26));
+    for command in [
+        Command::WsMap {
+            svc: svc.clone(),
+            generation: 1,
+            pool: "incus".into(),
+            image: image.clone(),
+        },
+        Command::WsUnmap { svc: svc.clone() },
+        Command::WsSweep,
+        Command::WsRelease {
+            svc: svc.clone(),
+            generation: 1,
+            token: token.clone(),
+        },
+        Command::WsState {
+            svc: svc.clone(),
+            pool: "incus".into(),
+            image,
+        },
+        Command::WsForget { svc, token },
+    ] {
+        let refused = helper.run(&command);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.0.contains("keeps no workspace volume")),
+            "{command:?}: {refused:?}"
+        );
+    }
+    assert!(helper.jails().is_empty());
+}
