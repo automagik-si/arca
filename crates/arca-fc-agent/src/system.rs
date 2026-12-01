@@ -24,6 +24,8 @@ pub const JIT_PATH: &str = "/run/arca-job-jit";
 pub const LOGS_PATH: &str = "/var/log/arca-job/logs.tar.gz";
 pub const EXIT_PATH: &str = "/var/log/arca-job/exit";
 pub const RUNNER_LOG_PATH: &str = "/var/log/arca-job/runner.log";
+/// Where a workspace's identity files live: its read-only root links `/etc/{hostname,hosts,resolv.conf}` here.
+pub const RUN_ETC: &str = "/run/arca-etc";
 
 /// The machine the agent runs in.
 pub struct SystemGuest {
@@ -72,6 +74,8 @@ pub trait Machine: Send + Sync {
     fn read(&self, path: &str) -> Option<String>;
     /// Writes `<path>.part` and renames it to `path`.
     fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), String>;
+    /// Makes a folder and its parents, and gives the folder `mode`.
+    fn create_dir(&self, path: &str, mode: u32) -> Result<(), String>;
     /// The machine's one network card.
     fn card(&self) -> Result<String, String>;
 }
@@ -98,6 +102,12 @@ impl Machine for Host {
 
     fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
         write(path, bytes, mode)
+    }
+
+    fn create_dir(&self, path: &str, mode: u32) -> Result<(), String> {
+        fs::create_dir_all(path)
+            .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(mode)))
+            .map_err(|error| format!("{path}: {error}"))
     }
 
     fn card(&self) -> Result<String, String> {
@@ -189,24 +199,36 @@ impl Guest for SystemGuest {
         let millis = identity.unix_ms % 1000;
         machine.run("date", &["-u", "-s", &format!("@{seconds}.{millis:03}")])?;
         machine.run("hostname", &[&identity.hostname])?;
-        machine.write(
-            "/etc/hostname",
-            format!("{}\n", identity.hostname).as_bytes(),
-            0o644,
-        )?;
-        let hosts = machine.read("/etc/hosts").unwrap_or_default();
-        let mut kept: String = hosts
-            .lines()
-            .filter(|line| !line.starts_with("127.0.1.1"))
-            .map(|line| format!("{line}\n"))
-            .collect();
-        kept.push_str(&format!("127.0.1.1 {}\n", identity.hostname));
-        machine.write("/etc/hosts", kept.as_bytes(), 0o644)?;
-        machine.write(
-            "/etc/machine-id",
-            format!("{}\n", identity.machine_id).as_bytes(),
-            0o444,
-        )?;
+        let hostname = format!("{}\n", identity.hostname);
+        let etc = match self.role {
+            Role::Runner => {
+                machine.write("/etc/hostname", hostname.as_bytes(), 0o644)?;
+                let hosts = machine.read("/etc/hosts").unwrap_or_default();
+                let mut kept: String = hosts
+                    .lines()
+                    .filter(|line| !line.starts_with("127.0.1.1"))
+                    .map(|line| format!("{line}\n"))
+                    .collect();
+                kept.push_str(&format!("127.0.1.1 {}\n", identity.hostname));
+                machine.write("/etc/hosts", kept.as_bytes(), 0o644)?;
+                machine.write(
+                    "/etc/machine-id",
+                    format!("{}\n", identity.machine_id).as_bytes(),
+                    0o444,
+                )?;
+                "/etc"
+            }
+            Role::Workspace => {
+                machine.create_dir(RUN_ETC, 0o755)?;
+                machine.write(&format!("{RUN_ETC}/hostname"), hostname.as_bytes(), 0o644)?;
+                let hosts = format!(
+                    "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n127.0.1.1 {}\n",
+                    identity.hostname
+                );
+                machine.write(&format!("{RUN_ETC}/hosts"), hosts.as_bytes(), 0o644)?;
+                RUN_ETC
+            }
+        };
         let card = machine.card()?;
         machine.run("ip", &["addr", "flush", "dev", &card])?;
         machine.run("ip", &["addr", "add", &identity.address, "dev", &card])?;
@@ -228,7 +250,7 @@ impl Guest for SystemGuest {
             .iter()
             .map(|server| format!("nameserver {server}\n"))
             .collect();
-        machine.write("/etc/resolv.conf", resolv.as_bytes(), 0o644)
+        machine.write(&format!("{etc}/resolv.conf"), resolv.as_bytes(), 0o644)
     }
 
     fn start(&self, start: &Start) -> Result<(), String> {
@@ -359,6 +381,10 @@ mod tests {
                 "write {path} {mode:o} {:?}",
                 String::from_utf8_lossy(bytes)
             ));
+            Ok(())
+        }
+        fn create_dir(&self, path: &str, mode: u32) -> Result<(), String> {
+            self.step(format!("mkdir {path} {mode:o}"));
             Ok(())
         }
         fn card(&self) -> Result<String, String> {
