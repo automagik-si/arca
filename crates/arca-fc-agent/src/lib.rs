@@ -393,6 +393,30 @@ mod tests {
         }
     }
 
+    /// A guest that keeps every default of the trait.
+    struct Plain;
+
+    impl Guest for Plain {
+        fn ready(&self) -> bool {
+            true
+        }
+        fn identity(&self, _: &Identity) -> Result<(), String> {
+            Ok(())
+        }
+        fn start(&self, _: &Start) -> Result<(), String> {
+            Ok(())
+        }
+        fn wait(&self, _: Duration) -> Result<Option<i64>, String> {
+            Ok(None)
+        }
+        fn logs(&self) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+        fn log_bytes(&self) -> u64 {
+            0
+        }
+    }
+
     fn identity() -> Identity {
         Identity {
             hostname: "acme-0-0123abcd".to_string(),
@@ -470,11 +494,7 @@ mod tests {
             Role::Runner
         );
         assert_eq!(Role::from_cmdline("arca.role=workspaces"), Role::Runner);
-        assert_eq!(
-            Recorded::default().role(),
-            Role::Runner,
-            "a guest is a runner by default"
-        );
+        assert_eq!(Plain.role(), Role::Runner, "a guest is a runner by default");
     }
 
     #[test]
