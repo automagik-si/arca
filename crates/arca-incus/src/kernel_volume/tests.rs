@@ -118,6 +118,7 @@ enum Act {
 struct Rule {
     method: &'static str,
     prefix: String,
+    exact: bool,
     act: Act,
 }
 
@@ -171,10 +172,21 @@ impl Front {
         }
     }
 
+    /// Acts on the next request whose target starts with `prefix`.
     fn on(&self, method: &'static str, prefix: &str, act: Act) {
+        self.rule(method, prefix, false, act);
+    }
+
+    /// Acts on the next request whose target is `target`.
+    fn only(&self, method: &'static str, target: &str, act: Act) {
+        self.rule(method, target, true, act);
+    }
+
+    fn rule(&self, method: &'static str, prefix: &str, exact: bool, act: Act) {
         lock(&self.rules).push(Rule {
             method,
             prefix: prefix.to_string(),
+            exact,
             act,
         });
     }
@@ -305,7 +317,10 @@ fn serve(
             let mut table = lock(rules);
             table
                 .iter()
-                .position(|rule| rule.method == method && target.starts_with(&rule.prefix))
+                .position(|rule| {
+                    rule.method == method
+                        && (target == rule.prefix || !rule.exact && target.starts_with(&rule.prefix))
+                })
                 .map(|at| table.remove(at).act)
         };
         let (bytes, last) = match act {
@@ -396,6 +411,15 @@ impl Lab {
             .collect();
         assert_eq!(posts.len(), 1, "one POST: {posts:?}");
         serde_json::from_slice(&posts[0].body).expect("a JSON body")
+    }
+
+    /// How many requests of `method` reached the fake.
+    fn reached(&self, method: &str) -> usize {
+        self.fake
+            .requests()
+            .iter()
+            .filter(|request| request.method == method)
+            .count()
     }
 
     /// Sends one request straight to the fake, as a writer outside this module would, and returns its status.
@@ -534,4 +558,57 @@ fn a_create_sets_the_operator_warning_description() {
         !matches!(read_back, Ok(Settle { state: Create::Live { .. }, .. })),
         "a read-back without the warning is not live: {read_back:?}"
     );
+}
+
+#[test]
+fn a_create_posts_on_the_connection_that_read_the_daemon_pid() {
+    let lab = Lab::new("connection");
+    let (name, made) = post(&lab.volumes(ENTRY), &spec());
+    assert_eq!(made, Create::Made { name });
+    let seen = lab.front.seen();
+    let post = seen
+        .iter()
+        .find(|seen| seen.method == "POST")
+        .expect("the POST");
+    let on_its_connection: Vec<(&str, &str)> = seen
+        .iter()
+        .filter(|seen| seen.conn == post.conn)
+        .map(|seen| (seen.method.as_str(), seen.target.as_str()))
+        .collect();
+    assert_eq!(
+        on_its_connection,
+        [("GET", "/1.0"), ("POST", post.target.as_str())],
+        "the POST went on the connection that read the pid, and nothing else did"
+    );
+}
+
+#[test]
+fn a_connection_closed_before_the_post_sends_nothing() {
+    let lab = Lab::new("closed");
+    let volumes = lab.volumes(ENTRY);
+    lab.front.only("GET", "/1.0", Act::Last);
+    let name = VolumeName::fresh(SVC).expect("a name");
+    let begun = volumes.begin(&spec(), &name).expect("begin");
+    let recorded = begun.state().clone();
+    let state = begun.post(&recorded).expect("post");
+    assert_eq!(lab.reached("POST"), 0, "nothing reached Incus");
+    let kept = serde_json::to_value(&state).expect("a recordable state");
+    assert_eq!(kept, json!({"state": "not_sent", "name": name.as_str()}));
+}
+
+#[test]
+fn a_post_goes_only_with_its_own_plan_recorded() {
+    let lab = Lab::new("plan");
+    let volumes = lab.volumes(ENTRY);
+    let name = VolumeName::fresh(SVC).expect("a name");
+    let begun = volumes.begin(&spec(), &name).expect("begin");
+    let other = Create::Planned {
+        name: VolumeName::fresh(SVC).expect("another name"),
+        pid: PID,
+    };
+    let refused = begun.post(&other);
+    assert!(matches!(refused, Err(IncusError::Refused(_))), "{refused:?}");
+    assert_eq!(lab.reached("POST"), 0);
+    let (name, made) = post(&volumes, &spec());
+    assert_eq!(made, Create::Made { name });
 }
