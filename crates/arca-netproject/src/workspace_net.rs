@@ -90,9 +90,118 @@ pub struct Site {
     pub public: Vec<Ipv4Addr>,
 }
 
-/// The file the helper reads.
-pub fn parse(bytes: &[u8], _site: &Site) -> Result<WorkspaceNet, String> {
-    serde_json::from_slice(bytes).map_err(|error| error.to_string())
+/// The file the helper reads: at most [`MAX_BYTES`], a JSON object of named fields at every level, every field known
+/// and typed, and within [`check`]'s bounds. A refusal is "no policy": the helper applies nothing of the file, and
+/// every slot keeps the tables it has.
+pub fn parse(bytes: &[u8], site: &Site) -> Result<WorkspaceNet, String> {
+    if bytes.len() > MAX_BYTES {
+        return Err(format!(
+            "the workspace policy is {} bytes; the helper reads at most {MAX_BYTES}",
+            bytes.len()
+        ));
+    }
+    let refuse =
+        |why: String| format!("the workspace policy is not a version {VERSION} file: {why}");
+    let file =
+        serde_json::from_slice::<WorkspaceNet>(bytes).map_err(|error| refuse(error.to_string()))?;
+    // A derived reader also takes a struct as a positional array; the file names every field.
+    let value =
+        serde_json::from_slice::<Value>(bytes).map_err(|error| refuse(error.to_string()))?;
+    let named = value.is_object()
+        && value["workspaces"].as_array().is_some_and(|all| {
+            all.iter().all(|ws| {
+                ws.is_object()
+                    && ws["incoming"]
+                        .as_array()
+                        .is_some_and(|grants| grants.iter().all(Value::is_object))
+                    && ws
+                        .get("front")
+                        .is_some_and(|front| front.is_null() || front.is_object())
+            })
+        });
+    if !named {
+        return Err(refuse("an object or one of its fields is not named".into()));
+    }
+    check(&file, site)?;
+    Ok(file)
+}
+
+/// The bounds that need no slot record: a front of the receipt that is an address of the service subnet but not its
+/// first, its last or the gateway; for each workspace, ids, a tenant block of the service subnet written as root
+/// writes it, an address of that block that is not the subnet's first or last, the gateway or the front, links from
+/// the same block on ports 1 to 65535, and the receipt's front with 1 to [`MAX_FRONT_PORTS`] ports; and bounded
+/// counts. Every entry is held to them, with a slot or not. What one entry says of another (a workspace or an address
+/// named twice) is [`plan`]'s, slot by slot: a stopped, unclaimed or stale entry never fails the file.
+pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
+    let gateway = check_cidr(&site.cidr, &[]).map_err(String::from)?;
+    let edge = |ip: Ipv4Addr| matches!(u32::from(ip) & 0xff, 0 | 0xff);
+    if u32::from(site.front) >> 8 != u32::from(gateway) >> 8
+        || edge(site.front)
+        || site.front == gateway
+    {
+        return Err("the node's front is not an address of the service subnet".into());
+    }
+    if file.v != VERSION {
+        return Err(format!(
+            "the workspace policy is version {}, not {VERSION}",
+            file.v
+        ));
+    }
+    if file.workspaces.len() > MAX_WORKSPACES {
+        return Err(format!(
+            "the workspace policy names more than {MAX_WORKSPACES} workspaces"
+        ));
+    }
+    let grants = file
+        .workspaces
+        .iter()
+        .map(|ws| ws.incoming.len())
+        .sum::<usize>();
+    if grants > MAX_GRANTS {
+        return Err(format!(
+            "the workspace policy names {grants} links; a file holds at most {MAX_GRANTS}"
+        ));
+    }
+    for ws in &file.workspaces {
+        let refuse = |why: &str| Err(format!("workspace {:?}: {why}", ws.svc));
+        let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+        if ws.svc.len() != 32 || !ws.svc.bytes().all(hex) {
+            return refuse("not a workspace id");
+        }
+        if !tenant_id_ok(&ws.tenant) {
+            return refuse("its tenant is not a tenant id");
+        }
+        let Some(block) =
+            parse_block(&ws.block, &site.cidr).filter(|block| block.text() == ws.block)
+        else {
+            return refuse("its block is not a tenant block of the service subnet");
+        };
+        if !block.holds(ws.addr) || edge(ws.addr) || ws.addr == gateway || ws.addr == site.front {
+            return refuse("its address is not one its block gives a workspace");
+        }
+        let mut seen = BTreeSet::new();
+        for grant in &ws.incoming {
+            if !block.holds(grant.addr) || edge(grant.addr) || grant.addr == ws.addr {
+                return refuse("a link comes from outside its block or from itself");
+            }
+            if grant.port == 0 || !seen.insert((grant.addr, grant.port)) {
+                return refuse("a link names port 0 or is named twice");
+            }
+        }
+        if let Some(front) = &ws.front {
+            let ports = front.ports.iter().collect::<BTreeSet<_>>();
+            if front.addr != site.front {
+                return refuse("its front is not the node's");
+            }
+            if !(1..=MAX_FRONT_PORTS).contains(&ports.len())
+                || ports.len() != front.ports.len()
+                || ports.contains(&0)
+            {
+                return refuse("its front names no port, port 0, a port twice or too many ports");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
