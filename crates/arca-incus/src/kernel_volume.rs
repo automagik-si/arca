@@ -108,9 +108,14 @@ impl KernelVolumes {
     /// before any write. It is then marked as retiring with `removal` (the digest the caller keeps for this removal, so a
     /// removal that stopped half way finishes with the same digest and no other) and deleted through the journal writer's
     /// checked DELETE, then read once more: only a 404 is done, and any other answer is a write that landed unconfirmed.
+    /// A volume already gone at the first read is done too, with nothing sent, so a removal replayed after its DELETE
+    /// landed finishes as that last read does.
     pub fn delete(&self, volume: &KernelVolume, removal: &Digest) -> Result<(), IncusError> {
         self.boundary(volume.target())?;
-        let fresh = self.read_target(volume.target())?;
+        let fresh = match self.read_target(volume.target()) {
+            Err(IncusError::Status { code: 404, .. }) => return Ok(()),
+            other => other?,
+        };
         if !fresh.used_by.is_empty() {
             return Err(IncusError::Refused(
                 "the volume is in use by an Incus instance or profile".to_string(),

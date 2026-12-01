@@ -1905,7 +1905,9 @@ mark, a key under another system's namespace (with or without the kernel's mark)
 and a read sends no write. A delete reads the volume again and is refused, before any write, while that read names
 anything in `used_by`, so a volume an Incus instance or profile has as a disk stays. Otherwise it adds the retiring
 mark with the removal's digest (Rule 2), deletes through the journal writer's checked DELETE (Rule 6) and reads the
-volume once more, which must answer 404; any other answer is a write that landed unconfirmed. A removal that stopped after its retiring mark finishes with the same digest, and no
+volume once more, which must answer 404; any other answer is a write that landed unconfirmed. A volume that already
+answers 404 at the delete's first read is done by the same rule, and nothing is sent, so a removal replayed after its
+DELETE landed finishes. A removal that stopped after its retiring mark finishes with the same digest, and no
 other digest takes the volume over. Such a volume is mapped outside Incus, so Incus's `used_by` does not see that
 use; the caller keeps its own record of it. What Incus makes of such a create and what its `used_by` lists are under
 "Assumptions to confirm".
@@ -1916,7 +1918,8 @@ Source: `KernelVolumes`, `KernelVolume` and `BLOCK` in `crates/arca-incus/src/ke
 `a_filesystem_volume_with_the_entrys_mark_is_not_a_kernel_volume`,
 `a_volume_an_instance_mounts_names_it_in_used_by_and_is_not_deleted`,
 `a_pool_that_is_not_ceph_rbd_neither_takes_nor_gives_a_kernel_volume`,
-`a_project_that_does_not_keep_its_own_volumes_gets_no_call_on_its_volumes` and
+`a_project_that_does_not_keep_its_own_volumes_gets_no_call_on_its_volumes`,
+`a_removal_replayed_after_its_volume_is_gone_is_done_and_sends_nothing` and
 `the_ownership_document_names_the_kernel_volume_writer_and_every_test_of_it` in
 `crates/arca-incus/tests/kernel_volume.rs`.
 
