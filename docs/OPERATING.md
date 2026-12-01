@@ -4351,6 +4351,41 @@ passkey's next assertion carries a higher count. A synced passkey's approval (co
 A plan that waits under no digest is `NoSuchPlan`. A valid approval for such a plan is still checked, so a spent approval reads as
 `Replayed`. The approval string is never stored or echoed, and an approval spends its nonce once, before its delete runs.
 
+### The host setup card
+
+`host_setup` is the one action whose card only the owner's passkey on an approval page decides. It names a change list (the
+SHA-256 of its text, `manifest`) and the operator token that runs it (`executor`); approving it changes nothing on the
+host, and the approved call answers what was approved, once, to that operator token.
+
+- **Where it can be made.** `action_propose` makes a host setup card only on a kernel an approval page reaches: one that
+  serves its own page on a listener (a `http://localhost:<port>` origin on the loopback listener, or an https origin on the
+  tailnet or proxy listener), or one that takes approvals relayed from another Arca's page (`approval.trustOwnerKeysFrom`
+  or `approval.peerKeys`). Anywhere else it is refused with `NoApprovalPage`, and nothing is proposed. A linked-only
+  kernel is approved on the page of the Arca it is linked to, so that Arca must run a build that knows host setup:
+  an older page leaves the card out of its list, and only lapses can end it there.
+- **Who decides it.** Only a page passkey proof approves it. An SSH signature is refused with `Malformed` before any key
+  is asked, even from a key the owner trusts for every other action, and its nonce is not spent. No terminal answer, no
+  admin token, no signed-in session and no issued token approves or declines it: each is refused with `PasskeyOnly`, a
+  code a caller tells apart from `NoSuchPlan` (a card that is not waiting still answers `NoSuchPlan`). The card has no
+  decline at all: `plan_decline`, the page's Decline and a linked page's relay are refused the same way, and an MCP no
+  answers with that refusal (a multi-plan answer says `left`, with the `code`). Listings mark the card
+  `"passkeyOnly": true`, `owner_approval_pending` says why it is not asked there, and the page offers no Decline for it.
+- **Its identity.** Each card draws its own random `card` (32 hex digits), carried on its answer and its rows. The
+  statement the owner signs names `<id>.<card>` as its target, so a statement taken for one card approves no other, even
+  one proposed again later for the same change list at the same time: that is refused with `WrongTarget`, spending
+  nothing. Proposed again while it waits, the card answers itself, card and expiry unchanged.
+- **Memory alone.** The card waits in the kernel's memory, in the same list as every other card: the eight-card cap, the
+  id collision check, every listing and the count the updater waits on see it. No line of `action-proposals.jsonl` ever
+  names it: not when it is proposed, approved or lapses, not its result, not a compaction. A journal that holds one was not
+  written by this build and is quarantined. A host setup card therefore ends in one of three ways: the owner's passkey
+  approves it, it lapses after fifteen minutes, or the kernel restarts, which drops it with nothing run; the requester
+  sees it gone and proposes it again, as a new card. There is no journal record of a host setup card or its approval.
+
+A linked page lists every action row of a linked kernel. A row whose statement the page cannot build (an action its
+build does not know, or a host setup row without a card) is listed as `"unsupported": true` with no statement, and the
+page shows it with no Approve or Decline and says to upgrade this page's Arca, or to approve it on that host's own page
+if it serves one. A page from an earlier release cannot do this: it still leaves such a row out until it is upgraded.
+
 ### The approval page
 
 With `approvalOrigin` set, `serve` serves an approval page and mounts its routes outside the MCP bearer check:
