@@ -478,6 +478,21 @@ mod tests {
     }
 
     #[test]
+    fn a_read_kernel_command_line_whose_last_role_is_workspace_selects_workspace() {
+        for line in [
+            &b"reboot=k ro root=/dev/vda arca.role=workspace systemd.hostname=ws\n"[..],
+            b"arca.role=runner arca.role=workspace",
+        ] {
+            assert_eq!(
+                Role::from_kernel(Ok(line.to_vec())),
+                Ok(Role::Workspace),
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
     fn characterize_a_runner_refuses_a_32_address_and_a_request_it_does_not_know() {
         let guest = Recorded::default();
         let routed = Identity {
