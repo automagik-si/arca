@@ -559,9 +559,7 @@ mod tests {
     }
 
     fn golden() -> Vec<u8> {
-        include_bytes!("../tests/golden/workspace-net-v2.json")
-            .trim_ascii_end()
-            .to_vec()
+        include_bytes!("../tests/golden/workspace-net-v2.json").to_vec()
     }
 
     #[test]
