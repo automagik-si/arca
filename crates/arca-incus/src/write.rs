@@ -1011,6 +1011,20 @@ impl UnixIncusWriter {
         body: Option<&Value>,
         timeout: Duration,
     ) -> Result<Framed, IncusError> {
+        let request = self.request_bytes(method, url, if_match, body, false)?;
+        exchange(&self.socket, self.request_timeout(timeout), &request)
+    }
+
+    /// The bytes of one request, checked as [`Self::send_within`] sends them: `url` a plain origin-form target, the body
+    /// within its cap, the ETag plain. With `keep`, the request leaves the connection open for another.
+    pub(crate) fn request_bytes(
+        &self,
+        method: &str,
+        url: &str,
+        if_match: Option<&str>,
+        body: Option<&Value>,
+        keep: bool,
+    ) -> Result<Vec<u8>, IncusError> {
         check_path(url)
             .map_err(|_| refused("the request path is not a plain origin-form target"))?;
         let payload = match body {
@@ -1025,9 +1039,9 @@ impl UnixIncusWriter {
         {
             return Err(refused("the write body is over the size cap"));
         }
-        let mut head = format!(
-            "{method} {url} HTTP/1.1\r\nHost: incus\r\nAccept: application/json\r\nConnection: close\r\n"
-        );
+        let connection = if keep { "" } else { "Connection: close\r\n" };
+        let mut head =
+            format!("{method} {url} HTTP/1.1\r\nHost: incus\r\nAccept: application/json\r\n{connection}");
         if let Some(tag) = if_match {
             if !plain(tag) {
                 return Err(refused("an ETag that is not plain text"));
@@ -1045,7 +1059,7 @@ impl UnixIncusWriter {
         if let Some(bytes) = payload {
             request.extend_from_slice(&bytes);
         }
-        exchange(&self.socket, self.request_timeout(timeout), &request)
+        Ok(request)
     }
 }
 

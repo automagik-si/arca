@@ -286,6 +286,106 @@ pub(crate) fn exchange_capped(
     read_framed(&mut reader, cap)
 }
 
+/// One connection kept for two requests: a read whose answer frames its body and keeps the connection, then a last
+/// request, which ends it. A kernel volume's create uses it, so its POST reaches the daemon whose pid that read showed.
+#[cfg(feature = "write")]
+pub(crate) struct Kept {
+    reader: BufReader<Timed>,
+    /// The daemon's answer said it closes the connection.
+    closing: bool,
+}
+
+/// A connection's read side under the deadline of the request it answers.
+#[cfg(feature = "write")]
+struct Timed {
+    stream: UnixStream,
+    deadline: Option<Instant>,
+}
+
+#[cfg(feature = "write")]
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        Deadline {
+            stream: &self.stream,
+            deadline: self.deadline,
+        }
+        .read(buf)
+    }
+}
+
+/// Why the last request on a kept connection has no answer: none of it was written, or some of it may have been.
+#[cfg(feature = "write")]
+#[derive(Debug)]
+pub(crate) enum Unanswered {
+    NotSent(IncusError),
+    MaybeSent(IncusError),
+}
+
+#[cfg(feature = "write")]
+impl Kept {
+    pub(crate) fn open(socket: &Path) -> Result<Self, IncusError> {
+        let stream = UnixStream::connect(socket).map_err(io_error)?;
+        Ok(Self {
+            reader: BufReader::new(Timed {
+                stream,
+                deadline: None,
+            }),
+            closing: false,
+        })
+    }
+
+    /// Sends a request that keeps the connection and reads its answer, which must frame its body by its length or by
+    /// chunks, so the connection can carry another request.
+    pub(crate) fn ask(&mut self, request: &[u8], timeout: Duration) -> Result<Framed, IncusError> {
+        self.send(request, timeout)?;
+        let framed = read_framed_as(&mut self.reader, MAX_BODY, false)?;
+        self.closing = framed
+            .header("connection")
+            .is_some_and(|value| value.eq_ignore_ascii_case("close"));
+        Ok(framed)
+    }
+
+    /// Sends the last request and reads its answer, which ends the connection. Before a byte of it is written, a
+    /// connection the daemon closed or said it closes, or one holding bytes no request asked for, sends nothing.
+    pub(crate) fn last(mut self, request: &[u8], timeout: Duration) -> Result<Framed, Unanswered> {
+        guard_request(request).map_err(Unanswered::NotSent)?;
+        if timeout.is_zero() {
+            return Err(Unanswered::NotSent(IncusError::Timeout));
+        }
+        if self.closing || !self.reader.buffer().is_empty() || !self.open_and_quiet() {
+            return Err(Unanswered::NotSent(IncusError::Io(
+                "the connection ended or spoke before the request".to_string(),
+            )));
+        }
+        self.send(request, timeout).map_err(Unanswered::MaybeSent)?;
+        read_framed(&mut self.reader, MAX_BODY).map_err(Unanswered::MaybeSent)
+    }
+
+    fn send(&mut self, request: &[u8], timeout: Duration) -> Result<(), IncusError> {
+        guard_request(request)?;
+        if timeout.is_zero() {
+            return Err(IncusError::Timeout);
+        }
+        let timed = self.reader.get_mut();
+        timed.deadline = deadline_for(timeout);
+        timed
+            .stream
+            .set_write_timeout(Some(timeout))
+            .map_err(io_error)?;
+        (&timed.stream).write_all(request).map_err(io_error)
+    }
+
+    /// Whether the connection is still open with nothing waiting on it: a read that does not wait finds no byte and no end.
+    fn open_and_quiet(&self) -> bool {
+        let mut stream = &self.reader.get_ref().stream;
+        if stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let quiet = matches!(stream.read(&mut [0u8; 1]), Err(error) if error.kind() == io::ErrorKind::WouldBlock);
+        stream.set_nonblocking(false).is_ok() && quiet
+    }
+}
+
 /// Why [`exchange`] refuses a PATCH to a project.
 const PROJECT_PATCH: &str = "a project is never sent a PATCH";
 
@@ -583,6 +683,15 @@ fn read_tail<R: BufRead>(reader: &mut R, keep: usize) -> Result<(u16, Tail), Inc
 /// Reads one answer. The head shares one byte budget. The body is framed by a chunked coding, a `Content-Length`, or the
 /// connection's end, in that order, and never grows past `max_body`.
 fn read_framed<R: BufRead>(reader: &mut R, max_body: usize) -> Result<Framed, IncusError> {
+    read_framed_as(reader, max_body, true)
+}
+
+/// [`read_framed`], where a body that ends with the connection is taken only when `to_end` says so.
+fn read_framed_as<R: BufRead>(
+    reader: &mut R,
+    max_body: usize,
+    to_end: bool,
+) -> Result<Framed, IncusError> {
     let (status, reason, headers) = read_head(reader)?;
     let body = if status == 204 || status == 304 {
         Vec::new()
@@ -599,8 +708,10 @@ fn read_framed<R: BufRead>(reader: &mut R, max_body: usize) -> Result<Framed, In
         let mut body = vec![0u8; length as usize];
         reader.read_exact(&mut body).map_err(read_error)?;
         body
-    } else {
+    } else if to_end {
         read_to_cap(reader, max_body)?
+    } else {
+        return Err(decode_error("the answer does not frame its body"));
     };
     Ok(Framed {
         status,

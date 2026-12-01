@@ -10,7 +10,7 @@ use arca_kernel::ownership::{IncusKind, KERNEL_ENTRY_KEY, ObjectRef, OwnerClass}
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
-use crate::read::{IncusError, TIMEOUT, Target, checked_envelope};
+use crate::read::{IncusError, Kept, TIMEOUT, Target, Unanswered, checked_envelope};
 use crate::write::{UnixIncusWriter, own_config};
 
 /// The content type of every volume this writer makes and reads.
@@ -127,7 +127,11 @@ impl<'de> Deserialize<'de> for VolumeName {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Create {
+    /// [`KernelVolumes::begin`] read the daemon's pid on the connection its POST will use. Only that [`Begun`] posts: a
+    /// plan read back from a record never does.
     Planned { name: VolumeName, pid: u64 },
+    /// Nothing of the POST was written. The name is never posted, and a new incarnation may be planned.
+    NotSent { name: VolumeName },
     Made { name: VolumeName },
     EndedErr { name: VolumeName, code: u16 },
     Live { name: VolumeName },
@@ -185,8 +189,11 @@ impl KernelVolumes {
         if spec.size == 0 {
             return Err(refused("a volume has a size"));
         }
-        let server = self.get("/1.0")?;
-        let pid = server["environment"]["server_pid"]
+        let mut connection = Kept::open(&self.writer.socket)?;
+        let read = self.writer.request_bytes("GET", "/1.0", None, None, true)?;
+        let framed = connection.ask(&read, self.writer.request_timeout(TIMEOUT))?;
+        let server = checked_envelope(&framed.into_raw())?;
+        let pid = server["metadata"]["environment"]["server_pid"]
             .as_u64()
             .ok_or_else(|| refused("the Incus daemon names no pid"))?;
         let body = json!({
@@ -200,17 +207,20 @@ impl KernelVolumes {
                 INCARNATION_KEY: name.incarnation(),
             },
         });
+        let url = format!(
+            "/1.0/storage-pools/{}/volumes/custom?project={}",
+            spec.pool, spec.project
+        );
         Ok(Begun {
             state: Create::Planned {
                 name: name.clone(),
                 pid,
             },
+            request: self
+                .writer
+                .request_bytes("POST", &url, None, Some(&body), false)?,
+            connection,
             writer: self.writer.clone(),
-            url: format!(
-                "/1.0/storage-pools/{}/volumes/custom?project={}",
-                spec.pool, spec.project
-            ),
-            body,
         })
     }
 
@@ -299,33 +309,35 @@ impl KernelVolumes {
     }
 }
 
-/// A create that read the daemon's pid and has not sent its POST.
+/// A create that read the daemon's pid on its connection and has not sent its POST. It posts once, on that connection.
 pub struct Begun {
     state: Create,
+    connection: Kept,
+    request: Vec<u8>,
     writer: UnixIncusWriter,
-    url: String,
-    body: Value,
 }
 
 impl Begun {
-    /// The state to record before [`Begun::post`].
+    /// The state the caller records, durably, before [`Begun::post`].
     pub fn state(&self) -> &Create {
         &self.state
     }
 
-    /// Sends the one POST, once `recorded` holds this plan.
+    /// Sends the one POST on the connection that read the pid, once `recorded`, the state the caller read back from its
+    /// record, is this plan; any other is refused before any byte is written.
     pub fn post(self, recorded: &Create) -> Result<Create, IncusError> {
+        if *recorded != self.state {
+            return Err(refused("the record does not hold this create's plan"));
+        }
         let Create::Planned { name, .. } = self.state else {
             return Err(refused("not a plan"));
         };
-        let _ = recorded;
-        let framed = self.writer.send_checked(
-            "POST",
-            &self.url,
-            None,
-            Some(&self.body),
-            self.writer.request_timeout(POST_TIMEOUT),
-        )?;
+        let timeout = self.writer.request_timeout(POST_TIMEOUT);
+        let framed = match self.connection.last(&self.request, timeout) {
+            Ok(framed) => framed,
+            Err(Unanswered::NotSent(_)) => return Ok(Create::NotSent { name }),
+            Err(Unanswered::MaybeSent(error)) => return Err(error),
+        };
         match checked_envelope(&framed.into_raw()) {
             Ok(_) => Ok(Create::Made { name }),
             Err(IncusError::Status { code, .. }) => Ok(Create::EndedErr { name, code }),
