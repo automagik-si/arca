@@ -746,6 +746,12 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             Arc::new(cfg.clone()),
         ))
         .chain(crate::instance_move::handlers(moves))
+        .chain(std::iter::once((
+            "host_setup",
+            Arc::new(HostSetupApproved {
+                kernel: Arc::clone(&kernel),
+            }) as Arc<dyn arca_mcp::ToolHandler>,
+        )))
         // Its approval host's GitHub page connects this node over the link: begin and disconnect from a github_link
         // proposal the owner approved (so it runs from here too), the returns for the flow that approval made.
         .chain(github_signer.as_ref().map(|signer| {
@@ -1488,6 +1494,56 @@ pub fn accepts_relayed_approvals(cfg: &NodeConfig) -> bool {
     cfg.approval.as_ref().is_some_and(|approval| {
         !approval.trust_owner_keys_from.is_empty() || approval.peer_keys.is_some()
     })
+}
+
+/// `host_setup`: answers only from an approved action proposal, once, and changes nothing on the host. The owner's
+/// statement bound this host, the change list's digest and the operator token that runs it; the answer names them.
+pub struct HostSetupApproved {
+    pub kernel: Arc<Mutex<Kernel>>,
+}
+
+impl arca_mcp::ToolHandler for HostSetupApproved {
+    fn call(&self, args: Value, caller: &arca_mcp::Caller) -> Result<Value, arca_mcp::CallError> {
+        use arca_mcp::CallError;
+        let kind = crate::action_proposal::ActionKind::HostSetup;
+        if caller.scope < arca_api::Scope::Operator {
+            return Err(CallError::Forbidden {
+                verb: kind.as_str().to_string(),
+            });
+        }
+        let mut args = args;
+        let grant = args
+            .as_object_mut()
+            .and_then(|object| object.remove("approval"))
+            .and_then(|value| value.as_str().map(str::to_string))
+            .ok_or_else(|| CallError::Invalid("approval is required".to_string()))?;
+        let args = kind.prepare(&args, None).map_err(CallError::Invalid)?;
+        let mut kernel = self.kernel.lock().map_err(|_| {
+            CallError::Internal("the kernel could not complete the call".to_string())
+        })?;
+        let proposal = kernel.action_grant_id(&grant);
+        let (Some(proposal), true) = (
+            proposal,
+            kernel.consume_action_grant(kind.as_str(), &args, &grant),
+        ) else {
+            return Err(CallError::Refused {
+                code: "NotApproved".to_string(),
+                message: "a host setup answers only from an approved proposal: propose it with action_propose, and the owner approves it with the passkey on Arca's approval page".to_string(),
+            });
+        };
+        let (manifest, executor) = (&args["manifest"], &args["executor"]);
+        Ok(serde_json::json!({
+            "proposal": proposal,
+            "manifest": manifest,
+            "executor": executor,
+            "state": "approved",
+            "message": format!(
+                "approved: {} may run the change list {} on this host as root, once; nothing on the host has changed",
+                executor.as_str().unwrap_or_default(),
+                manifest.as_str().unwrap_or_default()
+            ),
+        }))
+    }
 }
 
 /// The verbs this kernel serves: the whole table, less `action_approve` when it accepts no relayed approval and less

@@ -126,7 +126,10 @@ fn only_the_page_passkey_statement_for_this_host_change_list_and_operator_runs_a
         rig.submit(rig.by_passkey(&rig.statement(host, digest, nonce)))
     };
     // Another host, another change list, another operator token: refused, and the proposal still waits.
-    assert_eq!(code(approve("node2", &digest_of(&rig.args), 1)), "WrongHost");
+    assert_eq!(
+        code(approve("node2", &digest_of(&rig.args), 1)),
+        "WrongHost"
+    );
     let other = json!({ "manifest": "f".repeat(64), "executor": "operator-1" });
     assert_eq!(code(approve(HOST, &digest_of(&other), 2)), "WrongParams");
     let other = json!({ "manifest": "e".repeat(64), "executor": "operator-2" });
@@ -148,7 +151,11 @@ fn only_the_page_passkey_statement_for_this_host_change_list_and_operator_runs_a
     // names what was approved.
     let answer = approve(HOST, &digest_of(&rig.args), 4).expect("approved");
     let result = &answer["result"];
-    conforms(&(verb("host_setup").expect("in the table").result)(), result).expect("the schema");
+    conforms(
+        &(verb("host_setup").expect("in the table").result)(),
+        result,
+    )
+    .expect("the schema");
     assert_eq!(result["proposal"], json!(rig.id));
     assert_eq!(result["manifest"], json!("e".repeat(64)));
     assert_eq!(result["executor"], "operator-1");
