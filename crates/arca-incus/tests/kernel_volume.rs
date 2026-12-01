@@ -40,6 +40,11 @@ impl Drop for Scratch {
 /// The fixture with a Ceph RBD pool, its project keeping its own volumes, and a stopped virtual machine whose disk is
 /// the custom volume `ws-mounted`.
 fn start(tag: &str) -> (Scratch, FakeIncus) {
+    start_with(tag, true)
+}
+
+/// [`start`], the project's `features.storage.volumes` set only when `own`.
+fn start_with(tag: &str, own: bool) -> (Scratch, FakeIncus) {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -48,8 +53,10 @@ fn start(tag: &str) -> (Scratch, FakeIncus) {
     fs::create_dir_all(&dir).expect("the scratch directory");
     let mut state = FakeState::load(Path::new(FIXTURE)).expect("the fixture");
     state.pools.push((POOL.to_string(), json!({})));
-    let project = state.projects.iter_mut().find(|p| p["name"] == PROJECT);
-    project.expect("the project")["config"]["features.storage.volumes"] = json!("true");
+    if own {
+        let project = state.projects.iter_mut().find(|p| p["name"] == PROJECT);
+        project.expect("the project")["config"]["features.storage.volumes"] = json!("true");
+    }
     state.instances.push(json!({
         "name": "vm1", "project": PROJECT, "type": "virtual-machine", "status": "Stopped", "config": {},
         "devices": {"data": {"type": "disk", "pool": POOL, "source": "ws-mounted"}}
@@ -59,7 +66,7 @@ fn start(tag: &str) -> (Scratch, FakeIncus) {
     (Scratch(dir), fake)
 }
 
-/// The writer of `entry`'s volumes over the socket at `socket`, its family the project and `droid`.
+/// The writer of `entry`'s volumes over the socket at `socket`, its family the project alone.
 fn volumes_at(socket: &Path, entry: &str) -> KernelVolumes {
     let family = ProjectFamily::new([PROJECT], ["droid"]).expect("the family");
     let writer = UnixIncusWriter::new(
@@ -290,4 +297,31 @@ fn a_handle_read_for_another_entry_or_outside_the_family_is_refused_by_delete_be
             assert_eq!(fake.requests().len(), before, "{state} {n}: no request");
         }
     }
+}
+
+/// How many requests named a custom volume.
+fn volume_requests(fake: &FakeIncus) -> usize {
+    let requests = fake.requests().into_iter();
+    requests
+        .filter(|request| request.path.contains("/volumes/"))
+        .count()
+}
+
+#[test]
+fn a_project_that_does_not_keep_its_own_volumes_gets_no_request_on_its_volumes() {
+    let (_dir, kept) = start("own");
+    let made = volumes(&kept)
+        .create(PROJECT, POOL, "ws-aa", GIB)
+        .expect("made");
+    // Incus refuses to turn the feature off while the project holds a volume, so the same volume is met in a project
+    // that never kept its own.
+    let (_dir, fake) = start_with("not-own", false);
+    let config = json!({MARK: ENTRY, INCARNATION: config_of(&kept, "ws-aa")[INCARNATION], "size": format!("{GIB}B")});
+    made_by_hand(&fake, "ws-aa", "block", config);
+    let volumes = volumes(&fake);
+    let before = (volume_requests(&fake), writes(&fake));
+    refused(volumes.create(PROJECT, POOL, "ws-bb", GIB));
+    refused(volumes.read(PROJECT, POOL, "ws-aa"));
+    refused(volumes.delete(&made, &removal()));
+    assert_eq!((volume_requests(&fake), writes(&fake)), before);
 }
