@@ -7,6 +7,11 @@
 //! - `start`: the script goes to `/usr/local/sbin/arca-job` (0755) and the configuration to `/run/arca-job-jit` (memory,
 //!   0600), and the script runs as root with the runner's folders in its environment.
 //! - `wait`, `logs`: the script's exit code, and `/var/log/arca-job/logs.tar.gz`, which it writes when the runner exits.
+//!
+//! In a workspace (`arca.role=workspace` on the kernel command line), `ready` asks each time whether
+//! `multi-user.target` is active, and `identity` first checks that `/etc/machine-id` is the one PID 1 installed from
+//! `systemd.machine_id=`, then writes the hostname, hosts and DNS into [`RUN_ETC`] (the read-only root links its `/etc`
+//! files there) and never into `/etc`; a `/32` address gets an on-link default route.
 
 use std::fs;
 use std::io::Write as _;

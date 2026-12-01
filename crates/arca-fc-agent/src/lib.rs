@@ -1,4 +1,4 @@
-//! The agent inside a Firecracker job machine, and the protocol the host speaks to it.
+//! The agent inside a Firecracker job machine or workspace ([`Role`]), and the protocol the host speaks to it.
 //!
 //! The agent listens on vsock port [`PORT`]. The host reaches it through Firecracker's vsock socket (it writes
 //! `CONNECT 52\n` and reads `OK <port>\n`), then sends one [`Request`] per connection as one JSON line and reads one
@@ -160,7 +160,7 @@ pub trait Guest: Send + Sync {
     fn role(&self) -> Role {
         Role::Runner
     }
-    /// Whether the machine has come far enough to start a runner (Docker is active).
+    /// Whether the machine has come far enough to take its work (a runner: Docker is active; a workspace: multi-user).
     fn ready(&self) -> bool;
     fn identity(&self, identity: &Identity) -> Result<(), String>;
     fn start(&self, start: &Start) -> Result<(), String>;
