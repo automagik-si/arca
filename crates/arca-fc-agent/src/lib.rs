@@ -1,4 +1,4 @@
-//! The agent inside a Firecracker job machine, and the protocol the host speaks to it.
+//! The agent inside a Firecracker job machine or workspace ([`Role`]), and the protocol the host speaks to it.
 //!
 //! The agent listens on vsock port [`PORT`]. The host reaches it through Firecracker's vsock socket (it writes
 //! `CONNECT 52\n` and reads `OK <port>\n`), then sends one [`Request`] per connection as one JSON line and reads one
@@ -80,6 +80,16 @@ impl std::fmt::Debug for Start {
     }
 }
 
+impl Request {
+    /// The one role that takes this request; `None` when both do. Every new request names its role here.
+    pub fn role(&self) -> Option<Role> {
+        match self {
+            Self::Hello | Self::Identity(_) => None,
+            Self::Start(_) | Self::Wait { .. } | Self::Logs | Self::Status => Some(Role::Runner),
+        }
+    }
+}
+
 /// One answer. Fields a request does not use are absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,7 +156,7 @@ pub trait Guest: Send + Sync {
     fn role(&self) -> Role {
         Role::Runner
     }
-    /// Whether the machine has come far enough to start a runner (Docker is active).
+    /// Whether the machine has come far enough to take its work (a runner: Docker is active; a workspace: multi-user).
     fn ready(&self) -> bool;
     fn identity(&self, identity: &Identity) -> Result<(), String>;
     fn start(&self, start: &Start) -> Result<(), String>;
@@ -166,6 +176,13 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
     let mut body = None;
     let answer = match request {
         Err(error) => Response::failed(format!("not a request: {error}")),
+        Ok(request) if request.role().is_some_and(|role| role != guest.role()) => Response::failed(
+            match guest.role() {
+                Role::Runner => "a job machine takes no workspace request",
+                Role::Workspace => "a workspace machine runs no job runner",
+            }
+            .to_string(),
+        ),
         Ok(Request::Hello) => Response {
             ready: Some(guest.ready()),
             version: Some(VERSION.to_string()),
