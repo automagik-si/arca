@@ -195,7 +195,7 @@ impl Guest for SystemGuest {
         let machine = self.machine.as_ref();
         if self.role == Role::Workspace {
             let installed = machine.read("/etc/machine-id").unwrap_or_default();
-            if installed.trim() != identity.machine_id {
+            if !installed.trim().eq_ignore_ascii_case(&identity.machine_id) {
                 return Err(format!(
                     "the machine-id PID 1 installed ({:?}) is not the identity's: the machine booted without its systemd.machine_id=",
                     installed.trim()
