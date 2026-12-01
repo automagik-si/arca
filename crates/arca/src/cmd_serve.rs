@@ -1504,11 +1504,7 @@ pub struct HostSetupApproved {
 }
 
 impl arca_mcp::ToolHandler for HostSetupApproved {
-    fn call(
-        &self,
-        args: Value,
-        caller: &arca_mcp::Caller,
-    ) -> Result<Value, arca_mcp::CallError> {
+    fn call(&self, args: Value, caller: &arca_mcp::Caller) -> Result<Value, arca_mcp::CallError> {
         use arca_mcp::CallError;
         let verb = ActionKind::HostSetup.as_str();
         if caller.scope < arca_api::Scope::Operator {

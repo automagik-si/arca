@@ -72,7 +72,14 @@ fn only_the_statement_for_this_host_change_list_and_operator_runs_a_host_setup()
     assert_eq!(code(approve(HOST, &digest_of(&other), 2)), "WrongParams");
     let other = json!({ "manifest": manifest, "executor": "operator-2" });
     assert_eq!(code(approve(HOST, &digest_of(&other), 3)), "WrongParams");
-    assert!(kernel.lock().expect("kernel").action_proposals().iter().any(|p| p.id == id));
+    assert!(
+        kernel
+            .lock()
+            .expect("kernel")
+            .action_proposals()
+            .iter()
+            .any(|p| p.id == id)
+    );
 
     // A direct call, with no grant or a made-up one, is not approved.
     let operator = caller(Scope::Operator);
@@ -84,7 +91,11 @@ fn only_the_statement_for_this_host_change_list_and_operator_runs_a_host_setup()
 
     // The statement for this host and these arguments runs it, once, and the answer names what was approved.
     let answer = approve(HOST, &digest_of(&args), 4).expect("approved")["result"].clone();
-    conforms(&(verb("host_setup").expect("in the table").result)(), &answer).expect("the schema");
+    conforms(
+        &(verb("host_setup").expect("in the table").result)(),
+        &answer,
+    )
+    .expect("the schema");
     assert_eq!(answer["proposal"], json!(id));
     assert_eq!(answer["manifest"], json!(manifest));
     assert_eq!(answer["executor"], "operator-1");

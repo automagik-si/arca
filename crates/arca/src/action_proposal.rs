@@ -3875,11 +3875,23 @@ mod tests {
         assert_eq!(prepared, args);
         for (bad, field) in [
             (json!({ "executor": "operator-1" }), "manifest"),
-            (json!({ "manifest": "C".repeat(64), "executor": "operator-1" }), "manifest"),
-            (json!({ "manifest": "c".repeat(63), "executor": "operator-1" }), "manifest"),
+            (
+                json!({ "manifest": "C".repeat(64), "executor": "operator-1" }),
+                "manifest",
+            ),
+            (
+                json!({ "manifest": "c".repeat(63), "executor": "operator-1" }),
+                "manifest",
+            ),
             (json!({ "manifest": manifest }), "executor"),
-            (json!({ "manifest": manifest, "executor": "Operator" }), "executor"),
-            (json!({ "manifest": manifest, "executor": "op", "host": "node2" }), "host"),
+            (
+                json!({ "manifest": manifest, "executor": "Operator" }),
+                "executor",
+            ),
+            (
+                json!({ "manifest": manifest, "executor": "op", "host": "node2" }),
+                "host",
+            ),
         ] {
             let why = kind.prepare(&bad, None).expect_err("refused");
             assert!(why.contains(field), "{bad}: {why}");
@@ -3903,7 +3915,10 @@ mod tests {
         assert_eq!(rows[2], ("Run by".to_string(), "operator-1".to_string()));
         assert!(rows[3].1.contains("as root"), "{rows:?}");
         assert!(kind.summary(&args).contains("operator-1"));
-        assert!(kind.erases(&args), "a host setup keeps the owner's passkey card");
+        assert!(
+            kind.erases(&args),
+            "a host setup keeps the owner's passkey card"
+        );
 
         let dir = Temp::new("host-setup");
         let mut store = ActionProposalStore::open(&dir.0, 1_000, None);
