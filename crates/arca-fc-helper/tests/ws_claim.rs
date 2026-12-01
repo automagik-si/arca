@@ -130,6 +130,8 @@ struct World {
     after_remove: Option<Hook>,
     /// The helper dies inside the removal: before the kernel removes (false) or after (true).
     die_in_remove: Option<bool>,
+    /// The next sync of the claims' folder, after a claim was renamed into it, fails.
+    sync_fails: bool,
 }
 
 /// An image's id: its own unless set; every workspace image of `svc_id()`'s, any tenant, is `ID`, every other image has
@@ -388,6 +390,13 @@ impl Volumes for FakeRbd {
 
     fn busy_report(&self, _id: u32) -> String {
         "held open by pids [4242] (may be incomplete)".to_string()
+    }
+
+    fn sync_claims(&self, claims: BorrowedFd<'_>) -> Result<(), String> {
+        if std::mem::take(&mut self.world().sync_fails) {
+            return Err("Input/output error (os error 5)".to_string());
+        }
+        rustix::fs::fsync(claims).map_err(|error| error.to_string())
     }
 }
 
@@ -2232,4 +2241,27 @@ fn every_claim_state_is_settled_after_a_reboot_and_a_cut_short_removal_keeps_its
             );
         }
     }
+}
+
+#[test]
+fn a_bound_claim_renamed_into_place_but_not_synced_is_answered_bound_and_unmaps() {
+    let lab = Lab::new();
+    // The folder sync after the bound claim's rename fails, the mapping held.
+    lab.rbd.world().during_pin = Some(Box::new(|rbd: &FakeRbd| rbd.world().sync_fails = true));
+    let refused = lab.map(svc_id()).expect_err("not synced");
+    assert!(
+        refused.contains("is bound to /dev/rbd0") && !refused.contains("stays pending"),
+        "{refused}"
+    );
+    let claim = lab.claim(svc_id()).expect("claim");
+    assert_eq!(
+        (&claim["device"], &claim["diskseq"], &claim["fence"]),
+        (&json!(0), &json!(1), &Value::Null)
+    );
+    // Under the lock: the state says claimed, the sweep keeps it, the unmap removes it.
+    assert_eq!(lab.state(svc_id())["state"], "claimed");
+    assert_eq!(lab.sweep(), json!({ "swept": [], "fenced": [] }));
+    assert_eq!(lab.unmap(svc_id()), Ok(json!({ "unmapped": "/dev/rbd0" })));
+    assert_eq!(lab.rbd.removed(), [(0, 1)]);
+    assert_eq!(lab.claim(svc_id()), None);
 }
