@@ -114,13 +114,31 @@ impl KernelVolumes {
         self.read_volume(&volume(project, pool, name))
     }
 
-    /// Deletes a volume this entry owns, as the removal `removal`.
-    pub fn delete(&self, _volume: &KernelVolume, _removal: &Digest) -> Result<(), IncusError> {
-        Err(not_built())
+    /// Deletes a volume this entry owns, as the removal `removal`. A handle read for another entry is refused before any
+    /// request. The volume is read again, the family checked first; one that Incus names anything in the `used_by` of is
+    /// refused before any write. It is then marked as retiring with `removal` under the ETag of that read, deleted through
+    /// the journal writer, which reads it again immediately before its DELETE and requires that mark, and read once more:
+    /// only a 404 is done.
+    pub fn delete(&self, volume: &KernelVolume, removal: &Digest) -> Result<(), IncusError> {
+        if volume.entry() != self.writer.entry() {
+            return Err(refused("the volume was read for another entry"));
+        }
+        let target = volume.target();
+        let fresh = self.read_volume(target)?;
+        if !fresh.used_by.is_empty() {
+            return Err(refused(
+                "the volume is in use by an Incus instance or profile",
+            ));
+        }
+        let retiring = self.writer.tombstone(&fresh.owned, removal)?;
+        self.writer.delete(&retiring)?;
+        match self.writer.get_etag(target) {
+            Err(IncusError::Status { code: 404, .. }) => Ok(()),
+            Ok(_) => Err(landed(target, "the volume still reads back".to_string())),
+            Err(error) => Err(landed(target, format!("the read-back failed: {error}"))),
+        }
     }
-}
 
-impl KernelVolumes {
     /// Reads a volume: its owner first (the family checked before any request), then its document under the same ETag,
     /// which must be a block volume with an incarnation.
     fn read_volume(&self, target: &Target) -> Result<KernelVolume, IncusError> {
@@ -190,8 +208,4 @@ fn landed(target: &Target, reason: String) -> IncusError {
         owner: None,
         reason,
     }))
-}
-
-fn not_built() -> IncusError {
-    IncusError::Io("the kernel volume writer is not built yet".to_string())
 }
