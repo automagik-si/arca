@@ -2,5 +2,6 @@
 //! `rbd` ([`lab`]). No test runs a real host-changing tool.
 
 mod lab;
+mod map;
 mod names;
 mod state;
