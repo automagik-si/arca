@@ -853,3 +853,117 @@ fn no_journal_line_ever_names_a_host_setup_card_and_the_waiting_count_includes_i
     rig.restart();
     assert!(!rig.journal().contains("host_setup"), "{}", rig.journal());
 }
+
+/// What `action_propose` answers for `action` with `args` on a fresh kernel served with the node config `node` (`None`:
+/// no node config at all), and how many cards wait after it.
+fn proposed_on(
+    tag: &str,
+    node: Option<arca::config::NodeConfig>,
+    action: &str,
+    args: Value,
+) -> (Result<Value, CallError>, usize) {
+    let scratch = Scratch::new(tag);
+    let fake = common::start_fake(&scratch);
+    let verifier = verifier_with_passkeys(&scratch, &[], "", tag);
+    let kernel = Arc::new(Mutex::new(
+        common::kernel(&scratch, &fake, verifier, NOW).expect("kernel"),
+    ));
+    let handlers: HashMap<&'static str, Arc<dyn ToolHandler>> =
+        arca::handlers::plan_handlers_served(
+            Arc::clone(&kernel),
+            Arc::new(|| NOW),
+            None,
+            None,
+            None,
+            None,
+            arca::handlers::ActionSlot::default(),
+            node.map(Arc::new),
+        )
+        .into_iter()
+        .collect();
+    let answer = handlers["action_propose"].call(
+        json!({ "action": action, "args": args }),
+        &caller(Scope::Viewer),
+    );
+    let waiting = kernel.lock().expect("kernel").action_proposals().len();
+    (answer, waiting)
+}
+
+/// A host setup card is made only where the owner can approve it: on a kernel whose own approval page a listener serves,
+/// or that takes approvals relayed from another Arca's page. Anywhere else it is refused, in words that say so, and no
+/// card waits; every other action is proposed there as before.
+#[test]
+fn a_host_setup_card_is_made_only_where_an_approval_page_can_reach_it() {
+    let no_page = node(json!({ "approvalOrigin": null }));
+    let https_alone = node(json!({ "approvalOrigin": "https://arca.example.com" }));
+    let refused = |tag: &str, node: Option<arca::config::NodeConfig>| {
+        let (answer, waiting) = proposed_on(tag, node, "host_setup", setup_args());
+        let words = match &answer {
+            Err(CallError::Refused { message, .. }) => message.contains("approval page"),
+            _ => false,
+        };
+        (code(&answer), words, waiting)
+    };
+    let refusal = ("NoApprovalPage".to_string(), true, 0);
+    assert_eq!(refused("hs-gate-none", Some(no_page.clone())), refusal);
+    assert_eq!(refused("hs-gate-https", Some(https_alone)), refusal);
+    assert_eq!(refused("hs-gate-nonode", None), refusal);
+    // Another action is proposed on that kernel as before.
+    let (service, waiting) = proposed_on(
+        "hs-gate-service",
+        Some(no_page),
+        "service_remove",
+        json!({ "name": "demo" }),
+    );
+    assert_eq!((service.is_ok(), waiting), (true, 1), "{service:?}");
+}
+
+#[test]
+fn a_host_setup_card_is_made_where_a_listener_serves_the_page_or_approvals_are_relayed() {
+    let listen = |extra: Value| {
+        let mut listen = json!({ "unix": "/nonexistent/arca.sock" });
+        for (key, value) in extra.as_object().expect("an object") {
+            listen[key.as_str()] = value.clone();
+        }
+        listen
+    };
+    let made = |tag: &str, node: arca::config::NodeConfig| {
+        let (answer, waiting) = proposed_on(tag, Some(node), "host_setup", setup_args());
+        (answer.map(|a| a["action"].clone()).ok(), waiting)
+    };
+    let card = (Some(json!("host_setup")), 1);
+    assert_eq!(made("hs-gate-local", node(json!({}))), card);
+    assert_eq!(
+        made(
+            "hs-gate-tailnet",
+            node(json!({
+                "approvalOrigin": "https://arca.example.com",
+                "listen": listen(json!({ "tailnet": "198.51.100.7:8443" }))
+            }))
+        ),
+        card
+    );
+    assert_eq!(
+        made(
+            "hs-gate-proxy",
+            node(json!({
+                "approvalOrigin": "https://arca.example.com",
+                "listen": listen(json!({ "proxy": { "addr": "198.51.100.7:8080", "peer": "198.51.100.8" } }))
+            }))
+        ),
+        card
+    );
+    assert_eq!(
+        made(
+            "hs-gate-relayed",
+            node(json!({
+                "approvalOrigin": null,
+                "approval": {
+                    "trustOwnerKeysFrom": ["/nonexistent/owner-passkeys"],
+                    "origins": ["https://page.example.com"]
+                }
+            }))
+        ),
+        card
+    );
+}
