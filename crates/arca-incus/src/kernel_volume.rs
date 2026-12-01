@@ -2,7 +2,8 @@
 //! entry mark (`user.arcakernel.entry`), so the ownership classifier names it `Kernel { entry }`.
 //!
 //! The writer sits on the journal writer ([`UnixIncusWriter`]) and adds nothing to what that writer may reach: the project
-//! family, the classifier and the free-name check gate every create, a read returns a volume only when it classes as the
+//! family, the classifier and the free-name check gate every create, the volume's pool must report the Ceph RBD driver
+//! before a create, a read or a delete, a read returns a volume only when it classes as the
 //! writer's entry's own and is of content type `block`, and a delete is refused while Incus names anything in the volume's
 //! `used_by`, and is otherwise that writer's retiring mark followed by its checked DELETE. What it sends: a POST
 //! of the volume (its size and the mark, nothing else), a PATCH that adds the retiring mark and a DELETE. Every read is a
@@ -13,11 +14,14 @@ use arca_kernel::desired::EntryId;
 use arca_kernel::ownership::{IncusKind, KERNEL_ENTRY_KEY, ObjectRef};
 use serde_json::{Value, json};
 
-use crate::read::{IncusError, Target, Unconfirmed};
+use crate::read::{IncusError, IncusRead, Target, Unconfirmed, UnixIncus};
+use crate::snapshot::plain_name;
 use crate::write::{Owned, UnixIncusWriter};
 
 /// The content type of every volume this writer makes and reads.
 pub const BLOCK: &str = "block";
+/// The driver of the only pool a kernel volume lives in: Ceph RBD, so the volume is an RBD image a host can map.
+pub const CEPH: &str = "ceph";
 
 /// A block volume read as the writer's entry's own, with what Incus said uses it at that read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +77,7 @@ impl KernelVolumes {
             return Err(IncusError::Refused("a volume has a size".to_string()));
         }
         let target = volume(project, pool, name);
+        self.boundary(&target)?;
         let body = json!({
             "content_type": BLOCK,
             "config": { "size": size.to_string(), KERNEL_ENTRY_KEY: self.writer.entry().0 },
@@ -91,7 +96,9 @@ impl KernelVolumes {
 
     /// Reads the volume `name` of `pool` in `project`. One that is not this entry's own, or not a block volume, is refused.
     pub fn read(&self, project: &str, pool: &str, name: &str) -> Result<KernelVolume, IncusError> {
-        self.read_target(&volume(project, pool, name))
+        let target = volume(project, pool, name);
+        self.boundary(&target)?;
+        self.read_target(&target)
     }
 
     /// Deletes a volume this entry owns. It is read again first, and one that Incus names as used by anything is refused
@@ -99,6 +106,7 @@ impl KernelVolumes {
     /// removal that stopped half way finishes with the same digest and no other) and deleted through the journal writer's
     /// checked DELETE, then read once more: only a 404 is done, and any other answer is a write that landed unconfirmed.
     pub fn delete(&self, volume: &KernelVolume, removal: &Digest) -> Result<(), IncusError> {
+        self.boundary(volume.target())?;
         let fresh = self.read_target(volume.target())?;
         if !fresh.used_by.is_empty() {
             return Err(IncusError::Refused(
@@ -120,6 +128,24 @@ impl KernelVolumes {
             Ok(_) => Err(landed("the volume still reads back".to_string())),
             Err(error) => Err(landed(format!("the read-back failed: {error}"))),
         }
+    }
+
+    /// Refuses, before any call on the volume, a target whose pool does not report the Ceph RBD driver. The pool is read
+    /// with a GET.
+    fn boundary(&self, target: &Target) -> Result<(), IncusError> {
+        let pool = target
+            .parent
+            .as_deref()
+            .filter(|pool| plain_name(pool))
+            .ok_or_else(|| IncusError::Refused("the pool name is not plain".to_string()))?;
+        let found = UnixIncus::new(self.writer.socket.clone())
+            .get(&format!("/1.0/storage-pools/{pool}"))?;
+        if found.get("driver").and_then(Value::as_str) != Some(CEPH) {
+            return Err(IncusError::Refused(
+                "the pool is not a Ceph RBD pool".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn read_target(&self, target: &Target) -> Result<KernelVolume, IncusError> {

@@ -1893,6 +1893,9 @@ content type `block` whose own config carries `user.arcakernel.entry` set to tha
 `Kernel { entry }` (Rules 2 and 4), never under `user.arca.`, which would class it as the other system's (Rule 3).
 `KernelVolumes` is the writer of such volumes, and it sits on the journal writer, so nothing it sends escapes that
 writer's checks: the project family (Rule 8), the classifier at every write (Rules 5 and 6) and a free name at a create.
+A create, a read and a delete are each refused before any call on the volume unless its pool's own document, read
+with a GET, names the Ceph RBD driver (`ceph`), so the volume is an RBD image; a pool of any other driver takes no
+kernel volume and gives none. Mapping the image with its exclusive lock is the host's, not this writer's.
 A create is one POST of the name, content type `block`, its size in bytes above zero and the entry's mark, and nothing
 else; the volume is read back and must class as the entry's own. A read returns the volume, its size and Incus's
 `used_by` only when it classes as the writer's entry's own and is a block volume: one with no mark, another entry's
@@ -1909,7 +1912,8 @@ Source: `KernelVolumes`, `KernelVolume` and `BLOCK` in `crates/arca-incus/src/ke
 `a_volume_unmarked_another_entrys_or_another_systems_is_neither_read_nor_deleted`,
 `a_deleted_kernel_volume_reads_back_absent_and_a_retry_after_a_crash_finishes`,
 `a_filesystem_volume_with_the_entrys_mark_is_not_a_kernel_volume`,
-`a_volume_an_instance_mounts_names_it_in_used_by_and_is_not_deleted` and
+`a_volume_an_instance_mounts_names_it_in_used_by_and_is_not_deleted`,
+`a_pool_that_is_not_ceph_rbd_neither_takes_nor_gives_a_kernel_volume` and
 `the_ownership_document_names_the_kernel_volume_writer_and_every_test_of_it` in
 `crates/arca-incus/tests/kernel_volume.rs`.
 
