@@ -3,7 +3,8 @@
 //!
 //! The writer sits on the journal writer ([`UnixIncusWriter`]) and adds nothing to what that writer may reach: the project
 //! family, the classifier and the free-name check gate every create, a read returns a volume only when it classes as the
-//! writer's entry's own, and a delete is that writer's retiring mark followed by its checked DELETE. What it sends: a POST
+//! writer's entry's own and is of content type `block`, and a delete is refused while Incus names anything in the volume's
+//! `used_by`, and is otherwise that writer's retiring mark followed by its checked DELETE. What it sends: a POST
 //! of the volume (its size and the mark, nothing else), a PATCH that adds the retiring mark and a DELETE. Every read is a
 //! GET. The volume's `used_by` is read with it.
 
@@ -88,16 +89,22 @@ impl KernelVolumes {
         })
     }
 
-    /// Reads the volume `name` of `pool` in `project`. One that is not this entry's own is refused.
+    /// Reads the volume `name` of `pool` in `project`. One that is not this entry's own, or not a block volume, is refused.
     pub fn read(&self, project: &str, pool: &str, name: &str) -> Result<KernelVolume, IncusError> {
         self.read_target(&volume(project, pool, name))
     }
 
-    /// Deletes a volume this entry owns. It is read again first. It is then marked as retiring with `removal` (the
+    /// Deletes a volume this entry owns. It is read again first, and one that Incus names as used by anything is refused
+    /// before any write. It is then marked as retiring with `removal` (the
     /// digest the caller keeps for this removal, so a removal that stopped half way finishes with the same digest and no
     /// other) and deleted through the journal writer's checked DELETE, then read until Incus answers 404.
     pub fn delete(&self, volume: &KernelVolume, removal: &Digest) -> Result<(), IncusError> {
         let fresh = self.read_target(volume.target())?;
+        if !fresh.used_by.is_empty() {
+            return Err(IncusError::Refused(
+                "the volume is in use by an Incus instance or profile".to_string(),
+            ));
+        }
         let retiring = self.writer.tombstone(&fresh.owned, removal)?;
         self.writer.delete(&retiring)?;
         let landed = |reason: String| {
@@ -121,6 +128,11 @@ impl KernelVolumes {
         if etag != owned.etag() {
             return Err(IncusError::Refused(
                 "the volume changed while it was read".to_string(),
+            ));
+        }
+        if metadata.get("content_type").and_then(Value::as_str) != Some(BLOCK) {
+            return Err(IncusError::Refused(
+                "the volume is not a block volume".to_string(),
             ));
         }
         let used_by = match metadata.get("used_by") {
