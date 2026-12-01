@@ -372,6 +372,33 @@ mod tests {
         }
     }
 
+    /// The recorded guest, in a workspace.
+    struct InWorkspace(Recorded);
+
+    impl Guest for InWorkspace {
+        fn role(&self) -> Role {
+            Role::Workspace
+        }
+        fn ready(&self) -> bool {
+            self.0.ready()
+        }
+        fn identity(&self, identity: &Identity) -> Result<(), String> {
+            self.0.identity(identity)
+        }
+        fn start(&self, start: &Start) -> Result<(), String> {
+            self.0.start(start)
+        }
+        fn wait(&self, wait: Duration) -> Result<Option<i64>, String> {
+            self.0.wait(wait)
+        }
+        fn logs(&self) -> Result<Option<Vec<u8>>, String> {
+            self.0.logs()
+        }
+        fn log_bytes(&self) -> u64 {
+            self.0.log_bytes()
+        }
+    }
+
     fn identity() -> Identity {
         Identity {
             hostname: "acme-0-0123abcd".to_string(),
@@ -384,7 +411,7 @@ mod tests {
         }
     }
 
-    fn round(guest: &Recorded, request: &Request) -> (Response, Option<Vec<u8>>) {
+    fn round(guest: &dyn Guest, request: &Request) -> (Response, Option<Vec<u8>>) {
         let (host, agent) = UnixStream::pair().expect("pair");
         std::thread::scope(|scope| {
             scope.spawn(|| serve(agent, guest).expect("serve"));
@@ -523,6 +550,31 @@ mod tests {
                 .error
                 .is_some_and(|error| error.starts_with("not a request:"))
         );
+    }
+
+    #[test]
+    fn a_workspace_refuses_the_runners_requests_before_its_guest_sees_them() {
+        let workspace = InWorkspace(Recorded::default());
+        let start = Start {
+            script: "#!/bin/sh".to_string(),
+            jit: "{}".to_string(),
+            runner_dir: "/r".to_string(),
+            work_folder: "/w".to_string(),
+        };
+        for request in [
+            Request::Start(start),
+            Request::Wait { ms: 1 },
+            Request::Logs,
+            Request::Status,
+        ] {
+            let (answer, body) = round(&workspace, &request);
+            assert_eq!(
+                (answer.ok, answer.error.as_deref()),
+                (false, Some("a workspace machine runs no job runner")),
+                "{request:?}"
+            );
+            assert_eq!((answer.exit, answer.log_bytes, body), (None, None, None));
+        }
     }
 
     #[test]
