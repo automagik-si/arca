@@ -13,7 +13,8 @@ use arca_kernel::desired::EntryId;
 use arca_kernel::ownership::{IncusKind, KERNEL_ENTRY_KEY, ObjectRef};
 use serde_json::{Value, json};
 
-use crate::read::{IncusError, Target, Unconfirmed};
+use crate::read::{IncusError, TIMEOUT, Target, Unconfirmed, checked_envelope};
+use crate::snapshot::plain_name;
 use crate::write::{Owned, UnixIncusWriter};
 
 /// The content type of every volume this writer makes and reads.
@@ -21,6 +22,8 @@ pub const BLOCK: &str = "block";
 /// The key that names one volume's incarnation: 16 random bytes as hex, set at its create and never changed, so a volume
 /// made again at the same address, even with the same size and mark, is another volume. Incus gives a volume no uuid.
 pub const INCARNATION_KEY: &str = "user.arcakernel.incarnation";
+/// The driver of the only pool a kernel volume lives in: Ceph RBD, so the volume is an RBD image a host can map.
+const CEPH: &str = "ceph";
 /// The project feature that gives a project its own custom volumes. Without it, Incus answers a project's volume calls
 /// from the default project's store.
 const OWN_VOLUMES: &str = "features.storage.volumes";
@@ -140,7 +143,9 @@ impl KernelVolumes {
     }
 
     /// Refuses a volume whose project is outside the writer's family, before any request, or does not set
-    /// `features.storage.volumes` to `"true"` in its own config, read with a GET. Nothing of the volume is asked first.
+    /// `features.storage.volumes` to `"true"` in its own config, and one whose pool's document does not name the Ceph RBD
+    /// driver. The project and the pool are each read with a GET, within the writer's budget. Nothing of the volume is
+    /// asked first.
     fn boundary(&self, target: &Target) -> Result<(), IncusError> {
         let project = ObjectRef {
             kind: IncusKind::Project,
@@ -158,6 +163,13 @@ impl KernelVolumes {
             .cloned();
         if own.as_deref() != Some("true") {
             return Err(refused("the project does not keep its own volumes"));
+        }
+        let pool = target.parent.as_deref().filter(|pool| plain_name(pool));
+        let pool = pool.ok_or_else(|| refused("the pool name is not plain"))?;
+        let url = format!("/1.0/storage-pools/{pool}");
+        let framed = self.writer.send_checked("GET", &url, None, None, TIMEOUT)?;
+        if checked_envelope(&framed.into_raw())?["metadata"]["driver"] != CEPH {
+            return Err(refused("the pool is not a Ceph RBD pool"));
         }
         Ok(())
     }
