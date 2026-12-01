@@ -8,7 +8,7 @@ use arca_fc_helper::ws_claim::{Refusal, ws_sweep};
 use serde_json::{Value, json};
 
 use crate::lab::{
-    FakeRbd, Lab, UNRELATED, boot_n, fifo, image, image_of, no_token, other_id, svc_id,
+    FakeRbd, Lab, MapEnd, UNRELATED, boot_n, fifo, image, image_of, no_token, other_id, svc_id,
     wait_for_a_waiter,
 };
 
@@ -322,4 +322,364 @@ fn a_release_cut_short_is_finished_or_fenced_hard_never_withdrawn_blind() {
     );
     assert_eq!(lab.rbd.removed(), [(0, 1)]);
     assert_eq!(lab.claim(&svc), None);
+}
+
+#[test]
+fn every_claim_state_is_settled_after_a_reboot_and_a_cut_short_removal_is_fenced_hard_with_its_alert()
+ {
+    type Make = fn(&Lab);
+    let states: [(&str, Make); 8] = [
+        ("pending", |lab| lab.map_dies_before_rbd(&svc_id())),
+        ("bound", |lab| drop(lab.map(&svc_id()).expect("map"))),
+        ("in use", |lab| {
+            lab.map(&svc_id()).expect("map");
+            lab.rbd.world().refuse = Some(Refusal::Busy);
+            assert!(lab.unmap(&svc_id()).is_err());
+        }),
+        ("crash orphan", |lab| drop(orphan(lab))),
+        ("removal unconfirmed", |lab| {
+            lab.map(&svc_id()).expect("map");
+            lab.rbd.world().lose_events = true;
+            assert!(lab.unmap(&svc_id()).is_err());
+            lab.rbd.world().lose_events = false;
+        }),
+        ("hard anomaly", |lab| {
+            lab.rbd.world().map_end = MapEnd::Untagged;
+            assert!(lab.map(&svc_id()).is_err());
+            lab.rbd.world().map_end = MapEnd::Maps;
+        }),
+        ("an unmap cut short after the kernel removed", |lab| {
+            lab.map(&svc_id()).expect("map");
+            lab.rbd.world().die_in_remove = Some(true);
+            lab.dies(|| lab.unmap(&svc_id()));
+        }),
+        ("a release cut short after the kernel removed", |lab| {
+            let token = orphan(lab);
+            lab.rbd.world().die_in_remove = Some(true);
+            lab.dies(|| lab.release(&svc_id(), 1, &token));
+        }),
+    ];
+    let svc = svc_id();
+    for (state, make) in states {
+        let cut_short = state.contains("cut short");
+        let hard = state == "hard anomaly" || state == "removal unconfirmed";
+        for after in ["a sweep", "the workspace mapped now", "an unmap first"] {
+            let case = format!("{state}, then {after}");
+            let lab = Lab::new();
+            make(&lab);
+            let removed = lab.rbd.removed();
+            let reason = lab.fence(&svc)["reason"].clone();
+            // A reboot ends every mapping.
+            lab.reboot();
+            lab.rbd.drop_all();
+            if let Some(token) = lab.fence(&svc)["token"].as_str() {
+                assert!(
+                    lab.release(&svc, 1, token).is_err(),
+                    "{case}: a release after a reboot"
+                );
+            }
+            match after {
+                "a sweep" => {
+                    let swept = lab.sweep().expect("sweep");
+                    if hard || cut_short {
+                        assert_eq!(swept["swept"], json!([]), "{case}");
+                        let fence = &swept["fenced"][0]["fence"];
+                        assert_eq!(fence["kind"], "hard_anomaly", "{case}");
+                        let alert = fence["alert"]
+                            .as_str()
+                            .is_some_and(|alert| alert.contains(ALERT));
+                        assert_eq!(
+                            alert,
+                            cut_short || state == "removal unconfirmed",
+                            "{case}: {swept}"
+                        );
+                    } else {
+                        assert_eq!(
+                            swept,
+                            json!({ "swept": [{ "svc": svc, "unmapped": null }], "fenced": [] })
+                        );
+                        assert_eq!(lab.claim(&svc), None, "{case}");
+                    }
+                }
+                "the workspace mapped now" => {
+                    lab.rbd.add(&image_of(&svc, 3), None, false);
+                    lab.sweep().expect("sweep");
+                    let now = lab.fence(&svc);
+                    assert_eq!(now["kind"], "hard_anomaly", "{case}");
+                    let expected = match () {
+                        () if hard => reason.clone(),
+                        () if cut_short => json!("removal_unconfirmed"),
+                        () => json!("other_boot_mapping"),
+                    };
+                    assert_eq!(now["reason"], expected, "{case}");
+                }
+                _ => {
+                    let before = lab.claim(&svc);
+                    let unmapped = lab.unmap(&svc);
+                    if hard || cut_short {
+                        assert!(unmapped.is_err(), "{case}");
+                        assert!(lab.map(&svc).is_err(), "{case}");
+                        if hard {
+                            assert_eq!(lab.claim(&svc), before, "{case}");
+                        } else {
+                            assert_eq!(lab.fence(&svc)["reason"], "removal_unconfirmed", "{case}");
+                        }
+                    } else {
+                        assert_eq!(unmapped, Ok(json!({ "unmapped": null })), "{case}");
+                        assert_eq!(lab.claim(&svc), None, "{case}");
+                    }
+                }
+            }
+            assert_eq!(
+                lab.rbd.removed(),
+                removed,
+                "{case}: nothing removed after the reboot"
+            );
+        }
+    }
+}
+
+/// The inventory columns of the transition table ([module docs](arca_fc_helper::ws_claim)).
+#[derive(Clone, Copy, Debug)]
+enum Column {
+    Nothing,
+    AsClaimed,
+    NotAsClaimed,
+    Untagged,
+    Unreadable,
+}
+
+/// The table's claim rows, each made by the commands themselves; the map's own mapping is at 0 where the row has one.
+const ROWS: [&str; 8] = [
+    "pending",
+    "bound",
+    "in_use",
+    "removing",
+    "crash_orphan",
+    "crash_orphan, removing",
+    "hard_anomaly",
+    "unreadable",
+];
+
+fn make_row(lab: &Lab, row: &str) {
+    let svc = svc_id();
+    match row {
+        "pending" => lab.map_dies_before_rbd(&svc),
+        "bound" => drop(lab.map(&svc).expect("map")),
+        "in_use" => {
+            lab.map(&svc).expect("map");
+            lab.rbd.world().refuse = Some(Refusal::Busy);
+            assert!(lab.unmap(&svc).is_err());
+        }
+        "removing" => {
+            lab.map(&svc).expect("map");
+            lab.rbd.world().die_in_remove = Some(false);
+            lab.dies(|| lab.unmap(&svc));
+        }
+        "crash_orphan" => drop(orphan(lab)),
+        "crash_orphan, removing" => {
+            let token = orphan(lab);
+            lab.rbd.world().die_in_remove = Some(false);
+            lab.dies(|| lab.release(&svc, 1, &token));
+        }
+        "hard_anomaly" => {
+            lab.rbd.world().map_end = MapEnd::Untagged;
+            assert!(lab.map(&svc).is_err());
+            lab.rbd.world().map_end = MapEnd::Maps;
+        }
+        _ => {
+            lab.map(&svc).expect("map");
+            fs::write(lab.claim_path(&svc), "{").expect("spoilt");
+        }
+    }
+}
+
+/// The inventory of `column`, after a reboot (which ends every mapping) when `other_boot`. A row with no mapping of
+/// the claim's token gets one made for the token columns.
+fn make_column(lab: &Lab, column: Column, other_boot: bool) {
+    let svc = svc_id();
+    let token = fs::read_to_string(lab.claim_path(&svc))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|claim| claim["mapToken"].as_str().map(str::to_string));
+    if other_boot {
+        lab.reboot();
+        lab.rbd.drop_all();
+    }
+    let mapped = lab.rbd.image_at(0).is_some();
+    match column {
+        Column::Nothing => lab.rbd.drop_all(),
+        Column::AsClaimed | Column::NotAsClaimed if mapped => {
+            if matches!(column, Column::NotAsClaimed) {
+                fs::write(lab.rbd.blocks.join("rbd0/ro"), "1\n").expect("ro");
+            }
+        }
+        Column::AsClaimed | Column::NotAsClaimed => {
+            if let Some(token) = token {
+                let ro = matches!(column, Column::NotAsClaimed);
+                lab.rbd.add(&image(&svc), Some(&token), ro);
+            }
+        }
+        Column::Untagged => drop(lab.rbd.add(&image_of(&svc, 2), None, false)),
+        Column::Unreadable => {
+            let (id, _) = lab.rbd.add(UNRELATED, None, false);
+            fs::remove_file(lab.rbd.devices.join(format!("{id}/config_info"))).expect("config");
+        }
+    }
+}
+
+/// What a sweep does with one cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cell {
+    /// The claim withdrawn, nothing unmapped.
+    Withdrawn,
+    /// The unmap's removal finished: the claim withdrawn, the mapping at 0 removed.
+    Resumed,
+    /// The claim left as it is (listed when it has a fence).
+    Kept,
+    /// A fence recorded: its kind and reason.
+    Fenced(&'static str, &'static str),
+    /// The claim file listed as unreadable.
+    Unreadable,
+    /// The answer is an error; the claim left as it is.
+    Error,
+}
+
+fn cell(row: &str, other_boot: bool, column: Column) -> Cell {
+    let hard = |reason| Cell::Fenced("hard_anomaly", reason);
+    let removing = row.ends_with("removing");
+    match (row, other_boot, column) {
+        ("hard_anomaly", _, _) => Cell::Kept,
+        ("unreadable", _, _) => Cell::Unreadable,
+        (_, _, Column::Unreadable) => Cell::Error,
+        (_, true, _) if removing => hard("removal_unconfirmed"),
+        (_, true, Column::Nothing) => Cell::Withdrawn,
+        (_, true, _) => hard("other_boot_mapping"),
+        (_, false, Column::Untagged) => hard("foreign_mapping"),
+        (_, false, Column::NotAsClaimed) => hard("bad_attributes"),
+        (_, false, Column::Nothing) if removing => hard("removal_unconfirmed"),
+        ("pending", false, Column::Nothing) => Cell::Withdrawn,
+        ("pending", false, Column::AsClaimed) => Cell::Fenced("crash_orphan", "map_interrupted"),
+        ("bound" | "in_use", false, Column::Nothing) => hard("token_missing"),
+        ("crash_orphan", false, Column::Nothing) => Cell::Kept,
+        ("removing", false, Column::AsClaimed) => Cell::Resumed,
+        _ => Cell::Kept,
+    }
+}
+
+#[test]
+fn every_cell_of_the_transition_table_is_what_a_sweep_does_and_a_failed_sync_is_an_error() {
+    let svc = svc_id();
+    let columns = [
+        Column::Nothing,
+        Column::AsClaimed,
+        Column::NotAsClaimed,
+        Column::Untagged,
+        Column::Unreadable,
+    ];
+    for other_boot in [false, true] {
+        for row in ROWS {
+            for column in columns {
+                let expected = cell(row, other_boot, column);
+                for sync_fails in [false, true] {
+                    let case = format!(
+                        "{row}, {} boot, {column:?}{}",
+                        if other_boot { "other" } else { "this" },
+                        if sync_fails { ", the sync fails" } else { "" }
+                    );
+                    let lab = Lab::new();
+                    make_row(&lab, row);
+                    make_column(&lab, column, other_boot);
+                    let (before, removed) =
+                        (fs::read(lab.claim_path(&svc)).ok(), lab.rbd.removed());
+                    if sync_fails {
+                        // The lock's own syncs pass; the next sync of the claims' folder fails.
+                        lab.rbd.world().claims_sync_fails_after = Some(1);
+                    }
+                    let swept = lab.sweep();
+                    let after = fs::read(lab.claim_path(&svc)).ok();
+                    let writes = !matches!(expected, Cell::Kept | Cell::Unreadable | Cell::Error);
+                    if expected == Cell::Error || (sync_fails && writes) {
+                        let why = swept.expect_err(&case);
+                        assert!(
+                            [
+                                "nothing is proven",
+                                "not synced",
+                                "could not be recorded durably"
+                            ]
+                            .iter()
+                            .any(|said| why.contains(said)),
+                            "{case}: {why}"
+                        );
+                        assert_eq!(lab.rbd.removed(), removed, "{case}: nothing removed");
+                        if expected == Cell::Error {
+                            assert_eq!(after, before, "{case}: the claim left as it is");
+                        }
+                        continue;
+                    }
+                    let swept = swept.expect(&case);
+                    let fenced = &swept["fenced"][0];
+                    match expected {
+                        Cell::Withdrawn | Cell::Resumed => {
+                            let unmapped = if expected == Cell::Resumed {
+                                json!("/dev/rbd0")
+                            } else {
+                                Value::Null
+                            };
+                            assert_eq!(
+                                swept,
+                                json!({ "swept": [{ "svc": svc, "unmapped": unmapped }], "fenced": [] }),
+                                "{case}"
+                            );
+                            assert_eq!(after, None, "{case}: withdrawn");
+                        }
+                        Cell::Kept => {
+                            assert_eq!(swept["swept"], json!([]), "{case}");
+                            assert_eq!(after, before, "{case}: the claim left as it is");
+                            let fence = lab.fence(&svc);
+                            if fence.is_null() {
+                                assert_eq!(swept["fenced"], json!([]), "{case}");
+                            } else {
+                                assert_eq!(
+                                    (&fenced["fence"]["kind"], &fenced["fence"]["token"]),
+                                    (&fence["kind"], &fence["token"]),
+                                    "{case}: {swept}"
+                                );
+                            }
+                        }
+                        Cell::Fenced(kind, reason) => {
+                            assert_eq!(swept["swept"], json!([]), "{case}");
+                            let fence = lab.fence(&svc);
+                            assert_eq!(
+                                (&fence["kind"], &fence["reason"]),
+                                (&json!(kind), &json!(reason)),
+                                "{case}"
+                            );
+                            assert_eq!(fenced["fence"]["token"], fence["token"], "{case}: {swept}");
+                            let alert = fenced["fence"]["alert"]
+                                .as_str()
+                                .is_some_and(|alert| alert.contains(ALERT));
+                            assert_eq!(alert, reason == "removal_unconfirmed", "{case}: {swept}");
+                            let claim = lab.claim(&svc).expect(&case);
+                            assert_eq!(
+                                (&claim["device"], &claim["removing"]),
+                                (&Value::Null, &Value::Null),
+                                "{case}"
+                            );
+                        }
+                        Cell::Unreadable => {
+                            assert_eq!(fenced["kind"], "unreadable", "{case}: {swept}");
+                            assert_eq!(after, before, "{case}: the claim left as it is");
+                        }
+                        Cell::Error => unreachable!(),
+                    }
+                    let mut expected_removed = removed.clone();
+                    if expected == Cell::Resumed {
+                        expected_removed.push((0, 1));
+                    }
+                    assert_eq!(lab.rbd.removed(), expected_removed, "{case}: removed");
+                }
+            }
+        }
+    }
 }
