@@ -95,9 +95,9 @@ impl KernelVolumes {
     }
 
     /// Deletes a volume this entry owns. It is read again first, and one that Incus names as used by anything is refused
-    /// before any write. It is then marked as retiring with `removal` (the
-    /// digest the caller keeps for this removal, so a removal that stopped half way finishes with the same digest and no
-    /// other) and deleted through the journal writer's checked DELETE, then read until Incus answers 404.
+    /// before any write. It is then marked as retiring with `removal` (the digest the caller keeps for this removal, so a
+    /// removal that stopped half way finishes with the same digest and no other) and deleted through the journal writer's
+    /// checked DELETE, then read once more: only a 404 is done, and any other answer is a write that landed unconfirmed.
     pub fn delete(&self, volume: &KernelVolume, removal: &Digest) -> Result<(), IncusError> {
         let fresh = self.read_target(volume.target())?;
         if !fresh.used_by.is_empty() {

@@ -35,10 +35,8 @@ impl Scratch {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .subsec_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "arca-kvol-{}-{nanos}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("arca-kvol-{}-{nanos}-{tag}", std::process::id()));
         fs::create_dir_all(&dir).expect("create the scratch directory");
         Scratch(dir)
     }
@@ -202,7 +200,9 @@ fn a_volume_unmarked_another_entrys_or_another_systems_is_neither_read_nor_delet
     }
 
     // A volume read as the entry's that another owner's key reached since is not deleted.
-    let made = volumes.create(PROJECT, POOL, "ws-taken", GIB).expect("made");
+    let made = volumes
+        .create(PROJECT, POOL, "ws-taken", GIB)
+        .expect("made");
     let made_writes = fake.writes().len();
     let patch = json!({"config": {"user.arca.owner": "x"}}).to_string();
     let mut stream = UnixStream::connect(fake.socket()).expect("connect to the fake");
@@ -219,7 +219,11 @@ fn a_volume_unmarked_another_entrys_or_another_systems_is_neither_read_nor_delet
     let _ = stream.read_to_end(&mut Vec::new());
     let after_patch = fake.writes().len();
     refused(volumes.delete(&made, &removal()));
-    assert_eq!(fake.writes().len(), after_patch, "a refused delete sends nothing");
+    assert_eq!(
+        fake.writes().len(),
+        after_patch,
+        "a refused delete sends nothing"
+    );
     assert!(made_writes > before);
     for name in ["ws-plain", "ws-other", "ws-arca", "ws-both", "ws-taken"] {
         assert!(incus_reads(&fake, name).is_ok(), "{name} is still there");
@@ -237,7 +241,11 @@ fn a_deleted_kernel_volume_reads_back_absent_and_a_retry_after_a_crash_finishes(
         other => panic!("the volume should be gone: {other:?}"),
     }
     let methods: Vec<String> = fake.writes().iter().map(|w| w.method.clone()).collect();
-    assert_eq!(methods, ["POST", "PATCH", "DELETE"], "create, retire, delete");
+    assert_eq!(
+        methods,
+        ["POST", "PATCH", "DELETE"],
+        "create, retire, delete"
+    );
 
     // A removal that stopped after its retiring mark finishes with the same digest, and no other digest takes it over.
     let made = volumes.create(PROJECT, POOL, "ws-half", GIB).expect("made");
@@ -247,8 +255,12 @@ fn a_deleted_kernel_volume_reads_back_absent_and_a_retry_after_a_crash_finishes(
     let writes = fake.writes().len();
     refused(volumes.delete(&made, &Digest::of(b"another removal")));
     assert_eq!(fake.writes().len(), writes, "another digest sends nothing");
-    let again = volumes.read(PROJECT, POOL, "ws-half").expect("still the entry's");
-    volumes.delete(&again, &removal()).expect("the retry finishes");
+    let again = volumes
+        .read(PROJECT, POOL, "ws-half")
+        .expect("still the entry's");
+    volumes
+        .delete(&again, &removal())
+        .expect("the retry finishes");
     assert!(matches!(
         incus_reads(&fake, "ws-half"),
         Err(IncusError::Status { code: 404, .. })
@@ -286,7 +298,11 @@ fn a_volume_an_instance_mounts_names_it_in_used_by_and_is_not_deleted() {
     );
     let writes = fake.writes().len();
     refused(volumes.delete(&made, &removal()));
-    assert_eq!(fake.writes().len(), writes, "a volume in use is not retired");
+    assert_eq!(
+        fake.writes().len(),
+        writes,
+        "a volume in use is not retired"
+    );
     let metadata = incus_reads(&fake, "ws-mounted").expect("still there");
     assert!(
         metadata["config"].get("user.arcakernel.retiring").is_none(),
@@ -317,6 +333,9 @@ fn the_ownership_document_names_the_kernel_volume_writer_and_every_test_of_it() 
         .skip(1)
         .filter_map(|rest| rest.split('(').next())
     {
-        assert!(source.contains(&format!("`{name}`")), "the source names {name}");
+        assert!(
+            source.contains(&format!("`{name}`")),
+            "the source names {name}"
+        );
     }
 }
