@@ -584,4 +584,15 @@ mod tests {
             "{steps:?}"
         );
     }
+
+    #[test]
+    fn a_workspace_refuses_a_32_prefix_spelled_any_other_way_before_any_step() {
+        for spelling in ["192.0.2.10/032", "192.0.2.10/+32"] {
+            let machine = Record::with_file("/etc/machine-id", PID1_ID);
+            let request = Request::Identity(identity(spelling, "198.51.100.1"));
+            let answer = round(&guest(Role::Workspace, &machine), &request);
+            assert!(!answer.ok, "{spelling} was taken");
+            assert_eq!(machine.steps(), Vec::<String>::new(), "{spelling}");
+        }
+    }
 }
