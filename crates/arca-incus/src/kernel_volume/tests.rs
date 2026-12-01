@@ -479,6 +479,17 @@ fn post_meeting(lab: &Lab, volumes: &KernelVolumes, act: Act) -> (VolumeName, Op
     (name, begun.post(&recorded).ok())
 }
 
+/// Makes a live volume of a fresh name for `ENTRY`.
+fn live(volumes: &KernelVolumes) -> (VolumeName, Create) {
+    let (name, made) = post(volumes, &spec());
+    let state = volumes
+        .advance(&spec(), &made, Duration::ZERO)
+        .expect("the read-back")
+        .state;
+    assert_eq!(state, Create::Live { name: name.clone() });
+    (name, state)
+}
+
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn config_of(document: &Value) -> BTreeMap<String, String> {
@@ -809,4 +820,101 @@ fn a_recovered_plan_is_never_posted() {
         "a plan read back from a record may have been posted, so it is unsettled"
     );
     assert_eq!(lab.fake.requests().len(), before, "and nothing is sent for it");
+}
+
+#[test]
+fn a_read_back_in_another_store_is_refused() {
+    let lab = Lab::new("store");
+    let volumes = lab.volumes(ENTRY);
+    let (_, state) = live(&volumes);
+    assert!(volumes.read(&spec(), &state).is_ok());
+    let (name, made) = post(&volumes, &spec());
+    lab.front.on(
+        "GET",
+        &volume_url(&spec(), &name),
+        Act::Rewrite(|envelope| envelope["metadata"]["project"] = json!("default")),
+    );
+    let next = volumes
+        .advance(&spec(), &made, Duration::ZERO)
+        .expect("advance");
+    assert_eq!(
+        kept(&next.state),
+        json!({"state": "anomaly", "name": name.as_str(), "why": "read_back"}),
+        "a read-back from the default project's store is not this create's"
+    );
+    lab.front.on(
+        "GET",
+        &volume_url(&spec(), &name),
+        Act::Rewrite(|envelope| envelope["metadata"]["project"] = json!("default")),
+    );
+    let read = volumes.read(&spec(), &state);
+    assert!(matches!(read, Err(IncusError::Refused(_))), "{read:?}");
+}
+
+#[test]
+fn a_read_refuses_a_volume_carrying_a_retiring_mark() {
+    let lab = Lab::new("retiring");
+    let volumes = lab.volumes(ENTRY);
+    let (name, state) = live(&volumes);
+    assert!(volumes.read(&spec(), &state).is_ok());
+    let mark = json!({"config": {"user.arcakernel.retiring": "0".repeat(64)}});
+    assert_eq!(lab.raw("PATCH", &volume_url(&spec(), &name), Some(&mark)), 200);
+    let read = volumes.read(&spec(), &state);
+    assert!(
+        matches!(read, Err(IncusError::Refused(_))),
+        "a volume on its way out is not read for use: {read:?}"
+    );
+}
+
+#[test]
+fn a_volume_not_the_entrys_own_block_volume_is_not_read() {
+    let lab = Lab::new("owner");
+    let volumes = lab.volumes(ENTRY);
+    let (name, state) = live(&volumes);
+    let read = volumes.read(&spec(), &state).expect("the entry's own");
+    assert_eq!(read.entry, EntryId(ENTRY.to_string()));
+    let refused = |volumes: &KernelVolumes, why: &str| {
+        let read = volumes.read(&spec(), &state);
+        assert!(matches!(read, Err(IncusError::Refused(_))), "{why}: {read:?}");
+    };
+    refused(&lab.volumes("another-entry"), "another entry's");
+    let retained = KernelVolumes::new(
+        UnixIncusWriter::new(
+            lab.front.socket.clone(),
+            EntryId("another-entry".to_string()),
+            BTreeMap::from([(
+                EntryId(ENTRY.to_string()),
+                (
+                    arca_kernel::desired::PluginId("toy".to_string()),
+                    arca_kernel::canon::Digest::of(b"declined"),
+                ),
+            )]),
+            family(),
+        ),
+        None,
+    )
+    .expect("the local endpoint");
+    refused(&retained, "a retained entry's");
+    let url = volume_url(&spec(), &name);
+    for (change, why) in [
+        (json!({"user.arca.template": "x"}), "another system's key"),
+        (json!({"user.arcakernel.incarnation": "aaaa"}), "another incarnation"),
+        (json!({KERNEL_ENTRY_KEY: ""}), "no mark"),
+    ] {
+        assert_eq!(lab.raw("PATCH", &url, Some(&json!({"config": change}))), 200);
+        refused(&volumes, why);
+    }
+    let filesystem = VolumeName::fresh(SVC).expect("a name");
+    let body = json!({"name": filesystem.as_str(), "type": "custom", "content_type": "filesystem",
+        "config": {KERNEL_ENTRY_KEY: ENTRY, "user.arcakernel.incarnation": filesystem.incarnation()}});
+    assert_eq!(lab.raw("POST", &collection(), Some(&body)), 200);
+    let read = volumes.read(&spec(), &Create::Live { name: filesystem });
+    assert!(matches!(read, Err(IncusError::Refused(_))), "not a block volume: {read:?}");
+    for state in [
+        Create::Made { name: name.clone() },
+        Create::Retiring { name: name.clone() },
+    ] {
+        let read = volumes.read(&spec(), &state);
+        assert!(matches!(read, Err(IncusError::Refused(_))), "{read:?}");
+    }
 }
