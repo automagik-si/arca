@@ -421,4 +421,18 @@ mod tests {
             ["run systemctl is-active --quiet docker.service"; 2]
         );
     }
+
+    #[test]
+    fn a_workspace_is_ready_once_multi_user_is_active_without_docker() {
+        let machine = Record::default();
+        machine.set_inactive(&["docker.service"]);
+        assert!(guest(Role::Workspace, &machine).ready());
+    }
+
+    #[test]
+    fn a_workspace_is_not_ready_while_multi_user_is_inactive() {
+        let machine = Record::default();
+        machine.set_inactive(&["multi-user.target"]);
+        assert!(!guest(Role::Workspace, &machine).ready());
+    }
 }
