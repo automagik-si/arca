@@ -3091,6 +3091,7 @@ impl ActionExecutor {
                 | "function_create"
                 | "function_remove"
                 | "host_network_restore"
+                | "host_setup"
                 | "instance_import"
                 | "instance_import_undo"
                 | "instance_move"
