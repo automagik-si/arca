@@ -648,3 +648,41 @@ impl FakeHelper {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fake_helper_refuses_every_workspace_volume_command() {
+        let dir = std::env::temp_dir().join(format!("afcw-{}", std::process::id()));
+        let helper = FakeHelper::new(&dir);
+        let (svc, token) = (
+            "0123456789abcdef0123456789abcdef".to_string(),
+            "00112233445566778899aabbccddeeff".to_string(),
+        );
+        for command in [
+            Command::WsMap {
+                svc: svc.clone(),
+                generation: 1,
+                image: format!("custom_arcak-t-abcdefgh_ws-{svc}.block"),
+            },
+            Command::WsUnmap { svc: svc.clone() },
+            Command::WsSweep,
+            Command::WsRelease {
+                svc: svc.clone(),
+                generation: 1,
+                token: token.clone(),
+            },
+            Command::WsState { svc: svc.clone() },
+            Command::WsForget {
+                svc: svc.clone(),
+                token: token.clone(),
+            },
+        ] {
+            let refused = helper.run(&command).expect_err("refused");
+            assert!(refused.0.contains("no workspace volume"), "{}", refused.0);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
