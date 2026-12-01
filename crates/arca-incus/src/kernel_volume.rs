@@ -6,15 +6,20 @@ use std::io::Read;
 use std::time::Duration;
 
 use arca_kernel::desired::EntryId;
-use arca_kernel::ownership::{IncusKind, ObjectRef};
+use arca_kernel::ownership::{IncusKind, KERNEL_ENTRY_KEY, ObjectRef, OwnerClass};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use crate::read::{IncusError, TIMEOUT, Target, checked_envelope};
-use crate::write::UnixIncusWriter;
+use crate::write::{UnixIncusWriter, own_config};
 
 /// The content type of every volume this writer makes and reads.
 pub const BLOCK: &str = "block";
+/// The key that carries a volume's incarnation, the last part of its name. Incus gives a volume no uuid.
+pub const INCARNATION_KEY: &str = "user.arcakernel.incarnation";
+/// The description every made volume carries, for an operator who finds it in Incus.
+pub const DESCRIPTION: &str =
+    "Arca workspace data. Arca maps it to one microVM: do not attach, copy, change or delete it by hand.";
 /// Past this long, an unsettled create is worth an alert. Time never settles one.
 pub const UNSETTLED_ALERT: Duration = Duration::from_secs(15 * 60);
 /// The cap on the one POST of a create.
@@ -126,6 +131,16 @@ pub enum Create {
     Made { name: VolumeName },
     EndedErr { name: VolumeName, code: u16 },
     Live { name: VolumeName },
+    /// Something an operator looks at: no request is sent for it again.
+    Anomaly { name: VolumeName, why: Anomaly },
+}
+
+/// Why a create is an anomaly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Anomaly {
+    /// The create's read-back is not the volume it sent.
+    ReadBack,
 }
 
 /// Where a volume lives and how large it is made: the tenant's project, the pool and the size in bytes.
@@ -178,7 +193,12 @@ impl KernelVolumes {
             "name": name.as_str(),
             "type": "custom",
             "content_type": BLOCK,
-            "config": { "size": spec.size.to_string() },
+            "description": DESCRIPTION,
+            "config": {
+                "size": format!("{}B", spec.size),
+                KERNEL_ENTRY_KEY: self.writer.entry().0,
+                INCARNATION_KEY: name.incarnation(),
+            },
         });
         Ok(Begun {
             state: Create::Planned {
@@ -204,8 +224,14 @@ impl KernelVolumes {
         let _ = waited;
         let next = match state {
             Create::Made { name } => {
-                self.get(&volume_url(spec, name))?;
-                Create::Live { name: name.clone() }
+                let document = self.get(&volume_url(spec, name))?;
+                match self.owned(spec, name, &document, true) {
+                    Ok(_) => Create::Live { name: name.clone() },
+                    Err(_) => Create::Anomaly {
+                        name: name.clone(),
+                        why: Anomaly::ReadBack,
+                    },
+                }
             }
             other => other.clone(),
         };
@@ -225,6 +251,44 @@ impl KernelVolumes {
             target: volume(spec, name),
             entry: self.writer.entry().clone(),
             size: document["config"]["size"].as_str().map(str::to_string),
+            used_by: Vec::new(),
+        })
+    }
+
+    /// The volume `document` read at `name`, when it is the entry's own block volume of that incarnation. A create's
+    /// read-back (`made`) must also show the size and the description it sent.
+    fn owned(
+        &self,
+        spec: &Spec,
+        name: &VolumeName,
+        document: &Value,
+        made: bool,
+    ) -> Result<KernelVolume, &'static str> {
+        let target = volume(spec, name);
+        let config = own_config(document).map_err(|_| "the volume's config is not text")?;
+        let owner = OwnerClass::Kernel {
+            entry: self.writer.entry().clone(),
+        };
+        if self.writer.owner_class(&target, &config) != owner {
+            return Err("the volume is not the entry's own");
+        }
+        if config.get(INCARNATION_KEY).map(String::as_str) != Some(name.incarnation()) {
+            return Err("the volume is another incarnation");
+        }
+        if document["content_type"] != BLOCK {
+            return Err("the volume is not a block volume");
+        }
+        let size = config.get("size").cloned();
+        if made
+            && (size.as_deref() != Some(format!("{}B", spec.size).as_str())
+                || document["description"] != DESCRIPTION)
+        {
+            return Err("the volume is not what the create sent");
+        }
+        Ok(KernelVolume {
+            target,
+            entry: self.writer.entry().clone(),
+            size,
             used_by: Vec::new(),
         })
     }

@@ -291,6 +291,11 @@ impl UnixIncusWriter {
         })
     }
 
+    /// The class `config` gives `target` for this writer: its retained entries are retained.
+    pub(crate) fn owner_class(&self, target: &Target, config: &BTreeMap<String, String>) -> OwnerClass {
+        classify_object(target, config, &self.retained)
+    }
+
     /// Reads an object and returns it as [`Owned`] when this entry may change it. A target outside the family, an object of
     /// another class, and a target whose uuid is not the object's are refused, and nothing is written.
     pub fn read_owned(&self, target: &Target) -> Result<Owned, IncusError> {
@@ -1376,7 +1381,7 @@ fn text_map(config: &Map<String, Value>) -> Option<BTreeMap<String, String>> {
 }
 
 /// The object's own config, read from its `config` field. A value that is not text is a decode error.
-fn own_config(metadata: &Value) -> Result<BTreeMap<String, String>, IncusError> {
+pub(crate) fn own_config(metadata: &Value) -> Result<BTreeMap<String, String>, IncusError> {
     let config = metadata
         .get("config")
         .and_then(Value::as_object)

@@ -67,7 +67,10 @@ pub use fake::{
 #[cfg(feature = "write")]
 pub use import::{ImportRead, ImportTarget, ImportWriter, import_allowance};
 #[cfg(feature = "write")]
-pub use kernel_volume::{BLOCK, Begun, Create, KernelVolume, KernelVolumes, Settle, Spec, VolumeName};
+pub use kernel_volume::{
+    Anomaly, BLOCK, Begun, Create, DESCRIPTION, INCARNATION_KEY, KernelVolume, KernelVolumes,
+    Settle, Spec, VolumeName,
+};
 #[cfg(feature = "write")]
 pub use lifecycle::{
     CALL_BUDGET, ChangeFailure, FetchedImage, GRACE_SECONDS, InstanceSnapshot, InstanceState,
