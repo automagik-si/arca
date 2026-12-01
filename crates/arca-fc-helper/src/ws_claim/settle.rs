@@ -1,9 +1,12 @@
 //! Settling a claim against one fresh inventory: the cells of the transition table ([module docs](super)).
 
 use super::WsHost;
-use super::claim::{Claim, FenceKind, Lifetime, Outcome, device, fence, sole, split, withdraw};
+use super::claim::{
+    Claim, FenceKind, Lifetime, Outcome, UNCONFIRMED, device, fence, sole, split, withdraw,
+};
 use super::host::Held;
 use super::inventory::inventory;
+use super::unmap::{By, remove};
 
 /// The outcome of recording a fence: `Fenced`, or the error that it could not be recorded.
 fn fenced(
@@ -93,5 +96,63 @@ pub(crate) fn recover_pending(
                 "its map's mapping is not its workspace's one mapping as claimed",
             )
         }
+    }
+}
+
+/// A claim of this boot marked `removing` (a removal cut short: an unmap's, or a crash orphan's release). Any mapping of
+/// its workspace without its map token is a `hard_anomaly` first, before anything is removed. Its map token still
+/// mapped: the removal is finished by `resume` (`None` keeps it for the crash orphan's release, once it is checked as
+/// the one mapping as claimed). With neither, the removal's end cannot be known: a `hard_anomaly` `removal_unconfirmed`,
+/// with its alert, never withdrawn.
+pub(crate) fn recover_removing(
+    host: &WsHost<'_>,
+    held: &Held<'_>,
+    claim: &mut Claim,
+    life: Lifetime,
+    resume: Option<By>,
+) -> Result<Outcome, String> {
+    let found = inventory(host)?;
+    let (tagged, others) = split(&found, claim);
+    if let Some(other) = others.first() {
+        let seen = other.lifetime();
+        return fenced(
+            held,
+            claim,
+            FenceKind::HardAnomaly,
+            "foreign_mapping",
+            Some(seen),
+            &format!(
+                "a removal was cut short and {} maps its workspace without its map token",
+                device(seen)
+            ),
+        );
+    }
+    if tagged.is_empty() {
+        return fenced(
+            held,
+            claim,
+            FenceKind::HardAnomaly,
+            UNCONFIRMED,
+            Some(life),
+            "a removal of it was cut short and its end was not seen",
+        );
+    }
+    match (resume, sole(&found, claim, life)) {
+        (Some(by), _) => remove(host, held, claim, life, by),
+        (None, Ok(())) => Ok(Outcome::Kept(format!(
+            "a release of {} was cut short: its release finishes it",
+            device(life)
+        ))),
+        (None, Err(reason)) => fenced(
+            held,
+            claim,
+            FenceKind::HardAnomaly,
+            reason,
+            Some(life),
+            &format!(
+                "a release was cut short and {} is not its workspace's one mapping as claimed",
+                device(life)
+            ),
+        ),
     }
 }

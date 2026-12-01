@@ -9,7 +9,7 @@ use super::claim::{
 use super::host::{Held, boot};
 use super::inventory::inventory;
 use super::names::svc_ok;
-use super::settle::{other_boot, recover_pending};
+use super::settle::{other_boot, recover_pending, recover_removing};
 use super::{Drained, Refusal, WsHost};
 
 /// Who asked for a removal: `ws-unmap` (a refusal for a held device is `in_use`, which it retries) or `ws-release`
@@ -238,11 +238,8 @@ pub fn ws_unmap(host: &WsHost<'_>, svc: &str) -> Result<String, String> {
         return Err(format!(
             "workspace {svc} is fenced crash_orphan: only ws-release repairs it"
         ));
-    } else if claim.removing.is_some() {
-        // Finishing a removal cut short comes with its own tests: until then it is refused.
-        return Err(format!(
-            "workspace {svc}: a removal of it was cut short: refused"
-        ));
+    } else if let Some(life) = claim.removing {
+        recover_removing(host, &held, &mut claim, life, Some(By::Unmap))?
     } else if let Some(life) = claim.bound() {
         remove(host, &held, &mut claim, life, By::Unmap)?
     } else {
