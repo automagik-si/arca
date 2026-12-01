@@ -2282,3 +2282,33 @@ fn the_state_answer_shows_the_bound_lifetime_and_a_removal_under_way() {
     assert_eq!(removing["removing"], json!({ "device": 0, "diskseq": 1 }));
     assert_ne!(removing, healthy);
 }
+
+#[test]
+fn the_pin_never_waits_on_a_pipe_at_the_device_path() {
+    let dir = Scratch::new();
+    fs::create_dir_all(dir.0.join("dev")).expect("dev");
+    fs::create_dir_all(dir.0.join("devices/8")).expect("devices");
+    fs::write(dir.0.join("devices/8/major"), "251\n").expect("major");
+    fs::write(dir.0.join("devices/8/minor"), "128\n").expect("minor");
+    fifo(&dir.0.join("dev/rbd8"));
+    let tool = RbdTool {
+        program: PathBuf::from("/nonexistent"),
+        devices: dir.0.join("devices"),
+        blocks: dir.0.join("blocks"),
+        dev: dir.0.join("dev"),
+        proc: dir.0.join("proc"),
+        remove: dir.0.join("remove"),
+    };
+    let (done, answer) = mpsc::channel();
+    // Not scoped: an open that waits for a writer would never end.
+    std::thread::spawn(move || {
+        let _ = done.send(tool.pin(8).map(drop));
+    });
+    let pinned = answer.recv_timeout(Duration::from_secs(10));
+    assert!(
+        pinned.as_ref().is_ok_and(|pinned| pinned
+            .as_ref()
+            .is_err_and(|why| why.contains("not the block device"))),
+        "{pinned:?}"
+    );
+}
