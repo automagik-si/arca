@@ -100,8 +100,156 @@ pub struct Source<'a> {
 
 /// The file's bytes for document `seq`: the same for the same records, whatever the host's own addresses are.
 pub fn render(seq: u64, site: &Site, sources: &[Source<'_>]) -> Result<Vec<u8>, String> {
-    let _ = (seq, site, sources);
-    Err("not rendered yet".into())
+    let mut workspaces = sources
+        .iter()
+        .map(|source| entry(site, source).map_err(|why| format!("workspace {}: {why}", source.svc)))
+        .collect::<Result<Vec<_>, _>>()?;
+    workspaces.sort_by(|a, b| a.svc.cmp(&b.svc));
+    let file = WorkspaceNet {
+        v: VERSION,
+        seq,
+        workspaces,
+    };
+    check(&file, site)?;
+    let bytes = serde_json::to_vec(&file).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_BYTES {
+        return Err(format!(
+            "the workspace policy is {} bytes; the helper reads at most {MAX_BYTES}",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The egress a workspace's template keeps, the order the render checks the tenant policy against.
+const EGRESS: [Purpose; 7] = [
+    Purpose::OutsideBlock,
+    Purpose::Dns,
+    Purpose::Dns,
+    Purpose::PrivateRanges,
+    Purpose::Ipv6,
+    Purpose::Special,
+    Purpose::Host,
+];
+
+fn entry(site: &Site, source: &Source<'_>) -> Result<Workspace, String> {
+    let gateway = check_cidr(&site.cidr, &[]).map_err(String::from)?;
+    let subnet = format!("{}/24", Ipv4Addr::from(u32::from(gateway) & 0xffff_ff00));
+    let list = source.policy.workspace_rules();
+    let (fixed, rest) = list.egress.split_at(EGRESS.len().min(list.egress.len()));
+    if fixed.iter().map(|rule| rule.purpose).ne(EGRESS) {
+        return Err("its tenant policy's egress is not in the order a workspace keeps".into());
+    }
+    let reject = |rule: &PolicyRule| {
+        !rule.allow && rule.source.is_empty() && rule.protocol.is_empty() && rule.ports.is_empty()
+    };
+    let dns = |rule: &PolicyRule, protocol| {
+        rule.allow
+            && rule.source.is_empty()
+            && rule.destination == [format!("{gateway}/32")]
+            && rule.protocol == protocol
+            && rule.ports == ["53"]
+    };
+    let names = |rules: &[&PolicyRule], extra: &[&str]| {
+        spans(
+            rules
+                .iter()
+                .flat_map(|rule| rule.destination.iter().map(String::as_str))
+                .chain(extra.iter().copied()),
+        )
+    };
+    let [outside, udp, tcp, private, ipv6, special, _host] = fixed else {
+        unreachable!("the purposes matched");
+    };
+    let block = source.block.text();
+    if !reject(outside) || names(&[outside], &[&block]) != spans([subnet.as_str()]) {
+        return Err("its tenant policy reaches outside its block in the service subnet".into());
+    }
+    if !dns(udp, "udp") || !dns(tcp, "tcp") {
+        return Err("its tenant policy's DNS is not the gateway's".into());
+    }
+    let floor = spans(FLOOR.iter().copied().chain([subnet.as_str()]));
+    if !reject(private) || !reject(special) || names(&[private, special], &[&subnet]) != floor {
+        return Err("its tenant policy's IPv4 rejects are not the floor".into());
+    }
+    if !reject(ipv6) || ipv6.destination != ["::/0"] {
+        return Err("its tenant policy's IPv6 reject is not all of IPv6".into());
+    }
+    let internet = match rest {
+        [] => false,
+        [rule]
+            if rule.purpose == Purpose::Internet
+                && rule.allow
+                && rule.source.is_empty()
+                && rule.destination.is_empty()
+                && rule.protocol.is_empty()
+                && rule.ports.is_empty() =>
+        {
+            true
+        }
+        _ => return Err("its tenant policy's egress has a rule a workspace cannot carry".into()),
+    };
+    let mut incoming = Vec::new();
+    let mut front = None;
+    let foreign = || Err("its tenant policy's ingress has a rule a workspace cannot carry".into());
+    for rule in &list.ingress {
+        // One tcp rule from one address to single ports: a range or every port is not a grant.
+        let from = rule
+            .source
+            .strip_suffix("/32")
+            .and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+        let ports = rule
+            .ports
+            .iter()
+            .map(|port| port.parse::<u16>().ok())
+            .collect::<Option<Vec<_>>>()
+            .filter(|ports| !ports.is_empty());
+        let (Some(addr), Some(ports)) = (from, ports) else {
+            return foreign();
+        };
+        if !rule.allow || rule.protocol != "tcp" || !rule.destination.is_empty() {
+            return foreign();
+        }
+        match rule.purpose {
+            Purpose::Link => incoming.extend(ports.into_iter().map(|port| Grant { addr, port })),
+            Purpose::Front if front.is_none() => front = Some(Front { addr, ports }),
+            _ => return foreign(),
+        }
+    }
+    Ok(Workspace {
+        svc: source.svc.into(),
+        tenant: source.tenant.into(),
+        block,
+        addr: source.addr,
+        internet,
+        incoming,
+        front: front.filter(|_| !source.front_held),
+    })
+}
+
+/// Each range as `(first, last)`, joined where they touch or overlap: one form for one set of addresses, however its
+/// ranges are cut. None when a range is not `a.b.c.d/n`.
+fn spans<'a>(cidrs: impl IntoIterator<Item = &'a str>) -> Option<Vec<(u64, u64)>> {
+    let mut spans = cidrs
+        .into_iter()
+        .map(|cidr| {
+            let (ip, length) = cidr.split_once('/')?;
+            let ip = u64::from(u32::from(ip.parse::<Ipv4Addr>().ok()?));
+            let length = length.parse::<u32>().ok().filter(|length| *length <= 32)?;
+            let size = 1u64 << (32 - length);
+            let first = ip & !(size - 1);
+            Some((first, first + size - 1))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    spans.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::new();
+    for (first, last) in spans {
+        match joined.last_mut() {
+            Some(span) if first <= span.1 + 1 => span.1 = span.1.max(last),
+            _ => joined.push((first, last)),
+        }
+    }
+    Some(joined)
 }
 
 /// The file the helper reads: at most [`MAX_BYTES`], every field known and typed, and within [`check`]'s bounds. A
@@ -209,8 +357,44 @@ pub struct EgressRule {
 /// /24's last address, then drops of the floor, the rest of the /24 and the host's public addresses, the internet when
 /// the entry has it, and a drop of everything else.
 pub fn egress(ws: &Workspace, site: &Site) -> Result<Vec<EgressRule>, String> {
-    let _ = (ws, site);
-    Ok(Vec::new())
+    let gateway = check_cidr(&site.cidr, &[]).map_err(String::from)?;
+    let subnet = u32::from(gateway) & 0xffff_ff00;
+    let block = parse_block(&ws.block, &site.cidr)
+        .ok_or_else(|| format!("workspace {}: its block is not a tenant block", ws.svc))?;
+    let rule = |accept, to: Vec<String>| EgressRule {
+        accept,
+        to,
+        protocol: None,
+        port: None,
+    };
+    let dns = |protocol| EgressRule {
+        protocol: Some(protocol),
+        port: Some(53),
+        ..rule(true, vec![format!("{gateway}/32")])
+    };
+    let own = destination::cut(
+        vec![(u32::from(block.base), block.prefix)],
+        [Ipv4Addr::from(subnet | 0xff)],
+    )
+    .into_iter()
+    .map(|(ip, length)| format!("{}/{length}", Ipv4Addr::from(ip)))
+    .collect();
+    let mut rules = vec![
+        dns("udp"),
+        dns("tcp"),
+        rule(true, own),
+        rule(false, FLOOR.map(String::from).to_vec()),
+        rule(false, vec![format!("{}/24", Ipv4Addr::from(subnet))]),
+    ];
+    if !site.public.is_empty() {
+        let public = site.public.iter().map(|ip| format!("{ip}/32")).collect();
+        rules.push(rule(false, public));
+    }
+    if ws.internet {
+        rules.push(rule(true, Vec::new()));
+    }
+    rules.push(rule(false, Vec::new()));
+    Ok(rules)
 }
 
 /// A slot as root's ledger records it.
