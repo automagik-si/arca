@@ -80,6 +80,16 @@ impl std::fmt::Debug for Start {
     }
 }
 
+impl Request {
+    /// The one role that takes this request; `None` when both do. Every new request names its role here.
+    pub fn role(&self) -> Option<Role> {
+        match self {
+            Self::Hello | Self::Identity(_) => None,
+            Self::Start(_) | Self::Wait { .. } | Self::Logs | Self::Status => Some(Role::Runner),
+        }
+    }
+}
+
 /// One answer. Fields a request does not use are absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -170,6 +180,13 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
     let mut body = None;
     let answer = match request {
         Err(error) => Response::failed(format!("not a request: {error}")),
+        Ok(request) if request.role().is_some_and(|role| role != guest.role()) => Response::failed(
+            match guest.role() {
+                Role::Runner => "a job machine takes no workspace request",
+                Role::Workspace => "a workspace machine runs no job runner",
+            }
+            .to_string(),
+        ),
         Ok(Request::Hello) => Response {
             ready: Some(guest.ready()),
             version: Some(VERSION.to_string()),
