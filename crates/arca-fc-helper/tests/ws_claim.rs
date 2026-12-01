@@ -569,6 +569,7 @@ fn the_rbd_tool_maps_exclusively_as_the_ceph_client_incus() {
 }
 
 #[test]
+#[ignore = "needs a block device node in /dev, which CI's test sandbox lacks: run it with --ignored on a host"]
 fn a_mappings_holders_are_the_processes_with_its_device_open() {
     // A block device of this host stands in for the mapping: `holders` reads its number from the mapping's `major`
     // and `minor`, and the processes' open files from `/proc`, here a scratch one whose descriptors are links.
