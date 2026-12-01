@@ -185,6 +185,145 @@ pub fn rule(fields: Value) -> Value {
     out
 }
 
+/// What one rule of a NIC's policy is for. A workspace's rule list ([`TenantPolicy::workspace_rules`]) keeps every
+/// purpose but the three only an Incus NIC has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// The service subnet outside the tenant's block, or the subnets a job machine reaches nothing of.
+    OutsideBlock,
+    /// DHCP on the bridge gateway. Incus only: a workspace's address is static.
+    Dhcp,
+    /// DNS on the bridge gateway.
+    Dns,
+    /// The private ranges outside the service subnet, CGNAT (the tailnet), link-local and loopback.
+    PrivateRanges,
+    /// All IPv6.
+    Ipv6,
+    /// Multicast, broadcast, this-network and reserved.
+    Special,
+    /// The host's own addresses, the bridge gateway among them.
+    Host,
+    /// One of the four rules of a private address the node's config names for a service. Incus only: no service with
+    /// a block has one.
+    PrivateAddress,
+    /// A linked service: tcp out to it on its port, or in from it to a granted port.
+    Link,
+    /// Everything no reject before it closes.
+    Internet,
+    /// The bridge gateway to droidd's port or a health check's. Incus only: a workspace takes nothing new from the host.
+    Management,
+    /// The node's front service to the declared ports.
+    Front,
+}
+
+/// One rule of a NIC's policy: what it is for, and the fields of the Incus ACL rule it is written as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyRule {
+    pub purpose: Purpose,
+    /// An allow, else a reject.
+    pub allow: bool,
+    /// The one address the rule takes traffic from, as `a.b.c.d/32`, or empty for any.
+    pub source: String,
+    /// The ranges the rule names, each `a.b.c.d/n` or `::/0`; none for any.
+    pub destination: Vec<String>,
+    /// `tcp`, `udp`, `icmp4`, or empty for any.
+    pub protocol: &'static str,
+    /// The destination ports, each `n` or `a-b`; none for any.
+    pub ports: Vec<String>,
+    pub description: String,
+}
+
+impl PolicyRule {
+    pub fn new(
+        purpose: Purpose,
+        allow: bool,
+        destination: Vec<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        PolicyRule {
+            purpose,
+            allow,
+            source: String::new(),
+            destination,
+            protocol: "",
+            ports: Vec::new(),
+            description: description.into(),
+        }
+    }
+
+    /// The rule for `protocol` only, and for `ports` (written as Incus writes them, comma-separated) when not empty.
+    pub fn on(mut self, protocol: &'static str, ports: &str) -> Self {
+        self.protocol = protocol;
+        self.ports = ports
+            .split(',')
+            .filter(|port| !port.is_empty())
+            .map(String::from)
+            .collect();
+        self
+    }
+
+    /// The rule for traffic from `address` only.
+    pub fn from_address(mut self, address: impl std::fmt::Display) -> Self {
+        self.source = format!("{address}/32");
+        self
+    }
+
+    /// The rule as Incus reads it ([`rule`]).
+    pub fn acl(&self) -> Value {
+        rule(
+            json!({"action": if self.allow { "allow" } else { "reject" },
+            "source": self.source, "destination": self.destination.join(","),
+            "protocol": self.protocol, "destination_port": self.ports.join(","),
+            "description": self.description}),
+        )
+    }
+}
+
+/// Rules as Incus reads them, in their order.
+pub fn acl(rules: &[PolicyRule]) -> Vec<Value> {
+    rules.iter().map(PolicyRule::acl).collect()
+}
+
+/// The structured policy of a NIC on the managed service bridge: its ingress and egress rules, in the order an ACL
+/// gives them to Incus. A service's ACL is written from it, and a workspace's table from its rule list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TenantPolicy {
+    pub ingress: Vec<PolicyRule>,
+    pub egress: Vec<PolicyRule>,
+}
+
+impl TenantPolicy {
+    pub fn acl_ingress(&self) -> Vec<Value> {
+        acl(&self.ingress)
+    }
+
+    pub fn acl_egress(&self) -> Vec<Value> {
+        acl(&self.egress)
+    }
+
+    /// The rules a workspace's table is built from: the policy without what only an Incus NIC has. A workspace has a
+    /// static address and asks no DHCP, a service with a block has no config-named private address, and the host
+    /// opens nothing new into a workspace. Every other rule stays, in its order.
+    pub fn workspace_rules(&self) -> TenantPolicy {
+        let kept = |rules: &[PolicyRule]| {
+            rules
+                .iter()
+                .filter(|rule| {
+                    !matches!(
+                        rule.purpose,
+                        Purpose::Dhcp | Purpose::PrivateAddress | Purpose::Management
+                    )
+                })
+                .cloned()
+                .collect()
+        };
+        TenantPolicy {
+            ingress: kept(&self.ingress),
+            egress: kept(&self.egress),
+        }
+    }
+}
+
 /// The egress rules of a NIC on the managed service bridge, whose gateway is `gateway`: reject private ranges outside
 /// the service /24 before allowing internet traffic. With `tenant`, the NIC is a tenant's: it also rejects the service
 /// /24 outside the tenant's block, and it never has a destination.
@@ -205,6 +344,16 @@ pub fn egress_rules(
     tenant_block: Option<Block>,
     destinations: &[Destination],
 ) -> Vec<Value> {
+    acl(&egress_policy(gateway, hosts, tenant_block, destinations))
+}
+
+/// [`egress_rules`] as the policy's rules.
+pub fn egress_policy(
+    gateway: Ipv4Addr,
+    hosts: &Value,
+    tenant_block: Option<Block>,
+    destinations: &[Destination],
+) -> Vec<PolicyRule> {
     egress_rules_for(gateway, hosts, tenant_block, destinations, true)
 }
 
@@ -228,6 +377,23 @@ pub fn function_egress_rules(
     links: &[Destination],
     internet: bool,
 ) -> Vec<Value> {
+    acl(&function_egress_policy(
+        gateway,
+        hosts,
+        destinations,
+        links,
+        internet,
+    ))
+}
+
+/// [`function_egress_rules`] as the policy's rules.
+pub fn function_egress_policy(
+    gateway: Ipv4Addr,
+    hosts: &Value,
+    destinations: &[Destination],
+    links: &[Destination],
+    internet: bool,
+) -> Vec<PolicyRule> {
     let mut rules = egress_rules_for(gateway, hosts, None, destinations, false);
     let own = u32::from(gateway) & 0xffffff00;
     let mut closed = destination::node_own(hosts);
@@ -248,11 +414,15 @@ pub fn function_egress_rules(
             .map(u16::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        rules.push(rule(
-            json!({"action":"allow", "destination":format!("{address}/32"),
-            "protocol":"tcp", "destination_port":named,
-            "description":format!("the linked service at {address}, tcp port {named}")}),
-        ));
+        rules.push(
+            PolicyRule::new(
+                Purpose::Link,
+                true,
+                vec![format!("{address}/32")],
+                format!("the linked service at {address}, tcp port {named}"),
+            )
+            .on("tcp", &named),
+        );
     }
     if internet {
         // A definition that names the internet lets out what a service's last rule lets out, less the service subnet:
@@ -265,10 +435,13 @@ pub fn function_egress_rules(
         let internet = destination::cut(destination::without(0, own, 24), opened.keys().copied())
             .into_iter()
             .map(|(ip, length)| format!("{}/{length}", Ipv4Addr::from(ip)))
-            .collect::<Vec<_>>()
-            .join(",");
-        rules.push(rule(json!({"action":"allow", "destination":internet,
-            "description":"internet: every public address, named in the function's definition"})));
+            .collect();
+        rules.push(PolicyRule::new(
+            Purpose::Internet,
+            true,
+            internet,
+            "internet: every public address, named in the function's definition",
+        ));
     }
     rules
 }
@@ -280,7 +453,13 @@ pub fn function_egress_rules(
 /// service, no tenant and no other job machine, and it never has a destination. DHCP and DNS on the gateway pass as
 /// they do for a tenant's service, through the rules Incus keeps for a bridge's own address.
 pub fn job_egress_rules(gateway: Ipv4Addr, closed: &[String], hosts: &Value) -> Vec<Value> {
-    egress_rules_inside(gateway, hosts, Inside::Nothing(closed), &[], true)
+    acl(&egress_rules_inside(
+        gateway,
+        hosts,
+        Inside::Nothing(closed),
+        &[],
+        true,
+    ))
 }
 
 /// What a NIC on the bridge may reach inside the service subnet besides the gateway's DHCP and DNS.
@@ -302,7 +481,7 @@ fn egress_rules_for(
     tenant_block: Option<Block>,
     destinations: &[Destination],
     internet: bool,
-) -> Vec<Value> {
+) -> Vec<PolicyRule> {
     let inside = tenant_block.map_or(Inside::Neighbours, Inside::Block);
     egress_rules_inside(gateway, hosts, inside, destinations, internet)
 }
@@ -313,7 +492,7 @@ fn egress_rules_inside(
     inside: Inside<'_>,
     destinations: &[Destination],
     internet: bool,
-) -> Vec<Value> {
+) -> Vec<PolicyRule> {
     let own = u32::from(gateway) & 0xffffff00;
     let mut host4 = std::collections::BTreeSet::from([gateway]);
     host4.extend(
@@ -349,20 +528,16 @@ fn egress_rules_inside(
         .into_iter()
         .map(|(ip, length)| format!("{}/{length}", Ipv4Addr::from(ip)))
         .collect::<Vec<_>>();
-    let host_list = host4
-        .iter()
-        .map(|ip| format!("{ip}/32"))
-        .collect::<Vec<_>>()
-        .join(",");
+    let host_list = host4.iter().map(|ip| format!("{ip}/32")).collect();
     let mut tenant = Vec::new();
     let closed = match inside {
         Inside::Neighbours => None,
         Inside::Block(block) => Some((
-            block.outside().join(","),
+            block.outside(),
             "the service subnet outside this tenant's block",
         )),
         Inside::Nothing(closed) => Some((
-            closed.join(","),
+            closed.to_vec(),
             "the job machines' whole subnet and the node's service subnet: a job machine has no block of its own",
         )),
     };
@@ -371,38 +546,66 @@ fn egress_rules_inside(
         // weighs a reject above an allow, so the gateway stays rejected as it is for every service, and its DHCP and
         // DNS answer through the rules Incus keeps for a bridge's own address; the allows state that those two are
         // meant to pass.
-        tenant.push(rule(json!({"action":"reject",
-            "destination":rejected,
-            "description":description})));
-        for (protocol, port, what) in [
-            ("udp", "67", "DHCP"),
-            ("udp", "53", "DNS"),
-            ("tcp", "53", "DNS"),
+        tenant.push(PolicyRule::new(
+            Purpose::OutsideBlock,
+            false,
+            rejected,
+            description,
+        ));
+        for (purpose, protocol, port, what) in [
+            (Purpose::Dhcp, "udp", "67", "DHCP"),
+            (Purpose::Dns, "udp", "53", "DNS"),
+            (Purpose::Dns, "tcp", "53", "DNS"),
         ] {
-            tenant.push(rule(
-                json!({"action":"allow", "destination":format!("{gateway}/32"),
-                "protocol":protocol, "destination_port":port,
-                "description":format!("{what} on the bridge gateway")}),
-            ));
+            tenant.push(
+                PolicyRule::new(
+                    purpose,
+                    true,
+                    vec![format!("{gateway}/32")],
+                    format!("{what} on the bridge gateway"),
+                )
+                .on(protocol, port),
+            );
         }
     }
     let mut rules = tenant;
-    rules.extend(vec![
-        rule(
-            json!({"action":"reject", "destination":rejected.join(","), "description":"RFC1918 outside the service subnet, CGNAT (tailnet), link-local, loopback"}),
+    let special = [
+        "224.0.0.0/4",
+        "255.255.255.255/32",
+        "0.0.0.0/8",
+        "240.0.0.0/4",
+    ];
+    rules.extend([
+        PolicyRule::new(
+            Purpose::PrivateRanges,
+            false,
+            rejected,
+            "RFC1918 outside the service subnet, CGNAT (tailnet), link-local, loopback",
         ),
-        rule(
-            json!({"action":"reject", "destination":"::/0", "description":"all IPv6 (IPv4-only bridge), host addresses included"}),
+        PolicyRule::new(
+            Purpose::Ipv6,
+            false,
+            vec!["::/0".into()],
+            "all IPv6 (IPv4-only bridge), host addresses included",
         ),
-        rule(
-            json!({"action":"reject", "destination":"224.0.0.0/4,255.255.255.255/32,0.0.0.0/8,240.0.0.0/4", "description":"multicast, broadcast, this-network, reserved (as desktops)"}),
+        PolicyRule::new(
+            Purpose::Special,
+            false,
+            special.map(String::from).to_vec(),
+            "multicast, broadcast, this-network, reserved (as desktops)",
         ),
-        rule(
-            json!({"action":"reject", "destination":host_list, "description":"host addresses, the bridge gateway among them"}),
+        PolicyRule::new(
+            Purpose::Host,
+            false,
+            host_list,
+            "host addresses, the bridge gateway among them",
         ),
     ]);
     for (address, ports) in &open {
-        let to = format!("{address}/32");
+        let to = || vec![format!("{address}/32")];
+        let private = |allow, description: String| {
+            PolicyRule::new(Purpose::PrivateAddress, allow, to(), description)
+        };
         let named = ports
             .iter()
             .map(u16::to_string)
@@ -411,37 +614,32 @@ fn egress_rules_inside(
         let others = destination::other_ports(ports);
         // An empty port list means every port: no rule is written for an address whose ports leave none over.
         if !others.is_empty() {
-            rules.push(rule(json!({"action":"reject", "destination":to,
-                "protocol":"tcp", "destination_port":others,
-                "description":format!("the private address {address}: every tcp port but {named}")})));
+            let what = format!("the private address {address}: every tcp port but {named}");
+            rules.push(private(false, what).on("tcp", &others));
         }
-        rules.push(rule(
-            json!({"action":"reject", "destination":to, "protocol":"udp",
-            "description":format!("the private address {address}: udp")}),
-        ));
-        rules.push(rule(
-            json!({"action":"reject", "destination":to, "protocol":"icmp4",
-            "description":format!("the private address {address}: icmp")}),
-        ));
-        rules.push(rule(json!({"action":"allow", "destination":to,
-            "protocol":"tcp", "destination_port":named,
-            "description":format!("the private address {address}, tcp port {named}, named in the node's config")})));
+        rules.push(private(false, format!("the private address {address}: udp")).on("udp", ""));
+        rules.push(private(false, format!("the private address {address}: icmp")).on("icmp4", ""));
+        let what =
+            format!("the private address {address}, tcp port {named}, named in the node's config");
+        rules.push(private(true, what).on("tcp", &named));
     }
     if !internet {
         return rules;
     }
     if open.is_empty() {
-        rules.push(rule(json!({"action":"allow", "description":"internet"})));
+        rules.push(PolicyRule::new(Purpose::Internet, true, vec![], "internet"));
     } else {
         // Every address but the opened ones. An empty destination would match them too, and with them every IP
         // protocol no reject can name.
         let internet = destination::cut(vec![(0, 0)], open.keys().copied())
             .into_iter()
             .map(|(ip, length)| format!("{}/{length}", Ipv4Addr::from(ip)))
-            .collect::<Vec<_>>()
-            .join(",");
-        rules.push(rule(
-            json!({"action":"allow", "destination":internet, "description":"internet"}),
+            .collect();
+        rules.push(PolicyRule::new(
+            Purpose::Internet,
+            true,
+            internet,
+            "internet",
         ));
     }
     rules

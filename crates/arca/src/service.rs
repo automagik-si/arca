@@ -1034,33 +1034,46 @@ fn apply_vm(ctx: &mut Ctx<'_>, cfg: &ServiceConfig, vm: &Vm) -> Result<(), Plugi
 
 /// The ACL's ingress rules: the bridge gateway reaches a declared management port, and each link opens its port.
 pub fn ingress(cfg: &ServiceConfig) -> Vec<Value> {
+    acl(&ingress_policy(cfg))
+}
+
+/// [`ingress`] as the policy's rules.
+fn ingress_policy(cfg: &ServiceConfig) -> Vec<PolicyRule> {
+    let allow = |purpose, source: &str, port: String, description: String| {
+        PolicyRule::new(purpose, true, vec![], description)
+            .from_address(source)
+            .on("tcp", &port)
+    };
     let mut rules = Vec::new();
     if let Some(port) = cfg.droidd_port {
-        rules.push(rule(json!({
-            "action": "allow",
-            "source": format!("{}/32", cfg.gateway),
-            "protocol": "tcp",
-            "destination_port": port.to_string(),
-            "description": format!("droidd from the host bridge address to port {port}"),
-            "state": "enabled"
-        })));
+        let what = format!("droidd from the host bridge address to port {port}");
+        rules.push(allow(
+            Purpose::Management,
+            &cfg.gateway,
+            port.to_string(),
+            what,
+        ));
     }
     if let Some(port) = cfg.health.as_ref().map(|health| health.port)
         && Some(port) != cfg.droidd_port
         && !cfg.has_health_proxy(port)
     {
-        rules.push(rule(json!({
-            "action": "allow",
-            "source": format!("{}/32", cfg.gateway),
-            "protocol": "tcp",
-            "destination_port": port.to_string(),
-            "description": format!("health check from the host bridge address to port {port}"),
-            "state": "enabled"
-        })));
+        let what = format!("health check from the host bridge address to port {port}");
+        rules.push(allow(
+            Purpose::Management,
+            &cfg.gateway,
+            port.to_string(),
+            what,
+        ));
     }
     for grant in &cfg.incoming {
-        rules.push(rule(json!({"action":"allow","source":format!("{}/32",grant.address),"protocol":"tcp",
-            "destination_port":grant.port.to_string(),"description":format!("link from {} to port {}",grant.address,grant.port),"state":"enabled"})));
+        let what = format!("link from {} to port {}", grant.address, grant.port);
+        rules.push(allow(
+            Purpose::Link,
+            &grant.address,
+            grant.port.to_string(),
+            what,
+        ));
     }
     // The front reaches the declared application ports, excluding the host's control port.
     if let Some(front) = cfg.tenant.as_ref().and_then(|tenant| tenant.front.as_ref())
@@ -1074,18 +1087,31 @@ pub fn ingress(cfg: &ServiceConfig) -> Vec<Value> {
             .collect::<Vec<_>>()
             .join(",");
         if !ports.is_empty() {
-            rules.push(rule(json!({"action":"allow","source":format!("{front}/32"),"protocol":"tcp",
-                "destination_port":ports,"description":"the node's front service to the declared ports","state":"enabled"})));
+            let what = "the node's front service to the declared ports".to_string();
+            rules.push(allow(Purpose::Front, front, ports, what));
         }
     }
     rules
 }
 
-use arca_netproject::tenant::rule;
+use arca_netproject::tenant::{PolicyRule, Purpose, TenantPolicy, acl};
+
+/// The structured policy of a service's NIC: its ACL is written from it, and a workspace's table from its rule list.
+pub fn policy(cfg: &ServiceConfig, hosts: &Value) -> TenantPolicy {
+    TenantPolicy {
+        ingress: ingress_policy(cfg),
+        egress: egress_policy(cfg, hosts),
+    }
+}
 
 /// Reject private ranges outside this service /24 before allowing internet traffic. A tenant's service also rejects
 /// the service /24 outside its tenant's block.
 pub fn egress(cfg: &ServiceConfig, hosts: &Value) -> Vec<Value> {
+    acl(&egress_policy(cfg, hosts))
+}
+
+/// [`egress`] as the policy's rules.
+fn egress_policy(cfg: &ServiceConfig, hosts: &Value) -> Vec<PolicyRule> {
     let gateway = cfg.gateway.parse::<Ipv4Addr>().expect("validated gateway");
     let block = match cfg.tenant_block() {
         Some(Ok(block)) => Some(block),
@@ -1094,7 +1120,7 @@ pub fn egress(cfg: &ServiceConfig, hosts: &Value) -> Vec<Value> {
     // A function reaches only what its definition names: its linked services, its destinations, and the internet
     // when the definition names it.
     if let Some(function) = &cfg.function {
-        return arca_netproject::tenant::function_egress_rules(
+        return arca_netproject::tenant::function_egress_policy(
             gateway,
             hosts,
             &cfg.destinations,
@@ -1121,9 +1147,9 @@ pub fn egress(cfg: &ServiceConfig, hosts: &Value) -> Vec<Value> {
         );
         open.sort();
         open.dedup();
-        return arca_netproject::tenant::egress_rules(gateway, hosts, block, &open);
+        return arca_netproject::tenant::egress_policy(gateway, hosts, block, &open);
     }
-    arca_netproject::tenant::egress_rules(gateway, hosts, block, &cfg.destinations)
+    arca_netproject::tenant::egress_policy(gateway, hosts, block, &cfg.destinations)
 }
 
 /// A tenant's NIC also filters IPv6. The managed bridge has no IPv6 address, so the NIC is given none, and Incus then
@@ -4695,5 +4721,200 @@ mod redaction_tests {
             !shown.contains(first) && !shown.contains(&folded),
             "the line with two spaces is in the failure's words"
         );
+    }
+}
+
+#[cfg(test)]
+mod tenant_policy_tests {
+    use super::*;
+
+    /// The node's own addresses as Incus reports them: an uplink, a tailnet address, the service bridge and an IPv6 one.
+    fn hosts() -> Value {
+        json!([
+            "198.51.100.7/24",
+            "203.0.113.9/32",
+            "192.0.2.1/24",
+            "2001:db8::1/64"
+        ])
+    }
+
+    /// Four services of two tenants on one service subnet: a workspace and its Incus peer, each granting a sibling one
+    /// port, the sibling granting both its database port, and a service of another tenant with no link.
+    fn shapes() -> Vec<(&'static str, ServiceConfig)> {
+        let service = |name: &str,
+                       tenant: &str,
+                       block: &str,
+                       ip: &str,
+                       port: u16,
+                       from: &[(&str, u16)]| {
+            let incoming = from
+                .iter()
+                .map(|(address, port)| json!({"consumer":"c", "address":address, "port":port, "uuid":"u", "providerUuid":"p"}))
+                .collect::<Vec<_>>();
+            serde_json::from_value::<ServiceConfig>(json!({
+                "name":name, "template":"app", "instance":format!("{name}-{tenant}"), "ipv4":ip, "ports":[port],
+                "incoming":incoming, "created":0, "source":{}, "pool":"default",
+                "project":format!("arcak-t-{tenant}"), "bridge":BRIDGE, "gateway":"192.0.2.1",
+                "tenant":{"id":tenant, "block":block, "front":"192.0.2.10"}
+            }))
+            .unwrap()
+        };
+        vec![
+            (
+                "workspace",
+                service(
+                    "ws",
+                    "aaaaaaaa",
+                    "192.0.2.240/28",
+                    "192.0.2.241",
+                    3082,
+                    &[("192.0.2.243", 8080)],
+                ),
+            ),
+            (
+                "peer",
+                service(
+                    "peer",
+                    "aaaaaaaa",
+                    "192.0.2.240/28",
+                    "192.0.2.242",
+                    3082,
+                    &[("192.0.2.243", 8080)],
+                ),
+            ),
+            (
+                "sibling",
+                service(
+                    "db",
+                    "aaaaaaaa",
+                    "192.0.2.240/28",
+                    "192.0.2.243",
+                    5432,
+                    &[("192.0.2.241", 5432), ("192.0.2.242", 5432)],
+                ),
+            ),
+            (
+                "other",
+                service(
+                    "app",
+                    "bbbbbbbb",
+                    "192.0.2.224/28",
+                    "192.0.2.225",
+                    3082,
+                    &[],
+                ),
+            ),
+        ]
+    }
+
+    /// Today's ACL of each shape, as the kernel gave it to Incus before the structured policy: one rule a line.
+    fn golden() -> Value {
+        serde_json::from_str(include_str!("../tests/golden/tenant-acl.json")).unwrap()
+    }
+
+    #[test]
+    fn four_tenant_service_shapes_keep_their_acl_byte_for_byte() {
+        let golden = golden();
+        for (name, cfg) in shapes() {
+            for (direction, rules) in [
+                ("ingress", ingress(&cfg)),
+                ("egress", egress(&cfg, &hosts())),
+            ] {
+                assert_eq!(
+                    serde_json::to_string(&rules).unwrap(),
+                    serde_json::to_string(&golden[name][direction]).unwrap(),
+                    "{name} {direction}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_tenant_policy_writes_the_acl_of_four_tenant_service_shapes_byte_for_byte() {
+        let golden = golden();
+        for (name, cfg) in shapes() {
+            let policy = policy(&cfg, &hosts());
+            for (direction, rules) in [
+                ("ingress", policy.acl_ingress()),
+                ("egress", policy.acl_egress()),
+            ] {
+                assert_eq!(
+                    serde_json::to_string(&rules).unwrap(),
+                    serde_json::to_string(&golden[name][direction]).unwrap(),
+                    "{name} {direction}"
+                );
+            }
+        }
+    }
+
+    /// A workspace's rule list keeps its tenant's rejects, DNS on the bridge gateway, the internet, its links and the
+    /// front, each as the policy has it and in its order. It has no DHCP item, no management port from the host, and
+    /// no private address named in the node's config, even for a service that has one.
+    #[test]
+    fn a_workspaces_rule_list_has_no_private_address_dhcp_or_management_item() {
+        use Purpose::*;
+        let purposes =
+            |rules: &[PolicyRule]| rules.iter().map(|rule| rule.purpose).collect::<Vec<_>>();
+        for (name, mut cfg) in shapes() {
+            cfg.health = Some(PortHealth {
+                port: 8443,
+                http_path: None,
+            });
+            let policy = policy(&cfg, &hosts());
+            assert!(
+                policy.egress.iter().any(|rule| rule.purpose == Dhcp),
+                "{name}"
+            );
+            assert!(
+                policy.ingress.iter().any(|rule| rule.purpose == Management),
+                "{name}"
+            );
+            let list = policy.workspace_rules();
+            assert_eq!(
+                purposes(&list.egress),
+                [
+                    OutsideBlock,
+                    Dns,
+                    Dns,
+                    PrivateRanges,
+                    Ipv6,
+                    Special,
+                    Host,
+                    Internet
+                ],
+                "{name}"
+            );
+            let mut ingress = vec![Link; cfg.incoming.len()];
+            ingress.push(Front);
+            assert_eq!(purposes(&list.ingress), ingress, "{name}");
+            let kept = |kept: &[PolicyRule], all: &[PolicyRule]| {
+                let mut all = all.iter();
+                kept.iter().all(|rule| all.any(|other| other == rule))
+            };
+            assert!(kept(&list.egress, &policy.egress) && kept(&list.ingress, &policy.ingress));
+        }
+        let (_, mut own) = shapes().remove(0);
+        own.tenant = None;
+        own.project = PROJECT.into();
+        own.destinations = vec![arca_netproject::destination::Destination {
+            address: Ipv4Addr::new(10, 4, 0, 9),
+            port: 443,
+        }];
+        let policy = policy(&own, &hosts());
+        assert_eq!(
+            policy
+                .egress
+                .iter()
+                .filter(|rule| rule.purpose == PrivateAddress)
+                .count(),
+            4
+        );
+        let list = policy.workspace_rules();
+        assert!(
+            list.egress
+                .iter()
+                .all(|rule| !matches!(rule.purpose, PrivateAddress | Dhcp))
+        );
+        assert_eq!(list.egress.len(), policy.egress.len() - 4);
     }
 }
