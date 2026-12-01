@@ -16,6 +16,11 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+mod workspace;
+pub use workspace::{
+    DATA_DISK, WORKSPACE_GATEWAY, WorkspaceCommand, WorkspaceNetwork, WorkspaceRule, workspace_tap,
+};
+
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -253,10 +258,16 @@ pub fn table_name(pool: &str) -> String {
 /// One command of the helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    Workspace(WorkspaceCommand),
     /// The pool's nftables table and IPv4 forwarding.
-    NetUp { pool: String, subnet: Subnet },
+    NetUp {
+        pool: String,
+        subnet: Subnet,
+    },
     /// Deletes the pool's table.
-    NetDown { pool: String },
+    NetDown {
+        pool: String,
+    },
     /// The key of a class's snapshot, and whether the store has it.
     Key {
         pool: String,
@@ -295,11 +306,19 @@ pub enum Command {
         key: String,
     },
     /// Deletes the pool's snapshots whose key is not one of `keys`.
-    Prune { pool: String, keys: Vec<String> },
+    Prune {
+        pool: String,
+        keys: Vec<String>,
+    },
     /// Kills a jail's processes, deletes its tap and its folder.
-    End { pool: String, name: String },
+    End {
+        pool: String,
+        name: String,
+    },
     /// The pool's jails.
-    List { pool: String },
+    List {
+        pool: String,
+    },
 }
 
 fn plain(text: &str, max: usize) -> bool {
@@ -462,6 +481,7 @@ impl Command {
             ["list", pool] => Self::List {
                 pool: pool_ok(pool)?,
             },
+            ["workspace", rest @ ..] => Self::Workspace(WorkspaceCommand::parse(rest)?),
             [] => return Err("no command".to_string()),
             [word, ..] => {
                 return Err(format!(
@@ -476,6 +496,11 @@ impl Command {
     /// The helper's arguments for this command: `parse` reads them back to the same command.
     pub fn args(&self) -> Vec<String> {
         let words: Vec<String> = match self {
+            Self::Workspace(command) => {
+                let mut words = vec!["workspace".into()];
+                words.extend(command.args());
+                words
+            }
             Self::NetUp { pool, subnet } => vec!["net-up".into(), pool.clone(), subnet.to_string()],
             Self::NetDown { pool } => vec!["net-down".into(), pool.clone()],
             Self::Key {
@@ -838,14 +863,7 @@ fn cgroup(cgroups: &Path, name: &str) -> PathBuf {
 fn make_tap(pool: &str, subnet: &Subnet, slot: u32, uid: u32, gid: u32) -> Result<(), String> {
     let tap = tap_name(pool, slot);
     let _ = sh("ip", &["link", "del", &tap]);
-    let (uid, gid) = (uid.to_string(), gid.to_string());
-    sh(
-        "ip",
-        &[
-            "tuntap", "add", "dev", &tap, "mode", "tap", "user", &uid, "group", &gid,
-        ],
-    )?;
-    let _ = fs::write(format!("/proc/sys/net/ipv6/conf/{tap}/disable_ipv6"), "1");
+    add_tap(&tap, uid, gid)?;
     sh(
         "ip",
         &[
@@ -857,6 +875,18 @@ fn make_tap(pool: &str, subnet: &Subnet, slot: u32, uid: u32, gid: u32) -> Resul
         ],
     )?;
     sh("ip", &["link", "set", &tap, "up"])
+}
+
+fn add_tap(tap: &str, uid: u32, gid: u32) -> Result<(), String> {
+    let (uid, gid) = (uid.to_string(), gid.to_string());
+    sh(
+        "ip",
+        &[
+            "tuntap", "add", "dev", tap, "mode", "tap", "user", &uid, "group", &gid,
+        ],
+    )?;
+    let _ = fs::write(format!("/proc/sys/net/ipv6/conf/{tap}/disable_ipv6"), "1");
+    Ok(())
 }
 
 /// The jailer's command for a jail whose files are in place.
@@ -929,7 +959,14 @@ pub fn start_jail(
 ) -> Result<(), String> {
     folder(&cgroups.join(PARENT_CGROUP), FOLDER_MODE)?;
     let group = cgroup(cgroups, name);
+    if pool == workspace::MARK {
+        workspace::enable_memory(cgroups)?;
+    }
     folder(&group, FOLDER_MODE)?;
+    if pool == workspace::MARK {
+        fs::write(group.join("memory.max"), (5_u64 << 30).to_string())
+            .map_err(|error| format!("workspace cgroup memory limit: {error}"))?;
+    }
     let left = procs(&group)?;
     if !left.is_empty() {
         return Err(format!(
@@ -1316,7 +1353,11 @@ fn end_locked(
 ) -> Result<(), String> {
     let jail = settings.jail(name);
     end_cgroup(cgroups, &cgroup(cgroups, name)).map_err(|why| format!("the jail {name}: {why}"))?;
-    end_tap(&jail.join("arca-slot"), net, ip, pool)?;
+    if pool == workspace::MARK {
+        workspace::clean_tap(&jail, name)?;
+    } else {
+        end_tap(&jail.join("arca-slot"), net, ip, pool)?;
+    }
     // Only "not found" is a folder removed already: a folder that cannot be examined is no answer.
     match fs::remove_dir_all(&jail) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -1458,6 +1499,7 @@ fn end_cgroup(root: &Path, group: &Path) -> Result<(), String> {
 /// Does one command as root, with the helper's settings. Its answer is what the helper prints.
 pub fn execute(settings: &Settings, command: &Command) -> Result<String, String> {
     match command {
+        Command::Workspace(command) => workspace::execute(settings, command),
         Command::NetUp { pool, subnet } => {
             fs::write("/proc/sys/net/ipv4/ip_forward", "1")
                 .map_err(|error| format!("IPv4 forwarding: {error}"))?;

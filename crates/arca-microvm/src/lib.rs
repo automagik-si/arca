@@ -9,3 +9,183 @@ pub mod journal;
 pub mod reconcile;
 pub mod start;
 pub mod stop;
+
+use std::path::PathBuf;
+
+use arca_runners::firecracker::helper::{Command, Helper, WorkspaceCommand, WorkspaceNetwork};
+use arca_runners::launcher::LaunchError;
+use serde::Deserialize;
+
+pub struct Workspace<'a> {
+    pub helper: &'a dyn Helper,
+    pub id: &'a str,
+    pub kernel: &'a str,
+}
+
+#[derive(Deserialize)]
+pub struct Inspection {
+    pub root: PathBuf,
+    #[serde(default)]
+    pub running: bool,
+}
+
+impl Workspace<'_> {
+    pub fn create(&self) -> Result<(), LaunchError> {
+        self.command(WorkspaceCommand::Create(self.id.into()))
+    }
+
+    pub fn inspect(&self) -> Result<Inspection, LaunchError> {
+        self.run(&WorkspaceCommand::Inspect(self.id.into()))
+    }
+
+    pub fn network(&self, rules: WorkspaceNetwork) -> Result<(), LaunchError> {
+        self.command(WorkspaceCommand::Network(self.id.into(), rules))
+    }
+
+    pub fn remove(&self) -> Result<(), LaunchError> {
+        self.stop()?;
+        self.command(WorkspaceCommand::Remove(self.id.into()))
+    }
+
+    fn run(&self, command: &WorkspaceCommand) -> Result<Inspection, LaunchError> {
+        let answer = self.helper.run(&Command::Workspace(command.clone()))?;
+        serde_json::from_str(&answer)
+            .map_err(|error| LaunchError(format!("workspace helper response: {error}")))
+    }
+
+    fn command(&self, command: WorkspaceCommand) -> Result<(), LaunchError> {
+        self.helper.run(&Command::Workspace(command)).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::Mutex;
+
+    use arca_fc_agent::{Identity, Request, WorkspaceStart};
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Fake {
+        calls: Mutex<Vec<&'static str>>,
+        stopped: bool,
+    }
+
+    impl Helper for Fake {
+        fn run(&self, command: &Command) -> Result<String, LaunchError> {
+            let mut calls = self.calls.lock().unwrap();
+            match command {
+                Command::Workspace(WorkspaceCommand::Boot { .. }) => {
+                    calls.push("map and jail");
+                    Ok(json!({"root":"/jail/root"}).to_string())
+                }
+                Command::Workspace(WorkspaceCommand::Inspect(_)) => {
+                    calls.push("inspect");
+                    Ok(json!({"root":"/jail/root","running":!self.stopped}).to_string())
+                }
+                Command::Workspace(WorkspaceCommand::Clean(_)) => {
+                    calls.push("wait for exit, clean and unmap");
+                    Ok(String::new())
+                }
+                _ => panic!("unexpected helper command"),
+            }
+        }
+    }
+
+    #[test]
+    fn cold_boot_then_identity_then_application_and_readiness() {
+        let fake = Fake::default();
+        let workspace = Workspace {
+            helper: &fake,
+            id: "test-id",
+            kernel: "vmlinux",
+        };
+        let steps = RefCell::new(Vec::new());
+        let address = "192.0.2.10".parse().unwrap();
+        let dns = "192.0.2.1".parse().unwrap();
+        workspace
+            .start_with(
+                "workspace.ext4",
+                WorkspaceNetwork {
+                    address,
+                    dns,
+                    ingress: vec![],
+                    egress: vec![],
+                },
+                Identity {
+                    hostname: "workspace".into(),
+                    machine_id: "1".repeat(32),
+                    seed: "2".repeat(128),
+                    unix_ms: 1,
+                    address: format!("{address}/32"),
+                    gateway: dns.to_string(),
+                    dns: vec![dns.to_string()],
+                },
+                WorkspaceStart {
+                    settings: json!({}),
+                    secrets: Default::default(),
+                },
+                |_, _| {
+                    assert_eq!(*fake.calls.lock().unwrap(), ["map and jail"]);
+                    steps.borrow_mut().push("boot");
+                    Ok(())
+                },
+                |_, request| {
+                    steps.borrow_mut().push(match request {
+                        Request::Hello => "agent",
+                        Request::Identity(_) => "identity",
+                        Request::WorkspaceStart(_) => "settings and start",
+                        Request::WorkspaceReady => "ready",
+                        _ => panic!("unexpected agent request"),
+                    });
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            steps.into_inner(),
+            ["boot", "agent", "identity", "settings and start", "ready"]
+        );
+    }
+
+    #[test]
+    fn guest_shutdown_precedes_exit_and_unmap() {
+        let fake = Fake::default();
+        let workspace = Workspace {
+            helper: &fake,
+            id: "test-id",
+            kernel: "vmlinux",
+        };
+        assert!(
+            workspace
+                .stop_with(|_| {
+                    assert_eq!(*fake.calls.lock().unwrap(), ["inspect"]);
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            ["inspect", "wait for exit, clean and unmap"]
+        );
+    }
+
+    #[test]
+    fn a_failed_shutdown_leaves_the_running_workspace_mapped() {
+        let fake = Fake::default();
+        let workspace = Workspace {
+            helper: &fake,
+            id: "test-id",
+            kernel: "vmlinux",
+        };
+        assert!(
+            workspace
+                .stop_with(|_| Err(LaunchError("guest timed out".into())))
+                .is_err()
+        );
+        assert_eq!(*fake.calls.lock().unwrap(), ["inspect", "inspect"]);
+    }
+}

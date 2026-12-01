@@ -1,0 +1,24 @@
+[Unit]
+Description=Automagik workspace
+RequiresMountsFor=/data
+
+[Service]
+User=workspace
+WorkingDirectory=/opt/automagik
+Environment=HOME=/data DSH_HOME=/data/dsh AUTOMAGIK_HOME=/data AUTOMAGIK_BOTS_HOME=/data/bots
+Environment=AUTOMAGIK_MULTIUSER=0 AUTOMAGIK_GATE_IMAGE=1 AUTOMAGIK_WORKSPACE=/data/workspace
+Environment=AUTOMAGIK_PNPM=/usr/local/bin/pnpm HERDR_APP_HOME=/data/herdr-app AUTOMAGIK_CALLER_KEYS=/caller-keys/caller-keys.json
+Environment=XDG_RUNTIME_DIR=/run/automagik HC_RUNTIME=/run/automagik/herdr-core HC_SESSION=automagik-server
+Environment=NODE_ENV=production DO_NOT_TRACK=1 PATH=/nodejs/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/run/arca/dsh.env
+RuntimeDirectory=automagik
+RuntimeDirectoryMode=0700
+PrivateTmp=yes
+PrivatePIDs=yes
+ProtectSystem=strict
+BindPaths=/data/automagik:/data
+BindReadOnlyPaths=/data/caller-keys:/caller-keys /run/workspace-secrets:/run/arca-secrets
+ReadWritePaths=/data
+ExecStart=/usr/bin/tini -- /nodejs/bin/node /opt/automagik/entrypoint.mjs
+Restart=on-failure
+TimeoutStopSec=15s

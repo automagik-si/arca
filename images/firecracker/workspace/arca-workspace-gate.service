@@ -1,0 +1,21 @@
+[Unit]
+Description=Automagik Cloud gate
+RequiresMountsFor=/data
+After=arca-workspace-dsh.service
+
+[Service]
+User=workspace
+WorkingDirectory=/opt/automagik
+Environment=HOME=/data AUTOMAGIK_HOME=/data AUTOMAGIK_GATE_IMAGE=1 AUTOMAGIK_GATE_ENABLED=1
+Environment=AUTOMAGIK_GATE_MULTIUSER=1 AUTOMAGIK_GATE_HOST=127.0.0.1 AUTOMAGIK_GATE_PORT=3082
+Environment=AUTOMAGIK_GATE_CALLER_PUBLIC=/caller-keys PATH=/nodejs/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/run/arca/gate.env
+PrivateTmp=yes
+PrivatePIDs=yes
+ProtectSystem=strict
+BindPaths=/data/gate:/data /data/caller-keys:/caller-keys
+BindReadOnlyPaths=/data/automagik/gate-view:/dsh-view
+ReadWritePaths=/data /caller-keys
+ExecStart=/usr/bin/tini -- /nodejs/bin/node /opt/automagik/gate-entrypoint.mjs
+Restart=on-failure
+TimeoutStopSec=15s

@@ -607,6 +607,46 @@ impl Shared {
     }
 }
 
+/// Configures the devices shared by a class boot and a workspace cold boot, then starts the VM.
+pub fn cold_boot(
+    root: &Path,
+    cpu: u32,
+    mib: u64,
+    boot_args: &str,
+    tap: &str,
+    data_disk: Option<&str>,
+) -> Result<(), LaunchError> {
+    let socket = root.join(API_SOCKET);
+    api::wait_socket(&socket, Duration::from_secs(10))?;
+    let put = |path: &str, body: Value| api::call(&socket, "PUT", path, Some(&body)).map(|_| ());
+    put("/machine-config", machine_config(cpu, mib))?;
+    put(
+        "/boot-source",
+        json!({ "kernel_image_path": KERNEL, "boot_args": boot_args }),
+    )?;
+    put(
+        "/drives/rootfs",
+        json!({ "drive_id": "rootfs", "path_on_host": ROOT_DISK, "is_root_device": true, "is_read_only": data_disk.is_some() }),
+    )?;
+    if let Some(disk) = data_disk {
+        put(
+            "/drives/data",
+            json!({ "drive_id": "data", "path_on_host": disk,
+            "is_root_device": false, "is_read_only": false, "cache_type": "Writeback" }),
+        )?;
+    }
+    put(
+        "/network-interfaces/eth0",
+        json!({ "iface_id": "eth0", "host_dev_name": tap, "guest_mac": GUEST_MAC }),
+    )?;
+    put(
+        "/vsock",
+        json!({ "guest_cid": GUEST_CID, "uds_path": VSOCK_SOCKET }),
+    )?;
+    put("/entropy", json!({}))?;
+    put("/actions", json!({ "action_type": "InstanceStart" }))
+}
+
 /// The most of Firecracker's log a failure quotes.
 const LOG_QUOTED: u64 = 64 * 1024;
 
@@ -644,28 +684,7 @@ impl Shared {
     fn boot_class(&self, cpu: u32, mib: u64, slot: u32, root: &Path) -> Result<(), LaunchError> {
         {
             let socket = root.join(API_SOCKET);
-            api::wait_socket(&socket, Duration::from_secs(10))?;
-            let put =
-                |path: &str, body: Value| api::call(&socket, "PUT", path, Some(&body)).map(|_| ());
-            put("/machine-config", machine_config(cpu, mib))?;
-            put(
-                "/boot-source",
-                json!({ "kernel_image_path": KERNEL, "boot_args": BOOT_ARGS }),
-            )?;
-            put(
-                "/drives/rootfs",
-                json!({ "drive_id": "rootfs", "path_on_host": ROOT_DISK, "is_root_device": true, "is_read_only": false }),
-            )?;
-            put(
-                "/network-interfaces/eth0",
-                json!({ "iface_id": "eth0", "host_dev_name": tap_name(&self.pool, slot), "guest_mac": GUEST_MAC }),
-            )?;
-            put(
-                "/vsock",
-                json!({ "guest_cid": GUEST_CID, "uds_path": VSOCK_SOCKET }),
-            )?;
-            put("/entropy", json!({}))?;
-            put("/actions", json!({ "action_type": "InstanceStart" }))?;
+            cold_boot(root, cpu, mib, BOOT_ARGS, &tap_name(&self.pool, slot), None)?;
             let vsock = root.join(VSOCK_SOCKET);
             let until = Instant::now() + self.waits.boot;
             loop {
