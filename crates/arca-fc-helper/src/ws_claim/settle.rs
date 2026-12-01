@@ -99,6 +99,43 @@ pub(crate) fn recover_pending(
     }
 }
 
+/// A bound claim, an `in_use` one, or a `crash_orphan` with no removal mark, of this boot: kept while its map token is
+/// at its lifetime as its workspace's one mapping as claimed (a crash orphan's also when nothing of its workspace is
+/// mapped: its release withdraws it); anything else is a `hard_anomaly`.
+pub(crate) fn check_live(
+    host: &WsHost<'_>,
+    held: &Held<'_>,
+    claim: &mut Claim,
+) -> Result<Outcome, String> {
+    let life = match (claim.bound(), claim.fence.as_ref()) {
+        (Some(life), _) => life,
+        (None, Some(fence)) => match fence.seen {
+            Some(seen) => seen,
+            None => return Ok(Outcome::Kept("no lifetime to check".to_string())),
+        },
+        (None, None) => return Ok(Outcome::Kept("no lifetime to check".to_string())),
+    };
+    let found = inventory(host)?;
+    let orphan = claim.kind() == Some(FenceKind::CrashOrphan);
+    match sole(&found, claim, life) {
+        Ok(()) => Ok(Outcome::Kept(format!("{} is its own", device(life)))),
+        Err("token_missing") if orphan && split(&found, claim).1.is_empty() => Ok(Outcome::Kept(
+            "nothing of it is mapped: its release withdraws it".to_string(),
+        )),
+        Err(reason) => fenced(
+            held,
+            claim,
+            FenceKind::HardAnomaly,
+            reason,
+            Some(life),
+            &format!(
+                "{} is not its workspace's one mapping as claimed",
+                device(life)
+            ),
+        ),
+    }
+}
+
 /// A claim of this boot marked `removing` (a removal cut short: an unmap's, or a crash orphan's release). Any mapping of
 /// its workspace without its map token is a `hard_anomaly` first, before anything is removed. Its map token still
 /// mapped: the removal is finished by `resume` (`None` keeps it for the crash orphan's release, once it is checked as
