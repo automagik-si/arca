@@ -799,4 +799,74 @@ mod tests {
             assert!(refused.contains(A), "{what}: {refused}");
         }
     }
+
+    /// One stopped or not yet claimed workspace never fails the file, and one slot's mismatch ladders that slot alone.
+    #[test]
+    fn an_unclaimed_entry_is_skipped_and_a_slot_the_file_leaves_out_ladders_alone() {
+        let site = site();
+        let c = "c0ffee00c0ffee00c0ffee00c0ffee00";
+        let d = "d00d0000d00d0000d00d0000d00d0000";
+        let mut file: Value = serde_json::from_slice(&golden()).unwrap();
+        let mut more = |svc: &str, tenant: &str, block: &str, addr: &str| {
+            let ws = json!({"svc": svc, "tenant": tenant, "block": block, "addr": addr, "internet": true,
+                "incoming": [], "front": null});
+            file["workspaces"].as_array_mut().unwrap().push(ws);
+        };
+        more(c, "aaaaaaaa", "192.0.2.240/28", "192.0.2.244");
+        more(d, "bbbbbbbb", "192.0.2.224/28", "192.0.2.226");
+        let file = parse(&serde_json::to_vec(&file).unwrap(), &site).expect("four workspaces");
+        let slot = |slot, svc: &str, tenant: &str, block: &str, last| Slot {
+            slot,
+            svc: svc.into(),
+            tenant: tenant.into(),
+            block: block.into(),
+            addr: Ipv4Addr::new(192, 0, 2, last),
+        };
+        let ledger = [
+            slot(1, A, "aaaaaaaa", "192.0.2.240/28", 241),
+            slot(2, c, "aaaaaaaa", "192.0.2.240/28", 246),
+            slot(
+                3,
+                "eeee0000eeee0000eeee0000eeee0000",
+                "aaaaaaaa",
+                "192.0.2.240/28",
+                245,
+            ),
+            slot(5, B, "cccccccc", "192.0.2.224/28", 225),
+        ];
+        let got = plan(&file, &ledger);
+        assert_eq!(got.skipped, [d.to_string()]);
+        let ladder = |why: &'static str| move |outcome: &Outcome| matches!(outcome, Outcome::Ladder(said) if said.contains(why));
+        assert_eq!(got.slots.len(), 4);
+        assert_eq!(got.slots[0], (1, Outcome::Apply(0)));
+        assert!(
+            got.slots[1].0 == 2 && ladder("address")(&got.slots[1].1),
+            "{:?}",
+            got.slots[1]
+        );
+        assert!(
+            got.slots[2].0 == 3 && ladder("not in the policy")(&got.slots[2].1),
+            "{:?}",
+            got.slots[2]
+        );
+        assert!(
+            got.slots[3].0 == 5 && ladder("tenant")(&got.slots[3].1),
+            "{:?}",
+            got.slots[3]
+        );
+        let twice = plan(
+            &file,
+            &[
+                ledger[0].clone(),
+                slot(4, A, "aaaaaaaa", "192.0.2.240/28", 241),
+            ],
+        );
+        assert!(
+            twice
+                .slots
+                .iter()
+                .all(|(_, outcome)| ladder("another slot")(outcome)),
+            "{twice:?}"
+        );
+    }
 }
