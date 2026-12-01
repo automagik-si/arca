@@ -149,12 +149,12 @@ impl Role {
         }
     }
 
-    /// The role named by the kernel command line, given as the result of reading it.
+    /// The role named by the kernel command line, given as the result of reading it. A line that could not be read or
+    /// is not text names no role: only a line that was read and names none is a runner's.
     pub fn from_kernel(read: io::Result<Vec<u8>>) -> Result<Self, String> {
-        let line = read
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .unwrap_or_default();
+        let bytes = read.map_err(|error| format!("the kernel command line: {error}"))?;
+        let line = String::from_utf8(bytes)
+            .map_err(|error| format!("the kernel command line is not text: {error}"))?;
         Ok(Self::from_cmdline(&line))
     }
 }

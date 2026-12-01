@@ -45,10 +45,16 @@ impl Default for SystemGuest {
 }
 
 impl SystemGuest {
-    /// The agent of the machine it runs in, in the role its kernel command line names.
+    /// The agent of the machine it runs in, in the role its kernel command line names. When that line cannot be read,
+    /// the agent serves nothing: it ends the process rather than guess a role.
     pub fn new() -> Self {
-        let role = Role::from_kernel(fs::read("/proc/cmdline")).unwrap_or(Role::Runner);
-        Self::with(role, Box::new(Host))
+        match Role::from_kernel(fs::read("/proc/cmdline")) {
+            Ok(role) => Self::with(role, Box::new(Host)),
+            Err(error) => {
+                eprintln!("arca-fc-agent: no role, serving nothing: {error}");
+                std::process::exit(1);
+            }
+        }
     }
 
     /// The agent in `role`, acting through `machine`.
