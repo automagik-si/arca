@@ -14,7 +14,7 @@
 //! image and its id but no device yet, and recovery acts only on a mapping a claim proves: that image with that id,
 //! the image itself, mapped once (and at the claim's device when it names one). A mapping no claim names is never
 //! unmapped, whatever its image; a device number is never trusted alone, since the kernel reuses numbers; the unmap
-//! names the image, after the number is checked once more; every doubt is refused and reported ([`settle`]).
+//! names the image, after the number is checked once more; every doubt is refused and reported (`settle`).
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -272,7 +272,8 @@ pub struct Claim {
     pub pool: String,
     pub image: String,
     pub image_id: String,
-    /// The mapping's device, `/dev/rbd<N>`.
+    /// The mapping's device, `/dev/rbd<N>`. None while its map is under way, or after a crash left it: only
+    /// recovery (`settle`) acts on such a claim; no other step may take a device from it.
     pub device: Option<String>,
 }
 
@@ -639,7 +640,7 @@ pub fn ws_map(
     )
 }
 
-/// Unmaps workspace `svc`'s volume and removes its claim, as [`settle`] does: only its own proven mapping, once
+/// Unmaps workspace `svc`'s volume and removes its claim, as `settle` does: only its own proven mapping, once
 /// nothing holds it. No claim: nothing of it is mapped by the helper, and nothing is touched.
 pub fn ws_unmap(host: &WsHost<'_>, svc: &str) -> Result<String, String> {
     let svc = svc_ok(svc)?;
@@ -654,7 +655,7 @@ pub fn ws_unmap(host: &WsHost<'_>, svc: &str) -> Result<String, String> {
     }
 }
 
-/// Ends the maps a crash left before their claim named a device: [`settle`] for each claim without one. A claim with
+/// Ends the maps a crash left before their claim named a device: `settle` for each claim without one. A claim with
 /// a device is never this verb's, and a mapping no claim names is never touched, whatever its image or number. The
 /// answer names the workspaces swept and those refused (an unreadable claim among them), with why.
 pub fn ws_sweep(host: &WsHost<'_>) -> Result<String, String> {
