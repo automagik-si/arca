@@ -480,12 +480,50 @@ pub struct Plan {
     pub skipped: Vec<String>,
 }
 
-/// Each slot of a read file against root's ledger.
-pub fn plan(_file: &WorkspaceNet, _ledger: &[Slot]) -> Plan {
-    Plan {
-        slots: Vec::new(),
-        skipped: Vec::new(),
-    }
+/// Each slot of a read file against root's ledger. A slot whose workspace the file leaves out or names twice, or names
+/// with another tenant, block or address than the ledger's, ladders alone, and so do slots that share a workspace or an
+/// address; a workspace with no slot is skipped. None of them refuses the file.
+pub fn plan(file: &WorkspaceNet, ledger: &[Slot]) -> Plan {
+    let shared = |hit: &dyn Fn(&Slot) -> bool| ledger.iter().filter(|slot| hit(slot)).count() > 1;
+    let slots = ledger
+        .iter()
+        .map(|slot| {
+            let named = file
+                .workspaces
+                .iter()
+                .enumerate()
+                .filter(|(_, ws)| ws.svc == slot.svc);
+            let ladder = |why: &str| Outcome::Ladder(why.into());
+            let outcome = if shared(&|other| other.svc == slot.svc) {
+                ladder("its workspace holds another slot too")
+            } else if shared(&|other| other.addr == slot.addr) {
+                ladder("its address is another slot's too")
+            } else {
+                match named.collect::<Vec<_>>()[..] {
+                    [] => ladder("its workspace is not in the policy"),
+                    [(_, ws)] if ws.tenant != slot.tenant => {
+                        ladder("the policy names another tenant than its claim")
+                    }
+                    [(_, ws)] if ws.block != slot.block => {
+                        ladder("the policy names another block than its tenant's")
+                    }
+                    [(_, ws)] if ws.addr != slot.addr => {
+                        ladder("the policy names another address than its slot's")
+                    }
+                    [(index, _)] => Outcome::Apply(index),
+                    _ => ladder("the policy names its workspace twice"),
+                }
+            };
+            (slot.slot, outcome)
+        })
+        .collect();
+    let skipped = file
+        .workspaces
+        .iter()
+        .filter(|ws| ledger.iter().all(|slot| slot.svc != ws.svc))
+        .map(|ws| ws.svc.clone())
+        .collect();
+    Plan { slots, skipped }
 }
 
 #[cfg(test)]
