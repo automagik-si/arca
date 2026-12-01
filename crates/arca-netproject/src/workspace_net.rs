@@ -610,4 +610,118 @@ mod tests {
         assert!(held.is_ok());
         assert_eq!(held, unheld);
     }
+
+    /// A policy rule as the chain step it means, read independently of [`step`].
+    fn as_step(rule: &PolicyRule) -> EgressRule {
+        EgressRule {
+            accept: rule.allow,
+            to: rule.destination.clone(),
+            protocol: (!rule.protocol.is_empty()).then_some(rule.protocol),
+            port: rule.ports.first().map(|port| port.parse().unwrap()),
+        }
+    }
+
+    fn drop_to(to: Vec<String>) -> EgressRule {
+        EgressRule {
+            accept: false,
+            to,
+            protocol: None,
+            port: None,
+        }
+    }
+
+    /// The blocks a test workspace takes, each with its address: a /28, and the subnet's top /29, which holds its last
+    /// address.
+    fn blocks(site: &Site) -> [(String, Ipv4Addr); 2] {
+        [
+            (format!("{}/28", at(site, 240)), at(site, 241)),
+            (format!("{}/29", at(site, 248)), at(site, 249)),
+        ]
+    }
+
+    /// The host address lists a node goes through: as the receipt has them, one gone, one new, one inside the
+    /// workspace's block (`own`), and one inside a neighbour's.
+    fn host_inputs(site: &Site, own: Ipv4Addr) -> Vec<(&'static str, Value)> {
+        let [first, second] = RECEIPT;
+        vec![
+            ("as the receipt has them", hosts(site, &RECEIPT)),
+            ("one left the node", hosts(site, &[first])),
+            ("a new one", hosts(site, &[first, second, NEW])),
+            ("one inside its block", hosts(site, &[first, second, own])),
+            (
+                "one inside a neighbour's block",
+                hosts(site, &[first, second, at(site, 226)]),
+            ),
+        ]
+    }
+
+    /// A workspace's egress chain is its tenant builder's rules, each once, in the builder's order, and the two
+    /// additions [`egress`] names, where it names them: the DNS allows first, the subnet's last address dropped before
+    /// the first other allow. Nothing else is added, moved or left out.
+    #[test]
+    fn a_workspaces_egress_is_its_tenant_policy_and_the_named_additions_only() {
+        let mut wrong = Vec::new();
+        for site in [site(), private_site(), special_site()] {
+            for (block, addr) in blocks(&site) {
+                for (input, hosts) in host_inputs(&site, Ipv4Addr::from(u32::from(addr) + 1)) {
+                    for internet in [true, false] {
+                        let tenant = TenantPolicy {
+                            ingress: Vec::new(),
+                            egress: egress_policy(
+                                gateway(&site),
+                                &hosts,
+                                parse_block(&block, &site.cidr),
+                                &[],
+                            ),
+                        }
+                        .workspace_rules()
+                        .egress
+                        .into_iter()
+                        .filter(|rule| internet || rule.purpose != Purpose::Internet)
+                        .collect::<Vec<_>>();
+                        let dns = |rule: &&PolicyRule| rule.purpose == Purpose::Dns;
+                        // The builder's own order already holds every reject before every allow but the DNS ones.
+                        let others = tenant.iter().filter(|rule| !dns(rule));
+                        if others
+                            .skip_while(|rule| !rule.allow)
+                            .any(|rule| !rule.allow)
+                        {
+                            wrong
+                                .push(format!("{}: the builder allows before a reject", site.cidr));
+                        }
+                        let mut want = tenant.iter().filter(dns).map(as_step).collect::<Vec<_>>();
+                        want.extend(
+                            tenant
+                                .iter()
+                                .filter(|rule| !dns(rule) && !rule.allow)
+                                .map(as_step),
+                        );
+                        want.push(drop_to(vec![format!("{}/32", at(&site, 255))]));
+                        want.extend(
+                            tenant
+                                .iter()
+                                .filter(|rule| !dns(rule) && rule.allow)
+                                .map(as_step),
+                        );
+                        want.push(drop_to(Vec::new()));
+                        let ws = Workspace {
+                            svc: A.into(),
+                            tenant: "aaaaaaaa".into(),
+                            block: block.clone(),
+                            addr,
+                            internet,
+                            incoming: Vec::new(),
+                            front: None,
+                        };
+                        let got = egress(&ws, &site, &hosts);
+                        if got.as_ref() != Ok(&want) {
+                            wrong
+                                .push(format!("{} {block} {input} {internet}: {got:?}", site.cidr));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
