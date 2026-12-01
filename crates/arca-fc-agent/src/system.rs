@@ -151,6 +151,14 @@ fn write(path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
     fs::rename(&part, path).map_err(|error| format!("{path}: {error}"))
 }
 
+/// The unit whose activity means the machine can take its work.
+fn ready_unit(role: Role) -> &'static str {
+    match role {
+        Role::Runner => "docker.service",
+        Role::Workspace => "multi-user.target",
+    }
+}
+
 impl Guest for SystemGuest {
     fn role(&self) -> Role {
         self.role
@@ -162,7 +170,10 @@ impl Guest for SystemGuest {
         }
         let ready = self
             .machine
-            .run("systemctl", &["is-active", "--quiet", "docker.service"])
+            .run(
+                "systemctl",
+                &["is-active", "--quiet", ready_unit(self.role)],
+            )
             .is_ok();
         if ready {
             self.ready.store(true, Ordering::SeqCst);
