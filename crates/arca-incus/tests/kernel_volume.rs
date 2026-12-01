@@ -370,3 +370,50 @@ fn a_removal_replayed_after_its_volume_is_gone_is_done_and_sends_no_write() {
     assert!(replay.is_ok(), "the replay is done: {replay:?}");
     assert_eq!(writes(&fake), before, "the replay sends no write");
 }
+
+#[test]
+fn an_old_removal_never_deletes_a_volume_made_again_at_its_address() {
+    let (_dir, fake) = start("again");
+    let kept = volumes(&fake);
+    let old = kept.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
+    kept.delete(&old, &removal()).expect("removed");
+    let again = kept.create(PROJECT, POOL, "ws-aa", GIB);
+    again.expect("made again, same size and mark");
+    let before = writes(&fake);
+    refused(kept.delete(&old, &removal()));
+    assert_eq!(writes(&fake), before);
+}
+
+#[test]
+fn a_removal_never_deletes_a_volume_changed_since_its_read_nor_after_its_own_mark() {
+    let mut deleted = Vec::new();
+    for (tag, marked, change) in [
+        ("description", false, json!({"description": "kept"})),
+        ("config", false, json!({"config": {"user.note": "kept"}})),
+        ("marked-description", true, json!({"description": "kept"})),
+        (
+            "marked-config",
+            true,
+            json!({"config": {"user.note": "kept"}}),
+        ),
+    ] {
+        let (_dir, fake) = start(tag);
+        let kept = volumes(&fake);
+        let made = kept.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
+        if marked {
+            fake.set_reject_delete("ws-aa");
+            assert!(kept.delete(&made, &removal()).is_err());
+            fake.clear_reject_delete();
+        }
+        by_hand(&fake, "PATCH", &path("ws-aa"), change);
+        let before = writes(&fake);
+        let result = kept.delete(&made, &removal());
+        if !matches!(result, Err(IncusError::Refused(_))) || writes(&fake) != before {
+            deleted.push(format!("{tag}: {result:?}"));
+        }
+    }
+    assert!(
+        deleted.is_empty(),
+        "a changed volume was not kept: {deleted:?}"
+    );
+}
