@@ -517,3 +517,23 @@ fn a_removal_keeps_the_volumes_description_through_its_retiring_mark_and_finishe
         "{gone:?}"
     );
 }
+
+#[test]
+fn a_volume_name_create_refuses_is_refused_by_every_call_before_any_request_and_one_it_takes_is_removed()
+ {
+    let (_dir, fake) = start("names");
+    let kept = volumes(&fake);
+    for name in ["ws:one".to_string(), "w".repeat(129), "..".to_string()] {
+        refused(kept.create(PROJECT, POOL, &name, GIB));
+        refused(kept.read(PROJECT, POOL, &name));
+    }
+    assert!(fake.requests().is_empty(), "{:?}", fake.requests());
+    let longest = "w".repeat(128);
+    let made = kept.create(PROJECT, POOL, &longest, GIB).expect("made");
+    kept.delete(&made, &removal()).expect("the name create took is removed");
+    let gone = incus_reads(&fake, &longest);
+    assert!(
+        matches!(gone, Err(IncusError::Status { code: 404, .. })),
+        "{gone:?}"
+    );
+}
