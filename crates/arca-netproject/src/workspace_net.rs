@@ -1269,4 +1269,39 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
+
+    /// A record's block is one of the subnet's tenant blocks before any arithmetic on it runs: a prefix out of range,
+    /// or a base off its boundary or off the subnet, is a render error that names the workspace, never a panic.
+    #[test]
+    fn a_record_block_out_of_range_is_refused_before_any_arithmetic() {
+        let site = site();
+        let policy = policy(&site, block(&site, 240, 28), &[], "3082");
+        let mut records = [0, 1, 8, 24, 27, 30, 31, 32, 33, 64, u32::MAX]
+            .map(|prefix| (Ipv4Addr::new(192, 0, 2, 240), prefix))
+            .to_vec();
+        records.extend([
+            (Ipv4Addr::new(192, 0, 2, 241), 28),
+            (Ipv4Addr::new(198, 51, 100, 240), 28),
+        ]);
+        let mut wrong = Vec::new();
+        for (base, prefix) in records {
+            let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let source = Source {
+                    svc: A,
+                    tenant: "aaaaaaaa",
+                    block: Block { base, prefix },
+                    addr: Ipv4Addr::new(192, 0, 2, 241),
+                    policy: &policy,
+                    front_held: false,
+                };
+                render(42, &site, &[source])
+            }));
+            match rendered {
+                Ok(Err(why)) if why.contains(A) => {}
+                Ok(other) => wrong.push(format!("{base}/{prefix}: {other:?}")),
+                Err(_) => wrong.push(format!("{base}/{prefix}: the render panicked")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
