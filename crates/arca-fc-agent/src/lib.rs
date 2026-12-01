@@ -340,9 +340,17 @@ mod tests {
     #[derive(Default)]
     struct Recorded {
         identity: Mutex<Option<Identity>>,
+        workspace: bool,
     }
 
     impl Guest for Recorded {
+        fn role(&self) -> Role {
+            if self.workspace {
+                Role::Workspace
+            } else {
+                Role::Runner
+            }
+        }
         fn ready(&self) -> bool {
             true
         }
@@ -446,6 +454,34 @@ mod tests {
             Role::Runner,
             "a guest is a runner by default"
         );
+    }
+
+    #[test]
+    fn a_32_address_is_taken_by_the_workspace_role_only() {
+        let routed = Identity {
+            address: "192.0.2.10/32".to_string(),
+            gateway: "169.254.1.1".to_string(),
+            ..identity()
+        };
+        let runner = Recorded::default();
+        let (refused, _) = round(&runner, &Request::Identity(routed.clone()));
+        assert!(!refused.ok, "a runner takes no /32");
+        assert_eq!(*runner.identity.lock().expect("lock"), None);
+        let workspace = Recorded {
+            workspace: true,
+            ..Recorded::default()
+        };
+        let (taken, _) = round(&workspace, &Request::Identity(routed.clone()));
+        assert!(taken.ok, "{:?}", taken.error);
+        assert_eq!(*workspace.identity.lock().expect("lock"), Some(routed));
+        for prefix in ["31", "7"] {
+            let odd = Identity {
+                address: format!("192.0.2.10/{prefix}"),
+                ..identity()
+            };
+            let (answer, _) = round(&workspace, &Request::Identity(odd));
+            assert!(!answer.ok, "/{prefix}");
+        }
     }
 
     #[test]

@@ -502,4 +502,25 @@ mod tests {
         let upper = Record::with_file("/etc/machine-id", &PID1_ID.to_uppercase());
         apply_identity(Role::Workspace, &identity("192.0.2.10/32"), &upper).expect("same id");
     }
+
+    #[test]
+    fn the_workspace_routes_a_32_address_through_an_onlink_gateway() {
+        let route = |address| {
+            let machine = Record::with_file("/etc/machine-id", PID1_ID);
+            apply_identity(Role::Workspace, &identity(address), &machine).expect("applied");
+            machine
+                .steps()
+                .into_iter()
+                .find(|step| step.starts_with("run ip route"))
+                .expect("a route")
+        };
+        assert_eq!(
+            route("192.0.2.10/32"),
+            "run ip route replace default via 169.254.1.1 dev eth0 onlink"
+        );
+        assert_eq!(
+            route("192.0.2.10/30"),
+            "run ip route replace default via 169.254.1.1 dev eth0"
+        );
+    }
 }
