@@ -650,6 +650,13 @@ impl Kernel {
                 why: "the waiting proposal names an action the verifier does not know".to_string(),
             })
         })?;
+        // No terminal answer approves a passkey-only action, the admin token's or a signed-in session's: the proposal
+        // keeps waiting for the owner's passkey and no grant is armed.
+        if terminal.is_some() && statement_action.passkey_only() {
+            return Err(ActionApprovalError::Approval(
+                statement_action.passkey_only_refusal(),
+            ));
+        }
         let grant = fresh_grant().ok_or_else(|| {
             ActionApprovalError::Store(KernelError::Io {
                 path: ACTION_PROPOSALS_FILE.to_string(),
