@@ -1215,7 +1215,8 @@ mod tests {
             ],
             skipped: vec![d.into(), d.into()],
         };
-        // A named twice ladders, B applies; two slots on one address both ladder, B applies.
+        // A named twice ladders, B applies; two slots on one address both ladder, B applies; two slots of one workspace
+        // at two addresses both ladder, B applies.
         let twice = Plan {
             slots: vec![
                 (1, ladder("the policy names its workspace twice")),
@@ -1231,6 +1232,14 @@ mod tests {
             ],
             skipped: vec![],
         };
+        let claimed_twice = Plan {
+            slots: vec![
+                (1, ladder("its workspace holds another slot too")),
+                (2, ladder("its workspace holds another slot too")),
+                (5, Outcome::Apply(1)),
+            ],
+            skipped: vec![],
+        };
         for (what, file, ledger, expected) in [
             ("stale entries", with(&stale), ledger.to_vec(), expected),
             (
@@ -1242,8 +1251,18 @@ mod tests {
             (
                 "two slots on one address",
                 with(&[(c, "241")]),
-                vec![sa, slot(2, c, "aaaaaaaa", "240/28", 241), sb],
+                vec![
+                    sa.clone(),
+                    slot(2, c, "aaaaaaaa", "240/28", 241),
+                    sb.clone(),
+                ],
                 shared,
+            ),
+            (
+                "two slots of one workspace",
+                with(&[]),
+                vec![sa, slot(2, A, "aaaaaaaa", "240/28", 242), sb],
+                claimed_twice,
             ),
         ] {
             match file {
