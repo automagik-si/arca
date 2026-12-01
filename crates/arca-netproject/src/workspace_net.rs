@@ -1896,4 +1896,44 @@ mod tests {
             parse(over.as_bytes())
         );
     }
+
+    /// A held front is held to the front's bounds before the file leaves it out: a workspace whose front is not the
+    /// node's, or names more ports than a front holds, is left out and named, held or not, and A's bytes stand.
+    #[test]
+    fn a_held_front_is_checked_before_it_is_left_out() {
+        let site = site();
+        let hosts = hosts(&site, &RECEIPT);
+        let policies = golden_policies(&site, &hosts);
+        let [b, a] = golden_sources(&policies, true)[..] else {
+            unreachable!()
+        };
+        let alone = render(43, &site, &hosts, &[a]).map(|rendered| rendered.bytes);
+        let mut old = policy(&site, &hosts, "192.0.2.224/28", &[], &[3082]);
+        for rule in &mut old.ingress {
+            if rule.purpose == Purpose::Front {
+                rule.source = "192.0.2.11/32".into();
+            }
+        }
+        let nine = policy(
+            &site,
+            &hosts,
+            "192.0.2.224/28",
+            &[],
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+        );
+        let mut wrong = Vec::new();
+        for (case, policy) in [
+            ("at the receipt's previous front", &old),
+            ("nine ports", &nine),
+        ] {
+            match render(43, &site, &hosts, &[a, Source { policy, ..b }]) {
+                Ok(rendered)
+                    if Ok(&rendered.bytes) == alone.as_ref()
+                        && rendered.refused.len() == 1
+                        && rendered.refused[0].0 == B => {}
+                other => wrong.push(format!("{case}: {other:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
