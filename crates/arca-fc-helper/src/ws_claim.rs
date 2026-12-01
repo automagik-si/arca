@@ -1144,13 +1144,60 @@ fn read_mapping(host: &WsHost<'_>, id: u32) -> Result<Option<Mapping>, String> {
     }))
 }
 
+/// Whether the missing device list means krbd is not loaded, shown positively: krbd's bus folder (which krbd makes
+/// when it loads and keeps while it is loaded) is not among the buses, the bus folder lists buses, and the block view,
+/// read whole, has no `rbd<N>` disk. Anything else (krbd's bus folder there without its list, no bus folder or no
+/// buses listed, a block view that cannot be read or that shows an `rbd` disk) is a view that cannot be trusted: an
+/// error.
+fn krbd_unloaded(host: &WsHost<'_>) -> Result<(), String> {
+    let devices = &host.devices;
+    let untrusted = |why: String| {
+        format!(
+            "{} is missing and {why}: the mappings cannot be listed",
+            devices.display()
+        )
+    };
+    let krbd = devices.parent().unwrap_or(devices);
+    let buses = krbd.parent().unwrap_or(krbd);
+    match fs::symlink_metadata(krbd) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err(untrusted(format!("{} is there", krbd.display()))),
+        Err(error) => return Err(untrusted(format!("{}: {error}", krbd.display()))),
+    }
+    let listed = fs::read_dir(buses)
+        .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+        .map_err(|error| untrusted(format!("{}: {error}", buses.display())))?;
+    if listed.is_empty() {
+        return Err(untrusted(format!("{} lists no bus", buses.display())));
+    }
+    let blocks = &host.blocks;
+    let disks = fs::read_dir(blocks)
+        .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+        .map_err(|error| untrusted(format!("{}: {error}", blocks.display())))?;
+    for disk in disks {
+        let name = disk.file_name();
+        let rbd = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("rbd"))
+            .is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            });
+        if rbd {
+            return Err(untrusted(format!("{} lists {name:?}", blocks.display())));
+        }
+    }
+    Ok(())
+}
+
 /// Every krbd mapping of the host, read whole, or an error: an inventory that cannot be read whole proves nothing.
-/// No list at all is no mapping (krbd is not loaded).
+/// No device list is no mapping only when krbd is shown not loaded ([`krbd_unloaded`]).
 fn inventory(host: &WsHost<'_>) -> Result<Vec<Mapping>, String> {
     let devices = &host.devices;
     let entries = match fs::read_dir(devices) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return krbd_unloaded(host).map(|()| Vec::new());
+        }
         Err(error) => return Err(format!("{}: {error}", devices.display())),
     };
     let mut found = Vec::new();
