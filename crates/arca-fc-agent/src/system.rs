@@ -345,6 +345,9 @@ impl Guest for SystemGuest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Request, Response};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
 
     /// A machine that records every action and changes nothing.
     #[derive(Default)]
@@ -352,7 +355,7 @@ mod tests {
         files: Vec<(&'static str, String)>,
         steps: Mutex<Vec<String>>,
         /// Units `systemctl is-active` reports inactive; every other unit is active.
-        inactive: Vec<&'static str>,
+        inactive: Arc<Mutex<Vec<&'static str>>>,
     }
 
     impl Record {
@@ -380,7 +383,10 @@ mod tests {
         fn run(&self, program: &str, args: &[&str]) -> Result<(), String> {
             self.step(format!("run {program} {}", args.join(" ")));
             match args.last() {
-                Some(unit) if program == "systemctl" && self.inactive.contains(unit) => {
+                Some(unit)
+                    if program == "systemctl"
+                        && self.inactive.lock().expect("lock").contains(unit) =>
+                {
                     Err(format!("{unit} is inactive"))
                 }
                 _ => Ok(()),
@@ -453,7 +459,7 @@ mod tests {
     fn the_workspace_is_ready_once_multi_user_is_active_and_never_waits_for_docker() {
         let ready = |role, inactive| {
             let machine = Record {
-                inactive,
+                inactive: Arc::new(Mutex::new(inactive)),
                 ..Record::default()
             };
             SystemGuest::with(role, Box::new(machine)).ready()
@@ -462,6 +468,48 @@ mod tests {
         assert!(!ready(Role::Workspace, vec!["multi-user.target"]));
         assert!(!ready(Role::Runner, vec!["docker.service"]));
         assert!(ready(Role::Runner, vec!["multi-user.target"]));
+    }
+
+    /// One request to `guest` through the protocol, as the host sends it.
+    fn round(guest: &SystemGuest, request: &Request) -> Response {
+        let (host, agent) = UnixStream::pair().expect("pair");
+        std::thread::scope(|scope| {
+            scope.spawn(|| crate::serve(agent, guest).expect("serve"));
+            crate::call(host, request).expect("call").0
+        })
+    }
+
+    #[test]
+    fn a_workspace_hello_asks_for_multi_user_each_time_and_a_runner_keeps_its_first_yes() {
+        let inactive = Arc::new(Mutex::new(Vec::new()));
+        let machine = Record {
+            inactive: Arc::clone(&inactive),
+            ..Record::default()
+        };
+        let workspace = SystemGuest::with(Role::Workspace, Box::new(machine));
+        assert_eq!(round(&workspace, &Request::Hello).ready, Some(true));
+        inactive.lock().expect("lock").push("multi-user.target");
+        assert_eq!(
+            round(&workspace, &Request::Hello).ready,
+            Some(false),
+            "multi-user.target went inactive"
+        );
+        inactive.lock().expect("lock").clear();
+        assert_eq!(round(&workspace, &Request::Hello).ready, Some(true));
+
+        let inactive = Arc::new(Mutex::new(Vec::new()));
+        let machine = Record {
+            inactive: Arc::clone(&inactive),
+            ..Record::default()
+        };
+        let runner = SystemGuest::with(Role::Runner, Box::new(machine));
+        assert_eq!(round(&runner, &Request::Hello).ready, Some(true));
+        inactive.lock().expect("lock").push("docker.service");
+        assert_eq!(
+            round(&runner, &Request::Hello).ready,
+            Some(true),
+            "a runner's first yes stays"
+        );
     }
 
     const PID1_ID: &str = "0123456789abcdef0123456789abcdef\n";
