@@ -1,0 +1,256 @@
+#![cfg(feature = "write")]
+//! The writer of kernel-marked block volumes, tested against the fake Incus under a fresh temporary directory. No test
+//! connects to a real Incus socket. A refusal is checked twice: the writer returns `IncusError::Refused`, and the fake
+//! records no write.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use arca_incus::{
+    FakeIncus, FakeState, IncusError, IncusRead, KernelVolumes, ProjectFamily, Target, UnixIncus,
+    UnixIncusWriter,
+};
+use arca_kernel::canon::Digest;
+use arca_kernel::desired::EntryId;
+use arca_kernel::ownership::{IncusKind, ObjectRef, OwnerClass, classify};
+use serde_json::{Value, json};
+
+const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state.json");
+const MARK: &str = "user.arcakernel.entry";
+const ENTRY: &str = "ws1";
+const PROJECT: &str = "svc";
+const POOL: &str = "default";
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// A fresh temporary directory, removed when the test ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .subsec_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "arca-kvol-{}-{nanos}-{tag}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create the scratch directory");
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The fixture, with a stopped virtual machine whose disk `data` is the custom volume `ws-mounted` of the pool.
+fn start(tag: &str) -> (Scratch, FakeIncus) {
+    let dir = Scratch::new(tag);
+    let mut state = FakeState::load(Path::new(FIXTURE)).expect("load the fixture");
+    state.instances.push(json!({
+        "name": "vm1", "project": PROJECT, "type": "virtual-machine", "status": "Stopped", "config": {},
+        "devices": {"data": {"type": "disk", "pool": POOL, "source": "ws-mounted"}}
+    }));
+    let fake = FakeIncus::start(&dir.0, state).expect("start the fake");
+    (dir, fake)
+}
+
+fn writer(fake: &FakeIncus) -> UnixIncusWriter {
+    UnixIncusWriter::new(
+        fake.socket().to_path_buf(),
+        EntryId(ENTRY.to_string()),
+        BTreeMap::new(),
+        ProjectFamily::new([PROJECT], ["droid"]).expect("the family"),
+    )
+}
+
+fn volumes(fake: &FakeIncus) -> KernelVolumes {
+    KernelVolumes::new(writer(fake))
+}
+
+fn target(name: &str) -> Target {
+    ObjectRef {
+        kind: IncusKind::Volume,
+        project: PROJECT.to_string(),
+        parent: Some(POOL.to_string()),
+        name: name.to_string(),
+        uuid: None,
+    }
+}
+
+fn path(name: &str) -> String {
+    format!("/1.0/storage-pools/{POOL}/volumes/custom/{name}?project={PROJECT}")
+}
+
+/// The volume as Incus serves it, read with the GET-only client.
+fn incus_reads(fake: &FakeIncus, name: &str) -> Result<Value, IncusError> {
+    UnixIncus::new(fake.socket().to_path_buf()).get(&path(name))
+}
+
+fn own_config(metadata: &Value) -> BTreeMap<String, String> {
+    metadata["config"]
+        .as_object()
+        .expect("a config")
+        .iter()
+        .map(|(key, value)| (key.clone(), value.as_str().expect("text").to_string()))
+        .collect()
+}
+
+/// A custom volume made by another hand, the way another manager's create would reach Incus.
+fn made_by_hand(fake: &FakeIncus, name: &str, content_type: &str, config: Value) {
+    let body = json!({"name": name, "content_type": content_type, "config": config}).to_string();
+    let mut stream = UnixStream::connect(fake.socket()).expect("connect to the fake");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let request = format!(
+        "POST /1.0/storage-pools/{POOL}/volumes/custom?project={PROJECT} HTTP/1.1\r\nHost: incus\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).expect("write");
+    let mut reply = Vec::new();
+    let _ = stream.read_to_end(&mut reply);
+    assert!(
+        incus_reads(fake, name).is_ok(),
+        "the hand-made volume {name} is there"
+    );
+}
+
+fn refused<T: std::fmt::Debug>(result: Result<T, IncusError>) -> String {
+    match result {
+        Err(IncusError::Refused(reason)) => reason,
+        other => panic!("expected a refusal: {other:?}"),
+    }
+}
+
+fn removal() -> Digest {
+    Digest::of(b"the removal of one workspace")
+}
+
+#[test]
+fn a_kernel_volume_is_made_block_with_the_entrys_mark_and_classes_as_that_entrys() {
+    let (_dir, fake) = start("make");
+    let volumes = volumes(&fake);
+    let made = volumes
+        .create(PROJECT, POOL, "ws-aa", 20 * GIB)
+        .expect("the volume is made");
+    assert_eq!(made.target(), &target("ws-aa"));
+    assert_eq!(made.entry(), &EntryId(ENTRY.to_string()));
+    assert_eq!(made.size(), Some((20 * GIB).to_string().as_str()));
+    assert!(made.used_by().is_empty(), "nothing mounts a new volume");
+
+    let metadata = incus_reads(&fake, "ws-aa").expect("Incus has the volume");
+    assert_eq!(metadata["content_type"], "block");
+    assert_eq!(
+        classify(&own_config(&metadata), &BTreeMap::new()),
+        OwnerClass::Kernel {
+            entry: EntryId(ENTRY.to_string())
+        },
+        "the volume's own config classes it as the entry's"
+    );
+    let writes = fake.writes();
+    assert_eq!(writes.len(), 1, "one create: {writes:?}");
+    assert_eq!(writes[0].method, "POST");
+    assert!(
+        writes[0].path.starts_with(&format!(
+            "/1.0/storage-pools/{POOL}/volumes/custom?project={PROJECT}"
+        )),
+        "{writes:?}"
+    );
+    let mut keys = writes[0].config_keys.clone();
+    keys.sort();
+    assert_eq!(keys, ["size", MARK], "the size and the mark, nothing else");
+
+    let read = volumes.read(PROJECT, POOL, "ws-aa").expect("read back");
+    assert_eq!(read.size(), made.size());
+
+    // A taken name, a size of nothing and a project outside the family send no write.
+    refused(volumes.create(PROJECT, POOL, "ws-aa", 20 * GIB));
+    refused(volumes.create(PROJECT, POOL, "ws-zero", 0));
+    refused(volumes.create("droid", POOL, "ws-cc", GIB));
+    assert_eq!(fake.writes().len(), 1, "a refused create sends nothing");
+}
+
+#[test]
+fn a_volume_unmarked_another_entrys_or_another_systems_is_neither_read_nor_deleted() {
+    let (_dir, fake) = start("foreign");
+    made_by_hand(&fake, "ws-plain", "block", json!({}));
+    made_by_hand(&fake, "ws-other", "block", json!({MARK: "other"}));
+    made_by_hand(
+        &fake,
+        "ws-arca",
+        "block",
+        json!({"user.arca.template": "automagik"}),
+    );
+    made_by_hand(
+        &fake,
+        "ws-both",
+        "block",
+        json!({MARK: ENTRY, "user.arca.owner": "x"}),
+    );
+    let before = fake.writes().len();
+    let volumes = volumes(&fake);
+    for name in ["ws-plain", "ws-other", "ws-arca", "ws-both"] {
+        refused(volumes.read(PROJECT, POOL, name));
+    }
+
+    // A volume read as the entry's that another owner's key reached since is not deleted.
+    let made = volumes.create(PROJECT, POOL, "ws-taken", GIB).expect("made");
+    let made_writes = fake.writes().len();
+    let patch = json!({"config": {"user.arca.owner": "x"}}).to_string();
+    let mut stream = UnixStream::connect(fake.socket()).expect("connect to the fake");
+    stream
+        .write_all(
+            format!(
+                "PATCH {} HTTP/1.1\r\nHost: incus\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{patch}",
+                path("ws-taken"),
+                patch.len()
+            )
+            .as_bytes(),
+        )
+        .expect("write");
+    let _ = stream.read_to_end(&mut Vec::new());
+    let after_patch = fake.writes().len();
+    refused(volumes.delete(&made, &removal()));
+    assert_eq!(fake.writes().len(), after_patch, "a refused delete sends nothing");
+    assert!(made_writes > before);
+    for name in ["ws-plain", "ws-other", "ws-arca", "ws-both", "ws-taken"] {
+        assert!(incus_reads(&fake, name).is_ok(), "{name} is still there");
+    }
+}
+
+#[test]
+fn a_deleted_kernel_volume_reads_back_absent_and_a_retry_after_a_crash_finishes() {
+    let (_dir, fake) = start("delete");
+    let volumes = volumes(&fake);
+    let made = volumes.create(PROJECT, POOL, "ws-gone", GIB).expect("made");
+    volumes.delete(&made, &removal()).expect("deleted");
+    match incus_reads(&fake, "ws-gone") {
+        Err(IncusError::Status { code: 404, .. }) => {}
+        other => panic!("the volume should be gone: {other:?}"),
+    }
+    let methods: Vec<String> = fake.writes().iter().map(|w| w.method.clone()).collect();
+    assert_eq!(methods, ["POST", "PATCH", "DELETE"], "create, retire, delete");
+
+    // A removal that stopped after its retiring mark finishes with the same digest, and no other digest takes it over.
+    let made = volumes.create(PROJECT, POOL, "ws-half", GIB).expect("made");
+    let journal = writer(&fake);
+    let owned = journal.read_owned(&target("ws-half")).expect("owned");
+    journal.tombstone(&owned, &removal()).expect("retired");
+    let writes = fake.writes().len();
+    refused(volumes.delete(&made, &Digest::of(b"another removal")));
+    assert_eq!(fake.writes().len(), writes, "another digest sends nothing");
+    let again = volumes.read(PROJECT, POOL, "ws-half").expect("still the entry's");
+    volumes.delete(&again, &removal()).expect("the retry finishes");
+    assert!(matches!(
+        incus_reads(&fake, "ws-half"),
+        Err(IncusError::Status { code: 404, .. })
+    ));
+}
