@@ -1034,33 +1034,46 @@ fn apply_vm(ctx: &mut Ctx<'_>, cfg: &ServiceConfig, vm: &Vm) -> Result<(), Plugi
 
 /// The ACL's ingress rules: the bridge gateway reaches a declared management port, and each link opens its port.
 pub fn ingress(cfg: &ServiceConfig) -> Vec<Value> {
+    acl(&ingress_policy(cfg))
+}
+
+/// [`ingress`] as the policy's rules.
+fn ingress_policy(cfg: &ServiceConfig) -> Vec<PolicyRule> {
+    let allow = |purpose, source: &str, port: String, description: String| {
+        PolicyRule::new(purpose, true, vec![], description)
+            .from_address(source)
+            .on("tcp", &port)
+    };
     let mut rules = Vec::new();
     if let Some(port) = cfg.droidd_port {
-        rules.push(rule(json!({
-            "action": "allow",
-            "source": format!("{}/32", cfg.gateway),
-            "protocol": "tcp",
-            "destination_port": port.to_string(),
-            "description": format!("droidd from the host bridge address to port {port}"),
-            "state": "enabled"
-        })));
+        let what = format!("droidd from the host bridge address to port {port}");
+        rules.push(allow(
+            Purpose::Management,
+            &cfg.gateway,
+            port.to_string(),
+            what,
+        ));
     }
     if let Some(port) = cfg.health.as_ref().map(|health| health.port)
         && Some(port) != cfg.droidd_port
         && !cfg.has_health_proxy(port)
     {
-        rules.push(rule(json!({
-            "action": "allow",
-            "source": format!("{}/32", cfg.gateway),
-            "protocol": "tcp",
-            "destination_port": port.to_string(),
-            "description": format!("health check from the host bridge address to port {port}"),
-            "state": "enabled"
-        })));
+        let what = format!("health check from the host bridge address to port {port}");
+        rules.push(allow(
+            Purpose::Management,
+            &cfg.gateway,
+            port.to_string(),
+            what,
+        ));
     }
     for grant in &cfg.incoming {
-        rules.push(rule(json!({"action":"allow","source":format!("{}/32",grant.address),"protocol":"tcp",
-            "destination_port":grant.port.to_string(),"description":format!("link from {} to port {}",grant.address,grant.port),"state":"enabled"})));
+        let what = format!("link from {} to port {}", grant.address, grant.port);
+        rules.push(allow(
+            Purpose::Link,
+            &grant.address,
+            grant.port.to_string(),
+            what,
+        ));
     }
     // The front reaches the declared application ports, excluding the host's control port.
     if let Some(front) = cfg.tenant.as_ref().and_then(|tenant| tenant.front.as_ref())
@@ -1074,23 +1087,31 @@ pub fn ingress(cfg: &ServiceConfig) -> Vec<Value> {
             .collect::<Vec<_>>()
             .join(",");
         if !ports.is_empty() {
-            rules.push(rule(json!({"action":"allow","source":format!("{front}/32"),"protocol":"tcp",
-                "destination_port":ports,"description":"the node's front service to the declared ports","state":"enabled"})));
+            let what = "the node's front service to the declared ports".to_string();
+            rules.push(allow(Purpose::Front, front, ports, what));
         }
     }
     rules
 }
 
-use arca_netproject::tenant::rule;
+use arca_netproject::tenant::{PolicyRule, Purpose, TenantPolicy, acl};
 
 /// The structured policy of a service's NIC: its ACL is written from it, and a workspace's table from its rule list.
-pub fn policy(_cfg: &ServiceConfig, _hosts: &Value) -> arca_netproject::tenant::TenantPolicy {
-    arca_netproject::tenant::TenantPolicy::default()
+pub fn policy(cfg: &ServiceConfig, hosts: &Value) -> TenantPolicy {
+    TenantPolicy {
+        ingress: ingress_policy(cfg),
+        egress: egress_policy(cfg, hosts),
+    }
 }
 
 /// Reject private ranges outside this service /24 before allowing internet traffic. A tenant's service also rejects
 /// the service /24 outside its tenant's block.
 pub fn egress(cfg: &ServiceConfig, hosts: &Value) -> Vec<Value> {
+    acl(&egress_policy(cfg, hosts))
+}
+
+/// [`egress`] as the policy's rules.
+fn egress_policy(cfg: &ServiceConfig, hosts: &Value) -> Vec<PolicyRule> {
     let gateway = cfg.gateway.parse::<Ipv4Addr>().expect("validated gateway");
     let block = match cfg.tenant_block() {
         Some(Ok(block)) => Some(block),
@@ -1099,7 +1120,7 @@ pub fn egress(cfg: &ServiceConfig, hosts: &Value) -> Vec<Value> {
     // A function reaches only what its definition names: its linked services, its destinations, and the internet
     // when the definition names it.
     if let Some(function) = &cfg.function {
-        return arca_netproject::tenant::function_egress_rules(
+        return arca_netproject::tenant::function_egress_policy(
             gateway,
             hosts,
             &cfg.destinations,
@@ -1126,9 +1147,9 @@ pub fn egress(cfg: &ServiceConfig, hosts: &Value) -> Vec<Value> {
         );
         open.sort();
         open.dedup();
-        return arca_netproject::tenant::egress_rules(gateway, hosts, block, &open);
+        return arca_netproject::tenant::egress_policy(gateway, hosts, block, &open);
     }
-    arca_netproject::tenant::egress_rules(gateway, hosts, block, &cfg.destinations)
+    arca_netproject::tenant::egress_policy(gateway, hosts, block, &cfg.destinations)
 }
 
 /// A tenant's NIC also filters IPv6. The managed bridge has no IPv6 address, so the NIC is given none, and Incus then

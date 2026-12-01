@@ -329,6 +329,16 @@ pub fn egress_rules(
     tenant_block: Option<Block>,
     destinations: &[Destination],
 ) -> Vec<Value> {
+    acl(&egress_policy(gateway, hosts, tenant_block, destinations))
+}
+
+/// [`egress_rules`] as the policy's rules.
+pub fn egress_policy(
+    gateway: Ipv4Addr,
+    hosts: &Value,
+    tenant_block: Option<Block>,
+    destinations: &[Destination],
+) -> Vec<PolicyRule> {
     egress_rules_for(gateway, hosts, tenant_block, destinations, true)
 }
 
@@ -352,6 +362,23 @@ pub fn function_egress_rules(
     links: &[Destination],
     internet: bool,
 ) -> Vec<Value> {
+    acl(&function_egress_policy(
+        gateway,
+        hosts,
+        destinations,
+        links,
+        internet,
+    ))
+}
+
+/// [`function_egress_rules`] as the policy's rules.
+pub fn function_egress_policy(
+    gateway: Ipv4Addr,
+    hosts: &Value,
+    destinations: &[Destination],
+    links: &[Destination],
+    internet: bool,
+) -> Vec<PolicyRule> {
     let mut rules = egress_rules_for(gateway, hosts, None, destinations, false);
     let own = u32::from(gateway) & 0xffffff00;
     let mut closed = destination::node_own(hosts);
@@ -372,11 +399,15 @@ pub fn function_egress_rules(
             .map(u16::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        rules.push(rule(
-            json!({"action":"allow", "destination":format!("{address}/32"),
-            "protocol":"tcp", "destination_port":named,
-            "description":format!("the linked service at {address}, tcp port {named}")}),
-        ));
+        rules.push(
+            PolicyRule::new(
+                Purpose::Link,
+                true,
+                vec![format!("{address}/32")],
+                format!("the linked service at {address}, tcp port {named}"),
+            )
+            .on("tcp", &named),
+        );
     }
     if internet {
         // A definition that names the internet lets out what a service's last rule lets out, less the service subnet:
@@ -389,10 +420,13 @@ pub fn function_egress_rules(
         let internet = destination::cut(destination::without(0, own, 24), opened.keys().copied())
             .into_iter()
             .map(|(ip, length)| format!("{}/{length}", Ipv4Addr::from(ip)))
-            .collect::<Vec<_>>()
-            .join(",");
-        rules.push(rule(json!({"action":"allow", "destination":internet,
-            "description":"internet: every public address, named in the function's definition"})));
+            .collect();
+        rules.push(PolicyRule::new(
+            Purpose::Internet,
+            true,
+            internet,
+            "internet: every public address, named in the function's definition",
+        ));
     }
     rules
 }
@@ -404,7 +438,13 @@ pub fn function_egress_rules(
 /// service, no tenant and no other job machine, and it never has a destination. DHCP and DNS on the gateway pass as
 /// they do for a tenant's service, through the rules Incus keeps for a bridge's own address.
 pub fn job_egress_rules(gateway: Ipv4Addr, closed: &[String], hosts: &Value) -> Vec<Value> {
-    egress_rules_inside(gateway, hosts, Inside::Nothing(closed), &[], true)
+    acl(&egress_rules_inside(
+        gateway,
+        hosts,
+        Inside::Nothing(closed),
+        &[],
+        true,
+    ))
 }
 
 /// What a NIC on the bridge may reach inside the service subnet besides the gateway's DHCP and DNS.
@@ -426,7 +466,7 @@ fn egress_rules_for(
     tenant_block: Option<Block>,
     destinations: &[Destination],
     internet: bool,
-) -> Vec<Value> {
+) -> Vec<PolicyRule> {
     let inside = tenant_block.map_or(Inside::Neighbours, Inside::Block);
     egress_rules_inside(gateway, hosts, inside, destinations, internet)
 }
@@ -437,7 +477,7 @@ fn egress_rules_inside(
     inside: Inside<'_>,
     destinations: &[Destination],
     internet: bool,
-) -> Vec<Value> {
+) -> Vec<PolicyRule> {
     let own = u32::from(gateway) & 0xffffff00;
     let mut host4 = std::collections::BTreeSet::from([gateway]);
     host4.extend(
@@ -473,20 +513,16 @@ fn egress_rules_inside(
         .into_iter()
         .map(|(ip, length)| format!("{}/{length}", Ipv4Addr::from(ip)))
         .collect::<Vec<_>>();
-    let host_list = host4
-        .iter()
-        .map(|ip| format!("{ip}/32"))
-        .collect::<Vec<_>>()
-        .join(",");
+    let host_list = host4.iter().map(|ip| format!("{ip}/32")).collect();
     let mut tenant = Vec::new();
     let closed = match inside {
         Inside::Neighbours => None,
         Inside::Block(block) => Some((
-            block.outside().join(","),
+            block.outside(),
             "the service subnet outside this tenant's block",
         )),
         Inside::Nothing(closed) => Some((
-            closed.join(","),
+            closed.to_vec(),
             "the job machines' whole subnet and the node's service subnet: a job machine has no block of its own",
         )),
     };
@@ -495,38 +531,66 @@ fn egress_rules_inside(
         // weighs a reject above an allow, so the gateway stays rejected as it is for every service, and its DHCP and
         // DNS answer through the rules Incus keeps for a bridge's own address; the allows state that those two are
         // meant to pass.
-        tenant.push(rule(json!({"action":"reject",
-            "destination":rejected,
-            "description":description})));
-        for (protocol, port, what) in [
-            ("udp", "67", "DHCP"),
-            ("udp", "53", "DNS"),
-            ("tcp", "53", "DNS"),
+        tenant.push(PolicyRule::new(
+            Purpose::OutsideBlock,
+            false,
+            rejected,
+            description,
+        ));
+        for (purpose, protocol, port, what) in [
+            (Purpose::Dhcp, "udp", "67", "DHCP"),
+            (Purpose::Dns, "udp", "53", "DNS"),
+            (Purpose::Dns, "tcp", "53", "DNS"),
         ] {
-            tenant.push(rule(
-                json!({"action":"allow", "destination":format!("{gateway}/32"),
-                "protocol":protocol, "destination_port":port,
-                "description":format!("{what} on the bridge gateway")}),
-            ));
+            tenant.push(
+                PolicyRule::new(
+                    purpose,
+                    true,
+                    vec![format!("{gateway}/32")],
+                    format!("{what} on the bridge gateway"),
+                )
+                .on(protocol, port),
+            );
         }
     }
     let mut rules = tenant;
-    rules.extend(vec![
-        rule(
-            json!({"action":"reject", "destination":rejected.join(","), "description":"RFC1918 outside the service subnet, CGNAT (tailnet), link-local, loopback"}),
+    let special = [
+        "224.0.0.0/4",
+        "255.255.255.255/32",
+        "0.0.0.0/8",
+        "240.0.0.0/4",
+    ];
+    rules.extend([
+        PolicyRule::new(
+            Purpose::PrivateRanges,
+            false,
+            rejected,
+            "RFC1918 outside the service subnet, CGNAT (tailnet), link-local, loopback",
         ),
-        rule(
-            json!({"action":"reject", "destination":"::/0", "description":"all IPv6 (IPv4-only bridge), host addresses included"}),
+        PolicyRule::new(
+            Purpose::Ipv6,
+            false,
+            vec!["::/0".into()],
+            "all IPv6 (IPv4-only bridge), host addresses included",
         ),
-        rule(
-            json!({"action":"reject", "destination":"224.0.0.0/4,255.255.255.255/32,0.0.0.0/8,240.0.0.0/4", "description":"multicast, broadcast, this-network, reserved (as desktops)"}),
+        PolicyRule::new(
+            Purpose::Special,
+            false,
+            special.map(String::from).to_vec(),
+            "multicast, broadcast, this-network, reserved (as desktops)",
         ),
-        rule(
-            json!({"action":"reject", "destination":host_list, "description":"host addresses, the bridge gateway among them"}),
+        PolicyRule::new(
+            Purpose::Host,
+            false,
+            host_list,
+            "host addresses, the bridge gateway among them",
         ),
     ]);
     for (address, ports) in &open {
-        let to = format!("{address}/32");
+        let to = || vec![format!("{address}/32")];
+        let private = |allow, description: String| {
+            PolicyRule::new(Purpose::PrivateAddress, allow, to(), description)
+        };
         let named = ports
             .iter()
             .map(u16::to_string)
@@ -535,37 +599,32 @@ fn egress_rules_inside(
         let others = destination::other_ports(ports);
         // An empty port list means every port: no rule is written for an address whose ports leave none over.
         if !others.is_empty() {
-            rules.push(rule(json!({"action":"reject", "destination":to,
-                "protocol":"tcp", "destination_port":others,
-                "description":format!("the private address {address}: every tcp port but {named}")})));
+            let what = format!("the private address {address}: every tcp port but {named}");
+            rules.push(private(false, what).on("tcp", &others));
         }
-        rules.push(rule(
-            json!({"action":"reject", "destination":to, "protocol":"udp",
-            "description":format!("the private address {address}: udp")}),
-        ));
-        rules.push(rule(
-            json!({"action":"reject", "destination":to, "protocol":"icmp4",
-            "description":format!("the private address {address}: icmp")}),
-        ));
-        rules.push(rule(json!({"action":"allow", "destination":to,
-            "protocol":"tcp", "destination_port":named,
-            "description":format!("the private address {address}, tcp port {named}, named in the node's config")})));
+        rules.push(private(false, format!("the private address {address}: udp")).on("udp", ""));
+        rules.push(private(false, format!("the private address {address}: icmp")).on("icmp4", ""));
+        let what =
+            format!("the private address {address}, tcp port {named}, named in the node's config");
+        rules.push(private(true, what).on("tcp", &named));
     }
     if !internet {
         return rules;
     }
     if open.is_empty() {
-        rules.push(rule(json!({"action":"allow", "description":"internet"})));
+        rules.push(PolicyRule::new(Purpose::Internet, true, vec![], "internet"));
     } else {
         // Every address but the opened ones. An empty destination would match them too, and with them every IP
         // protocol no reject can name.
         let internet = destination::cut(vec![(0, 0)], open.keys().copied())
             .into_iter()
             .map(|(ip, length)| format!("{}/{length}", Ipv4Addr::from(ip)))
-            .collect::<Vec<_>>()
-            .join(",");
-        rules.push(rule(
-            json!({"action":"allow", "destination":internet, "description":"internet"}),
+            .collect();
+        rules.push(PolicyRule::new(
+            Purpose::Internet,
+            true,
+            internet,
+            "internet",
         ));
     }
     rules
