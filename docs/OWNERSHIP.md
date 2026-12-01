@@ -1886,6 +1886,33 @@ formula_output}` in `crates/arca-incus/src/exec.rs` and `exchange_tail` in `crat
 `crates/arca/src/service_exec.rs`;
 tests in `crates/arca/tests/services/formula_exec.rs`.
 
+## A kernel-marked block volume
+
+**Rule 83.** A block volume a kernel entry keeps for a machine that Incus does not run is an Incus custom volume of
+content type `block` whose own config carries `user.arcakernel.entry` set to that entry, so it classes as
+`Kernel { entry }` (Rules 2 and 4), never under `user.arca.`, which would class it as the other system's (Rule 3).
+`KernelVolumes` is the writer of such volumes, and it sits on the journal writer, so nothing it sends escapes that
+writer's checks: the project family (Rule 8), the classifier at every write (Rules 5 and 6) and a free name at a create.
+A create is one POST of the name, content type `block`, its size in bytes above zero and the entry's mark, and nothing
+else; the volume is read back and must class as the entry's own. A read returns the volume, its size and Incus's
+`used_by` only when it classes as the writer's entry's own and is a block volume: one with no mark, another entry's
+mark, a key under another system's namespace (with or without the kernel's mark), or another content type is refused,
+and a read sends no write. A delete reads the volume again and is refused, before any write, while that read names
+anything in `used_by`, so a volume an Incus instance or profile has as a disk stays. Otherwise it adds the retiring
+mark with the removal's digest (Rule 2), deletes through the journal writer's checked DELETE (Rule 6) and reads the
+volume once more, which must answer 404; any other answer is a write that landed unconfirmed. A removal that stopped after its retiring mark finishes with the same digest, and no
+other digest takes the volume over. Such a volume is mapped outside Incus, so Incus's `used_by` does not see that
+use; the caller keeps its own record of it. What Incus makes of such a create and what its `used_by` lists are under
+"Assumptions to confirm".
+Source: `KernelVolumes`, `KernelVolume` and `BLOCK` in `crates/arca-incus/src/kernel_volume.rs`; tests
+`a_kernel_volume_is_made_block_with_the_entrys_mark_and_classes_as_that_entrys`,
+`a_volume_unmarked_another_entrys_or_another_systems_is_neither_read_nor_deleted`,
+`a_deleted_kernel_volume_reads_back_absent_and_a_retry_after_a_crash_finishes`,
+`a_filesystem_volume_with_the_entrys_mark_is_not_a_kernel_volume`,
+`a_volume_an_instance_mounts_names_it_in_used_by_and_is_not_deleted` and
+`the_ownership_document_names_the_kernel_volume_writer_and_every_test_of_it` in
+`crates/arca-incus/tests/kernel_volume.rs`.
+
 ## Out of scope
 
 nftables rules, Caddy routes, tunnels and DNS records carry no Incus mark, so this model does not cover them. Their removal is
@@ -1933,6 +1960,9 @@ must run before any live write.
   behaviour for a stopped instance; the import sends it to a running one.
 - The other manager keeps treating an instance as its own while it also carries `user.arcakernel.entry` (Rule 53). That is
   the other manager's behaviour, not Incus's, and only a run against it can show it.
+- A custom volume `POST` with `content_type` `block` and a `size` in bytes makes a block volume of that size, which a
+  `GET` reads back with `content_type` `block` and the entry's mark in its own config; and a custom volume's `used_by`
+  names every instance and profile that has it as a disk device (Rule 83). The fake lists the instances only.
 
 - Incus checks `If-Match` only on PUT and PATCH, so a DELETE has no compare step, and the tombstone is the only one (Rule 18).
 - A PATCH merges the `config` map, and an empty value unsets a key (Rule 16). Confirmed on Incus 7.3 for a profile, an ACL and a
