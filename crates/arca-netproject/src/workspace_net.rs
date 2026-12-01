@@ -285,6 +285,8 @@ pub fn parse(bytes: &[u8], site: &Site) -> Result<WorkspaceNet, String> {
 /// The bounds that need no slot record: ids, a tenant block of the service subnet, an address of that block that is
 /// not the /24's first or last, the gateway or the front, links from the same block on ports 1 to 65535, the
 /// receipt's front with 1 to [`MAX_FRONT_PORTS`] ports, and bounded counts. An entry with no slot is held to them too.
+/// What one entry says of another (a workspace or an address named twice) is [`plan`]'s, slot by slot: a stopped or
+/// unclaimed entry never fails the file.
 pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
     let gateway = check_cidr(&site.cidr, &[]).map_err(String::from)?;
     if file.v != VERSION {
@@ -300,8 +302,6 @@ pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
         ));
     }
     let edge = |ip: Ipv4Addr| matches!(u32::from(ip) & 0xff, 0 | 0xff);
-    let mut svcs = BTreeSet::new();
-    let mut addrs = BTreeSet::new();
     for ws in &file.workspaces {
         let refuse = |why: &str| Err(format!("workspace {:?}: {why}", ws.svc));
         let svc_ok = ws.svc.len() == 32
@@ -312,9 +312,6 @@ pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
         if !svc_ok {
             return refuse("not a workspace id");
         }
-        if !svcs.insert(ws.svc.as_str()) {
-            return refuse("named twice");
-        }
         if !tenant_id_ok(&ws.tenant) {
             return refuse("its tenant is not a tenant id");
         }
@@ -323,9 +320,6 @@ pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
         };
         if !block.holds(ws.addr) || edge(ws.addr) || ws.addr == gateway || ws.addr == site.front {
             return refuse("its address is not one its block gives a workspace");
-        }
-        if !addrs.insert(ws.addr) {
-            return refuse("its address is another workspace's");
         }
         if ws.incoming.len() > MAX_GRANTS {
             return refuse("it has more links than a workspace may");
@@ -438,8 +432,9 @@ pub struct Plan {
     pub skipped: Vec<String>,
 }
 
-/// Each slot of a parsed file against root's ledger. A slot whose workspace the file leaves out, or names with another
-/// tenant, block or address, ladders alone; a workspace with no slot is skipped. Neither refuses the file.
+/// Each slot of a parsed file against root's ledger. A slot whose workspace the file leaves out or names twice, or
+/// names with another tenant, block or address, ladders alone, and so do slots that share a workspace or an address; a
+/// workspace with no slot is skipped, whatever address it proposes. None of them refuses the file.
 pub fn plan(file: &WorkspaceNet, ledger: &[Slot]) -> Plan {
     let slots = ledger
         .iter()
@@ -448,6 +443,23 @@ pub fn plan(file: &WorkspaceNet, ledger: &[Slot]) -> Plan {
             let outcome = match index.map(|index| (index, &file.workspaces[index])) {
                 _ if ledger.iter().filter(|other| other.svc == slot.svc).count() > 1 => {
                     Outcome::Ladder("its workspace holds another slot too".into())
+                }
+                _ if ledger
+                    .iter()
+                    .filter(|other| other.addr == slot.addr)
+                    .count()
+                    > 1 =>
+                {
+                    Outcome::Ladder("its address is another slot's too".into())
+                }
+                _ if file
+                    .workspaces
+                    .iter()
+                    .filter(|ws| ws.svc == slot.svc)
+                    .count()
+                    > 1 =>
+                {
+                    Outcome::Ladder("the policy names its workspace twice".into())
                 }
                 None => Outcome::Ladder("its workspace is not in the policy".into()),
                 Some((_, ws)) if ws.tenant != slot.tenant => {
