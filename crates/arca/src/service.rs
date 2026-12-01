@@ -4846,4 +4846,75 @@ mod tenant_policy_tests {
             }
         }
     }
+
+    /// A workspace's rule list keeps its tenant's rejects, DNS on the bridge gateway, the internet, its links and the
+    /// front, each as the policy has it and in its order. It has no DHCP item, no management port from the host, and
+    /// no private address named in the node's config, even for a service that has one.
+    #[test]
+    fn a_workspaces_rule_list_has_no_private_address_dhcp_or_management_item() {
+        use Purpose::*;
+        let purposes =
+            |rules: &[PolicyRule]| rules.iter().map(|rule| rule.purpose).collect::<Vec<_>>();
+        for (name, mut cfg) in shapes() {
+            cfg.health = Some(PortHealth {
+                port: 8443,
+                http_path: None,
+            });
+            let policy = policy(&cfg, &hosts());
+            assert!(
+                policy.egress.iter().any(|rule| rule.purpose == Dhcp),
+                "{name}"
+            );
+            assert!(
+                policy.ingress.iter().any(|rule| rule.purpose == Management),
+                "{name}"
+            );
+            let list = policy.workspace_rules();
+            assert_eq!(
+                purposes(&list.egress),
+                [
+                    OutsideBlock,
+                    Dns,
+                    Dns,
+                    PrivateRanges,
+                    Ipv6,
+                    Special,
+                    Host,
+                    Internet
+                ],
+                "{name}"
+            );
+            let mut ingress = vec![Link; cfg.incoming.len()];
+            ingress.push(Front);
+            assert_eq!(purposes(&list.ingress), ingress, "{name}");
+            let kept = |kept: &[PolicyRule], all: &[PolicyRule]| {
+                let mut all = all.iter();
+                kept.iter().all(|rule| all.any(|other| other == rule))
+            };
+            assert!(kept(&list.egress, &policy.egress) && kept(&list.ingress, &policy.ingress));
+        }
+        let (_, mut own) = shapes().remove(0);
+        own.tenant = None;
+        own.project = PROJECT.into();
+        own.destinations = vec![arca_netproject::destination::Destination {
+            address: Ipv4Addr::new(10, 4, 0, 9),
+            port: 443,
+        }];
+        let policy = policy(&own, &hosts());
+        assert_eq!(
+            policy
+                .egress
+                .iter()
+                .filter(|rule| rule.purpose == PrivateAddress)
+                .count(),
+            4
+        );
+        let list = policy.workspace_rules();
+        assert!(
+            list.egress
+                .iter()
+                .all(|rule| !matches!(rule.purpose, PrivateAddress | Dhcp))
+        );
+        assert_eq!(list.egress.len(), policy.egress.len() - 4);
+    }
 }
