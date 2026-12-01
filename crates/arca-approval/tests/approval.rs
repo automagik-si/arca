@@ -275,7 +275,10 @@ fn a_host_setup_statement_binds_this_host_the_change_list_and_the_operator_token
     let (card, manifest) = ("act-0123456789ab", "a".repeat(64));
     let signed = host_setup_call(&manifest, "operator-1");
     let (text, approval) = host_setup_by_passkey(card, &signed);
-    assert_eq!(parse_statement(text.as_bytes()).map(|s| s.action), Ok(action));
+    assert_eq!(
+        parse_statement(text.as_bytes()).map(|s| s.action),
+        Ok(action)
+    );
     let refusal = |host: &str, call: &Value| {
         ApprovalVerifier::new(host.to_string(), any_signature(), MemNonces::default())
             .preview(action, card, call, &approval, NOW)

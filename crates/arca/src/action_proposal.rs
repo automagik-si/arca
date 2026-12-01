@@ -3923,7 +3923,11 @@ mod tests {
             (rows[0].1.as_str(), rows[1].1.as_str(), rows[2].1.as_str()),
             ("this host", manifest.as_str(), "operator-1")
         );
-        assert!(rows[3].1.contains("changes nothing on the host"), "{}", rows[3].1);
+        assert!(
+            rows[3].1.contains("changes nothing on the host"),
+            "{}",
+            rows[3].1
+        );
         assert_eq!(
             kind.summary(&args),
             "Let operator-1 set up this host as root with the change list cccccccccccc"

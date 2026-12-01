@@ -150,7 +150,10 @@ fn the_owners_page_passkey_approves_a_host_setup_once_and_the_answer_names_what_
     let rig = Rig::new("hs-approve");
     let statement = rig.statement(HOST, &digest_of(&rig.args), 1);
     let answer = rig.submit(rig.by_passkey(&statement));
-    let result = answer.as_ref().map(|a| a["result"].clone()).unwrap_or_default();
+    let result = answer
+        .as_ref()
+        .map(|a| a["result"].clone())
+        .unwrap_or_default();
     assert_eq!(
         (
             result["state"].clone(),
@@ -276,8 +279,13 @@ fn no_terminal_is_asked_about_a_host_setup() {
     let rig = Rig::new("hs-asked");
     let terminal = rig.terminal();
     let admin = token("admin-1", Scope::Admin);
-    let asked = terminal.pending("action_propose", &rig.proposal, &admin).is_some();
-    let streamed = terminal.waiting_now(&admin).iter().any(|plan| plan.id == rig.id);
+    let asked = terminal
+        .pending("action_propose", &rig.proposal, &admin)
+        .is_some();
+    let streamed = terminal
+        .waiting_now(&admin)
+        .iter()
+        .any(|plan| plan.id == rig.id);
     let on_stream = terminal.approvable_on_stream(&rig.id, rig.created);
     assert_eq!((asked, streamed, on_stream), (false, false, false));
     assert!(rig.waiting());
@@ -307,7 +315,10 @@ fn the_kernel_arms_no_grant_for_any_terminal_answer_on_a_host_setup() {
             .expect("kernel")
             .approve_action_in_terminal(&rig.id, by, rig.created, NOW);
         assert_eq!(
-            (format!("{approved:?}").contains("PasskeyOnly"), rig.waiting()),
+            (
+                format!("{approved:?}").contains("PasskeyOnly"),
+                rig.waiting()
+            ),
             (true, true),
             "{by}: {approved:?}"
         );
@@ -341,14 +352,21 @@ fn owner_approval_pending_lists_a_host_setup_as_passkey_only_and_asks_no_termina
             .and_then(|plans| plans.iter().find(|plan| plan["id"] == json!(rig.id)))
             .cloned()
             .unwrap_or_default();
-        let asked = terminal.waiting(OWNER_APPROVAL_PENDING, &listed, &who).len();
+        let asked = terminal
+            .waiting(OWNER_APPROVAL_PENDING, &listed, &who)
+            .len();
         assert_eq!(
             (row["askedHere"].clone(), row["passkeyOnly"].clone(), asked),
             (json!(false), json!(true), 0),
             "{}: {row}",
             who.token_id
         );
-        assert!(row["why"].as_str().is_some_and(|why| why.contains("passkey")), "{row}");
+        assert!(
+            row["why"]
+                .as_str()
+                .is_some_and(|why| why.contains("passkey")),
+            "{row}"
+        );
     }
     assert!(rig.waiting());
 }
@@ -482,7 +500,11 @@ fn a_restart_between_an_approvals_steps_keeps_a_newer_host_setup_card_waiting() 
     drop(restarted);
     let again = stopped.start("hs-newer-2", NOW + 3_000);
     assert_eq!(
-        (after_restart, after_result, again.action_proposals().to_vec()),
+        (
+            after_restart,
+            after_result,
+            again.action_proposals().to_vec()
+        ),
         (vec![newer.clone()], vec![newer.clone()], vec![newer]),
         "a newer host setup card was ended by an older approval"
     );
