@@ -8,10 +8,10 @@
 //!   0600), and the script runs as root with the runner's folders in its environment.
 //! - `wait`, `logs`: the script's exit code, and `/var/log/arca-job/logs.tar.gz`, which it writes when the runner exits.
 //!
-//! In a workspace (`arca.role=workspace` on the kernel command line), `ready` waits for `multi-user.target`, and
-//! `identity` first checks that `/etc/machine-id` is the one PID 1 installed from `systemd.machine_id=`, then writes the
-//! hostname, hosts and DNS into `/run/arca-etc` (the read-only root links its `/etc` files there) and never into
-//! `/etc`; a `/32` address gets an on-link default route.
+//! In a workspace (`arca.role=workspace` on the kernel command line), `ready` asks each time whether
+//! `multi-user.target` is active, and `identity` first checks that `/etc/machine-id` is the one PID 1 installed from
+//! `systemd.machine_id=`, then writes the hostname, hosts and DNS into `/run/arca-etc` (the read-only root links its
+//! `/etc` files there) and never into `/etc`; a `/32` address gets an on-link default route.
 
 use std::fs;
 use std::io::Write as _;
@@ -259,7 +259,7 @@ impl Guest for SystemGuest {
     }
 
     fn ready(&self) -> bool {
-        if self.ready.load(Ordering::SeqCst) {
+        if self.role == Role::Runner && self.ready.load(Ordering::SeqCst) {
             return true;
         }
         let ready = self
