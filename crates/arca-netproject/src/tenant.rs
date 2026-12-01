@@ -305,7 +305,22 @@ impl TenantPolicy {
     /// static address and asks no DHCP, a service with a block has no config-named private address, and the host
     /// opens nothing new into a workspace. Every other rule stays, in its order.
     pub fn workspace_rules(&self) -> TenantPolicy {
-        self.clone()
+        let kept = |rules: &[PolicyRule]| {
+            rules
+                .iter()
+                .filter(|rule| {
+                    !matches!(
+                        rule.purpose,
+                        Purpose::Dhcp | Purpose::PrivateAddress | Purpose::Management
+                    )
+                })
+                .cloned()
+                .collect()
+        };
+        TenantPolicy {
+            ingress: kept(&self.ingress),
+            egress: kept(&self.egress),
+        }
     }
 }
 
