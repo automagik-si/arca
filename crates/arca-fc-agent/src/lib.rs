@@ -424,6 +424,62 @@ mod tests {
         assert_eq!(*guest.identity.lock().expect("lock"), None);
     }
 
+    /// One raw line to `guest`, and its answer.
+    fn raw(guest: &dyn Guest, line: &str) -> Response {
+        let (mut host, agent) = UnixStream::pair().expect("pair");
+        std::thread::scope(|scope| {
+            scope.spawn(|| serve(agent, guest).expect("serve"));
+            host.write_all(line.as_bytes()).expect("write");
+            let answer = read_line(&mut BufReader::new(host)).expect("answer");
+            serde_json::from_str(&answer).expect("an answer")
+        })
+    }
+
+    #[test]
+    fn characterize_a_guest_is_a_runner_by_the_traits_default() {
+        assert_eq!(Recorded::default().role(), Role::Runner);
+    }
+
+    #[test]
+    fn characterize_a_read_command_line_that_names_no_workspace_selects_runner() {
+        for line in [
+            &b"console=ttyS0 reboot=k panic=1 pci=off\n"[..],
+            b"",
+            b"ro arca.role=workspaces",
+            b"ro xarca.role=workspace",
+            b"ro arca.role=workspace arca.role=runner",
+        ] {
+            assert_eq!(
+                Role::from_kernel(Ok(line.to_vec())),
+                Ok(Role::Runner),
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn characterize_a_runner_refuses_a_32_address_and_a_request_it_does_not_know() {
+        let guest = Recorded::default();
+        let routed = Identity {
+            address: "192.0.2.10/32".to_string(),
+            ..identity()
+        };
+        let (answer, _) = round(&guest, &Request::Identity(routed));
+        assert_eq!(
+            answer.error.as_deref(),
+            Some("the address's prefix is not 8 to 30")
+        );
+        assert_eq!(*guest.identity.lock().expect("lock"), None);
+        let unknown = raw(&guest, "{\"op\":\"format\"}\n");
+        assert!(!unknown.ok);
+        assert!(
+            unknown
+                .error
+                .is_some_and(|error| error.starts_with("not a request:"))
+        );
+    }
+
     #[test]
     fn a_start_never_prints_its_configuration() {
         let start = Start {
