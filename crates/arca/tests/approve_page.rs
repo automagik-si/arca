@@ -1500,6 +1500,28 @@ fn the_page_lists_a_host_setup_card_as_passkey_only() {
     );
 }
 
+/// The page's own listing hands the owner a statement for the host setup card waiting now: its target is `<id>.<card>`.
+#[test]
+fn the_page_signs_a_host_setup_card_by_its_id_and_its_card() {
+    let (rig, _key) = Rig::new("page-hs-target", true);
+    let proposal = propose_host_setup(&rig);
+    let (_, body) = rig.get("/approve/plans", None);
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let row = body["plans"]
+        .as_array()
+        .and_then(|plans| plans.iter().find(|row| row["id"] == json!(proposal.id)))
+        .cloned()
+        .unwrap_or_default();
+    let statement: Value =
+        serde_json::from_str(row["statement"].as_str().unwrap_or("null")).unwrap_or_default();
+    let card = proposal.card.clone().unwrap_or_default();
+    assert_eq!(
+        (card.len(), statement["target"].clone()),
+        (32, json!(format!("{}.{card}", proposal.id))),
+        "{row}"
+    );
+}
+
 #[test]
 fn a_passkey_approval_runs_an_action_proposal_exactly_once() {
     let (rig, key) = Rig::new("page-action-approve", true);

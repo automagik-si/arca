@@ -596,3 +596,138 @@ fn the_terminals_no_to_a_host_setup_is_a_refusal_with_its_code() {
     }
     rig.page_passkey_still_approves();
 }
+
+/// Whether `card` is a card nonce: 32 lowercase hex digits.
+fn is_card(card: &Value) -> bool {
+    card.as_str().is_some_and(|card| {
+        card.len() == 32 && card.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// A host setup card carries its own random card nonce on its answer and its row, and the statement the owner signs names
+/// `<id>.<card>`; a service row carries no card and still names its id alone.
+#[test]
+fn a_host_setup_row_carries_its_card_and_the_statement_names_it() {
+    let rig = Rig::new("hs-card");
+    let service = rig
+        .kernel
+        .lock()
+        .expect("kernel")
+        .propose_action(
+            arca::action_proposal::ActionKind::ServiceRemove,
+            json!({ "name": "demo" }),
+            NOW,
+            None,
+        )
+        .expect("a service card")
+        .id;
+    let listed = rig.handlers["plan_list"]
+        .call(json!({}), &caller(Scope::Viewer))
+        .expect("plan_list answers");
+    let row = |id: &str| {
+        listed["plans"]
+            .as_array()
+            .and_then(|plans| plans.iter().find(|plan| plan["id"] == json!(id)))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let card = rig.proposal["card"].clone();
+    assert_eq!(
+        (
+            is_card(&card),
+            row(&rig.id).get("card") == Some(&card),
+            row(&service).get("card").cloned(),
+        ),
+        (true, true, None),
+        "{listed}"
+    );
+    let card = card.as_str().unwrap_or_default();
+    use arca::action_proposal::statement_target;
+    assert_eq!(
+        [
+            statement_target(&rig.id, "host_setup", Some(card)),
+            statement_target(&rig.id, "host_setup", None),
+            statement_target(&rig.id, "host_setup", Some(&card.to_uppercase())),
+            statement_target(&rig.id, "host_setup", Some(&card[..31])),
+            statement_target(&service, "service_remove", None),
+        ],
+        [
+            Some(format!("{}.{card}", rig.id)),
+            None,
+            None,
+            None,
+            Some(service.clone())
+        ]
+    );
+}
+
+/// Proposed again while it waits, a host setup answers the very card it was: its card nonce, its creation time and its
+/// expiry unchanged.
+#[test]
+fn a_host_setup_proposed_again_while_it_waits_keeps_its_card_and_its_expiry() {
+    let rig = Rig::new("hs-again");
+    rig.clock.store(NOW + 60_000, Ordering::SeqCst);
+    let again = rig.handlers["action_propose"]
+        .call(
+            json!({ "action": "host_setup", "args": rig.args }),
+            &caller(Scope::Viewer),
+        )
+        .expect("proposed again");
+    let keys = |answer: &Value| {
+        (
+            answer["id"].clone(),
+            answer["card"].clone(),
+            answer["createdAt"].clone(),
+            answer["expiresAt"].clone(),
+        )
+    };
+    assert_eq!(keys(&again), keys(&rig.proposal));
+    assert!(is_card(&again["card"]), "{again}");
+}
+
+/// A card that lapsed and was proposed again at the very same time has the same id and creation time but a new card
+/// nonce: a statement the owner took for the earlier card is refused as for another card, its nonce is not spent, and a
+/// statement for the card waiting now approves it.
+#[test]
+fn a_statement_for_a_lapsed_card_approves_no_later_card_with_the_same_id_and_time() {
+    let rig = Rig::new("hs-stale");
+    let earlier = rig.statement(HOST, &digest_of(&rig.args), 1);
+    // The earlier card lapses: anything proposed after its fifteen minutes lets it go.
+    rig.kernel
+        .lock()
+        .expect("kernel")
+        .propose_action(
+            arca::action_proposal::ActionKind::ServiceRemove,
+            json!({ "name": "demo" }),
+            rig.proposal["expiresAt"].as_u64().expect("an expiry") + 1,
+            None,
+        )
+        .expect("a later card");
+    assert!(!rig.waiting(), "the earlier card lapsed");
+    // The wall clock stepped back: the same host setup is proposed at the earlier card's very time.
+    let later = rig.handlers["action_propose"]
+        .call(
+            json!({ "action": "host_setup", "args": rig.args }),
+            &caller(Scope::Viewer),
+        )
+        .expect("proposed again");
+    assert_eq!(
+        (later["id"].clone(), later["createdAt"].clone()),
+        (json!(rig.id), json!(rig.created))
+    );
+    let stale = rig.submit(rig.by_passkey(&earlier));
+    assert_eq!(
+        (code(&stale), rig.waiting()),
+        ("WrongTarget".to_string(), true),
+        "{stale:?}"
+    );
+    // The same nonce, in a statement for the card waiting now, approves it: the refusal spent nothing.
+    let fresh = rig.statement(HOST, &digest_of(&rig.args), 1);
+    assert_ne!(fresh, earlier, "the card waiting now is another card");
+    let answer = rig.submit(rig.by_passkey(&fresh));
+    assert_eq!(
+        answer.as_ref().map(|a| a["result"]["state"].clone()).ok(),
+        Some(json!("approved")),
+        "{answer:?}"
+    );
+}

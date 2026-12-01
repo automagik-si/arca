@@ -1047,6 +1047,28 @@ fn a_linked_host_setup_card_is_never_declined_through_the_relay() {
     );
 }
 
+/// A linked host's host setup card is signed on this page by its id and its card: the statement the page builds from the
+/// row the linked host lists names `<id>.<card>`.
+#[test]
+fn a_linked_host_setup_card_is_signed_by_its_id_and_its_card() {
+    let (pair, _owner) = Pair::new("mh-hs-target", BetaTrust::AlphaFile);
+    let id = beta_host_setup(&pair);
+    let card = pair
+        .beta
+        .lock()
+        .expect("the kernel lock")
+        .action_proposals()
+        .iter()
+        .find(|proposal| proposal.id == id)
+        .and_then(|proposal| proposal.card.clone())
+        .unwrap_or_default();
+    let statement: Value = serde_json::from_str(&pair.statement_of(&id)).expect("a statement");
+    assert_eq!(
+        (card.len(), statement["target"].clone()),
+        (32, json!(format!("{id}.{card}")))
+    );
+}
+
 /// A linked host's host setup card is listed on this page marked as one only the passkey decides, so the page offers no
 /// decline for it.
 #[test]
