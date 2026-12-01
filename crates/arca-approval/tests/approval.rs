@@ -1,6 +1,9 @@
 //! Owner approvals through the public API: the statement's canonical form, the order of the checks, and the spend-once rule.
 //! Each refusal was tested before the code that refuses it existed.
 
+#[path = "common/webauthn.rs"]
+mod webauthn;
+
 use std::sync::{Arc, Mutex};
 
 use arca_approval::{
@@ -255,9 +258,21 @@ fn a_host_setup_statement_binds_the_host_the_change_list_and_who_runs_it() {
     })));
     let parsed = parse_statement(text.as_bytes()).expect("a host setup statement parses");
     assert_eq!(parsed.action, action);
+    // Only a passkey proof approves a host setup: an SSH signature the owner's keys accept is refused before it is checked.
+    assert!(action.passkey_only());
+    assert_eq!(
+        check_call(&mut verifier(), action, target, &signed, &approval(&text)),
+        Err(action.passkey_only_refusal())
+    );
+    let proof = webauthn::SoftPasskey::from_seed(1)
+        .assert(&webauthn::Assert::over(ARCA_NAMESPACE, text.as_bytes()));
+    let passkey = approval_signed(&text, &proof);
+    let any_key = || Recorder {
+        seen: Arc::new(Mutex::new(Vec::new())),
+    };
     let refused = |host: &str, call: &Value| {
-        ApprovalVerifier::new(host.to_string(), Accept, MemNonces::default())
-            .preview(action, target, call, &approval(&text), NOW)
+        ApprovalVerifier::new(host.to_string(), any_key(), MemNonces::default())
+            .preview(action, target, call, &passkey, NOW)
             .expect_err("the statement is refused")
     };
     // The same approval on another host, for another change list, or for another runner is refused.
@@ -267,10 +282,10 @@ fn a_host_setup_statement_binds_the_host_the_change_list_and_who_runs_it() {
     let other_executor = host_setup_call(&manifest, "operator-2");
     assert_eq!(refused(HOST, &other_executor), ApprovalRefusal::WrongParams);
     // The call it was signed for passes, once.
-    let mut v = verifier();
-    assert!(check_call(&mut v, action, target, &signed, &approval(&text)).is_ok());
+    let mut v = ApprovalVerifier::new(HOST.to_string(), any_key(), MemNonces::default());
+    assert!(check_call(&mut v, action, target, &signed, &passkey).is_ok());
     assert_eq!(
-        check_call(&mut v, action, target, &signed, &approval(&text)),
+        check_call(&mut v, action, target, &signed, &passkey),
         Err(ApprovalRefusal::Replayed)
     );
 }
