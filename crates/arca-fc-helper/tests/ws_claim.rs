@@ -1466,8 +1466,8 @@ fn the_state_answer_is_read_only_names_the_image_and_is_absent_only_on_a_whole_i
         absent,
         json!({
             "svc": svc_id(), "state": "absent", "covers": format!("incus/custom_arcak-t-<tenant>_ws-{}.block", svc_id()),
-            "image": null, "imageId": null, "generation": null, "boot": null, "fence": null, "handle": null,
-            "mapped": [],
+            "image": null, "imageId": null, "generation": null, "boot": null, "bound": null, "removing": null,
+            "fence": null, "handle": null, "mapped": [],
         })
     );
     assert!(!lab.top.0.join("lib/arca-ws").exists());
@@ -2264,4 +2264,21 @@ fn a_bound_claim_renamed_into_place_but_not_synced_is_answered_bound_and_unmaps(
     assert_eq!(lab.unmap(svc_id()), Ok(json!({ "unmapped": "/dev/rbd0" })));
     assert_eq!(lab.rbd.removed(), [(0, 1)]);
     assert_eq!(lab.claim(svc_id()), None);
+}
+
+#[test]
+fn the_state_answer_shows_the_bound_lifetime_and_a_removal_under_way() {
+    let lab = Lab::new();
+    lab.map(svc_id()).expect("map");
+    let healthy = lab.state(svc_id());
+    assert_eq!(
+        (&healthy["bound"], &healthy["removing"]),
+        (&json!({ "device": 0, "diskseq": 1 }), &Value::Null)
+    );
+    // The helper died after marking the removal and before the kernel removed: the disk is still mapped.
+    lab.rbd.world().die_in_remove = Some(false);
+    assert!(catch_unwind(AssertUnwindSafe(|| lab.unmap(svc_id()))).is_err());
+    let removing = lab.state(svc_id());
+    assert_eq!(removing["removing"], json!({ "device": 0, "diskseq": 1 }));
+    assert_ne!(removing, healthy);
 }
