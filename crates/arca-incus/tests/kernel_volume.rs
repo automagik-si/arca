@@ -564,3 +564,19 @@ fn a_removal_keeps_the_volumes_description_through_its_retiring_mark_and_finishe
         Err(IncusError::Status { code: 404, .. })
     ));
 }
+
+#[test]
+fn a_handle_read_for_another_entry_is_refused_by_delete_before_any_request() {
+    let (_dir, fake) = start("entry");
+    let own = volumes(&fake);
+    let made = own.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
+    let other = volumes_at(fake.socket(), "ws2");
+    for state in ["live", "gone"] {
+        if state == "gone" {
+            own.delete(&made, &removal()).expect("removed");
+        }
+        let before = fake.requests().len();
+        refused(other.delete(&made, &removal()));
+        assert_eq!(fake.requests().len(), before, "{state}: no request");
+    }
+}
