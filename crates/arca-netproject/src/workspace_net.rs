@@ -6,9 +6,9 @@
 //! A link grant becomes an `incoming` item, the front a `front` (none while held), the internet a flag. Everything
 //! else a workspace's egress does is the same for every workspace, so the helper's template carries it ([`egress`])
 //! and the render only checks that the tenant policy still says it, in its order: DNS on the gateway, the service
-//! subnet outside the block, and the private, special and IPv6 rejects equal to the [`FLOOR`] per family. The host's
-//! own addresses are skipped: a packet to one is a local delivery, and the helper admits only DNS to the gateway
-//! from a workspace, so the file does not change when they do.
+//! subnet outside the record's block exactly, and the private, special and IPv6 rejects equal to the [`FLOOR`] without
+//! the service subnet, per family. The host's own addresses are skipped: a packet to one is a local delivery, and the
+//! helper admits only DNS to the gateway from a workspace, so the file does not change when they do.
 use crate::check_cidr;
 use crate::destination;
 use crate::tenant::{Block, PolicyRule, Purpose, TenantPolicy, parse_block};
@@ -158,18 +158,32 @@ fn entry(site: &Site, source: &Source<'_>) -> Result<Workspace, String> {
                 .chain(extra.iter().copied()),
         )
     };
+    // Whether no rule names an address of `cidr`: with the union above, a rule list names exactly the rest.
+    let apart = |rules: &[&PolicyRule], cidr: &str| match (names(rules, &[]), spans([cidr])) {
+        (Some(named), Some(range)) => named
+            .iter()
+            .all(|(first, last)| *last < range[0].0 || *first > range[0].1),
+        _ => false,
+    };
     let [outside, udp, tcp, private, ipv6, special, _host] = fixed else {
         unreachable!("the purposes matched");
     };
     let block = source.block.text();
-    if !reject(outside) || names(&[outside], &[&block]) != spans([subnet.as_str()]) {
-        return Err("its tenant policy reaches outside its block in the service subnet".into());
+    if !reject(outside)
+        || names(&[outside], &[&block]) != spans([subnet.as_str()])
+        || !apart(&[outside], &block)
+    {
+        return Err("its tenant policy's block is not its record's".into());
     }
     if !dns(udp, "udp") || !dns(tcp, "tcp") {
         return Err("its tenant policy's DNS is not the gateway's".into());
     }
     let floor = spans(FLOOR.iter().copied().chain([subnet.as_str()]));
-    if !reject(private) || !reject(special) || names(&[private, special], &[&subnet]) != floor {
+    if !reject(private)
+        || !reject(special)
+        || names(&[private, special], &[&subnet]) != floor
+        || !apart(&[private, special], &subnet)
+    {
         return Err("its tenant policy's IPv4 rejects are not the floor".into());
     }
     if !reject(ipv6) || ipv6.destination != ["::/0"] {
