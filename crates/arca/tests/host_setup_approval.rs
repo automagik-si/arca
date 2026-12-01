@@ -66,8 +66,7 @@ impl Rig {
             kernel: Arc::clone(&kernel),
         });
         handlers.insert("host_setup", Arc::clone(&host_setup));
-        let executor =
-            ActionExecutor::new(handlers.iter().map(|(name, h)| (*name, Arc::clone(h))));
+        let executor = ActionExecutor::new(handlers.iter().map(|(name, h)| (*name, Arc::clone(h))));
 
         let manifest = "e".repeat(64);
         let args = json!({ "manifest": manifest, "executor": "operator-1" });
@@ -134,8 +133,9 @@ fn only_the_statement_for_this_host_change_list_and_operator_runs_a_host_setup()
     let rig = Rig::new("host-setup");
     let id = rig.id.clone();
     let args = rig.args.clone();
-    let approve =
-        |host: &str, digest: &str, nonce: u64| rig.submit(rig.by_passkey(&rig.statement(host, digest, nonce)));
+    let approve = |host: &str, digest: &str, nonce: u64| {
+        rig.submit(rig.by_passkey(&rig.statement(host, digest, nonce)))
+    };
     // Another host, another change list, another operator: refused, and the proposal still waits.
     assert_eq!(code(approve("node2", &digest_of(&args), 1)), "WrongHost");
     let other = json!({ "manifest": "f".repeat(64), "executor": "operator-1" });
@@ -187,12 +187,11 @@ fn a_terminal_answer_never_approves_a_host_setup() {
     assert!(rig.waiting(), "the terminal's yes spent the proposal");
     // The kernel arms no grant for any terminal answer: the admin token's, or a signed-in session's.
     for token in ["admin-1", "oauth:session-1"] {
-        let approved = rig.kernel.lock().expect("kernel").approve_action_in_terminal(
-            &rig.id,
-            token,
-            rig.created,
-            NOW,
-        );
+        let approved = rig
+            .kernel
+            .lock()
+            .expect("kernel")
+            .approve_action_in_terminal(&rig.id, token, rig.created, NOW);
         assert!(approved.is_err(), "{token} armed a grant");
         assert!(rig.waiting(), "{token} spent the proposal");
     }
