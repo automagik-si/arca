@@ -245,7 +245,11 @@ fn a_volume_unmarked_another_entrys_or_another_systems_is_neither_read_nor_delet
         .create(PROJECT, POOL, "ws-taken", GIB)
         .expect("made");
     let made_writes = fake.writes().len();
-    patch_by_hand(&fake, "ws-taken", json!({"config": {"user.arca.owner": "x"}}));
+    patch_by_hand(
+        &fake,
+        "ws-taken",
+        json!({"config": {"user.arca.owner": "x"}}),
+    );
     let after_patch = fake.writes().len();
     refused(volumes.delete(&made, &removal()));
     assert_eq!(
@@ -422,7 +426,9 @@ fn an_old_removal_never_deletes_a_volume_made_again_or_changed_since_its_read() 
     refused(volumes.delete(&old, &removal()));
     assert_eq!(fake.writes().len(), writes, "the old removal sends nothing");
     assert_eq!(
-        volumes.read(PROJECT, POOL, "ws-again").expect("still there"),
+        volumes
+            .read(PROJECT, POOL, "ws-again")
+            .expect("still there"),
         again,
         "the volume made again is untouched"
     );
