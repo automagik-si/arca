@@ -1257,6 +1257,115 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// A front recreated at another address leaves a stopped workspace's record on the previous one. That entry never
+    /// fails the file: the live workspace applies and the stopped one is skipped. A slot whose entry names another
+    /// front than the node's, or sits on the node's front, ladders alone.
+    #[test]
+    fn a_stopped_workspace_on_the_previous_front_never_keeps_a_live_one_from_its_plan() {
+        let site = site();
+        let previous = Site {
+            front: Ipv4Addr::new(192, 0, 2, 11),
+            ..site.clone()
+        };
+        let (a, b) = (block(&site, 240, 28), block(&site, 224, 28));
+        let live = policy(&site, a, &[("192.0.2.243", 8080)], "3082");
+        let stopped = policy(&previous, b, &[], "3082");
+        let source = |svc, tenant, block: Block, last, policy| Source {
+            svc,
+            tenant,
+            block,
+            addr: Ipv4Addr::new(192, 0, 2, last),
+            policy,
+            front_held: false,
+        };
+        let both = [
+            source(A, "aaaaaaaa", a, 241, &live),
+            source(B, "bbbbbbbb", b, 225, &stopped),
+        ];
+        let slot = |slot, svc: &str, tenant: &str, block: Block, last| Slot {
+            slot,
+            svc: svc.into(),
+            tenant: tenant.into(),
+            block: block.text(),
+            addr: Ipv4Addr::new(192, 0, 2, last),
+        };
+        let (sa, sb) = (
+            slot(1, A, "aaaaaaaa", a, 241),
+            slot(5, B, "bbbbbbbb", b, 225),
+        );
+        let ladder = |why: &str| Outcome::Ladder(why.into());
+        let front = ladder("its front is not the node's");
+        let read = |site: &Site, edit: &dyn Fn(&mut Value)| {
+            let mut file = golden();
+            edit(&mut file);
+            parse(&serde_json::to_vec(&file).unwrap(), site)
+        };
+        let on_front = Site {
+            front: Ipv4Addr::new(192, 0, 2, 241),
+            ..site.clone()
+        };
+        let mut wrong = Vec::new();
+        let rendered = render(42, &site, &hosts(), &both).and_then(|bytes| parse(&bytes, &site));
+        for (what, file, site, ledger, expected) in [
+            (
+                "the live slot alone",
+                rendered.clone(),
+                &site,
+                vec![sa.clone()],
+                Plan {
+                    slots: vec![(1, Outcome::Apply(0))],
+                    skipped: vec![B.into()],
+                },
+            ),
+            (
+                "the stopped slot claimed",
+                rendered,
+                &site,
+                vec![sa.clone(), sb.clone()],
+                Plan {
+                    slots: vec![(1, Outcome::Apply(0)), (5, front.clone())],
+                    skipped: vec![],
+                },
+            ),
+            (
+                "a front not the receipt's",
+                read(&site, &|f| {
+                    f["workspaces"][0]["front"]["addr"] = json!("192.0.2.11")
+                }),
+                &site,
+                vec![sa.clone(), sb.clone()],
+                Plan {
+                    slots: vec![(1, front.clone()), (5, Outcome::Apply(1))],
+                    skipped: vec![],
+                },
+            ),
+            (
+                "a workspace on the front's address",
+                read(&on_front, &|f| {
+                    f["workspaces"][0]["front"] = Value::Null;
+                    f["workspaces"][1]["front"] = Value::Null;
+                }),
+                &on_front,
+                vec![sa, sb],
+                Plan {
+                    slots: vec![
+                        (1, ladder("its address is the node's front")),
+                        (5, Outcome::Apply(1)),
+                    ],
+                    skipped: vec![],
+                },
+            ),
+        ] {
+            let _ = site;
+            match file {
+                Ok(file) if plan(&file, &ledger) == expected => {}
+                Ok(file) => wrong.push(format!("{what}: {:#?}", plan(&file, &ledger))),
+                Err(why) => wrong.push(format!("{what} fails the file: {why}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A record's block is one of the subnet's tenant blocks before any arithmetic on it runs: a prefix out of range,
     /// or a base off its boundary or off the subnet, is a render error that names the workspace, never a panic.
     #[test]
