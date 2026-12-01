@@ -119,8 +119,26 @@ impl Response {
     }
 }
 
+/// Which machine the agent runs in: a job machine's runner, or a person's workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Runner,
+    Workspace,
+}
+
+impl Role {
+    /// The role the kernel command line names, given as the result of reading it. Today every machine is a runner.
+    pub fn from_kernel(_read: io::Result<Vec<u8>>) -> Result<Self, String> {
+        Ok(Self::Runner)
+    }
+}
+
 /// What the agent does on the machine it runs in.
 pub trait Guest: Send + Sync {
+    /// The machine's role; a runner unless the guest says otherwise.
+    fn role(&self) -> Role {
+        Role::Runner
+    }
     /// Whether the machine has come far enough to start a runner (Docker is active).
     fn ready(&self) -> bool;
     fn identity(&self, identity: &Identity) -> Result<(), String>;
