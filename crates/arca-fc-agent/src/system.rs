@@ -161,9 +161,13 @@ pub fn ready_unit(role: Role) -> &'static str {
     }
 }
 
+/// Where a workspace's identity files live: its read-only root links `/etc/{hostname,hosts,resolv.conf}` here.
+pub const RUN_ETC: &str = "/run/arca-etc";
+
 /// Applies an identity: the seed, the clock, the hostname, the machine-id, the card's address and route, the DNS.
+/// A workspace writes its files in [`RUN_ETC`], never in `/etc`.
 pub fn apply_identity(
-    _role: Role,
+    role: Role,
     identity: &Identity,
     machine: &dyn Machine,
 ) -> Result<(), String> {
@@ -173,24 +177,36 @@ pub fn apply_identity(
     let millis = identity.unix_ms % 1000;
     machine.run("date", &["-u", "-s", &format!("@{seconds}.{millis:03}")])?;
     machine.run("hostname", &[&identity.hostname])?;
-    machine.write(
-        "/etc/hostname",
-        format!("{}\n", identity.hostname).as_bytes(),
-        0o644,
-    )?;
-    let hosts = machine.read("/etc/hosts").unwrap_or_default();
-    let mut kept: String = hosts
-        .lines()
-        .filter(|line| !line.starts_with("127.0.1.1"))
-        .map(|line| format!("{line}\n"))
-        .collect();
-    kept.push_str(&format!("127.0.1.1 {}\n", identity.hostname));
-    machine.write("/etc/hosts", kept.as_bytes(), 0o644)?;
-    machine.write(
-        "/etc/machine-id",
-        format!("{}\n", identity.machine_id).as_bytes(),
-        0o444,
-    )?;
+    let hostname = format!("{}\n", identity.hostname);
+    let etc = match role {
+        Role::Runner => {
+            machine.write("/etc/hostname", hostname.as_bytes(), 0o644)?;
+            let hosts = machine.read("/etc/hosts").unwrap_or_default();
+            let mut kept: String = hosts
+                .lines()
+                .filter(|line| !line.starts_with("127.0.1.1"))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            kept.push_str(&format!("127.0.1.1 {}\n", identity.hostname));
+            machine.write("/etc/hosts", kept.as_bytes(), 0o644)?;
+            machine.write(
+                "/etc/machine-id",
+                format!("{}\n", identity.machine_id).as_bytes(),
+                0o444,
+            )?;
+            "/etc"
+        }
+        Role::Workspace => {
+            machine.create_dir(RUN_ETC, 0o755)?;
+            machine.write(&format!("{RUN_ETC}/hostname"), hostname.as_bytes(), 0o644)?;
+            let hosts = format!(
+                "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n127.0.1.1 {}\n",
+                identity.hostname
+            );
+            machine.write(&format!("{RUN_ETC}/hosts"), hosts.as_bytes(), 0o644)?;
+            RUN_ETC
+        }
+    };
     let card = machine.card()?;
     machine.run("ip", &["addr", "flush", "dev", &card])?;
     machine.run("ip", &["addr", "add", &identity.address, "dev", &card])?;
@@ -212,7 +228,7 @@ pub fn apply_identity(
         .iter()
         .map(|server| format!("nameserver {server}\n"))
         .collect();
-    machine.write("/etc/resolv.conf", resolv.as_bytes(), 0o644)
+    machine.write(&format!("{etc}/resolv.conf"), resolv.as_bytes(), 0o644)
 }
 
 impl Guest for SystemGuest {
