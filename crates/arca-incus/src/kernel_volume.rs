@@ -8,6 +8,7 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::time::Duration;
 
 use arca_kernel::canon::Digest;
 use arca_kernel::desired::EntryId;
@@ -28,6 +29,8 @@ const CEPH: &str = "ceph";
 /// The project feature that gives a project its own custom volumes. Without it, Incus answers a project's volume calls
 /// from the default project's store.
 const OWN_VOLUMES: &str = "features.storage.volumes";
+/// The cap on the retiring PATCH, the journal writer's own for a PATCH, so a server's hold never reads as a failure.
+const PATCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A block volume read as the writer's entry's own, with what Incus said uses it at that read.
 #[derive(Clone, PartialEq, Eq)]
@@ -150,13 +153,58 @@ impl KernelVolumes {
                 "the volume is in use by an Incus instance or profile",
             ));
         }
-        let retiring = self.writer.tombstone(&fresh.owned, removal)?;
+        let retiring = self.retire(volume, fresh, removal)?;
         self.writer.delete(&retiring)?;
         match self.writer.get_etag(target) {
             Err(IncusError::Status { code: 404, .. }) => Ok(()),
             Ok(_) => Err(landed(target, "the volume still reads back".to_string())),
             Err(error) => Err(landed(target, format!("the read-back failed: {error}"))),
         }
+    }
+
+    /// Sets the retiring mark `removal` on `fresh`, the volume `handle` names as read again, unless it carries it already.
+    /// Incus stores a volume PATCH's description as sent, an omitted one as empty, so the PATCH names the description
+    /// `fresh` showed, under the ETag of that read. The read-back must show the mark and every other stored field
+    /// unchanged.
+    fn retire(
+        &self,
+        handle: &KernelVolume,
+        fresh: KernelVolume,
+        removal: &Digest,
+    ) -> Result<Owned, IncusError> {
+        let mark = removal.to_hex();
+        match fresh.owned.tombstone() {
+            Some(found) if found == mark => return Ok(fresh.owned),
+            Some(_) => return Err(refused("the volume carries another removal's mark")),
+            None => {}
+        }
+        let target = fresh.target().clone();
+        let mut body = json!({ "config": { KERNEL_RETIRING_KEY: mark } });
+        if let Some(description) = fresh.stored.get("description") {
+            body["description"] = description.clone();
+        }
+        let url = format!(
+            "/1.0/storage-pools/{}/volumes/custom/{}?project={}",
+            target.parent.as_deref().unwrap_or_default(),
+            target.name,
+            target.project
+        );
+        let etag = Some(fresh.owned.etag());
+        let framed = self
+            .writer
+            .send_checked("PATCH", &url, etag, Some(&body), PATCH_TIMEOUT)?;
+        checked_envelope(&framed.into_raw())?;
+        let marked = self
+            .read_volume(&target)
+            .map_err(|error| landed(&target, format!("the read-back failed: {error}")))?;
+        if marked.owned.tombstone() != Some(mark.as_str()) || !same_volume(handle, &marked, removal)
+        {
+            return Err(landed(
+                &target,
+                "the read-back is not the volume with its mark".to_string(),
+            ));
+        }
+        Ok(marked.owned)
     }
 
     /// Refuses a volume whose project is outside the writer's family, before any request, or does not set
