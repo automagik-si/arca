@@ -654,3 +654,18 @@ fn a_removal_whose_delete_went_unanswered_finishes_and_no_create_at_its_address_
     kept.create(PROJECT, POOL, "ws-bb", GIB)
         .expect("another address takes a create");
 }
+
+#[test]
+fn the_ownership_document_states_the_kernel_volume_rule_and_names_every_test_of_it() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/OWNERSHIP.md");
+    let doc = fs::read_to_string(path).expect("the document");
+    let rule = doc.split("**Rule 83.**").nth(1).expect("Rule 83 is stated");
+    let rule = rule.split("\n## ").next().expect("its section");
+    let source = rule.split("\nSource: ").nth(1).expect("its Source line");
+    assert!(source.contains("`KernelVolumes`"), "{source}");
+    assert!(source.contains("`crates/arca-incus/src/kernel_volume.rs`"));
+    let tests = include_str!("kernel_volume.rs").split("#[test]\nfn ").skip(1);
+    for name in tests.map(|rest| &rest[..rest.find('(').expect("a test name")]) {
+        assert!(source.contains(&format!("`{name}`")), "Rule 83 names {name}");
+    }
+}
