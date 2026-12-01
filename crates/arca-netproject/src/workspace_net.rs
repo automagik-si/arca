@@ -100,9 +100,68 @@ pub struct Source<'a> {
     pub front_held: bool,
 }
 
-/// The file's bytes for document `seq`.
-pub fn render(_seq: u64, _site: &Site, _sources: &[Source<'_>]) -> Result<Vec<u8>, String> {
-    Err("the workspace policy is not rendered yet".into())
+/// The file's bytes for document `seq`, one line of JSON and its newline, exactly as the helper reads them.
+pub fn render(seq: u64, site: &Site, sources: &[Source<'_>]) -> Result<Vec<u8>, String> {
+    let mut workspaces = sources
+        .iter()
+        .map(|source| entry(site, source).map_err(|why| format!("workspace {}: {why}", source.svc)))
+        .collect::<Result<Vec<_>, _>>()?;
+    workspaces.sort_by(|a, b| a.svc.cmp(&b.svc));
+    let file = WorkspaceNet {
+        v: VERSION,
+        seq,
+        workspaces,
+    };
+    let mut bytes = serde_json::to_vec(&file).map_err(|error| error.to_string())?;
+    bytes.push(b'\n');
+    parse(&bytes, site)?;
+    Ok(bytes)
+}
+
+fn entry(_site: &Site, source: &Source<'_>) -> Result<Workspace, String> {
+    let rules = source.policy.workspace_rules();
+    let internet = rules
+        .egress
+        .iter()
+        .any(|rule| rule.purpose == Purpose::Internet && rule.allow);
+    let mut incoming = Vec::new();
+    let mut front = None;
+    for rule in &rules.ingress {
+        // tcp from one address to the workspace on single ports: a range, every port or every source is no grant.
+        let from = rule
+            .source
+            .strip_suffix("/32")
+            .and_then(|ip| ip.parse().ok());
+        let ports = rule
+            .ports
+            .iter()
+            .map(|port| port.parse::<u16>().ok())
+            .collect::<Option<Vec<_>>>()
+            .filter(|ports| !ports.is_empty());
+        let carried = rule.allow && rule.protocol == "tcp" && rule.destination.is_empty();
+        match (rule.purpose, from, ports) {
+            (Purpose::Link, Some(addr), Some(ports)) if carried => {
+                incoming.extend(ports.into_iter().map(|port| Grant { addr, port }))
+            }
+            (Purpose::Front, Some(addr), Some(ports)) if carried && front.is_none() => {
+                front = Some(Front { addr, ports })
+            }
+            _ => {
+                return Err(
+                    "its tenant policy's ingress has a rule a workspace cannot carry".into(),
+                );
+            }
+        }
+    }
+    Ok(Workspace {
+        svc: source.svc.into(),
+        tenant: source.tenant.into(),
+        block: source.block.text(),
+        addr: source.addr,
+        internet,
+        incoming,
+        front: front.filter(|_| !source.front_held),
+    })
 }
 
 /// The file the helper reads: at most [`MAX_BYTES`], a JSON object of named fields at every level, every field known
@@ -231,9 +290,50 @@ pub struct EgressRule {
     pub port: Option<u16>,
 }
 
-/// A checked entry's egress.
-pub fn egress(_ws: &Workspace, _site: &Site) -> Result<Vec<EgressRule>, String> {
-    Ok(Vec::new())
+/// A checked entry's egress, in the order its tenant policy holds it: DNS on the gateway, its own block but the
+/// subnet's last address, drops of the floor, the rest of the subnet and the host's public addresses, the internet
+/// when the entry has it, and a drop of everything else.
+pub fn egress(ws: &Workspace, site: &Site) -> Result<Vec<EgressRule>, String> {
+    let gateway = check_cidr(&site.cidr, &[]).map_err(String::from)?;
+    let subnet = u32::from(gateway) & 0xffff_ff00;
+    let block = parse_block(&ws.block, &site.cidr)
+        .ok_or_else(|| format!("workspace {}: its block is not a tenant block", ws.svc))?;
+    let rule = |accept, to: Vec<String>| EgressRule {
+        accept,
+        to,
+        protocol: None,
+        port: None,
+    };
+    let dns = |protocol| EgressRule {
+        protocol: Some(protocol),
+        port: Some(53),
+        ..rule(true, vec![format!("{gateway}/32")])
+    };
+    let own = destination::cut(
+        vec![(u32::from(block.base), block.prefix)],
+        [Ipv4Addr::from(subnet | 0xff)],
+    )
+    .into_iter()
+    .map(|(ip, length)| format!("{}/{length}", Ipv4Addr::from(ip)))
+    .collect();
+    let mut rules = vec![
+        dns("udp"),
+        dns("tcp"),
+        rule(true, own),
+        rule(false, FLOOR.map(String::from).to_vec()),
+        rule(false, vec![format!("{}/24", Ipv4Addr::from(subnet))]),
+    ];
+    if !site.public.is_empty() {
+        rules.push(rule(
+            false,
+            site.public.iter().map(|ip| format!("{ip}/32")).collect(),
+        ));
+    }
+    if ws.internet {
+        rules.push(rule(true, Vec::new()));
+    }
+    rules.push(rule(false, Vec::new()));
+    Ok(rules)
 }
 
 #[cfg(test)]
