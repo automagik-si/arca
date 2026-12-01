@@ -114,8 +114,146 @@ pub fn render(
 /// own: a key named twice, a field unknown or of the wrong type, or a positional object makes that entry an error, and
 /// the others stand.
 pub fn parse(bytes: &[u8]) -> Result<WorkspaceNet, String> {
-    let _ = bytes;
-    Err("not read yet".into())
+    if bytes.len() > MAX_BYTES {
+        return Err(format!(
+            "the workspace policy is {} bytes; the helper reads at most {MAX_BYTES}",
+            bytes.len()
+        ));
+    }
+    let refuse =
+        |why: String| format!("the workspace policy is not a version {VERSION} file: {why}");
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        v: u32,
+        seq: u64,
+        workspaces: Vec<Strict>,
+    }
+    let whole =
+        serde_json::from_slice::<Value>(bytes).map_err(|error| refuse(error.to_string()))?;
+    if !whole.is_object() {
+        return Err(refuse("it is not an object".into()));
+    }
+    let file = serde_json::from_slice::<File>(bytes).map_err(|error| refuse(error.to_string()))?;
+    if file.v != VERSION {
+        return Err(format!(
+            "the workspace policy is version {}, not {VERSION}",
+            file.v
+        ));
+    }
+    if file.workspaces.len() > MAX_WORKSPACES {
+        return Err(format!(
+            "the workspace policy names more than {MAX_WORKSPACES} workspaces"
+        ));
+    }
+    // Counted from every entry, read or not, so no entry's fault hides its links from the budget.
+    let grants = whole["workspaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|ws| ws["incoming"].as_array().map_or(0, Vec::len))
+        .sum::<usize>();
+    if grants > MAX_GRANTS {
+        return Err(format!(
+            "the workspace policy names {grants} links; a file holds at most {MAX_GRANTS}"
+        ));
+    }
+    let entries = file
+        .workspaces
+        .into_iter()
+        .map(|Strict { value, twice }| {
+            let svc = value.get("svc").and_then(Value::as_str).map(String::from);
+            // A derived reader also takes a struct as a positional array; the file names every field.
+            let named = value.is_object()
+                && value["incoming"]
+                    .as_array()
+                    .is_some_and(|grants| grants.iter().all(Value::is_object))
+                && value
+                    .get("front")
+                    .is_some_and(|front| front.is_null() || front.is_object());
+            let read = match twice {
+                Some(key) => Err(format!("its key {key:?} is named twice")),
+                None if !named => Err("an object or one of its fields is not named".into()),
+                None => Workspace::deserialize(value).map_err(|error| error.to_string()),
+            };
+            Entry { svc, read }
+        })
+        .collect();
+    Ok(WorkspaceNet {
+        seq: file.seq,
+        entries,
+    })
+}
+
+/// A JSON value as read, and the first object key it names twice at any depth, if one is.
+struct Strict {
+    value: Value,
+    twice: Option<String>,
+}
+
+impl Strict {
+    fn leaf(value: impl Into<Value>) -> Self {
+        Strict {
+            value: value.into(),
+            twice: None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl<'de> Visitor<'de> for Read {
+            type Value = Strict;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Strict, E> {
+                Ok(Strict::leaf(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Strict, E> {
+                Ok(Strict::leaf(v))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Strict, E> {
+                Ok(Strict::leaf(v))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Strict, E> {
+                Ok(Strict::leaf(v))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Strict, E> {
+                Ok(Strict::leaf(v))
+            }
+            fn visit_unit<E>(self) -> Result<Strict, E> {
+                Ok(Strict::leaf(Value::Null))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Strict, A::Error> {
+                let (mut all, mut twice) = (Vec::new(), None);
+                while let Some(item) = seq.next_element::<Strict>()? {
+                    twice = twice.or(item.twice);
+                    all.push(item.value);
+                }
+                Ok(Strict {
+                    value: Value::Array(all),
+                    twice,
+                })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Strict, A::Error> {
+                let (mut all, mut twice) = (serde_json::Map::new(), None);
+                while let Some(key) = map.next_key::<String>()? {
+                    let item = map.next_value::<Strict>()?;
+                    twice = twice.or(item.twice);
+                    if all.insert(key.clone(), item.value).is_some() {
+                        twice = twice.or(Some(key));
+                    }
+                }
+                Ok(Strict {
+                    value: Value::Object(all),
+                    twice,
+                })
+            }
+        }
+        deserializer.deserialize_any(Read)
+    }
 }
 
 /// The bounds of one entry against the receipt: a workspace id and a tenant id; a tenant block of the service subnet
