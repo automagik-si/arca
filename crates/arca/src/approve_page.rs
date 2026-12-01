@@ -1617,21 +1617,34 @@ fn linked_cards(linked: &[LinkedHost], now: u64) -> LinkedCards {
 }
 
 /// A linked kernel's action row as the page lists it: the row, `linkedHost` naming the kernel `host`, and a fresh statement
-/// minted here with `nonce` for the host the row names. `None` for a row whose statement this page cannot build.
+/// minted here with `nonce` for the host the row names. A row whose statement this page cannot build (an action this build
+/// does not know, or a card it cannot name) is listed as `unsupported`, with no statement, so the owner sees it and is told
+/// where it can be approved; it is never left out. `None` only for a row with no id to show.
 fn linked_action_row(row: &Value, host: &str, now: u64, nonce: &str) -> Option<Value> {
-    let (Some(target), Some(id), Some(action), Some(digest)) = (
-        row["host"].as_str(),
-        row["id"].as_str(),
-        row["action"].as_str(),
-        row["argsDigest"].as_str(),
-    ) else {
-        return None;
-    };
-    let card = crate::action_proposal::statement_target(id, action, row["card"].as_str())?;
-    let statement = action_statement(target, &card, action, digest, now, nonce).ok()?;
+    row["id"].as_str()?;
+    let statement = (|| {
+        let (Some(target), Some(id), Some(action), Some(digest)) = (
+            row["host"].as_str(),
+            row["id"].as_str(),
+            row["action"].as_str(),
+            row["argsDigest"].as_str(),
+        ) else {
+            return None;
+        };
+        let card = crate::action_proposal::statement_target(id, action, row["card"].as_str())?;
+        action_statement(target, &card, action, digest, now, nonce).ok()
+    })();
     let mut row = row.clone();
     row["linkedHost"] = json!(host);
-    row["statement"] = json!(statement);
+    match statement {
+        Some(statement) => row["statement"] = json!(statement),
+        None => {
+            if let Some(object) = row.as_object_mut() {
+                object.remove("statement");
+            }
+            row["unsupported"] = json!(true);
+        }
+    }
     Some(row)
 }
 

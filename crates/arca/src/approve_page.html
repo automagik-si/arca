@@ -810,6 +810,14 @@ function actionCard(plan, current = () => plan) {
   const digest = plan.argsDigest || "";
   audit("Fingerprint", digest, true);
 
+  // A linked card this page's Arca cannot sign: shown, with where it can be approved, and nothing to press here.
+  if (plan.unsupported === true) {
+    const where = String(plan.linkedHost || "its host");
+    card.append(meta, heading, facts, more.box,
+      el("p", "notice-text", "This page's Arca cannot approve this card. Upgrade this page's Arca, or approve it on " + where + "'s own page if it serves one."));
+    drawNote(plan, card, false);
+    return card;
+  }
   const buttons = el("div", "actions");
   const approving = approveButton(plan.summary, (button) => approve(current(), button));
   buttons.append(approving);
