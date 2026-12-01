@@ -446,4 +446,17 @@ mod tests {
         machine.set_inactive(&["multi-user.target"]);
         assert!(!guest(Role::Workspace, &machine).ready());
     }
+
+    #[test]
+    fn a_workspace_hello_asks_each_time_and_says_no_once_multi_user_is_inactive() {
+        let machine = Record::default();
+        let workspace = guest(Role::Workspace, &machine);
+        assert_eq!(round(&workspace, &Request::Hello).ready, Some(true));
+        machine.set_inactive(&["docker.service", "multi-user.target"]);
+        assert_eq!(
+            round(&workspace, &Request::Hello).ready,
+            Some(false),
+            "multi-user.target went inactive"
+        );
+    }
 }
