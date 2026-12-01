@@ -623,3 +623,34 @@ fn a_writer_built_apart_gets_no_request_through_while_a_removal_holds_the_addres
     assert_eq!(after.len(), before.len(), "{:?}", &after[before.len()..]);
     removed.expect("the first removal finishes");
 }
+
+#[test]
+fn a_removal_whose_delete_went_unanswered_finishes_and_no_create_at_its_address_meets_the_late_delete() {
+    let (dir, fake) = start("lost");
+    let (front, held) = Front::holding(&dir.0, &fake, true);
+    let kept = volumes_at(&front.socket, ENTRY);
+    let made = kept.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
+    let lost = kept.delete(&made, &removal());
+    held.arrived.recv_timeout(WAIT).expect("the DELETE was sent");
+    let answered = matches!(
+        lost,
+        Ok(()) | Err(IncusError::Refused(_) | IncusError::Status { .. })
+    );
+    assert!(!answered, "the DELETE's answer was lost: {lost:?}");
+    let mark = config_of(&fake, "ws-aa").get(RETIRING).cloned();
+    assert_eq!(mark, Some(removal().to_hex()), "the retiring mark stays");
+    refused(kept.delete(&made, &Digest::of(b"another removal")));
+    kept.delete(&made, &removal())
+        .expect("the same removal finishes");
+    let before = fake.requests().len();
+    let again = kept.create(PROJECT, POOL, "ws-aa", GIB);
+    let apart = volumes_at(&front.socket, ENTRY).create(PROJECT, POOL, "ws-aa", GIB);
+    let after = fake.requests().len();
+    held.release.send(()).expect("the front holds the DELETE");
+    held.landed.recv_timeout(WAIT).expect("the late DELETE landed");
+    refused(again);
+    refused(apart);
+    assert_eq!(after, before, "a refused create sends no request");
+    kept.create(PROJECT, POOL, "ws-bb", GIB)
+        .expect("another address takes a create");
+}
