@@ -536,3 +536,105 @@ fn a_mappings_holders_are_the_processes_with_its_device_open() {
     held.sort_unstable();
     assert_eq!(held, [41, 43]);
 }
+
+#[test]
+fn a_sweep_leaves_every_mapping_it_cannot_prove_a_crashed_workspace_map_alone() {
+    let dir = Scratch::new();
+    let rbd = FakeRbd::new(&dir.0);
+    // Claimless mappings that are not the helper's: another image of the pool, and a workspace's image mapped by
+    // someone else.
+    rbd.attach(UNRELATED, "b1b1");
+    rbd.attach(&image(THIRD), "c3c3");
+    // A workspace whose claim cannot be read.
+    mapped(&rbd, &dir.0, SVC, "a0a0");
+    fs::write(claims(&dir.0).join(format!("{SVC}.json")), "{").expect("broken claim");
+    // A crashed map whose device a process holds.
+    crashed_map(&rbd, &dir.0, OTHER, "d4d4");
+    rbd.world().held.insert(
+        mapping_of(&rbd.devices, &image(OTHER)).expect("mapped"),
+        vec![4242],
+    );
+    let before = rbd.mapped();
+    let answer: Value =
+        serde_json::from_str(&ws_sweep(&rbd.host(&dir.0)).expect("the sweep")).expect("json");
+    assert_eq!(rbd.mapped(), before, "{answer}");
+    assert!(rbd.unmaps().is_empty(), "{:?}", rbd.unmaps());
+    let fenced: Vec<&str> = answer["fenced"]
+        .as_array()
+        .expect("fenced")
+        .iter()
+        .filter_map(|entry| entry["svc"].as_str())
+        .collect();
+    assert_eq!(fenced, [SVC, OTHER], "{answer}");
+}
+
+#[test]
+fn a_device_number_reused_by_an_unrelated_mapping_is_not_unmapped() {
+    let dir = Scratch::new();
+    let rbd = FakeRbd::new(&dir.0);
+    assert_eq!(mapped(&rbd, &dir.0, SVC, "a1a1")["device"], "/dev/rbd0");
+    // The host restarts: the mapping is gone, the claim is not, and another image now has number 0.
+    rbd.detach("0");
+    assert_eq!(rbd.attach(UNRELATED, "b2b2"), "0");
+    let answer = ws_unmap(&rbd.host(&dir.0), SVC).expect("a stale claim is cleared");
+    assert_eq!(
+        rbd.mapped(),
+        [("0".to_string(), UNRELATED.to_string())],
+        "{answer}"
+    );
+    assert!(rbd.unmaps().is_empty(), "{:?}", rbd.unmaps());
+    assert!(matches!(
+        read_claim(&claims(&dir.0), SVC),
+        ClaimRead::Absent
+    ));
+}
+
+#[test]
+fn an_image_changed_between_the_check_and_the_unmap_is_refused() {
+    let dir = Scratch::new();
+    let rbd = FakeRbd::new(&dir.0);
+    mapped(&rbd, &dir.0, SVC, "a2a2");
+    // While the helper looks for holders, number 0 is unmapped and given to another image.
+    rbd.world().on_holders = Some(Box::new(|devices: &Path| {
+        fs::remove_dir_all(devices.join("0")).expect("gone");
+        assert_eq!(attach(devices, UNRELATED, "b3b3"), "0");
+    }));
+    let why = ws_unmap(&rbd.host(&dir.0), SVC).expect_err("refused");
+    assert!(why.contains("changed"), "{why}");
+    assert_eq!(rbd.mapped(), [("0".to_string(), UNRELATED.to_string())]);
+    assert!(rbd.unmaps().is_empty(), "{:?}", rbd.unmaps());
+    assert!(
+        matches!(read_claim(&claims(&dir.0), SVC), ClaimRead::Claim(_)),
+        "the claim stays"
+    );
+}
+
+#[test]
+fn a_map_after_a_crash_before_its_claim_ends_the_abandoned_map_first() {
+    let dir = Scratch::new();
+    let rbd = FakeRbd::new(&dir.0);
+    rbd.attach(UNRELATED, "b4b4");
+    crashed_map(&rbd, &dir.0, SVC, "a3a3");
+    let answer: Value = serde_json::from_str(
+        &ws_map(&rbd.host(&dir.0), SVC, 2, &image(SVC)).expect("mapped again"),
+    )
+    .expect("json");
+    assert_eq!(
+        rbd.mapped(),
+        [
+            ("0".to_string(), UNRELATED.to_string()),
+            ("1".to_string(), image(SVC))
+        ],
+        "{answer}"
+    );
+    assert_eq!(rbd.unmaps(), [format!("unmap incus/{}", image(SVC))]);
+    match read_claim(&claims(&dir.0), SVC) {
+        ClaimRead::Claim(claim) => {
+            assert_eq!(
+                (claim.generation, claim.device.as_deref()),
+                (2, Some("/dev/rbd1"))
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
