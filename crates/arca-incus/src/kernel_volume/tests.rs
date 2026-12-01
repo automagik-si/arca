@@ -113,6 +113,8 @@ enum Act {
     Rewrite(fn(&mut Value)),
     /// Asks the fake, passes the answer, then closes the connection.
     Last,
+    /// Asks the fake, then answers with this status and body in place of its answer.
+    Replace(u16, Vec<u8>),
 }
 
 struct Rule {
@@ -338,6 +340,10 @@ fn serve(
                 let body = serde_json::to_vec(&envelope).expect("the changed answer");
                 (answer(status, &headers, &body, close), close)
             }
+            Some(Act::Replace(status, body)) => {
+                ask(upstream, &request);
+                (answer(status, &[], &body, close), close)
+            }
             Some(Act::Last) => {
                 let (status, headers, body) = ask(upstream, &request);
                 (answer(status, &headers, &body, true), true)
@@ -446,6 +452,34 @@ fn post(volumes: &KernelVolumes, spec: &Spec) -> (VolumeName, Create) {
     let recorded = begun.state().clone();
     (name, begun.post(&recorded).expect("post"))
 }
+
+/// The path every create of the tenant's volumes posts to.
+fn collection() -> String {
+    format!("/1.0/storage-pools/{POOL}/volumes/custom?project={TENANT}")
+}
+
+/// The body of an error Incus renders itself: its envelope, with the status as its code.
+fn incus_error(status: u16) -> Vec<u8> {
+    serde_json::to_vec(&json!({"type": "error", "status": "", "status_code": 0, "operation": "",
+        "error_code": status, "error": "refused by the test", "metadata": null}))
+    .expect("an envelope")
+}
+
+/// A state as the caller's record keeps it.
+fn kept(state: &Create) -> Value {
+    serde_json::to_value(state).expect("a recordable state")
+}
+
+/// Begins a create of a fresh name, then posts it with the front set to `act` on the POST.
+fn post_meeting(lab: &Lab, volumes: &KernelVolumes, act: Act) -> (VolumeName, Option<Create>) {
+    let name = VolumeName::fresh(SVC).expect("a name");
+    let begun = volumes.begin(&spec(), &name).expect("begin");
+    let recorded = begun.state().clone();
+    lab.front.on("POST", &collection(), act);
+    (name, begun.post(&recorded).ok())
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn config_of(document: &Value) -> BTreeMap<String, String> {
     document["config"]
@@ -611,4 +645,168 @@ fn a_post_goes_only_with_its_own_plan_recorded() {
     assert_eq!(lab.reached("POST"), 0);
     let (name, made) = post(&volumes, &spec());
     assert_eq!(made, Create::Made { name });
+}
+
+#[test]
+fn a_lost_create_reply_is_unsettled_though_the_row_reads_back() {
+    let lab = Lab::new("lost");
+    let volumes = lab.volumes(ENTRY);
+    let (name, state) = post_meeting(&lab, &volumes, Act::Drop { forward: true });
+    assert_eq!(
+        state.as_ref().map(kept),
+        Some(json!({"state": "unsettled", "name": name.as_str(), "pid": PID})),
+        "a lost reply is unsettled"
+    );
+    assert_eq!(lab.stored(&name)["name"], name.as_str(), "the row reads back");
+    let state = state.expect("a state");
+    let next = volumes
+        .advance(&spec(), &state, Duration::ZERO)
+        .expect("advance");
+    assert_eq!(next.state, state, "a row that reads back never makes it live");
+}
+
+/// An error envelope from Incus to the POST ends the create: with no row it is gone, and a 409 is an anomaly.
+fn a_reply_ends_the_create(status: u16) {
+    let lab = Lab::new(&format!("ended-{status}"));
+    let volumes = lab.volumes(ENTRY);
+    let (name, state) = post_meeting(&lab, &volumes, Act::Answer(status, incus_error(status)));
+    let state = state.expect("a state");
+    if status == 409 {
+        let anomaly = json!({"state": "anomaly", "name": name.as_str(), "why": "name_taken"});
+        assert_eq!(kept(&state), anomaly, "a 409 at a fresh name is its own anomaly");
+        let read: Create = serde_json::from_value(anomaly).expect("the record reads back");
+        assert_eq!(read, state);
+        let before = lab.fake.requests().len();
+        let ended = Create::EndedErr {
+            name: name.clone(),
+            code: 409,
+        };
+        for recorded in [&state, &ended] {
+            let next = volumes
+                .advance(&spec(), recorded, DAY)
+                .expect("advance");
+            assert_eq!(kept(&next.state), kept(&state));
+        }
+        assert_eq!(lab.fake.requests().len(), before, "an anomaly sends nothing");
+        return;
+    }
+    assert_eq!(
+        kept(&state),
+        json!({"state": "ended_err", "name": name.as_str(), "code": status})
+    );
+    let next = volumes
+        .advance(&spec(), &state, Duration::ZERO)
+        .expect("advance");
+    assert_eq!(
+        kept(&next.state),
+        json!({"state": "gone", "name": name.as_str()}),
+        "an ended create with no row is gone"
+    );
+}
+
+#[test]
+fn a_400_reply_ends_the_create() {
+    a_reply_ends_the_create(400);
+}
+
+#[test]
+fn a_409_reply_ends_the_create() {
+    a_reply_ends_the_create(409);
+}
+
+#[test]
+fn a_500_reply_ends_the_create() {
+    a_reply_ends_the_create(500);
+}
+
+#[test]
+fn a_503_reply_ends_the_create() {
+    a_reply_ends_the_create(503);
+}
+
+#[test]
+fn an_ended_create_whose_row_reads_back_goes_to_retirement() {
+    let lab = Lab::new("ended-row");
+    let volumes = lab.volumes(ENTRY);
+    let (name, state) = post_meeting(&lab, &volumes, Act::Replace(500, incus_error(500)));
+    let state = state.expect("a state");
+    let next = volumes
+        .advance(&spec(), &state, Duration::ZERO)
+        .expect("advance");
+    assert_eq!(
+        kept(&next.state),
+        json!({"state": "retiring", "name": name.as_str()}),
+        "a row left by an ended create is retired, never made live"
+    );
+}
+
+#[test]
+fn an_unanswered_create_stays_unsettled_while_the_pid_holds() {
+    let lab = Lab::new("holds");
+    let volumes = lab.volumes(ENTRY);
+    let (name, state) = post_meeting(&lab, &volumes, Act::Drop { forward: false });
+    let next = state
+        .as_ref()
+        .map(|state| volumes.advance(&spec(), state, DAY).expect("advance"));
+    assert_eq!(
+        next.as_ref().map(|next| (kept(&next.state), next.alert)),
+        Some((
+            json!({"state": "unsettled", "name": name.as_str(), "pid": PID}),
+            true
+        )),
+        "a day later, with the same daemon, it stays unsettled and only alerts"
+    );
+    let early = volumes
+        .advance(&spec(), state.as_ref().expect("a state"), Duration::from_secs(60))
+        .expect("advance");
+    assert!(!early.alert);
+    assert_eq!(lab.reached("POST"), 0, "no request names the volume again");
+}
+
+#[test]
+fn an_unanswered_create_settles_once_the_pid_changes() {
+    let lab = Lab::new("pid");
+    let volumes = lab.volumes(ENTRY);
+    let (landed, landed_state) = post_meeting(&lab, &volumes, Act::Drop { forward: true });
+    let (lost, lost_state) = post_meeting(&lab, &volumes, Act::Drop { forward: false });
+    lab.fake.set_server(server(PID + 1, false, "incus"));
+    let settle = |state: Option<Create>| {
+        state.map(|state| {
+            kept(
+                &volumes
+                    .advance(&spec(), &state, Duration::ZERO)
+                    .expect("advance")
+                    .state,
+            )
+        })
+    };
+    assert_eq!(
+        settle(landed_state),
+        Some(json!({"state": "retiring", "name": landed.as_str()})),
+        "with the daemon gone, a row is retired, never made live"
+    );
+    assert_eq!(
+        settle(lost_state),
+        Some(json!({"state": "gone", "name": lost.as_str()})),
+        "with the daemon gone and no row, the create is gone"
+    );
+}
+
+#[test]
+fn a_recovered_plan_is_never_posted() {
+    let lab = Lab::new("recovered");
+    let volumes = lab.volumes(ENTRY);
+    let name = VolumeName::fresh(SVC).expect("a name");
+    let record = json!({"state": "planned", "name": name.as_str(), "pid": PID});
+    let recovered: Create = serde_json::from_value(record).expect("the record reads back");
+    let before = lab.fake.requests().len();
+    let next = volumes
+        .advance(&spec(), &recovered, Duration::ZERO)
+        .expect("advance");
+    assert_eq!(
+        kept(&next.state),
+        json!({"state": "unsettled", "name": name.as_str(), "pid": PID}),
+        "a plan read back from a record may have been posted, so it is unsettled"
+    );
+    assert_eq!(lab.fake.requests().len(), before, "and nothing is sent for it");
 }
