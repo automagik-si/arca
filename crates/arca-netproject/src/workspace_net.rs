@@ -90,6 +90,21 @@ pub struct Site {
     pub public: Vec<Ipv4Addr>,
 }
 
+/// One workspace as the kernel's records give it.
+pub struct Source<'a> {
+    pub svc: &'a str,
+    pub tenant: &'a str,
+    pub block: Block,
+    pub addr: Ipv4Addr,
+    pub policy: &'a TenantPolicy,
+    pub front_held: bool,
+}
+
+/// The file's bytes for document `seq`.
+pub fn render(_seq: u64, _site: &Site, _sources: &[Source<'_>]) -> Result<Vec<u8>, String> {
+    Err("the workspace policy is not rendered yet".into())
+}
+
 /// The file the helper reads: at most [`MAX_BYTES`], a JSON object of named fields at every level, every field known
 /// and typed, and within [`check`]'s bounds. A refusal is "no policy": the helper applies nothing of the file, and
 /// every slot keeps the tables it has.
@@ -204,12 +219,31 @@ pub fn check(file: &WorkspaceNet, site: &Site) -> Result<(), String> {
     Ok(())
 }
 
+/// One rule of a workspace's egress chain, in order: accept or drop what goes to `to` (every address when empty), on
+/// `protocol` and `port` when named.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EgressRule {
+    pub accept: bool,
+    pub to: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// A checked entry's egress.
+pub fn egress(_ws: &Workspace, _site: &Site) -> Result<Vec<EgressRule>, String> {
+    Ok(Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tenant::egress_policy;
     use serde_json::json;
 
     const A: &str = "0123456789abcdef0123456789abcdef";
+    const B: &str = "fedcba9876543210fedcba9876543210";
     const GOLDEN: &[u8] = include_bytes!("../tests/golden/workspace-net-v2.json");
 
     fn site() -> Site {
@@ -221,6 +255,90 @@ mod tests {
                 Ipv4Addr::new(203, 0, 113, 9),
             ],
         }
+    }
+
+    /// The node's own addresses as Incus reports them: an uplink, a tailnet one, the service bridge, an IPv6 one.
+    fn hosts() -> Value {
+        json!([
+            "198.51.100.7/24",
+            "203.0.113.9/32",
+            "192.0.2.1/24",
+            "2001:db8::1/64"
+        ])
+    }
+
+    /// The block of `site`'s /24 at `last` with prefix `prefix`.
+    fn block(site: &Site, last: u32, prefix: u32) -> Block {
+        let base = u32::from(check_cidr(&site.cidr, &[]).unwrap()) & 0xffff_ff00;
+        parse_block(
+            &format!("{}/{prefix}", Ipv4Addr::from(base | last)),
+            &site.cidr,
+        )
+        .unwrap()
+    }
+
+    /// A tenant service's policy as the kernel builds it: the gateway's management port (which a workspace drops),
+    /// each link, the front to `front` ports, and the tenant egress of `block`.
+    fn policy(site: &Site, block: Block, links: &[(&str, u16)], front: &str) -> TenantPolicy {
+        let gateway = check_cidr(&site.cidr, &[]).unwrap();
+        let from = |purpose, address: &str, ports: &str| {
+            PolicyRule::new(purpose, true, vec![], "a grant")
+                .from_address(address)
+                .on("tcp", ports)
+        };
+        let mut ingress = vec![from(Purpose::Management, &gateway.to_string(), "8443")];
+        for (address, port) in links {
+            ingress.push(from(Purpose::Link, address, &port.to_string()));
+        }
+        if !front.is_empty() {
+            ingress.push(from(Purpose::Front, &site.front.to_string(), front));
+        }
+        TenantPolicy {
+            ingress,
+            egress: egress_policy(gateway, &hosts(), Some(block), &[]),
+        }
+    }
+
+    /// The golden file's two workspaces, B's first.
+    fn two(hosts: &Value) -> [(TenantPolicy, &'static str, Block, Ipv4Addr); 2] {
+        let site = site();
+        let (a, b) = (block(&site, 240, 28), block(&site, 224, 28));
+        let mut both = [
+            (
+                policy(&site, b, &[], "3082"),
+                "bbbbbbbb",
+                b,
+                Ipv4Addr::new(192, 0, 2, 225),
+            ),
+            (
+                policy(&site, a, &[("192.0.2.243", 8080)], "3082"),
+                "aaaaaaaa",
+                a,
+                Ipv4Addr::new(192, 0, 2, 241),
+            ),
+        ];
+        let gateway = check_cidr(&site.cidr, &[]).unwrap();
+        for (policy, _, block, _) in &mut both {
+            policy.egress = egress_policy(gateway, hosts, Some(*block), &[]);
+        }
+        both
+    }
+
+    fn sources<'a>(
+        two: &'a [(TenantPolicy, &'static str, Block, Ipv4Addr); 2],
+        held: &str,
+    ) -> Vec<Source<'a>> {
+        two.iter()
+            .zip([B, A])
+            .map(|((policy, tenant, block, addr), svc)| Source {
+                svc,
+                tenant,
+                block: *block,
+                addr: *addr,
+                policy,
+                front_held: svc == held,
+            })
+            .collect()
     }
 
     fn golden() -> Value {
@@ -408,6 +526,40 @@ mod tests {
         });
         if parse(&held, &on_front).is_ok() {
             wrong.push("a workspace on the front's address is read".into());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Two workspaces render the golden file byte for byte, its final newline too, and each entry's egress is the
+    /// golden order: DNS on the gateway, its own block but the subnet's last address, the floor, the rest of the
+    /// subnet and the host's public addresses dropped, the internet, and a drop of everything else.
+    #[test]
+    fn two_workspaces_render_the_golden_bytes_and_their_egress_order() {
+        let site = site();
+        let mut wrong = Vec::new();
+        let rendered = render(42, &site, &sources(&two(&hosts()), ""));
+        if rendered.as_deref() != Ok(GOLDEN) {
+            wrong.push(format!(
+                "the render is not the golden file: {:?}",
+                rendered.map(String::from_utf8)
+            ));
+        }
+        let file = parse(GOLDEN, &site).unwrap();
+        let order = file
+            .workspaces
+            .iter()
+            .map(|ws| {
+                (
+                    ws.svc.clone(),
+                    egress(ws, &site).map_or_else(|why| json!(why), |rules| json!(rules)),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let golden: Value =
+            serde_json::from_str(include_str!("../tests/golden/workspace-net-v2-egress.json"))
+                .unwrap();
+        if Value::Object(order.clone()) != golden {
+            wrong.push(format!("the egress is not the golden order: {order:#?}"));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
