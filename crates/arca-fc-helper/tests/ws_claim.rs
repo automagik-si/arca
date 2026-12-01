@@ -1825,3 +1825,56 @@ fn only_a_block_disk_rbd_remove_is_an_event() {
     loop_disk[3] = "DEVNAME=loop3";
     assert_eq!(parse_uevent(&event(&loop_disk)), None);
 }
+
+#[test]
+fn a_missing_device_list_is_no_answer_unless_krbd_is_not_loaded() {
+    // The device list, the krbd bus folder or the bus folder gone while a workspace disk is still in the block view,
+    // with no claim or with a crashed map's pending claim: no answer, nothing withdrawn or recorded.
+    for hidden in ["sys/bus/rbd/devices", "sys/bus/rbd", "sys/bus"] {
+        for claimed in [false, true] {
+            let case = format!("{hidden} missing, a claim {claimed}");
+            let lab = Lab::new();
+            if claimed {
+                lab.crashed_map(svc_id());
+            } else {
+                lab.rbd.add(&image(svc_id()), None, false);
+            }
+            let before = lab.claim(svc_id());
+            let (at, to) = (lab.top.0.join(hidden), lab.top.0.join("hidden"));
+            fs::rename(&at, &to).expect("hide");
+            assert!(ws_state(&lab.host(), svc_id()).is_err(), "{case}: state");
+            assert!(lab.unmap(svc_id()).is_err(), "{case}: unmap");
+            assert!(lab.map(svc_id()).is_err(), "{case}: map");
+            lab.sweep();
+            assert_eq!(
+                lab.claim(svc_id()),
+                before,
+                "{case}: nothing withdrawn or recorded"
+            );
+            assert_eq!(lab.rbd.removed(), [], "{case}");
+            fs::rename(&to, &at).expect("back");
+        }
+    }
+    // krbd not loaded: no krbd bus among the buses, no rbd disk in the block view. Nothing is mapped.
+    let lab = Lab::new();
+    fs::create_dir(lab.top.0.join("sys/bus/pci")).expect("bus");
+    fs::create_dir(lab.top.0.join("sys/block/sda")).expect("disk");
+    fs::remove_dir_all(lab.top.0.join("sys/bus/rbd")).expect("krbd");
+    assert_eq!(lab.state(svc_id())["state"], "absent");
+    assert_eq!(lab.unmap(svc_id()), Ok(json!({ "unmapped": null })));
+    lab.rbd.world().before_map = Some(Box::new(|_: &FakeRbd| {
+        panic!("the helper died before rbd mapped");
+    }));
+    assert!(catch_unwind(AssertUnwindSafe(|| lab.map(svc_id()))).is_err());
+    assert_eq!(
+        lab.sweep(),
+        json!({ "swept": [{ "svc": svc_id(), "unmapped": null }], "fenced": [] })
+    );
+    // ... but with no block view to show it, or no buses listed, it proves nothing.
+    for hidden in ["sys/block", "sys/bus/pci"] {
+        let (at, to) = (lab.top.0.join(hidden), lab.top.0.join("hidden"));
+        fs::rename(&at, &to).expect("hide");
+        assert!(ws_state(&lab.host(), svc_id()).is_err(), "{hidden} missing");
+        fs::rename(&to, &at).expect("back");
+    }
+}
