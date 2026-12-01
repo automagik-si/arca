@@ -68,7 +68,7 @@ pub use fake::{
 pub use import::{ImportRead, ImportTarget, ImportWriter, import_allowance};
 #[cfg(feature = "write")]
 pub use kernel_volume::{
-    Anomaly, BLOCK, Begun, Create, DESCRIPTION, INCARNATION_KEY, KernelVolume, KernelVolumes,
+    Anomaly, BLOCK, Begun, Create, DESCRIPTION, INCARNATION_KEY, INCUS_SOCKET, KernelVolume, KernelVolumes,
     Settle, Spec, UNSETTLED_ALERT, VolumeName,
 };
 #[cfg(feature = "write")]

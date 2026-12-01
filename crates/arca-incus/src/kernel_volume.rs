@@ -1,7 +1,9 @@
 //! Kernel-marked block volumes: the Incus custom volume of content type `block` that keeps one workspace's data, made and
 //! read only as the writer's entry's own (OWNERSHIP Rule 83). This module makes and reads; it never changes or removes one.
 
-use std::fs::File;
+use std::fs::{self, File};
+use std::os::unix::fs::FileTypeExt;
+use std::path::PathBuf;
 use std::io::Read;
 use std::time::Duration;
 
@@ -23,6 +25,8 @@ pub const INCARNATION_KEY: &str = "user.arcakernel.incarnation";
 /// The description every made volume carries, for an operator who finds it in Incus.
 pub const DESCRIPTION: &str =
     "Arca workspace data. Arca maps it to one microVM: do not attach, copy, change or delete it by hand.";
+/// The local Incus daemon's own socket: the only endpoint a kernel volume is written through.
+pub const INCUS_SOCKET: &str = "/var/lib/incus/unix.socket";
 /// Past this long, an unsettled create is worth an alert. Time never settles one.
 pub const UNSETTLED_ALERT: Duration = Duration::from_secs(15 * 60);
 /// The cap on the one POST of a create.
@@ -202,10 +206,35 @@ pub struct KernelVolumes {
 }
 
 impl KernelVolumes {
-    /// A writer for the entry `writer` writes for. `local` is the configured `incus.local`.
+    /// A writer for the entry `writer` writes for. `local` is the configured `incus.local`. The writer's socket must be
+    /// the local daemon's own, [`INCUS_SOCKET`], a socket itself and not a link to one, and not configured as remote;
+    /// any other is refused before any request. The daemon there must then say it is Incus, not a cluster member, and
+    /// name its pid: a create's settling rests on that daemon's pid, and on the hosts mapping from the pool it writes.
     pub fn new(writer: UnixIncusWriter, local: Option<bool>) -> Result<Self, IncusError> {
-        let _ = local;
-        Ok(Self { writer })
+        if local == Some(false) {
+            return Err(refused("the Incus endpoint is configured as not local"));
+        }
+        if writer.socket != local_socket() {
+            return Err(refused("the Incus endpoint is not the local daemon's own socket"));
+        }
+        let kind = fs::symlink_metadata(&writer.socket)
+            .map_err(|_| refused("the local daemon's socket is not there"))?
+            .file_type();
+        if !kind.is_socket() {
+            return Err(refused("the local daemon's socket path is not a socket"));
+        }
+        let volumes = Self { writer };
+        let server = volumes.get("/1.0")?;
+        let environment = &server["environment"];
+        if environment["server"] != "incus"
+            || environment["server_clustered"] != Value::Bool(false)
+            || !environment["server_pid"].is_u64()
+        {
+            return Err(refused(
+                "the daemon is not a lone Incus that names its pid",
+            ));
+        }
+        Ok(volumes)
     }
 
     /// Plans the create of `name` as `spec` says.
@@ -452,6 +481,20 @@ impl Begun {
             Err(_) => Create::Unsettled { name, pid },
         })
     }
+}
+
+/// The local daemon's own socket, as tests stand it in.
+#[cfg(not(test))]
+fn local_socket() -> PathBuf {
+    PathBuf::from(INCUS_SOCKET)
+}
+
+/// The local daemon's own socket, as tests stand it in.
+#[cfg(test)]
+fn local_socket() -> PathBuf {
+    tests::LOCAL
+        .with(|local| local.borrow().clone())
+        .unwrap_or_else(|| PathBuf::from(INCUS_SOCKET))
 }
 
 fn volume(spec: &Spec, name: &VolumeName) -> Target {
