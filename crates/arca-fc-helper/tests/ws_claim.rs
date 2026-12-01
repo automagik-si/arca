@@ -56,6 +56,8 @@ struct World {
     held: BTreeMap<String, Vec<u32>>,
     crash_after_map: bool,
     on_holders: Option<Hook>,
+    on_map: Option<Hook>,
+    on_unmap: Option<Hook>,
     /// Holds the next map once its mapping is made: it says so, then waits to be let go.
     map_gate: Option<(Sender<()>, Receiver<()>)>,
 }
@@ -67,7 +69,11 @@ struct FakeRbd {
     world: Mutex<World>,
 }
 
-/// Adds a mapping of `name` under the lowest free number, as the kernel does, and answers that number.
+/// The kernel's disk sequence: every new disk's number is larger than any before it in the same boot.
+static DISKSEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Adds a mapping of `name` under the lowest free number, as the kernel does, and answers that number. Its disk
+/// sequence number is in `sys/dev/block/<major>:<minor>/diskseq`, beside the mapping list `sys/bus/rbd/devices`.
 fn attach(devices: &Path, name: &str, image_id: &str) -> String {
     let id = (0_u32..)
         .find(|id| !devices.join(id.to_string()).exists())
@@ -86,6 +92,10 @@ fn attach(devices: &Path, name: &str, image_id: &str) -> String {
     ] {
         fs::write(dir.join(file), format!("{value}\n")).expect("sysfs file");
     }
+    let block = devices.join(format!("../../../dev/block/251:{minor}"));
+    fs::create_dir_all(&block).expect("block");
+    let seq = DISKSEQ.fetch_add(1, Ordering::SeqCst);
+    fs::write(block.join("diskseq"), format!("{seq}\n")).expect("diskseq");
     id.to_string()
 }
 
@@ -109,6 +119,11 @@ impl FakeRbd {
     fn new(dir: &Path) -> Self {
         let devices = dir.join("sys/bus/rbd/devices");
         fs::create_dir_all(&devices).expect("devices");
+        fs::write(
+            dir.join("boot_id"),
+            "00000000-0000-4000-8000-000000000001\n",
+        )
+        .expect("boot id");
         Self {
             devices,
             world: Mutex::new(World::default()),
@@ -139,6 +154,18 @@ impl FakeRbd {
     /// A mapping gone without the helper (a host restart).
     fn detach(&self, id: &str) {
         fs::remove_dir_all(self.devices.join(id)).expect("detach");
+    }
+
+    /// The host restarts: a new boot, and every mapping gone.
+    fn restart(&self) {
+        let dir = self.devices.join("../../../..");
+        fs::write(
+            dir.join("boot_id"),
+            "00000000-0000-4000-8000-000000000002\n",
+        )
+        .expect("boot id");
+        fs::remove_dir_all(&self.devices).expect("mappings");
+        fs::create_dir_all(&self.devices).expect("devices");
     }
 
     /// Every mapping: its number and image name.
@@ -202,6 +229,9 @@ impl Volumes for FakeRbd {
             let id = world.images.get(image).map(|info| info.id.clone());
             (world.map_gate.take(), world.crash_after_map, id)
         };
+        if let Some(hook) = self.world().on_map.take() {
+            hook(&self.devices);
+        }
         let id = id.ok_or("rbd: map failed: (2) No such file or directory")?;
         if mapping_of(&self.devices, image).is_some() {
             return Err("rbd: map failed: (30) Read-only file system".to_string());
@@ -221,6 +251,9 @@ impl Volumes for FakeRbd {
             world.calls.push(format!("unmap {target}"));
             world.held.clone()
         };
+        if let Some(hook) = self.world().on_unmap.take() {
+            hook(&self.devices);
+        }
         let id = match target.strip_prefix("/dev/rbd") {
             Some(id) => Some(id.to_string()),
             None => target
@@ -671,4 +704,256 @@ fn a_map_after_a_crash_before_its_claim_ends_the_abandoned_map_first() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_mapping_made_after_a_restart_is_not_a_crashed_maps_own() {
+    let dir = Scratch::new();
+    let rbd = FakeRbd::new(&dir.0);
+    crashed_map(&rbd, &dir.0, SVC, "a5a5");
+    // The host restarts, and someone maps the same image again: it gets the crashed map's number.
+    rbd.restart();
+    assert_eq!(rbd.attach(&image(SVC), "a5a5"), "0");
+    let before = rbd.mapped();
+    let answer: Value =
+        serde_json::from_str(&ws_sweep(&rbd.host(&dir.0)).expect("the sweep")).expect("json");
+    assert_eq!(answer["swept"], json!([]), "{answer}");
+    assert_eq!(answer["fenced"][0]["svc"], SVC, "{answer}");
+    for refused in [
+        ws_map(&rbd.host(&dir.0), SVC, 2, &image(SVC)),
+        ws_unmap(&rbd.host(&dir.0), SVC),
+    ] {
+        refused.expect_err("fenced");
+    }
+    assert_eq!(rbd.mapped(), before);
+    assert!(rbd.unmaps().is_empty(), "{:?}", rbd.unmaps());
+    assert!(matches!(
+        read_claim(&claims(&dir.0), SVC),
+        ClaimRead::Claim(_)
+    ));
+}
+
+#[test]
+fn a_map_that_fails_after_another_mapper_won_leaves_that_mapping_alone() {
+    let dir = Scratch::new();
+    let rbd = FakeRbd::new(&dir.0);
+    rbd.image(&image(SVC), "a6a6", &["layering", "exclusive-lock"]);
+    // Between the helper's check and its map, someone else maps the image: the helper's map fails.
+    rbd.world().on_map = Some(Box::new(|devices: &Path| {
+        assert_eq!(attach(devices, &image(SVC), "a6a6"), "0");
+    }));
+    let why = ws_map(&rbd.host(&dir.0), SVC, 1, &image(SVC)).expect_err("the map failed");
+    assert!(why.contains("Read-only"), "{why}");
+    let theirs = [("0".to_string(), image(SVC))];
+    assert_eq!(rbd.mapped(), theirs);
+    assert!(rbd.unmaps().is_empty(), "{:?}", rbd.unmaps());
+    assert!(matches!(
+        read_claim(&claims(&dir.0), SVC),
+        ClaimRead::Claim(_)
+    ));
+    // A sweep does not take it for the failed map's either; once it is gone, the claim is cleared.
+    let answer: Value =
+        serde_json::from_str(&ws_sweep(&rbd.host(&dir.0)).expect("the sweep")).expect("json");
+    assert_eq!(answer["fenced"][0]["svc"], SVC, "{answer}");
+    assert_eq!(rbd.mapped(), theirs);
+    assert!(rbd.unmaps().is_empty(), "{:?}", rbd.unmaps());
+    rbd.detach("0");
+    let answer: Value =
+        serde_json::from_str(&ws_sweep(&rbd.host(&dir.0)).expect("the sweep")).expect("json");
+    assert_eq!(answer["swept"], json!([SVC]), "{answer}");
+    assert!(matches!(
+        read_claim(&claims(&dir.0), SVC),
+        ClaimRead::Absent
+    ));
+}
+
+#[test]
+fn a_mapping_replaced_under_its_name_before_the_unmap_is_not_unmapped() {
+    let dir = Scratch::new();
+    let rbd = FakeRbd::new(&dir.0);
+    assert_eq!(mapped(&rbd, &dir.0, SVC, "a7a7")["device"], "/dev/rbd0");
+    // After the last check, before the unmap: another image of that name (another id) is mapped, and the
+    // workspace's own mapping goes.
+    rbd.world().on_unmap = Some(Box::new(|devices: &Path| {
+        assert_eq!(attach(devices, &image(SVC), "b7b7"), "1");
+        fs::remove_dir_all(devices.join("0")).expect("gone");
+    }));
+    let why = ws_unmap(&rbd.host(&dir.0), SVC).expect_err("refused");
+    assert!(why.contains("claim kept"), "{why}");
+    assert_eq!(rbd.mapped(), [("1".to_string(), image(SVC))]);
+    assert!(matches!(
+        read_claim(&claims(&dir.0), SVC),
+        ClaimRead::Claim(_)
+    ));
+}
+
+#[test]
+fn a_claim_missing_any_member_is_unreadable() {
+    let dir = Scratch::new();
+    let rbd = FakeRbd::new(&dir.0);
+    mapped(&rbd, &dir.0, SVC, "a8a8");
+    let path = claims(&dir.0).join(format!("{SVC}.json"));
+    let whole: serde_json::Map<String, Value> =
+        serde_json::from_str(&fs::read_to_string(&path).expect("claim")).expect("json");
+    let before = rbd.mapped();
+    for member in whole.keys() {
+        let mut part = whole.clone();
+        part.remove(member);
+        fs::write(&path, Value::Object(part).to_string()).expect("claim");
+        assert!(
+            matches!(read_claim(&claims(&dir.0), SVC), ClaimRead::Unreadable(_)),
+            "a claim without {member}: {:?}",
+            read_claim(&claims(&dir.0), SVC)
+        );
+        let answer: Value =
+            serde_json::from_str(&ws_sweep(&rbd.host(&dir.0)).expect("the sweep")).expect("json");
+        assert_eq!(answer["fenced"][0]["svc"], SVC, "{member}: {answer}");
+        ws_map(&rbd.host(&dir.0), SVC, 2, &image(SVC)).expect_err(member);
+        assert_eq!(rbd.mapped(), before, "{member}");
+        assert!(rbd.unmaps().is_empty(), "{member}: {:?}", rbd.unmaps());
+    }
+}
+
+#[test]
+fn a_holder_check_that_cannot_read_a_descriptor_is_no_answer() {
+    let dir = Scratch::new();
+    let devices = dir.0.join("devices");
+    fs::create_dir_all(devices.join("3")).expect("mapping");
+    fs::write(devices.join("3/major"), "251\n").expect("major");
+    fs::write(devices.join("3/minor"), "48\n").expect("minor");
+    let proc = dir.0.join("proc");
+    // A process that ended (no descriptors any more) holds nothing; a descriptor that cannot be looked at is no
+    // answer.
+    fs::create_dir_all(proc.join("42")).expect("an ended process");
+    fs::create_dir_all(proc.join("41/fd")).expect("fd folder");
+    std::os::unix::fs::symlink("/dev/null/unreadable", proc.join("41/fd/3")).expect("fd");
+    let tool = RbdTool {
+        program: PathBuf::from("/nonexistent/rbd"),
+        devices,
+        proc,
+    };
+    let why = tool.holders("3").expect_err("no answer");
+    assert!(why.contains("41"), "{why}");
+}
+
+/// This test's binary, run as the helper that a map is left running by.
+const HELPER_DIR: &str = "AFH_WS_TEST_HELPER_DIR";
+const CRASH_TEST: &str = "a_map_left_running_by_a_crashed_helper_keeps_the_host_lock_until_it_ends";
+
+/// The real tool over a stub `rbd` in `dir`, whose map says `map <its pid>` in the fifo `started`, waits at the fifo `gate`,
+/// then maps the image at number 0 in the scratch mapping list; its unmap of `/dev/rbd0` removes it.
+fn stub_tool(dir: &Path) -> RbdTool {
+    RbdTool {
+        program: dir.join("rbd"),
+        devices: dir.join("sys/bus/rbd/devices"),
+        proc: dir.join("proc"),
+    }
+}
+
+fn stub_host<'a>(dir: &Path, tool: &'a RbdTool) -> WsHost<'a> {
+    WsHost {
+        state: dir.join("state"),
+        devices: tool.devices.clone(),
+        volumes: tool,
+    }
+}
+
+/// Kills the helper, and the map it left, when the test ends early.
+struct Helper(std::process::Child, Option<i32>);
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        if let Some(pid) = self.1.and_then(rustix::process::Pid::from_raw) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+#[test]
+fn a_map_left_running_by_a_crashed_helper_keeps_the_host_lock_until_it_ends() {
+    if let Some(dir) = std::env::var_os(HELPER_DIR) {
+        let dir = PathBuf::from(dir);
+        let tool = stub_tool(&dir);
+        let answer = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            ws_map(&stub_host(&dir, &tool), SVC, 1, &image(SVC))
+        }));
+        let _ = fs::write(dir.join("started"), format!("the map returned: {answer:?}"));
+        return;
+    }
+    let dir = Scratch::new();
+    let script = format!(
+        r#"#!/bin/sh
+d='{dir}'
+case "$*" in
+ *' info '*) echo '{{"id":"a9a9","features":["layering","exclusive-lock"]}}' ;;
+ *' device map '*)
+  echo "map $$" > "$d/started"
+  read go < "$d/gate"
+  m="$d/sys/bus/rbd/devices/0"
+  mkdir -p "$m" "$d/sys/dev/block/251:0"
+  echo incus > "$m/pool"; echo > "$m/pool_ns"; echo "${{*##*/}}" > "$m/name"; echo a9a9 > "$m/image_id"
+  echo - > "$m/current_snap"; echo 251 > "$m/major"; echo 0 > "$m/minor"
+  echo 7 > "$d/sys/dev/block/251:0/diskseq"
+  echo /dev/rbd0 ;;
+ *' device unmap /dev/rbd0') rm -rf "$d/sys/bus/rbd/devices/0" "$d/sys/dev/block/251:0" ;;
+ *) exit 1 ;;
+esac
+"#,
+        dir = dir.0.display()
+    );
+    let status = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "printf %s \"$1\" > \"$2/rbd\" && chmod 755 \"$2/rbd\" && mkfifo \"$2/started\" \"$2/gate\" \\
+             && mkdir -p \"$2/sys/bus/rbd/devices\" \"$2/proc\" \\
+             && echo 00000000-0000-4000-8000-000000000003 > \"$2/boot_id\"",
+            "sh",
+            &script,
+        ])
+        .arg(&dir.0)
+        .status()
+        .expect("sh");
+    assert!(status.success());
+    let helper = std::process::Command::new(std::env::current_exe().expect("this test"))
+        .args([CRASH_TEST, "--exact", "--nocapture"])
+        .env(HELPER_DIR, &dir.0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the helper");
+    let mut helper = Helper(helper, None);
+    let started = fs::read_to_string(dir.0.join("started")).expect("started");
+    let pid = started.trim().strip_prefix("map ").expect(&started);
+    helper.1 = Some(pid.parse().expect("the map's pid"));
+    // The helper dies while its map runs.
+    helper.0.kill().expect("kill");
+    helper.0.wait().expect("wait");
+    let lock = fs::File::open(dir.0.join("state/ws.lock")).expect("the lock");
+    assert_eq!(
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+        Err(rustix::io::Errno::WOULDBLOCK),
+        "a map its helper left keeps the host lock: no sweep runs while it may still map"
+    );
+    drop(lock);
+    // The map ends; the next sweep finds the map its claim proves, and ends it.
+    fs::write(dir.0.join("gate"), "go\n").expect("the gate");
+    let tool = stub_tool(&dir.0);
+    let answer: Value =
+        serde_json::from_str(&ws_sweep(&stub_host(&dir.0, &tool)).expect("the sweep"))
+            .expect("json");
+    assert_eq!(answer, json!({"swept": [SVC], "fenced": []}));
+    assert!(
+        fs::read_dir(&tool.devices)
+            .expect("mappings")
+            .next()
+            .is_none(),
+        "nothing is left mapped"
+    );
+    assert!(matches!(
+        read_claim(&claims(&dir.0), SVC),
+        ClaimRead::Absent
+    ));
 }
