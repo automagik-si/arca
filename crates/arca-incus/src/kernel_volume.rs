@@ -88,7 +88,8 @@ impl KernelVolumes {
     }
 
     /// Makes the block volume `name` of `size` bytes (above zero) in `pool` of `project`, carrying this entry's mark and
-    /// a new incarnation and nothing else, and reads it back with that incarnation.
+    /// a new incarnation and nothing else, and reads it back with that incarnation. It holds the address's turn
+    /// throughout, and an address a DELETE may still land on takes no create.
     pub fn create(
         &self,
         project: &str,
@@ -100,8 +101,12 @@ impl KernelVolumes {
             return Err(refused("a volume has a size"));
         }
         let target = volume(project, pool, name);
-        let _turn = self.turn(&target)?;
+        let turn = self.turn(&target)?;
+        if turn.slot(|slot| slot.closed) {
+            return Err(refused("a DELETE sent to the address may still land"));
+        }
         self.boundary(&target)?;
+        self.settle(&turn, &target, None)?;
         let incarnation = new_incarnation()?;
         let config = json!({
             "size": format!("{size}B"),
@@ -137,14 +142,16 @@ impl KernelVolumes {
     /// (every stored field, save this removal's own retiring mark), or that Incus names anything in the `used_by` of, is
     /// refused before any write. It is then marked as retiring with `removal` under the ETag of that read, deleted through
     /// the journal writer, which reads it again immediately before its DELETE and requires that mark, and read once more:
-    /// only a 404 is done.
+    /// only a 404 is done. It holds the address's turn from its first read through that last one. A DELETE whose answer
+    /// is never read stays the address's state, which the next call settles first.
     pub fn delete(&self, volume: &KernelVolume, removal: &Digest) -> Result<(), IncusError> {
         if volume.entry() != self.writer.entry() {
             return Err(refused("the volume was read for another entry"));
         }
         let target = volume.target();
-        let _turn = self.turn(target)?;
+        let turn = self.turn(target)?;
         self.boundary(target)?;
+        let retry = self.settle(&turn, target, Some(removal))?;
         // A volume already gone is done, as the last read below rules, so a removal replayed after its DELETE finishes.
         let fresh = match self.read_volume(target) {
             Err(IncusError::Status { code: 404, .. }) => return Ok(()),
@@ -159,7 +166,18 @@ impl KernelVolumes {
             ));
         }
         let retiring = self.retire(volume, fresh, removal)?;
-        self.writer.delete(&retiring)?;
+        if retry {
+            turn.slot(|slot| slot.closed = true);
+        }
+        match self.writer.delete(&retiring) {
+            Ok(()) => turn.slot(|slot| slot.unanswered = None),
+            Err(error @ (IncusError::Refused(_) | IncusError::Status { .. })) => return Err(error),
+            // No answer was read, so the DELETE may have been sent and may still land.
+            Err(error) => {
+                turn.slot(|slot| slot.unanswered = Some(removal.to_hex()));
+                return Err(error);
+            }
+        }
         match self.writer.get_etag(target) {
             Err(IncusError::Status { code: 404, .. }) => Ok(()),
             Ok(_) => Err(landed(target, "the volume still reads back".to_string())),
@@ -228,6 +246,36 @@ impl KernelVolumes {
         }
         slot.held = true;
         Ok(Turn(address))
+    }
+
+    /// Settles an address a DELETE was sent to and never answered, by reading the volume before anything else names it.
+    /// Gone, that DELETE landed, since no other was sent from this process while it went unanswered, and the address is
+    /// clear. Still carrying that removal's mark, only the same removal goes on, and the DELETE it sends closes the
+    /// address to creates. Anything else is another volume, which no call touches while that DELETE may still land.
+    /// Returns whether a DELETE to the address is still unanswered.
+    fn settle(
+        &self,
+        turn: &Turn,
+        target: &Target,
+        removal: Option<&Digest>,
+    ) -> Result<bool, IncusError> {
+        let Some(lost) = turn.slot(|slot| slot.unanswered.clone()) else {
+            return Ok(false);
+        };
+        let still = match self.read_volume(target) {
+            Err(IncusError::Status { code: 404, .. }) => {
+                turn.slot(|slot| slot.unanswered = None);
+                return Ok(false);
+            }
+            read => read?,
+        };
+        let same = removal.is_some_and(|removal| removal.to_hex() == lost);
+        if same && still.owned.tombstone() == Some(lost.as_str()) {
+            return Ok(true);
+        }
+        Err(refused(
+            "a DELETE sent to the address was never answered and may still land",
+        ))
     }
 
     /// Refuses, before any request, a volume or pool name that is not plain (letters, digits and `-_.`, 1 to 128 bytes,
@@ -313,6 +361,11 @@ struct Slot {
     /// A call holds the address: a create from its first request to its read-back, a delete from its first read of the
     /// volume through its DELETE and the read after it.
     held: bool,
+    /// The digest of a removal whose DELETE was sent and whose answer was never read: the DELETE may still land.
+    unanswered: Option<String>,
+    /// The address takes no create for the rest of the process: a DELETE was sent to it while an earlier one was
+    /// unanswered, so its absence no longer shows that the earlier one landed, which could still remove what is made there.
+    closed: bool,
 }
 
 /// Every address a call holds or this process keeps something of, shared by every writer however it was built.
@@ -321,14 +374,25 @@ fn slots() -> &'static Mutex<HashMap<Address, Slot>> {
     SLOTS.get_or_init(Mutex::default)
 }
 
-/// A call's hold on one address, let go when the call ends, however it ends.
+/// A call's hold on one address, let go when the call ends, however it ends. What the address keeps outlives it.
 struct Turn(Address);
+
+impl Turn {
+    fn slot<R>(&self, with: impl FnOnce(&mut Slot) -> R) -> R {
+        let mut slots = slots().lock().unwrap_or_else(PoisonError::into_inner);
+        with(slots.entry(self.0.clone()).or_default())
+    }
+}
 
 impl Drop for Turn {
     fn drop(&mut self) {
         let mut slots = slots().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = slots.get_mut(&self.0) {
+        let keeps = slots.get_mut(&self.0).is_some_and(|slot| {
             slot.held = false;
+            slot.unanswered.is_some() || slot.closed
+        });
+        if !keeps {
+            slots.remove(&self.0);
         }
     }
 }
