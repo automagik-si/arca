@@ -80,6 +80,17 @@ struct Approver {
     mode: AtomicU8,
     approved: Mutex<Vec<(String, u64, String)>>,
     declined: Mutex<Vec<(String, u64, String)>>,
+    /// The plans whose yes and no the node refuses, as it does for a card only the owner's page passkey decides.
+    refused: Mutex<Vec<String>>,
+}
+
+/// The words the node refuses a yes or a no with, for a card only the owner's page passkey decides.
+const PASSKEY_ONLY: &str = "only the owner's passkey on the approval page decides it";
+
+impl Approver {
+    fn refuses(&self, plan: &str) -> bool {
+        self.refused.lock().expect("lock").iter().any(|id| id == plan)
+    }
 }
 
 impl TerminalApprover for Approver {
@@ -126,6 +137,12 @@ impl TerminalApprover for Approver {
                 verb: "owner_approval_pending".to_string(),
             });
         }
+        if self.refuses(plan) {
+            return Err(CallError::Refused {
+                code: "PasskeyOnly".to_string(),
+                message: PASSKEY_ONLY.to_string(),
+            });
+        }
         self.approved.lock().expect("lock").push((
             plan.to_string(),
             created_at,
@@ -137,6 +154,12 @@ impl TerminalApprover for Approver {
     fn decline(&self, plan: &str, created_at: u64, caller: &Caller) -> Decline {
         if self.may_ask(caller) != Asking::Yes {
             return Decline::NotWaiting;
+        }
+        if self.refuses(plan) {
+            return Decline::Refused {
+                code: "PasskeyOnly".to_string(),
+                message: PASSKEY_ONLY.to_string(),
+            };
         }
         self.declined.lock().expect("lock").push((
             plan.to_string(),
@@ -536,4 +559,37 @@ fn modern_a_no_in_the_session_declines_that_plan_and_spends_the_state() {
     let replay = fixture.modern(form(), answers);
     assert_eq!(replay["error"]["code"], -32602, "{replay}");
     assert_eq!(fixture.declines().len(), 1);
+}
+
+/// A yes or a no the node refuses keeps the refusal's code and words in its decision, so a caller tells it apart from a plan
+/// that is simply still waiting; nothing is approved or declined.
+#[test]
+fn a_yes_or_a_no_the_node_refuses_keeps_its_code_and_words_in_the_decision() {
+    let fixture = Fixture::start("session-refused", 1);
+    fixture
+        .approver
+        .refused
+        .lock()
+        .expect("lock")
+        .extend([FIRST.to_string(), SECOND.to_string()]);
+    let first = fixture.modern(form(), json!({}));
+    let state = first["result"]["requestState"]
+        .as_str()
+        .expect("a state")
+        .to_string();
+    let answers =
+        json!({ "requestState": state, "inputResponses": { FIRST: yes(), SECOND: no() } });
+    let done = fixture.modern(form(), answers);
+    let structured = &done["result"]["structuredContent"];
+    assert_eq!(
+        structured["decisions"],
+        json!([
+            { "id": FIRST, "decision": "refused", "code": "PasskeyOnly", "message": PASSKEY_ONLY },
+            { "id": SECOND, "decision": "left", "code": "PasskeyOnly", "message": PASSKEY_ONLY }
+        ]),
+        "{done}"
+    );
+    assert_fits(structured);
+    assert!(fixture.approvals().is_empty());
+    assert!(fixture.declines().is_empty());
 }

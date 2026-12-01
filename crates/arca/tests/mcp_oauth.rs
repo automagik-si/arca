@@ -1970,6 +1970,53 @@ fn a_no_in_the_owners_session_declines_the_plan_and_the_admin_tokens_no_leaves_i
     );
 }
 
+/// Only the owner's passkey on the approval page decides a host setup: the owner's signed-in session is never asked about
+/// it, never put it on its stream, and its yes and its no are both refused with that reason, and the card still waits.
+#[test]
+fn the_owners_session_never_is_asked_approves_or_declines_a_host_setup() {
+    let (rig, key) = Rig::new("oauth-host-setup");
+    let (_, access, _) = rig.connected(&key, "Owner app", "viewer approvals");
+    let session = rig.caller(&access);
+    let setup = rig.propose(
+        ActionKind::HostSetup,
+        json!({ "manifest": "e".repeat(64), "executor": "operator-1" }),
+    );
+    let made = created(&rig, &setup);
+    let terminal = rig.terminal();
+    let asked = terminal
+        .pending("action_propose", &proposed(&rig, &setup), &session)
+        .is_some();
+    let streamed = terminal
+        .waiting_now(&session)
+        .iter()
+        .any(|plan| plan.id == setup);
+    let declined = match terminal.decline(&setup, made, &session) {
+        Decline::Refused { code, .. } => code,
+        other => format!("{other:?}"),
+    };
+    let approved = match terminal.approve(&setup, made, &session) {
+        Err(CallError::Refused { code, .. }) => code,
+        other => format!("{other:?}"),
+    };
+    let waits = rig
+        .kernel
+        .lock()
+        .expect("kernel")
+        .action_proposals()
+        .iter()
+        .any(|proposal| proposal.id == setup && proposal.created_ms == made);
+    assert_eq!(
+        (
+            asked,
+            streamed,
+            declined.as_str(),
+            approved.as_str(),
+            waits
+        ),
+        (false, false, "PasskeyOnly", "PasskeyOnly", true)
+    );
+}
+
 #[test]
 fn the_session_is_never_asked_about_an_erasing_plan_that_action_propose_answers_with() {
     let (rig, key) = Rig::new("oauth-pending-erase");

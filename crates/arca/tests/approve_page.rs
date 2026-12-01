@@ -1432,6 +1432,74 @@ fn action_proposals_are_listed_next_to_delete_plans_and_decline_removes_one() {
     );
 }
 
+/// A host setup card on the page's own host.
+fn propose_host_setup(rig: &Rig) -> arca::action_proposal::ActionProposal {
+    let now = rig.clock.load(Ordering::SeqCst);
+    rig.kernel
+        .lock()
+        .expect("the kernel lock")
+        .propose_action(
+            arca::action_proposal::ActionKind::HostSetup,
+            json!({ "manifest": "e".repeat(64), "executor": "operator-1" }),
+            now,
+            None,
+        )
+        .expect("a host setup proposal")
+}
+
+/// A host setup card has no decline: the approval page refuses one with the reason every other way gives, a missing card
+/// still answers as missing, and the card waits for the owner's passkey or its own expiry.
+#[test]
+fn the_page_never_declines_a_host_setup_card() {
+    let (rig, _key) = Rig::new("page-hs-decline", true);
+    let proposal = propose_host_setup(&rig);
+    let refusal = |id: &str| {
+        let (status, body) = rig.post("/approve/decline", Some(ORIGIN), json!({ "plan": id }));
+        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+        (status, body["refusal"].clone())
+    };
+    let declined = refusal(&proposal.id);
+    let missing = refusal("act-000000000000");
+    let waiting = rig
+        .kernel
+        .lock()
+        .expect("the kernel lock")
+        .action_proposals()
+        .iter()
+        .map(|waiting| (waiting.id.clone(), waiting.created_ms))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (declined, missing.1, waiting),
+        (
+            (403, json!("PasskeyOnly")),
+            json!("NoSuchPlan"),
+            vec![(proposal.id, proposal.created_ms)]
+        )
+    );
+}
+
+/// The page's list marks a host setup card as one only the passkey decides, so the page offers no decline for it; any other
+/// card carries no such mark.
+#[test]
+fn the_page_lists_a_host_setup_card_as_passkey_only() {
+    let (rig, _key) = Rig::new("page-hs-listed", true);
+    let setup = json!(propose_host_setup(&rig).id);
+    let create = rig.waiting_action()["id"].clone();
+    let (status, body) = rig.get("/approve/plans", None);
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let mark = |id: &Value| {
+        body["plans"]
+            .as_array()
+            .and_then(|plans| plans.iter().find(|row| &row["id"] == id))
+            .map(|row| row.get("passkeyOnly").cloned())
+    };
+    assert_eq!(
+        (status, mark(&setup), mark(&create)),
+        (200, Some(Some(json!(true))), Some(None)),
+        "{body}"
+    );
+}
+
 #[test]
 fn a_passkey_approval_runs_an_action_proposal_exactly_once() {
     let (rig, key) = Rig::new("page-action-approve", true);

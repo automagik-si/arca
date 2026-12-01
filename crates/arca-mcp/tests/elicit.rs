@@ -62,6 +62,8 @@ struct Approver {
     declines: AtomicBool,
     /// Every decline: the plan, its `created_at` and who said no.
     declined: Mutex<Vec<(String, u64, String)>>,
+    /// Refuse a no with this code and these words, as the node does for a card only the owner's page passkey decides.
+    refusal: Mutex<Option<(String, String)>>,
 }
 
 impl TerminalApprover for Approver {
@@ -94,6 +96,9 @@ impl TerminalApprover for Approver {
     }
 
     fn decline(&self, plan: &str, created_at: u64, caller: &Caller) -> Decline {
+        if let Some((code, message)) = self.refusal.lock().expect("lock").clone() {
+            return Decline::Refused { code, message };
+        }
         if !self.declines.load(Ordering::SeqCst) {
             return Decline::NotWaiting;
         }
@@ -745,4 +750,86 @@ fn modern_a_no_on_the_single_question_declines_the_plan_and_spends_the_state() {
     assert_eq!(replay["error"]["code"], -32602, "{replay}");
     assert_eq!(fixture.declines().len(), 1);
     assert!(fixture.approvals().is_empty());
+}
+
+/// The words the node refuses a no with, for a card only the owner's page passkey decides.
+const PASSKEY_ONLY: &str = "only the owner's passkey on the approval page decides it";
+
+impl Fixture {
+    /// From now on the node refuses every no with `code` and `message`.
+    fn refuse_no(&self, code: &str, message: &str) {
+        *self.approver.refusal.lock().expect("lock") = Some((code.to_string(), message.to_string()));
+    }
+}
+
+#[test]
+fn legacy_a_no_the_node_refuses_answers_with_its_refusal_never_as_if_nothing_was_asked() {
+    let fixture = Fixture::start("legacy-no-refused", true, Duration::from_secs(5));
+    fixture.refuse_no("PasskeyOnly", PASSKEY_ONLY);
+    fixture.initialize(&fixture.admin, form());
+    let mut call = Stream::open(&fixture, &fixture.admin);
+    let id = call.request()["id"].clone();
+    assert_eq!(answer(&fixture, &fixture.admin, &id, no()).status, 202);
+    let reply = call.reply();
+    assert_eq!(
+        (
+            reply["error"]["data"]["refusal"].clone(),
+            reply["error"]["message"].clone(),
+            fixture.proposed.load(Ordering::SeqCst),
+        ),
+        (json!("PasskeyOnly"), json!(PASSKEY_ONLY), 1),
+        "{reply}"
+    );
+    assert!(fixture.declines().is_empty());
+    assert!(fixture.approvals().is_empty());
+}
+
+#[test]
+fn modern_a_no_the_node_refuses_answers_with_its_refusal_and_does_not_run_the_call_again() {
+    let fixture = Fixture::start("modern-no-refused", true, Duration::from_secs(5));
+    fixture.refuse_no("PasskeyOnly", PASSKEY_ONLY);
+    let first = fixture.modern_call(&fixture.admin, form(), json!({}), propose_args());
+    let state = first.json()["result"]["requestState"]
+        .as_str()
+        .expect("a state")
+        .to_string();
+    let answers = json!({ "requestState": state, "inputResponses": { "approve": no() } });
+    let done = fixture
+        .modern_call(&fixture.admin, form(), answers, propose_args())
+        .json();
+    assert_eq!(
+        (
+            done["error"]["data"]["refusal"].clone(),
+            done["error"]["message"].clone(),
+            fixture.proposed.load(Ordering::SeqCst),
+        ),
+        (json!("PasskeyOnly"), json!(PASSKEY_ONLY), 1),
+        "{done}"
+    );
+    assert!(fixture.declines().is_empty());
+    assert!(fixture.approvals().is_empty());
+}
+
+#[test]
+fn modern_a_no_the_node_could_not_take_is_a_tool_failure_and_does_not_run_the_call_again() {
+    let fixture = Fixture::start("modern-no-internal", true, Duration::from_secs(5));
+    fixture.refuse_no("Internal", "the proposals journal could not be written");
+    let first = fixture.modern_call(&fixture.admin, form(), json!({}), propose_args());
+    let state = first.json()["result"]["requestState"]
+        .as_str()
+        .expect("a state")
+        .to_string();
+    let answers = json!({ "requestState": state, "inputResponses": { "approve": no() } });
+    let done = fixture
+        .modern_call(&fixture.admin, form(), answers, propose_args())
+        .json();
+    assert_eq!(
+        (
+            done["result"]["isError"].clone(),
+            done["result"]["content"][0]["text"].clone(),
+            fixture.proposed.load(Ordering::SeqCst),
+        ),
+        (json!(true), json!("internal: the tool failed"), 1),
+        "{done}"
+    );
 }

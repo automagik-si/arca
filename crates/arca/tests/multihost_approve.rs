@@ -1010,6 +1010,53 @@ fn a_decline_is_relayed_to_the_linked_host_only() {
     );
 }
 
+/// A host setup card on the linked host beta.
+fn beta_host_setup(pair: &Pair) -> String {
+    pair.beta
+        .lock()
+        .expect("the kernel lock")
+        .propose_action(
+            arca::action_proposal::ActionKind::HostSetup,
+            json!({ "manifest": "e".repeat(64), "executor": "operator-1" }),
+            NOW,
+            None,
+        )
+        .expect("a host setup proposal")
+        .id
+}
+
+/// A host setup card on a linked host has no decline either: the page's relay is refused by that host with the reason the
+/// page itself gives, and the card still waits there.
+#[test]
+fn a_linked_host_setup_card_is_never_declined_through_the_relay() {
+    let (pair, _owner) = Pair::new("mh-hs-decline", BetaTrust::AlphaFile);
+    let id = beta_host_setup(&pair);
+    let (status, answer) = pair.request(
+        "POST",
+        "/approve/decline",
+        Some(json!({ "plan": id, "host": "beta" })),
+    );
+    assert_eq!(
+        (
+            status,
+            answer["refusal"].clone(),
+            Pair::waiting(&pair.beta, &id)
+        ),
+        (403, json!("PasskeyOnly"), true),
+        "{answer}"
+    );
+}
+
+/// A linked host's host setup card is listed on this page marked as one only the passkey decides, so the page offers no
+/// decline for it.
+#[test]
+fn a_linked_host_setup_card_is_listed_as_passkey_only() {
+    let (pair, _owner) = Pair::new("mh-hs-listed", BetaTrust::AlphaFile);
+    let id = beta_host_setup(&pair);
+    let row = pair.row(&id, Some("beta")).unwrap_or_default();
+    assert_eq!(row.get("passkeyOnly"), Some(&json!(true)), "{row}");
+}
+
 #[test]
 fn a_token_the_linked_host_refuses_relays_nothing() {
     let (pair, owner) = Pair::new("mh-token", BetaTrust::AlphaFile);

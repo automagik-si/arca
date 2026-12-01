@@ -57,6 +57,8 @@ struct Node {
     declined: Mutex<Vec<(String, u64, String)>>,
     /// The plans the node says may not be put to the stream or decided there (they erase).
     kept_off: Mutex<Vec<String>>,
+    /// The plans whose no the node refuses, as it does for a card only the owner's page passkey decides.
+    refused: Mutex<Vec<String>>,
 }
 
 impl Node {
@@ -153,6 +155,12 @@ impl TerminalApprover for Node {
     fn decline(&self, plan: &str, created_at: u64, caller: &Caller) -> Decline {
         if self.may_ask(caller) != Asking::Yes {
             return Decline::NotWaiting;
+        }
+        if self.refused.lock().expect("lock").iter().any(|id| id == plan) {
+            return Decline::Refused {
+                code: "PasskeyOnly".to_string(),
+                message: "only the owner's passkey on the approval page decides it".to_string(),
+            };
         }
         self.decided(plan);
         self.declined.lock().expect("lock").push((
@@ -957,4 +965,28 @@ fn a_plan_that_went_through_the_step_up_page_once_brings_it_again_when_the_passk
     );
     assert_eq!(fixture.answer(&session, &anew["id"], yes()).status, 202);
     assert!(eventually(|| fixture.approvals().len() == 1));
+}
+
+/// A no the node refuses is told to the owner in the refusal's own words, not as a plan simply left waiting.
+#[test]
+fn the_owner_is_told_why_a_no_was_refused() {
+    let fixture = Fixture::start("listen-refused", 1);
+    let session = fixture.initialize(form()).expect("a session id");
+    let mut listen = Listen::open(&fixture, &session);
+    fixture
+        .node
+        .refused
+        .lock()
+        .expect("lock")
+        .push("act-000000000003".to_string());
+    fixture.node.propose("act-000000000003", 3);
+    let asked = listen.nth(1);
+    assert_eq!(fixture.answer(&session, &asked["id"], no()).status, 202);
+    let words = told(&listen.nth(2));
+    assert!(
+        words.contains("act-000000000003")
+            && words.contains("only the owner's passkey on the approval page decides it"),
+        "{words}"
+    );
+    assert!(fixture.declines().is_empty());
 }

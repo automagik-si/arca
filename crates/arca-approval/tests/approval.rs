@@ -288,6 +288,48 @@ fn a_host_setup_statement_binds_this_host_the_change_list_and_the_operator_token
     );
 }
 
+/// A host setup takes the owner's page passkey alone: an SSH hardware-key signature over the right statement, from a key the
+/// owner trusts for every other action, is refused before any key is asked, and nothing is spent.
+#[test]
+fn a_host_setup_takes_only_the_page_passkey_never_an_ssh_signature_the_owner_trusts() {
+    let action = ArcaAction::from_name("host_setup").expect("host_setup");
+    let card = "act-0123456789ab.0123456789abcdef0123456789abcdef";
+    let signed = host_setup_call(&"a".repeat(64), "operator-1");
+    let text = text_of(&fields(json!({
+        "action": "host_setup",
+        "target": card,
+        "paramsDigest": params_digest(&signed).expect("an object"),
+    })));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let keys = Recorder {
+        seen: Arc::clone(&seen),
+    };
+    let mut v = ApprovalVerifier::new(HOST.to_string(), keys, MemNonces::default());
+    let ssh = check_call(&mut v, action, card, &signed, &approval(&text));
+    let asked = seen.lock().expect("the record").len();
+    assert_eq!(
+        (
+            matches!(&ssh, Err(ApprovalRefusal::Malformed(why)) if why.contains("passkey")),
+            asked,
+            v.nonce_spent(NONCE)
+        ),
+        (true, 0, false),
+        "an SSH signature approved a host setup: {ssh:?}"
+    );
+    // Every other action still takes the owner's SSH hardware key.
+    let delete = approval(&text_of(&fields(json!({}))));
+    assert!(
+        check_call(
+            &mut verifier(),
+            ArcaAction::Delete,
+            &target(),
+            &args(),
+            &delete
+        )
+        .is_ok()
+    );
+}
+
 /// A statement whose action is not one Arca knows is refused in words that name every action it does know.
 #[test]
 fn an_unknown_action_is_refused_in_words_that_name_every_action() {

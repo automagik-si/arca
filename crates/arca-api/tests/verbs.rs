@@ -2626,6 +2626,32 @@ fn host_setup_takes_a_change_list_digest_and_an_operator_token_and_answers_what_
     assert_eq!((v.summary_text)(&answer), "approved");
 }
 
+/// `owner_approval_pending` says which card only the owner's page passkey decides, and a decision that was not made keeps
+/// the refusal's code, so a caller tells that refusal apart from a plan that is simply still waiting.
+#[test]
+fn owner_approval_pending_marks_a_passkey_only_card_and_keeps_a_decisions_code() {
+    let v = verb("owner_approval_pending").expect("the verb");
+    let row = json!({
+        "id": "act-0123456789ab", "kind": "action", "action": "host_setup", "summary": "Set up",
+        "createdAt": 1, "askedHere": false, "passkeyOnly": true,
+        "why": "only the owner's passkey on the approval page decides it"
+    });
+    let decision = json!({
+        "id": "act-0123456789ab", "decision": "left", "code": "PasskeyOnly",
+        "message": "only the owner's passkey on the approval page decides it"
+    });
+    assert_eq!(
+        conforms(
+            &(v.result)(),
+            &json!({ "plans": [row], "session": "asks", "decisions": [decision] })
+        ),
+        Ok(())
+    );
+    let mut false_mark = row.clone();
+    false_mark["passkeyOnly"] = json!(false);
+    assert!(conforms(&(v.result)(), &json!({ "plans": [false_mark], "session": "asks" })).is_err());
+}
+
 #[test]
 fn reach_disconnect_has_a_closed_result_and_doctor_scope() {
     let v = verb("reach_disconnect").unwrap();
