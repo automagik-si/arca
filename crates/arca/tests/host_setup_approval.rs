@@ -170,8 +170,11 @@ impl Rig {
 
     /// The proposals journal as it is on disk now; empty when there is none.
     fn journal(&self) -> String {
-        std::fs::read_to_string(self.scratch.path(arca::action_proposal::ACTION_PROPOSALS_FILE))
-            .unwrap_or_default()
+        std::fs::read_to_string(
+            self.scratch
+                .path(arca::action_proposal::ACTION_PROPOSALS_FILE),
+        )
+        .unwrap_or_default()
     }
 
     /// The row `plan_list` lists for this rig's card now, if one is listed.
@@ -776,7 +779,11 @@ fn a_restart_drops_a_waiting_host_setup_card_and_proposing_again_makes_a_new_car
         .iter()
         .all(|proposal| proposal.action != "host_setup");
     assert_eq!(
-        (gone, rig.listed().is_none(), rig.journal().contains("host_setup")),
+        (
+            gone,
+            rig.listed().is_none(),
+            rig.journal().contains("host_setup")
+        ),
         (true, true, false),
         "{}",
         rig.journal()
@@ -789,7 +796,11 @@ fn a_restart_drops_a_waiting_host_setup_card_and_proposing_again_makes_a_new_car
         )
         .expect("proposed again");
     assert_eq!(
-        (again["id"].clone(), again["card"] != card, is_card(&again["card"])),
+        (
+            again["id"].clone(),
+            again["card"] != card,
+            is_card(&again["card"])
+        ),
         (json!(rig.id), true, true)
     );
     assert_eq!(code(&rig.submit(rig.by_passkey(&before))), "WrongTarget");

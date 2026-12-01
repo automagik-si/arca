@@ -785,6 +785,11 @@ impl Kernel {
         code: Option<&str>,
         message: Option<&str>,
     ) {
+        // A card only the owner's page passkey decides lives in memory alone: its result is not journalled either, so
+        // no line naming its id can ever retire another card.
+        if ActionKind::from_name(&approved.action).is_some_and(ActionKind::passkey_only) {
+            return;
+        }
         if let Err(error) = self.action_proposals.journal_result(
             &approved.id,
             ok,

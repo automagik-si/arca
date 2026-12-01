@@ -15,6 +15,11 @@
 //! `instance_import` keeps the source's cloud-init user data, which the run puts in the VM's seed. It stays in this file,
 //! which is mode 0600, until the next compaction after the proposal is run, declined or lapses. No listing shows it.
 //!
+//! A `host_setup` card is the one exception: it lives in kernel memory alone, beside the journalled cards in the same
+//! waiting list (the cap, the id collision check and every listing see it), and no line is ever written for it, its
+//! approval or its result. It ends by the owner's passkey approval on the approval page, by its own expiry, or by a kernel
+//! restart, which drops it with nothing run. A journal that holds one was not written by this build and is quarantined.
+//!
 //! Appending keeps the journal bounded as well: once the file passes [`MAX_COMPACT_BYTES`] it is compacted to the waiting set
 //! before the call returns. A stale temporary file from a compaction that a crash interrupted is removed when the kernel next
 //! opens the directory, so a reused process id cannot stand in the way.
@@ -2384,16 +2389,20 @@ impl ActionProposalStore {
                 None
             },
         };
-        self.append(ActionEvent {
-            event: "proposed".to_string(),
-            proposal: Some(proposal.clone()),
-            id: None,
-            ok: None,
-            code: None,
-            message: None,
-            by: None,
-        })
-        .map_err(ProposeError::Store)?;
+        // A card only the owner's page passkey decides lives in memory alone: no journal line ever names it, so a restart
+        // drops it and no journal brings it back.
+        if !action.passkey_only() {
+            self.append(ActionEvent {
+                event: "proposed".to_string(),
+                proposal: Some(proposal.clone()),
+                id: None,
+                ok: None,
+                code: None,
+                message: None,
+                by: None,
+            })
+            .map_err(ProposeError::Store)?;
+        }
         self.waiting.push(proposal.clone());
         self.compact_if_large();
         Ok(proposal)
@@ -2461,15 +2470,17 @@ impl ActionProposalStore {
         let Some(index) = self.waiting.iter().position(|proposal| proposal.id == id) else {
             return Ok(None);
         };
-        self.append(ActionEvent {
-            event: event.to_string(),
-            proposal: None,
-            id: Some(id.to_string()),
-            ok: None,
-            code: None,
-            message: None,
-            by: note.map(str::to_string),
-        })?;
+        if !self.waiting[index].passkey_only() {
+            self.append(ActionEvent {
+                event: event.to_string(),
+                proposal: None,
+                id: Some(id.to_string()),
+                ok: None,
+                code: None,
+                message: None,
+                by: note.map(str::to_string),
+            })?;
+        }
         let retired = self.waiting.remove(index);
         self.compact_if_large();
         Ok(Some(retired))
@@ -2539,6 +2550,12 @@ impl ActionProposalStore {
                     let action = ActionKind::from_name(&proposal.action).ok_or_else(|| {
                         "a proposed event names an action this build lacks".to_string()
                     })?;
+                    // Never journalled by this build: a line that holds one was not written by it, and is not trusted.
+                    if action.passkey_only() {
+                        return Err(
+                            "a proposed event holds a card that is never journalled".to_string()
+                        );
+                    }
                     let args = action
                         .prepare(&proposal.args, postgres_image)
                         .map_err(|why| format!("a proposed event fails its validation: {why}"))?;
@@ -2590,7 +2607,11 @@ impl ActionProposalStore {
                 .write(true)
                 .mode(0o600)
                 .open(&temp)?;
-            for proposal in &self.waiting {
+            for proposal in self
+                .waiting
+                .iter()
+                .filter(|proposal| !proposal.passkey_only())
+            {
                 let mut bytes = serde_json::to_vec(&ActionEvent {
                     event: "proposed".to_string(),
                     proposal: Some(proposal.clone()),
@@ -3071,8 +3092,9 @@ mod tests {
         assert!(quarantined, "the large file was quarantined");
     }
 
-    /// A host setup card lives in memory alone: proposing, approving and declining one, compacting beside it and the
-    /// result of its run write no line, and the journal another kind keeps never names it.
+    /// A host setup card lives in memory alone: proposing, approving and declining one and compacting beside it write no
+    /// line, and the journal another kind keeps never names it. (The result of its run is skipped by the kernel, which
+    /// knows its kind.)
     #[test]
     fn a_host_setup_card_never_reaches_the_journal() {
         let dir = Temp::new("host-setup-memory");
@@ -3091,9 +3113,6 @@ mod tests {
             .expect("proposed");
         store.approve(&first.id).expect("approved");
         store.decline(&second.id).expect("declined");
-        store
-            .journal_result(&first.id, true, None, None, None)
-            .expect("its result");
         store.compact();
         let text = fs::read_to_string(&path).unwrap_or_default();
         assert_eq!(
@@ -3115,7 +3134,13 @@ mod tests {
     #[test]
     fn a_compaction_while_a_host_setup_card_waits_writes_only_the_other_cards() {
         let dir = Temp::new("host-setup-compact");
-        let path = write_journal(&dir.0, &format!("{}\n", proposed_line("service_create", &create_args("kept"), 1_000)));
+        let path = write_journal(
+            &dir.0,
+            &format!(
+                "{}\n",
+                proposed_line("service_create", &create_args("kept"), 1_000)
+            ),
+        );
         let mut store = ActionProposalStore::open(&dir.0, 1_000, None);
         store
             .propose(
@@ -3128,7 +3153,11 @@ mod tests {
         store.compact();
         let text = fs::read_to_string(&path).expect("the journal");
         assert_eq!(
-            (text.contains("host_setup"), text.lines().count(), store.waiting().len()),
+            (
+                text.contains("host_setup"),
+                text.lines().count(),
+                store.waiting().len()
+            ),
             (false, 1, 2),
             "{text}"
         );
@@ -3149,10 +3178,7 @@ mod tests {
             ),
         );
         let store = ActionProposalStore::open(&dir.0, 1_000, None);
-        assert_eq!(
-            (store.waiting().len(), quarantined(&dir.0)),
-            (0, true)
-        );
+        assert_eq!((store.waiting().len(), quarantined(&dir.0)), (0, true));
     }
 
     #[test]
