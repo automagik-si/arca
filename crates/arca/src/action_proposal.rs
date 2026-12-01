@@ -1944,9 +1944,31 @@ pub struct ActionProposal {
     pub card: Option<String>,
 }
 
-/// The target the owner's statement names for the proposal `id` of `action` whose card nonce is `card`: the id.
-pub fn statement_target(id: &str, _action: &str, _card: Option<&str>) -> Option<String> {
-    Some(id.to_string())
+/// The target the owner's statement names for the proposal `id` of `action` whose card nonce is `card`: `<id>.<card>` for
+/// a card only the owner's page passkey decides, which must carry its card, else the id. `None` when such a card has no
+/// card nonce of 32 lowercase hex digits: no statement is built for it.
+pub fn statement_target(id: &str, action: &str, card: Option<&str>) -> Option<String> {
+    if !ActionKind::from_name(action).is_some_and(ActionKind::passkey_only) {
+        return Some(id.to_string());
+    }
+    card.filter(|card| is_card_nonce(card))
+        .map(|card| format!("{id}.{card}"))
+}
+
+/// Whether `card` is a card nonce: 32 lowercase hex digits.
+fn is_card_nonce(card: &str) -> bool {
+    card.len() == 32
+        && card
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// A fresh card nonce: 128 random bits as 32 lowercase hex digits.
+fn fresh_card() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| io::Error::other("a card nonce could not be generated"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 impl ActionProposal {
@@ -2354,7 +2376,13 @@ impl ActionProposalStore {
             args_digest: digest,
             created_ms: now,
             expires_at: now.saturating_add(PLAN_TTL_MS),
-            card: None,
+            // Its own random card: a card proposed again after this one ends, even at the same time, is another card,
+            // and a statement taken for this one approves no other.
+            card: if action.passkey_only() {
+                Some(fresh_card().map_err(ProposeError::Store)?)
+            } else {
+                None
+            },
         };
         self.append(ActionEvent {
             event: "proposed".to_string(),

@@ -1661,6 +1661,9 @@ fn card_words(value: &mut Value, proposal: &ActionProposal) {
     // Only on a card only the owner's page passkey decides: the page offers no decline for it.
     if proposal.passkey_only() {
         value["passkeyOnly"] = json!(true);
+        if let Some(card) = &proposal.card {
+            value["card"] = json!(card);
+        }
     }
     if let Some(uses) = &proposal.uses {
         value["uses"] = json!(uses);

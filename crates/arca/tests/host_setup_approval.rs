@@ -600,7 +600,10 @@ fn the_terminals_no_to_a_host_setup_is_a_refusal_with_its_code() {
 /// Whether `card` is a card nonce: 32 lowercase hex digits.
 fn is_card(card: &Value) -> bool {
     card.as_str().is_some_and(|card| {
-        card.len() == 32 && card.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        card.len() == 32
+            && card
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
 
