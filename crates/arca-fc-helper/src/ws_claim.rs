@@ -1572,19 +1572,24 @@ fn remove(
     Ok(life.device)
 }
 
-/// A claim of this boot marked `removing` with no fence (a removal cut short): finished when its map token is still
-/// mapped; a mapping of its image without the token fences it `hard_anomaly`; with neither, the removal's end cannot be
-/// known and it is a `crash_orphan`, never withdrawn here.
+/// A claim of this boot marked `removing` (a removal cut short, an unmap's or a crash orphan's release): finished by
+/// `resume` when its map token is still mapped (`None` leaves it as it is, for the `ws-release` a crash orphan needs);
+/// a mapping of its image without the token fences it `hard_anomaly`; with neither, the removal's end cannot be known:
+/// a `crash_orphan` (`removal_unconfirmed`, with a new fence token, so an earlier release token is spent) with the
+/// alert, never withdrawn here.
 fn recover_removing(
     host: &WsHost<'_>,
     state: &State<'_>,
     claim: &mut Claim,
     life: Lifetime,
+    resume: Option<By>,
 ) -> Result<Option<u32>, String> {
     let found = inventory(host)?;
     let (tagged, others) = split(&found, claim);
-    if !tagged.is_empty() {
-        return remove(host, state, claim, life, By::Unmap).map(Some);
+    match (tagged.is_empty(), others.is_empty(), resume) {
+        (false, _, Some(by)) => return remove(host, state, claim, life, by).map(Some),
+        (false, true, None) => return Ok(None),
+        _ => {}
     }
     if let Some(other) = others.first() {
         return Err(fence(
@@ -1926,7 +1931,7 @@ pub fn ws_unmap(host: &WsHost<'_>, svc: &str) -> Result<String, String> {
         ));
     }
     if let Some(life) = claim.removing {
-        return recover_removing(host, &state, &mut claim, life).and_then(answer);
+        return recover_removing(host, &state, &mut claim, life, Some(By::Unmap)).and_then(answer);
     }
     match claim.bound() {
         None => {
@@ -1971,6 +1976,18 @@ pub fn ws_release(
     if claim.generation != generation {
         return refused("another generation");
     }
+    let answer = |unmapped: Option<u32>| {
+        Ok(json!({
+            "released": svc,
+            "unmapped": unmapped.map(|id| format!("/dev/rbd{id}")),
+        })
+        .to_string())
+    };
+    // A release cut short: finished while its map token is mapped, else fenced anew with the alert, never withdrawn.
+    if let Some(life) = claim.removing {
+        return recover_removing(host, &state, &mut claim, life, Some(By::Release))
+            .and_then(answer);
+    }
     let found = inventory(host)?;
     let (tagged, others) = split(&found, &claim);
     let unmapped = match (tagged.as_slice(), others.first()) {
@@ -2011,11 +2028,7 @@ pub fn ws_release(
             ));
         }
     };
-    Ok(json!({
-        "released": svc,
-        "unmapped": unmapped.map(|id| format!("/dev/rbd{id}")),
-    })
-    .to_string())
+    answer(unmapped)
 }
 
 /// An operator's repair of a `hard_anomaly` claim, or of a claim file that cannot be read: `token` is the fence's
@@ -2071,7 +2084,8 @@ fn fence_answer(claim: &Claim) -> Value {
 }
 
 /// Settles every claim a crash or a reboot left: a pending claim of this boot is withdrawn or fenced
-/// ([`recover_pending`]), a cut-short removal finished or fenced ([`recover_removing`]), a claim of another boot
+/// ([`recover_pending`]), a cut-short removal finished or fenced ([`recover_removing`]; a crash orphan's is finished
+/// only by its release, and fenced anew with its alert once its map token is gone), a claim of another boot
 /// withdrawn when nothing of it is mapped ([`other_boot`]). A bound claim and every fence of this boot are kept as they
 /// are; a mapping no claim names is never touched. The answer lists what was settled and every fence, with its token.
 pub fn ws_sweep(host: &WsHost<'_>) -> Result<String, String> {
@@ -2106,13 +2120,15 @@ pub fn ws_sweep(host: &WsHost<'_>) -> Result<String, String> {
             None
         } else if claim.boot != now {
             Some(other_boot(host, &state, &mut claim).map(|()| Value::Null))
+        } else if let Some(life) = claim.removing {
+            // An unmap's removal is resumed here; a crash orphan's only by its release.
+            let resume = claim.fence.is_none().then_some(By::Unmap);
+            match recover_removing(host, &state, &mut claim, life, resume) {
+                Ok(None) => None,
+                settled => Some(settled.map(|id| json!(id.map(|id| format!("/dev/rbd{id}"))))),
+            }
         } else if claim.fence.is_some() {
             None
-        } else if let Some(life) = claim.removing {
-            Some(
-                recover_removing(host, &state, &mut claim, life)
-                    .map(|id| json!(id.map(|id| format!("/dev/rbd{id}")))),
-            )
         } else if claim.bound().is_none() {
             Some(recover_pending(host, &state, &mut claim).map(|()| Value::Null))
         } else {
