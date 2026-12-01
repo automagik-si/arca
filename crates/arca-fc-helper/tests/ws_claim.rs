@@ -7,8 +7,9 @@ use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arca_fc_helper::Command;
 use arca_fc_helper::ws_claim::{
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 const SVC: &str = "0123456789abcdef0123456789abcdef";
 const OTHER: &str = "fedcba9876543210fedcba9876543210";
 const THIRD: &str = "00112233445566778899aabbccddeeff";
-const UNRELATED: &str = "container_arcak-svc_brain";
+const UNRELATED: &str = "unrelated-fixture-0000";
 
 fn image(svc: &str) -> String {
     format!("custom_arcak-t-abcd2345_ws-{svc}.block")
@@ -55,7 +56,8 @@ struct World {
     held: BTreeMap<String, Vec<u32>>,
     crash_after_map: bool,
     on_holders: Option<Hook>,
-    map_delay: Duration,
+    /// Holds the next map once its mapping is made: it says so, then waits to be let go.
+    map_gate: Option<(Sender<()>, Receiver<()>)>,
 }
 
 /// A fake `rbd` over a fake mapping list laid out as the kernel's: one folder per mapping number, with its pool,
@@ -194,18 +196,21 @@ impl Volumes for FakeRbd {
     }
 
     fn map(&self, image: &str) -> Result<String, String> {
-        let (delay, crash, id) = {
+        let (gate, crash, id) = {
             let mut world = self.world();
             world.calls.push(format!("map --exclusive {image}"));
             let id = world.images.get(image).map(|info| info.id.clone());
-            (world.map_delay, world.crash_after_map, id)
+            (world.map_gate.take(), world.crash_after_map, id)
         };
         let id = id.ok_or("rbd: map failed: (2) No such file or directory")?;
         if mapping_of(&self.devices, image).is_some() {
             return Err("rbd: map failed: (30) Read-only file system".to_string());
         }
         let number = attach(&self.devices, image, &id);
-        std::thread::sleep(delay);
+        if let Some((entered, release)) = gate {
+            entered.send(()).expect("the test waits");
+            release.recv().expect("the test lets the map go");
+        }
         assert!(!crash, "the helper crashed after its map, before its claim");
         Ok(format!("/dev/rbd{number}"))
     }
@@ -281,26 +286,57 @@ fn crashed_map(rbd: &FakeRbd, dir: &Path, svc: &str, image_id: &str) {
     );
 }
 
+/// Waits until a process waits for the host lock `lock`, as the kernel's lock list shows it.
+fn await_lock_waiter(lock: &Path) {
+    let meta = fs::metadata(lock).expect("the lock");
+    let key = format!(
+        " {:02x}:{:02x}:{} ",
+        rustix::fs::major(meta.dev()),
+        rustix::fs::minor(meta.dev()),
+        meta.ino()
+    );
+    let until = Instant::now() + Duration::from_secs(60);
+    while !fs::read_to_string("/proc/locks")
+        .expect("/proc/locks")
+        .lines()
+        .any(|line| line.contains("->") && line.contains(&key))
+    {
+        assert!(
+            Instant::now() < until,
+            "nothing waits for {}",
+            lock.display()
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn two_maps_of_one_workspace_at_once_have_one_winner() {
     let dir = Scratch::new();
     let rbd = FakeRbd::new(&dir.0);
     rbd.image(&image(SVC), "1a2b3c", &["layering", "exclusive-lock"]);
-    rbd.world().map_delay = Duration::from_millis(50);
+    let (entered, in_map) = channel();
+    let (release, released) = channel();
+    rbd.world().map_gate = Some((entered, released));
     let answers = std::thread::scope(|scope| {
         let first = scope.spawn(|| ws_map(&rbd.host(&dir.0), SVC, 1, &image(SVC)));
+        in_map.recv().expect("the first map is under way");
+        // The second starts while the first is mapping, and waits for the host lock.
         let second = scope.spawn(|| ws_map(&rbd.host(&dir.0), SVC, 2, &image(SVC)));
+        await_lock_waiter(&dir.0.join("state/ws.lock"));
+        release.send(()).expect("the first map goes on");
         [first.join().expect("first"), second.join().expect("second")]
     });
-    let won: Vec<&String> = answers
-        .iter()
-        .filter_map(|answer| answer.as_ref().ok())
-        .collect();
-    assert_eq!(won.len(), 1, "{answers:?}");
+    let won = answers[0].as_ref().expect("the first map wins");
+    let why = answers[1].as_ref().expect_err("the second is refused");
+    assert!(why.contains("live claim"), "{why}");
     assert_eq!(rbd.mapped().len(), 1, "one mapping");
-    let device: Value = serde_json::from_str(won[0]).expect("json");
+    let device: Value = serde_json::from_str(won).expect("json");
     match read_claim(&claims(&dir.0), SVC) {
-        ClaimRead::Claim(claim) => assert_eq!(claim.device.as_deref(), device["device"].as_str()),
+        ClaimRead::Claim(claim) => {
+            assert_eq!(claim.device.as_deref(), device["device"].as_str());
+            assert_eq!(claim.generation, 1);
+        }
         other => panic!("the winner's claim: {other:?}"),
     }
 }
@@ -494,15 +530,13 @@ fn the_rbd_tool_maps_exclusively_as_the_ceph_client_incus() {
 fn a_mappings_holders_are_the_processes_with_its_device_open() {
     // A block device of this host stands in for the mapping: `holders` reads its number from the mapping's `major`
     // and `minor`, and the processes' open files from `/proc`, here a scratch one whose descriptors are links.
-    let Some(block) = fs::read_dir("/dev")
+    // A host without one cannot run this test: it fails rather than passing on nothing.
+    let block = fs::read_dir("/dev")
         .expect("/dev")
         .flatten()
         .map(|entry| entry.path())
         .find(|path| fs::metadata(path).is_ok_and(|meta| meta.file_type().is_block_device()))
-    else {
-        eprintln!("no block device on this host: nothing to stand in for a mapping");
-        return;
-    };
+        .expect("a block device node in /dev to stand in for a mapping");
     let rdev = fs::metadata(&block).expect("block").rdev();
     let dir = Scratch::new();
     let devices = dir.0.join("devices");
