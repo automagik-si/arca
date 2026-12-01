@@ -155,9 +155,9 @@ struct Hold {
     go: mpsc::Receiver<()>,
 }
 
-/// A socket in front of the fake that hands every request on as Incus takes it. Incus 7.6 decodes a custom volume's PATCH
-/// into a struct whose description is a plain string, so a PATCH that names no description stores an empty one; the front
-/// adds that empty description before the fake sees the PATCH. It can also keep one request until the test lets it go on.
+/// A socket in front of the fake that hands every request on as Incus takes it. Incus 7.6 decodes a custom volume's POST and
+/// PATCH into structs whose description is a plain string, so one that names no description stores an empty one; the front
+/// adds that empty description before the fake sees the request. It can also keep one request until the test lets it go on.
 struct Front {
     socket: PathBuf,
     hold: Arc<Mutex<Option<Hold>>>,
@@ -213,7 +213,9 @@ fn pass_on(mut client: UnixStream, behind: &Path, hold: &Mutex<Option<Hold>>) {
     client.read_exact(&mut body).expect("the body");
     let mut words = head.split(' ');
     let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-    if method == "PATCH" && target.contains("/volumes/custom/") {
+    let volume_write = (method == "PATCH" && target.contains("/volumes/custom/"))
+        || (method == "POST" && target.contains("/volumes/custom?"));
+    if volume_write {
         let mut sent: Value = serde_json::from_slice(&body).expect("a JSON body");
         let fields = sent.as_object_mut().expect("a JSON object");
         fields.entry("description").or_insert(json!(""));
@@ -579,4 +581,38 @@ fn a_handle_read_for_another_entry_is_refused_by_delete_before_any_request() {
         refused(other.delete(&made, &removal()));
         assert_eq!(fake.requests().len(), before, "{state}: no request");
     }
+}
+
+#[test]
+fn a_late_delete_never_removes_a_volume_made_again_while_it_was_on_its_way() {
+    let (dir, fake) = start("late");
+    let front = Front::start(&dir.0, &fake);
+    let kept = volumes_at(&front.socket, ENTRY);
+    let old = kept.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
+    let (arrived, go) = front.hold("DELETE", &path("ws-aa"));
+    let first = {
+        let (kept, old) = (kept.clone(), old.clone());
+        thread::spawn(move || kept.delete(&old, &removal()))
+    };
+    arrived
+        .recv()
+        .expect("the first removal's DELETE is on its way");
+    // While that DELETE is held: a second removal of the same volume and a create at its address, by the same writer.
+    let second = kept.delete(&old, &removal());
+    let again = kept.create(PROJECT, POOL, "ws-aa", GIB);
+    go.send(()).expect("the DELETE goes on");
+    let first = first.join().expect("the first removal ends");
+    first.expect("the first removal is done");
+    let replacement = match again {
+        Ok(made) => made,
+        Err(_) => kept
+            .create(PROJECT, POOL, "ws-aa", GIB)
+            .expect("made again after the removal"),
+    };
+    let found = kept.read(PROJECT, POOL, "ws-aa");
+    assert_eq!(
+        found.expect("the replacement survives"),
+        replacement,
+        "the second removal: {second:?}"
+    );
 }
