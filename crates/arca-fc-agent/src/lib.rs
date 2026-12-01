@@ -459,6 +459,21 @@ mod tests {
     }
 
     #[test]
+    fn a_kernel_command_line_that_cannot_be_read_selects_no_role() {
+        let unread = Role::from_kernel(Err(io::Error::other("permission denied")));
+        assert!(unread.is_err(), "an unread line chose {unread:?}");
+    }
+
+    #[test]
+    fn a_kernel_command_line_that_is_not_text_selects_no_role() {
+        let undecoded = Role::from_kernel(Ok(b"ro arca.role=workspace \xff\xfe".to_vec()));
+        assert!(
+            undecoded.is_err(),
+            "a line that is not text chose {undecoded:?}"
+        );
+    }
+
+    #[test]
     fn characterize_a_runner_refuses_a_32_address_and_a_request_it_does_not_know() {
         let guest = Recorded::default();
         let routed = Identity {
