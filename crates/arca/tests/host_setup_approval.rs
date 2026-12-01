@@ -134,12 +134,8 @@ fn only_the_statement_for_this_host_change_list_and_operator_runs_a_host_setup()
     let rig = Rig::new("host-setup");
     let id = rig.id.clone();
     let args = rig.args.clone();
-    let approve = |host: &str, digest: &str, nonce: u64| {
-        rig.submit(approve_statement(
-            &rig.ssh,
-            &rig.statement(host, digest, nonce),
-        ))
-    };
+    let approve =
+        |host: &str, digest: &str, nonce: u64| rig.submit(rig.by_passkey(&rig.statement(host, digest, nonce)));
     // Another host, another change list, another operator: refused, and the proposal still waits.
     assert_eq!(code(approve("node2", &digest_of(&args), 1)), "WrongHost");
     let other = json!({ "manifest": "f".repeat(64), "executor": "operator-1" });
@@ -207,4 +203,17 @@ fn a_terminal_answer_never_approves_a_host_setup() {
     let answer = rig.submit(rig.by_passkey(&statement)).expect("approved");
     assert_eq!(answer["result"]["state"], "approved");
     assert!(!rig.waiting());
+}
+
+#[test]
+fn an_ssh_signed_host_setup_statement_is_refused_even_from_a_trusted_key() {
+    let rig = Rig::new("host-setup-ssh");
+    let statement = rig.statement(HOST, &digest_of(&rig.args), 1);
+    // The owner's SSH hardware key is trusted for other actions, and it signed the right statement: refused all the same.
+    let answer = rig.submit(approve_statement(&rig.ssh, &statement));
+    assert_eq!(code(answer), "Malformed");
+    assert!(rig.waiting(), "the SSH signature spent the proposal");
+    // Its nonce was not spent: the same statement, signed by the owner's page passkey, approves it.
+    let answer = rig.submit(rig.by_passkey(&statement)).expect("approved");
+    assert_eq!(answer["result"]["state"], "approved");
 }
