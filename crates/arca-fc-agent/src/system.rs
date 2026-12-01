@@ -193,6 +193,9 @@ impl Guest for SystemGuest {
 
     fn identity(&self, identity: &Identity) -> Result<(), String> {
         let machine = self.machine.as_ref();
+        if identity.machine_id.trim().is_empty() {
+            return Err("the identity has no machine-id".to_string());
+        }
         if self.role == Role::Workspace {
             let installed = machine.read("/etc/machine-id").unwrap_or_default();
             if !installed.trim().eq_ignore_ascii_case(&identity.machine_id) {
