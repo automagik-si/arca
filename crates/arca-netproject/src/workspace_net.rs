@@ -1870,4 +1870,26 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
+
+    /// The link budget counts every link list an entry writes, as written: a list named twice counts twice, though a
+    /// reader keeps only the last. A with 32 links and B with 32 then none is a file of 64 links; B with 33 then none
+    /// is 65, and the file is refused.
+    #[test]
+    fn the_link_budget_counts_every_link_list_as_written() {
+        let text = String::from_utf8(golden_with(|file| {
+            file["workspaces"][0]["incoming"] = grants(32)
+        }))
+        .unwrap();
+        let twice = |count| {
+            let to = format!(r#""incoming":{},"incoming":[]"#, grants(count));
+            text.replacen(r#""incoming":[]"#, &to, 1)
+        };
+        let (at, over) = (twice(32), twice(33));
+        assert!(at != text && parse(at.as_bytes()).is_ok(), "{at}");
+        assert!(
+            parse(over.as_bytes()).is_err(),
+            "{:?}",
+            parse(over.as_bytes())
+        );
+    }
 }
