@@ -422,3 +422,68 @@ fn the_kernel_refuses_a_sessions_decline_of_a_host_setup() {
     );
     rig.page_passkey_still_approves();
 }
+
+/// What outlives a stopped Arca: its state directory, the fake Incus and the owner's keys.
+struct Stopped {
+    scratch: Scratch,
+    fake: FakeIncus,
+    ssh: SkKey,
+    passkey: SoftPasskey,
+}
+
+impl Rig {
+    /// Stops Arca: the kernel and every handler holding it are dropped, so its state directory is free.
+    fn stop(self) -> Stopped {
+        Stopped {
+            scratch: self.scratch,
+            fake: self._fake,
+            ssh: self.ssh,
+            passkey: self.passkey,
+        }
+    }
+}
+
+impl Stopped {
+    /// Arca opened again over the same state directory at `now`: a restart.
+    fn start(&self, tag: &str, now: u64) -> Kernel {
+        let enrolled = format!("{}\n", self.passkey.line(NAMESPACE));
+        let verifier = verifier_with_passkeys(&self.scratch, &[&self.ssh], &enrolled, tag);
+        common::kernel(&self.scratch, &self.fake, verifier, now).expect("the kernel opens again")
+    }
+}
+
+/// An approval runs in steps: the card is retired and its grant armed, the run answers, its result is journalled. The same
+/// change list and token proposed again while the first approval is in flight is a newer card with the same id. Arca
+/// restarting between those steps, and the first approval's result landing after it, never ends that newer card.
+#[test]
+fn a_restart_between_an_approvals_steps_keeps_a_newer_host_setup_card_waiting() {
+    let rig = Rig::new("hs-newer");
+    let statement = rig.statement(HOST, &digest_of(&rig.args), 1);
+    let mut kernel = rig.kernel.lock().expect("kernel");
+    let approved = kernel
+        .approve_action(&rig.id, &rig.by_passkey(&statement), NOW)
+        .expect("approved");
+    let newer = kernel
+        .propose_action(
+            arca::action_proposal::ActionKind::HostSetup,
+            rig.args.clone(),
+            NOW + 1_000,
+            None,
+        )
+        .expect("proposed again");
+    drop(kernel);
+    assert_eq!(newer.id, rig.id);
+    // Arca restarts between the approval's steps; the first approval's result lands after it.
+    let stopped = rig.stop();
+    let mut restarted = stopped.start("hs-newer-1", NOW + 2_000);
+    let after_restart = restarted.action_proposals().to_vec();
+    restarted.journal_late_result(&approved.id, true, "Approved");
+    let after_result = restarted.action_proposals().to_vec();
+    drop(restarted);
+    let again = stopped.start("hs-newer-2", NOW + 3_000);
+    assert_eq!(
+        (after_restart, after_result, again.action_proposals().to_vec()),
+        (vec![newer.clone()], vec![newer.clone()], vec![newer]),
+        "a newer host setup card was ended by an older approval"
+    );
+}
