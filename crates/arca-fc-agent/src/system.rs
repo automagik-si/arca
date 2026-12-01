@@ -165,12 +165,22 @@ pub fn ready_unit(role: Role) -> &'static str {
 pub const RUN_ETC: &str = "/run/arca-etc";
 
 /// Applies an identity: the seed, the clock, the hostname, the machine-id, the card's address and route, the DNS.
-/// A workspace writes its files in [`RUN_ETC`], never in `/etc`.
+/// A workspace writes its files in [`RUN_ETC`], never in `/etc`, and changes nothing unless its PID 1 installed the
+/// identity's machine-id from `systemd.machine_id=` on the kernel command line.
 pub fn apply_identity(
     role: Role,
     identity: &Identity,
     machine: &dyn Machine,
 ) -> Result<(), String> {
+    if role == Role::Workspace {
+        let installed = machine.read("/etc/machine-id").unwrap_or_default();
+        if !installed.trim().eq_ignore_ascii_case(&identity.machine_id) {
+            return Err(format!(
+                "the machine-id PID 1 installed ({:?}) is not the identity's: the machine booted without its systemd.machine_id=",
+                installed.trim()
+            ));
+        }
+    }
     let seed = unhex(&identity.seed).ok_or("the seed is not hex")?;
     machine.seed(&seed)?;
     let seconds = identity.unix_ms / 1000;
