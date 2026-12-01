@@ -293,3 +293,30 @@ fn a_volume_an_instance_mounts_names_it_in_used_by_and_is_not_deleted() {
         "{metadata}"
     );
 }
+
+#[test]
+fn the_ownership_document_names_the_kernel_volume_writer_and_every_test_of_it() {
+    let doc = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/OWNERSHIP.md"
+    ))
+    .expect("docs/OWNERSHIP.md exists");
+    let section = doc
+        .split("\n## ")
+        .find(|section| section.starts_with("A kernel-marked block volume\n"))
+        .expect("the document has a section for the kernel volume writer");
+    assert_eq!(section.matches("**Rule ").count(), 1, "one rule");
+    let source = section
+        .split("\nSource: ")
+        .nth(1)
+        .expect("the rule names its source");
+    assert!(source.contains("`crates/arca-incus/src/kernel_volume.rs`"));
+    let tests = include_str!("kernel_volume.rs");
+    for name in tests
+        .split("#[test]\nfn ")
+        .skip(1)
+        .filter_map(|rest| rest.split('(').next())
+    {
+        assert!(source.contains(&format!("`{name}`")), "the source names {name}");
+    }
+}
