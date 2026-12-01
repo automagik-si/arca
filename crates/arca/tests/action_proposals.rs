@@ -405,6 +405,7 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 "step": "begin", "origin": "https://page.example.com", "org": "acme",
                 "purpose": "runners", "labelSets": [["self-hosted", "linux"], ["gpu"]],
             }),
+            ActionKind::HostSetup => json!({ "manifest": "a".repeat(64), "executor": "operator-1" }),
         }
     }
 

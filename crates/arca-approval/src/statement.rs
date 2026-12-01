@@ -66,6 +66,9 @@ pub enum ArcaAction {
     InstanceImportUndo,
     /// Begins a GitHub App connection on this node, or disconnects one (`github_link`), from its approval host's page.
     GithubLink,
+    /// Lets one operator token run one change list as root on this host (`host_setup`). The statement's host is the host,
+    /// and its params digest covers the change list's digest and the operator token: a change to any of the three fails it.
+    HostSetup,
 }
 
 impl ArcaAction {
@@ -118,6 +121,7 @@ impl ArcaAction {
             Self::InstanceImport => "instance_import",
             Self::InstanceImportUndo => "instance_import_undo",
             Self::GithubLink => "github_link",
+            Self::HostSetup => "host_setup",
         }
     }
 
@@ -170,6 +174,7 @@ impl ArcaAction {
             "instance_import" => Some(Self::InstanceImport),
             "instance_import_undo" => Some(Self::InstanceImportUndo),
             "github_link" => Some(Self::GithubLink),
+            "host_setup" => Some(Self::HostSetup),
             _ => None,
         }
     }

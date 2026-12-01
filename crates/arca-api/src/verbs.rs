@@ -172,7 +172,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 104] = [
+static VERBS: [Verb; 105] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -1331,6 +1331,21 @@ static VERBS: [Verb; 104] = [
         cut: no_cut,
         params: host_network_restore_params,
         result: host_network_restore_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "host_setup",
+        summary: "Let one operator token run one change list as root on this host, once the owner has approved it as an action proposal with a passkey. The proposal names the change list by its SHA-256 (manifest) and the operator token that runs it (executor); the owner's statement binds this host, that digest and that token, so a change to any of them fails it. It runs nothing on the host itself: the answer is what was approved.",
+        class: VerbClass::L,
+        min_scope: Scope::Operator,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_host_setup,
+        cut: no_cut,
+        params: host_setup_params,
+        result: host_setup_result,
         target: Target::Node,
     },
     Verb {
@@ -3088,6 +3103,51 @@ pub fn summary_host_network(v: &Value) -> String {
     v["message"].as_str().unwrap_or("done").to_string()
 }
 
+/// A change list's SHA-256: 64 lowercase hex digits.
+fn manifest_schema() -> Value {
+    json!({
+        "description": "The SHA-256 of the change list the owner is shown, as 64 lowercase hex digits.",
+        "maxLength": 64,
+        "minLength": 64,
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+    })
+}
+
+/// The id of the operator token that runs an approved host setup.
+fn executor_schema() -> Value {
+    json!({
+        "description": "The id of the operator token that runs the change list: a lowercase letter or digit, then lowercase letters, digits and hyphens.",
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+        "type": "string"
+    })
+}
+
+fn host_setup_params() -> Value {
+    params(vec![
+        ("manifest", true, manifest_schema()),
+        ("executor", true, executor_schema()),
+        ("approval", true, approval_schema()),
+    ])
+}
+
+fn host_setup_result() -> Value {
+    result(vec![
+        ("proposal", true, string()),
+        ("manifest", true, manifest_schema()),
+        ("executor", true, executor_schema()),
+        ("state", true, one_of(&["approved"])),
+        ("message", true, string()),
+    ])
+}
+
+/// A short line for `host_setup`: the handler's own sentence.
+fn summary_host_setup(v: &Value) -> String {
+    v["message"].as_str().unwrap_or("approved").to_string()
+}
+
 fn registry_server_schema() -> Value {
     json!({
         "description": "The registry's address: https://<host>, with an optional :<port> and nothing after it.",
@@ -4706,7 +4766,7 @@ fn plan_list_result() -> Value {
 }
 
 /// The verbs an action proposal may name. The list is closed here and checked by the handler again.
-pub(crate) const ACTION_NAMES: [&str; 36] = [
+pub(crate) const ACTION_NAMES: [&str; 37] = [
     "reach_connect",
     "reach_disconnect",
     "service_create",
@@ -4736,6 +4796,7 @@ pub(crate) const ACTION_NAMES: [&str; 36] = [
     "function_create",
     "function_remove",
     "host_network_restore",
+    "host_setup",
     "instance_move",
     "instance_move_finish",
     "route_add",
@@ -4821,7 +4882,7 @@ pub fn kernel_filled(action: &str) -> &'static [&'static str] {
 }
 
 /// One `args` of each action, as an assistant proposes it: the fields it must name, and no field in [`KERNEL_FILLED`].
-const ACTION_EXAMPLES: [(&str, &str); 36] = [
+const ACTION_EXAMPLES: [(&str, &str); 37] = [
     ("reach_connect", r#"{"kind":"tailscale"}"#),
     ("reach_disconnect", r#"{"name":"node-ts"}"#),
     ("service_create", r#"{"name":"nats","template":"nats"}"#),
@@ -4872,6 +4933,10 @@ const ACTION_EXAMPLES: [(&str, &str); 36] = [
     ),
     ("function_remove", r#"{"name":"relay"}"#),
     ("host_network_restore", r#"{}"#),
+    (
+        "host_setup",
+        r#"{"manifest":"0000000000000000000000000000000000000000000000000000000000000000","executor":"operator-1"}"#,
+    ),
     (
         "instance_move",
         r#"{"plan":"0000000000000000000000000000000000000000000000000000000000000000","instances":[{"project":"shop","name":"web"}],"target":"node-b"}"#,
