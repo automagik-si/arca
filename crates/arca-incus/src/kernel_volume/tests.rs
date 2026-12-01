@@ -23,7 +23,7 @@ use crate::write::{ProjectFamily, UnixIncusWriter};
 
 thread_local! {
     /// The socket a test's writer is built on, standing for the local daemon's own socket in that test.
-    static LOCAL: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    pub(super) static LOCAL: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 const SVC: &str = "0123456789abcdef0123456789abcdef";
@@ -1139,5 +1139,92 @@ fn a_boundary_answer_that_is_not_the_daemons_envelope_is_not_believed() {
         begun.err()
     );
     assert_eq!(lab.volume_requests(), 0);
+    live(&volumes);
+}
+
+/// Builds the module on a writer at `socket` with `local` as configured, and counts the requests that reached the fake.
+fn endpoint(lab: &Lab, socket: &Path, local: Option<bool>) -> (Result<KernelVolumes, IncusError>, usize) {
+    let before = lab.fake.requests().len();
+    let built = KernelVolumes::new(lab.writer_at(socket, ENTRY), local);
+    (built, lab.fake.requests().len() - before)
+}
+
+#[test]
+fn only_the_local_daemons_own_socket_is_an_endpoint() {
+    let lab = Lab::new("socket");
+    let (built, _) = endpoint(&lab, &lab.front.socket, Some(true));
+    assert!(built.is_ok(), "the local daemon's own socket: {:?}", built.err());
+    let user = lab.front.socket.with_extension("sock.user");
+    UnixListener::bind(&user).expect("a second socket");
+    for (socket, local, why) in [
+        (lab.fake.socket().to_path_buf(), Some(true), "another socket, said local"),
+        (user, None, "the daemon's other socket"),
+        (lab.front.socket.clone(), Some(false), "a socket configured as not local"),
+    ] {
+        let (built, reached) = endpoint(&lab, &socket, local);
+        assert!(
+            matches!(built, Err(IncusError::Refused(_))),
+            "{why}: {:?}",
+            built.as_ref().err()
+        );
+        assert_eq!(reached, 0, "{why}: refused before any request");
+    }
+}
+
+#[test]
+fn a_link_or_a_file_at_the_daemons_socket_path_is_not_its_socket() {
+    let lab = Lab::new("link");
+    let dir = &lab._dir.0;
+    let link = dir.join("link.sock");
+    std::os::unix::fs::symlink(&lab.front.socket, &link).expect("a link");
+    let file = dir.join("file.sock");
+    fs::write(&file, b"").expect("a file");
+    for (socket, why) in [(link, "a link to the socket"), (file, "a plain file")] {
+        LOCAL.with(|local| *local.borrow_mut() = Some(socket.clone()));
+        let (built, reached) = endpoint(&lab, &socket, None);
+        assert!(
+            matches!(built, Err(IncusError::Refused(_))),
+            "{why}: {:?}",
+            built.as_ref().err()
+        );
+        assert_eq!(reached, 0, "{why}: refused before any request");
+    }
+    LOCAL.with(|local| *local.borrow_mut() = Some(lab.front.socket.clone()));
+    assert!(endpoint(&lab, &lab.front.socket, None).0.is_ok());
+}
+
+#[test]
+fn the_daemon_must_be_a_lone_incus_naming_its_pid() {
+    let lab = Lab::new("daemon");
+    let mut no_pid = server(PID, false, "incus");
+    no_pid["environment"]
+        .as_object_mut()
+        .expect("an environment")
+        .remove("server_pid");
+    let mut no_cluster_flag = server(PID, false, "incus");
+    no_cluster_flag["environment"]
+        .as_object_mut()
+        .expect("an environment")
+        .remove("server_clustered");
+    for (answer, why) in [
+        (server(PID, true, "incus"), "a cluster member"),
+        (server(PID, false, "lxd"), "another daemon"),
+        (no_pid, "a daemon naming no pid"),
+        (no_cluster_flag, "a daemon that does not say it is alone"),
+    ] {
+        lab.fake.set_server(answer);
+        let before = lab.volume_requests();
+        let (built, _) = endpoint(&lab, &lab.front.socket, None);
+        assert!(
+            matches!(built, Err(IncusError::Refused(_))),
+            "{why}: {:?}",
+            built.as_ref().err()
+        );
+        assert_eq!(lab.volume_requests(), before);
+    }
+    lab.fake.set_server(server(PID, false, "incus"));
+    let volumes = endpoint(&lab, &lab.front.socket, None)
+        .0
+        .expect("a lone local incus");
     live(&volumes);
 }
