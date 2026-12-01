@@ -343,21 +343,18 @@ mod tests {
     /// A machine that records every action and changes nothing.
     #[derive(Default)]
     struct Record {
-        files: Mutex<Vec<(String, String)>>,
+        files: Vec<(&'static str, String)>,
         steps: Mutex<Vec<String>>,
         /// Units `systemctl is-active` reports inactive; every other unit is active.
         inactive: Vec<&'static str>,
     }
 
     impl Record {
-        fn with_file(path: &str, text: &str) -> Self {
-            let record = Self::default();
-            record
-                .files
-                .lock()
-                .expect("lock")
-                .push((path.to_string(), text.to_string()));
-            record
+        fn with_file(path: &'static str, text: &str) -> Self {
+            Self {
+                files: vec![(path, text.to_string())],
+                ..Self::default()
+            }
         }
 
         fn steps(&self) -> Vec<String> {
@@ -385,10 +382,8 @@ mod tests {
         }
         fn read(&self, path: &str) -> Option<String> {
             self.files
-                .lock()
-                .expect("lock")
                 .iter()
-                .find(|(name, _)| name == path)
+                .find(|(name, _)| *name == path)
                 .map(|(_, text)| text.clone())
         }
         fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
@@ -492,14 +487,9 @@ mod tests {
     #[test]
     fn the_workspace_refuses_a_machine_id_pid_1_did_not_install_before_it_changes_anything() {
         for installed in [None, Some(""), Some("ffffffffffffffffffffffffffffffff\n")] {
-            let machine = Record::default();
-            if let Some(text) = installed {
-                machine
-                    .files
-                    .lock()
-                    .expect("lock")
-                    .push(("/etc/machine-id".to_string(), text.to_string()));
-            }
+            let machine = installed.map_or_else(Record::default, |text| {
+                Record::with_file("/etc/machine-id", text)
+            });
             let refused = apply_identity(Role::Workspace, &identity("192.0.2.10/32"), &machine)
                 .expect_err("refused");
             assert!(refused.contains("machine-id"), "{refused}");
