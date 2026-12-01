@@ -1032,9 +1032,16 @@ fn a_linked_host_setup_card_is_never_declined_through_the_relay() {
         "/approve/decline",
         Some(json!({ "plan": id, "host": "beta" })),
     );
-    assert_eq!(status, 403, "{answer}");
-    assert_eq!(answer["refusal"], json!("PasskeyOnly"), "{answer}");
-    assert!(Pair::waiting(&pair.beta, &id), "the relay removed the card");
+    // One comparison, so a failing run shows the answer and whether the card still waits together.
+    assert_eq!(
+        (
+            status,
+            answer["refusal"].clone(),
+            Pair::waiting(&pair.beta, &id)
+        ),
+        (403, json!("PasskeyOnly"), true),
+        "{answer}"
+    );
 }
 
 /// A linked host's host setup card is listed on this page marked as one only the passkey decides, so the page offers no
