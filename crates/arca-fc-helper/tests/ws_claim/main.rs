@@ -5,4 +5,5 @@ mod lab;
 mod map;
 mod names;
 mod state;
+mod sweep;
 mod unmap;
