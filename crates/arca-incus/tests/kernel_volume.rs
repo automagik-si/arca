@@ -339,3 +339,14 @@ fn the_pool_lookup_ends_within_the_writers_budget_and_asks_nothing_of_the_volume
     );
     assert_eq!(volume_requests(&fake), 0, "{:?}", fake.requests());
 }
+
+#[test]
+fn a_removal_replayed_after_its_volume_is_gone_is_done_and_sends_nothing() {
+    let (_dir, fake) = start("replay");
+    let kept = volumes(&fake);
+    let made = kept.create(PROJECT, POOL, "ws-aa", GIB).expect("made");
+    kept.delete(&made, &removal()).expect("removed");
+    let before = writes(&fake);
+    kept.delete(&made, &removal()).expect("the replay is done");
+    assert_eq!(writes(&fake), before, "the replay sends no write");
+}
