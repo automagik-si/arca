@@ -537,8 +537,16 @@ impl Kernel {
             .propose_labelled(action, args, now_ms, gpu_product, uses, version)
     }
 
-    /// Declines one waiting action proposal, whatever its age. Returns whether one waited under `id`.
+    /// Declines one waiting action proposal, whatever its age. Returns whether one waited under `id`. A proposal only the
+    /// owner's page passkey decides is refused with [`ActionApprovalError::PasskeyOnly`]: it has no decline.
     pub fn decline_action(&mut self, id: &str) -> Result<bool, ActionApprovalError> {
+        match self.action_proposals.get(id) {
+            None => return Ok(false),
+            Some(proposal) if proposal.passkey_only() => {
+                return Err(ActionApprovalError::PasskeyOnly);
+            }
+            Some(_) => {}
+        }
         self.action_proposals
             .decline(id)
             .map(|proposal| proposal.is_some())
@@ -547,13 +555,21 @@ impl Kernel {
 
     /// Declines the waiting action proposal `id` made at `created_ms` because the owner's signed-in session said no;
     /// `by` (the session and its passkey) is journalled. Only a plan that session may approve
-    /// ([`ActionProposal::for_session`]) is declined here: one that erases keeps its card. Answers whether one was.
+    /// ([`ActionProposal::for_session`]) is declined here: one that erases keeps its card. Answers whether one was. One only
+    /// the owner's page passkey decides is refused with [`ActionApprovalError::PasskeyOnly`].
     pub fn decline_action_in_session(
         &mut self,
         id: &str,
         by: &str,
         created_ms: u64,
     ) -> Result<bool, ActionApprovalError> {
+        if self
+            .action_proposals
+            .get(id)
+            .is_some_and(|proposal| proposal.created_ms == created_ms && proposal.passkey_only())
+        {
+            return Err(ActionApprovalError::PasskeyOnly);
+        }
         if !self.action_proposals.waiting().iter().any(|proposal| {
             proposal.id == id && proposal.created_ms == created_ms && proposal.for_session()
         }) {
@@ -610,6 +626,17 @@ impl Kernel {
             .get(id)
             .cloned()
             .ok_or(ActionApprovalError::NoSuch)?;
+        // No terminal answer and no session approves a proposal only the owner's page passkey decides; a stale question
+        // still answers as no longer waiting.
+        if let Some((_, created_ms)) = terminal
+            && proposal.passkey_only()
+        {
+            return Err(if proposal.created_ms == created_ms {
+                ActionApprovalError::PasskeyOnly
+            } else {
+                ActionApprovalError::NoSuch
+            });
+        }
         if proposal.expired(now_ms) {
             return Err(ActionApprovalError::Expired);
         }

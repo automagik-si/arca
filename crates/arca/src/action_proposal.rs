@@ -271,7 +271,9 @@ impl ActionKind {
             Self::GithubLink => {
                 "Nothing is made until you create the App on GitHub. Once it is, disconnect it on Arca's GitHub page, and delete the App in the organisation's settings on GitHub."
             }
-            Self::HostSetup => "Approving changes nothing on the host, so there is nothing to undo.",
+            Self::HostSetup => {
+                "Approving changes nothing on the host, so there is nothing to undo."
+            }
         }
     }
 
@@ -298,6 +300,12 @@ impl ActionKind {
             return "If the service does not come back healthy, Arca puts the old setting back by itself. To go back after a good change, change the setting in the template and ask your assistant to update the service to the digest it already runs.";
         }
         self.undo_words()
+    }
+
+    /// Whether only the owner's passkey on Arca's own approval page decides it: no terminal, session, token or SSH key
+    /// approves or declines it.
+    pub fn passkey_only(self) -> bool {
+        matches!(self, Self::HostSetup)
     }
 
     /// Whether the action deletes or erases something that cannot be brought back. Such a plan keeps the owner's passkey
@@ -1942,10 +1950,16 @@ pub fn statement_target(id: &str, _action: &str, _card: Option<&str>) -> Option<
 }
 
 impl ActionProposal {
-    /// Whether the owner's signed-in session may approve it: an action that deletes or erases keeps the passkey card, so
-    /// it is neither asked there nor held open for it.
+    /// Whether the owner's signed-in session may approve it: an action that deletes or erases, or one only the page passkey
+    /// decides, keeps the passkey card, so it is neither asked there nor held open for it.
     pub fn for_session(&self) -> bool {
-        ActionKind::from_name(&self.action).is_some_and(|kind| !kind.erases(&self.args))
+        ActionKind::from_name(&self.action)
+            .is_some_and(|kind| !kind.erases(&self.args) && !kind.passkey_only())
+    }
+
+    /// Whether only the owner's passkey on Arca's own approval page decides it.
+    pub fn passkey_only(&self) -> bool {
+        ActionKind::from_name(&self.action).is_some_and(ActionKind::passkey_only)
     }
 
     /// Whether the owner's signed-in session still holds it open at `now`: one it may approve, less than

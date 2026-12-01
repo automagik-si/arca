@@ -7513,7 +7513,8 @@ fn owner_approval_pending_result() -> Value {
             "expiresAt": {"description": "Unix milliseconds, or an ISO time for a request.", "type": ["integer", "string"]},
             "askedHere": {"description": "Whether the owner's signed-in session is asked about it.", "type": "boolean"},
             "heldForSession": {"description": "Whether it stays open past its fifteen minutes because the owner's signed-in session is connected.", "type": "boolean"},
-            "why": {"description": "Why it is not asked here, when it is not.", "maxLength": 300, "type": "string"}
+            "why": {"description": "Why it is not asked here, when it is not.", "maxLength": 300, "type": "string"},
+            "passkeyOnly": {"description": "Set only on a card the owner's passkey on the approval page alone decides: no terminal, session or decline ends it.", "const": true, "type": "boolean"}
         },
         "required": ["id", "kind", "summary", "createdAt", "askedHere"],
         "type": "object"
@@ -7524,6 +7525,7 @@ fn owner_approval_pending_result() -> Value {
             "id": {"maxLength": 128, "type": "string"},
             "decision": {"description": "approved: approved and run; refused: approved but not run, with why; declined: the owner said no, and the plan is declined; left: not decided, still waiting on its card.", "enum": ["approved", "refused", "declined", "left"], "type": "string"},
             "result": {"description": "What the run answered."},
+            "code": {"description": "The refusal's code, when the node refused the answer: left with a code was refused, not simply left waiting.", "maxLength": 64, "type": "string"},
             "message": {"maxLength": 2000, "type": "string"}
         },
         "required": ["id", "decision"],

@@ -89,7 +89,8 @@ fn served(
 /// a node with its own approval page, and one host setup proposed for a change list and an operator token.
 struct Rig {
     scratch: Scratch,
-    fake: FakeIncus,
+    /// Kept for the life of the rig: the kernel talks to it.
+    _fake: FakeIncus,
     kernel: Arc<Mutex<Kernel>>,
     clock: Arc<AtomicU64>,
     handlers: HashMap<&'static str, Arc<dyn ToolHandler>>,
@@ -131,7 +132,7 @@ impl Rig {
         let proposal = proposal.expect("proposed");
         Rig {
             scratch,
-            fake,
+            _fake: fake,
             kernel,
             clock,
             handlers,
@@ -170,8 +171,15 @@ impl Rig {
     /// The owner's statement on `host`, issued now, for `target` and the arguments whose digest is `digest`.
     fn statement_for(&self, host: &str, target: &str, digest: &str, nonce: u64) -> String {
         let nonce = Digest::of(format!("{}{nonce}", self.id).as_bytes()).to_hex();
-        arca::handlers::action_statement(host, target, "host_setup", digest, self.now(), &nonce[..32])
-            .expect("a statement")
+        arca::handlers::action_statement(
+            host,
+            target,
+            "host_setup",
+            digest,
+            self.now(),
+            &nonce[..32],
+        )
+        .expect("a statement")
     }
 
     /// The owner's statement on `host` for the card listed now and the arguments whose digest is `digest`.

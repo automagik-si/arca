@@ -2649,7 +2649,13 @@ fn owner_approval_pending_marks_a_passkey_only_card_and_keeps_a_decisions_code()
     );
     let mut false_mark = row.clone();
     false_mark["passkeyOnly"] = json!(false);
-    assert!(conforms(&(v.result)(), &json!({ "plans": [false_mark], "session": "asks" })).is_err());
+    assert!(
+        conforms(
+            &(v.result)(),
+            &json!({ "plans": [false_mark], "session": "asks" })
+        )
+        .is_err()
+    );
 }
 
 #[test]

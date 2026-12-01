@@ -182,6 +182,12 @@ impl ArcaAction {
         Self::ALL.into_iter().find(|action| action.as_str() == text)
     }
 
+    /// An action only the owner's passkey on Arca's own approval page approves: an SSH hardware-key signature is refused for
+    /// it, even from a key the owner trusts for every other action.
+    pub fn passkey_only(self) -> bool {
+        matches!(self, Self::HostSetup)
+    }
+
     fn from_statement(text: &str) -> Option<ArcaAction> {
         Self::from_name(text)
     }
@@ -358,7 +364,10 @@ pub fn parse_statement(bytes: &[u8]) -> Result<OwnerApproval, ApprovalRefusal> {
         return Err(bad("host", "the droidd host's name"));
     }
     let action = ArcaAction::from_statement(field("action")).ok_or_else(|| {
-        let names: Vec<&str> = ArcaAction::ALL.iter().map(|action| action.as_str()).collect();
+        let names: Vec<&str> = ArcaAction::ALL
+            .iter()
+            .map(|action| action.as_str())
+            .collect();
         let (last, rest) = names.split_last().expect("at least one action");
         bad("action", &format!("{} or {last}", rest.join(", ")))
     })?;

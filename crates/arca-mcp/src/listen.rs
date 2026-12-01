@@ -556,7 +556,11 @@ fn outcome(plan: &str, decision: &Value) -> String {
                 .as_str()
                 .unwrap_or("the plan was not run")
         ),
-        _ => format!("Plan {plan} is still waiting on its card."),
+        _ => match decision["message"].as_str() {
+            // A no the node refused: the plan waits, and the owner is told why in the refusal's words.
+            Some(why) => format!("Plan {plan} is still waiting on its card: {why}."),
+            None => format!("Plan {plan} is still waiting on its card."),
+        },
     }
 }
 

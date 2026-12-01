@@ -10673,6 +10673,11 @@
               "items": {
                 "additionalProperties": false,
                 "properties": {
+                  "code": {
+                    "description": "The refusal's code, when the node refused the answer: left with a code was refused, not simply left waiting.",
+                    "maxLength": 64,
+                    "type": "string"
+                  },
                   "decision": {
                     "description": "approved: approved and run; refused: approved but not run, with why; declined: the owner said no, and the plan is declined; left: not decided, still waiting on its card.",
                     "enum": [
@@ -10768,6 +10773,11 @@
                       "request"
                     ],
                     "type": "string"
+                  },
+                  "passkeyOnly": {
+                    "const": true,
+                    "description": "Set only on a card the owner's passkey on the approval page alone decides: no terminal, session or decline ends it.",
+                    "type": "boolean"
                   },
                   "summary": {
                     "type": "string"

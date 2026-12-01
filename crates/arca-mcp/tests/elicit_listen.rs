@@ -17,8 +17,7 @@ use std::time::{Duration, Instant};
 use arca_api::{Scope, verbs};
 use arca_mcp::{
     Asking, CallError, Caller, Decline, IssuedTokens, PendingPlan, Server, TerminalApprover,
-    TokenStore,
-    ToolHandler, serve_unix,
+    TokenStore, ToolHandler, serve_unix,
 };
 use common::{
     Reply, Scratch, bearer, connect_unix, exchange, mint_into, post, rpc, wait_for_socket,
@@ -156,7 +155,13 @@ impl TerminalApprover for Node {
         if self.may_ask(caller) != Asking::Yes {
             return Decline::NotWaiting;
         }
-        if self.refused.lock().expect("lock").iter().any(|id| id == plan) {
+        if self
+            .refused
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|id| id == plan)
+        {
             return Decline::Refused {
                 code: "PasskeyOnly".to_string(),
                 message: "only the owner's passkey on the approval page decides it".to_string(),

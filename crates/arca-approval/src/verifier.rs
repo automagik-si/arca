@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use arca_kernel::canon::params_digest;
 use serde_json::Value;
 
-use crate::statement::{ArcaAction, iso_ms, parse_statement, split_approval, valid_target};
+use crate::statement::{
+    ArcaAction, PASSKEY_PROOF_OPEN, iso_ms, parse_statement, split_approval, valid_target,
+};
 use crate::{ARCA_NAMESPACE, ApprovalRefusal, ISSUE_SKEW_MS, TTL_MAX_MS};
 
 /// Checks a signature over a statement's bytes in a namespace, and names the signing key on a pass.
@@ -171,6 +173,13 @@ impl<V: SignatureVerifier, N: NonceStore> ApprovalVerifier<V, N> {
             ApprovalRefusal::Malformed("the call's arguments are not a JSON object".to_string())
         })?;
         let (statement, signature) = split_approval(approval)?;
+        // Asked before any key is: no SSH signature approves an action only the page passkey approves.
+        if action.passkey_only() && signature.first() != Some(&PASSKEY_PROOF_OPEN) {
+            return Err(ApprovalRefusal::Malformed(format!(
+                "{} is approved only with the owner's passkey on Arca's approval page",
+                action.as_str()
+            )));
+        }
         let parsed = parse_statement(&statement)?;
         let key = if peek {
             self.verifier.peek(ARCA_NAMESPACE, &statement, &signature)?

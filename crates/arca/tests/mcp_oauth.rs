@@ -2006,13 +2006,7 @@ fn the_owners_session_never_is_asked_approves_or_declines_a_host_setup() {
         .iter()
         .any(|proposal| proposal.id == setup && proposal.created_ms == made);
     assert_eq!(
-        (
-            asked,
-            streamed,
-            declined.as_str(),
-            approved.as_str(),
-            waits
-        ),
+        (asked, streamed, declined.as_str(), approved.as_str(), waits),
         (false, false, "PasskeyOnly", "PasskeyOnly", true)
     );
 }

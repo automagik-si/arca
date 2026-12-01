@@ -1658,6 +1658,10 @@ fn passkey_only_refused() -> CallError {
 /// The card's words beside an action's rows: what a create takes of the node (`uses`, when the node read it from the
 /// template) and how the owner undoes the action (`undo`).
 fn card_words(value: &mut Value, proposal: &ActionProposal) {
+    // Only on a card only the owner's page passkey decides: the page offers no decline for it.
+    if proposal.passkey_only() {
+        value["passkeyOnly"] = json!(true);
+    }
     if let Some(uses) = &proposal.uses {
         value["uses"] = json!(uses);
     }
@@ -2656,6 +2660,15 @@ impl TerminalApproval {
     }
 }
 
+/// Whether a listed or proposed action is decided only by the owner's passkey on the approval page: no terminal is asked
+/// about it and no terminal answer, for any caller, approves or declines it.
+fn page_passkey_only(action: &Value) -> bool {
+    action
+        .as_str()
+        .and_then(ActionKind::from_name)
+        .is_some_and(ActionKind::passkey_only)
+}
+
 /// Whether a listed or proposed action deletes or erases: such a plan keeps the owner's passkey card.
 fn erases(action: &Value, args: &Value) -> bool {
     action
@@ -2682,7 +2695,10 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
         result: &Value,
         caller: &Caller,
     ) -> Option<arca_mcp::PendingPlan> {
-        if verb != "action_propose" || result["kind"] != "action" {
+        if verb != "action_propose"
+            || result["kind"] != "action"
+            || page_passkey_only(&result["action"])
+        {
             return None;
         }
         // The owner's signed-in session is never asked about a plan that deletes or erases: it keeps its passkey card.
@@ -2705,7 +2721,11 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|plan| plan["askedHere"] == true && plan["kind"] == "action")
+            .filter(|plan| {
+                plan["askedHere"] == true
+                    && plan["kind"] == "action"
+                    && !page_passkey_only(&plan["action"])
+            })
             .filter_map(|plan| {
                 Some(arca_mcp::PendingPlan {
                     id: plan["id"]
@@ -2731,7 +2751,9 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
             .filter(|proposal| !proposal.expired(now) && proposal.id.starts_with("act-"))
             // The stream never carries a plan that deletes or erases, for any caller, the admin token included: such a
             // plan keeps its passkey card. The admin token's own calls still ask it, as they always did.
-            .filter(|proposal| !erases(&json!(proposal.action), &proposal.args))
+            .filter(|proposal| {
+                !erases(&json!(proposal.action), &proposal.args) && !proposal.passkey_only()
+            })
             .map(|proposal| arca_mcp::PendingPlan {
                 id: proposal.id.clone(),
                 message: terminal_question(
@@ -2757,6 +2779,7 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
                 && proposal.created_ms == created_at
                 && !proposal.expired(now)
                 && !erases(&json!(proposal.action), &proposal.args)
+                && !proposal.passkey_only()
         })
     }
 
@@ -2806,21 +2829,37 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
 
     fn decline(&self, plan: &str, created_at: u64, caller: &Caller) -> arca_mcp::Decline {
         use arca_mcp::Decline;
+        let refused = |error: CallError| match error.refusal() {
+            Some((code, message)) => Decline::Refused {
+                code: code.to_string(),
+                message: message.to_string(),
+            },
+            None => Decline::Refused {
+                code: "Internal".to_string(),
+                message: "Arca could not take the answer".to_string(),
+            },
+        };
+        // Asked first, so no caller's no is mistaken for one that left the plan waiting: a plan only the owner's page
+        // passkey decides refuses it, the admin token's included.
+        let session = caller.is_issued().then(|| self.session(caller));
+        let Ok(mut kernel) = self.kernel.lock() else {
+            return refused(internal());
+        };
+        if kernel.action_proposals().iter().any(|proposal| {
+            proposal.id == plan && proposal.created_ms == created_at && proposal.passkey_only()
+        }) {
+            return refused(passkey_only_refused());
+        }
         // Only the owner's signed-in session, whose passkey still counts, declines with a no; the admin token's no leaves
         // the plan waiting, as it always did.
-        if !caller.is_issued() {
-            return Decline::NotWaiting;
-        }
-        let crate::mcp_oauth::Session::Ready { key } = self.session(caller) else {
+        let Some(crate::mcp_oauth::Session::Ready { key }) = session else {
             return Decline::NotWaiting;
         };
         let by = format!("{} (passkey {key})", caller.token_id);
-        let Ok(mut kernel) = self.kernel.lock() else {
-            return Decline::NotWaiting;
-        };
         match kernel.decline_action_in_session(plan, &by, created_at) {
             Ok(true) => Decline::Declined,
-            _ => Decline::NotWaiting,
+            Ok(false) => Decline::NotWaiting,
+            Err(error) => refused(action_approval_failure(error)),
         }
     }
 }
@@ -2920,8 +2959,8 @@ impl ToolHandler for OwnerApprovalPending {
             .iter()
             .filter(|proposal| !proposal.expired(now))
         {
-            let passkey_only =
-                caller.is_issued() && erases(&json!(proposal.action), &proposal.args);
+            let page_only = proposal.passkey_only();
+            let keeps_card = caller.is_issued() && erases(&json!(proposal.action), &proposal.args);
             let mut row = json!({
                 "id": proposal.id,
                 "kind": "action",
@@ -2930,10 +2969,13 @@ impl ToolHandler for OwnerApprovalPending {
                 "details": proposal.details,
                 "createdAt": proposal.created_ms,
                 "expiresAt": proposal.expires_at,
-                "askedHere": asks && !passkey_only,
+                "askedHere": asks && !keeps_card && !page_only,
                 "heldForSession": held && proposal.held(now),
             });
-            if passkey_only {
+            if page_only {
+                row["passkeyOnly"] = json!(true);
+                row["why"] = json!(PASSKEY_ONLY_WHY);
+            } else if keeps_card {
                 row["why"] = json!(
                     "it deletes or erases: it waits for the owner's passkey on the approval page"
                 );

@@ -15,8 +15,7 @@ use std::time::Duration;
 use arca_api::{Scope, conforms, verb, verbs};
 use arca_mcp::{
     Asking, CallError, Caller, Decline, IssuedTokens, PendingPlan, Server, TerminalApprover,
-    TokenStore,
-    ToolHandler, serve_unix,
+    TokenStore, ToolHandler, serve_unix,
 };
 use common::{Reply, Scratch, bearer, connect_unix, post, post_bytes, rpc, wait_for_socket};
 use serde_json::{Value, json};
@@ -89,7 +88,11 @@ const PASSKEY_ONLY: &str = "only the owner's passkey on the approval page decide
 
 impl Approver {
     fn refuses(&self, plan: &str) -> bool {
-        self.refused.lock().expect("lock").iter().any(|id| id == plan)
+        self.refused
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|id| id == plan)
     }
 }
 

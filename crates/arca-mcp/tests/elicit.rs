@@ -758,7 +758,8 @@ const PASSKEY_ONLY: &str = "only the owner's passkey on the approval page decide
 impl Fixture {
     /// From now on the node refuses every no with `code` and `message`.
     fn refuse_no(&self, code: &str, message: &str) {
-        *self.approver.refusal.lock().expect("lock") = Some((code.to_string(), message.to_string()));
+        *self.approver.refusal.lock().expect("lock") =
+            Some((code.to_string(), message.to_string()));
     }
 }
 

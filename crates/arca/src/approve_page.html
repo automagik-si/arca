@@ -516,6 +516,8 @@ const REFUSALS = {
   WrongOrigin: "This page's address does not match Arca's settings.",
   WrongRp: "This page's address does not match Arca's settings.",
   WrongHost: "This approval was made for a different Arca.",
+  WrongTarget: "This approval was made for another card. Reload the page and approve the card that is waiting now.",
+  PasskeyOnly: "Only your passkey on this page decides this card: it has no decline. Approve it, or let it lapse at its own time.",
 };
 
 function b64(bytes) {
@@ -810,12 +812,19 @@ function actionCard(plan, current = () => plan) {
 
   const buttons = el("div", "actions");
   const approving = approveButton(plan.summary, (button) => approve(current(), button));
-  const declineButton = el("button", "btn btn-secondary", "Decline");
-  declineButton.type = "button";
-  declineButton.addEventListener("click", () => decline(current(), declineButton));
-  buttons.append(approving, declineButton);
+  buttons.append(approving);
+  // A card only the owner's passkey decides has no decline: Arca refuses one, so none is offered.
+  const only = plan.passkeyOnly === true
+    ? [el("p", "notice-text", "Only your passkey decides this card. It has no decline: approve it, or let it lapse at its own time.")]
+    : [];
+  if (!only.length) {
+    const declineButton = el("button", "btn btn-secondary", "Decline");
+    declineButton.type = "button";
+    declineButton.addEventListener("click", () => decline(current(), declineButton));
+    buttons.append(declineButton);
+  }
 
-  card.append(meta, heading, facts, more.box, buttons);
+  card.append(meta, heading, facts, more.box, ...only, buttons);
   drawNote(plan, card, false);
   return card;
 }

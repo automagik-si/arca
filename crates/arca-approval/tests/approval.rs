@@ -241,6 +241,17 @@ fn host_setup_call(manifest: &str, executor: &str) -> Value {
     json!({ "action": "host_setup", "args": { "manifest": manifest, "executor": executor } })
 }
 
+/// A proof in the page passkey's shape, as a host setup takes: with [`any_signature`] only the statement's fields decide.
+fn passkey_shaped(statement: &str) -> String {
+    let part = "AQ";
+    let proof = canonical_json(&json!({
+        "alg": "ES256", "authenticatorData": part, "clientDataJSON": part, "credentialId": part,
+        "kind": "webauthn", "signature": part, "v": 1
+    }))
+    .expect("the proof canonicalizes");
+    approval_signed(statement, proof.as_bytes())
+}
+
 /// Accepts every signature, so only the statement's own fields decide.
 fn any_signature() -> Recorder {
     Recorder {
@@ -256,15 +267,21 @@ fn a_host_setup_statement_binds_this_host_the_change_list_and_the_operator_token
         "host_setup is an action the owner approves"
     );
     let action = ArcaAction::from_name("host_setup").expect("host_setup");
-    let (card, manifest) = ("act-0123456789ab.0123456789abcdef0123456789abcdef", "a".repeat(64));
+    let (card, manifest) = (
+        "act-0123456789ab.0123456789abcdef0123456789abcdef",
+        "a".repeat(64),
+    );
     let signed = host_setup_call(&manifest, "operator-1");
     let text = text_of(&fields(json!({
         "action": "host_setup",
         "target": card,
         "paramsDigest": params_digest(&signed).expect("an object"),
     })));
-    assert_eq!(parse_statement(text.as_bytes()).map(|s| s.action), Ok(action));
-    let approval = approval(&text);
+    assert_eq!(
+        parse_statement(text.as_bytes()).map(|s| s.action),
+        Ok(action)
+    );
+    let approval = passkey_shaped(&text);
     let refusal = |host: &str, target: &str, call: &Value| {
         ApprovalVerifier::new(host.to_string(), any_signature(), MemNonces::default())
             .preview(action, target, call, &approval, NOW)

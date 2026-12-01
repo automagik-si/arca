@@ -462,16 +462,22 @@ async fn call_tool(
                         )));
                     }
                     let created_at = proposal["createdAt"].as_u64().unwrap_or(0);
-                    if decline(terminal, caller, &plan, created_at).await
-                        == crate::elicit::Decline::Declined
-                    {
-                        let approving = Approving {
-                            verb: *verb,
-                            proposal,
-                            only_looks: server.only_looks,
-                            log: Arc::clone(&server.log),
-                        };
-                        return Ok(Some(declined_reply(id, caller, approving)));
+                    match decline(terminal, caller, &plan, created_at).await {
+                        crate::elicit::Decline::Declined => {
+                            let approving = Approving {
+                                verb: *verb,
+                                proposal,
+                                only_looks: server.only_looks,
+                                log: Arc::clone(&server.log),
+                            };
+                            return Ok(Some(declined_reply(id, caller, approving)));
+                        }
+                        // A no the node refused is answered with that refusal: the call is not run again, and the
+                        // refusal is never mistaken for a plan left waiting.
+                        crate::elicit::Decline::Refused { code, message } => {
+                            return Ok(Some(refused_no_reply(id, &code, &message)));
+                        }
+                        crate::elicit::Decline::NotWaiting => {}
                     }
                 }
                 // A decline, a cancel or no answer leaves the plan waiting: the call answers as it would without asking.
@@ -977,7 +983,19 @@ async fn decline(
     let (owned_caller, owned_plan) = (caller.clone(), plan.to_string());
     tokio::task::spawn_blocking(move || approver.decline(&owned_plan, created_at, &owned_caller))
         .await
-        .unwrap_or(crate::elicit::Decline::NotWaiting)
+        .unwrap_or_else(|_| crate::elicit::Decline::Refused {
+            code: "Internal".to_string(),
+            message: "Arca could not take the answer".to_string(),
+        })
+}
+
+/// The reply of a call whose no the node refused: a tool failure when the node could not take it, else the refusal with its
+/// code, as any refused call is answered.
+fn refused_no_reply(id: Value, code: &str, message: &str) -> Value {
+    if code == "Internal" {
+        return result_reply(id, tool_failure("internal", "the tool failed"));
+    }
+    error_reply(id, REFUSED, message, Some(json!({ "refusal": code })))
 }
 
 /// The reply of a call whose plan the owner's signed-in session said no to, and the node declined: the proposal as the
@@ -1017,14 +1035,14 @@ pub(crate) async fn decide(
     match answer {
         crate::elicit::Answer::Yes => {}
         crate::elicit::Answer::No => {
-            let decision = if decline(terminal, caller, plan, created_at).await
-                == crate::elicit::Decline::Declined
-            {
-                "declined"
-            } else {
-                "left"
+            return match decline(terminal, caller, plan, created_at).await {
+                crate::elicit::Decline::Declined => json!({ "id": plan, "decision": "declined" }),
+                crate::elicit::Decline::NotWaiting => json!({ "id": plan, "decision": "left" }),
+                // Still left on its card, with the refusal's code and words so a caller tells it apart.
+                crate::elicit::Decline::Refused { code, message } => {
+                    json!({ "id": plan, "decision": "left", "code": code, "message": message })
+                }
             };
-            return json!({ "id": plan, "decision": decision });
         }
         crate::elicit::Answer::Left => return json!({ "id": plan, "decision": "left" }),
     }
@@ -1036,11 +1054,12 @@ pub(crate) async fn decide(
     .await;
     match run {
         Ok(Ok(output)) => json!({ "id": plan, "decision": "approved", "result": output }),
-        Ok(Err(refused)) => json!({
-            "id": plan,
-            "decision": "refused",
-            "message": refused.refusal().map_or("the plan was not run", |(_, message)| message),
-        }),
+        Ok(Err(refused)) => match refused.refusal() {
+            Some((code, message)) => json!({
+                "id": plan, "decision": "refused", "code": code, "message": message,
+            }),
+            None => json!({ "id": plan, "decision": "refused", "message": "the plan was not run" }),
+        },
         Err(_) => json!({ "id": plan, "decision": "refused", "message": "the plan was not run" }),
     }
 }
@@ -1120,13 +1139,16 @@ fn ask_on_stream(
             crate::elicit::Answer::Yes => {
                 approved_reply(terminal, &caller, id, &plan.id, approving).await
             }
-            crate::elicit::Answer::No
-                if decline(terminal, &caller, &plan.id, plan.created_at).await
-                    == crate::elicit::Decline::Declined =>
-            {
-                declined_reply(id, &caller, approving)
+            crate::elicit::Answer::No => {
+                match decline(terminal, &caller, &plan.id, plan.created_at).await {
+                    crate::elicit::Decline::Declined => declined_reply(id, &caller, approving),
+                    crate::elicit::Decline::Refused { code, message } => {
+                        refused_no_reply(id, &code, &message)
+                    }
+                    crate::elicit::Decline::NotWaiting => normal,
+                }
             }
-            _ => normal,
+            crate::elicit::Answer::Left => normal,
         };
         let _ = tx.send(reply).await;
     });
