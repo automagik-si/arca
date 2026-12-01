@@ -25,6 +25,7 @@ arca-kernel = { path = "crates/arca-kernel" }
 arca-link = { path = "crates/arca-link" }
 arca-mcp = { path = "crates/arca-mcp" }
 arca-metrics = { path = "crates/arca-metrics" }
+arca-microvm = { path = "crates/arca-microvm" }
 arca-netproject = { path = "crates/arca-netproject" }
 arca-postgres = { path = "crates/arca-postgres" }
 arca-providers = { path = "crates/arca-providers" }
@@ -35,6 +36,7 @@ arca-vm = { path = "crates/arca-vm" }
 arca-vmimport = { path = "crates/arca-vmimport" }
 arca-watch = { path = "crates/arca-watch" }
 arca-wit = { path = "crates/arca-wit" }
+arca-ws-keeper = { path = "crates/arca-ws-keeper" }
 axum = "=0.8.9"
 hyper-util = { version = "=0.1.21", default-features = false, features = ["server-auto", "service", "tokio", "http1"] }
 base64 = "=0.23.1"

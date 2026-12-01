@@ -104,6 +104,7 @@ dependencies = [
  "arca-link",
  "arca-mcp",
  "arca-metrics",
+ "arca-microvm",
  "arca-netproject",
  "arca-postgres",
  "arca-providers",
@@ -270,6 +271,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "arca-microvm"
+version = "0.54.0"
+dependencies = [
+ "arca-fc-agent",
+ "arca-incus",
+ "arca-netproject",
+ "arca-runners",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "arca-netproject"
 version = "0.54.0"
 dependencies = [
@@ -383,6 +397,20 @@ dependencies = [
  "wasmtime",
  "wit-component",
  "wit-parser",
+]
+
+[[package]]
+name = "arca-ws-keeper"
+version = "0.54.0"
+dependencies = [
+ "reqwest",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tokio",
+ "webpki-roots",
 ]
 
 [[package]]

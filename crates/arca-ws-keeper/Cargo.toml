@@ -1,0 +1,24 @@
+[package]
+name = "arca-ws-keeper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Automagik Arca's keeper inside a workspace microVM: installs and follows the signed Automagik release, composes the gate's settings, relays the front port and reports status and progress"
+
+[dependencies]
+# The release lane, the archives and Node are fetched over HTTPS by the keeper itself: ring through `rustls`, never
+# aws-lc, and webpki-roots, so the guest needs no system certificate store.
+reqwest.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+# The free-space check on the data volume, and fsynced writes of the keeper's own records.
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Every archive is checked against its signed sha256 identity.
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[lints]
+workspace = true
