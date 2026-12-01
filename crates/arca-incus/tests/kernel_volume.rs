@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arca_incus::{
     FakeIncus, FakeState, IncusError, IncusRead, KernelVolumes, ProjectFamily, UnixIncus,
@@ -306,4 +306,36 @@ fn a_project_that_does_not_keep_its_own_volumes_gets_no_request_on_them() {
     fake.answer_reads(&format!("/1.0/projects/{PROJECT}"), 1, project);
     assert!(second.delete(&made, &removal()).is_err());
     assert_eq!((volume_requests(&fake), writes(&fake)), before);
+}
+
+#[test]
+fn a_pool_that_is_not_ceph_rbd_neither_takes_nor_gives_a_kernel_volume() {
+    let (_dir, fake) = start("pool");
+    let kept = volumes(&fake);
+    let made = kept
+        .create(PROJECT, POOL, "ws-aa", GIB)
+        .expect("made on Ceph");
+    for driver in ["zfs", "dir", "lvm"] {
+        fake.set_pool_driver(POOL, driver);
+        let before = (volume_requests(&fake), writes(&fake));
+        refused(kept.create(PROJECT, POOL, "ws-bb", GIB));
+        refused(kept.read(PROJECT, POOL, "ws-aa"));
+        refused(kept.delete(&made, &removal()));
+        assert_eq!((volume_requests(&fake), writes(&fake)), before, "{driver}");
+    }
+}
+
+#[test]
+fn the_pool_lookup_ends_within_the_writers_budget_and_asks_nothing_of_the_volume() {
+    let (_dir, fake) = start("budget");
+    let kept = KernelVolumes::new(writer(&fake).with_total_budget(Duration::from_secs(1)));
+    fake.unanswered_reads(&format!("/1.0/storage-pools/{POOL}"), 1);
+    let started = Instant::now();
+    assert!(kept.read(PROJECT, POOL, "ws-aa").is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(volume_requests(&fake), 0, "{:?}", fake.requests());
 }
