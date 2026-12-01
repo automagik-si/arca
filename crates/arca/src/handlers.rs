@@ -1638,13 +1638,17 @@ pub(crate) fn list_plans(
 }
 
 /// The card's words beside an action's rows: what a create takes of the node (`uses`, when the node read it from the
-/// template) and how the owner undoes the action (`undo`).
+/// template), how the owner undoes the action (`undo`), and `passkeyOnly` when only the owner's page passkey decides it:
+/// such a card has no decline, so no page offers one.
 fn card_words(value: &mut Value, proposal: &ActionProposal) {
     if let Some(uses) = &proposal.uses {
         value["uses"] = json!(uses);
     }
     if let Some(action) = ActionKind::from_name(&proposal.action) {
         value["undo"] = json!(action.undo_words_for(&proposal.args));
+        if action.passkey_only() {
+            value["passkeyOnly"] = json!(true);
+        }
     }
 }
 
