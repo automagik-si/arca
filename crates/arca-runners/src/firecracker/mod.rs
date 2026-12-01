@@ -125,9 +125,63 @@ struct Shared {
     made: Condvar,
     jobs: Mutex<BTreeMap<String, Job>>,
     slots: Mutex<BTreeSet<u32>>,
-    /// The snapshot jails the maker has under way: the pool's sweep must not take them for leftovers.
-    making: Mutex<BTreeSet<String>>,
+    /// The names whose jail and bookkeeping one party is changing: the snapshot maker for a whole try, or a destroy.
+    /// Neither waits for the other: a name claimed already is left alone, and its caller tries again later.
+    claimed: Mutex<Claims>,
     stopping: AtomicBool,
+    /// For a test: the next log line goes to the sender, then waits for the receiver's word or its sender's drop
+    /// before it is written, as a write that stalls.
+    #[cfg(test)]
+    log_pause: Mutex<Option<(mpsc::Sender<String>, mpsc::Receiver<()>)>>,
+}
+
+#[derive(Default)]
+struct Claims {
+    /// The names claimed now.
+    now: BTreeSet<String>,
+    /// How many jails each snapshot name was booted as: a listing during which a name's count moved may show an older
+    /// jail of that name. One entry per snapshot name.
+    boots: BTreeMap<String, u64>,
+}
+
+/// A name in [`Shared::claimed`], given back when dropped: an unwind too.
+struct Claim<'a> {
+    claimed: &'a Mutex<Claims>,
+    name: &'a str,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        locked(self.claimed).now.remove(self.name);
+    }
+}
+
+/// The slot of a snapshot try, with the try's claim on its name. Dropped, an unwind too, the slot is held for the
+/// name: only [`Taken::free`], after a confirmed end, frees it. Either way the claim is given back once the slot is
+/// freed or held, and before anything is logged: a log write that stalls never hides the jail from the sweep.
+struct Taken<'a> {
+    shared: &'a Shared,
+    name: &'a str,
+    slot: u32,
+    claim: Option<Claim<'a>>,
+}
+
+impl Taken<'_> {
+    fn free(mut self) {
+        self.shared.release_slot(self.slot);
+        drop(self.claim.take());
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        let recorded = self.shared.record_hold(self.name, self.slot);
+        drop(self.claim.take());
+        if !recorded {
+            self.shared.say_held_already(self.name, self.slot);
+        }
+    }
 }
 
 /// The Firecracker launcher of one pool.
@@ -210,8 +264,10 @@ impl FirecrackerLauncher {
                 made: Condvar::new(),
                 jobs: Mutex::new(BTreeMap::new()),
                 slots: Mutex::new(BTreeSet::new()),
-                making: Mutex::new(BTreeSet::new()),
+                claimed: Mutex::new(Claims::default()),
                 stopping: AtomicBool::new(false),
+                #[cfg(test)]
+                log_pause: Mutex::new(None),
             }),
             _stop: None,
         };
@@ -281,8 +337,34 @@ impl FirecrackerLauncher {
 }
 
 impl Shared {
+    /// One log line. A failed write is dropped: a panic here would unwind through a caller's bookkeeping.
     fn say(&self, text: &str) {
-        eprintln!("arca: runners: pool {}: {text}", self.pool);
+        use std::io::Write as _;
+        #[cfg(test)]
+        self.log_paused(text);
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "arca: runners: pool {}: {text}",
+            self.pool
+        );
+    }
+
+    /// For a test: how many names the launcher keeps a record of for its claims; none while another holds them.
+    #[cfg(test)]
+    fn claim_records(&self) -> Option<usize> {
+        self.claimed
+            .try_lock()
+            .ok()
+            .map(|claims| claims.now.len() + claims.boots.len())
+    }
+
+    #[cfg(test)]
+    fn log_paused(&self, text: &str) {
+        let pause = locked(&self.log_pause).take();
+        if let Some((reached, go)) = pause {
+            let _ = reached.send(text.to_string());
+            let _ = go.recv();
+        }
     }
 
     /// One log line when the host would drop what the pool's taps forward: the nftables rules accept it, another
@@ -384,6 +466,17 @@ impl Shared {
         }
     }
 
+    /// `name`, claimed until the answer is dropped; none when another party has it.
+    fn claim<'a>(&'a self, name: &'a str) -> Option<Claim<'a>> {
+        if !locked(&self.claimed).now.insert(name.to_string()) {
+            return None;
+        }
+        Some(Claim {
+            claimed: &self.claimed,
+            name,
+        })
+    }
+
     fn take_slot(&self) -> Result<u32, LaunchError> {
         let mut slots = locked(&self.slots);
         let slot = (0..self.subnet.slots())
@@ -407,9 +500,21 @@ impl Shared {
     }
 
     /// A placeholder for a jail that could not be ended: its slot stays taken until a destroy of its name ends it
-    /// (the pool's own, or its sweep's).
+    /// (the pool's own, or its sweep's). A name held already keeps its older entry, and `slot` stays taken too: a slot
+    /// lost until a restart is better than one used twice.
     fn hold(&self, name: &str, slot: u32) {
-        locked(&self.jobs).insert(
+        if !self.record_hold(name, slot) {
+            self.say_held_already(name, slot);
+        }
+    }
+
+    /// [`Self::hold`]'s bookkeeping, with nothing logged: false when `name` is held already.
+    fn record_hold(&self, name: &str, slot: u32) -> bool {
+        let mut jobs = locked(&self.jobs);
+        if jobs.contains_key(name) {
+            return false;
+        }
+        jobs.insert(
             name.to_string(),
             Job {
                 slot,
@@ -418,6 +523,13 @@ impl Shared {
                 made: false,
             },
         );
+        true
+    }
+
+    fn say_held_already(&self, name: &str, slot: u32) {
+        self.say(&format!(
+            "{name} is held already: slot {slot} stays taken until a restart"
+        ));
     }
 
     fn end(&self, name: &str) -> Result<(), LaunchError> {
@@ -432,9 +544,33 @@ impl Shared {
     /// Boots a microVM of the class's size, waits for the agent to say Docker is up, pauses it and keeps its full
     /// snapshot with its root file. The microVM is never resumed after the snapshot.
     fn make_snapshot(&self, cpu: u32, mib: u64, key: &str) -> Result<(), LaunchError> {
-        let slot = self.take_slot()?;
         let name = format!("{}-s-{}", self.pool, &key[..8]);
-        locked(&self.making).insert(name.clone());
+        // Claimed for the whole try, its slot's bookkeeping included, and given back before anything is logged.
+        let Some(claim) = self.claim(&name) else {
+            return Err(LaunchError(format!(
+                "the snapshot jail {name} is being ended"
+            )));
+        };
+        // A jail an earlier try could not end goes first: no new jail is booted under its name while it may be there.
+        if locked(&self.jobs).contains_key(&name) {
+            self.end(&name).map_err(|error| {
+                LaunchError(format!(
+                    "the snapshot jail {name} an earlier try left could not be ended: {error}"
+                ))
+            })?;
+            if let Some(held) = locked(&self.jobs).remove(&name) {
+                self.release_slot(held.slot);
+            }
+        }
+        let slot = self.take_slot()?;
+        let taken = Taken {
+            shared: self,
+            name: &name,
+            slot,
+            claim: Some(claim),
+        };
+        // A new jail may be booted under the name: a listing under way leaves the name out.
+        *locked(&self.claimed).boots.entry(name.clone()).or_default() += 1;
         let made = (|| {
             let root = root_of(&self.helper.run(&Command::JailBoot {
                 pool: self.pool.clone(),
@@ -456,15 +592,14 @@ impl Shared {
                 })
                 .map(|_| ())
         })();
-        let ended = self.end(&name);
-        locked(&self.making).remove(&name);
-        match &ended {
-            Ok(()) => self.release_slot(slot),
+        match self.end(&name) {
+            Ok(()) => taken.free(),
             Err(error) => {
+                // Held, and the claim given back, before anything is logged.
+                drop(taken);
                 self.say(&format!(
                     "the snapshot jail {name} could not be ended: {error}"
                 ));
-                self.hold(&name, slot);
             }
         }
         // A kept snapshot is in the store whether or not its boot jail ended.
@@ -768,7 +903,12 @@ impl Launcher for FirecrackerLauncher {
         }
     }
 
+    /// A name another party has claimed (the snapshot maker's try, another destroy) is left alone: the pool's sweep
+    /// lists it again later.
     fn destroy(&self, name: &str) -> Result<(), LaunchError> {
+        let Some(_claim) = self.shared.claim(name) else {
+            return Ok(());
+        };
         self.shared.end(name)?;
         if let Some(job) = locked(&self.shared.jobs).remove(name) {
             self.shared.release_slot(job.slot);
@@ -776,13 +916,216 @@ impl Launcher for FirecrackerLauncher {
         Ok(())
     }
 
-    /// The pool's jails, less the class boots the snapshot maker has under way: the pool's sweep ends what this
-    /// names, and a class boot is the launcher's own, not a leftover.
+    /// The pool's jails, less the names claimed once the list is back and the names a snapshot jail was booted as
+    /// while it ran: the pool's sweep ends what this names, and a class boot is the launcher's own, not a leftover. A
+    /// name left out is listed by a later sweep if its jail is still there; a claim that boots nothing hides nothing.
     fn existing(&self) -> Result<Vec<String>, LaunchError> {
-        // Held across the list: a class boot starts, or ends, either before it or after this answer.
-        let making = locked(&self.shared.making);
+        // No lock is held across the helper's list: a list that never returns stalls this sweep only, never a destroy
+        // or a snapshot try.
+        let boots = locked(&self.shared.claimed).boots.clone();
         let mut names = self.shared.list()?;
-        names.retain(|name| !making.contains(name));
+        let claims = locked(&self.shared.claimed);
+        names
+            .retain(|name| !claims.now.contains(name) && claims.boots.get(name) == boots.get(name));
         Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fake::FakeHelper;
+
+    /// The fake helper a test's launcher is given: it hangs up its sender once the launcher and its snapshot maker
+    /// are done with it.
+    struct Watched {
+        helper: FakeHelper,
+        _alive: mpsc::Sender<()>,
+    }
+
+    impl Helper for Watched {
+        fn run(&self, command: &Command) -> Result<String, LaunchError> {
+            self.helper.run(command)
+        }
+    }
+
+    /// A test's fake helper and its launchers. Dropped, an unwind too, it waits until every launcher it made is
+    /// dropped and that launcher's snapshot maker has finished, then ends every jail left: no fake microVM outlives
+    /// its test. Made first, it drops after the test's launchers, gates and threads.
+    struct Bench {
+        helper: FakeHelper,
+        alive: Option<mpsc::Sender<()>>,
+        gone: mpsc::Receiver<()>,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            static SCRATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            // A short folder: a jail's sockets live in it.
+            let base = std::env::temp_dir();
+            let base = if base.as_os_str().len() <= 24 {
+                base
+            } else {
+                PathBuf::from("/tmp")
+            };
+            let dir = base.join(format!(
+                "afcu-{}-{}-{}",
+                std::process::id(),
+                crate::time::now_ms(),
+                SCRATCH.fetch_add(1, Ordering::SeqCst)
+            ));
+            let (alive, gone) = mpsc::channel();
+            Self {
+                helper: FakeHelper::new(&dir),
+                alive: Some(alive),
+                gone,
+            }
+        }
+
+        /// A launcher of `classes`: its snapshot maker makes the missing ones in the background.
+        fn launcher(&self, classes: &[(u32, u64)]) -> FirecrackerLauncher {
+            let config = FirecrackerConfig {
+                kernel: "vmlinux-6.18.65".to_string(),
+                rootfs: "rootfs-ubuntu24.ext4".to_string(),
+                subnet: "10.217.0.0/24".to_string(),
+                dns: vec!["192.0.2.53".to_string()],
+                helper: vec!["arca-fc-helper".to_string()],
+            };
+            let waits = Waits {
+                boot: Duration::from_secs(10),
+                retry_first: Duration::from_millis(50),
+                retry_max: Duration::from_millis(200),
+            };
+            let alive = self.alive.clone().expect("the bench");
+            let helper = Box::new(Watched {
+                helper: self.helper.clone(),
+                _alive: alive,
+            });
+            FirecrackerLauncher::with_waits(helper, "acme", 0, &config, classes, waits)
+                .expect("launcher")
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            drop(self.alive.take());
+            let finished = self.gone.recv_timeout(Duration::from_secs(60))
+                == Err(mpsc::RecvTimeoutError::Disconnected);
+            self.helper.disarm();
+            for name in self.helper.jails() {
+                let _ = self.helper.run(&Command::End {
+                    pool: "acme".to_string(),
+                    name,
+                });
+            }
+            if !std::thread::panicking() {
+                assert!(finished, "every snapshot maker finished");
+            }
+        }
+    }
+
+    fn spec(name: &str, mib: u64) -> MachineSpec {
+        MachineSpec {
+            name: name.to_string(),
+            cpu: 2,
+            memory_mib: mib,
+            disk_gib: None,
+        }
+    }
+
+    /// The command a gate of the fake helper holds the reply of.
+    fn reached(gate: &mpsc::Receiver<Command>) -> Command {
+        gate.recv_timeout(Duration::from_secs(10))
+            .expect("the gated command")
+    }
+
+    #[test]
+    fn a_log_line_that_stalls_after_a_failed_end_hides_no_snapshot_jail() {
+        let bench = Bench::new();
+        let helper = &bench.helper;
+        // The class's try boots and keeps its snapshot; its end fails, and its reply is paused.
+        helper.fail_ends(1);
+        let (end, go_end) = helper.gate("end");
+        let launcher = bench.launcher(&[(2, 8192)]);
+        let Command::End { name, .. } = reached(&end) else {
+            panic!("the try's end")
+        };
+        // The maker's next log line stalls: the one saying the jail could not be ended.
+        let (reached_log, logged) = mpsc::channel();
+        let (go_log, on_go_log) = mpsc::channel();
+        *locked(&launcher.shared.log_pause) = Some((reached_log, on_go_log));
+        drop(go_end);
+        let line = logged
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the maker's log line");
+        assert!(line.contains("could not be ended"), "{line}");
+        assert!(
+            launcher.existing().expect("existing").contains(&name),
+            "the sweep sees {name} while the log line is stalled"
+        );
+        assert!(
+            launcher.agent_socket(&name).is_some(),
+            "a placeholder holds its slot"
+        );
+        launcher.destroy(&name).expect("the sweep's destroy");
+        assert!(
+            !helper.jails().contains(&name),
+            "the sweep's destroy ends {name} while the log line is stalled"
+        );
+        assert!(launcher.agent_socket(&name).is_none(), "no placeholder");
+        drop(go_log);
+        assert!(launcher.wait_classes(Duration::from_secs(10)));
+        launcher
+            .create(&spec("acme-0-000000f0", 8192))
+            .expect("create");
+        assert_eq!(
+            locked(&launcher.shared.jobs)["acme-0-000000f0"].slot,
+            0,
+            "its slot is free again"
+        );
+        launcher.destroy("acme-0-000000f0").expect("destroy");
+        assert_eq!(helper.jails(), Vec::<String>::new(), "no jail is left");
+    }
+
+    #[test]
+    fn a_stuck_list_keeps_nothing_per_job_and_hides_no_live_jail() {
+        let bench = Bench::new();
+        let helper = &bench.helper;
+        let launcher = bench.launcher(&[(2, 4096)]);
+        assert!(launcher.wait_classes(Duration::from_secs(10)));
+        let live = "acme-0-0000a11e";
+        launcher.create(&spec(live, 4096)).expect("create");
+        let kept = launcher.shared.claim_records().expect("the claim records");
+        std::thread::scope(|scope| {
+            // The pool's sweep asks for the list, and the answer is paused.
+            let (list, go_list) = helper.gate("list");
+            let launcher = &launcher;
+            let sweep = scope.spawn(move || launcher.existing());
+            reached(&list);
+            // A destroy of the live job fails, then 32 jobs come and go.
+            helper.fail_ends(1);
+            assert!(launcher.destroy(live).is_err(), "the end failed");
+            for job in 0..32 {
+                let name = format!("acme-0-{job:08x}");
+                launcher.create(&spec(&name, 4096)).expect("create");
+                launcher.destroy(&name).expect("destroy");
+            }
+            assert_eq!(
+                launcher.shared.claim_records(),
+                Some(kept),
+                "nothing is kept per job, and the stuck list holds no record"
+            );
+            assert_eq!(locked(&launcher.shared.jobs).len(), 1, "one job");
+            assert_eq!(locked(&launcher.shared.slots).len(), 1, "one slot");
+            drop(go_list);
+            sweep.join().expect("the sweep").expect("existing");
+        });
+        assert_eq!(
+            launcher.existing().expect("existing"),
+            [live],
+            "a fresh listing names every live jail"
+        );
+        launcher.destroy(live).expect("destroy");
+        assert_eq!(helper.jails(), Vec::<String>::new(), "no jail is left");
     }
 }

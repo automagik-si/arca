@@ -1012,8 +1012,11 @@ fn open_root(root: &Path) -> Result<(), String> {
     rustix::fs::fchmod(&folder, Mode::from_raw_mode(JAIL_MODE)).map_err(failed)
 }
 
-/// Runs the jailer until it has started Firecracker: its status says whether the jail started, and a failure quotes
-/// the first [`JAILER_ERRORS_MAX`] bytes of what it wrote to its standard error (the rest is read and dropped).
+/// Runs the jailer until the process the helper started exits, which with `--daemonize` is after the jailer's first
+/// fork: its status covers the jail's setup up to that fork, and a failure quotes the first [`JAILER_ERRORS_MAX`]
+/// bytes of what it wrote to its standard error (the rest is read and dropped). What fails after that fork is not in
+/// the status: the launcher finding no API socket is one possible symptom, and the helper may instead find the
+/// jail's cgroup empty and roll the jail back.
 pub fn run_jailer(mut command: std::process::Command) -> Result<(), String> {
     use std::io::Read as _;
     let mut jailer = command

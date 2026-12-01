@@ -5,17 +5,17 @@
 //! state leaking between jobs; the root helper refuses anything outside its command set; the config is checked.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use arca_runners::access::RegistrationAccess;
 use arca_runners::config::{FirecrackerConfig, LauncherKind, PoolConfig};
 use arca_runners::fake::{FakeGitHub, JobSpec};
 use arca_runners::firecracker::fake::FakeHelper;
-use arca_runners::firecracker::helper::{Command, Subnet, tap_name};
+use arca_runners::firecracker::helper::{Command, Helper, ROOT_DISK, Subnet, tap_name};
 use arca_runners::firecracker::{FirecrackerLauncher, MACHINE_ENDED, Waits};
-use arca_runners::launcher::{Launcher, MachineSpec, RunnerStart};
+use arca_runners::launcher::{LaunchError, Launcher, MachineSpec, RunnerStart};
 use arca_runners::record::Recorder;
 use arca_runners::scaleset::{Http, ScaleSetClient};
 use arca_runners::{Pool, Secret, SignInBoard, Timing};
@@ -965,4 +965,527 @@ fn a_machine_that_was_never_made_is_not_dialled() {
     assert!(refused.0.contains("never made"), "{refused}");
     assert!(launcher.ready("acme-0-0000bad6").is_err());
     launcher.destroy("acme-0-0000bad6").expect("destroy");
+}
+
+/// The fake helper a test's launcher is given: it hangs up its sender once the launcher and its snapshot maker are
+/// done with it.
+struct Watched {
+    helper: FakeHelper,
+    _alive: mpsc::Sender<()>,
+}
+
+impl Helper for Watched {
+    fn run(&self, command: &Command) -> Result<String, LaunchError> {
+        self.helper.run(command)
+    }
+}
+
+/// A test's fake helper and its launchers. Dropped, an unwind too, it waits until every launcher it made is dropped
+/// and that launcher's snapshot maker has finished, then ends every jail left: whatever assertion fails, no fake
+/// microVM outlives its test. Made first, it drops after the test's launchers, gates and threads.
+struct Bench {
+    dir: std::path::PathBuf,
+    helper: FakeHelper,
+    alive: Option<mpsc::Sender<()>>,
+    gone: mpsc::Receiver<()>,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let dir = scratch();
+        let (alive, gone) = mpsc::channel();
+        Self {
+            helper: FakeHelper::new(&dir),
+            dir,
+            alive: Some(alive),
+            gone,
+        }
+    }
+
+    /// A launcher of `classes`: its snapshot maker makes the missing ones in the background.
+    fn launcher(&self, classes: &[(u32, u64)]) -> FirecrackerLauncher {
+        let alive = self.alive.clone().expect("the bench");
+        FirecrackerLauncher::with_waits(
+            Box::new(Watched {
+                helper: self.helper.clone(),
+                _alive: alive,
+            }),
+            POOL,
+            0,
+            &config(),
+            classes,
+            waits(),
+        )
+        .expect("launcher")
+    }
+
+    /// A launcher whose class (2, 4096) is made, as [`launcher`] makes it.
+    fn made(&self) -> FirecrackerLauncher {
+        let launcher = self.launcher(&[(2, 4096)]);
+        assert!(
+            launcher.wait_classes(Duration::from_secs(10)),
+            "the class's snapshot"
+        );
+        launcher
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        drop(self.alive.take());
+        let finished = self.gone.recv_timeout(Duration::from_secs(60))
+            == Err(mpsc::RecvTimeoutError::Disconnected);
+        self.helper.disarm();
+        for name in self.helper.jails() {
+            let _ = self.helper.run(&Command::End {
+                pool: POOL.to_string(),
+                name,
+            });
+        }
+        if !std::thread::panicking() {
+            assert!(finished, "every snapshot maker finished");
+        }
+    }
+}
+
+/// Creates the job `name` and answers its slot, which no other jail that exists owns.
+fn create_apart(helper: &FakeHelper, launcher: &FirecrackerLauncher, name: &str) -> u32 {
+    launcher.create(&spec(name)).expect("create");
+    let owned = helper.jail_slots();
+    let slot = owned[name];
+    for (other, &taken) in &owned {
+        assert!(
+            other == name || taken != slot,
+            "{name} was given slot {slot}, which {other} owns: {owned:?}"
+        );
+    }
+    slot
+}
+
+/// Destroys the jobs `names`, and no jail is left.
+fn end_all(helper: &FakeHelper, launcher: &FirecrackerLauncher, names: &[&str]) {
+    for name in names {
+        launcher.destroy(name).expect("destroy");
+    }
+    assert_eq!(helper.jails(), Vec::<String>::new(), "no jail is left");
+}
+
+/// Makes class (2, 4096) through the failures armed on the bench's helper, then two jobs, and ends them: the class's
+/// snapshot jail, whether a placeholder of it was left, and the jobs' slots.
+fn two_jobs_after(bench: &Bench) -> (String, bool, Vec<u32>) {
+    let helper = &bench.helper;
+    let launcher = bench.made();
+    let jail = helper
+        .commands()
+        .into_iter()
+        .find_map(|command| match command {
+            Command::JailBoot { name, .. } => Some(name),
+            _ => None,
+        })
+        .expect("a class boot");
+    let held = launcher.agent_socket(&jail).is_some();
+    let jobs = ["acme-0-000000f0", "acme-0-000000f1"];
+    let slots = jobs
+        .iter()
+        .map(|name| create_apart(helper, &launcher, name))
+        .collect();
+    end_all(helper, &launcher, &jobs);
+    (jail, held, slots)
+}
+
+#[test]
+fn a_held_snapshot_jail_ended_by_a_later_try_frees_its_slot() {
+    let bench = Bench::new();
+    // The first try fails and so does its end: its slot is held. A later try ends the jail of that name.
+    bench.helper.fail_boots(1);
+    bench.helper.fail_ends(1);
+    let (jail, held, slots) = two_jobs_after(&bench);
+    assert!(!held, "no placeholder of {jail} is left");
+    assert_eq!(slots, [0, 1], "every slot is free again");
+}
+
+#[test]
+fn failed_tries_of_a_held_snapshot_jail_boot_nothing_new_while_it_is_held() {
+    let bench = Bench::new();
+    // Two boots fail and so do two ends.
+    bench.helper.fail_boots(2);
+    bench.helper.fail_ends(2);
+    let (jail, held, slots) = two_jobs_after(&bench);
+    let boots: Vec<u32> = bench
+        .helper
+        .commands()
+        .into_iter()
+        .filter_map(|command| match command {
+            Command::JailBoot { slot, .. } => Some(slot),
+            _ => None,
+        })
+        .collect();
+    // Keeping the older entry and freeing the newer slot boots [0, 1, 1]; overwriting it, [0, 1, 2]; overwriting it
+    // and freeing the older, [0, 1, 0].
+    assert_eq!(
+        boots,
+        [0, 0, 0],
+        "no try boots on a new slot while the first one's is held"
+    );
+    assert!(!held, "no placeholder of {jail} is left");
+    assert_eq!(slots, [0, 1], "every slot is free again");
+}
+
+/// The command a gate of the fake helper holds the reply of.
+fn reached(gate: &mpsc::Receiver<Command>) -> Command {
+    gate.recv_timeout(Duration::from_secs(10))
+        .expect("the gated command")
+}
+
+#[test]
+fn no_job_is_given_the_slot_of_a_listed_snapshot_jail() {
+    let bench = Bench::new();
+    let helper = &bench.helper;
+    drop(bench.made());
+    // The first try of class (2, 8192) makes no jail and its end fails, and so does the next end. The try that boots
+    // a jail is paused once its snapshot is kept.
+    helper.fail_boots(1);
+    helper.fail_ends(2);
+    let (kept, go) = helper.gate("keep");
+    let launcher = bench.launcher(&[(2, 4096), (2, 8192)]);
+    let Command::Keep { name, .. } = reached(&kept) else {
+        panic!("a keep")
+    };
+    create_apart(helper, &launcher, "acme-0-000000f0");
+    // Its end fails: the snapshot is made, the jail stays.
+    helper.fail_ends(1);
+    drop(go);
+    assert!(launcher.wait_classes(Duration::from_secs(10)));
+    assert!(helper.jails().contains(&name), "{name} is still listed");
+    create_apart(helper, &launcher, "acme-0-000000f1");
+    launcher
+        .destroy(&name)
+        .expect("the sweep's destroy ends it");
+    end_all(helper, &launcher, &["acme-0-000000f0", "acme-0-000000f1"]);
+}
+
+/// Class (2, 4096) made, a launcher of it and of classes a (2, 8192) and b (4, 8192). Class a's first try boots its
+/// jail, cannot keep its snapshot and cannot end it: a placeholder holds it. Class b's first try fails at its jail,
+/// and the maker is paused in it until the returned sender sends or is dropped. Answers the launcher, a's name, b's
+/// name and that sender.
+fn a_held_b_paused(bench: &Bench) -> (FirecrackerLauncher, String, String, mpsc::Sender<()>) {
+    let helper = &bench.helper;
+    drop(bench.made());
+    let (boot, go) = helper.gate("jail-boot");
+    let launcher = bench.launcher(&[(2, 4096), (2, 8192), (4, 8192)]);
+    let Command::JailBoot { name: a, .. } = reached(&boot) else {
+        panic!("class a's boot")
+    };
+    std::fs::remove_file(
+        bench
+            .dir
+            .join("jails")
+            .join(&a)
+            .join("root")
+            .join(ROOT_DISK),
+    )
+    .expect("the jail's disk");
+    helper.fail_ends(1);
+    helper.fail_boots(1);
+    let (boot, go_b) = helper.gate("jail-boot");
+    drop(go);
+    let Command::JailBoot { name: b, .. } = reached(&boot) else {
+        panic!("class b's boot")
+    };
+    assert_ne!(a, b, "two classes");
+    assert!(
+        launcher.agent_socket(&a).is_some(),
+        "a placeholder holds class a's jail"
+    );
+    (launcher, a, b, go_b)
+}
+
+#[test]
+fn a_sweep_ending_an_older_snapshot_jail_never_reaches_the_next_try() {
+    let bench = Bench::new();
+    let helper = &bench.helper;
+    let (launcher, a, b, go_first) = a_held_b_paused(&bench);
+    std::thread::scope(|scope| {
+        // The pool's sweep lists class a's jail and ends it; its destroy is paused before its bookkeeping.
+        assert!(launcher.existing().expect("existing").contains(&a));
+        let (end, go_end) = helper.gate("end");
+        let launcher = &launcher;
+        let gone = a.clone();
+        let destroy = scope.spawn(move || launcher.destroy(&gone));
+        reached(&end);
+        assert!(!helper.jails().contains(&a), "class a's old jail is gone");
+        // The maker's next round: class a's try comes first, then class b's, paused again.
+        helper.fail_boots(1);
+        let (boot, go_next) = helper.gate("jail-boot");
+        drop(go_first);
+        let Command::JailBoot { name, .. } = reached(&boot) else {
+            panic!("a class boot")
+        };
+        assert_eq!(
+            name, b,
+            "class a's try did nothing while its name was being ended"
+        );
+        create_apart(helper, launcher, "acme-0-000000f0");
+        drop(go_end);
+        destroy.join().expect("destroy").expect("destroyed");
+        assert!(
+            launcher.agent_socket(&a).is_none(),
+            "no placeholder of {a} is left"
+        );
+        drop(go_next);
+        assert!(launcher.wait_classes(Duration::from_secs(10)));
+        let boots: Vec<u32> = helper
+            .commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::JailBoot { name, slot, .. } if name == a => Some(slot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            boots,
+            [0, 0],
+            "class a's next try boots fresh on the freed slot"
+        );
+        create_apart(helper, launcher, "acme-0-000000f1");
+        end_all(helper, launcher, &["acme-0-000000f0", "acme-0-000000f1"]);
+    });
+}
+
+#[test]
+fn a_destroy_of_a_snapshot_jail_under_way_leaves_it_alone() {
+    let bench = Bench::new();
+    let helper = &bench.helper;
+    drop(bench.made());
+    let (boot, go) = helper.gate("jail-boot");
+    let launcher = bench.launcher(&[(2, 4096), (2, 8192)]);
+    // The maker's try is paused once its jail has booted.
+    let Command::JailBoot { name, .. } = reached(&boot) else {
+        panic!("a class boot")
+    };
+    launcher
+        .destroy(&name)
+        .expect("the sweep lists it again later");
+    assert!(helper.jails().contains(&name), "the jail is left");
+    assert!(
+        !helper
+            .commands()
+            .iter()
+            .any(|command| matches!(command, Command::End { name: ended, .. } if *ended == name)),
+        "nothing ended it"
+    );
+    assert!(launcher.agent_socket(&name).is_none(), "no placeholder");
+    // Its slot is still the try's.
+    create_apart(helper, &launcher, "acme-0-000000f0");
+    drop(go);
+    assert!(launcher.wait_classes(Duration::from_secs(10)));
+    end_all(helper, &launcher, &["acme-0-000000f0"]);
+}
+
+#[test]
+fn a_snapshot_try_that_unwinds_leaves_its_jail_to_the_sweep_and_its_slot_held() {
+    let bench = Bench::new();
+    let helper = &bench.helper;
+    drop(bench.made());
+    // Class (2, 8192)'s try boots and keeps its snapshot; its end panics, and the maker's thread unwinds.
+    let unwound = helper.panic_on_end();
+    let launcher = bench.launcher(&[(2, 4096), (2, 8192)]);
+    unwound
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the maker unwound");
+    let jails = helper.jails();
+    assert_eq!(
+        launcher.existing().expect("existing"),
+        jails,
+        "the sweep sees the jail"
+    );
+    let jail = &jails[0];
+    assert!(
+        launcher.agent_socket(jail).is_some(),
+        "a placeholder holds its slot"
+    );
+    assert_eq!(create_apart(helper, &launcher, "acme-0-000000f0"), 1);
+    launcher.destroy(jail).expect("the sweep's destroy ends it");
+    assert!(!helper.jails().contains(jail), "{jail} is ended");
+    assert_eq!(
+        create_apart(helper, &launcher, "acme-0-000000f1"),
+        0,
+        "its slot is free again"
+    );
+    end_all(helper, &launcher, &["acme-0-000000f0", "acme-0-000000f1"]);
+}
+
+#[test]
+fn a_job_destroy_ends_its_jail_while_a_sweep_list_is_paused() {
+    let bench = Bench::new();
+    let helper = &bench.helper;
+    let launcher = bench.made();
+    let job = "acme-0-000000f0";
+    create_apart(helper, &launcher, job);
+    std::thread::scope(|scope| {
+        // The pool's sweep asks for the list, and the answer is paused.
+        let (list, go_list) = helper.gate("list");
+        let launcher = &launcher;
+        let sweep = scope.spawn(move || launcher.existing());
+        reached(&list);
+        // The job's teardown does not wait for it.
+        let (destroyed, on_destroyed) = mpsc::channel();
+        scope.spawn(move || {
+            let _ = destroyed.send(launcher.destroy(job));
+        });
+        on_destroyed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the job's destroy returns while the sweep's list is paused")
+            .expect("destroyed");
+        assert!(!helper.jails().contains(&job.to_string()), "{job} is gone");
+        drop(go_list);
+        sweep.join().expect("the sweep").expect("existing");
+    });
+    end_all(helper, &launcher, &[]);
+}
+
+#[test]
+fn a_late_listing_of_a_snapshot_name_never_ends_its_fresh_jail() {
+    let bench = Bench::new();
+    let helper = &bench.helper;
+    let (launcher, a, _, go_b) = a_held_b_paused(&bench);
+    std::thread::scope(|scope| {
+        // The pool's sweep lists the pool's jails, class a's old one among them, and the answer is paused.
+        let (list, go_list) = helper.gate("list");
+        let launcher = &launcher;
+        let sweep = scope.spawn(move || launcher.existing());
+        reached(&list);
+        // Class a's next try ends the old jail, boots a fresh one under the same name, keeps its snapshot and cannot
+        // end it: a placeholder holds the fresh jail.
+        let (boot, go_a) = helper.gate("jail-boot");
+        drop(go_b);
+        let Command::JailBoot { name, .. } = reached(&boot) else {
+            panic!("class a's next boot")
+        };
+        assert_eq!(name, a, "class a's next try");
+        helper.fail_ends(1);
+        drop(go_a);
+        assert!(launcher.wait_classes(Duration::from_secs(10)));
+        assert!(helper.jails().contains(&a), "class a's fresh jail is left");
+        assert!(
+            launcher.agent_socket(&a).is_some(),
+            "a placeholder holds class a's fresh jail"
+        );
+        // The late answer does not name a jail booted while it was under way.
+        drop(go_list);
+        let late = sweep.join().expect("the sweep").expect("existing");
+        assert!(
+            !late.contains(&a),
+            "the late listing does not name class a's fresh jail: {late:?}"
+        );
+        assert!(helper.jails().contains(&a), "class a's fresh jail is left");
+        // The next sweep's listing names it, and its destroy ends it.
+        assert!(launcher.existing().expect("existing").contains(&a));
+        launcher.destroy(&a).expect("the next sweep's destroy");
+        assert!(!helper.jails().contains(&a), "{a} is ended");
+        assert!(launcher.agent_socket(&a).is_none(), "no placeholder");
+    });
+    end_all(helper, &launcher, &[]);
+}
+
+#[test]
+fn a_held_snapshot_jail_whose_ends_keep_failing_is_listed_by_every_sweep() {
+    let bench = Bench::new();
+    let helper = &bench.helper;
+    let (launcher, a, b, go_b) = a_held_b_paused(&bench);
+    let ends_of_a = || {
+        helper
+            .commands()
+            .iter()
+            .filter(|command| matches!(command, Command::End { name, .. } if *name == a))
+            .count()
+    };
+    let go_b = std::thread::scope(|scope| {
+        let (launcher, mut go_b) = (&launcher, go_b);
+        for sweep in 1..=12 {
+            // The sweep's list answers while class a's name is free, and the answer is paused.
+            let (list, go_list) = helper.gate("list");
+            let listing = scope.spawn(move || launcher.existing());
+            reached(&list);
+            // Class b's try ends its jail. Then the maker's next round: class a's try fails to end its old jail and
+            // boots nothing, and class b's boot fails and is paused.
+            let (end, go_end) = helper.gate("end");
+            drop(go_b);
+            let Command::End { name, .. } = reached(&end) else {
+                panic!("class b's end")
+            };
+            assert_eq!(name, b, "class b's end");
+            let ends = ends_of_a();
+            helper.fail_ends(1);
+            helper.fail_boots(1);
+            let (boot, go) = helper.gate("jail-boot");
+            go_b = go;
+            drop(go_end);
+            let Command::JailBoot { name, .. } = reached(&boot) else {
+                panic!("class b's boot")
+            };
+            assert_eq!(name, b, "class a's try booted nothing");
+            assert_eq!(
+                ends_of_a(),
+                ends + 1,
+                "class a's try failed to end its jail"
+            );
+            // The answer is let go once class a's name is free again.
+            drop(go_list);
+            let names = listing.join().expect("the sweep").expect("existing");
+            assert!(names.contains(&a), "sweep {sweep} names {a}: {names:?}");
+        }
+        go_b
+    });
+    let boots = helper
+        .commands()
+        .iter()
+        .filter(|command| matches!(command, Command::JailBoot { name, .. } if *name == a))
+        .count();
+    assert_eq!(boots, 1, "class a's jail is the one its first try booted");
+    assert!(helper.jails().contains(&a), "class a's jail is left");
+    launcher.destroy(&a).expect("the sweep's destroy");
+    assert!(!helper.jails().contains(&a), "{a} is ended");
+    assert!(launcher.agent_socket(&a).is_none(), "no placeholder");
+    drop(go_b);
+    assert!(launcher.wait_classes(Duration::from_secs(10)));
+    end_all(helper, &launcher, &[]);
+}
+
+/// A listing that names a snapshot name leads the sweep to end only a jail that waits for its end: a jail of that
+/// name exists unclaimed only once the try that booted it is over, ended or held. A try under way has its name
+/// claimed, and a job's name is never a snapshot name.
+#[test]
+fn a_listing_of_a_snapshot_name_never_ends_a_try_under_way_or_a_job() {
+    let bench = Bench::new();
+    let helper = &bench.helper;
+    let (launcher, a, _, go_b) = a_held_b_paused(&bench);
+    let job = "acme-0-000000f0";
+    create_apart(helper, &launcher, job);
+    // The sweep's listing names class a's held jail and the job.
+    let listed = launcher.existing().expect("existing");
+    assert!(listed.contains(&a) && listed.contains(&job.to_string()));
+    // Before the sweep ends what it listed, class a's next try ends the held jail, boots a fresh one and is paused.
+    let (boot, go_a) = helper.gate("jail-boot");
+    drop(go_b);
+    let Command::JailBoot { name, .. } = reached(&boot) else {
+        panic!("class a's next boot")
+    };
+    assert_eq!(name, a, "class a's next try");
+    let commands = helper.commands().len();
+    launcher.destroy(&a).expect("the sweep's destroy");
+    assert!(helper.jails().contains(&a), "the try's jail is left");
+    assert!(
+        !helper.commands()[commands..]
+            .iter()
+            .any(|command| matches!(command, Command::End { .. })),
+        "nothing was ended"
+    );
+    assert!(
+        helper.jails().contains(&job.to_string()),
+        "the job's jail is left"
+    );
+    drop(go_a);
+    assert!(launcher.wait_classes(Duration::from_secs(10)));
+    end_all(helper, &launcher, &[job]);
 }

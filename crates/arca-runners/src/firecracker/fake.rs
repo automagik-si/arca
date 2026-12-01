@@ -15,7 +15,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use arca_fc_agent::{Guest, Identity, Start};
@@ -50,11 +50,23 @@ struct World {
     not_ready: u32,
     exit_code: i64,
     jails: BTreeMap<String, Arc<FakeVm>>,
+    gate: Option<(String, mpsc::Sender<Command>, mpsc::Receiver<()>)>,
+    panic_end: Option<mpsc::Sender<()>>,
+}
+
+/// A panic's payload that says when it is dropped: once the thread that caught it is done with it.
+struct Unwound(mpsc::Sender<()>);
+
+impl Drop for Unwound {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
 }
 
 struct FakeVm {
     name: String,
     root: PathBuf,
+    slot: u32,
     stopped: AtomicBool,
     agent: Mutex<Option<Arc<FakeAgent>>>,
 }
@@ -159,9 +171,46 @@ impl FakeHelper {
         }
     }
 
+    /// The next command whose first word is `word` (`end`, `keep`, …) takes effect, then its reply waits: the command
+    /// goes to the returned receiver, and the reply goes back once the returned sender sends or is dropped.
+    pub fn gate(&self, word: &str) -> (mpsc::Receiver<Command>, mpsc::Sender<()>) {
+        let ((reached, on_reached), (go, on_go)) = (mpsc::channel(), mpsc::channel());
+        lock(&self.world).gate = Some((word.to_string(), reached, on_go));
+        (on_reached, go)
+    }
+
+    /// The next end panics before it takes effect. The returned receiver hears when the panic is dropped: for a
+    /// thread of its own, once that thread has unwound.
+    pub fn panic_on_end(&self) -> mpsc::Receiver<()> {
+        let (unwound, on_unwound) = mpsc::channel();
+        lock(&self.world).panic_end = Some(unwound);
+        on_unwound
+    }
+
+    /// Every failure, gate and panic armed and not yet taken is dropped: a reply paused already waits for its own
+    /// sender.
+    pub fn disarm(&self) {
+        let mut world = lock(&self.world);
+        world.fail_restores = 0;
+        world.fail_boots = 0;
+        world.fail_ends = 0;
+        world.gate = None;
+        world.panic_end = None;
+    }
+
     /// The jails that exist now.
     pub fn jails(&self) -> Vec<String> {
         lock(&self.world).jails.keys().cloned().collect()
+    }
+
+    /// Each jail that exists now, with the slot of the boot or restore that made it.
+    pub fn jail_slots(&self) -> BTreeMap<String, u32> {
+        let world = lock(&self.world);
+        world
+            .jails
+            .iter()
+            .map(|(name, vm)| (name.clone(), vm.slot))
+            .collect()
     }
 
     /// The store's snapshot folders, `<pool>/<key>`.
@@ -193,10 +242,11 @@ impl FakeHelper {
         self.dir.join("jails").join(name).join("root")
     }
 
-    fn spawn(&self, name: &str, root: &Path) -> Result<(), String> {
+    fn spawn(&self, name: &str, root: &Path, slot: u32) -> Result<(), String> {
         let vm = Arc::new(FakeVm {
             name: name.to_string(),
             root: root.to_path_buf(),
+            slot,
             stopped: AtomicBool::new(false),
             agent: Mutex::new(None),
         });
@@ -488,6 +538,20 @@ fn fake_key(command: &Command) -> String {
 
 impl Helper for FakeHelper {
     fn run(&self, command: &Command) -> Result<String, LaunchError> {
+        let answer = self.answer(command);
+        let gate = lock(&self.world)
+            .gate
+            .take_if(|(word, ..)| command.args().first() == Some(word));
+        if let Some((_, reached, go)) = gate {
+            let _ = reached.send(command.clone());
+            let _ = go.recv();
+        }
+        answer
+    }
+}
+
+impl FakeHelper {
+    fn answer(&self, command: &Command) -> Result<String, LaunchError> {
         lock(&self.world).commands.push(command.clone());
         let refused = |why: String| LaunchError(format!("the fake helper: {why}"));
         match command {
@@ -502,7 +566,7 @@ impl Helper for FakeHelper {
                     .exists();
                 Ok(json!({ "key": key, "present": present }).to_string())
             }
-            Command::JailBoot { name, .. } => {
+            Command::JailBoot { name, slot, .. } => {
                 {
                     let mut world = lock(&self.world);
                     if world.fail_boots > 0 {
@@ -513,11 +577,15 @@ impl Helper for FakeHelper {
                 let root = self.jail_root(name);
                 fs::create_dir_all(&root).map_err(|error| refused(error.to_string()))?;
                 fs::write(root.join(ROOT_DISK), "").map_err(|error| refused(error.to_string()))?;
-                self.spawn(name, &root).map_err(refused)?;
+                self.spawn(name, &root, *slot).map_err(refused)?;
                 Ok(json!({ "root": root, "reflink": true }).to_string())
             }
             Command::JailRestore {
-                pool, name, key, ..
+                pool,
+                name,
+                key,
+                slot,
+                ..
             } => {
                 let class = self.store().join(pool).join(key);
                 if !class.join(SNAPSHOT_MEMORY).exists() {
@@ -532,7 +600,7 @@ impl Helper for FakeHelper {
                     fs::copy(class.join(file), root.join(file))
                         .map_err(|error| refused(error.to_string()))?;
                 }
-                self.spawn(name, &root).map_err(refused)?;
+                self.spawn(name, &root, *slot).map_err(refused)?;
                 Ok(json!({ "root": root, "reflink": true }).to_string())
             }
             Command::Keep { pool, name, key } => {
@@ -561,6 +629,10 @@ impl Helper for FakeHelper {
             Command::End { name, .. } => {
                 {
                     let mut world = lock(&self.world);
+                    if let Some(unwound) = world.panic_end.take() {
+                        drop(world);
+                        std::panic::resume_unwind(Box::new(Unwound(unwound)));
+                    }
                     if world.fail_ends > 0 {
                         world.fail_ends -= 1;
                         return Err(refused("the end failed".to_string()));
