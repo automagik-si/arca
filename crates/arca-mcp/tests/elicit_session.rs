@@ -81,6 +81,8 @@ struct Approver {
     declined: Mutex<Vec<(String, u64, String)>>,
     /// The plans whose yes and no the node refuses, as it does for a card only the owner's page passkey decides.
     refused: Mutex<Vec<String>>,
+    /// The plans whose yes the node refuses as no longer waiting.
+    gone: Mutex<Vec<String>>,
 }
 
 /// The words the node refuses a yes or a no with, for a card only the owner's page passkey decides.
@@ -144,6 +146,12 @@ impl TerminalApprover for Approver {
             return Err(CallError::Refused {
                 code: "PasskeyOnly".to_string(),
                 message: PASSKEY_ONLY.to_string(),
+            });
+        }
+        if self.gone.lock().expect("lock").iter().any(|id| id == plan) {
+            return Err(CallError::Refused {
+                code: "NoSuchPlan".to_string(),
+                message: "no such plan".to_string(),
             });
         }
         self.approved.lock().expect("lock").push((
@@ -564,8 +572,9 @@ fn modern_a_no_in_the_session_declines_that_plan_and_spends_the_state() {
     assert_eq!(fixture.declines().len(), 1);
 }
 
-/// A yes or a no the node refuses keeps the refusal's code and words in its decision, so a caller tells it apart from a plan
-/// that is simply still waiting; nothing is approved or declined.
+/// A yes or a no the node refuses because only the owner's page passkey decides the plan leaves it on its card, with the
+/// refusal's code and words in its decision so a caller tells it apart from a plan that is simply still waiting; nothing is
+/// approved or declined. A yes refused for any other reason stays refused, with its code.
 #[test]
 fn a_yes_or_a_no_the_node_refuses_keeps_its_code_and_words_in_the_decision() {
     let fixture = Fixture::start("session-refused", 1);
@@ -587,7 +596,7 @@ fn a_yes_or_a_no_the_node_refuses_keeps_its_code_and_words_in_the_decision() {
     assert_eq!(
         structured["decisions"],
         json!([
-            { "id": FIRST, "decision": "refused", "code": "PasskeyOnly", "message": PASSKEY_ONLY },
+            { "id": FIRST, "decision": "left", "code": "PasskeyOnly", "message": PASSKEY_ONLY },
             { "id": SECOND, "decision": "left", "code": "PasskeyOnly", "message": PASSKEY_ONLY }
         ]),
         "{done}"
@@ -595,4 +604,30 @@ fn a_yes_or_a_no_the_node_refuses_keeps_its_code_and_words_in_the_decision() {
     assert_fits(structured);
     assert!(fixture.approvals().is_empty());
     assert!(fixture.declines().is_empty());
+}
+
+/// A yes the node refuses for any reason but the passkey rule stays refused, and keeps its code.
+#[test]
+fn a_yes_refused_as_no_longer_waiting_stays_refused_with_its_code() {
+    let fixture = Fixture::start("session-gone", 1);
+    fixture
+        .approver
+        .gone
+        .lock()
+        .expect("lock")
+        .push(FIRST.to_string());
+    let first = fixture.modern(form(), json!({}));
+    let state = first["result"]["requestState"]
+        .as_str()
+        .expect("a state")
+        .to_string();
+    let answers = json!({ "requestState": state, "inputResponses": { FIRST: yes(), SECOND: { "action": "decline" } } });
+    let done = fixture.modern(form(), answers);
+    let structured = &done["result"]["structuredContent"];
+    assert_eq!(
+        structured["decisions"][0],
+        json!({ "id": FIRST, "decision": "refused", "code": "NoSuchPlan", "message": "no such plan" }),
+        "{done}"
+    );
+    assert_fits(structured);
 }
