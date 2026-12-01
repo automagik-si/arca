@@ -270,6 +270,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "arca-microvm"
+version = "0.54.0"
+dependencies = [
+ "arca-fc-agent",
+ "arca-incus",
+ "arca-netproject",
+ "arca-runners",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "arca-netproject"
 version = "0.54.0"
 dependencies = [
