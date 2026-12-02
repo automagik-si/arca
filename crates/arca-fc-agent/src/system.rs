@@ -22,7 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::{Guest, Identity, Role, Start, unhex};
+use crate::{Guest, Identity, Role, Start, WorkspaceStart, unhex};
 
 pub const SCRIPT_PATH: &str = "/usr/local/sbin/arca-job";
 pub const JIT_PATH: &str = "/run/arca-job-jit";
@@ -194,6 +194,31 @@ impl Guest for SystemGuest {
             self.ready.store(true, Ordering::SeqCst);
         }
         ready
+    }
+
+    fn workspace_start(&self, start: &WorkspaceStart) -> Result<(), String> {
+        let machine = self.machine.as_ref();
+        machine.create_dir("/run/arca", 0o700)?;
+        machine.write(
+            "/run/arca/workspace.json",
+            &serde_json::to_vec(start).map_err(|error| error.to_string())?,
+            0o600,
+        )?;
+        machine.run("/usr/lib/arca/workspace", &["start"])
+    }
+
+    fn workspace_ready(&self) -> bool {
+        self.machine
+            .run("/usr/lib/arca/workspace", &["ready"])
+            .is_ok()
+    }
+
+    fn workspace_stop(&self) -> Result<(), String> {
+        self.machine.run("/usr/lib/arca/workspace", &["stop"])
+    }
+
+    fn workspace_reboot(&self) -> Result<(), String> {
+        self.machine.run("systemctl", &["--no-block", "reboot"])
     }
 
     fn identity(&self, identity: &Identity) -> Result<(), String> {

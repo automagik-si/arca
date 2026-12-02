@@ -555,6 +555,7 @@ impl FakeHelper {
         lock(&self.world).commands.push(command.clone());
         let refused = |why: String| LaunchError(format!("the fake helper: {why}"));
         match command {
+            Command::Workspace(_) => Err(LaunchError("not a runner command".into())),
             Command::NetUp { .. } | Command::NetDown { .. } => Ok(String::new()),
             Command::Key { pool, .. } => {
                 let key = fake_key(command);

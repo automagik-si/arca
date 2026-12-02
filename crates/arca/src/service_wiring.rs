@@ -198,6 +198,11 @@ impl ServiceHandler {
     }
     pub(super) fn put(&self, configs: &[ServiceConfig], now: u64) -> Result<(), CallError> {
         let changes = configs.iter().map(change).collect::<Result<Vec<_>, _>>()?;
+        if matches!(self.verb, "service_connect" | "service_disconnect") {
+            for config in configs.iter().filter(|config| config.backend.is_some()) {
+                crate::workspace::sync_network(&self.cfg, config)?;
+            }
+        }
         let outcomes = lock(&self.kernel)?
             .propose(changes, now)
             .map_err(|error| state_not_saved(self.verb, &error))?;
@@ -430,7 +435,9 @@ impl ServiceHandler {
                 .ok_or_else(|| CallError::Invalid("value: expected the secret, as text".into()))?;
             let value = service::secret_value(given, of).map_err(CallError::Invalid)?;
             let value = value.as_str();
-            self.live_owned(&entry, &cfg)?;
+            if cfg.backend.is_none() {
+                self.live_owned(&entry, &cfg)?;
+            }
             let owner = cfg.entry_id();
             let reference = self.store_value(&owner, value)?;
             cfg.secret_refs.insert(key.into(), reference);
@@ -523,7 +530,14 @@ impl ServiceHandler {
             ));
         }
         let co = self.live_owned(&ce, &consumer)?;
-        let po = self.live_owned(&pe, &provider)?;
+        let provider_uuid = if provider.backend.is_some() {
+            provider.id.clone().unwrap_or_default()
+        } else {
+            self.live_owned(&pe, &provider)?
+                .uuid()
+                .unwrap_or_default()
+                .to_owned()
+        };
         let original_consumer = consumer.clone();
         let original_provider = provider.clone();
         let edge_linked = crate::route::linked(&provider.incoming);
@@ -595,7 +609,7 @@ impl ServiceHandler {
             to: to.clone(),
             port,
             env: names.clone(),
-            uuid: po.uuid().unwrap_or("").into(),
+            uuid: provider_uuid.clone(),
         });
         // The live link marker is the restoration guard. Environment is updated only after its ACL succeeds.
         consumer.environment_patch = Some(BTreeSet::new());
@@ -607,7 +621,7 @@ impl ServiceHandler {
             address: consumer.ipv4.clone(),
             port,
             uuid: co.uuid().unwrap_or("").into(),
-            provider_uuid: po.uuid().unwrap_or("").into(),
+            provider_uuid,
         });
         if let Err(error) = self.put(&[provider], now) {
             let _ = self.put(&[original_provider, original_consumer], now);

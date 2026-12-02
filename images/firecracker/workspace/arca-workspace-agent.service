@@ -1,0 +1,8 @@
+[Unit]
+Description=Arca workspace guest agent
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/local/sbin/arca-fc-agent
+Restart=on-failure
+RestartSec=100ms

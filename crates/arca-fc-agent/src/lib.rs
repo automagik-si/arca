@@ -35,11 +35,16 @@ pub enum Request {
     /// Writes the runner's script and configuration and starts the script.
     Start(Start),
     /// Waits up to `ms` for the script to exit.
-    Wait { ms: u64 },
+    Wait {
+        ms: u64,
+    },
     /// The packed `runner.log` and `_diag`.
     Logs,
     /// How far the runner's output has come: the size of `runner.log`.
     Status,
+    WorkspaceStart(WorkspaceStart),
+    WorkspaceReady,
+    WorkspaceStop,
 }
 
 /// What makes one job machine unlike every other restore of the same snapshot.
@@ -80,12 +85,28 @@ impl std::fmt::Debug for Start {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceStart {
+    pub settings: serde_json::Value,
+    pub secrets: std::collections::BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for WorkspaceStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceStart").finish_non_exhaustive()
+    }
+}
+
 impl Request {
     /// The one role that takes this request; `None` when both do. Every new request names its role here.
     pub fn role(&self) -> Option<Role> {
         match self {
             Self::Hello | Self::Identity(_) => None,
             Self::Start(_) | Self::Wait { .. } | Self::Logs | Self::Status => Some(Role::Runner),
+            Self::WorkspaceStart(_) | Self::WorkspaceReady | Self::WorkspaceStop => {
+                Some(Role::Workspace)
+            }
         }
     }
 }
@@ -169,6 +190,18 @@ pub trait Guest: Send + Sync {
     fn logs(&self) -> Result<Option<Vec<u8>>, String>;
     /// The size of the runner's output so far.
     fn log_bytes(&self) -> u64;
+    fn workspace_start(&self, _: &WorkspaceStart) -> Result<(), String> {
+        Err("workspace start is unavailable".into())
+    }
+    fn workspace_ready(&self) -> bool {
+        false
+    }
+    fn workspace_stop(&self) -> Result<(), String> {
+        Err("workspace stop is unavailable".into())
+    }
+    fn workspace_reboot(&self) -> Result<(), String> {
+        Err("workspace reboot is unavailable".into())
+    }
 }
 
 /// Answers one connection: reads one request line, acts, writes one answer line (and the logs' bytes).
@@ -178,6 +211,7 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
     let request = serde_json::from_str::<Request>(&line);
     let mut stream = reader.into_inner();
     let mut body = None;
+    let mut reboot = false;
     let answer = match request {
         Err(error) => Response::failed(format!("not a request: {error}")),
         Ok(request) if request.role().is_some_and(|role| role != guest.role()) => Response::failed(
@@ -220,6 +254,21 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
             }
             Err(error) => Response::failed(error),
         },
+        Ok(Request::WorkspaceStart(start)) => match guest.workspace_start(&start) {
+            Ok(()) => Response::done(),
+            Err(error) => Response::failed(error),
+        },
+        Ok(Request::WorkspaceReady) => Response {
+            ready: Some(guest.workspace_ready()),
+            ..Response::done()
+        },
+        Ok(Request::WorkspaceStop) => match guest.workspace_stop() {
+            Ok(()) => {
+                reboot = true;
+                Response::done()
+            }
+            Err(error) => Response::failed(error),
+        },
         Ok(Request::Status) => Response {
             log_bytes: Some(guest.log_bytes()),
             ..Response::done()
@@ -231,7 +280,11 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
     if let Some(bytes) = body {
         stream.write_all(&bytes)?;
     }
-    stream.flush()
+    let flushed = stream.flush();
+    if reboot {
+        guest.workspace_reboot().map_err(io::Error::other)?;
+    }
+    flushed
 }
 
 /// The host's side of one request on a connected stream: the answer, and the bytes a `logs` answer carries.

@@ -81,6 +81,7 @@ pub struct InstanceLifecycle {
     gate: Mutex<u64>,
     after_start: Option<AfterStart>,
     after_stop: Option<AfterStop>,
+    workspace: Option<(Arc<crate::config::NodeConfig>, Arc<Mutex<Kernel>>)>,
 }
 
 impl std::fmt::Debug for InstanceLifecycle {
@@ -121,6 +122,7 @@ impl InstanceLifecycle {
             gate: Mutex::new(0),
             after_start: None,
             after_stop: None,
+            workspace: None,
         }
     }
 
@@ -131,6 +133,102 @@ impl InstanceLifecycle {
     ) -> InstanceLifecycle {
         self.tenants = Some(tenants);
         self
+    }
+
+    pub(crate) fn with_workspace(
+        mut self,
+        cfg: Arc<crate::config::NodeConfig>,
+        kernel: Arc<Mutex<Kernel>>,
+    ) -> Self {
+        self.workspace = Some((cfg, kernel));
+        self
+    }
+
+    fn workspace_record(
+        &self,
+        project: &str,
+        instance: &str,
+    ) -> Result<Option<crate::service::ServiceConfig>, CallError> {
+        let Some((_, kernel)) = &self.workspace else {
+            return Ok(None);
+        };
+        let kernel = kernel
+            .lock()
+            .map_err(|_| refused("InstanceUnknown", "could not read the service record"))?;
+        Ok(crate::workspace::record(
+            kernel.entries(),
+            project,
+            instance,
+        ))
+    }
+
+    fn workspace_state(
+        node: &crate::config::NodeConfig,
+        record: &crate::service::ServiceConfig,
+    ) -> Result<InstanceState, CallError> {
+        let running = crate::workspace::running(node, record)?;
+        Ok(InstanceState {
+            project: record.project.clone(),
+            name: record.instance.clone(),
+            kind: crate::service::VM_KIND.into(),
+            uuid: None,
+            own_config: Default::default(),
+            own_devices: Default::default(),
+            status: if running { "Running" } else { "Stopped" }.into(),
+        })
+    }
+
+    fn workspace_action(
+        node: &crate::config::NodeConfig,
+        action: StateAction,
+        record: &crate::service::ServiceConfig,
+    ) -> Result<Done, CallError> {
+        let (changed, outcome) = match action {
+            StateAction::Stop => {
+                let changed = crate::workspace::stop(node, record)?;
+                (
+                    changed,
+                    if changed {
+                        "stopped"
+                    } else {
+                        "already_stopped"
+                    },
+                )
+            }
+            StateAction::Start => {
+                let state = Self::workspace_state(node, record)?;
+                if state.status == "Running" {
+                    return Ok(Done {
+                        message: format!(
+                            "the instance {} in project {} is already running; nothing was started",
+                            state.name, state.project
+                        ),
+                        state,
+                        changed: false,
+                        outcome: "already_running",
+                    });
+                }
+                crate::workspace::start(node, record)?;
+                (true, "started")
+            }
+            StateAction::Restart => {
+                crate::workspace::stop(node, record)?;
+                crate::workspace::start(node, record)?;
+                (true, "restarted")
+            }
+        };
+        let state = Self::workspace_state(node, record)?;
+        let message = format!(
+            "workspace {} is {}",
+            record.name,
+            state.status.to_ascii_lowercase()
+        );
+        Ok(Done {
+            state,
+            changed,
+            outcome,
+            message,
+        })
     }
 
     /// The state writer for this call: the configured family, and the tenant projects as they are now.
@@ -167,6 +265,10 @@ impl InstanceLifecycle {
     /// Reads the instance and checks that it is Arca's: in the kernel's project family, and a kernel object by its own
     /// config at the current retained set. Anything else is refused in plain words.
     pub fn target(&self, project: &str, instance: &str) -> Result<InstanceState, CallError> {
+        if let Some(record) = self.workspace_record(project, instance)? {
+            let (node, _) = self.workspace.as_ref().expect("workspace record");
+            return Self::workspace_state(node, &record);
+        }
         if !self.changer().allows(project) {
             return Err(not_arca(
                 project,
@@ -249,6 +351,28 @@ impl InstanceLifecycle {
         proposal: Option<&str>,
         now_ms: u64,
     ) -> Result<Value, CallError> {
+        let writes = if self.workspace_record(project, instance)?.is_some() {
+            let (_, kernel) = self.workspace.as_ref().expect("workspace record");
+            Some(
+                kernel
+                    .lock()
+                    .map_err(|_| refused("InstanceUnknown", "could not read the service record"))?
+                    .write_gate(),
+            )
+        } else {
+            None
+        };
+        let _write = writes
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner));
+        let workspace = if writes.is_some() {
+            Some(
+                self.workspace_record(project, instance)?
+                    .ok_or_else(|| refused("InstanceUnknown", "the workspace was removed"))?,
+            )
+        } else {
+            None
+        };
         let mut last = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         *last += 1;
         let id = format!("ia-{now_ms}-{}", *last);
@@ -269,7 +393,16 @@ impl InstanceLifecycle {
                 "the instance action journal could not be written, so nothing was changed",
             )
         })?;
-        let outcome = self.act(action, project, instance, &id);
+        let outcome = if let Some(record) = &workspace {
+            let (node, _) = self.workspace.as_ref().expect("workspace record");
+            Self::workspace_action(node, action, record).map_err(|refusal| Stopped {
+                refusal,
+                uuid: None,
+                was: None,
+            })
+        } else {
+            self.act(action, project, instance, &id)
+        };
         // Seen stopped, or stopped and started again by Incus: nothing left running in it runs any more. A restart that
         // left it stopped and was followed by a start saw it stopped too. A restart whose end is not known yet (end word
         // `unknown`, code InstanceRestartUnknown) is an error and clears nothing.
@@ -324,7 +457,8 @@ impl InstanceLifecycle {
             Ok(done) => done,
             Err(stopped) => return Err(stopped.refusal),
         };
-        if action != StateAction::Stop
+        if workspace.is_none()
+            && action != StateAction::Stop
             && done.state.status == "Running"
             && let Some(after_start) = &self.after_start
         {
@@ -972,6 +1106,69 @@ pub fn handlers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starting_a_running_workspace_preserves_its_boot_progress() {
+        let dir = std::env::temp_dir().join(format!("arca-workspace-start-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let incus = arca_incus::FakeIncus::start(
+            &dir,
+            arca_incus::FakeState {
+                server: json!({}),
+                projects: vec![],
+                instances: vec![],
+                pools: vec![],
+                networks: vec![],
+            },
+        )
+        .unwrap();
+        let helper = r#"case "$1 $2" in
+            'workspace inspect') printf '%s' '{"root":"/jail/root","running":true}';;
+            *) exit 1;;
+        esac"#;
+        let node = serde_json::from_value(json!({
+            "stateDir": dir, "incus": {"socket": incus.socket()},
+            "listen": {"unix": dir.join("arca.sock")}, "tokens": {"hashDir": dir.join("tokens")},
+            "kernel": {"projects": ["arcak-svc"], "droiddProjects": []},
+            "runners": {"pools": [{
+                "name": "jobs", "binding": "test", "launcher": "firecracker",
+                "budget": {"cpu": 2, "memory": "2GiB"},
+                "classes": [{"labels": ["test"], "cpu": 2, "memory": "2GiB", "max": 1}],
+                "firecracker": {"kernel": "vmlinux", "rootfs": "runner.ext4",
+                    "subnet": "192.0.2.0/28", "helper": ["sh", "-c", helper, "helper"]}
+            }]}
+        }))
+        .unwrap();
+        let record: crate::service::ServiceConfig = serde_json::from_value(json!({
+            "id": "svc_0123456789abcdef0123456789abcdef", "name": "workspace",
+            "template": "cloud-automagik-workspace", "instance": "workspace", "project": "arcak-svc",
+            "ipv4": "192.0.2.2", "gateway": "192.0.2.1", "ports": [3082], "created": 0,
+            "source": {}, "pool": "pool1", "bridge": "arca-svc",
+            "backend": {"type": "firecracker", "rootfs": "workspace.ext4"},
+            "vm": {"rootSize": "20GiB", "settings": {"reach": "cloud"}}
+        }))
+        .unwrap();
+        let state = dir.join("workspace-microvms").join(record.entry_id());
+        fs::create_dir_all(&state).unwrap();
+        let progress = state.join("progress");
+        let ready = "arca-automagik-workspace: progress answers done\n";
+        fs::write(&progress, ready).unwrap();
+
+        let answer = InstanceLifecycle::workspace_action(&node, StateAction::Start, &record);
+        let progress = fs::read_to_string(progress).unwrap();
+        drop(incus);
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(progress, ready);
+        let done = answer.expect("a retry of a running workspace succeeds");
+        assert!(!done.changed);
+        assert_eq!(done.outcome, "already_running");
+        assert_eq!(done.state.status, "Running");
+        assert_eq!(
+            done.message,
+            "the instance workspace in project arcak-svc is already running; nothing was started"
+        );
+    }
 
     #[test]
     fn a_change_the_writer_never_sent_is_a_refusal_and_not_a_failed_change() {

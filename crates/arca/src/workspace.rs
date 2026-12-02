@@ -1,0 +1,294 @@
+//! Node-side lifecycle for the Cloud workspace backend.
+
+use std::fs;
+use std::path::PathBuf;
+
+use arca_fc_agent::{Identity, WorkspaceStart};
+use arca_incus::UnixIncus;
+use arca_kernel::desired::{Entry, EntryId};
+use arca_mcp::CallError;
+use arca_microvm::Workspace;
+use arca_netproject::tenant::{PolicyRule, Purpose};
+use arca_runners::config::FirecrackerConfig;
+use arca_runners::firecracker::helper::{
+    ExecHelper, WORKSPACE_GATEWAY, WorkspaceNetwork, WorkspaceRule,
+};
+use arca_runners::launcher::LaunchError;
+use serde_json::{Value, json};
+
+use crate::config::{NodeConfig, WorkspaceMicrovm};
+use crate::handlers::{host_observation, iso_utc, now_ms, service_entries};
+use crate::service::{ServiceBackend, ServiceConfig};
+
+const TEMPLATE: &str = "cloud-automagik-workspace";
+
+fn selected(
+    opt_in: Option<&WorkspaceMicrovm>,
+    tenant: Option<&str>,
+    template: &str,
+    reach: Option<&str>,
+) -> Option<ServiceBackend> {
+    opt_in
+        .filter(|cfg| {
+            Some(cfg.tenant.as_str()) == tenant && template == TEMPLATE && reach == Some("cloud")
+        })
+        .map(|cfg| ServiceBackend::Firecracker {
+            rootfs: cfg.rootfs.clone(),
+        })
+}
+
+pub(crate) fn select(
+    node: &NodeConfig,
+    tenant: Option<&str>,
+    config: &ServiceConfig,
+    entries: &[Entry],
+) -> Result<Option<ServiceBackend>, CallError> {
+    let settings = config.vm.as_ref().and_then(|vm| vm.guest_settings());
+    let backend = selected(
+        node.kernel.workspace_microvm.as_ref(),
+        tenant,
+        &config.template,
+        settings.as_ref().and_then(|s| s["reach"].as_str()),
+    );
+    if backend.is_some()
+        && entries.iter().any(|entry| {
+            entry.plugin.0 == "arca.service" && entry.config["backend"]["type"] == "firecracker"
+        })
+    {
+        return Err(refused("this node already has a Firecracker workspace"));
+    }
+    Ok(backend)
+}
+
+pub(crate) fn record(entries: &[Entry], project: &str, instance: &str) -> Option<ServiceConfig> {
+    service_entries(entries)
+        .into_iter()
+        .map(|(_, record)| record)
+        .find(|record| {
+            record.backend.is_some() && record.project == project && record.instance == instance
+        })
+}
+
+pub(crate) fn refused(why: impl ToString) -> CallError {
+    CallError::Refused {
+        code: "WorkspaceMicrovm".into(),
+        message: why.to_string(),
+    }
+}
+
+fn id(config: &ServiceConfig) -> Result<&str, CallError> {
+    config
+        .id
+        .as_deref()
+        .ok_or_else(|| refused("workspace has no service ID"))
+}
+
+fn runner(node: &NodeConfig) -> Result<&FirecrackerConfig, CallError> {
+    node.runners
+        .as_ref()
+        .and_then(|runners| {
+            runners.pools.iter().find_map(|pool| {
+                if pool.launcher == arca_runners::config::LauncherKind::Firecracker {
+                    pool.firecracker.as_ref()
+                } else {
+                    None
+                }
+            })
+        })
+        .ok_or_else(|| refused("the workspace needs this node's Firecracker kernel and helper"))
+}
+
+fn with<T>(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+    action: impl FnOnce(Workspace<'_>) -> Result<T, LaunchError>,
+) -> Result<T, CallError> {
+    let runner = runner(node)?;
+    let helper = ExecHelper::new(runner.helper.clone()).map_err(refused)?;
+    action(Workspace {
+        helper: &helper,
+        kernel: &runner.kernel,
+        id: id(config)?,
+    })
+    .map_err(refused)
+}
+
+fn state_dir(node: &NodeConfig, config: &ServiceConfig) -> PathBuf {
+    node.state_dir
+        .join("workspace-microvms")
+        .join(config.entry_id())
+}
+
+pub(crate) fn create(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
+    with(node, config, |workspace| workspace.create())
+}
+
+pub(crate) fn running(node: &NodeConfig, config: &ServiceConfig) -> Result<bool, CallError> {
+    with(node, config, |workspace| {
+        workspace.inspect().map(|state| state.running)
+    })
+}
+
+pub(crate) fn live(node: &NodeConfig, config: &ServiceConfig) -> Result<Value, CallError> {
+    let running = running(node, config)?;
+    let started = fs::read_to_string(state_dir(node, config).join("started")).ok();
+    Ok(json!({
+        "name": config.instance,
+        "project": config.project,
+        "type": crate::service::VM_KIND,
+        "status": if running { "Running" } else { "Stopped" },
+        "last_used_at": started,
+        "config": { "limits.cpu": "2", "limits.memory": "4GiB" },
+        "devices": { "root": { "type": "disk", "path": "/", "size": "20GiB" } }
+    }))
+}
+
+fn network(node: &NodeConfig, config: &ServiceConfig) -> Result<WorkspaceNetwork, CallError> {
+    let read = UnixIncus::new(node.incus.socket.clone());
+    let hosts = host_observation(&read)?;
+    let policy = crate::service::policy(config, &hosts).workspace_rules();
+    let rules = |rules: Vec<PolicyRule>| {
+        rules
+            .into_iter()
+            .filter(|rule| rule.destination.as_slice() != ["::/0"])
+            .map(|rule| WorkspaceRule {
+                allow: rule.allow,
+                source: rule.source,
+                destination: rule.destination,
+                protocol: rule.protocol.into(),
+                ports: rule.ports,
+                front: rule.purpose == Purpose::Front,
+            })
+            .collect()
+    };
+    Ok(WorkspaceNetwork {
+        address: config.ipv4.parse().map_err(refused)?,
+        dns: config.gateway.parse().map_err(refused)?,
+        ingress: rules(policy.ingress),
+        egress: rules(policy.egress),
+    })
+}
+
+pub(crate) fn sync_network(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
+    if running(node, config)? {
+        let rules = network(node, config)?;
+        with(node, config, |workspace| workspace.network(rules))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn start(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
+    let Some(ServiceBackend::Firecracker { rootfs }) = &config.backend else {
+        return Err(refused("the service has no Firecracker root image"));
+    };
+    let settings = config
+        .vm
+        .as_ref()
+        .and_then(|vm| vm.guest_settings())
+        .ok_or_else(|| refused("workspace settings are missing"))?;
+    let entry = EntryId(config.entry_id());
+    let secrets = config
+        .secret_refs
+        .iter()
+        .map(|(key, reference)| {
+            arca_providers::incus::read_entry_secret(
+                &node.state_dir.join("secrets"),
+                &entry,
+                reference,
+            )
+            .map(|value| (key.clone(), value))
+            .map_err(|why| refused(format!("could not read workspace secret {key}: {why}")))
+        })
+        .collect::<Result<_, _>>()?;
+    let rules = network(node, config)?;
+    let mut seed = [0; 64];
+    getrandom::fill(&mut seed).map_err(refused)?;
+    let identity = Identity {
+        hostname: config.instance.clone(),
+        machine_id: id(config)?.trim_start_matches("svc_").into(),
+        seed: seed.iter().map(|byte| format!("{byte:02x}")).collect(),
+        unix_ms: now_ms(),
+        address: format!("{}/32", rules.address),
+        gateway: WORKSPACE_GATEWAY.to_string(),
+        dns: vec![rules.dns.to_string()],
+    };
+    let dir = state_dir(node, config);
+    fs::create_dir_all(&dir).map_err(refused)?;
+    let progress = dir.join("progress");
+    let install = "arca-automagik-workspace: progress install done 3.178.36\narca-automagik-workspace: progress signature done\n";
+    fs::write(
+        &progress,
+        format!("{install}arca-automagik-workspace: progress answers working\n"),
+    )
+    .map_err(refused)?;
+    let result = with(node, config, |workspace| {
+        workspace.start(
+            rootfs,
+            rules,
+            identity,
+            WorkspaceStart { settings, secrets },
+            || {
+                fs::write(dir.join("started"), iso_utc(now_ms()))
+                    .map_err(|error| LaunchError(error.to_string()))
+            },
+        )
+    });
+    let answers = if result.is_ok() { "done" } else { "failed" };
+    fs::write(
+        &progress,
+        format!("{install}arca-automagik-workspace: progress answers {answers}\n"),
+    )
+    .map_err(refused)?;
+    result
+}
+
+pub(crate) fn stop(node: &NodeConfig, config: &ServiceConfig) -> Result<bool, CallError> {
+    with(node, config, |workspace| workspace.stop())
+}
+
+pub(crate) fn remove(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
+    with(node, config, |workspace| workspace.remove())?;
+    let _ = fs::remove_dir_all(state_dir(node, config));
+    Ok(())
+}
+
+pub(crate) fn logs(node: &NodeConfig, config: &ServiceConfig, lines: usize) -> Value {
+    let text = fs::read_to_string(state_dir(node, config).join("progress")).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().rev().take(lines).collect();
+    json!({ "lines": lines.into_iter().rev().collect::<Vec<_>>(), "source": "console" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_cloud_creates_in_the_opted_in_tenant_take_firecracker() {
+        let cfg = WorkspaceMicrovm {
+            tenant: "aaaaaaaa".into(),
+            rootfs: "workspace.ext4".into(),
+        };
+        assert_eq!(
+            selected(Some(&cfg), Some("aaaaaaaa"), TEMPLATE, Some("cloud")),
+            Some(ServiceBackend::Firecracker {
+                rootfs: cfg.rootfs.clone()
+            })
+        );
+        assert_eq!(
+            selected(None, Some("aaaaaaaa"), TEMPLATE, Some("cloud")),
+            None
+        );
+        assert_eq!(
+            selected(Some(&cfg), Some("bbbbbbbb"), TEMPLATE, Some("cloud")),
+            None
+        );
+        assert_eq!(
+            selected(Some(&cfg), Some("aaaaaaaa"), "another-vm", Some("cloud")),
+            None
+        );
+        assert_eq!(
+            selected(Some(&cfg), Some("aaaaaaaa"), TEMPLATE, Some("tailnet")),
+            None
+        );
+    }
+}

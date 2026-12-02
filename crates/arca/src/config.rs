@@ -491,6 +491,9 @@ pub struct KernelConfig {
     /// tenants, each in its own restricted project on the managed service bridge.
     #[serde(default)]
     pub tenants: Option<TenantsConfig>,
+    /// Cold-boot new Cloud Automagik workspaces in this tenant on Firecracker.
+    #[serde(default)]
+    pub workspace_microvm: Option<WorkspaceMicrovm>,
     /// The private addresses named services of the node's own project may reach through the node, each on one tcp
     /// port. Empty by default: a service's network rules reject every private range. An entry alone opens nothing: the
     /// service's create runs only from a proposal the owner approved, whose card shows the address.
@@ -506,6 +509,13 @@ pub struct KernelConfig {
     /// Ceph client that reads it. Absent, the node refuses `instance_import` when it is proposed.
     #[serde(default)]
     pub instance_import: Option<InstanceImportConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceMicrovm {
+    pub tenant: String,
+    pub rootfs: String,
 }
 
 /// The `kernel.instanceImport` key. `sourcePool` is the one Ceph pool an import reads disks from; `cephClient` (default
@@ -1589,6 +1599,23 @@ fn dotted(parent: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn workspace_microvm_is_an_optional_node_opt_in() {
+        let base = serde_json::json!({"droiddProjects": []});
+        let normal: KernelConfig = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(normal.workspace_microvm, None);
+        let mut opted_in = base;
+        opted_in["workspaceMicrovm"] = serde_json::json!({
+            "tenant": "aaaaaaaa",
+            "rootfs": "workspace.ext4"
+        });
+        let config: KernelConfig = serde_json::from_value(opted_in).unwrap();
+        let workspace = config.workspace_microvm.unwrap();
+        assert_eq!(workspace.tenant, "aaaaaaaa");
+        assert_eq!(workspace.rootfs, "workspace.ext4");
+    }
+
     use super::*;
 
     /// A config file in a fresh directory under the system's temporary directory, removed when dropped.

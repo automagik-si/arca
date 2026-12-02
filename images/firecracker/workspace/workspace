@@ -1,0 +1,66 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+mount_data() {
+  if mountpoint -q /data; then return; fi
+  local kind signatures rc=0
+  kind=$(blkid -p -s TYPE -o value /dev/vdb) || rc=$?
+  if [[ $rc == 2 ]]; then
+    signatures=$(wipefs --noheadings -O TYPE /dev/vdb)
+    [[ -z $signatures ]]
+    mkfs.ext4 -q /dev/vdb
+  elif [[ $rc != 0 || $kind != ext4 ]]; then
+    echo "The workspace disk has an unrecognized signature" >&2
+    return 1
+  fi
+  mount -t ext4 /dev/vdb /data
+}
+
+start() {
+  mount_data
+  install -d -m 0700 -o workspace -g workspace \
+    /data/automagik /data/automagik/gate-view /data/automagik/workspace /data/gate /data/caller-keys
+  jq -r '
+    .settings as $settings |
+    ((.secrets.AUTOMAGIK_GATE_CLOUD // "") | if length == 0 then {} else fromjson end) as $override |
+    ($settings + $override) as $gate |
+    def line($key; $v):
+      if ($v | type) == "string" and ($v | test("^[!-~]*$"))
+      then "\($key)=\($v | @json)" else error("invalid workspace environment value") end;
+    line("AUTOMAGIK_GATE_ORIGIN"; $gate.publicUrl),
+    ($settings | keys[] | select(startswith("AUTOMAGIK_GATE_CLOUD_")) | . as $key | line($key; $gate[$key]))
+  ' /run/arca/workspace.json >/run/arca/gate.env
+  grep '^AUTOMAGIK_GATE_CLOUD_WORKSPACE=' /run/arca/gate.env >/run/arca/dsh.env
+  # Keep the launcher's credentials in memory. The app's regular data lives on the disk.
+  install -d -m 0700 -o workspace -g workspace /run/workspace-secrets
+  jq -rj '.secrets.GITHUB_TOKEN // empty' /run/arca/workspace.json >/run/workspace-secrets/GITHUB_TOKEN
+  chown workspace:workspace /run/workspace-secrets/GITHUB_TOKEN
+  chmod 0400 /run/workspace-secrets/GITHUB_TOKEN
+  local address
+  address=$(ip -4 -o addr show scope global | awk 'NR==1 {split($4, ip, "/"); print ip[1]}')
+  [[ -n $address ]]
+  install -d /run/systemd/system/arca-workspace-relay.socket.d
+  chmod 0755 /run/systemd/system/arca-workspace-relay.socket.d
+  printf '[Socket]\nListenStream=%s:3082\n' "$address" \
+    >/run/systemd/system/arca-workspace-relay.socket.d/listen.conf
+  systemctl daemon-reload
+  systemctl start arca-workspace-dsh.service arca-workspace-gate.service arca-workspace-relay.socket
+}
+
+case "${1:-}" in
+  start) start ;;
+  ready)
+    test -s /data/automagik/gate-view/launch-url
+    test "$(curl --silent --max-time 1 --output /dev/null --write-out '%{http_code}' http://127.0.0.1:3082/)" = 401
+    ;;
+  stop)
+    systemctl stop arca-workspace-relay.socket arca-workspace-relay.service \
+      arca-workspace-gate.service arca-workspace-dsh.service
+    if mountpoint -q /data; then
+      sync -f /data
+      umount /data
+    fi
+    ;;
+  *) exit 2 ;;
+esac

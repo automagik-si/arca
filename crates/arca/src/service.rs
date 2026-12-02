@@ -479,6 +479,8 @@ pub struct ServiceConfig {
     /// Present on a virtual machine. A container's record never carries the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm: Option<Vm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<ServiceBackend>,
     /// Present on a service in a tenant. A service of the node's own project never carries the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<TenantRef>,
@@ -528,6 +530,12 @@ pub struct ServiceConfig {
     /// The connector kind named by its template. Older records fall back to their template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connector: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ServiceBackend {
+    Firecracker { rootfs: String },
 }
 
 pub(crate) fn fresh_id() -> Result<String, getrandom::Error> {
@@ -1338,7 +1346,7 @@ impl Plugin for Service {
 
     fn apply(ctx: &mut Ctx<'_>, cfg: &ServiceConfig) -> Result<(), PluginError> {
         // An adopted instance is owned through its adopt entry. The service record never writes it.
-        if cfg.adopted {
+        if cfg.adopted || cfg.backend.is_some() {
             return Ok(());
         }
         if let Some(key) = cfg.limits.as_ref().and_then(Limits::invalid_io_limit) {
