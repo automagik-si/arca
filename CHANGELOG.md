@@ -4,6 +4,11 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.60.0 (2026-12-02)
+
+- Merge pull request #393 from automagik-si/fix/339-uid-pool-ranges
+- Merge pull request #392 from automagik-si/feat/366-all-fc-2-import-workspace
+
 ## 0.59.0 (2026-12-02)
 
 - Merge pull request #391 from automagik-si/feat/366-all-fc-1-every-tenant
