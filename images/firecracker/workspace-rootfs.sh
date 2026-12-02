@@ -23,7 +23,7 @@ cosign verify-attestation --type slsaprovenance1 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/automagik-si/automagik/' \
   "$image" >/dev/null
-printf '%s  %s\n' b48e2684f565db0777a7b02f384975364c34d6154312787ef816a0b1f30a1f46 "$node" | sha256sum -c -
+printf '%s  %s\n' dbf5b8665dec15e59e6359a517fefb47b23fdb9152d8def975b9bca3dfc6d355 "$node" | sha256sum -c -
 docker pull --platform linux/amd64 "$image"
 [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$image") == "$version $revision" ]]
 container=$(docker create --platform linux/amd64 "$image")
