@@ -45,6 +45,7 @@ fn scratch() -> std::path::PathBuf {
 
 fn config() -> FirecrackerConfig {
     FirecrackerConfig {
+        uid_range: 0,
         kernel: "vmlinux-6.18.65".to_string(),
         rootfs: "rootfs-ubuntu24.ext4".to_string(),
         subnet: "10.217.0.0/24".to_string(),
@@ -66,7 +67,6 @@ fn launcher(helper: &FakeHelper) -> FirecrackerLauncher {
     let launcher = FirecrackerLauncher::with_waits(
         Box::new(helper.clone()),
         POOL,
-        0,
         &config(),
         &[(2, 4096)],
         waits(),
@@ -121,12 +121,11 @@ fn a_class_snapshot_is_made_once_from_a_boot_and_never_resumed() {
         matches!(&commands[0], Command::List { pool } if pool == POOL),
         "old jails first: {commands:?}"
     );
-    assert!(
-        commands
-            .iter()
-            .any(|command| matches!(command, Command::NetUp { pool, subnet }
-        if pool == POOL && *subnet == Subnet::parse("10.217.0.0/24").expect("subnet")))
-    );
+    let expected_subnet = Subnet::parse(&config().subnet).expect("subnet");
+    assert!(commands.iter().any(
+        |command| matches!(command, Command::NetUp { pool, subnet, users: 0 }
+        if pool == POOL && *subnet == expected_subnet)
+    ));
     let boot = commands
         .iter()
         .find_map(|command| match command {
@@ -438,8 +437,9 @@ fn the_root_helper_refuses_anything_outside_its_command_set() {
         );
     }
     for accepted in [
-        "net-up acme 10.217.0.0/24",
         "net-down acme",
+        "reconcile",
+        "reconcile acme second",
         "key acme vmlinux-6.18.65 rootfs-ubuntu24.ext4 2 4096 0123456789abcdef",
         "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux rootfs.ext4 10.217.0.0/24 0 0",
         "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 63 0",
@@ -453,6 +453,10 @@ fn the_root_helper_refuses_anything_outside_its_command_set() {
             Command::parse(&words(accepted)).unwrap_or_else(|why| panic!("{accepted:?}: {why}"));
         assert_eq!(command.args(), words(accepted), "args read back");
     }
+    let subnet = config().subnet;
+    let command = format!("net-up acme {subnet} 0");
+    let parsed = Command::parse(&words(&command)).expect("net-up with a UID range");
+    assert_eq!(parsed.args(), words(&command));
 }
 
 #[test]
@@ -545,15 +549,9 @@ async fn a_pool_runs_jobs_on_restored_machines_and_no_state_leaks() {
     let helper = FakeHelper::with_github(&dir.join("fc"), github.clone());
     let made = helper.clone();
     let launcher = tokio::task::spawn_blocking(move || {
-        let launcher = FirecrackerLauncher::with_waits(
-            Box::new(made),
-            POOL,
-            0,
-            &config(),
-            &[(2, 8192)],
-            waits(),
-        )
-        .expect("launcher");
+        let launcher =
+            FirecrackerLauncher::with_waits(Box::new(made), POOL, &config(), &[(2, 8192)], waits())
+                .expect("launcher");
         assert!(launcher.wait_classes(Duration::from_secs(10)));
         launcher
     })
@@ -703,7 +701,6 @@ fn a_class_whose_snapshot_fails_is_retried_in_the_background_and_takes_no_job_un
     let launcher = FirecrackerLauncher::with_waits(
         Box::new(helper.clone()),
         POOL,
-        0,
         &config(),
         &[(2, 4096)],
         waits(),
@@ -741,7 +738,6 @@ fn a_launcher_dropped_during_a_class_boot_ends_it_without_waiting() {
     let launcher = FirecrackerLauncher::with_waits(
         Box::new(helper.clone()),
         POOL,
-        0,
         &config(),
         &[(2, 4096)],
         waits(),
@@ -810,7 +806,7 @@ async fn the_sweep_never_ends_a_class_boot_under_way() {
     helper.not_ready(30);
     let made = helper.clone();
     let launcher = tokio::task::spawn_blocking(move || {
-        FirecrackerLauncher::with_waits(Box::new(made), POOL, 0, &config(), &[(2, 8192)], waits())
+        FirecrackerLauncher::with_waits(Box::new(made), POOL, &config(), &[(2, 8192)], waits())
             .expect("launcher")
     })
     .await
@@ -878,14 +874,16 @@ async fn the_sweep_never_ends_a_class_boot_under_way() {
 }
 
 #[test]
-fn a_pools_jails_carry_its_index_for_their_users() {
+fn a_pools_jails_carry_its_reserved_uid_range() {
     let dir = scratch();
     let helper = FakeHelper::new(&dir);
     let launcher = FirecrackerLauncher::with_waits(
         Box::new(helper.clone()),
         POOL,
-        7,
-        &config(),
+        &FirecrackerConfig {
+            uid_range: 7,
+            ..config()
+        },
         &[(2, 4096)],
         waits(),
     )
@@ -893,6 +891,11 @@ fn a_pools_jails_carry_its_index_for_their_users() {
     assert!(launcher.wait_classes(Duration::from_secs(10)));
     launcher.create(&spec("acme-0-00000700")).expect("create");
     let commands = helper.commands();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::NetUp { users: 7, .. }))
+    );
     assert!(
         commands
             .iter()
@@ -913,7 +916,6 @@ fn a_kept_snapshot_is_used_although_its_boot_jail_did_not_end() {
     let launcher = FirecrackerLauncher::with_waits(
         Box::new(helper.clone()),
         POOL,
-        0,
         &config(),
         &[(2, 4096)],
         waits(),
@@ -1011,7 +1013,6 @@ impl Bench {
                 _alive: alive,
             }),
             POOL,
-            0,
             &config(),
             classes,
             waits(),

@@ -959,10 +959,20 @@ pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
     check_update(&config.update)?;
     if let Some(runners) = &config.runners {
         let mut names = std::collections::BTreeSet::new();
+        let mut ranges = std::collections::BTreeSet::new();
         for pool in &runners.pools {
             pool.check().map_err(ConfigError::Runners)?;
             if !names.insert(pool.name.as_str()) {
                 return Err(ConfigError::Runners("two pools share a name".to_string()));
+            }
+            if pool.launcher == arca_runners::LauncherKind::Firecracker
+                && let Some(firecracker) = &pool.firecracker
+                && !ranges.insert(firecracker.uid_range)
+            {
+                return Err(ConfigError::Runners(format!(
+                    "two Firecracker pools share uidRange {}",
+                    firecracker.uid_range
+                )));
             }
         }
     }
@@ -1666,6 +1676,54 @@ mod tests {
             "tokens": { "hashDir": "/nonexistent/tokens" },
             "kernel": { "droiddProjects": ["droid"] }
         })
+    }
+
+    #[test]
+    fn firecracker_uid_ranges_follow_pool_names_across_config_order() {
+        use serde_json::json;
+        let node = plain();
+        let original = json!({
+            "name": "acme", "binding": "example", "launcher": "firecracker",
+            "budget": {"cpu": 2, "memory": "2GiB"},
+            "classes": [{"labels": ["example"], "cpu": 2, "memory": "2GiB", "max": 1}],
+            "firecracker": {
+                "kernel": "vmlinux", "rootfs": "root.ext4",
+                "subnet": format!("{}/24", std::net::Ipv4Addr::new(10, 0, 0, 0)),
+            },
+        });
+        let mut second = original.clone();
+        second["name"] = json!("second");
+        second["firecracker"]["uidRange"] = json!(1);
+        let ranges = |pools| {
+            let mut node = node.clone();
+            node["runners"] = json!({"pools": pools});
+            let file = ConfigFile::new("runner-ranges", &node);
+            load(&file.0).map(|cfg| {
+                cfg.runners
+                    .unwrap()
+                    .pools
+                    .into_iter()
+                    .map(|pool| (pool.name, pool.firecracker.unwrap().uid_range))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            })
+        };
+        let expected =
+            std::collections::BTreeMap::from([("acme".to_string(), 0), ("second".to_string(), 1)]);
+        assert_eq!(
+            ranges([original.clone(), second.clone()]).unwrap(),
+            expected
+        );
+        assert_eq!(
+            ranges([second.clone(), original.clone()]).unwrap(),
+            expected
+        );
+        second["firecracker"]["uidRange"] = json!(0);
+        assert!(
+            ranges([original, second])
+                .unwrap_err()
+                .to_string()
+                .contains("share uidRange 0")
+        );
     }
 
     #[test]

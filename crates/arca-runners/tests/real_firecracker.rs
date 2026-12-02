@@ -39,6 +39,7 @@ fn launcher() -> (FirecrackerLauncher, f64, MachineSpec) {
         .map(str::to_string)
         .collect::<Vec<_>>();
     let config = FirecrackerConfig {
+        uid_range: 0,
         kernel: env("ARCA_FC_KERNEL", "vmlinux-6.18.65"),
         rootfs: env("ARCA_FC_ROOTFS", "rootfs.ext4"),
         subnet: "10.217.0.0/24".to_string(),
@@ -51,7 +52,6 @@ fn launcher() -> (FirecrackerLauncher, f64, MachineSpec) {
     let launcher = FirecrackerLauncher::new(
         Box::new(ExecHelper::new(helper).expect("helper")),
         "lab",
-        0,
         &config,
         &[(cpu, mib)],
     )
