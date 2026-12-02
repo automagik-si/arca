@@ -41,6 +41,11 @@ pub(super) fn plan(node: &NodeConfig, entries: &[Entry], args: &Value) -> Result
         .into_iter()
         .find(|(_, s)| s.name == name)
         .ok_or_else(|| service_not_found(format!("service {name}: not found")))?;
+    if service.backend.is_some() {
+        return Err(crate::workspace::refused(
+            "service_update cannot apply VM settings to a Firecracker workspace",
+        ));
+    }
     let vm = service
         .vm
         .as_ref()
@@ -331,6 +336,11 @@ impl ServiceHandler {
                     && !service.adopted
             })
             .ok_or_else(|| said("the service's record changed before the update"))?;
+        if service.backend.is_some() {
+            return Err(crate::workspace::refused(
+                "Firecracker workspaces take updates from the Automagik server lane; use updateNow",
+            ));
+        }
         let old_vm = service.vm.as_ref().expect("VM record");
         let template =
             service::load_template(&self.cfg.state_dir.join("templates"), &service.template)
