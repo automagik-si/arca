@@ -2,6 +2,8 @@ use super::*;
 use serde::Serialize;
 use std::fmt::Write as _;
 
+mod import;
+
 pub const DATA_DISK: &str = "data";
 pub(super) const MARK: &str = "workspace/";
 const BRIDGE: &str = "arcak-svcbr";
@@ -12,6 +14,12 @@ const NAMESPACE: &str = "arca-workspaces";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceCommand {
     Create(String),
+    Import {
+        id: String,
+        source: String,
+        ticket: String,
+    },
+    ImportReady(String),
     RootfsExists(String),
     Boot {
         id: String,
@@ -83,6 +91,12 @@ impl WorkspaceCommand {
         };
         Ok(match words {
             ["create", name] => Self::Create(id(name)?),
+            ["import", name, source, ticket] => Self::Import {
+                id: id(name)?,
+                source: import::source_name(source)?,
+                ticket: id(ticket)?,
+            },
+            ["import-ready", name] => Self::ImportReady(id(name)?),
             ["rootfs-exists", rootfs] => Self::RootfsExists(file_ok(rootfs)?),
             ["boot", name, kernel, rootfs, net] => Self::Boot {
                 id: id(name)?,
@@ -102,6 +116,12 @@ impl WorkspaceCommand {
         let args = |verb: &str, id: &String| vec![verb.into(), id.clone()];
         match self {
             Self::Create(id) => args("create", id),
+            Self::Import { id, source, ticket } => {
+                let mut words = args("import", id);
+                words.extend([source.clone(), ticket.clone()]);
+                words
+            }
+            Self::ImportReady(id) => args("import-ready", id),
             Self::RootfsExists(rootfs) => args("rootfs-exists", rootfs),
             Self::Boot {
                 id,
@@ -385,6 +405,11 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
             sh("rbd", &args)?;
             Ok(String::new())
         }
+        WorkspaceCommand::Import { id, source, ticket } => {
+            import::copy(settings, id, source, ticket)?;
+            Ok(String::new())
+        }
+        WorkspaceCommand::ImportReady(id) => import::ready(id),
         WorkspaceCommand::RootfsExists(rootfs) => {
             Ok(settings.images.join(rootfs).is_file().to_string())
         }
@@ -488,5 +513,32 @@ mod tests {
         let command =
             Command::Workspace(WorkspaceCommand::Clean(format!("svc_{}", "a".repeat(32))));
         assert_eq!(Command::parse(&command.args()), Ok(command));
+    }
+
+    #[test]
+    fn import_argv_names_one_incus_block_image_and_workspace() {
+        let id = format!("svc_{}", "a".repeat(32));
+        let ticket = format!("svc_{}", "b".repeat(32));
+        let source = "virtual-machine_project_workspace.block";
+        let command = Command::Workspace(WorkspaceCommand::Import {
+            id: id.clone(),
+            source: source.into(),
+            ticket: ticket.clone(),
+        });
+        assert_eq!(
+            command.args(),
+            ["workspace", "import", &id, source, &ticket]
+        );
+        assert_eq!(Command::parse(&command.args()), Ok(command));
+        for invalid in [
+            "pool/virtual-machine_example.block",
+            "virtual-machine_example@s.block",
+            "virtual-machine_example",
+        ] {
+            let words = ["workspace", "import", &id, invalid, &ticket].map(str::to_owned);
+            assert!(Command::parse(&words).is_err());
+        }
+        let ready = Command::Workspace(WorkspaceCommand::ImportReady(id));
+        assert_eq!(Command::parse(&ready.args()), Ok(ready));
     }
 }

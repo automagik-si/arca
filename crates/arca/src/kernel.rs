@@ -267,7 +267,11 @@ impl Kernel {
             .and_then(|object| object.uuid)
     }
 
-    fn service_id(&self, entry: &EntryId, config: &crate::service::ServiceConfig) -> String {
+    pub(crate) fn service_id(
+        &self,
+        entry: &EntryId,
+        config: &crate::service::ServiceConfig,
+    ) -> String {
         config.id.clone().unwrap_or_else(|| {
             crate::service::legacy_id(&self.store.signer(), &entry.0, config.created)
         })

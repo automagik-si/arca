@@ -37,7 +37,7 @@ pub enum Scope {
     Doctor,
     Operator,
     /// Above `Operator`, and held by one token per node: the token whose holder may approve a plan from the terminal of a
-    /// client that can ask (MCP elicitation). No verb needs it; it admits every verb an operator does.
+    /// client that can ask (MCP elicitation). It can also switch a Cloud workspace backend.
     Admin,
 }
 
@@ -172,7 +172,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 104] = [
+static VERBS: [Verb; 105] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -1047,6 +1047,21 @@ static VERBS: [Verb; 104] = [
         params: instance_gated_params,
         result: instance_change_result,
         target: Target::Instance,
+    },
+    Verb {
+        name: "workspace_import",
+        summary: "Prepare a managed Cloud workspace VM for a host operator to copy, switch the service to Firecracker after the helper finishes, or roll back to the parked VM.",
+        class: VerbClass::L,
+        min_scope: Scope::Admin,
+        writes: true,
+        destructive: true,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_instance_change,
+        cut: no_cut,
+        params: workspace_import_params,
+        result: workspace_import_result,
+        target: Target::Node,
     },
     Verb {
         name: "tenant_create",
@@ -5811,6 +5826,27 @@ fn instance_change_result() -> Value {
         ("status", true, string()),
         ("changed", true, boolean()),
         ("message", true, string()),
+    ])
+}
+
+fn workspace_import_params() -> Value {
+    with_confirm(params(vec![
+        ("tenant", true, tenant_id_schema()),
+        (
+            "name",
+            true,
+            service_name_schema("The Cloud workspace service name."),
+        ),
+        ("phase", true, one_of(&["prepare", "commit", "rollback"])),
+    ]))
+}
+
+fn workspace_import_result() -> Value {
+    result(vec![
+        ("id", true, string()),
+        ("message", true, string()),
+        ("source", false, string()),
+        ("ticket", false, string()),
     ])
 }
 

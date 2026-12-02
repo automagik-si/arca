@@ -6357,6 +6357,7 @@ pub use service_update::{
     DEFAULT_HEALTH_SECONDS, MAX_HEALTH_SECONDS, OLD_ANSWERS_SECONDS, Probe as UpdateProbe,
     STEP_DEADLINE, UpdateOptions, digest_ok as service_digest_ok,
 };
+pub(crate) use service_wiring::failure_reason as service_apply_failure;
 #[path = "tenant_images.rs"]
 mod tenant_images;
 #[path = "tenants.rs"]
@@ -9218,6 +9219,19 @@ impl ServiceHandler {
                     .map(|(edge, cfg)| (edge.id, crate::route::linked(&cfg.incoming)))
                     .collect::<Vec<_>>();
                 let _write = self.writes.lock().map_err(|_| internal())?;
+                if crate::workspace::import::eligible(&config) {
+                    crate::workspace::import::check_lifecycle(&self.cfg, &config)?;
+                    let current = crate::workspace::record(
+                        lock(&self.kernel)?.entries(),
+                        &config.project,
+                        &config.instance,
+                    );
+                    if config.backend.is_some() != current.is_some() {
+                        return Err(service_refused(
+                            "the workspace backend changed; retry the removal",
+                        ));
+                    }
+                }
                 if config.backend.is_some() {
                     let current = crate::workspace::record(
                         lock(&self.kernel)?.entries(),
