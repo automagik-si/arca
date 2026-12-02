@@ -193,9 +193,9 @@ impl InstanceLifecycle {
 
     fn workspace_action(
         node: &crate::config::NodeConfig,
-        kernel: &Mutex<Kernel>,
         action: StateAction,
         record: &crate::service::ServiceConfig,
+        finish: impl FnOnce(crate::workspace::Starting) -> Result<(), CallError>,
     ) -> Result<Done, CallError> {
         let (changed, outcome) = match action {
             StateAction::Stop => {
@@ -210,6 +210,7 @@ impl InstanceLifecycle {
                 )
             }
             StateAction::Start => {
+                let lock = crate::workspace::start_lock(node, record)?;
                 let state = Self::workspace_state(node, record)?;
                 if state.status == "Running" {
                     return Ok(Done {
@@ -222,12 +223,13 @@ impl InstanceLifecycle {
                         outcome: "already_running",
                     });
                 }
-                crate::workspace::start(node, kernel, record)?;
+                finish(crate::workspace::start(node, record, lock)?)?;
                 (true, "started")
             }
             StateAction::Restart => {
                 crate::workspace::stop(node, record)?;
-                crate::workspace::start(node, kernel, record)?;
+                let lock = crate::workspace::start_lock(node, record)?;
+                finish(crate::workspace::start(node, record, lock)?)?;
                 (true, "restarted")
             }
         };
@@ -379,9 +381,12 @@ impl InstanceLifecycle {
         } else {
             None
         };
-        let _write = writes
-            .as_ref()
-            .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner));
+        let take_write = || {
+            writes
+                .as_ref()
+                .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner))
+        };
+        let mut write = take_write();
         let workspace = if writes.is_some() {
             let record = self
                 .workspace_record(project, instance)?
@@ -392,9 +397,11 @@ impl InstanceLifecycle {
         } else {
             None
         };
-        let mut last = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let take_lifecycle = || self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last = take_lifecycle();
         *last += 1;
         let id = format!("ia-{now_ms}-{}", *last);
+        let mut lifecycle = Some(last);
         self.append(&json!({
             "kind": "begin",
             "id": id,
@@ -414,7 +421,16 @@ impl InstanceLifecycle {
         })?;
         let outcome = if let Some(record) = &workspace {
             let (node, kernel) = self.workspace.as_ref().expect("workspace record");
-            Self::workspace_action(node, kernel, action, record).map_err(|refusal| Stopped {
+            Self::workspace_action(node, action, record, |starting| {
+                // The guest accepted the start. Only this workspace stays locked.
+                drop(lifecycle.take());
+                drop(write.take());
+                let ready = starting.wait();
+                write = take_write();
+                lifecycle = Some(take_lifecycle());
+                starting.finish(kernel, record, ready)
+            })
+            .map_err(|refusal| Stopped {
                 refusal,
                 uuid: None,
                 was: None,
@@ -471,7 +487,8 @@ impl InstanceLifecycle {
             eprintln!("arca: the end of instance action {id} was not journalled");
         }
         // The gate is not held while a guest is waited for: another instance's action need not wait for it.
-        drop(last);
+        drop(lifecycle);
+        drop(write);
         let mut done = match outcome {
             Ok(done) => done,
             Err(stopped) => return Err(stopped.refusal),
@@ -1236,19 +1253,17 @@ mod tests {
             'workspace inspect') printf '%s' '{"root":"/jail/root","running":true}';;
             *) exit 1;;
         esac"#;
-        let (incus, node, kernel, record) = workspace_fixture(&dir, helper);
+        let (incus, node, _kernel, record) = workspace_fixture(&dir, helper);
         let state = dir.join("workspace-microvms").join(record.entry_id());
         fs::create_dir_all(&state).unwrap();
         let progress = state.join("progress");
         let ready = "arca-automagik-workspace: progress answers done\n";
         fs::write(&progress, ready).unwrap();
 
-        let answer = InstanceLifecycle::workspace_action(
-            &node,
-            &Mutex::new(kernel),
-            StateAction::Start,
-            &record,
-        );
+        let answer =
+            InstanceLifecycle::workspace_action(&node, StateAction::Start, &record, |_| {
+                panic!("a running workspace needs no start")
+            });
         let progress = fs::read_to_string(progress).unwrap();
         drop(incus);
         fs::remove_dir_all(dir).unwrap();
@@ -1317,31 +1332,76 @@ mod tests {
                 }
             }
         });
+        let kernel = Arc::new(Mutex::new(kernel));
+        let family = ProjectFamily::new(["arcak-svc"], []).unwrap();
+        let lifecycle = Arc::new(
+            InstanceLifecycle::new(
+                incus.socket().into(),
+                family,
+                || Ok(Default::default()),
+                &dir,
+            )
+            .with_workspace(Arc::new(node), Arc::clone(&kernel)),
+        );
         let vsock = UnixListener::bind(dir.join(VSOCK_SOCKET)).unwrap();
+        let during_start = Arc::clone(&lifecycle);
+        let action_kernel = Arc::clone(&kernel);
+        let workspace = record.clone();
         let agent = std::thread::spawn(move || {
+            let writes = action_kernel.lock().unwrap().write_gate();
+            let mut gates_were_free = false;
+            let mut competing = Vec::new();
             for _ in 0..4 {
                 let mut stream = BufReader::new(vsock.accept().unwrap().0);
                 let mut line = String::new();
                 stream.read_line(&mut line).unwrap();
                 assert!(line.starts_with("CONNECT "));
                 stream.get_mut().write_all(b"OK 1\n").unwrap();
+                line.clear();
                 stream.read_line(&mut line).unwrap();
+                if matches!(
+                    serde_json::from_str::<arca_fc_agent::Request>(&line).unwrap(),
+                    arca_fc_agent::Request::WorkspaceReady
+                ) {
+                    if let Ok(_write) = writes.try_lock()
+                        && let Ok(_lifecycle) = during_start.gate.try_lock()
+                    {
+                        gates_were_free = true;
+                        let mut kernel = action_kernel.lock().unwrap();
+                        let mut config = kernel.entries()[0].config.clone();
+                        config["created"] = json!(42);
+                        kernel
+                            .propose(
+                                vec![EntryChange::Put(service_entry(
+                                    &workspace.entry_id(),
+                                    "arca.service",
+                                    config,
+                                ))],
+                                now_ms(),
+                            )
+                            .unwrap();
+                    }
+                    if gates_were_free {
+                        for action in [StateAction::Start, StateAction::Stop, StateAction::Restart]
+                        {
+                            competing.push(during_start.run(
+                                action,
+                                &workspace.project,
+                                &workspace.instance,
+                                "test",
+                                None,
+                                now_ms(),
+                            ));
+                        }
+                    }
+                }
                 stream
                     .get_mut()
                     .write_all(b"{\"ok\":true,\"ready\":true}\n")
                     .unwrap();
             }
+            (gates_were_free, competing)
         });
-
-        let kernel = Arc::new(Mutex::new(kernel));
-        let family = ProjectFamily::new(["arcak-svc"], []).unwrap();
-        let lifecycle = InstanceLifecycle::new(
-            incus.socket().into(),
-            family,
-            || Ok(Default::default()),
-            &dir,
-        )
-        .with_workspace(Arc::new(node), Arc::clone(&kernel));
         let answer = lifecycle
             .run(
                 StateAction::Start,
@@ -1354,11 +1414,27 @@ mod tests {
             .unwrap();
         assert_eq!(answer["status"], "Running");
         api.join().unwrap();
-        agent.join().unwrap();
+        let (gates_were_free, competing) = agent.join().unwrap();
+        assert!(gates_were_free, "readiness must leave both node gates free");
+        assert_eq!(competing.len(), 3);
+        for result in competing {
+            assert!(matches!(result, Err(CallError::Refused { code, message })
+                if code == "WorkspaceMicrovm" && message.contains("still starting")));
+        }
         assert_eq!(fs::read_to_string(dir.join("booted")).unwrap(), expected);
         assert_eq!(
             kernel.lock().unwrap().entries()[0].config["backend"]["rootfs"],
             expected
+        );
+        assert_eq!(kernel.lock().unwrap().entries()[0].config["created"], 42);
+        let progress = dir
+            .join("workspace-microvms")
+            .join(record.entry_id())
+            .join("progress");
+        assert!(
+            fs::read_to_string(progress)
+                .unwrap()
+                .ends_with("progress answers done\n")
         );
         drop(lifecycle);
         drop(kernel);

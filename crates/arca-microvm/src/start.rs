@@ -1,6 +1,6 @@
 //! Boot a workspace and deliver its settings before the app can start.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use arca_fc_agent::{Identity, Request, WorkspaceStart};
@@ -9,6 +9,21 @@ use arca_runners::firecracker::helper::{VSOCK_SOCKET, WorkspaceCommand, Workspac
 use arca_runners::launcher::LaunchError;
 
 use crate::Workspace;
+
+pub struct Starting(PathBuf);
+
+impl Starting {
+    pub fn wait(&self) -> Result<(), LaunchError> {
+        self.wait_with(guest)
+    }
+
+    pub(crate) fn wait_with(
+        &self,
+        ready: impl FnOnce(&Path, &Request) -> Result<(), LaunchError>,
+    ) -> Result<(), LaunchError> {
+        ready(&self.0, &Request::WorkspaceReady)
+    }
+}
 
 impl Workspace<'_> {
     pub fn update_now(&self) -> Result<(), LaunchError> {
@@ -28,7 +43,7 @@ impl Workspace<'_> {
         identity: Identity,
         settings: WorkspaceStart,
         booted: impl FnOnce() -> Result<(), LaunchError>,
-    ) -> Result<(), LaunchError> {
+    ) -> Result<Starting, LaunchError> {
         self.start_with(
             rootfs,
             network,
@@ -51,7 +66,7 @@ impl Workspace<'_> {
         settings: WorkspaceStart,
         boot: impl FnOnce(&Path, &Identity) -> Result<(), LaunchError>,
         mut agent: impl FnMut(&Path, &Request) -> Result<(), LaunchError>,
-    ) -> Result<(), LaunchError> {
+    ) -> Result<Starting, LaunchError> {
         let root = self
             .run(&WorkspaceCommand::Boot {
                 id: self.id.into(),
@@ -64,7 +79,7 @@ impl Workspace<'_> {
         agent(&root, &Request::Hello)?;
         agent(&root, &Request::Identity(identity))?;
         agent(&root, &Request::WorkspaceStart(settings))?;
-        agent(&root, &Request::WorkspaceReady)
+        Ok(Starting(root))
     }
 }
 
