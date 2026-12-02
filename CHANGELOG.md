@@ -4,6 +4,12 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.61.0 (2026-12-02)
+
+- Merge pull request #397 from automagik-si/feat/ing-g1-edge-tsnet-spike
+- Merge pull request #395 from automagik-si/feat/one-ui-1b-self-hosted-ui
+- Merge pull request #394 from automagik-si/feat/366-all-fc-3-follower
+
 ## 0.60.0 (2026-12-02)
 
 - Merge pull request #393 from automagik-si/fix/339-uid-pool-ranges
