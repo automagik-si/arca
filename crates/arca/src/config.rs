@@ -491,7 +491,7 @@ pub struct KernelConfig {
     /// tenants, each in its own restricted project on the managed service bridge.
     #[serde(default)]
     pub tenants: Option<TenantsConfig>,
-    /// Opt new Cloud Automagik workspaces in this tenant into Firecracker and set the preferred root image on start.
+    /// Use Firecracker for new Cloud Automagik workspaces and set the preferred root image on start.
     #[serde(default)]
     pub workspace_microvm: Option<WorkspaceMicrovm>,
     /// The private addresses named services of the node's own project may reach through the node, each on one tcp
@@ -514,7 +514,8 @@ pub struct KernelConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceMicrovm {
-    pub tenant: String,
+    /// Restrict new Firecracker workspaces to this tenant when set.
+    pub tenant: Option<String>,
     pub rootfs: String,
 }
 
@@ -1612,7 +1613,16 @@ mod tests {
         });
         let config: KernelConfig = serde_json::from_value(opted_in).unwrap();
         let workspace = config.workspace_microvm.unwrap();
-        assert_eq!(workspace.tenant, "aaaaaaaa");
+        assert_eq!(workspace.tenant.as_deref(), Some("aaaaaaaa"));
+        assert_eq!(workspace.rootfs, "workspace.ext4");
+
+        let config: KernelConfig = serde_json::from_value(serde_json::json!({
+            "droiddProjects": [],
+            "workspaceMicrovm": {"rootfs": "workspace.ext4"}
+        }))
+        .unwrap();
+        let workspace = config.workspace_microvm.unwrap();
+        assert_eq!(workspace.tenant, None);
         assert_eq!(workspace.rootfs, "workspace.ext4");
     }
 

@@ -9674,8 +9674,7 @@ impl ServiceHandler {
                     let mut config =
                         vm_service_config(&name, &content, args.get("settings"), place, pool, now)?;
                     config.destinations = destinations.clone();
-                    config.backend =
-                        crate::workspace::select(&self.cfg, tenant_id, &config, &all_entries)?;
+                    config.backend = crate::workspace::select(&self.cfg, tenant_id, &config);
                     let deploy =
                         tenants::open_deploy(&self.cfg, tenant.as_ref(), &args, caller, &id, now)?;
                     self.place_in_tenant(&mut config, tenant.as_ref(), &all_entries, deploy);

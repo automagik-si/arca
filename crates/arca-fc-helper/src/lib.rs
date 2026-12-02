@@ -56,8 +56,10 @@ pub const GUEST_MAC: &str = "06:00:0a:d9:00:02";
 pub const POOLS: u32 = 256;
 /// The jail users of one pool: one per slot of the largest subnet, a `/16`.
 pub const POOL_USERS: u32 = 1 << 14;
-/// How many jail users the helper hands out from `uidBase`: `uidBase` to `uidBase + JAIL_USERS - 1`.
+/// How many runner jail users the helper hands out from `uidBase`.
 pub const JAIL_USERS: u32 = POOLS * POOL_USERS;
+/// Keep the original workspace UID reserved, then allow one UID per address in the managed /24.
+const WORKSPACE_USERS: u32 = 1 << 8;
 /// Where Firecracker's standard output and error go (the guest's serial console among them): nowhere on disk.
 pub const JAILER_OUTPUT: &str = "/dev/null";
 /// The umask the helper sets before anything else: a mode it makes is its own, never its caller's (a service manager's
@@ -106,8 +108,8 @@ pub struct Settings {
     pub store: PathBuf,
     /// The kernels and root files a pool names.
     pub images: PathBuf,
-    /// The first jail user: a jail's user follows from its `/30` ([`jail_uid`]), `uidBase` to
-    /// `uidBase + JAIL_USERS - 1`, a range no other user of the host may have.
+    /// The first jail user. Reserve `uidBase` through `uidBase + JAIL_USERS + WORKSPACE_USERS`
+    /// for the helper, including the original workspace UID at `uidBase + JAIL_USERS`.
     pub uid_base: u32,
     pub gid: u32,
 }
@@ -117,14 +119,15 @@ impl Settings {
     /// and closed to writes by anyone else (a root-owned sticky folder such as `/tmp` aside), as the jailer's guide
     /// asks; and a jail user range clear of root and system users.
     pub fn check(&self) -> Result<(), String> {
+        let jail_users = JAIL_USERS + 1 + WORKSPACE_USERS;
         if self.uid_base < 1000
             || self
                 .uid_base
-                .checked_add(JAIL_USERS)
+                .checked_add(jail_users - 1)
                 .is_none_or(|end| end > i32::MAX as u32)
         {
             return Err(format!(
-                "uidBase {} leaves no room for {JAIL_USERS} jail users above the system's",
+                "uidBase {} leaves no room for {jail_users} jail users above the system's",
                 self.uid_base
             ));
         }
@@ -1131,6 +1134,19 @@ pub fn new_jail(
     new_jail_then(settings, pool, name, || ())
 }
 
+fn start_lock(settings: &Settings) -> Result<rustix::fd::OwnedFd, String> {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    let path = settings.jails.join(START_LOCK);
+    rustix::fs::open(
+        &path,
+        OFlags::RDONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .and_then(|lock| rustix::fs::fchmod(&lock, Mode::from_raw_mode(0o600)).map(|()| lock))
+    .and_then(|lock| rustix::fs::flock(&lock, FlockOperation::LockExclusive).map(|()| lock))
+    .map_err(|error| format!("{}: {error}", path.display()))
+}
+
 /// [`new_jail`], which calls `between` once the jail's folder is made and before its lock is held: for a test of what
 /// an end and another start of the same name may do meanwhile.
 pub fn new_jail_then(
@@ -1139,7 +1155,6 @@ pub fn new_jail_then(
     name: &str,
     between: impl FnOnce(),
 ) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
-    use rustix::fs::{FlockOperation, Mode, OFlags};
     use std::os::unix::fs::DirBuilderExt as _;
     let jail = settings.jail(name);
     let root = jail.join("root");
@@ -1152,15 +1167,7 @@ pub fn new_jail_then(
     // in the jails' folder, 0600 and so the helper's (root's) alone, made when missing and never removed, from before it
     // looks for the name until it holds the new folder's lock, so no other start can make the name again meanwhile. An
     // end in between finds no mark yet and refuses, ending nothing. So the lock taken is on the folder this start made.
-    let starting = settings.jails.join(START_LOCK);
-    let making = rustix::fs::open(
-        &starting,
-        OFlags::RDONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .and_then(|making| rustix::fs::fchmod(&making, Mode::from_raw_mode(0o600)).map(|()| making))
-    .and_then(|making| rustix::fs::flock(&making, FlockOperation::LockExclusive).map(|()| making))
-    .map_err(|error| format!("{}: {error}", starting.display()))?;
+    let making = start_lock(settings)?;
     if fs::symlink_metadata(&jail).is_ok() {
         return Err(format!("the jail {name} exists already"));
     }
@@ -1354,7 +1361,7 @@ fn end_locked(
     let jail = settings.jail(name);
     end_cgroup(cgroups, &cgroup(cgroups, name)).map_err(|why| format!("the jail {name}: {why}"))?;
     if pool == workspace::MARK {
-        workspace::clean_tap(&jail, name)?;
+        workspace::clean_tap(settings, &jail, name)?;
     } else {
         end_tap(&jail.join("arca-slot"), net, ip, pool)?;
     }

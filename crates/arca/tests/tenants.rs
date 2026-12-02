@@ -745,7 +745,7 @@ fn a_machine_gone_before_its_state_is_read_is_no_problem() {
 mod token_binding;
 
 #[test]
-fn cloud_workspace_create_uses_the_opt_in_and_records_the_backend() {
+fn cloud_workspace_create_can_use_firecracker_in_both_tenants() {
     let template_name = "cloud-automagik-workspace";
     let mut caps = policy();
     caps["defaultCaps"]["virtualMachines"] = json!(2);
@@ -766,7 +766,7 @@ fn cloud_workspace_create_uses_the_opt_in_and_records_the_backend() {
     template["ports"] = json!([3082]);
     template["settings"] = json!({"reach": "cloud"});
     rig.template(template_name, template);
-    let rig = rig.restart();
+    let mut rig = rig.restart();
     let create = |rig: &Rig, tenant: &str, name: &str| {
         rig.call_as(
             "service_create",
@@ -777,8 +777,24 @@ fn cloud_workspace_create_uses_the_opt_in_and_records_the_backend() {
     let made = create(&rig, A, "workspace").unwrap();
     assert_eq!(made["state"], "stopped");
     assert!(made["ipv4"].is_string());
-    assert_eq!(refusal(create(&rig, A, "second")).0, "WorkspaceMicrovm");
     assert_eq!(create(&rig, B, "workspace").unwrap()["state"], "stopped");
+
+    rig.kernel_config["workspaceMicrovm"] = json!({"rootfs": "workspace.ext4"});
+    let mut rig = rig.restart();
+    let second_a = create(&rig, A, "second").unwrap();
+    let second_b = create(&rig, B, "second").unwrap();
+    assert_eq!(second_a["state"], "stopped");
+    assert_eq!(second_b["state"], "stopped");
+    assert!(second_a["ipv4"].is_string() && second_b["ipv4"].is_string());
+    assert_ne!(second_a["ipv4"], second_b["ipv4"]);
+    assert_ne!(made["ipv4"], second_a["ipv4"]);
+    let (code, _, room) = listed(create(&rig, A, "third"));
+    assert_eq!(code, "capacity");
+    assert_eq!(
+        room,
+        json!({"scope": "tenant", "limit": "virtualMachines", "have": 2, "want": 1, "max": 2})
+    );
+
     let requests = rig.fake().service_requests();
     let created: Vec<Value> = requests
         .iter()
@@ -795,15 +811,22 @@ fn cloud_workspace_create_uses_the_opt_in_and_records_the_backend() {
             .iter()
             .any(|body| body["name"] == format!("workspace-{A}"))
     );
+    assert!(!created.iter().any(|body| {
+        body["name"] == format!("second-{A}") || body["name"] == format!("second-{B}")
+    }));
 
-    let mut rig = rig;
     rig.kernel_config
         .as_object_mut()
         .unwrap()
         .remove("workspaceMicrovm");
     let rig = rig.restart();
     let usage = rig.call("tenant_usage", json!({"id": A})).unwrap();
-    let workspace = &usage["instances"][0];
+    let workspace = usage["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|instance| instance["service"] == "workspace")
+        .unwrap();
     assert_eq!(workspace["service"], "workspace");
     assert_eq!(workspace["kind"], "vm");
     assert_eq!(workspace["limitsCpu"], "2");

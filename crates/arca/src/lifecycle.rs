@@ -1261,7 +1261,7 @@ mod tests {
             esac"#;
         let (incus, mut node, kernel, record) = workspace_fixture(&dir, helper);
         node.kernel.workspace_microvm = configured.map(|rootfs| WorkspaceMicrovm {
-            tenant: "aaaaaaaa".into(),
+            tenant: None,
             rootfs: rootfs.into(),
         });
         fs::write(dir.join("current.ext4"), []).unwrap();
