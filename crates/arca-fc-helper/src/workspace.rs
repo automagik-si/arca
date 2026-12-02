@@ -12,6 +12,7 @@ const NAMESPACE: &str = "arca-workspaces";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceCommand {
     Create(String),
+    RootfsExists(String),
     Boot {
         id: String,
         kernel: String,
@@ -82,6 +83,7 @@ impl WorkspaceCommand {
         };
         Ok(match words {
             ["create", name] => Self::Create(id(name)?),
+            ["rootfs-exists", rootfs] => Self::RootfsExists(file_ok(rootfs)?),
             ["boot", name, kernel, rootfs, net] => Self::Boot {
                 id: id(name)?,
                 kernel: file_ok(kernel)?,
@@ -100,6 +102,7 @@ impl WorkspaceCommand {
         let args = |verb: &str, id: &String| vec![verb.into(), id.clone()];
         match self {
             Self::Create(id) => args("create", id),
+            Self::RootfsExists(rootfs) => args("rootfs-exists", rootfs),
             Self::Boot {
                 id,
                 kernel,
@@ -352,6 +355,9 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
             args.extend(["--size", "20G", "--image-feature", "layering"]);
             sh("rbd", &args)?;
             Ok(String::new())
+        }
+        WorkspaceCommand::RootfsExists(rootfs) => {
+            Ok(settings.images.join(rootfs).is_file().to_string())
         }
         WorkspaceCommand::Boot {
             id,

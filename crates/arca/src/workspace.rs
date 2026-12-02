@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use arca_fc_agent::{Identity, WorkspaceStart};
 use arca_incus::UnixIncus;
@@ -11,13 +12,15 @@ use arca_microvm::Workspace;
 use arca_netproject::tenant::{PolicyRule, Purpose};
 use arca_runners::config::FirecrackerConfig;
 use arca_runners::firecracker::helper::{
-    ExecHelper, WORKSPACE_GATEWAY, WorkspaceNetwork, WorkspaceRule,
+    Command, ExecHelper, WORKSPACE_GATEWAY, WorkspaceCommand, WorkspaceNetwork, WorkspaceRule,
 };
 use arca_runners::launcher::LaunchError;
 use serde_json::{Value, json};
 
 use crate::config::{NodeConfig, WorkspaceMicrovm};
-use crate::handlers::{host_observation, iso_utc, now_ms, service_entries};
+use crate::desired_store::EntryChange;
+use crate::handlers::{host_observation, iso_utc, now_ms, service_entries, service_entry};
+use crate::kernel::Kernel;
 use crate::service::{ServiceBackend, ServiceConfig};
 
 const TEMPLATE: &str = "cloud-automagik-workspace";
@@ -177,7 +180,11 @@ pub(crate) fn sync_network(node: &NodeConfig, config: &ServiceConfig) -> Result<
     Ok(())
 }
 
-pub(crate) fn start(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
+pub(crate) fn start(
+    node: &NodeConfig,
+    kernel: &Mutex<Kernel>,
+    config: &ServiceConfig,
+) -> Result<(), CallError> {
     let Some(ServiceBackend::Firecracker { rootfs }) = &config.backend else {
         return Err(refused("the service has no Firecracker root image"));
     };
@@ -222,8 +229,22 @@ pub(crate) fn start(node: &NodeConfig, config: &ServiceConfig) -> Result<(), Cal
     )
     .map_err(refused)?;
     let result = with(node, config, |workspace| {
+        let current = node
+            .kernel
+            .workspace_microvm
+            .as_ref()
+            .map(|cfg| &cfg.rootfs)
+            .filter(|current| {
+                *current != rootfs
+                    && workspace
+                        .helper
+                        .run(&Command::Workspace(WorkspaceCommand::RootfsExists(
+                            (*current).clone(),
+                        )))
+                        .is_ok_and(|answer| answer.trim() == "true")
+            });
         workspace.start(
-            rootfs,
+            current.unwrap_or(rootfs),
             rules,
             identity,
             WorkspaceStart { settings, secrets },
@@ -231,7 +252,23 @@ pub(crate) fn start(node: &NodeConfig, config: &ServiceConfig) -> Result<(), Cal
                 fs::write(dir.join("started"), iso_utc(now_ms()))
                     .map_err(|error| LaunchError(error.to_string()))
             },
-        )
+        )?;
+        if let Some(rootfs) = current {
+            let mut config = config.clone();
+            config.backend = Some(ServiceBackend::Firecracker {
+                rootfs: rootfs.clone(),
+            });
+            let value =
+                serde_json::to_value(&config).map_err(|error| LaunchError(error.to_string()))?;
+            let entry = service_entry(&config.entry_id(), "arca.service", value);
+            let unsaved = || LaunchError("the workspace root image could not be saved".into());
+            kernel
+                .lock()
+                .map_err(|_| unsaved())?
+                .propose(vec![EntryChange::Put(entry)], now_ms())
+                .map_err(|_| unsaved())?;
+        }
+        Ok(())
     });
     let answers = if result.is_ok() { "done" } else { "failed" };
     fs::write(
