@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.59.0 (2026-12-02)
+
+- Merge pull request #391 from automagik-si/feat/366-all-fc-1-every-tenant
+
 ## 0.58.0 (2026-12-02)
 
 - Merge PR 390: start a Firecracker workspace from the node's current root image (#366 light; Neon SHIP at 870ef40f)
