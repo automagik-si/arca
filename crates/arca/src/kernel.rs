@@ -14,7 +14,7 @@ use arca_approval::{
 use arca_kernel::KernelError;
 use arca_kernel::canon::Digest;
 use arca_kernel::desired::{DesiredStateGate, EntryId};
-use arca_kernel::identity::NodeKey;
+use arca_kernel::identity::{NodeId, NodeKey};
 use arca_kernel::journal::{DeletePlan, FileJournal, Journal};
 use arca_kernel::ownership::ObjectRef;
 use arca_kernel::plugin::Provider;
@@ -457,6 +457,11 @@ impl Kernel {
     /// The gate of this kernel's writing handlers. It is taken before the kernel's own lock, never after it.
     pub fn write_gate(&self) -> Arc<std::sync::Mutex<()>> {
         Arc::clone(&self.writes)
+    }
+
+    /// The stable identity of this node, derived from its public signing key.
+    pub(crate) fn node_id(&self) -> NodeId {
+        NodeId::of_public(&self.store.signer())
     }
 
     /// The host name every approval statement of this kernel names.

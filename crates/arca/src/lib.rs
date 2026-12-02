@@ -17,6 +17,7 @@ pub mod app_formula;
 pub mod approval_requests;
 pub mod approve_page;
 pub mod canvas;
+mod cloudflare_api;
 pub mod cmd_adopt;
 pub mod cmd_call;
 pub mod cmd_host_network;

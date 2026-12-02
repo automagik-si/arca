@@ -488,7 +488,7 @@ impl ServiceHandler {
                         other.edge.is_some()
                             && other.incoming.iter().any(|grant| grant.consumer == name)
                     })
-                    .map(|(edge, cfg)| (edge.id, crate::route::linked(&cfg.incoming)))
+                    .map(|(edge, cfg)| (edge.id, cfg.incoming.clone()))
                     .collect::<Vec<_>>();
                 let removal = {
                     let _write = self.writes.lock().map_err(|_| internal())?;
@@ -599,6 +599,16 @@ impl ServiceHandler {
         // Each linked service must be live and Arca's own before anything is written: its uuid is part of the link.
         let mut linked = Vec::new();
         for (entry, config, port) in &providers {
+            if config
+                .edge
+                .as_ref()
+                .and_then(|edge| edge.cloudflare.as_ref())
+                .is_some_and(|config| config.tunnel_service == name)
+            {
+                return Err(service_refused(
+                    "a function cannot be the edge's Cloudflare connector",
+                ));
+            }
             let owned = self.live_owned(entry, config)?;
             linked.push((
                 entry.clone(),
@@ -739,10 +749,7 @@ impl ServiceHandler {
                     return Err(service_refused("a linked service is gone"));
                 };
                 if provider.edge.is_some() {
-                    edges.push((
-                        provider_entry.id.clone(),
-                        crate::route::linked(&provider.incoming),
-                    ));
+                    edges.push((provider_entry.id.clone(), provider.incoming.clone()));
                 }
                 provider.environment_patch = Some(BTreeSet::new());
                 provider.incoming.retain(|grant| grant.consumer != name);

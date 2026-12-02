@@ -172,7 +172,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 105] = [
+static VERBS: [Verb; 106] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -1620,7 +1620,7 @@ static VERBS: [Verb; 105] = [
     },
     Verb {
         name: "route_add",
-        summary: "Serve https://<hostname> from this node's edge (the arca-edge service) to an instance of this node, in any project, on one tcp port, with a certificate by the Cloudflare DNS challenge. reach private (default) answers only the local networks and the tailnet, others get 403; public has no filter. The instance's address is read from Incus now and the edge's firewall opens it; an Arca service needs a link from the edge (service_connect). A hostname that has a route is re-pointed. The route is kept in the edge's desired state, its config is written and Caddy reloaded; a refused reload keeps the old config and the answer says so. From an approved proposal or a doctor token.",
+        summary: "Serve a hostname over HTTPS from this node's edge to an Incus instance and TCP port. Certificates use the Cloudflare DNS challenge. Reach lan allows RFC1918 clients, tailnet allows the tailnet range, and private (default) allows both. Public permits any client and syncs to a configured Cloudflare tunnel. An Arca service needs a link from the edge. Adding an existing hostname updates its target. Arca records the route, applies the edge firewall and reloads Caddy. The answer reports any reload or sync failure. From an approved proposal or a doctor token.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1661,6 +1661,21 @@ static VERBS: [Verb; 105] = [
         cut: no_cut,
         params: on_node!(empty_params),
         result: route_list_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "edge_cloudflare_configure",
+        summary: "Configure this node's edge with a dedicated remotely managed Cloudflare tunnel. Arca replaces that tunnel's ingress with the node's public routes and manages their DNS records. Link the cloudflared service to the edge with service_connect. Set CLOUDFLARE_INGRESS_TOKEN on the edge with tunnel write, zone read and DNS write permissions, or grant those permissions to CLOUDFLARE_API_TOKEN for ingress and ACME. Clear removes local settings and closes the internal listener. Remove public routes before clearing if Cloudflare should also remove their managed DNS. Existing remote resources survive a clear or tunnel change.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_edge_cloudflare,
+        cut: no_cut,
+        params: edge_cloudflare_params,
+        result: edge_cloudflare_result,
         target: Target::Node,
     },
     Verb {
@@ -2134,8 +2149,8 @@ fn route_add_params() -> Value {
                 "type": "integer"
             },
             "reach": {
-                "description": "private (default): only the local networks and the tailnet. public: no address filter.",
-                "enum": ["private", "public"],
+                "description": "lan allows RFC1918 clients. tailnet allows the tailnet range. private (default) allows both. public allows any address on HTTPS and uses the configured Cloudflare tunnel.",
+                "enum": ["private", "public", "tailnet", "lan"],
                 "type": "string"
             }
         },
@@ -2151,6 +2166,68 @@ fn route_remove_params() -> Value {
         "type": "object"
     })
 }
+fn cloudflare_properties() -> Value {
+    json!({
+        "accountId": { "pattern": "^[a-fA-F0-9]{32}$", "type": "string" },
+        "tunnelId": { "pattern": "^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$", "type": "string" },
+        "tunnelService": { "type": "string" },
+        "tunnelPort": { "description": "Internal HTTP port. Defaults to 8080. Caddy reserves 80, 443 and 2019.", "type": "integer", "minimum": 1, "maximum": 65535 }
+    })
+}
+
+fn edge_cloudflare_params() -> Value {
+    let mut props = cloudflare_properties();
+    props["clear"] = json!({
+        "description": "Set to true by itself to clear local ingress settings.",
+        "const": true,
+        "type": "boolean"
+    });
+    json!({
+        "additionalProperties": false,
+        "properties": props,
+        "type": "object"
+    })
+}
+
+fn cloudflare_view_schema() -> Value {
+    let mut props = cloudflare_properties();
+    props["nodeTag"] = json!({ "type": "string" });
+    json!({
+        "properties": props,
+        "required": ["accountId", "tunnelId", "tunnelService", "tunnelPort", "nodeTag"],
+        "type": ["object", "null"]
+    })
+}
+
+fn edge_cloudflare_result() -> Value {
+    json!({
+        "properties": {
+            "cloudflare": cloudflare_view_schema(),
+            "cloudflareSynced": { "type": "boolean" },
+            "cloudflareNote": { "type": "string" },
+            "applied": { "type": "boolean" },
+            "reloaded": { "type": "boolean" },
+            "note": { "type": "string" }
+        },
+        "required": ["cloudflare", "applied", "reloaded"],
+        "type": "object"
+    })
+}
+
+fn summary_edge_cloudflare(v: &Value) -> String {
+    if v["applied"] == false {
+        "Cloudflare settings recorded. The edge could not apply them".into()
+    } else if v["cloudflare"].is_null() {
+        "Cloudflare ingress settings cleared".into()
+    } else if v["cloudflareSynced"] == true {
+        "Cloudflare tunnel and DNS synchronized".into()
+    } else if v["cloudflareSynced"] == false {
+        "Cloudflare ingress settings recorded. Synchronization is pending".into()
+    } else {
+        "Cloudflare ingress settings recorded".into()
+    }
+}
+
 fn route_view_schema() -> Value {
     json!({
         "properties": {
@@ -2160,7 +2237,7 @@ fn route_view_schema() -> Value {
             "project": { "type": "string" },
             "address": { "type": "string" },
             "port": { "maximum": 65535, "minimum": 1, "type": "integer" },
-            "reach": { "enum": ["private", "public"], "type": "string" }
+            "reach": { "enum": ["private", "public", "tailnet", "lan"], "type": "string" }
         },
         "required": ["hostname", "url", "instance", "project", "address", "port", "reach"],
         "type": "object"
@@ -2180,6 +2257,8 @@ fn route_result() -> Value {
     properties.insert("applied".into(), json!({ "type": "boolean" }));
     properties.insert("reloaded".into(), json!({ "type": "boolean" }));
     properties.insert("note".into(), json!({ "type": "string" }));
+    properties.insert("cloudflareSynced".into(), json!({ "type": "boolean" }));
+    properties.insert("cloudflareNote".into(), json!({ "type": "string" }));
     schema["required"].as_array_mut().expect("a list").extend([
         json!("edge"),
         json!("applied"),
@@ -2205,7 +2284,8 @@ fn route_list_result() -> Value {
                 "properties": {
                     "name": { "type": "string" },
                     "address": { "type": "string" },
-                    "ipv4": { "type": "string" }
+                    "ipv4": { "type": "string" },
+                    "cloudflare": cloudflare_view_schema()
                 },
                 "required": ["name", "address", "ipv4"],
                 "type": ["object", "null"]

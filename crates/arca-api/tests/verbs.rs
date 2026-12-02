@@ -132,6 +132,7 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "route_add",
             "route_remove",
             "route_list",
+            "edge_cloudflare_configure",
             "instance_import",
             "instance_import_undo",
             "support_report",
@@ -340,6 +341,13 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
         ("route_add", VerbClass::L, Scope::Doctor, true, false),
         ("route_remove", VerbClass::L, Scope::Doctor, true, false),
         ("route_list", VerbClass::L, Scope::Viewer, false, false),
+        (
+            "edge_cloudflare_configure",
+            VerbClass::L,
+            Scope::Doctor,
+            true,
+            false,
+        ),
         ("instance_import", VerbClass::L, Scope::Doctor, true, false),
         (
             "instance_import_undo",
