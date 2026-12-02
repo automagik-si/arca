@@ -163,10 +163,9 @@ impl InstanceLifecycle {
     }
 
     fn workspace_state(
-        &self,
+        node: &crate::config::NodeConfig,
         record: &crate::service::ServiceConfig,
     ) -> Result<InstanceState, CallError> {
-        let (node, _) = self.workspace.as_ref().expect("workspace record");
         let running = crate::workspace::running(node, record)?;
         Ok(InstanceState {
             project: record.project.clone(),
@@ -180,11 +179,10 @@ impl InstanceLifecycle {
     }
 
     fn workspace_action(
-        &self,
+        node: &crate::config::NodeConfig,
         action: StateAction,
         record: &crate::service::ServiceConfig,
     ) -> Result<Done, CallError> {
-        let (node, _) = self.workspace.as_ref().expect("workspace record");
         let (changed, outcome) = match action {
             StateAction::Stop => {
                 let changed = crate::workspace::stop(node, record)?;
@@ -198,6 +196,18 @@ impl InstanceLifecycle {
                 )
             }
             StateAction::Start => {
+                let state = Self::workspace_state(node, record)?;
+                if state.status == "Running" {
+                    return Ok(Done {
+                        message: format!(
+                            "the instance {} in project {} is already running; nothing was started",
+                            state.name, state.project
+                        ),
+                        state,
+                        changed: false,
+                        outcome: "already_running",
+                    });
+                }
                 crate::workspace::start(node, record)?;
                 (true, "started")
             }
@@ -207,7 +217,7 @@ impl InstanceLifecycle {
                 (true, "restarted")
             }
         };
-        let state = self.workspace_state(record)?;
+        let state = Self::workspace_state(node, record)?;
         let message = format!(
             "workspace {} is {}",
             record.name,
@@ -256,7 +266,8 @@ impl InstanceLifecycle {
     /// config at the current retained set. Anything else is refused in plain words.
     pub fn target(&self, project: &str, instance: &str) -> Result<InstanceState, CallError> {
         if let Some(record) = self.workspace_record(project, instance)? {
-            return self.workspace_state(&record);
+            let (node, _) = self.workspace.as_ref().expect("workspace record");
+            return Self::workspace_state(node, &record);
         }
         if !self.changer().allows(project) {
             return Err(not_arca(
@@ -383,12 +394,12 @@ impl InstanceLifecycle {
             )
         })?;
         let outcome = if let Some(record) = &workspace {
-            self.workspace_action(action, record)
-                .map_err(|refusal| Stopped {
-                    refusal,
-                    uuid: None,
-                    was: None,
-                })
+            let (node, _) = self.workspace.as_ref().expect("workspace record");
+            Self::workspace_action(node, action, record).map_err(|refusal| Stopped {
+                refusal,
+                uuid: None,
+                was: None,
+            })
         } else {
             self.act(action, project, instance, &id)
         };
@@ -1095,6 +1106,69 @@ pub fn handlers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starting_a_running_workspace_preserves_its_boot_progress() {
+        let dir = std::env::temp_dir().join(format!("arca-workspace-start-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let incus = arca_incus::FakeIncus::start(
+            &dir,
+            arca_incus::FakeState {
+                server: json!({}),
+                projects: vec![],
+                instances: vec![],
+                pools: vec![],
+                networks: vec![],
+            },
+        )
+        .unwrap();
+        let helper = r#"case "$1 $2" in
+            'workspace inspect') printf '%s' '{"root":"/jail/root","running":true}';;
+            *) exit 1;;
+        esac"#;
+        let node = serde_json::from_value(json!({
+            "stateDir": dir, "incus": {"socket": incus.socket()},
+            "listen": {"unix": dir.join("arca.sock")}, "tokens": {"hashDir": dir.join("tokens")},
+            "kernel": {"projects": ["arcak-svc"], "droiddProjects": []},
+            "runners": {"pools": [{
+                "name": "jobs", "binding": "test", "launcher": "firecracker",
+                "budget": {"cpu": 2, "memory": "2GiB"},
+                "classes": [{"labels": ["test"], "cpu": 2, "memory": "2GiB", "max": 1}],
+                "firecracker": {"kernel": "vmlinux", "rootfs": "runner.ext4",
+                    "subnet": "192.0.2.0/28", "helper": ["sh", "-c", helper, "helper"]}
+            }]}
+        }))
+        .unwrap();
+        let record: crate::service::ServiceConfig = serde_json::from_value(json!({
+            "id": "svc_0123456789abcdef0123456789abcdef", "name": "workspace",
+            "template": "cloud-automagik-workspace", "instance": "workspace", "project": "arcak-svc",
+            "ipv4": "192.0.2.2", "gateway": "192.0.2.1", "ports": [3082], "created": 0,
+            "source": {}, "pool": "pool1", "bridge": "arca-svc",
+            "backend": {"type": "firecracker", "rootfs": "workspace.ext4"},
+            "vm": {"rootSize": "20GiB", "settings": {"reach": "cloud"}}
+        }))
+        .unwrap();
+        let state = dir.join("workspace-microvms").join(record.entry_id());
+        fs::create_dir_all(&state).unwrap();
+        let progress = state.join("progress");
+        let ready = "arca-automagik-workspace: progress answers done\n";
+        fs::write(&progress, ready).unwrap();
+
+        let answer = InstanceLifecycle::workspace_action(&node, StateAction::Start, &record);
+        let progress = fs::read_to_string(progress).unwrap();
+        drop(incus);
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(progress, ready);
+        let done = answer.expect("a retry of a running workspace succeeds");
+        assert!(!done.changed);
+        assert_eq!(done.outcome, "already_running");
+        assert_eq!(done.state.status, "Running");
+        assert_eq!(
+            done.message,
+            "the instance workspace in project arcak-svc is already running; nothing was started"
+        );
+    }
 
     #[test]
     fn a_change_the_writer_never_sent_is_a_refusal_and_not_a_failed_change() {
