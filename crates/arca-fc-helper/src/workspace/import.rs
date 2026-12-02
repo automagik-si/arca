@@ -38,7 +38,7 @@ fn source_root(mapped: &str) -> Result<String, String> {
             "--paths",
             "--tree",
             "--output",
-            "PATH,PTTYPE,PARTN,FSTYPE",
+            "PATH,PTTYPE,TYPE,FSTYPE",
             "--",
             mapped,
         ],
@@ -48,11 +48,14 @@ fn source_root(mapped: &str) -> Result<String, String> {
     if disk["path"] != mapped || disk["pttype"] != "gpt" {
         return Err("the source disk has no GPT partition table".into());
     }
+    let root_path = format!("{mapped}p2");
     let partition = disk["children"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|part| part["fstype"] == "ext4" && part["partn"] == 2)
+        .find(|part| {
+            part["type"] == "part" && part["fstype"] == "ext4" && part["path"] == root_path
+        })
         .and_then(|part| part["path"].as_str())
         .ok_or("the source disk has no ext4 root on partition 2")?;
     Ok(partition.to_owned())
@@ -101,6 +104,7 @@ fn copy_trees(source: &str, dest: &str) -> Result<(), String> {
             &[
                 "-aHAXS",
                 "--numeric-ids",
+                "--filter=-x security.selinux",
                 "--",
                 &format!("{}/", from.display()),
                 &format!("{dest}/{to}/"),
