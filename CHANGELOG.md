@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.57.0 (2026-12-02)
+
+- Merge PR 388: Cloud Automagik workspaces on Firecracker for an opted-in tenant (#366 light; Neon SHIP at 7393ed59)
+
 ## 0.56.0 (2026-12-01)
 
 - Merge PR 374: guest agent workspace role (#366 AG1; Neon SHIP + Astra no code defect at ad15ffa3)
