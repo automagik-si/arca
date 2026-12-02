@@ -2109,6 +2109,9 @@ fn action_propose_describes_the_args_of_every_action_with_an_example_it_takes() 
         if *action == "service_rebind" {
             fields.remove("binding");
         }
+        if *action == "service_update" {
+            fields.remove("updateNow");
+        }
         for field in kernel_filled(action) {
             let said = fields[*field]["description"]
                 .as_str()
@@ -2143,6 +2146,31 @@ fn action_propose_describes_the_args_of_every_action_with_an_example_it_takes() 
             "{action}"
         );
     }
+}
+
+#[test]
+fn a_firecracker_release_check_is_a_direct_service_update() {
+    let args = json!({"name": "workspace", "updateNow": true});
+    let update = verb("service_update").unwrap();
+    let params = (update.params)();
+    assert_eq!(conforms(&params, &args), Ok(()));
+    assert!(conforms(&params, &json!({"name": "workspace", "updateNow": false})).is_err());
+    let reply = json!({
+        "service": "workspace", "updated": false, "scheduled": true, "message": "Release check queued."
+    });
+    assert_eq!(conforms(&(update.result)(), &reply), Ok(()));
+    assert_eq!(
+        (update.summary_text)(&reply),
+        "Workspace release check queued."
+    );
+    let proposal = (verb("action_propose").unwrap().params)();
+    assert!(
+        conforms(
+            &proposal,
+            &json!({"action": "service_update", "args": args})
+        )
+        .is_err()
+    );
 }
 
 /// The door holds `args` to the branch its `action` names, so a refusal is in that branch's own words; an action that

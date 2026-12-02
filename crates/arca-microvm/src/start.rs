@@ -11,6 +11,16 @@ use arca_runners::launcher::LaunchError;
 use crate::Workspace;
 
 impl Workspace<'_> {
+    pub fn update_now(&self) -> Result<(), LaunchError> {
+        let live = self.inspect()?;
+        if !live.running {
+            return Err(LaunchError(
+                "start the workspace to check its server lane".into(),
+            ));
+        }
+        guest(&live.root, &Request::WorkspaceUpdateNow)
+    }
+
     pub fn start(
         &self,
         rootfs: &str,

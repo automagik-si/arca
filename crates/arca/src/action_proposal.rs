@@ -384,7 +384,7 @@ impl ActionKind {
     }
 
     /// The verb's own params schema, with the inline `approval` field removed: the proposal is what replaces that field.
-    /// A destructive verb's `confirm` is removed too: it is the door's, and an approved action never binds it.
+    /// The door's `confirm` and the direct workspace release check are also outside the proposal.
     pub fn params_schema(self) -> Value {
         let mut schema = (verb(self.as_str())
             .expect("every allowed action is a verb in the table")
@@ -395,6 +395,9 @@ impl ActionKind {
         if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
             properties.remove("approval");
             properties.remove(arca_api::verbs::CONFIRM);
+            if self == Self::ServiceUpdate {
+                properties.remove("updateNow");
+            }
         }
         schema
     }

@@ -535,7 +535,7 @@ static VERBS: [Verb; 105] = [
     },
     Verb {
         name: "service_update",
-        summary: "Update a service in place. For a VM with update.pin, digest sets that guest setting to a full image reference by digest and restarts a running VM, preserving its disks. Use settings to change createSettings. For a container, move to an OCI digest or an existing local image fingerprint, keeping its data volume, config, secrets and firewall rules. The node checks health within timeoutSeconds (default 120) and rolls back on failure. eraseData permits rebuilding a root that holds service data. withTemplate applies the current template in the same restart. settings, eraseData and withTemplate require owner approval. Use follow to change automatic Automagik image updates.",
+        summary: "Update a service in place. For a VM with update.pin, set a full image reference by digest and restart a running VM, preserving its disks. For a container, move to an OCI digest or a local image fingerprint, keeping its data volume, config, secrets and firewall rules. The node checks health within timeoutSeconds (default 120) and rolls back on failure. eraseData permits rebuilding a root that holds service data. withTemplate applies the current template in the same restart. settings changes VM createSettings. Those three options require owner approval. Use follow to change automatic Automagik image updates, or updateNow to queue a Firecracker workspace release check.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -4933,6 +4933,9 @@ fn action_args() -> Value {
                 if *name == "service_rebind" {
                     properties.remove("binding");
                 }
+                if *name == "service_update" {
+                    properties.remove("updateNow");
+                }
                 for field in kernel_filled(name) {
                     if let Some(own) = properties.get_mut(*field) {
                         let words = own["description"]
@@ -6425,7 +6428,9 @@ pub fn summary_service_update(v: &Value) -> String {
             .unwrap_or("VM settings updated.")
             .to_string();
     }
-    if v.get("follow").is_some() {
+    if v["scheduled"] == true {
+        "Workspace release check queued.".to_string()
+    } else if v.get("follow").is_some() {
         "Service's follow setting changed.".to_string()
     } else if v["updated"] == false {
         "Service already runs that image.".to_string()
@@ -6555,7 +6560,7 @@ fn service_update_params_base() -> Value {
                 "description": "For a VM, propose replacements for names in its installed template's createSettings. The card shows each previous and new value. A running VM restarts. A previously used, stopped VM boots briefly for delivery. A new VM receives the settings on first boot."
             },
             "digest": {
-                "description": "For a VM whose template declares update.pin, a full image reference <registry>/<name>@sha256:<64 lower-case hex digits>. For an OCI container, sha256: and 64 lower-case hex digits, keeping its repository. For a service made from a local image pinned by fingerprint, the new image's fingerprint with the same sha256: prefix. Give digest or follow.",
+                "description": "For a VM whose template declares update.pin, a full image reference <registry>/<name>@sha256:<64 lower-case hex digits>. For an OCI container, sha256: and 64 lower-case hex digits, keeping its repository. For a service made from a local image pinned by fingerprint, the new image's fingerprint with the same sha256: prefix.",
                 "pattern": SERVICE_UPDATE_DIGEST_PATTERN,
                 "type": "string"
             },
@@ -6577,6 +6582,11 @@ fn service_update_params_base() -> Value {
                 "maximum": 900,
                 "minimum": 1,
                 "type": "integer"
+            },
+            "updateNow": {
+                "description": "Queue a check of Automagik's server lane in a running Firecracker workspace. If the guest stages a verified release, it starts on the next workspace restart. Give true without other update options.",
+                "type": "boolean",
+                "const": true
             },
             "withTemplate": {
                 "description": "Say true to make the service, in the same rebuild, also what its CURRENT template says, as service_reconfigure would (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory): one owner card, one restart. Only an approved proposal runs it (propose it with action_propose): the card shows the new digest and every setting that changes, secrets by name only, and the approval binds both. The settings are written while the service is stopped after the rebuild, then it is started once; if anything fails, the old image and the old settings are put back. Give it with a digest the service does not run yet; not with follow or noNewPrivileges. Absent or false: the update keeps the service's settings, as without it.",
@@ -6609,6 +6619,10 @@ fn service_update_result() -> Value {
             "readBack": read_back_schema(),
             "restarted": {
                 "description": "Present with VM settings, a VM digest, or noNewPrivileges. True when the change restarted a running service.",
+                "type": "boolean"
+            },
+            "scheduled": {
+                "description": "True when a Firecracker workspace release check was queued.",
                 "type": "boolean"
             },
             "service": { "type": "string" },
