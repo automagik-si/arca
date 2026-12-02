@@ -7,7 +7,7 @@ mount_data() {
   local kind signatures rc=0
   kind=$(blkid -p -s TYPE -o value /dev/vdb) || rc=$?
   if [[ $rc == 2 ]]; then
-    signatures=$(wipefs --noheadings -o TYPE /dev/vdb)
+    signatures=$(wipefs --noheadings -O TYPE /dev/vdb)
     [[ -z $signatures ]]
     mkfs.ext4 -q /dev/vdb
   elif [[ $rc != 0 || $kind != ext4 ]]; then
