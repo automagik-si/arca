@@ -15,6 +15,7 @@ PrivatePIDs=yes
 ProtectSystem=strict
 BindPaths=/data/gate:/data /data/caller-keys:/caller-keys
 BindReadOnlyPaths=/data/automagik/gate-view:/dsh-view
+BindReadOnlyPaths=/run/arca/release/opt:/opt /run/arca/release/nodejs:/nodejs /run/arca/release/usr/local/bin:/usr/local/bin
 ReadWritePaths=/data /caller-keys
 ExecStart=/usr/bin/tini -- /nodejs/bin/node /opt/automagik/gate-entrypoint.mjs
 Restart=on-failure

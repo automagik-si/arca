@@ -1,0 +1,8 @@
+[Unit]
+Description=Stage a newer Automagik workspace release
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/arca/workspace check
+TimeoutStartSec=150s
+TimeoutStopSec=5s
