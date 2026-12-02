@@ -71,6 +71,7 @@ systemctl() {
       return "$rc"
       ;;
     'stop arca-workspace-gate.service arca-workspace-dsh.service')
+      if [[ -f $work/elapsed ]]; then cp "$work/elapsed" "$work/waited"; fi
       rm -f "$work/active"
       touch "$work/stopped"
       ;;
@@ -214,6 +215,7 @@ case $1 in
     test "$(cat "$work/launches")" = "$new_package"$'\n'"$old_package"
     test "$(jq -r .refused "$state")" = "$image@sha256:$new"
     test "$(cat "$work/failed-at")" -lt 30
+    test "$(cat "$work/waited")" -lt 30
     ;;
   previous)
     "$launcher" boot
@@ -241,6 +243,7 @@ case $1 in
     "$launcher" boot
     assert_serving "$new_package"
     test "$(jq -r .refused "$state")" = null
+    test "$(jq 'has("retryAfter")' "$state")" = false
     ;;
   commit-error)
     "$launcher" boot
