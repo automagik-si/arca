@@ -423,6 +423,7 @@ pub(super) fn sync_front_held(
                 .is_some_and(|deploy| deploy.provisional(now))
         });
         let unconfirmed_workspace = record.backend.is_some()
+            && tenant.front.is_none()
             && tenant.deploy.as_ref().is_some_and(|id| {
                 !open
                     .get(&(tenant.id.clone(), id.clone()))

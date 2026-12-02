@@ -84,7 +84,7 @@ pub(super) fn failed_for(outcomes: &[Outcome], entries: &[&str]) -> bool {
 
 /// Why [`failed_for`] is true, in the words the kernel recorded: the first failed entry's reason, the document's refusal,
 /// or that the document was held. A reason names a rule and never a value.
-pub(super) fn failure_reason(outcomes: &[Outcome], entries: &[&str]) -> Option<String> {
+pub(crate) fn failure_reason(outcomes: &[Outcome], entries: &[&str]) -> Option<String> {
     outcomes.iter().find_map(|outcome| match outcome {
         Outcome::Failed { entry, why } if entries.iter().any(|id| entry.0 == *id) => {
             let why = why

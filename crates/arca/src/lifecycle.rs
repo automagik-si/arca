@@ -155,11 +155,24 @@ impl InstanceLifecycle {
         let kernel = kernel
             .lock()
             .map_err(|_| refused("InstanceUnknown", "could not read the service record"))?;
-        Ok(crate::workspace::record(
-            kernel.entries(),
-            project,
-            instance,
-        ))
+        Ok(crate::handlers::service_entries(kernel.entries())
+            .into_iter()
+            .map(|(_, config)| config)
+            .find(|config| {
+                config.project == project
+                    && config.instance == instance
+                    && (config.backend.is_some() || crate::workspace::import::eligible(config))
+            }))
+    }
+
+    pub(crate) fn workspace_import(
+        &self,
+        tenant: &str,
+        name: &str,
+        phase: &str,
+    ) -> Result<Value, CallError> {
+        let (node, kernel) = self.workspace.as_ref().ok_or_else(disabled)?;
+        crate::workspace::import::cutover(node, kernel, &self.changer(), tenant, name, phase)
     }
 
     fn workspace_state(
@@ -268,7 +281,10 @@ impl InstanceLifecycle {
     pub fn target(&self, project: &str, instance: &str) -> Result<InstanceState, CallError> {
         if let Some(record) = self.workspace_record(project, instance)? {
             let (node, _) = self.workspace.as_ref().expect("workspace record");
-            return Self::workspace_state(node, &record);
+            crate::workspace::import::check_lifecycle(node, &record)?;
+            if record.backend.is_some() {
+                return Self::workspace_state(node, &record);
+            }
         }
         if !self.changer().allows(project) {
             return Err(not_arca(
@@ -367,10 +383,12 @@ impl InstanceLifecycle {
             .as_ref()
             .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner));
         let workspace = if writes.is_some() {
-            Some(
-                self.workspace_record(project, instance)?
-                    .ok_or_else(|| refused("InstanceUnknown", "the workspace was removed"))?,
-            )
+            let record = self
+                .workspace_record(project, instance)?
+                .ok_or_else(|| refused("InstanceUnknown", "the workspace was removed"))?;
+            let (node, _) = self.workspace.as_ref().expect("workspace record");
+            crate::workspace::import::check_lifecycle(node, &record)?;
+            record.backend.is_some().then_some(record)
         } else {
             None
         };
@@ -1101,6 +1119,10 @@ pub fn handlers(
             }) as Arc<dyn ToolHandler>,
         )
     })
+    .chain(std::iter::once((
+        crate::workspace::import::VERB,
+        Arc::new(crate::workspace::import::Import(lifecycle.clone())) as Arc<dyn ToolHandler>,
+    )))
     .collect()
 }
 

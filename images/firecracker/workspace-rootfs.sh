@@ -5,9 +5,9 @@ set -euo pipefail
 [[ $# == 3 ]] || { echo "usage: $0 OUT.ext4 STATIC_AGENT NODE_TARBALL" >&2; exit 2; }
 out=$1 agent=$2 node=$3
 files=$(dirname -- "$(realpath -- "$0")")/workspace
-version=3.178.36
-revision=49cef854290810012c8af64da9c8b6e4318d89dc
-image=ghcr.io/automagik-si/automagik-server@sha256:341be52e7d2876bf7b19d7850f3895f009e0a5e77da4e13504752135f23d9d8f
+version=3.182.4
+revision=edcd4216e853e80258f8fe2455272e4f9321073e
+image=ghcr.io/automagik-si/automagik-server@sha256:d9c76ed3683341bcf067c6e607cfb884f66eebb6444744a619e8dcba90c0ceb6
 umask 022
 work=$(mktemp -d)
 root=$work/root

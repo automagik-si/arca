@@ -500,6 +500,49 @@ fn the_front_reaches_only_ordinary_services_and_follows_a_front_that_is_made_aga
     assert_eq!(rig.fake().writes().len(), writes);
 }
 
+#[test]
+fn a_workspace_import_keeps_the_front_of_an_expired_unconfirmed_deploy() {
+    let mut fronted = policy();
+    fronted["front"] = json!("edge");
+    let rig = two_tenants(fronted);
+    let front = rig
+        .call(
+            "service_create",
+            json!({ "name": "edge", "template": "app" }),
+        )
+        .unwrap()["ipv4"]
+        .clone();
+    by(
+        &rig,
+        "cloud",
+        "service_create",
+        json!({ "name": "workspace", "template": "vm", "tenant": A, "deploy": "d1" }),
+    )
+    .unwrap();
+    let cfg = rig_config(&rig);
+    let now = NOW + WINDOW;
+    assert_eq!(
+        arca::handlers::sync_front(&rig.kernel, &cfg, now).unwrap(),
+        1
+    );
+    let id = "t-aaaaaaaa-service-workspace";
+    let mut record = rig.entry(id);
+    assert_eq!(record["tenant"]["front"], front);
+    record["backend"] = json!({ "type": "firecracker", "rootfs": "workspace.ext4" });
+    let imported = arca::handlers::service_entry(id, "arca.service", record);
+    rig.kernel
+        .lock()
+        .unwrap()
+        .propose(vec![arca::desired_store::EntryChange::Put(imported)], now)
+        .unwrap();
+
+    assert_eq!(
+        arca::handlers::sync_front(&rig.kernel, &cfg, now).unwrap(),
+        0
+    );
+    assert_eq!(rig.entry(id)["tenant"]["front"], front);
+}
+
 /// The node config the rig serves with, for a call that takes it.
 fn rig_config(rig: &Rig) -> NodeConfig {
     serde_json::from_value(json!({

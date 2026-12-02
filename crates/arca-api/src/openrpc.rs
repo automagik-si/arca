@@ -120,7 +120,7 @@ fn check(doc: &Value, hint_required: bool) -> Result<(), String> {
             return Err(format!("method {name} has no legal x-arca-class"));
         }
         let scope = m.get("x-arca-scope").and_then(Value::as_str);
-        if !matches!(scope, Some("viewer" | "doctor" | "operator")) {
+        if !matches!(scope, Some("viewer" | "doctor" | "operator" | "admin")) {
             return Err(format!("method {name} has no legal x-arca-scope"));
         }
         let Some(writes) = m.get("x-arca-writes").and_then(Value::as_bool) else {

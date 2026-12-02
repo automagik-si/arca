@@ -23,6 +23,8 @@ use crate::handlers::{host_observation, iso_utc, now_ms, service_entries, servic
 use crate::kernel::Kernel;
 use crate::service::{ServiceBackend, ServiceConfig};
 
+pub(crate) mod import;
+
 const TEMPLATE: &str = "cloud-automagik-workspace";
 
 fn selected(
@@ -215,7 +217,7 @@ pub(crate) fn start(
     let dir = state_dir(node, config);
     fs::create_dir_all(&dir).map_err(refused)?;
     let progress = dir.join("progress");
-    let install = "arca-automagik-workspace: progress install done 3.178.36\narca-automagik-workspace: progress signature done\n";
+    let install = "arca-automagik-workspace: progress install done\narca-automagik-workspace: progress signature done\n";
     fs::write(
         &progress,
         format!("{install}arca-automagik-workspace: progress answers working\n"),
