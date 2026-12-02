@@ -500,6 +500,16 @@ impl ActionKind {
             }
         })?;
         match self {
+            Self::TenantCreate
+                if args["label"]
+                    .as_str()
+                    .is_some_and(|label| !arca_api::limits::tenant_label_ok(label)) =>
+            {
+                return Err(
+                    "args/label: use one line without surrounding whitespace or control characters"
+                        .into(),
+                );
+            }
             Self::ServiceRebind => {
                 if args.get("binding").is_none() {
                     return Err(
@@ -906,6 +916,9 @@ impl ActionKind {
                 let mut rows = Vec::new();
                 if args.get("id").is_some() {
                     rows.push(row("Tenant", text("id")));
+                }
+                if let Some(label) = args["label"].as_str().filter(|label| arca_api::limits::tenant_label_ok(label)) {
+                    rows.push(row("Label", label));
                 }
                 let caps = &args["caps"];
                 if caps.is_object() {

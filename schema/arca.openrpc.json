@@ -3946,7 +3946,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of tenant_create: Create a tenant: one restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved. Example: {}",
+                "description": "The args of tenant_create: Create a tenant with an optional display label and a restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved. Example: {}",
                 "examples": [
                   {}
                 ],
@@ -3992,6 +3992,12 @@
                   "id": {
                     "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
                     "pattern": "^[a-z2-7]{8}$",
+                    "type": "string"
+                  },
+                  "label": {
+                    "description": "The tenant's display label, on one line without surrounding whitespace or control characters.",
+                    "maxLength": 63,
+                    "minLength": 1,
                     "type": "string"
                   }
                 },
@@ -12493,6 +12499,16 @@
             "pattern": "^[a-z2-7]{8}$",
             "type": "string"
           }
+        },
+        {
+          "name": "label",
+          "required": false,
+          "schema": {
+            "description": "The tenant's display label, on one line without surrounding whitespace or control characters.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          }
         }
       ],
       "result": {
@@ -12547,6 +12563,9 @@
               "minimum": 0,
               "type": "integer"
             },
+            "label": {
+              "type": "string"
+            },
             "stateProblem": {
               "description": "Present when the create could not read the live state of some instances its address or MAC check is about, in the time it gives those reads: which ones, and why. The create went on and counted their records, leases and devices, so only an address or a MAC that one of their guests set by itself could be missed.",
               "type": "string"
@@ -12598,7 +12617,142 @@
           "type": "object"
         }
       },
-      "summary": "Create a tenant: one restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved.",
+      "summary": "Create a tenant with an optional display label and a restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
+    },
+    {
+      "name": "tenant_label_set",
+      "params": [
+        {
+          "name": "id",
+          "required": true,
+          "schema": {
+            "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "label",
+          "required": true,
+          "schema": {
+            "description": "The tenant's display label, on one line without surrounding whitespace or control characters.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "block": {
+              "type": "string"
+            },
+            "caps": {
+              "additionalProperties": false,
+              "properties": {
+                "containers": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "cpu": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "disk": {
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "instances": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "memory": {
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "virtualMachines": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "instances",
+                "containers",
+                "virtualMachines",
+                "cpu",
+                "memory",
+                "disk"
+              ],
+              "type": "object"
+            },
+            "id": {
+              "type": "string"
+            },
+            "instances": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "label": {
+              "type": "string"
+            },
+            "use": {
+              "properties": {
+                "containers": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "cpu": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "diskBytes": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "instances": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "memoryBytes": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "virtualMachines": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "instances",
+                "containers",
+                "virtualMachines",
+                "cpu",
+                "memoryBytes",
+                "diskBytes"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "id",
+            "block",
+            "caps",
+            "use"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Set a tenant's display label, or clear it with null. The tenant keeps its id and its Incus resources.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -12675,6 +12829,9 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "label": {
+                    "type": "string"
+                  },
                   "use": {
                     "properties": {
                       "containers": {
@@ -12730,7 +12887,7 @@
           "type": "object"
         }
       },
-      "summary": "List the node's tenants, each with its address block, its caps and what its records use of them.",
+      "summary": "List the node's tenants with their labels when set, address blocks, caps and what their records use of those caps.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": true,
@@ -12813,6 +12970,9 @@
               "minimum": 0,
               "type": "integer"
             },
+            "label": {
+              "type": "string"
+            },
             "use": {
               "properties": {
                 "containers": {
@@ -12860,7 +13020,7 @@
           "type": "object"
         }
       },
-      "summary": "One tenant: its address block, its caps, what its records use of them, and how many instances its project holds.",
+      "summary": "One tenant's label when set, address block, caps, what its records use of those caps, and how many instances its project holds.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": true,

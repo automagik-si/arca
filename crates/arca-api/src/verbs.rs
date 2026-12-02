@@ -172,7 +172,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 105] = [
+static VERBS: [Verb; 106] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -1065,7 +1065,7 @@ static VERBS: [Verb; 105] = [
     },
     Verb {
         name: "tenant_create",
-        summary: "Create a tenant: one restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved.",
+        summary: "Create a tenant with an optional display label and a restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1079,8 +1079,23 @@ static VERBS: [Verb; 105] = [
         target: Target::Node,
     },
     Verb {
+        name: "tenant_label_set",
+        summary: "Set a tenant's display label, or clear it with null. The tenant keeps its id and its Incus resources.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_tenant,
+        cut: no_cut,
+        params: tenant_label_set_params,
+        result: tenant_status_result,
+        target: Target::Node,
+    },
+    Verb {
         name: "tenant_list",
-        summary: "List the node's tenants, each with its address block, its caps and what its records use of them.",
+        summary: "List the node's tenants with their labels when set, address blocks, caps and what their records use of those caps.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -1095,7 +1110,7 @@ static VERBS: [Verb; 105] = [
     },
     Verb {
         name: "tenant_status",
-        summary: "One tenant: its address block, its caps, what its records use of them, and how many instances its project holds.",
+        summary: "One tenant's label when set, address block, caps, what its records use of those caps, and how many instances its project holds.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -3653,8 +3668,25 @@ fn tenant_id_schema() -> Value {
 fn tenant_create_params() -> Value {
     params(vec![
         ("id", false, tenant_id_schema()),
+        ("label", false, tenant_label_schema()),
         ("caps", false, tenant_caps_schema()),
         ("approval", false, approval_schema()),
+    ])
+}
+
+fn tenant_label_schema() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 63,
+        "description": "The tenant's display label, on one line without surrounding whitespace or control characters."
+    })
+}
+
+fn tenant_label_set_params() -> Value {
+    params(vec![
+        ("id", true, tenant_id_schema()),
+        ("label", true, nullable(tenant_label_schema())),
     ])
 }
 
@@ -3672,6 +3704,7 @@ fn tenant_remove_params() -> Value {
 fn tenant_status_fields() -> Vec<Field> {
     vec![
         ("id", true, string()),
+        ("label", false, string()),
         ("block", true, string()),
         ("caps", true, tenant_caps_schema()),
         (

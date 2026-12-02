@@ -25,7 +25,7 @@ fn bound_tokens_use_only_their_tenants_services_and_run_approved_proposals_in_th
     let hashes = rig.dir.join("tokens");
     fs::create_dir(&hashes).unwrap();
     fs::set_permissions(&hashes, fs::Permissions::from_mode(0o700)).unwrap();
-    let tools = "tools=service_list,service_status,service_remove,instance_start,instance_stop,action_propose,tenant_list,tenant_status,tenant_usage\n";
+    let tools = "tools=service_list,service_status,service_remove,instance_start,instance_stop,action_propose,tenant_list,tenant_status,tenant_usage,tenant_label_set\n";
     let (bound, text) = mint(Scope::Doctor);
     fs::write(
         hashes.join("bound.hash"),
@@ -65,6 +65,40 @@ fn bound_tokens_use_only_their_tenants_services_and_run_approved_proposals_in_th
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         reply["result"]["structuredContent"].clone()
     };
+    for (id, label) in [(A, "First Workspace"), (B, "Second Workspace")] {
+        let updated = answer(call(
+            &open,
+            "tenant_label_set",
+            json!({"id": id, "label": label}),
+        ));
+        assert_eq!(updated["label"], label);
+    }
+    let own_status = answer(call(&bound, "tenant_status", json!({})));
+    assert_eq!(own_status["id"], A);
+    assert_eq!(own_status["label"], "First Workspace");
+    let tenant_list = answer(call(&bound, "tenant_list", json!({})));
+    let tenants = tenant_list["tenants"].as_array().unwrap();
+    assert_eq!(tenants.len(), 1);
+    assert_eq!(tenants[0]["id"], A);
+    assert_eq!(tenants[0]["label"], "First Workspace");
+    let other = call(&bound, "tenant_status", json!({"id": B}));
+    assert_eq!(other["error"]["data"]["refusal"], "OutsideTokenTenant");
+    for id in [A, B] {
+        let args = json!({"id": id, "label": "Changed"});
+        let direct = call(&bound, "tenant_label_set", args.clone());
+        assert_eq!(direct["error"]["data"]["refusal"], "OutsideTokenTenant");
+        let proposal = call(
+            &bound,
+            "action_propose",
+            json!({"action": "tenant_label_set", "args": args}),
+        );
+        assert_eq!(proposal["error"]["data"]["refusal"], "OutsideTokenTenant");
+    }
+    let all = answer(call(&open, "tenant_list", json!({})));
+    assert_eq!(all["tenants"][0]["label"], "First Workspace");
+    assert_eq!(all["tenants"][1]["label"], "Second Workspace");
+    assert!(rig.kernel.lock().unwrap().action_proposals().is_empty());
+
     let rows = answer(call(&bound, "service_list", json!({})));
     assert_eq!(rows["services"].as_array().unwrap().len(), 1);
     assert_eq!(rows["services"][0]["ipv4"], own_ip);

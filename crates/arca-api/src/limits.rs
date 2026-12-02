@@ -159,6 +159,16 @@ pub fn tenant_id_ok(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
 }
 
+/// A tenant's display label: 1 to 63 characters on one line, with no outer whitespace.
+pub fn tenant_label_ok(label: &str) -> bool {
+    !label.is_empty()
+        && label.trim() == label
+        && label.chars().count() <= 63
+        && !label
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 /// A service name: 1 to 40 of `a-z`, `0-9` and inner `-`, starting with a letter (the verbs' service name pattern).
 fn service_name_ok(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -495,6 +505,8 @@ mod tests {
             .is_err()
         );
         assert!(call("tenant_create", json!({"id": "abcdefgh"})).is_err());
+        let relabel = json!({"id": "abcdefgh", "label": "Demo"});
+        assert!(check(v("tenant_label_set"), &list, &relabel).is_err());
         assert!(call("host_network_restore", json!({})).is_err());
         assert!(check(propose, &list, &json!({"action": "nothing", "args": {}})).is_err());
         assert!(check(propose, &list, &json!({"args": {"name": "dev"}})).is_err());

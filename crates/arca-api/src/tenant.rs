@@ -133,6 +133,64 @@ mod tests {
             TENANT_VERBS.len() + 5
         );
     }
+
+    #[test]
+    fn tenant_labels_are_short_single_lines_without_outer_whitespace() {
+        use crate::limits::tenant_label_ok;
+
+        for label in [
+            "automagik",
+            "demo-app",
+            "My Workspace 1",
+            "X",
+            &"é".repeat(63),
+        ] {
+            assert!(tenant_label_ok(label), "{label:?}");
+        }
+        for label in [
+            "",
+            " leading",
+            "trailing ",
+            "line1\nline2",
+            "line1\u{2028}line2",
+            "line1\u{2029}line2",
+            "a\tb",
+            "a\0b",
+            "a\u{007f}b",
+            "a\u{0085}b",
+            "\u{2003}leading",
+            &"é".repeat(64),
+        ] {
+            assert!(!tenant_label_ok(label), "{label:?}");
+        }
+    }
+
+    #[test]
+    fn tenant_label_schemas_distinguish_create_from_clear() {
+        let create = (verb("tenant_create").unwrap().params)();
+        let set = verb("tenant_label_set").unwrap();
+        let relabel = (set.params)();
+        assert!(!offered(set));
+        assert!(conforms(&create, &json!({})).is_ok());
+        assert!(conforms(&create, &json!({"label": "Demo"})).is_ok());
+        assert!(conforms(&create, &json!({"label": null})).is_err());
+        assert!(conforms(&relabel, &json!({"label": "Demo"})).is_err());
+        let args = |label: Value| json!({"id": "abcdefgh", "label": label});
+        assert!(conforms(&relabel, &json!({"id": "abcdefgh"})).is_err());
+        assert!(conforms(&relabel, &args(json!("Demo"))).is_ok());
+        assert!(conforms(&relabel, &args(Value::Null)).is_ok());
+        for invalid in [json!(false), json!(""), json!("x".repeat(64))] {
+            assert!(conforms(&relabel, &args(invalid)).is_err());
+        }
+        let propose = (verb("action_propose").unwrap().params)();
+        assert!(
+            conforms(
+                &propose,
+                &json!({"action": set.name, "args": args(json!("Demo"))})
+            )
+            .is_err()
+        );
+    }
 }
 
 #[cfg(test)]
