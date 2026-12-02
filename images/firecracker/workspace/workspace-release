@@ -53,7 +53,8 @@ read_state() {
     def release: type == "object" and (.ref | digest) and (.version | type == "string" and test($version));
     select(length == 1) | .[0] |
     select(.schema == 1 and (.current | release) and (.previous == null or (.previous | release)) and
-      (.pending == null or (.pending | release)) and (.refused == null or (.refused | digest)))
+      (.pending == null or (.pending | release)) and (.refused == null or (.refused | digest)) and
+      (.retryAfter == null or (.refused != null and (.retryAfter | type == "number"))))
     ' "$RELEASES/follow.json"
 }
 
@@ -67,7 +68,11 @@ write_state() {
 seed_release() {
   local root=$1 state ref package
   install -d -m 0700 "$RELEASES" || return 1
-  if [[ -e $RELEASES/follow.json ]]; then return 0; fi
+  if [[ -e $RELEASES/follow.json ]]; then
+    if read_state >/dev/null; then return 0; fi
+    echo 'follow: setting aside unreadable release state and reseeding from the image' >&2
+    mv -fT -- "$RELEASES/follow.json" "$RELEASES/follow.json.bad" || return 1
+  fi
   state=$(cat "$INSTALL_RECORD") || return 1
   ref=$(jq -er '.current.ref' <<<"$state") || return 1
   package=$(release_dir "$ref") || return 1
@@ -125,7 +130,7 @@ install_release() {
 }
 
 stage_release() {
-  local state lane fixed ref version pending available
+  local state lane fixed ref version pending available now
   state=$(read_state) || return 1
   rm -rf -- "$RELEASES/.stage" && prune_releases "$state" || return 1
   lane=$(follow_record "$SERVER_RELEASES/server-lane/server-image.json") || {
@@ -136,10 +141,15 @@ stage_release() {
   version=$(jq -r '.version' <<<"$lane") || return 1
   pending=$(jq -r '.pending.version // .current.version' <<<"$state") || return 1
   if [[ $ref == "$(jq -r '.current.ref' <<<"$state")" ||
-        $ref == "$(jq -r '.pending.ref // empty' <<<"$state")" ||
-        $ref == "$(jq -r '.refused // empty' <<<"$state")" ]] ||
+        $ref == "$(jq -r '.pending.ref // empty' <<<"$state")" ]] ||
      ! follow_above "$version" "$pending"; then
     return 0
+  fi
+  if [[ $ref == "$(jq -r '.refused // empty' <<<"$state")" ]]; then
+    now=$(date +%s) || return 1
+    if jq -e --argjson now "$now" '(.retryAfter // 0) > $now' <<<"$state" >/dev/null; then
+      return 0
+    fi
   fi
   # The compressed layers and unpacked payload can coexist during the install.
   if ! available=$(df -B1 --output=avail -- "$RELEASES" | tail -n 1) ||
@@ -169,6 +179,13 @@ stage_release() {
     echo "follow: staged $version for the next start"
 }
 
+refuse_release() {
+  local now
+  now=$(date +%s) || return 1
+  jq -c --arg ref "$2" --argjson retry_after "$((now + 3600))" \
+    '.refused = $ref | .retryAfter = $retry_after | del(.pending)' <<<"$1"
+}
+
 boot_release() {
   local state current candidate previous version rollback
   state=$(read_state) || {
@@ -181,7 +198,7 @@ boot_release() {
   if [[ -n $candidate ]]; then
     version=$(jq -r '.pending.version' <<<"$state") || return 1
     if launch_release "$(release_dir "$candidate")"; then
-      if state=$(jq -c '.previous = .current | .current = .pending | del(.pending, .refused)' <<<"$state") &&
+      if state=$(jq -c '.previous = .current | .current = .pending | del(.pending, .refused, .retryAfter)' <<<"$state") &&
          write_state "$state"; then
         prune_releases "$state" || echo 'follow: could not remove retired releases' >&2
         echo "follow: $version is healthy; keeping the previous release"
@@ -191,7 +208,7 @@ boot_release() {
       return 0
     fi
     echo "follow: $version did not become healthy; restoring the current release" >&2
-    if rollback=$(jq -c '.refused = .pending.ref | del(.pending)' <<<"$state"); then
+    if rollback=$(refuse_release "$state" "$candidate"); then
       state=$rollback
       write_state "$state" || echo 'follow: could not save the rollback on the workspace disk' >&2
     fi
@@ -201,7 +218,8 @@ boot_release() {
   [[ -n $previous && $previous != "$current" ]] || return 1
   echo 'follow: the current release did not start; trying the previous release' >&2
   launch_release "$(release_dir "$previous")" || return 1
-  if ! state=$(jq -c '.refused //= .current.ref | .current = .previous | del(.previous)' <<<"$state") ||
+  if ! state=$(refuse_release "$state" "$current") ||
+     ! state=$(jq -c '.current = .previous | del(.previous)' <<<"$state") ||
      ! write_state "$state"; then
     echo 'follow: could not save the rollback on the workspace disk; continuing to serve the previous release' >&2
   fi
