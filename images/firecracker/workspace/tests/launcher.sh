@@ -1,0 +1,302 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+if [[ $# == 0 ]]; then
+  for scenario in slow-seed slow-update rate-limit previous commit-error unreadable-state \
+    seed-copy-error failed-check failed-state-check killed-check low-space update-now; do
+    "$BASH" "$0" "$scenario"
+    printf 'ok - %s\n' "$scenario"
+  done
+  exit
+fi
+
+files=$(cd -- "${BASH_SOURCE[0]%/*}/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+launcher=$work/workspace
+store=$work/data/arca-automagik
+ready=$work/run/arca/workspace-ready
+state=$store/follow.json
+printf -v old '%064d' 1
+printf -v new '%064d' 2
+printf -v newer '%064d' 3
+image=ghcr.io/automagik-si/automagik-server
+old_package=$store/sha256-$old
+new_package=$store/sha256-$new
+
+# Redirect only the guest filesystem paths. All launcher logic still runs in a separate process.
+for file in workspace workspace-release arca-workspace-follow.service; do
+  sed -e "s|/data\b|$work/data|g" -e "s|/run/arca\b|$work/run/arca|g" \
+    -e "s|/usr/lib/arca/|$work/|g" "$files/$file" >"$work/$file"
+done
+chmod +x "$launcher"
+mkdir -p "$work/run/arca" "$work/data/automagik/gate-view" "$work/data/gate"
+touch "$work/data/gate/marker"
+jq -cn --arg ref "$image@sha256:$old" \
+  '{schema: 1, current: {ref: $ref, version: "3.9.0"}}' >"$work/install.json"
+
+make_payload() {
+  local root=$1 version=$2
+  mkdir -p "$root/opt/automagik" "$root/nodejs/bin" "$root/usr/local/bin"
+  printf '{"automagik":"%s"}\n' "$version" >"$root/opt/automagik/versions.json"
+  touch "$root/opt/automagik/"{entrypoint,gate-entrypoint}.mjs "$root/nodejs/bin/node"
+  chmod +x "$root/nodejs/bin/node"
+}
+make_payload "$work/root" 3.9.0
+
+# Advance the launcher's clock without waiting in real time.
+cat >"$work/bash-env" <<'ENV'
+if [[ ${0##*/} == workspace && ${1:-} == check ]]; then
+  export check_pid=$BASHPID
+fi
+sleep() {
+  [[ $1 == 1 ]] || return 90
+  SECONDS=$((SECONDS + 10))
+  local elapsed
+  read -r elapsed <"$work/elapsed"
+  printf '%d\n' "$((elapsed + 10))" >"$work/elapsed"
+}
+ENV
+
+systemctl() {
+  case "$*" in
+    'start arca-workspace-follow.service')
+      local rc=0
+      local -a start post
+      read -ra start <<<"$(sed -n 's/^ExecStart=//p' "$work/arca-workspace-follow.service")"
+      read -ra post <<<"$(sed -n 's/^ExecStopPost=//p' "$work/arca-workspace-follow.service")"
+      "${start[@]}" || rc=$?
+      if (( ${#post[@]} )); then "${post[@]}"; fi
+      return "$rc"
+      ;;
+    'stop arca-workspace-gate.service arca-workspace-dsh.service')
+      rm -f "$work/active"
+      touch "$work/stopped"
+      ;;
+    'reset-failed arca-workspace-gate.service arca-workspace-dsh.service')
+      test -f "$work/stopped" && rm -f "$work/start-limit"
+      ;;
+    'start arca-workspace-dsh.service arca-workspace-gate.service')
+      test ! -e "$work/start-limit" || return 1
+      cp "$work/bound" "$work/active"
+      rm -f "$work/stopped"
+      printf '0\n' >"$work/elapsed"
+      ;;
+    'is-active --quiet arca-workspace-dsh.service'|'is-active --quiet arca-workspace-gate.service')
+      test -f "$work/active"
+      ;;
+    'start arca-workspace-relay.socket arca-workspace-follow.timer') touch "$work/relay" ;;
+    'start --no-block arca-workspace-follow.service') touch "$work/queued" ;;
+    *) return 90 ;;
+  esac
+}
+
+mountpoint() {
+  [[ $1 == -q ]] || return 90
+  case $2 in
+    "$work/data") return 0 ;;
+    "$work/run/arca/release") test -f "$work/bound" ;;
+    *) return 90 ;;
+  esac
+}
+mount() {
+  [[ $1 == --bind && $3 == "$work/run/arca/release" ]] || return 90
+  local source=$2
+  if [[ $source == / ]]; then source=$work/root; fi
+  rmdir "$3" && ln -s "$source" "$3" || return 90
+  printf '%s\n' "$2" >"$work/bound"
+  printf '%s\n' "$2" >>"$work/launches"
+}
+umount() {
+  test "$1" = "$work/run/arca/release" && rm "$1" "$work/bound"
+}
+
+curl() {
+  case ${*: -1} in
+    */server-lane/server-image.json|*/v"$lane_version"/server-image.json)
+      jq -cn --arg image "$image" --arg version "$lane_version" --arg digest "sha256:$lane_digest" \
+        '{schema: 1, image: $image, version: $version, digest: $digest, ref: ($image + "@" + $digest)}'
+      ;;
+    http://*:3081/|http://*:3082/)
+      local active elapsed
+      read -r active <"$work/active"
+      read -r elapsed <"$work/elapsed"
+      if [[ $active == "$unhealthy" ]]; then
+        touch "$work/start-limit"
+        printf '503'
+      elif (( elapsed < healthy_after )) || [[ ${*: -1} == *:3082/ && $gate_unfenced == yes ]]; then
+        printf '503'
+      else
+        printf '401'
+      fi
+      ;;
+    *) return 90 ;;
+  esac
+}
+
+cp() {
+  case ${3:-} in
+    /opt)
+      if [[ $seed_error == yes ]]; then
+        mkdir -p "$5/opt"
+        return 1
+      fi
+      command cp -a -- "$work/root/opt" "$work/root/nodejs" "$5"
+      ;;
+    /usr/local/bin) command cp -a -- "$work/root/usr/local/bin" "$4" ;;
+    *) command cp "$@" ;;
+  esac
+}
+df() {
+  test "$*" = "-B1 --output=avail -- $store" || return 90
+  printf 'Avail\n %s\n' "$free_bytes"
+}
+cosign() { return 0; }
+skopeo() { touch "$work/fetched"; }
+sync() { return 0; }
+umoci() {
+  touch "$work/unpacking"
+  case $check_outcome in
+    failed) return 1 ;;
+    killed) kill -KILL "${check_pid:?}" ;;
+    success) make_payload "$store/.stage/bundle/rootfs" "$lane_version" ;;
+  esac
+}
+
+export work launcher store image BASH_ENV=$work/bash-env
+export lane_version=3.9.0 lane_digest=$old healthy_after=0 unhealthy='' gate_unfenced=no
+export seed_error=no check_outcome=success free_bytes=$((8 * 1024 * 1024 * 1024))
+export -f systemctl mountpoint mount umount curl cp df cosign skopeo sync umoci make_payload
+printf 'launch URL\n' >"$work/data/automagik/gate-view/launch-url"
+
+next_lane() {
+  lane_version=3.10.0
+  lane_digest=$new
+}
+assert_serving() {
+  test "$(cat "$work/active")" = "$1"
+  test -f "$work/relay"
+  "$launcher" ready
+}
+
+case $1 in
+  slow-seed)
+    healthy_after=120
+    "$launcher" boot
+    assert_serving "$old_package"
+    test "$(cat "$work/elapsed")" = 120
+    ;;
+  slow-update)
+    "$launcher" boot
+    next_lane
+    healthy_after=290
+    "$launcher" boot
+    assert_serving "$new_package"
+    test "$(cat "$work/elapsed")" = 290
+    test "$(jq -r .previous.ref "$state")" = "$image@sha256:$old"
+    ;;
+  rate-limit)
+    "$launcher" boot
+    next_lane
+    unhealthy=$new_package
+    : >"$work/launches"
+    "$launcher" boot
+    assert_serving "$old_package"
+    test "$(cat "$work/launches")" = "$new_package"$'\n'"$old_package"
+    test "$(jq -r .refused "$state")" = "$image@sha256:$new"
+    ;;
+  previous)
+    "$launcher" boot
+    next_lane
+    "$launcher" boot
+    rm "$ready" "$work/relay"
+    unhealthy=$new_package
+    "$launcher" boot
+    assert_serving "$old_package"
+    test "$(jq -r .current.ref "$state")" = "$image@sha256:$old"
+    test "$(jq -r .refused "$state")" = "$image@sha256:$new"
+    ;;
+  commit-error)
+    "$launcher" boot
+    next_lane
+    "$launcher" check
+    mkdir "$state.new"
+    "$launcher" boot 2>"$work/log"
+    assert_serving "$new_package"
+    grep -q 'could not commit .* continuing to serve' "$work/log"
+    test "$(jq -r .pending.ref "$state")" = "$image@sha256:$new"
+    test -d "$old_package"
+    rmdir "$state.new"
+    lane_version=3.11.0
+    lane_digest=$newer
+    systemctl start arca-workspace-follow.service
+    test "$(jq -r .pending.ref "$state")" = "$image@sha256:$newer"
+    test -f "$new_package/opt/automagik/versions.json"
+    assert_serving "$new_package"
+    ;;
+  unreadable-state)
+    mkdir -p "$store"
+    printf '{' >"$state"
+    "$launcher" boot 2>"$work/log"
+    assert_serving /
+    grep -q 'could not read the workspace release state' "$work/log"
+    test "$(cat "$state")" = '{'
+    ;;
+  seed-copy-error)
+    seed_error=yes
+    "$launcher" boot 2>"$work/log"
+    assert_serving /
+    grep -q 'could not copy the image release to the workspace disk' "$work/log"
+    test -f "$work/data/gate/marker"
+    test ! -e "$old_package"
+    ;;
+  failed-state-check)
+    "$launcher" boot
+    mkdir "$store/.stage"
+    printf '{' >"$state"
+    if systemctl start arca-workspace-follow.service 2>"$work/log"; then exit 1; fi
+    test ! -e "$store/.stage"
+    assert_serving "$old_package"
+    ;;
+  failed-check|killed-check|low-space)
+    "$launcher" boot
+    next_lane
+    case $1 in
+      failed-check) check_outcome=failed; expected=1 ;;
+      killed-check) check_outcome=killed; expected=137 ;;
+      low-space) free_bytes=$((4 * 1024 * 1024 * 1024 - 1)); expected=1 ;;
+    esac
+    status=0
+    systemctl start arca-workspace-follow.service 2>"$work/log" || status=$?
+    test "$status" = "$expected"
+    if [[ $1 == low-space ]]; then
+      grep -q 'requires at least 4 GiB free' "$work/log"
+      test ! -e "$work/fetched"
+    else
+      test -f "$work/unpacking"
+    fi
+    test ! -e "$store/.stage"
+    test "$(jq -r .pending "$state")" = null
+    assert_serving "$old_package"
+    ;;
+  update-now)
+    if "$launcher" update-now 2>"$work/log"; then exit 1; fi
+    grep -q 'the workspace is not ready' "$work/log"
+    test ! -e "$work/queued"
+    "$launcher" boot
+    next_lane
+    "$launcher" update-now
+    test -f "$work/queued"
+    test "$(jq -r .pending "$state")" = null
+    systemctl start arca-workspace-follow.service
+    test "$(jq -r .pending.ref "$state")" = "$image@sha256:$new"
+    assert_serving "$old_package"
+    gate_unfenced=yes
+    if "$launcher" ready; then exit 1; fi
+    gate_unfenced=no
+    rm "$work/data/automagik/gate-view/launch-url"
+    if "$launcher" ready; then exit 1; fi
+    ;;
+  *) exit 92 ;;
+esac

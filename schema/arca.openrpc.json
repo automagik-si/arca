@@ -3162,7 +3162,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of service_update: Update a service in place. For a VM with update.pin, digest sets that guest setting to a full image reference by digest and restarts a running VM, preserving its disks. Use settings to change createSettings. For a container, move to an OCI digest or an existing local image fingerprint, keeping its data volume, config, secrets and firewall rules. The node checks health within timeoutSeconds (default 120) and rolls back on failure. eraseData permits rebuilding a root that holds service data. withTemplate applies the current template in the same restart. settings, eraseData and withTemplate require owner approval. Use follow to change automatic Automagik image updates. Example: {\"digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"name\":\"nats\"}",
+                "description": "The args of service_update: Update a service in place. For a VM with update.pin, set a full image reference by digest and restart a running VM, preserving its disks. For a container, move to an OCI digest or a local image fingerprint, keeping its data volume, config, secrets and firewall rules. The node checks health within timeoutSeconds (default 120) and rolls back on failure. eraseData permits rebuilding a root that holds service data. withTemplate applies the current template in the same restart. settings changes VM createSettings. Those three options require owner approval. Use follow to change automatic Automagik image updates, or updateNow to queue a Firecracker workspace release check. Example: {\"digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"name\":\"nats\"}",
                 "examples": [
                   {
                     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
@@ -3178,7 +3178,7 @@
                     "type": "boolean"
                   },
                   "digest": {
-                    "description": "For a VM whose template declares update.pin, a full image reference <registry>/<name>@sha256:<64 lower-case hex digits>. For an OCI container, sha256: and 64 lower-case hex digits, keeping its repository. For a service made from a local image pinned by fingerprint, the new image's fingerprint with the same sha256: prefix. Give digest or follow.",
+                    "description": "For a VM whose template declares update.pin, a full image reference <registry>/<name>@sha256:<64 lower-case hex digits>. For an OCI container, sha256: and 64 lower-case hex digits, keeping its repository. For a service made from a local image pinned by fingerprint, the new image's fingerprint with the same sha256: prefix.",
                     "pattern": "^(?:[a-z0-9][a-z0-9._/:-]*/[a-z0-9._/-]+@)?sha256:[0-9a-f]{64}$",
                     "type": "string"
                   },
@@ -8128,7 +8128,7 @@
           "name": "digest",
           "required": false,
           "schema": {
-            "description": "For a VM whose template declares update.pin, a full image reference <registry>/<name>@sha256:<64 lower-case hex digits>. For an OCI container, sha256: and 64 lower-case hex digits, keeping its repository. For a service made from a local image pinned by fingerprint, the new image's fingerprint with the same sha256: prefix. Give digest or follow.",
+            "description": "For a VM whose template declares update.pin, a full image reference <registry>/<name>@sha256:<64 lower-case hex digits>. For an OCI container, sha256: and 64 lower-case hex digits, keeping its repository. For a service made from a local image pinned by fingerprint, the new image's fingerprint with the same sha256: prefix.",
             "pattern": "^(?:[a-z0-9][a-z0-9._/:-]*/[a-z0-9._/-]+@)?sha256:[0-9a-f]{64}$",
             "type": "string"
           }
@@ -8182,6 +8182,15 @@
             "maximum": 900,
             "minimum": 1,
             "type": "integer"
+          }
+        },
+        {
+          "name": "updateNow",
+          "required": false,
+          "schema": {
+            "const": true,
+            "description": "Queue a check of Automagik's server lane in a running Firecracker workspace. If the guest stages a verified release, it starts on the next workspace restart. Give true without other update options.",
+            "type": "boolean"
           }
         },
         {
@@ -8255,6 +8264,10 @@
               "maxLength": 1024,
               "type": "string"
             },
+            "scheduled": {
+              "description": "True when a Firecracker workspace release check was queued.",
+              "type": "boolean"
+            },
             "service": {
               "type": "string"
             },
@@ -8278,7 +8291,7 @@
           "type": "object"
         }
       },
-      "summary": "Update a service in place. For a VM with update.pin, digest sets that guest setting to a full image reference by digest and restarts a running VM, preserving its disks. Use settings to change createSettings. For a container, move to an OCI digest or an existing local image fingerprint, keeping its data volume, config, secrets and firewall rules. The node checks health within timeoutSeconds (default 120) and rolls back on failure. eraseData permits rebuilding a root that holds service data. withTemplate applies the current template in the same restart. settings, eraseData and withTemplate require owner approval. Use follow to change automatic Automagik image updates.",
+      "summary": "Update a service in place. For a VM with update.pin, set a full image reference by digest and restart a running VM, preserving its disks. For a container, move to an OCI digest or a local image fingerprint, keeping its data volume, config, secrets and firewall rules. The node checks health within timeoutSeconds (default 120) and rolls back on failure. eraseData permits rebuilding a root that holds service data. withTemplate applies the current template in the same restart. settings changes VM createSettings. Those three options require owner approval. Use follow to change automatic Automagik image updates, or updateNow to queue a Firecracker workspace release check.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,

@@ -213,6 +213,10 @@ impl Guest for SystemGuest {
             .is_ok()
     }
 
+    fn workspace_update_now(&self) -> Result<(), String> {
+        self.machine.run("/usr/lib/arca/workspace", &["update-now"])
+    }
+
     fn workspace_stop(&self) -> Result<(), String> {
         self.machine.run("/usr/lib/arca/workspace", &["stop"])
     }
@@ -530,6 +534,16 @@ mod tests {
     }
 
     const PID1_ID: &str = "0123456789abcdef0123456789abcdef\n";
+
+    #[test]
+    fn update_now_reaches_only_the_workspace_launcher() {
+        let machine = Record::default();
+        let request = Request::WorkspaceUpdateNow;
+        assert!(!round(&guest(Role::Runner, &machine), &request).ok);
+        assert!(machine.steps().is_empty());
+        assert!(round(&guest(Role::Workspace, &machine), &request).ok);
+        assert_eq!(machine.steps(), ["run /usr/lib/arca/workspace update-now"]);
+    }
 
     #[test]
     fn a_workspace_identity_writes_into_run_arca_etc_and_nothing_under_etc() {

@@ -44,6 +44,7 @@ pub enum Request {
     Status,
     WorkspaceStart(WorkspaceStart),
     WorkspaceReady,
+    WorkspaceUpdateNow,
     WorkspaceStop,
 }
 
@@ -104,9 +105,10 @@ impl Request {
         match self {
             Self::Hello | Self::Identity(_) => None,
             Self::Start(_) | Self::Wait { .. } | Self::Logs | Self::Status => Some(Role::Runner),
-            Self::WorkspaceStart(_) | Self::WorkspaceReady | Self::WorkspaceStop => {
-                Some(Role::Workspace)
-            }
+            Self::WorkspaceStart(_)
+            | Self::WorkspaceReady
+            | Self::WorkspaceUpdateNow
+            | Self::WorkspaceStop => Some(Role::Workspace),
         }
     }
 }
@@ -196,6 +198,9 @@ pub trait Guest: Send + Sync {
     fn workspace_ready(&self) -> bool {
         false
     }
+    fn workspace_update_now(&self) -> Result<(), String> {
+        Err("workspace release check is unavailable".into())
+    }
     fn workspace_stop(&self) -> Result<(), String> {
         Err("workspace stop is unavailable".into())
     }
@@ -261,6 +266,10 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
         Ok(Request::WorkspaceReady) => Response {
             ready: Some(guest.workspace_ready()),
             ..Response::done()
+        },
+        Ok(Request::WorkspaceUpdateNow) => match guest.workspace_update_now() {
+            Ok(()) => Response::done(),
+            Err(error) => Response::failed(error),
         },
         Ok(Request::WorkspaceStop) => match guest.workspace_stop() {
             Ok(()) => {

@@ -1,0 +1,6 @@
+[Unit]
+Description=Check the Automagik server lane hourly
+
+[Timer]
+OnActiveSec=1h
+OnUnitInactiveSec=1h
