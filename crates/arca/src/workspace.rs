@@ -33,7 +33,9 @@ fn selected(
 ) -> Option<ServiceBackend> {
     opt_in
         .filter(|cfg| {
-            Some(cfg.tenant.as_str()) == tenant && template == TEMPLATE && reach == Some("cloud")
+            cfg.tenant.as_deref().is_none_or(|id| Some(id) == tenant)
+                && template == TEMPLATE
+                && reach == Some("cloud")
         })
         .map(|cfg| ServiceBackend::Firecracker {
             rootfs: cfg.rootfs.clone(),
@@ -44,23 +46,14 @@ pub(crate) fn select(
     node: &NodeConfig,
     tenant: Option<&str>,
     config: &ServiceConfig,
-    entries: &[Entry],
-) -> Result<Option<ServiceBackend>, CallError> {
+) -> Option<ServiceBackend> {
     let settings = config.vm.as_ref().and_then(|vm| vm.guest_settings());
-    let backend = selected(
+    selected(
         node.kernel.workspace_microvm.as_ref(),
         tenant,
         &config.template,
         settings.as_ref().and_then(|s| s["reach"].as_str()),
-    );
-    if backend.is_some()
-        && entries.iter().any(|entry| {
-            entry.plugin.0 == "arca.service" && entry.config["backend"]["type"] == "firecracker"
-        })
-    {
-        return Err(refused("this node already has a Firecracker workspace"));
-    }
-    Ok(backend)
+    )
 }
 
 pub(crate) fn record(entries: &[Entry], project: &str, instance: &str) -> Option<ServiceConfig> {
@@ -302,7 +295,7 @@ mod tests {
     #[test]
     fn only_cloud_creates_in_the_opted_in_tenant_take_firecracker() {
         let cfg = WorkspaceMicrovm {
-            tenant: "aaaaaaaa".into(),
+            tenant: Some("aaaaaaaa".into()),
             rootfs: "workspace.ext4".into(),
         };
         assert_eq!(

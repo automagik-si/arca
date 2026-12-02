@@ -129,6 +129,10 @@ pub fn workspace_tap(id: &str) -> String {
     format!("fcws{}", pool_tag(id))
 }
 
+fn workspace_uid(uid_base: u32, address: Ipv4Addr) -> u32 {
+    uid_base + JAIL_USERS + 1 + u32::from(address.octets()[3])
+}
+
 fn name(id: &str) -> String {
     format!("ws-{}", id.trim_start_matches("svc_"))
 }
@@ -241,8 +245,24 @@ fn apply_network(tap: &str, net: &WorkspaceNetwork) -> Result<(), String> {
     )
 }
 
-fn setup_tap(tap: &str, net: &WorkspaceNetwork, uid: u32, gid: u32) -> Result<(), String> {
-    add_tap(tap, uid, gid)?;
+fn setup_tap(
+    settings: &Settings,
+    jail: &Path,
+    tap: &str,
+    net: &WorkspaceNetwork,
+    uid: u32,
+) -> Result<(), String> {
+    // Keep the name check and creation together with respect to other workspace starts and stops.
+    let lock = start_lock(settings)?;
+    if Path::new(NET_DEVICES).join(tap).exists() {
+        return Err(format!("workspace tap {tap} already exists"));
+    }
+    add_tap(tap, uid, settings.gid)?;
+    if let Err(error) = fs::write(network_path(jail), net.address.to_string()) {
+        let _ = sh(IP, &["link", "del", tap]);
+        return Err(error.to_string());
+    }
+    drop(lock);
     apply_network(tap, net)?;
     sh(
         IP,
@@ -275,20 +295,25 @@ fn network_path(jail: &Path) -> PathBuf {
     jail.join("arca-workspace-address")
 }
 
-pub(super) fn clean_tap(jail: &Path, jail_name: &str) -> Result<(), String> {
+pub(super) fn clean_tap(settings: &Settings, jail: &Path, jail_name: &str) -> Result<(), String> {
+    let address = match fs::read_to_string(network_path(jail)) {
+        Ok(address) => address,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let _lock = start_lock(settings)?;
     let tap = workspace_tap(&format!("svc_{}", jail_name.trim_start_matches("ws-")));
-    let _ = sh(IP, &["link", "del", &tap]);
-    if Path::new(NET_DEVICES).join(&tap).exists() {
-        return Err(format!("workspace tap {tap} is still present"));
-    }
-    if let Ok(address) = fs::read_to_string(network_path(jail)) {
-        let _ = sh(IP, &["neigh", "del", "proxy", &address, "dev", BRIDGE]);
-    }
     with_input(
         "nft",
         &["-f", "-"],
         &format!("table inet {tap} {{}}\ndelete table inet {tap}\n"),
-    )
+    )?;
+    let _ = sh(IP, &["neigh", "del", "proxy", &address, "dev", BRIDGE]);
+    let _ = sh(IP, &["link", "del", &tap]);
+    if Path::new(NET_DEVICES).join(&tap).exists() {
+        return Err(format!("workspace tap {tap} is still present"));
+    }
+    fs::remove_file(network_path(jail)).map_err(|error| error.to_string())
 }
 
 fn running(group: &Path) -> Result<bool, String> {
@@ -315,7 +340,7 @@ fn boot(
         ));
     }
     let device = capture("rbd", &rbd_args("map", &image))?;
-    let uid = settings.uid_base + JAIL_USERS;
+    let uid = workspace_uid(settings.uid_base, net.address);
     install_disk(&root, Path::new(device.trim()), uid, settings.gid)?;
     link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))?;
     let image = settings.images.join(rootfs);
@@ -331,9 +356,13 @@ fn boot(
         clone_file(&image, &root.join(ROOT_DISK), 0o444)?;
     }
     chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
-    fs::write(network_path(&settings.jail(&name)), net.address.to_string())
-        .map_err(|error| error.to_string())?;
-    setup_tap(&workspace_tap(id), net, uid, settings.gid)?;
+    setup_tap(
+        settings,
+        &settings.jail(&name),
+        &workspace_tap(id),
+        net,
+        uid,
+    )?;
     start_jail(
         settings,
         Path::new(CGROUPS),
@@ -414,6 +443,19 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspaces_use_separate_jail_users_and_taps() {
+        let uid_base = 1000;
+        let first = workspace_uid(uid_base, Ipv4Addr::new(192, 0, 2, 10));
+        let second = workspace_uid(uid_base, Ipv4Addr::new(192, 0, 2, 11));
+        assert!(first > uid_base + JAIL_USERS);
+        assert_eq!(second, first + 1);
+        assert_ne!(
+            workspace_tap(&format!("svc_{}", "a".repeat(32))),
+            workspace_tap(&format!("svc_{}", "b".repeat(32))),
+        );
+    }
 
     #[test]
     fn rbd_uses_the_workspace_namespace_and_plain_krbd() {
