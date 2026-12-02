@@ -12345,6 +12345,79 @@
       "x-arca-writes": true
     },
     {
+      "name": "workspace_import",
+      "params": [
+        {
+          "name": "name",
+          "required": true,
+          "schema": {
+            "description": "The Cloud workspace service name.",
+            "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "phase",
+          "required": true,
+          "schema": {
+            "enum": [
+              "prepare",
+              "commit",
+              "rollback"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "tenant",
+          "required": true,
+          "schema": {
+            "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "confirm",
+          "required": false,
+          "schema": {
+            "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            },
+            "ticket": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "message"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Prepare a managed Cloud workspace VM for a host operator to copy, switch the service to Firecracker after the helper finishes, or roll back to the parked VM.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "admin",
+      "x-arca-writes": true
+    },
+    {
       "name": "tenant_create",
       "params": [
         {

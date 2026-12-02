@@ -195,6 +195,12 @@ fn cases() -> Vec<(&'static str, Value, Value, &'static str)> {
             json!({ "instance": "web-1", "project": "people", "removed": ["the instance web-1"], "left": [], "note": "removed" }),
             "confirm is false: nothing was removed and no approval was spent",
         ),
+        (
+            "workspace_import",
+            json!({ "tenant": "aaaaaaaa", "name": "workspace", "phase": "commit" }),
+            json!({ "id": "svc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "message": "switched to Firecracker" }),
+            "confirm is false: nothing was deleted and no approval was spent",
+        ),
     ]
 }
 
@@ -219,14 +225,14 @@ struct Fixture {
     _rt: Runtime,
     _scratch: Scratch,
     socket: std::path::PathBuf,
-    operator: String,
+    admin: String,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
 impl Fixture {
     fn start(tag: &str) -> Fixture {
         let scratch = Scratch::new(tag);
-        let operator = mint_into(scratch.path(), "o-operator", Scope::Operator);
+        let admin = mint_into(scratch.path(), "a-admin", Scope::Admin);
         let tokens = TokenStore::load(scratch.path()).expect("the store loads");
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut server = Server::new(verbs(), tokens);
@@ -249,7 +255,7 @@ impl Fixture {
             _rt: rt,
             _scratch: scratch,
             socket,
-            operator,
+            admin,
             calls,
         }
     }
@@ -258,7 +264,7 @@ impl Fixture {
         let mut stream = connect_unix(&self.socket);
         let reply = post(
             &mut stream,
-            &[bearer(&self.operator)],
+            &[bearer(&self.admin)],
             &rpc(
                 json!(1),
                 "tools/call",
@@ -389,7 +395,7 @@ fn the_tool_list_advertises_confirm_as_an_optional_boolean_on_every_destructive_
     let mut stream = connect_unix(&fx.socket);
     let reply = post(
         &mut stream,
-        &[bearer(&fx.operator)],
+        &[bearer(&fx.admin)],
         &rpc(json!(1), "tools/list", json!({})),
     );
     let tools = reply.json()["result"]["tools"].clone();

@@ -137,6 +137,7 @@ struct Fixture {
     viewer_tools: String,
     doctor: String,
     operator: String,
+    admin: String,
     writes: Arc<Mutex<Vec<String>>>,
     /// The lines the door wrote for its answers of "internal".
     internal: Arc<Mutex<Vec<String>>>,
@@ -151,6 +152,7 @@ impl Fixture {
         write_hash_file(scratch.path(), "v-tools", &tools_text, 0o400);
         let doctor = mint_into(scratch.path(), "d-doctor", Scope::Doctor);
         let operator = mint_into(scratch.path(), "o-operator", Scope::Operator);
+        let admin = mint_into(scratch.path(), "a-admin", Scope::Admin);
         let tokens = TokenStore::load(scratch.path()).expect("the store loads");
         let writes = Arc::new(Mutex::new(Vec::new()));
         let internal = Arc::new(Mutex::new(Vec::new()));
@@ -186,6 +188,7 @@ impl Fixture {
             viewer_tools,
             doctor,
             operator,
+            admin,
             writes,
             internal,
         }
@@ -621,19 +624,20 @@ fn owner_approval_listing_is_available_to_viewers_and_the_other_request_verbs_re
 }
 
 #[test]
-fn an_operator_tools_list_holds_every_verb() {
+fn an_operator_tools_list_excludes_workspace_import() {
     let fx = Fixture::start("list-operator");
     let reply = fx.call(&fx.operator, "tools/list", json!({}));
     let names = names_of(&reply);
-    assert_eq!(names.len(), table().len());
+    assert_eq!(names.len(), table().len() - 1);
     assert!(names.contains(&"token_list".to_string()));
     assert!(names.contains(&"alerts_list".to_string()));
+    assert!(!names.contains(&"workspace_import".to_string()));
 }
 
 #[test]
 fn every_verbs_openrpc_read_only_hint_is_the_served_read_only_hint() {
     let fx = Fixture::start("list-hint");
-    let tools = fx.call(&fx.operator, "tools/list", json!({})).json()["result"]["tools"].clone();
+    let tools = fx.call(&fx.admin, "tools/list", json!({})).json()["result"]["tools"].clone();
     let tools = tools.as_array().expect("tools");
     let doc = arca_api::openrpc::openrpc();
     let methods = doc["methods"].as_array().expect("methods");
@@ -646,7 +650,7 @@ fn every_verbs_openrpc_read_only_hint_is_the_served_read_only_hint() {
         let tool = tools
             .iter()
             .find(|t| t["name"] == v.name)
-            .unwrap_or_else(|| panic!("{} is in an operator's tools/list", v.name));
+            .unwrap_or_else(|| panic!("{} is in an admin's tools/list", v.name));
         assert!(
             method["x-arca-read-only-hint"].is_boolean(),
             "{} carries the hint",

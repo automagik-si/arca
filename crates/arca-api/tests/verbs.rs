@@ -91,6 +91,7 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "instance_start",
             "instance_stop",
             "instance_restart",
+            "workspace_import",
             "tenant_create",
             "tenant_list",
             "tenant_status",
@@ -196,6 +197,7 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
         ("instance_start", VerbClass::L, Scope::Doctor, true, false),
         ("instance_stop", VerbClass::L, Scope::Doctor, true, true),
         ("instance_restart", VerbClass::L, Scope::Doctor, true, true),
+        ("workspace_import", VerbClass::L, Scope::Admin, true, true),
         (
             "owner_approval_begin",
             VerbClass::L,
@@ -1050,17 +1052,19 @@ fn a_viewer_is_refused_every_write_verb_and_token_list() {
 }
 
 #[test]
-fn a_doctor_is_refused_token_list_and_an_operator_may_call_all() {
+fn a_doctor_is_refused_token_list_and_an_admin_may_call_all() {
     assert!(!may_call(
         Scope::Doctor,
         verb("token_list").expect("present")
     ));
     for v in verbs() {
-        assert!(
+        assert_eq!(
             may_call(Scope::Operator, v),
-            "an operator may call {}",
+            v.min_scope <= Scope::Operator,
+            "operator access to {}",
             v.name
         );
+        assert!(may_call(Scope::Admin, v), "an admin may call {}", v.name);
         if v.min_scope <= Scope::Doctor {
             assert!(may_call(Scope::Doctor, v), "a doctor may call {}", v.name);
         }
@@ -1862,6 +1866,7 @@ fn every_destructive_verb_takes_an_optional_boolean_confirm_and_no_other_verb_do
             "snapshot_delete",
             "instance_stop",
             "instance_restart",
+            "workspace_import",
             "tenant_remove",
             "deploy_rollback",
             "deploy_remove",
