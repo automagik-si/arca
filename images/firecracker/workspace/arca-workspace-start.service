@@ -4,6 +4,7 @@ Description=Verify and start the Automagik workspace release
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/arca/workspace boot
-TimeoutStartSec=320s
+# Allow for the lane check and health windows for pending, current and previous.
+TimeoutStartSec=1200s
 TimeoutStopSec=5s
 RemainAfterExit=yes

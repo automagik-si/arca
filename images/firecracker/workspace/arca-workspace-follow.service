@@ -4,5 +4,6 @@ Description=Stage a newer Automagik workspace release
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/arca/workspace check
+ExecStopPost=/usr/bin/rm -rf -- /data/arca-automagik/.stage
 TimeoutStartSec=150s
-TimeoutStopSec=5s
+TimeoutStopSec=30s

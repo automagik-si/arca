@@ -65,6 +65,13 @@ umoci() {
   make_payload "$RELEASES/.stage/bundle/rootfs" "$lane_version"
 }
 
+df() {
+  assert_eq "$*" "-B1 --output=avail -- $RELEASES"
+  printf 'Avail\n %s\n' "$((8 * 1024 * 1024 * 1024))"
+}
+
+sync() { return 0; }
+
 launch_release() {
   test -d "$1" || return 1
   printf '%s\n' "${1##*/}" >>"$events"
@@ -91,6 +98,8 @@ case "${1:?scenario required}" in
     assert_eq "$(field .pending.ref)" "$next"
     test -f "$old_package/opt/automagik/versions.json"
     test -f "$new_package/opt/automagik/versions.json"
+    assert_eq "$(stat -c %a "$new_package/opt")" 755
+    assert_eq "$(umask)" 0077
     ;;
   same)
     lane_version=3.9.0

@@ -71,10 +71,10 @@ impl Workspace<'_> {
 fn guest(root: &Path, request: &Request) -> Result<(), LaunchError> {
     let socket = root.join(VSOCK_SOCKET);
     let retry = matches!(request, Request::Hello | Request::WorkspaceReady);
-    // The guest may check the lane and try both the staged and previous releases before it serves traffic.
+    // Allow the guest's 1200-second start unit to finish before giving up on readiness.
     let until = Instant::now()
         + Duration::from_secs(match request {
-            Request::WorkspaceReady => 330,
+            Request::WorkspaceReady => 1210,
             _ => 60,
         });
     loop {

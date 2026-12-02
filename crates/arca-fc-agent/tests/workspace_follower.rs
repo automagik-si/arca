@@ -3,20 +3,31 @@
 use std::path::Path;
 use std::process::Command;
 
-fn follower(scenario: &str) {
+fn run(script: &str, args: &[&str]) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../images/firecracker/workspace/tests/follower.sh");
+        .join("../../images/firecracker/workspace/tests")
+        .join(script);
     let output = Command::new("bash")
-        .arg(script)
-        .arg(scenario)
+        .arg(&script)
+        .args(args)
         .output()
         .expect("run the guest release follower");
     assert!(
         output.status.success(),
-        "{scenario}: {}\n{}",
+        "{} {args:?}: {}\n{}",
+        script.display(),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn follower(scenario: &str) {
+    run("follower.sh", &[scenario]);
+}
+
+#[test]
+fn the_workspace_launcher_serves_and_recovers_releases() {
+    run("launcher.sh", &[]);
 }
 
 #[test]
