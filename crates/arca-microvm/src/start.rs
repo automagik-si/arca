@@ -11,6 +11,16 @@ use arca_runners::launcher::LaunchError;
 use crate::Workspace;
 
 impl Workspace<'_> {
+    pub fn update_now(&self) -> Result<(), LaunchError> {
+        let live = self.inspect()?;
+        if !live.running {
+            return Err(LaunchError(
+                "start the workspace to check its server lane".into(),
+            ));
+        }
+        guest(&live.root, &Request::WorkspaceUpdateNow)
+    }
+
     pub fn start(
         &self,
         rootfs: &str,
@@ -61,7 +71,12 @@ impl Workspace<'_> {
 fn guest(root: &Path, request: &Request) -> Result<(), LaunchError> {
     let socket = root.join(VSOCK_SOCKET);
     let retry = matches!(request, Request::Hello | Request::WorkspaceReady);
-    let until = Instant::now() + Duration::from_secs(60);
+    // Allow the guest's 1200-second start unit to finish before giving up on readiness.
+    let until = Instant::now()
+        + Duration::from_secs(match request {
+            Request::WorkspaceReady => 1210,
+            _ => 60,
+        });
     loop {
         match api::agent(
             &socket,

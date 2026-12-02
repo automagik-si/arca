@@ -6846,6 +6846,23 @@ Three things are not settings. The gate's port is 3082, as Automagik's compose f
 is fixed in the script at the digest the `cloudflare-tunnel` template pins, and the tailnet node's at a digest of
 Tailscale's own image (`docker.io/tailscale/tailscale`, release 1.104.4).
 
+### How Firecracker workspaces update
+
+A new or imported Firecracker workspace uses the release bundled in its read-only root for the first install.
+At start and hourly while running, the guest checks Automagik's stable server lane. A newer release must match
+its version's published record and pass Cosign verification before the guest fetches it by digest. The guest
+installs the Automagik files alongside the current and previous releases under `/data/arca-automagik` on the
+workspace data disk.
+
+The guest tries a staged release at startup, including one found during that startup's check. It waits for
+the server and Cloud gate to become healthy before opening the workspace. If the release fails that check,
+the guest starts the last working release with the same data and skips the failed digest while the lane still
+names it.
+
+On a running workspace, call `service_update` with `{name, updateNow: true, tenant?}` to queue a check
+immediately. Restart the workspace to activate a staged release. The guest journal records staging, startup
+and fallback.
+
 ### On a tailnet instead
 
 With `settings.reach` set to `tailnet` the workspace is reachable from your own tailnet and from nowhere else: no

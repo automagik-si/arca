@@ -18,6 +18,7 @@ PrivatePIDs=yes
 ProtectSystem=strict
 BindPaths=/data/automagik:/data
 BindReadOnlyPaths=/data/caller-keys:/caller-keys /run/workspace-secrets:/run/arca-secrets
+BindReadOnlyPaths=/run/arca/release/opt:/opt /run/arca/release/nodejs:/nodejs /run/arca/release/usr/local/bin:/usr/local/bin
 ReadWritePaths=/data
 ExecStart=/usr/bin/tini -- /nodejs/bin/node /opt/automagik/entrypoint.mjs
 Restart=on-failure

@@ -743,6 +743,54 @@ fn conflicts(args: &Value) -> Result<(), CallError> {
 }
 
 impl ServiceHandler {
+    fn update_workspace_now(
+        &self,
+        name: &str,
+        args: &Value,
+        entries: &[Entry],
+    ) -> Result<Value, CallError> {
+        if args["updateNow"] != true
+            || [
+                "digest",
+                "settings",
+                "timeoutSeconds",
+                "follow",
+                "eraseData",
+                "noNewPrivileges",
+                "withTemplate",
+                "changes",
+                "approval",
+            ]
+            .iter()
+            .any(|key| args.get(key).is_some())
+        {
+            return Err(CallError::Invalid(
+                "updateNow: give true without other update options".into(),
+            ));
+        }
+        let (seen, _) = service_entries(entries)
+            .into_iter()
+            .find(|(_, service)| service.name == name)
+            .ok_or_else(|| service_not_found(format!("service {name}: not found")))?;
+        let _write = self.writes.lock().map_err(|_| internal())?;
+        let (_, service) = service_entries(lock(&self.kernel)?.entries())
+            .into_iter()
+            .find(|(entry, service)| {
+                entry.id == seen.id
+                    && entry.config["id"] == seen.config["id"]
+                    && matches!(
+                        service.backend,
+                        Some(crate::service::ServiceBackend::Firecracker { .. })
+                    )
+            })
+            .ok_or_else(|| crate::workspace::refused("updateNow needs a Firecracker workspace"))?;
+        crate::workspace::update_now(&self.cfg, &service)?;
+        Ok(json!({
+            "service": name, "updated": false, "scheduled": true,
+            "message": "Automagik release check queued. A staged release starts on the next workspace restart.",
+        }))
+    }
+
     /// The writer of the power state and of the root of this service's instance.
     pub(super) fn state_changer(&self, config: &ServiceConfig) -> Result<StateChanger, CallError> {
         state_changer_for(&self.cfg, config)
@@ -835,6 +883,9 @@ impl ServiceHandler {
         approved: bool,
     ) -> Result<Value, CallError> {
         let name = service_name(args)?;
+        if args.get("updateNow").is_some() {
+            return self.update_workspace_now(&name, args, entries);
+        }
         let erase = match args.get("eraseData") {
             None => false,
             Some(value) => value
@@ -875,6 +926,16 @@ impl ServiceHandler {
         let service = service_entries(entries)
             .into_iter()
             .find(|(_, config)| config.name == name);
+        if service.as_ref().is_some_and(|(_, config)| {
+            matches!(
+                config.backend,
+                Some(crate::service::ServiceBackend::Firecracker { .. })
+            )
+        }) {
+            return Err(crate::workspace::refused(
+                "Firecracker workspaces take updates from the Automagik server lane; use updateNow",
+            ));
+        }
         if !with
             && !erase
             && args.get("noNewPrivileges").is_none()

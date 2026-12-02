@@ -8423,6 +8423,7 @@ impl ServiceHandler {
                 "digest",
                 "timeoutSeconds",
                 "follow",
+                "updateNow",
                 "eraseData",
                 // What an update of the service's no-new-privileges sets, so its card says it.
                 "noNewPrivileges",
@@ -8723,7 +8724,10 @@ impl ServiceHandler {
             }
             _ => service_project(&self.cfg)?,
         };
-        if self.verb == "service_update" && args.get("settings").is_some() {
+        if self.verb == "service_update"
+            && args.get("settings").is_some()
+            && args.get("updateNow").is_none()
+        {
             if !preapproved {
                 return Err(service_refused(
                     "VM settings require an owner-approved action_propose card",

@@ -45,18 +45,76 @@ start() {
   printf '[Socket]\nListenStream=%s:3082\n' "$address" \
     >/run/systemd/system/arca-workspace-relay.socket.d/listen.conf
   systemctl daemon-reload
-  systemctl start arca-workspace-dsh.service arca-workspace-gate.service arca-workspace-relay.socket
+  systemctl start --no-block arca-workspace-start.service
+}
+
+fenced() {
+  test "$(curl --silent --max-time 1 --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:$1/")" = 401
+}
+
+healthy() {
+  systemctl is-active --quiet arca-workspace-dsh.service &&
+    systemctl is-active --quiet arca-workspace-gate.service &&
+    test -s /data/automagik/gate-view/launch-url &&
+    fenced 3081 && fenced 3082
+}
+
+launch_release() {
+  local package=$1 deadline
+  test -d "$package" || return 1
+  systemctl stop arca-workspace-gate.service arca-workspace-dsh.service || return 1
+  # A failed release can exhaust the units' start limit before we bind another package.
+  systemctl reset-failed arca-workspace-gate.service arca-workspace-dsh.service || true
+  if mountpoint -q /run/arca/release; then umount /run/arca/release || return 1; fi
+  # Keep the source visible in each unit's mount namespace when it binds its own state over /data.
+  install -d /run/arca/release &&
+    mount --bind "$package" /run/arca/release &&
+    systemctl start arca-workspace-dsh.service arca-workspace-gate.service || return 1
+  deadline=$((SECONDS + 300))
+  until healthy; do
+    if (( SECONDS >= deadline )); then return 1; fi
+    sleep 1
+  done
+}
+
+boot() {
+  # shellcheck source=workspace-release
+  source "${0%/*}/workspace-release"
+  if seed_release ""; then
+    if ! systemctl start arca-workspace-follow.service; then
+      echo 'follow: keeping the installed releases after the lane check failed' >&2
+    fi
+    boot_release || return 1
+  else
+    echo 'follow: could not copy the image release to the workspace disk; starting it from the image' >&2
+    launch_release / || return 1
+  fi
+  systemctl start arca-workspace-relay.socket arca-workspace-follow.timer
+  touch /run/arca/workspace-ready
+}
+
+check() {
+  mountpoint -q /data
+  # shellcheck source=workspace-release
+  source "${0%/*}/workspace-release"
+  stage_release
 }
 
 case "${1:-}" in
   start) start ;;
-  ready)
-    test -s /data/automagik/gate-view/launch-url
-    test "$(curl --silent --max-time 1 --output /dev/null --write-out '%{http_code}' http://127.0.0.1:3082/)" = 401
+  boot) boot ;;
+  check) check ;;
+  ready) test -f /run/arca/workspace-ready && healthy ;;
+  update-now)
+    test -f /run/arca/workspace-ready || { echo 'the workspace is not ready' >&2; exit 1; }
+    systemctl start --no-block arca-workspace-follow.service
     ;;
   stop)
+    rm -f /run/arca/workspace-ready
+    systemctl stop arca-workspace-follow.timer arca-workspace-follow.service arca-workspace-start.service
     systemctl stop arca-workspace-relay.socket arca-workspace-relay.service \
       arca-workspace-gate.service arca-workspace-dsh.service
+    if mountpoint -q /run/arca/release; then umount /run/arca/release; fi
     if mountpoint -q /data; then
       sync -f /data
       umount /data

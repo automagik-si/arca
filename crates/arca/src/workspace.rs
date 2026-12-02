@@ -278,6 +278,11 @@ pub(crate) fn stop(node: &NodeConfig, config: &ServiceConfig) -> Result<bool, Ca
     with(node, config, |workspace| workspace.stop())
 }
 
+pub(crate) fn update_now(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
+    import::check_lifecycle(node, config)?;
+    with(node, config, |workspace| workspace.update_now())
+}
+
 pub(crate) fn remove(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
     with(node, config, |workspace| workspace.remove())?;
     let _ = fs::remove_dir_all(state_dir(node, config));

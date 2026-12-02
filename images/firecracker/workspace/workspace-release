@@ -1,0 +1,209 @@
+#!/bin/bash
+# Sourced by the workspace launcher. The root-owned release store is beside the application data.
+RELEASES=/data/arca-automagik
+INSTALL_RECORD=/usr/lib/arca/install.json
+
+# The same stable lane, fixed release record and provenance policy as automagik-workspace.sh.
+LANE_IMAGE=ghcr.io/automagik-si/automagik-server
+SERVER_RELEASES=https://github.com/automagik-si/automagik/releases/download
+PROVENANCE_REPO=automagik-si/automagik
+PROVENANCE_ISSUER=https://token.actions.githubusercontent.com
+VERSION_PATTERN='\A(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z'
+
+follow_record() {
+  local record
+  record=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 15 \
+    --max-filesize 65536 "$1") || return 1
+  jq -ces --arg image "$LANE_IMAGE" --arg version "$VERSION_PATTERN" '
+    select(length == 1) | .[0] |
+    select(.schema == 1 and .image == $image and
+      (.digest | type == "string" and test("\\Asha256:[0-9a-f]{64}\\z")) and
+      .ref == (.image + "@" + .digest) and (.version | type == "string" and test($version)))
+    | {ref, version}' <<<"$record"
+}
+
+follow_above() {
+  local a b part
+  IFS=. read -r -a a <<<"$1"
+  IFS=. read -r -a b <<<"$2"
+  for part in 0 1 2; do
+    if [ "${a[part]}" -ne "${b[part]}" ]; then
+      [ "${a[part]}" -gt "${b[part]}" ]
+      return
+    fi
+  done
+  return 1
+}
+
+verify_provenance() {
+  cosign verify-attestation --type slsaprovenance1 \
+    --certificate-oidc-issuer "$PROVENANCE_ISSUER" \
+    --certificate-identity-regexp "^https://github\\.com/$PROVENANCE_REPO/" \
+    --certificate-github-workflow-repository "$PROVENANCE_REPO" "$1"
+}
+
+release_dir() {
+  printf '%s/sha256-%s\n' "$RELEASES" "${1##*@sha256:}"
+}
+
+read_state() {
+  jq -ces --arg image "$LANE_IMAGE" --arg version "$VERSION_PATTERN" '
+    def digest: type == "string" and startswith($image + "@") and
+      (ltrimstr($image + "@") | test("\\Asha256:[0-9a-f]{64}\\z"));
+    def release: type == "object" and (.ref | digest) and (.version | type == "string" and test($version));
+    select(length == 1) | .[0] |
+    select(.schema == 1 and (.current | release) and (.previous == null or (.previous | release)) and
+      (.pending == null or (.pending | release)) and (.refused == null or (.refused | digest)))
+    ' "$RELEASES/follow.json"
+}
+
+write_state() {
+  printf '%s\n' "$1" >"$RELEASES/follow.json.new" &&
+    sync "$RELEASES/follow.json.new" &&
+    mv -fT -- "$RELEASES/follow.json.new" "$RELEASES/follow.json" &&
+    sync "$RELEASES"
+}
+
+seed_release() {
+  local root=$1 state ref package
+  install -d -m 0700 "$RELEASES" || return 1
+  if [[ -e $RELEASES/follow.json ]]; then return 0; fi
+  state=$(cat "$INSTALL_RECORD") || return 1
+  ref=$(jq -er '.current.ref' <<<"$state") || return 1
+  package=$(release_dir "$ref") || return 1
+  # An interrupted first install can leave this directory, but no state points to it yet.
+  rm -rf -- "$package" || return 1
+  if install -d -m 0755 "$package/usr/local" &&
+     cp -a -- "$root/opt" "$root/nodejs" "$package/" &&
+     cp -a -- "$root/usr/local/bin" "$package/usr/local/" &&
+     sync -f "$package" &&
+     write_state "$state"; then
+    return 0
+  fi
+  # Keep the payload if the state rename succeeded before a sync error.
+  if [[ ! -e $RELEASES/follow.json ]]; then rm -rf -- "$package"; fi
+  return 1
+}
+
+prune_releases() {
+  local refs ref package
+  refs=$(jq -r '.current, .previous, .pending | .ref // empty' <<<"$1") || return 1
+  for package in "$RELEASES"/sha256-*; do
+    # A healthy package can remain mounted even if its state could not be committed.
+    [[ -d $package && ! $package -ef /run/arca/release ]] || continue
+    ref="$LANE_IMAGE@sha256:${package##*/sha256-}"
+    if ! grep -Fxq -- "$ref" <<<"$refs"; then rm -rf -- "$package" || return 1; fi
+  done
+}
+
+unpack_release() (
+  local ref=$1 dir=$2
+  umask 022
+  # OCI tools verify the fetched layers and apply their whiteouts.
+  TMPDIR="$dir" skopeo copy --override-os linux --override-arch amd64 \
+    "docker://$ref" "oci:$dir/image:server" >/dev/null &&
+    umoci unpack --rootless --image "$dir/image:server" "$dir/bundle"
+)
+
+install_release() {
+  local ref=$1 version=$2 stage=$RELEASES/.stage package unpacked
+  package=$(release_dir "$ref") || return 1
+  unpacked=$stage/bundle/rootfs
+  install -d -m 0755 "$stage/package/usr/local" || return 1
+  # Keep only the Automagik payload.
+  unpack_release "$ref" "$stage" &&
+    jq -e --arg version "$version" '.automagik == $version' "$unpacked/opt/automagik/versions.json" >/dev/null &&
+    test -f "$unpacked/opt/automagik/entrypoint.mjs" &&
+    test -f "$unpacked/opt/automagik/gate-entrypoint.mjs" &&
+    test -x "$unpacked/nodejs/bin/node" &&
+    mv -- "$unpacked/opt" "$unpacked/nodejs" "$stage/package/" &&
+    mv -- "$unpacked/usr/local/bin" "$stage/package/usr/local/" &&
+    sync -f "$stage/package" &&
+    rm -rf -- "$package" &&
+    mv -T -- "$stage/package" "$package" &&
+    sync "$RELEASES"
+}
+
+stage_release() {
+  local state lane fixed ref version pending available
+  state=$(read_state) || return 1
+  rm -rf -- "$RELEASES/.stage" && prune_releases "$state" || return 1
+  lane=$(follow_record "$SERVER_RELEASES/server-lane/server-image.json") || {
+    echo 'follow: the server lane could not be read' >&2
+    return 1
+  }
+  ref=$(jq -r '.ref' <<<"$lane") || return 1
+  version=$(jq -r '.version' <<<"$lane") || return 1
+  pending=$(jq -r '.pending.version // .current.version' <<<"$state") || return 1
+  if [[ $ref == "$(jq -r '.current.ref' <<<"$state")" ||
+        $ref == "$(jq -r '.pending.ref // empty' <<<"$state")" ||
+        $ref == "$(jq -r '.refused // empty' <<<"$state")" ]] ||
+     ! follow_above "$version" "$pending"; then
+    return 0
+  fi
+  # The compressed layers and unpacked payload can coexist during the install.
+  if ! available=$(df -B1 --output=avail -- "$RELEASES" | tail -n 1) ||
+     [[ ! $available =~ ^[[:space:]]*([0-9]+)$ ]] ||
+     (( BASH_REMATCH[1] < 4 * 1024 * 1024 * 1024 )); then
+    echo 'follow: staging requires at least 4 GiB free on the workspace disk' >&2
+    return 1
+  fi
+  fixed=$(follow_record "$SERVER_RELEASES/v$version/server-image.json") || return 1
+  if [[ $lane != "$fixed" ]]; then
+    echo "follow: the fixed release record disagrees with the server lane for $version" >&2
+    return 1
+  fi
+  if ! HOME=/run/arca verify_provenance "$ref" >/dev/null; then
+    echo "follow: build provenance for $version failed; leaving the release uninstalled" >&2
+    return 1
+  fi
+  if ! install_release "$ref" "$version"; then
+    rm -rf -- "$RELEASES/.stage"
+    echo "follow: could not install the verified release $version" >&2
+    return 1
+  fi
+  rm -rf -- "$RELEASES/.stage" || return 1
+  state=$(jq -c --argjson pending "$lane" '.pending = $pending' <<<"$state") &&
+    write_state "$state" &&
+    prune_releases "$state" &&
+    echo "follow: staged $version for the next start"
+}
+
+boot_release() {
+  local state current candidate previous version rollback
+  state=$(read_state) || {
+    echo 'follow: could not read the workspace release state; starting from the image' >&2
+    launch_release /
+    return
+  }
+  current=$(jq -r '.current.ref' <<<"$state") || return 1
+  candidate=$(jq -r '.pending.ref // empty' <<<"$state") || return 1
+  if [[ -n $candidate ]]; then
+    version=$(jq -r '.pending.version' <<<"$state") || return 1
+    if launch_release "$(release_dir "$candidate")"; then
+      if state=$(jq -c '.previous = .current | .current = .pending | del(.pending, .refused)' <<<"$state") &&
+         write_state "$state"; then
+        prune_releases "$state" || echo 'follow: could not remove retired releases' >&2
+        echo "follow: $version is healthy; keeping the previous release"
+      else
+        echo "follow: could not commit $version to the workspace disk; continuing to serve it" >&2
+      fi
+      return 0
+    fi
+    echo "follow: $version did not become healthy; restoring the current release" >&2
+    if rollback=$(jq -c '.refused = .pending.ref | del(.pending)' <<<"$state"); then
+      state=$rollback
+      write_state "$state" || echo 'follow: could not save the rollback on the workspace disk' >&2
+    fi
+  fi
+  if launch_release "$(release_dir "$current")"; then return 0; fi
+  previous=$(jq -r '.previous.ref // empty' <<<"$state") || return 1
+  [[ -n $previous && $previous != "$current" ]] || return 1
+  echo 'follow: the current release did not start; trying the previous release' >&2
+  launch_release "$(release_dir "$previous")" || return 1
+  if ! state=$(jq -c '.refused //= .current.ref | .current = .previous | del(.previous)' <<<"$state") ||
+     ! write_state "$state"; then
+    echo 'follow: could not save the rollback on the workspace disk; continuing to serve the previous release' >&2
+  fi
+  return 0
+}
