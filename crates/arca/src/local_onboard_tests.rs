@@ -299,11 +299,18 @@ async fn pairing_redeems_a_real_link_and_refuses_malformed_and_expired_links() {
 #[tokio::test]
 async fn doctor_bounds_inputs_and_answers_with_local_facts() {
     let node = Fixture::new().await;
-    let excessive_history = vec![json!({"role": "user", "content": "hi"}); HISTORY_LIMIT + 1];
+    let history = vec![json!({"role": "user", "content": "hi"}); HISTORY_LIMIT];
+    let mut excessive_history = history.clone();
+    excessive_history.push(json!({"role": "assistant", "content": "hi"}));
+    let mut oversized_early_turn = history.clone();
+    oversized_early_turn[0]["content"] = json!("x".repeat(MESSAGE_LIMIT + 1));
+    let mut invalid_early_role = history.clone();
+    invalid_early_role[0]["role"] = json!("system");
     for input in [
         json!({"message": "x".repeat(MESSAGE_LIMIT + 1)}),
         json!({"message": "hello", "history": excessive_history}),
-        json!({"message": "hello", "history": [{"role": "system", "content": "hi"}]}),
+        json!({"message": "hello", "history": oversized_early_turn}),
+        json!({"message": "hello", "history": invalid_early_role}),
     ] {
         assert_eq!(
             node.request("/api/local/doctor/chat", Some(input))
@@ -315,7 +322,7 @@ async fn doctor_bounds_inputs_and_answers_with_local_facts() {
     let local = node
         .request(
             "/api/local/doctor/chat",
-            Some(json!({"message": "Como parear outro nó?"})),
+            Some(json!({"message": "Como parear outro nó?", "history": history})),
         )
         .await;
     assert_eq!(local.status, 200);
@@ -327,4 +334,29 @@ async fn doctor_bounds_inputs_and_answers_with_local_facts() {
         reply.contains("gere um link") && reply.contains("Incus: indisponível"),
         "{reply}"
     );
+}
+
+#[test]
+fn doctor_context_keeps_the_latest_turns_in_order() {
+    let mut request = DoctorRequest {
+        message: "hello".into(),
+        history: (0..14)
+            .map(|i| ChatTurn {
+                role: if i % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                content: i.to_string(),
+            })
+            .collect(),
+    };
+    let contents: Vec<_> = request
+        .recent_history()
+        .iter()
+        .map(|turn| turn.content.parse::<usize>().unwrap())
+        .collect();
+    assert_eq!(contents, (2..14).collect::<Vec<_>>());
+    request.history.truncate(1);
+    assert_eq!(request.recent_history()[0].content, "0");
 }

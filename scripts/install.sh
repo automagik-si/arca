@@ -595,7 +595,7 @@ add_zabbly_repository() {
         "Install gnupg, or enable an Ubuntu/Debian archive that carries incus, and try again."
     have install || fail "--install-incus needs the install utility to add the Zabbly archive."
     tmp=$(mktemp -d "$HOME/.arca-incus.XXXXXX") || fail "Could not create a temporary directory for the Zabbly archive."
-    curl -fsSL --proto '=https' --max-time 30 -o "$tmp/zabbly.asc" https://pkgs.zabbly.com/key.asc </dev/null ||
+    curl -fsSL --proto '=https' --tlsv1.2 --max-time 30 -o "$tmp/zabbly.asc" https://pkgs.zabbly.com/key.asc </dev/null ||
         fail "Could not download the Zabbly archive key over HTTPS; check the network and try again."
     key_listing=$(gpg --no-options --homedir "$tmp" --batch --with-colons --show-keys "$tmp/zabbly.asc" 2>/dev/null) ||
         fail "Could not read the Zabbly archive key; no repository was added."
@@ -1022,7 +1022,7 @@ start_service() {
         fi
         group_marker="
 $group_marker"
-        service_command="$sg_path incus-admin -c \"exec \\"$bin\\" serve --config \\"$config\\"\""
+        service_command="$sg_path incus-admin -c \"exec '$bin' serve --config '$config'\""
     else
         group_marker=
     fi

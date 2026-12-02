@@ -277,7 +277,15 @@ fn installs_and_initializes_incus_then_reexecs_the_piped_install_once() {
             .join(Path::new(".config/systemd/user/arca.service")),
     )
     .unwrap();
-    assert!(unit.contains("sg incus-admin -c \"exec "), "{unit}");
+    let expected = format!(
+        "ExecStart={} incus-admin -c \"exec '{}' serve --config '{}'\"",
+        machine.path.join("bin/sg").display(),
+        machine.home().join(".local/bin/arca").display(),
+        machine.home().join(".config/arca/node.json").display(),
+    );
+    let mut exec_start = unit.lines().filter(|line| line.starts_with("ExecStart="));
+    assert_eq!(exec_start.next(), Some(expected.as_str()), "{unit}");
+    assert_eq!(exec_start.next(), None, "{unit}");
 }
 
 #[test]

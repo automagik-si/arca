@@ -5,12 +5,13 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use arca_link::{Config, Link, Network, PairLink, State};
-use serde_json::json;
+use reqwest::{Client, StatusCode, header};
+use serde_json::{Value, json};
 
 struct Node {
     child: Child,
@@ -49,6 +50,89 @@ fn get(mut stream: impl Read + Write, host: &str, path: &str) -> u16 {
     let mut head = [0; 12];
     stream.read_exact(&mut head).unwrap();
     std::str::from_utf8(&head[9..12]).unwrap().parse().unwrap()
+}
+
+async fn assert_loopback_onboarding(base_url: &str, state_dir: &Path) {
+    // The workspace enables reqwest's rustls backend without a default crypto provider.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let http = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/arca-ui/dist");
+    for (route, asset, content_type) in [
+        (
+            "/onboard",
+            "self-hosted/index.html",
+            "text/html; charset=utf-8",
+        ),
+        (
+            "/shared/tokens.css",
+            "shared/tokens.css",
+            "text/css; charset=utf-8",
+        ),
+        (
+            "/shared/arca-ds.css",
+            "shared/arca-ds.css",
+            "text/css; charset=utf-8",
+        ),
+        (
+            "/shared/arca-ark/arca-ark-flight.js",
+            "shared/arca-ark/arca-ark-flight.js",
+            "text/javascript; charset=utf-8",
+        ),
+    ] {
+        let response = http.get(format!("{base_url}{route}")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{route}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            content_type,
+            "{route}"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_SECURITY_POLICY],
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            "{route}"
+        );
+        let expected = fs::read(dist.join(asset)).unwrap();
+        assert!(
+            response.bytes().await.unwrap().as_ref() == expected.as_slice(),
+            "{route} differs from {asset}"
+        );
+    }
+
+    let provider = http
+        .post(format!("{base_url}/api/local/provider"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(json!({"kind": "codex-acp"}).to_string());
+    let rejected = provider
+        .try_clone()
+        .unwrap()
+        .header(header::ORIGIN, "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    assert!(!state_dir.join("local-provider.json").try_exists().unwrap());
+
+    let accepted = provider
+        .header(header::ORIGIN, base_url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&accepted.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["configured"], true);
+    assert_eq!(body["kind"], "codex-acp");
+
+    let mcp = http
+        .post(format!("{base_url}/mcp"))
+        .header(header::ORIGIN, base_url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp.status(), StatusCode::FORBIDDEN);
 }
 
 struct LinkProcess(Child);
@@ -102,6 +186,7 @@ async fn onboarding_is_mounted_on_loopback_and_owner_unix_but_absent_from_proxy_
         let reverse_proxy = ready(&mut node, || TcpStream::connect(proxy));
         assert_eq!(get(reverse_proxy, &host, route), 404, "{route}");
     }
+    assert_loopback_onboarding(&format!("http://{host}"), &node.dir).await;
 
     let link_process = Command::new(env!("CARGO_BIN_EXE_arca"))
         .args(["link", "serve", "--config"])

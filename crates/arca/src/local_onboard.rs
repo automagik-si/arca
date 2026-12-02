@@ -29,7 +29,8 @@ const INCUS_BUDGET: Duration = Duration::from_secs(2);
 const JOIN_BUDGET: Duration = Duration::from_secs(15);
 const DOCTOR_BUDGET: Duration = Duration::from_secs(20);
 const MESSAGE_LIMIT: usize = 4_000;
-const HISTORY_LIMIT: usize = 12;
+const HISTORY_LIMIT: usize = 100;
+const DOCTOR_CONTEXT_LIMIT: usize = 12;
 
 pub(crate) struct LocalOnboard {
     node_name: String,
@@ -486,6 +487,12 @@ struct DoctorRequest {
     history: Vec<ChatTurn>,
 }
 
+impl DoctorRequest {
+    fn recent_history(&self) -> &[ChatTurn] {
+        &self.history[self.history.len().saturating_sub(DOCTOR_CONTEXT_LIMIT)..]
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Role {
@@ -538,7 +545,7 @@ async fn deepseek_reply(key: &str, request: &DoctorRequest, status: &str) -> Opt
         "Você é o Doctor do Arca. Responda em português do Brasil, de forma breve e prática. Use o estado do nó informado, indique quando não souber e nunca alegue ter executado ações. Estado: {status}"
     );
     let mut messages = vec![json!({"role": "system", "content": prompt})];
-    messages.extend(request.history.iter().map(|turn| json!(turn)));
+    messages.extend(request.recent_history().iter().map(|turn| json!(turn)));
     messages.push(json!({"role": "user", "content": request.message}));
     let mut response = client
         .post("https://api.deepseek.com/chat/completions")
