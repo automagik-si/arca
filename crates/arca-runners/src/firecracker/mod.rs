@@ -113,7 +113,7 @@ struct Class {
 struct Shared {
     helper: Box<dyn Helper>,
     pool: String,
-    /// The pool's index among the host's Firecracker pools: its jails' users are its own.
+    /// The pool's reserved jail UID range number.
     users: u32,
     kernel: String,
     rootfs: String,
@@ -227,24 +227,19 @@ impl FirecrackerLauncher {
     /// network rules in place and deletes the pool's snapshots of other keys, then answers at once. A class whose
     /// snapshot the store lacks has it made in the background, retried after a failure; until it is made the class
     /// takes no machine ([`Launcher::class_ready`]).
-    ///
-    /// `index` is the pool's place among the host's Firecracker pools (below [`helper::POOLS`]): its jails' users are
-    /// drawn from a range of their own.
     pub fn new(
         helper: Box<dyn Helper>,
         pool: &str,
-        index: u32,
         config: &FirecrackerConfig,
         classes: &[(u32, u64)],
     ) -> Result<Self, LaunchError> {
-        Self::with_waits(helper, pool, index, config, classes, Waits::default())
+        Self::with_waits(helper, pool, config, classes, Waits::default())
     }
 
     /// As [`Self::new`], with other waits.
     pub fn with_waits(
         helper: Box<dyn Helper>,
         pool: &str,
-        index: u32,
         config: &FirecrackerConfig,
         classes: &[(u32, u64)],
         waits: Waits,
@@ -254,7 +249,7 @@ impl FirecrackerLauncher {
             shared: Arc::new(Shared {
                 helper,
                 pool: pool.to_string(),
-                users: index,
+                users: config.uid_range,
                 kernel: config.kernel.clone(),
                 rootfs: config.rootfs.clone(),
                 subnet,
@@ -279,6 +274,7 @@ impl FirecrackerLauncher {
         let answer = launcher.shared.helper.run(&Command::NetUp {
             pool: pool.to_string(),
             subnet,
+            users: config.uid_range,
         })?;
         launcher.shared.say_forward(&answer);
         let mut keys = Vec::new();
@@ -1004,6 +1000,7 @@ mod tests {
         /// A launcher of `classes`: its snapshot maker makes the missing ones in the background.
         fn launcher(&self, classes: &[(u32, u64)]) -> FirecrackerLauncher {
             let config = FirecrackerConfig {
+                uid_range: 0,
                 kernel: "vmlinux-6.18.65".to_string(),
                 rootfs: "rootfs-ubuntu24.ext4".to_string(),
                 subnet: "10.217.0.0/24".to_string(),
@@ -1020,7 +1017,7 @@ mod tests {
                 helper: self.helper.clone(),
                 _alive: alive,
             });
-            FirecrackerLauncher::with_waits(helper, "acme", 0, &config, classes, waits)
+            FirecrackerLauncher::with_waits(helper, "acme", &config, classes, waits)
                 .expect("launcher")
         }
     }

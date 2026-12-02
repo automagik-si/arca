@@ -335,6 +335,7 @@ the default, and nothing of an Incus pool changes.
   "launcher": "firecracker",
   "budget": { "cpu": 16, "memory": "64GiB" },
   "firecracker": {
+    "uidRange": 0,
     "kernel": "vmlinux-6.18.65",
     "rootfs": "rootfs-ubuntu24-20261111-370.ext4",
     "subnet": "10.217.0.0/20",
@@ -350,6 +351,10 @@ the default, and nothing of an Incus pool changes.
 machine (a `/20` holds 1024); it must overlap no network of the host. `dns` are the servers a job asks: public ones,
 since a job reaches no private address (the Incus launcher's jobs ask the bridge's gateway instead). `project` and
 `image` are Incus's and are not used.
+
+Give each Firecracker pool on a node a different `uidRange` from 0 to 255. The existing first pool uses range 0, which
+is also the default when the field is omitted. Keep each pool's number when adding or reordering pools. Arca refuses
+a configuration that gives two pools the same number.
 
 **The parts.** Firecracker, pinned to v1.18.0, runs every microVM under its own jailer: a chroot of its own, its own
 user, a cgroup, a new PID namespace. [`images/firecracker/fetch.sh`](../images/firecracker/fetch.sh) downloads that
@@ -478,11 +483,12 @@ anything else is refused before any action:
 
 | Command | What it does as root |
 |---|---|
-| `net-up <pool> <subnet>` | the pool's nftables table (above) and IPv4 forwarding; answers what on the host would drop forwarded packets |
+| `net-up <pool> <subnet> <range>` | reserves the pool's UID range, sets up its nftables table and IPv4 forwarding, and reports what on the host would drop forwarded packets |
 | `net-down <pool>` | deletes the pool's table |
+| `reconcile [<pool> ...]` | keeps the listed pools and retires the others |
 | `key <pool> <kernel> <rootfs> <cpus> <mib> <boot>` | the class's snapshot key (`<boot>`: 16 hex digits of the launcher's boot settings), and whether the store has it |
-| `jail-boot <pool> <name> <key> <kernel> <rootfs> <subnet> <slot> <index>` | a jail with the kernel, a copy of the root file and the slot's tap, Firecracker started in it; for a class's snapshot |
-| `jail-restore <pool> <name> <key> <subnet> <slot> <index>` | a jail with a copy-on-write copy of the class's frozen root, the snapshot's files linked and the slot's tap, Firecracker started in it |
+| `jail-boot <pool> <name> <key> <kernel> <rootfs> <subnet> <slot> <range>` | a jail with the kernel, a copy of the root file and the slot's tap, Firecracker started in it; for a class's snapshot |
+| `jail-restore <pool> <name> <key> <subnet> <slot> <range>` | a jail with a copy-on-write copy of the class's frozen root, the snapshot's files linked and the slot's tap, Firecracker started in it |
 | `keep <pool> <name> <key>` | moves a snapshot jail's root file and snapshot files into the store as the class's snapshot |
 | `prune <pool> <key>...` | deletes the pool's snapshots whose key is not listed |
 | `end <pool> <name>` | kills the jail's cgroup, then deletes its tap, its jail and the job's disk; fails naming what is left |
@@ -512,9 +518,15 @@ each holds it until the new jail folder is locked. A host that ran a helper from
 a cgroup of its own may still hold a Firecracker directly in `arca-fc`, and the helper does not end it.
 
 A slot is the job machine's `/30` in the pool's subnet: its tap's name and both addresses follow from it. Its jail's
-user is `uidBase + index × 16384 + slot`, where `index` is the pool's place among the node's Firecracker pools (in the
-configuration's order, at most 256 pools) and 16384 the slots of the largest subnet, a `/16`: no two job machines on
-the host share a user, whatever the pools' subnets. `uidBase` to `uidBase + 4194303` must be no other user's. The helper is a crate of its own
+user is `uidBase + uidRange × 16384 + slot`. The helper checks the pool's reservation before it creates a jail.
+Runner UIDs occupy `uidBase` through `uidBase + 4194303`. Workspace microVMs use separate UIDs above those ranges.
+
+To retire a pool, let its jobs finish, remove it from the node configuration, and restart Arca. The helper ends any
+remaining jails and removes their taps, then removes the pool's network rules and releases its UID range. If cleanup
+fails, Arca logs the error and retries at the next restart. The pool keeps its reservation until cleanup succeeds.
+To move a pool to a different range, retire it before adding it back with its new number.
+
+The helper is a crate of its own
 ([`crates/arca-fc-helper`](../crates/arca-fc-helper)), four dependencies, built static. Keep the jail folder's path
 short: a jail's sockets live in it and a Unix socket's path is at most 107 bytes.
 

@@ -472,6 +472,8 @@ mod tests {
     #[test]
     fn workspaces_use_separate_jail_users_and_taps() {
         let uid_base = 1000;
+        let last_runner = uid_base + (crate::POOLS - 1) * crate::POOL_USERS + crate::POOL_USERS - 1;
+        assert!(last_runner < workspace_uid(uid_base, Ipv4Addr::UNSPECIFIED));
         let first = workspace_uid(uid_base, Ipv4Addr::new(192, 0, 2, 10));
         let second = workspace_uid(uid_base, Ipv4Addr::new(192, 0, 2, 11));
         assert!(first > uid_base + JAIL_USERS);

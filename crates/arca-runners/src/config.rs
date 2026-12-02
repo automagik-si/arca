@@ -95,6 +95,9 @@ pub enum LauncherKind {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FirecrackerConfig {
+    /// The pool's jail UID range number. The original pool uses range 0.
+    #[serde(default)]
+    pub uid_range: u32,
     /// The guest kernel: a file name in the root helper's image folder.
     pub kernel: String,
     /// The ext4 root file `images/firecracker/rootfs.sh` made: a file name in the same folder.
@@ -218,6 +221,9 @@ impl PoolConfig {
             .firecracker
             .as_ref()
             .ok_or("a pool with launcher firecracker has a firecracker section")?;
+        if firecracker.uid_range >= crate::firecracker::helper::POOLS {
+            return Err("firecracker's uidRange is from 0 to 255".to_string());
+        }
         let file = |name: &str| {
             !name.is_empty()
                 && !name.starts_with('.')

@@ -8,6 +8,7 @@
 //! its arguments. [`execute`] does the work as root; the binary `arca-fc-helper` is `parse` then `execute`. It is a
 //! crate of its own, with four dependencies, so the program that runs as root is small and builds static.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -52,7 +53,7 @@ pub const JAILER_ERRORS_MAX: usize = 64 * 1024;
 /// The guest's card's MAC: every restore keeps the snapshot's. Each machine is alone on its tap, so none collide, and a
 /// frame from a tap with another source is dropped.
 pub const GUEST_MAC: &str = "06:00:0a:d9:00:02";
-/// How many pools' jail users the helper keeps apart: a pool's index (the launcher's) is below this.
+/// How many pools' jail UID ranges the helper keeps apart.
 pub const POOLS: u32 = 256;
 /// The jail users of one pool: one per slot of the largest subnet, a `/16`.
 pub const POOL_USERS: u32 = 1 << 14;
@@ -266,10 +267,15 @@ pub enum Command {
     NetUp {
         pool: String,
         subnet: Subnet,
+        users: u32,
     },
     /// Deletes the pool's table.
     NetDown {
         pool: String,
+    },
+    /// Ends jails and releases UID ranges for pools no longer configured.
+    Reconcile {
+        pools: Vec<String>,
     },
     /// The key of a class's snapshot, and whether the store has it.
     Key {
@@ -290,7 +296,7 @@ pub enum Command {
         rootfs: String,
         subnet: Subnet,
         slot: u32,
-        /// The pool's index among the host's Firecracker pools: its jail users are its own.
+        /// The pool's reserved jail UID range number.
         users: u32,
     },
     /// A jail for one job: a copy-on-write copy of the class's frozen root and the snapshot's files.
@@ -384,11 +390,11 @@ fn number<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, String> {
 }
 
 fn users_ok(text: &str) -> Result<u32, String> {
-    let users: u32 = number(text, "pool index")?;
+    let users: u32 = number(text, "pool UID range")?;
     if users < POOLS {
         Ok(users)
     } else {
-        Err(format!("pool index {users} is not below {POOLS}"))
+        Err(format!("pool UID range {users} is not below {POOLS}"))
     }
 }
 
@@ -409,9 +415,21 @@ impl Command {
             ["net-up", pool, subnet] => Self::NetUp {
                 pool: pool_ok(pool)?,
                 subnet: Subnet::parse(subnet)?,
+                users: 0,
+            },
+            ["net-up", pool, subnet, users] => Self::NetUp {
+                pool: pool_ok(pool)?,
+                subnet: Subnet::parse(subnet)?,
+                users: users_ok(users)?,
             },
             ["net-down", pool] => Self::NetDown {
                 pool: pool_ok(pool)?,
+            },
+            ["reconcile", pools @ ..] => Self::Reconcile {
+                pools: pools
+                    .iter()
+                    .map(|pool| pool_ok(pool))
+                    .collect::<Result<_, _>>()?,
             },
             ["key", pool, kernel, rootfs, cpus, mib, boot] => {
                 let cpus: u32 = number(cpus, "CPU count")?;
@@ -504,8 +522,23 @@ impl Command {
                 words.extend(command.args());
                 words
             }
-            Self::NetUp { pool, subnet } => vec!["net-up".into(), pool.clone(), subnet.to_string()],
+            Self::NetUp {
+                pool,
+                subnet,
+                users,
+            } => {
+                let mut words = vec!["net-up".into(), pool.clone(), subnet.to_string()];
+                if *users != 0 {
+                    words.push(users.to_string());
+                }
+                words
+            }
             Self::NetDown { pool } => vec!["net-down".into(), pool.clone()],
+            Self::Reconcile { pools } => {
+                let mut words = vec!["reconcile".into()];
+                words.extend(pools.iter().cloned());
+                words
+            }
             Self::Key {
                 pool,
                 kernel,
@@ -811,7 +844,7 @@ pub fn forward_blockers(chains: &str, own_table: &str) -> Vec<String> {
     found
 }
 
-/// The user a jail runs as: `uidBase`, plus the pool's index times [`POOL_USERS`], plus the slot, so no two job
+/// The user a jail runs as: `uidBase`, plus the pool's range number times [`POOL_USERS`], plus the slot, so no two job
 /// machines on the host share one whatever their pools' subnets.
 pub fn jail_uid(settings: &Settings, users: u32, slot: u32) -> u32 {
     settings.uid_base + users * POOL_USERS + slot
@@ -1155,6 +1188,16 @@ pub fn new_jail_then(
     name: &str,
     between: impl FnOnce(),
 ) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
+    make_jail(settings, pool, name, || Ok(()), between)
+}
+
+fn make_jail(
+    settings: &Settings,
+    pool: &str,
+    name: &str,
+    check: impl FnOnce() -> Result<(), String>,
+    between: impl FnOnce(),
+) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
     use std::os::unix::fs::DirBuilderExt as _;
     let jail = settings.jail(name);
     let root = jail.join("root");
@@ -1162,12 +1205,13 @@ pub fn new_jail_then(
     // The jailer's folder for every jail: nobody else may write it (`Settings::check` refuses it otherwise), and the
     // launcher passes through it to the jail's sockets. Its mode is set each time, so one a caller's umask closed is
     // opened again.
-    folder(parent, FOLDER_MODE)?;
     // Making the jail's folder and taking its lock are one step: every start holds the lock of [`START_LOCK`], one file
     // in the jails' folder, 0600 and so the helper's (root's) alone, made when missing and never removed, from before it
-    // looks for the name until it holds the new folder's lock, so no other start can make the name again meanwhile. An
-    // end in between finds no mark yet and refuses, ending nothing. So the lock taken is on the folder this start made.
+    // checks the pool's reservation until it marks the jail under its own lock, so retirement always sees a jail
+    // whose start has used the reservation.
     let making = start_lock(settings)?;
+    check()?;
+    folder(parent, FOLDER_MODE)?;
     if fs::symlink_metadata(&jail).is_ok() {
         return Err(format!("the jail {name} exists already"));
     }
@@ -1197,7 +1241,6 @@ pub fn new_jail_then(
         Ok(None) => return Err(format!("the jail {name} was ended while it started")),
         Err(why) => return Err(unmade(&jail, why)),
     };
-    drop(making);
     let log = root.join(FIRECRACKER_LOG);
     let mark = jail.join("arca-pool");
     let made = new_folder(&root).and_then(|()| {
@@ -1211,6 +1254,7 @@ pub fn new_jail_then(
             .map_err(|error| format!("{}: {error}", log.display()))?;
         fs::write(&mark, pool).map_err(|error| format!("{}: {error}", mark.display()))
     });
+    drop(making);
     match made {
         Ok(()) => Ok((root, lock)),
         Err(why) => Err(unmade(&jail, why)),
@@ -1503,11 +1547,153 @@ fn end_cgroup(root: &Path, group: &Path) -> Result<(), String> {
     }
 }
 
+/// Reservations are root-owned and read and written under START_LOCK. A legacy pool found during retirement can
+/// have jails but no recorded range; its reservation stays unknown until retirement finishes.
+type PoolRanges = BTreeMap<String, Option<u32>>;
+const POOL_RANGES: &str = "arca-fc-pool-ranges.json";
+
+fn pool_ranges(settings: &Settings) -> Result<PoolRanges, String> {
+    let path = settings.jails.join(POOL_RANGES);
+    match fs::read(&path) {
+        Ok(file) => {
+            serde_json::from_slice(&file).map_err(|error| format!("{}: {error}", path.display()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn save_pool_ranges(settings: &Settings, ranges: &PoolRanges) -> Result<(), String> {
+    use std::io::Write as _;
+    let path = settings.jails.join(POOL_RANGES);
+    let temp = path.with_extension("tmp");
+    let json = serde_json::to_vec(ranges).map_err(|error| error.to_string())?;
+    fs::File::create(&temp)
+        .and_then(|mut file| {
+            file.write_all(&json)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temp, &path))
+        .and_then(|()| fs::File::open(&settings.jails)?.sync_all())
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn reserve_pool(settings: &Settings, pool: &str, users: u32) -> Result<(), String> {
+    if users >= POOLS {
+        return Err(format!("pool UID range {users} is not below {POOLS}"));
+    }
+    let mut ranges = pool_ranges(settings)?;
+    if let Some(Some(reserved)) = ranges.get(pool) {
+        return if *reserved == users {
+            Ok(())
+        } else {
+            Err(format!("pool {pool} already holds UID range {reserved}"))
+        };
+    }
+    for (owner, range) in &ranges {
+        if owner != pool && (range.is_none() || *range == Some(users)) {
+            return Err(format!(
+                "pool {owner} still holds a reservation that blocks UID range {users}"
+            ));
+        }
+    }
+    if let Some(owner) = pool_jails(settings)?
+        .keys()
+        .find(|name| !ranges.get(*name).is_some_and(Option::is_some))
+    {
+        return Err(format!(
+            "pool {owner} still has jails without a recorded UID range"
+        ));
+    }
+    ranges.insert(pool.to_string(), Some(users));
+    save_pool_ranges(settings, &ranges)
+}
+
+fn reconcile_pools(
+    settings: &Settings,
+    pools: &[String],
+    end: impl Fn(&str, &str) -> Result<(), String>,
+    net_down: impl Fn(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let _lock = start_lock(settings)?;
+    let mut ranges = pool_ranges(settings)?;
+    let mut jails = pool_jails(settings)?;
+    for pool in ranges.keys() {
+        jails.entry(pool.clone()).or_default();
+    }
+    let mut failures = Vec::new();
+    for (pool, names) in jails {
+        let keep = pools.contains(&pool);
+        if keep && ranges.get(&pool).is_some_and(Option::is_some) {
+            continue;
+        }
+        if !keep && !ranges.contains_key(&pool) {
+            ranges.insert(pool.clone(), None);
+            save_pool_ranges(settings, &ranges)?;
+        }
+        let ended = names.iter().try_for_each(|name| end(&pool, name));
+        let retired = ended.and_then(|()| if keep { Ok(()) } else { net_down(&pool) });
+        match retired {
+            Ok(()) if !keep => {
+                ranges.remove(&pool);
+                save_pool_ranges(settings, &ranges)?;
+            }
+            Ok(()) => {}
+            Err(error) => failures.push(format!("pool {pool}: {error}")),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+fn net_down(pool: &str) -> Result<(), String> {
+    let table = table_name(pool);
+    with_input(
+        "nft",
+        &["-f", "-"],
+        &format!("table inet {table} {{}}\ndelete table inet {table}\n"),
+    )
+}
+
+/// Validates the requested range before making the jail, under the same lock used to release the range.
+fn new_runner_jail(
+    settings: &Settings,
+    pool: &str,
+    name: &str,
+    users: u32,
+    slot: u32,
+) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
+    if users >= POOLS || slot >= POOL_USERS {
+        return Err("the jail UID is outside the runner ranges".to_string());
+    }
+    make_jail(
+        settings,
+        pool,
+        name,
+        || {
+            if pool_ranges(settings)?.get(pool) != Some(&Some(users)) {
+                return Err(format!("pool {pool} does not hold UID range {users}"));
+            }
+            Ok(())
+        },
+        || (),
+    )
+}
+
 /// Does one command as root, with the helper's settings. Its answer is what the helper prints.
 pub fn execute(settings: &Settings, command: &Command) -> Result<String, String> {
     match command {
         Command::Workspace(command) => workspace::execute(settings, command),
-        Command::NetUp { pool, subnet } => {
+        Command::NetUp {
+            pool,
+            subnet,
+            users,
+        } => {
+            let _lock = start_lock(settings)?;
+            reserve_pool(settings, pool, *users)?;
             fs::write("/proc/sys/net/ipv4/ip_forward", "1")
                 .map_err(|error| format!("IPv4 forwarding: {error}"))?;
             with_input("nft", &["-f", "-"], &nft_rules(pool, subnet))?;
@@ -1517,7 +1703,25 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             Ok(json!({ "forward": blockers }).to_string())
         }
         Command::NetDown { pool } => {
-            let _ = sh("nft", &["delete", "table", "inet", &table_name(pool)]);
+            net_down(pool)?;
+            Ok(String::new())
+        }
+        Command::Reconcile { pools } => {
+            reconcile_pools(
+                settings,
+                pools,
+                |pool, name| {
+                    end_jail(
+                        settings,
+                        Path::new(CGROUPS),
+                        Path::new(NET_DEVICES),
+                        IP,
+                        pool,
+                        name,
+                    )
+                },
+                net_down,
+            )?;
             Ok(String::new())
         }
         Command::Key {
@@ -1545,9 +1749,9 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             slot,
             users,
         } => {
-            let uid = jail_uid(settings, *users, *slot);
             // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
-            let (root, _lock) = new_jail(settings, pool, name)?;
+            let (root, _lock) = new_runner_jail(settings, pool, name, *users, *slot)?;
+            let uid = jail_uid(settings, *users, *slot);
             mark_slot(&settings.jail(name), *slot)?;
             link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))?;
             let reflink = clone_file(&settings.images.join(rootfs), &root.join(ROOT_DISK), 0o600)?;
@@ -1573,13 +1777,13 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             slot,
             users,
         } => {
-            let uid = jail_uid(settings, *users, *slot);
             let class = settings.store.join(pool).join(key);
             if !class.join(SNAPSHOT_MEMORY).is_file() {
                 return Err(format!("pool {pool} has no snapshot {key}"));
             }
             // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
-            let (root, _lock) = new_jail(settings, pool, name)?;
+            let (root, _lock) = new_runner_jail(settings, pool, name, *users, *slot)?;
+            let uid = jail_uid(settings, *users, *slot);
             mark_slot(&settings.jail(name), *slot)?;
             let reflink = clone_file(&class.join(ROOT_DISK), &root.join(ROOT_DISK), 0o600)?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
@@ -1676,20 +1880,35 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
 /// The pool's jails, as the helper answers `list`: the folders marked with the pool's name. The launcher ends each at
 /// its start, and its sweep ends those it does not know.
 pub fn list_jails(settings: &Settings, pool: &str) -> Result<String, String> {
-    let names: std::collections::BTreeSet<String> =
-        fs::read_dir(settings.jails.join(settings.exec_name()))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| {
-                fs::read_to_string(entry.path().join("arca-pool"))
-                    .ok()
-                    .as_deref()
-                    == Some(pool)
-            })
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
+    let _lock = start_lock(settings)?;
+    let names = pool_jails(settings)?.remove(pool).unwrap_or_default();
     Ok(json!(names).to_string())
+}
+
+fn pool_jails(settings: &Settings) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let path = settings.jails.join(settings.exec_name());
+    let mut pools = BTreeMap::<String, Vec<String>>::new();
+    let entries = match fs::read_dir(&path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(pools),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("{}: {error}", path.display()))?;
+        let pool = match fs::read_to_string(entry.path().join("arca-pool")) {
+            Ok(pool) if pool != workspace::MARK => pool,
+            _ => continue,
+        };
+        let Ok(pool) = pool_ok(&pool) else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        pools.entry(pool).or_default().push(name);
+    }
+    for names in pools.values_mut() {
+        names.sort_unstable();
+    }
+    Ok(pools)
 }
 
 /// A file's owner and mode, for the helper's check of its own settings file: root's, and nobody else may write it.
@@ -1702,4 +1921,104 @@ pub fn settings_file_is_roots(path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn a_leftover_legacy_jail_blocks_both_pools_from_reserving_a_range() {
+        let dir = std::env::temp_dir().join(format!("arca-fc-legacy-pool-{}", std::process::id()));
+        fs::create_dir(&dir).expect("test directory");
+        let settings = Settings {
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            jails: dir.clone(),
+            store: dir.clone(),
+            images: dir.clone(),
+            uid_base: 200_000,
+            gid: rustix::process::getegid().as_raw(),
+        };
+        let jail = settings.jail("legacy-job");
+        fs::create_dir_all(&jail).expect("legacy jail");
+        fs::write(jail.join("arca-pool"), "legacy").expect("mark");
+        let failure = reconcile_pools(
+            &settings,
+            &["second".to_string()],
+            |pool, name| {
+                assert_eq!((pool, name), ("legacy", "legacy-job"));
+                Err("jail remains".to_string())
+            },
+            |_| panic!("the jail remains"),
+        );
+        assert!(failure.unwrap_err().contains("jail remains"));
+        assert!(jail.is_dir());
+        assert!(reserve_pool(&settings, "legacy", 1).is_err());
+        assert!(reserve_pool(&settings, "second", 0).is_err());
+        assert_eq!(
+            pool_ranges(&settings).expect("ranges").get("legacy"),
+            Some(&None)
+        );
+        fs::remove_dir_all(dir).expect("remove test directory");
+    }
+
+    #[test]
+    fn a_removed_pools_range_stays_reserved_until_its_jail_tap_and_rules_are_gone() {
+        let dir =
+            std::env::temp_dir().join(format!("arca-fc-pool-retirement-{}", std::process::id()));
+        fs::create_dir(&dir).expect("test directory");
+        let settings = Settings {
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            jails: dir.clone(),
+            store: dir.clone(),
+            images: dir.clone(),
+            uid_base: 200_000,
+            gid: rustix::process::getegid().as_raw(),
+        };
+        reserve_pool(&settings, "original", 0).expect("original reservation");
+        assert_eq!(jail_uid(&settings, 0, 17), settings.uid_base + 17);
+        assert!(new_runner_jail(&settings, "original", "original-job", 1, 0).is_err());
+        assert!(new_runner_jail(&settings, "other", "other-job", 0, 0).is_err());
+        assert!(new_runner_jail(&settings, "original", "original-job", 0, POOL_USERS).is_err());
+        drop(new_runner_jail(&settings, "original", "original-job", 0, 0).expect("jail"));
+        let jail = settings.jail("original-job");
+        mark_slot(&jail, 0).expect("slot");
+        let cgroups = dir.join("cgroups");
+        let net = dir.join("net");
+        fs::create_dir(&cgroups).expect("cgroups");
+        fs::write(cgroups.join("cgroup.controllers"), "").expect("cgroup v2");
+        fs::create_dir(&net).expect("network devices");
+        let tap = net.join(tap_name("original", 0));
+        fs::write(&tap, "").expect("tap still present");
+        let end = |pool: &str, name: &str| end_jail(&settings, &cgroups, &net, "false", pool, name);
+        let kept = vec!["second".to_string()];
+        let failure = reconcile_pools(&settings, &kept, end, |_| panic!("the tap remains"));
+        assert!(failure.unwrap_err().contains("still there"));
+        assert!(jail.exists());
+        assert!(
+            reserve_pool(&settings, "second", 0).is_err(),
+            "range survives the restart"
+        );
+        reserve_pool(&settings, "third", 1).expect("another range stays available");
+        fs::remove_file(&tap).expect("tap gone");
+        let failure = reconcile_pools(&settings, &kept, end, |pool| {
+            if pool == "original" {
+                Err("its rules remain".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(failure.unwrap_err().contains("its rules remain"));
+        assert!(!jail.exists());
+        assert!(reserve_pool(&settings, "second", 0).is_err());
+        reconcile_pools(&settings, &kept, end, |_| Ok(())).expect("retired");
+        reserve_pool(&settings, "second", 0).expect("range can now be reused");
+        assert!(
+            reserve_pool(&settings, "second", 1).is_err(),
+            "a pool keeps its range"
+        );
+        fs::remove_dir_all(dir).expect("remove test directory");
+    }
 }

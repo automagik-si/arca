@@ -786,10 +786,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             server = server.handle(verb, handler);
         }
     }
-    // The runner pools run while the kernel serves: this holds them. The network ACL and the own bridge of a pool that
-    // is gone from the config go first.
+    // Retire resources of removed runner pools before starting the configured pools.
     if kernel_mode {
-        crate::runners::remove_gone_pools(&cfg);
+        crate::runners::remove_gone_pools(&cfg).map_err(Failure::Runtime)?;
     }
     let _runner_pools = match (&github_signer, runner_board) {
         (Some(signer), Some(board)) => {

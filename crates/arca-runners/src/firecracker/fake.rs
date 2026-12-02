@@ -556,7 +556,9 @@ impl FakeHelper {
         let refused = |why: String| LaunchError(format!("the fake helper: {why}"));
         match command {
             Command::Workspace(_) => Err(LaunchError("not a runner command".into())),
-            Command::NetUp { .. } | Command::NetDown { .. } => Ok(String::new()),
+            Command::NetUp { .. } | Command::NetDown { .. } | Command::Reconcile { .. } => {
+                Ok(String::new())
+            }
             Command::Key { pool, .. } => {
                 let key = fake_key(command);
                 let present = self

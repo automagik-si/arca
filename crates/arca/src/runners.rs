@@ -3,13 +3,16 @@
 //! launcher or the Firecracker one (its `launcher`), keeps its records under `<stateDir>/runners/<pool>/`, and puts its sign-in state on a board the alerts
 //! read. `docs/RUNNERS.md` has the design.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arca_alerts::eval::{RunnerSignInUse, Timed};
 use arca_runners::firecracker::FirecrackerLauncher;
-use arca_runners::firecracker::helper::ExecHelper;
+use arca_runners::firecracker::helper::{Command, ExecHelper, Helper as _};
 use arca_runners::incus::{IncusLauncher, NetworkPlan};
 use arca_runners::record::Recorder;
 use arca_runners::scaleset::{Http, ScaleSetClient};
@@ -198,14 +201,6 @@ pub fn spawn(
         return Ok(None);
     };
     let socket = cfg.incus.socket.clone();
-    // Each Firecracker pool's place among the node's: its jails' users are drawn from a range of its own.
-    let firecracker_index: BTreeMap<String, u32> = runners
-        .pools
-        .iter()
-        .filter(|pool| pool.launcher == LauncherKind::Firecracker)
-        .zip(0u32..)
-        .map(|(pool, index)| (pool.name.clone(), index))
-        .collect();
     let (service_cidr, reserved) = (
         cfg.kernel.service_cidr.clone(),
         cfg.kernel.reserved_cidrs.clone(),
@@ -218,8 +213,7 @@ pub fn spawn(
         owner,
         move |pool| {
             if pool.launcher == LauncherKind::Firecracker {
-                let index = firecracker_index.get(&pool.name).copied().unwrap_or(0);
-                return firecracker_launcher(pool, index)
+                return firecracker_launcher(pool)
                     .map(|launcher| Arc::new(AnyLauncher::Firecracker(launcher)));
             }
             // The host's routes as they are at this pool's start: a new bridge keeps clear of them, and an existing one
@@ -314,7 +308,7 @@ fn incus_launcher(
 
 /// The Firecracker launcher of one pool: a microVM per job, restored from its class's snapshot, which the launcher
 /// makes at this start when the store has none (a boot of the class's size, a minute or two).
-fn firecracker_launcher(pool: &PoolConfig, index: u32) -> Result<FirecrackerLauncher, String> {
+fn firecracker_launcher(pool: &PoolConfig) -> Result<FirecrackerLauncher, String> {
     let config = pool
         .firecracker
         .as_ref()
@@ -325,20 +319,14 @@ fn firecracker_launcher(pool: &PoolConfig, index: u32) -> Result<FirecrackerLaun
         .iter()
         .map(|class| (class.cpu, class.memory))
         .collect();
-    if index >= arca_runners::firecracker::helper::POOLS {
-        return Err(format!(
-            "a node runs at most {} Firecracker pools",
-            arca_runners::firecracker::helper::POOLS
-        ));
-    }
-    FirecrackerLauncher::new(Box::new(helper), &pool.name, index, config, &classes)
+    FirecrackerLauncher::new(Box::new(helper), &pool.name, config, &classes)
         .map_err(|error| error.to_string())
 }
 
 /// Deletes the network ACL and the own bridge of every pool that is gone from the node's config (a pool's are made at
 /// its start and reused at the next), and the own bridge of a pool that now names a network, logging each one. A node with no pool at all still runs it: its last pool may
 /// just have gone.
-pub fn remove_gone_pools(cfg: &NodeConfig) {
+pub fn remove_gone_pools(cfg: &NodeConfig) -> Result<(), String> {
     let configured: Vec<&PoolConfig> = cfg
         .runners
         .iter()
@@ -354,6 +342,68 @@ pub fn remove_gone_pools(cfg: &NodeConfig) {
     for line in arca_runners::incus::remove_gone_pools(&cfg.incus.socket, &pools, &own) {
         eprintln!("arca: runners: {line}");
     }
+    let firecracker: Vec<_> = configured
+        .iter()
+        .filter(|pool| pool.launcher == LauncherKind::Firecracker)
+        .filter_map(|pool| Some((pool.name.clone(), pool.firecracker.as_ref()?.helper.clone())))
+        .collect();
+    reconcile_firecracker(&cfg.state_dir, firecracker, |program, command| {
+        ExecHelper::new(program.to_vec())?.run(command).map(|_| ())
+    })
+}
+
+/// Remembers how to reach the helper even after the last Firecracker pool is removed.
+fn reconcile_firecracker(
+    state_dir: &Path,
+    configured: Vec<(String, Vec<String>)>,
+    run: impl Fn(&[String], &Command) -> Result<(), arca_runners::LaunchError>,
+) -> Result<(), String> {
+    let path = state_dir.join("runner-firecracker-helpers.json");
+    let mut saved: BTreeSet<Vec<String>> = match fs::read(&path) {
+        Ok(file) => {
+            serde_json::from_slice(&file).map_err(|error| format!("{}: {error}", path.display()))?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let (pools, helpers): (Vec<_>, BTreeSet<_>) = configured.into_iter().unzip();
+    let save = |helpers: &BTreeSet<Vec<String>>| {
+        let temp = path.with_extension("tmp");
+        let bytes = serde_json::to_vec(helpers).map_err(|error| error.to_string())?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temp)
+            .and_then(|mut file| {
+                file.write_all(&bytes)?;
+                file.sync_all()
+            })
+            .and_then(|()| fs::rename(&temp, &path))
+            .and_then(|()| fs::File::open(state_dir)?.sync_all())
+            .map_err(|error| format!("{}: {error}", path.display()))
+    };
+    if !helpers.is_subset(&saved) {
+        saved.extend(helpers.iter().cloned());
+        save(&saved)?;
+    }
+    let command = Command::Reconcile { pools };
+    let remaining: BTreeSet<_> = saved
+        .iter()
+        .filter(|program| match run(program, &command) {
+            Ok(()) => helpers.contains(*program),
+            Err(error) => {
+                eprintln!("arca: runners: Firecracker cleanup: {error}");
+                true
+            }
+        })
+        .cloned()
+        .collect();
+    if remaining != saved {
+        save(&remaining)?;
+    }
+    Ok(())
 }
 
 fn start_pool<A: Access, L: Launcher>(
@@ -399,6 +449,44 @@ mod tests {
 
     const TOKEN: &str = "fake-installation-token";
     const LABEL: &str = "acme-4vcpu-ubuntu-2404";
+
+    #[test]
+    fn removing_the_last_firecracker_pool_keeps_its_helper_until_cleanup_succeeds() {
+        let dir =
+            std::env::temp_dir().join(format!("arca-runners-retirement-{}", std::process::id()));
+        fs::create_dir(&dir).expect("test directory");
+        let helper = vec!["example-helper".to_string()];
+        let configured = vec![("original".to_string(), helper.clone())];
+        reconcile_firecracker(&dir, configured, |program, command| {
+            assert_eq!(program, helper);
+            assert_eq!(
+                command,
+                &Command::Reconcile {
+                    pools: vec!["original".to_string()]
+                }
+            );
+            Ok(())
+        })
+        .expect("remember helper");
+        reconcile_firecracker(&dir, vec![], |program, command| {
+            assert_eq!(program, helper);
+            assert_eq!(command, &Command::Reconcile { pools: vec![] });
+            Err(arca_runners::LaunchError("jail remains".to_string()))
+        })
+        .expect("keep trying on restart");
+        let called = std::cell::Cell::new(false);
+        reconcile_firecracker(&dir, vec![], |program, command| {
+            called.set(true);
+            assert_eq!(program, helper);
+            assert_eq!(command, &Command::Reconcile { pools: vec![] });
+            Ok(())
+        })
+        .expect("retired");
+        assert!(called.get());
+        reconcile_firecracker(&dir, vec![], |_, _| panic!("the helper was released"))
+            .expect("nothing to retire");
+        fs::remove_dir_all(dir).expect("remove test directory");
+    }
 
     async fn until(what: &str, mut check: impl FnMut() -> bool) {
         let start = Instant::now();
