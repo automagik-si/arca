@@ -31,34 +31,18 @@ fn json_value(output: &str) -> Result<serde_json::Value, String> {
 
 fn source_root(mapped: &str) -> Result<String, String> {
     sh("udevadm", &["settle", "--timeout=30"])?;
-    let output = capture(
-        "lsblk",
-        &[
-            "--json",
-            "--paths",
-            "--tree",
-            "--output",
-            "PATH,PTTYPE,TYPE,FSTYPE",
-            "--",
-            mapped,
-        ],
-    )?;
-    let root = json_value(&output)?;
-    let disk = &root["blockdevices"][0];
-    if disk["path"] != mapped || disk["pttype"] != "gpt" {
+    let probe = |tag: &str, device: &str, expected: &str| {
+        capture("blkid", &["-p", "-s", tag, "-o", "value", "--", device])
+            .is_ok_and(|value| value.trim() == expected)
+    };
+    if !probe("PTTYPE", mapped, "gpt") {
         return Err("the source disk has no GPT partition table".into());
     }
-    let root_path = format!("{mapped}p2");
-    let partition = disk["children"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|part| {
-            part["type"] == "part" && part["fstype"] == "ext4" && part["path"] == root_path
-        })
-        .and_then(|part| part["path"].as_str())
-        .ok_or("the source disk has no ext4 root on partition 2")?;
-    Ok(partition.to_owned())
+    let root = format!("{mapped}p2");
+    if !probe("TYPE", &root, "ext4") {
+        return Err("the source disk has no ext4 root on partition 2".into());
+    }
+    Ok(root)
 }
 
 fn device_size(device: &str) -> Result<u64, String> {
