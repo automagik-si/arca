@@ -8095,7 +8095,7 @@ impl ServiceHandler {
                 return Err(internal());
             }
             if config.start {
-                crate::workspace::start(&self.cfg, config)?;
+                crate::workspace::start(&self.cfg, &self.kernel, config)?;
             }
             let live = crate::workspace::live(&self.cfg, config)?;
             return Ok(crate::service::view(config, Some(&live)));

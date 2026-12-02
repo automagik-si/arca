@@ -491,7 +491,7 @@ pub struct KernelConfig {
     /// tenants, each in its own restricted project on the managed service bridge.
     #[serde(default)]
     pub tenants: Option<TenantsConfig>,
-    /// Cold-boot new Cloud Automagik workspaces in this tenant on Firecracker.
+    /// Opt new Cloud Automagik workspaces in this tenant into Firecracker and set the preferred root image on start.
     #[serde(default)]
     pub workspace_microvm: Option<WorkspaceMicrovm>,
     /// The private addresses named services of the node's own project may reach through the node, each on one tcp

@@ -180,6 +180,7 @@ impl InstanceLifecycle {
 
     fn workspace_action(
         node: &crate::config::NodeConfig,
+        kernel: &Mutex<Kernel>,
         action: StateAction,
         record: &crate::service::ServiceConfig,
     ) -> Result<Done, CallError> {
@@ -208,12 +209,12 @@ impl InstanceLifecycle {
                         outcome: "already_running",
                     });
                 }
-                crate::workspace::start(node, record)?;
+                crate::workspace::start(node, kernel, record)?;
                 (true, "started")
             }
             StateAction::Restart => {
                 crate::workspace::stop(node, record)?;
-                crate::workspace::start(node, record)?;
+                crate::workspace::start(node, kernel, record)?;
                 (true, "restarted")
             }
         };
@@ -394,8 +395,8 @@ impl InstanceLifecycle {
             )
         })?;
         let outcome = if let Some(record) = &workspace {
-            let (node, _) = self.workspace.as_ref().expect("workspace record");
-            Self::workspace_action(node, action, record).map_err(|refusal| Stopped {
+            let (node, kernel) = self.workspace.as_ref().expect("workspace record");
+            Self::workspace_action(node, kernel, action, record).map_err(|refusal| Stopped {
                 refusal,
                 uuid: None,
                 was: None,
@@ -1106,14 +1107,27 @@ pub fn handlers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{NodeConfig, WorkspaceMicrovm};
+    use crate::desired_store::EntryChange;
+    use crate::handlers::{now_ms, service_entry};
+    use crate::service::{Service, ServiceConfig};
+    use arca_approval::{ApprovalVerifier, FileNonces, OwnerKeys, PasskeyVerifier, SshSigVerifier};
+    use arca_incus::{FakeIncus, FakeState};
+    use arca_kernel::identity::NodeKey;
+    use arca_providers::incus::{Family, IncusProvider};
+    use arca_reconcile::PluginSet;
+    use arca_runners::firecracker::helper::{API_SOCKET, VSOCK_SOCKET};
+    use std::io::{BufRead as _, BufReader, Read as _};
+    use std::os::unix::net::UnixListener;
 
-    #[test]
-    fn starting_a_running_workspace_preserves_its_boot_progress() {
-        let dir = std::env::temp_dir().join(format!("arca-workspace-start-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let incus = arca_incus::FakeIncus::start(
-            &dir,
-            arca_incus::FakeState {
+    fn workspace_fixture(
+        dir: &Path,
+        helper: &str,
+    ) -> (FakeIncus, NodeConfig, Kernel, ServiceConfig) {
+        fs::create_dir(dir).unwrap();
+        let incus = FakeIncus::start(
+            dir,
+            FakeState {
                 server: json!({}),
                 projects: vec![],
                 instances: vec![],
@@ -1122,10 +1136,6 @@ mod tests {
             },
         )
         .unwrap();
-        let helper = r#"case "$1 $2" in
-            'workspace inspect') printf '%s' '{"root":"/jail/root","running":true}';;
-            *) exit 1;;
-        esac"#;
         let node = serde_json::from_value(json!({
             "stateDir": dir, "incus": {"socket": incus.socket()},
             "listen": {"unix": dir.join("arca.sock")}, "tokens": {"hashDir": dir.join("tokens")},
@@ -1135,26 +1145,88 @@ mod tests {
                 "budget": {"cpu": 2, "memory": "2GiB"},
                 "classes": [{"labels": ["test"], "cpu": 2, "memory": "2GiB", "max": 1}],
                 "firecracker": {"kernel": "vmlinux", "rootfs": "runner.ext4",
-                    "subnet": "192.0.2.0/28", "helper": ["sh", "-c", helper, "helper"]}
+                    "subnet": "192.0.2.0/28", "helper": ["sh", "-c", helper, "helper", dir]}
             }]}
         }))
         .unwrap();
-        let record: crate::service::ServiceConfig = serde_json::from_value(json!({
+        let config = json!({
             "id": "svc_0123456789abcdef0123456789abcdef", "name": "workspace",
             "template": "cloud-automagik-workspace", "instance": "workspace", "project": "arcak-svc",
             "ipv4": "192.0.2.2", "gateway": "192.0.2.1", "ports": [3082], "created": 0,
             "source": {}, "pool": "pool1", "bridge": "arca-svc",
             "backend": {"type": "firecracker", "rootfs": "workspace.ext4"},
             "vm": {"rootSize": "20GiB", "settings": {"reach": "cloud"}}
-        }))
+        });
+        let record: ServiceConfig = serde_json::from_value(config.clone()).unwrap();
+        let mut plugins = PluginSet::new();
+        plugins.add::<Service>().unwrap();
+        let verifier = ApprovalVerifier::new(
+            "node".into(),
+            OwnerKeys::new(
+                SshSigVerifier::new(vec![]),
+                PasskeyVerifier::refusing(arca_approval::ApprovalRefusal::NoVerifier),
+            ),
+            FileNonces::open(&dir.join("nonces")).unwrap(),
+        );
+        let mut kernel = Kernel::open(
+            dir,
+            NodeKey::load_or_create(&dir.join("node.key")).unwrap(),
+            plugins,
+            verifier,
+            "node".into(),
+            None,
+            |retained| {
+                Ok(Box::new(
+                    IncusProvider::new(
+                        incus.socket().into(),
+                        Family {
+                            projects: vec!["arcak-svc".into()],
+                            scratch: false,
+                            droidd_projects: vec![],
+                            reserved_cidrs: vec![],
+                        },
+                        dir.join("secrets"),
+                        retained,
+                    )
+                    .unwrap(),
+                ))
+            },
+            now_ms(),
+        )
         .unwrap();
+        kernel
+            .propose(
+                vec![EntryChange::Put(service_entry(
+                    &record.entry_id(),
+                    "arca.service",
+                    config,
+                ))],
+                now_ms(),
+            )
+            .unwrap();
+        (incus, node, kernel, record)
+    }
+
+    #[test]
+    fn starting_a_running_workspace_preserves_its_boot_progress() {
+        let dir = std::env::temp_dir().join(format!("arca-workspace-start-{}", std::process::id()));
+        let helper = r#"case "$2 $3" in
+            'workspace inspect') printf '%s' '{"root":"/jail/root","running":true}';;
+            *) exit 1;;
+        esac"#;
+        let (incus, node, kernel, record) = workspace_fixture(&dir, helper);
         let state = dir.join("workspace-microvms").join(record.entry_id());
         fs::create_dir_all(&state).unwrap();
         let progress = state.join("progress");
         let ready = "arca-automagik-workspace: progress answers done\n";
         fs::write(&progress, ready).unwrap();
 
-        let answer = InstanceLifecycle::workspace_action(&node, StateAction::Start, &record);
+        let answer = InstanceLifecycle::workspace_action(
+            &node,
+            &Mutex::new(kernel),
+            StateAction::Start,
+            &record,
+        );
         let progress = fs::read_to_string(progress).unwrap();
         drop(incus);
         fs::remove_dir_all(dir).unwrap();
@@ -1168,6 +1240,119 @@ mod tests {
             done.message,
             "the instance workspace in project arcak-svc is already running; nothing was started"
         );
+    }
+
+    fn assert_workspace_rootfs(configured: Option<&str>, expected: &str) {
+        let tag = configured.unwrap_or("stored");
+        let dir = std::env::temp_dir().join(format!("arca-ws-{}-{tag}", std::process::id()));
+        let helper = r#"
+            dir=$1; shift
+            case "$1 $2" in
+                'workspace inspect')
+                    running=false
+                    if [ -f "$dir/booted" ]; then running=true; fi
+                    printf '{"root":"%s","running":%s}' "$dir" "$running";;
+                'workspace rootfs-exists')
+                    if [ -f "$dir/$3" ]; then printf true; else printf false; fi;;
+                'workspace boot')
+                    printf '%s' "$5" > "$dir/booted"
+                    printf '{"root":"%s"}' "$dir";;
+                *) exit 1;;
+            esac"#;
+        let (incus, mut node, kernel, record) = workspace_fixture(&dir, helper);
+        node.kernel.workspace_microvm = configured.map(|rootfs| WorkspaceMicrovm {
+            tenant: "aaaaaaaa".into(),
+            rootfs: rootfs.into(),
+        });
+        fs::write(dir.join("current.ext4"), []).unwrap();
+
+        let api = UnixListener::bind(dir.join(API_SOCKET)).unwrap();
+        let api = std::thread::spawn(move || {
+            // The first connection checks that the socket is ready.
+            drop(api.accept().unwrap());
+            loop {
+                let mut stream = BufReader::new(api.accept().unwrap().0);
+                let mut request = String::new();
+                stream.read_line(&mut request).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    stream.read_line(&mut header).unwrap();
+                    if let Some(value) = header.strip_prefix("Content-Length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                stream.read_exact(&mut vec![0; length]).unwrap();
+                stream
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 204 OK\r\n\r\n")
+                    .unwrap();
+                if request.starts_with("PUT /actions ") {
+                    break;
+                }
+            }
+        });
+        let vsock = UnixListener::bind(dir.join(VSOCK_SOCKET)).unwrap();
+        let agent = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let mut stream = BufReader::new(vsock.accept().unwrap().0);
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                assert!(line.starts_with("CONNECT "));
+                stream.get_mut().write_all(b"OK 1\n").unwrap();
+                stream.read_line(&mut line).unwrap();
+                stream
+                    .get_mut()
+                    .write_all(b"{\"ok\":true,\"ready\":true}\n")
+                    .unwrap();
+            }
+        });
+
+        let kernel = Arc::new(Mutex::new(kernel));
+        let family = ProjectFamily::new(["arcak-svc"], []).unwrap();
+        let lifecycle = InstanceLifecycle::new(
+            incus.socket().into(),
+            family,
+            || Ok(Default::default()),
+            &dir,
+        )
+        .with_workspace(Arc::new(node), Arc::clone(&kernel));
+        let answer = lifecycle
+            .run(
+                StateAction::Start,
+                &record.project,
+                &record.instance,
+                "test",
+                None,
+                now_ms(),
+            )
+            .unwrap();
+        assert_eq!(answer["status"], "Running");
+        api.join().unwrap();
+        agent.join().unwrap();
+        assert_eq!(fs::read_to_string(dir.join("booted")).unwrap(), expected);
+        assert_eq!(
+            kernel.lock().unwrap().entries()[0].config["backend"]["rootfs"],
+            expected
+        );
+        drop(lifecycle);
+        drop(kernel);
+        drop(incus);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn starting_a_workspace_boots_and_records_the_current_node_image() {
+        assert_workspace_rootfs(Some("current.ext4"), "current.ext4");
+    }
+
+    #[test]
+    fn starting_a_workspace_without_a_node_image_uses_its_stored_image() {
+        assert_workspace_rootfs(None, "workspace.ext4");
+        assert_workspace_rootfs(Some("missing.ext4"), "workspace.ext4");
     }
 
     #[test]
