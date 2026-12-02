@@ -412,6 +412,11 @@ impl Command {
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         let command = match words.as_slice() {
+            ["net-up", pool, subnet] => Self::NetUp {
+                pool: pool_ok(pool)?,
+                subnet: Subnet::parse(subnet)?,
+                users: 0,
+            },
             ["net-up", pool, subnet, users] => Self::NetUp {
                 pool: pool_ok(pool)?,
                 subnet: Subnet::parse(subnet)?,
@@ -522,12 +527,11 @@ impl Command {
                 subnet,
                 users,
             } => {
-                vec![
-                    "net-up".into(),
-                    pool.clone(),
-                    subnet.to_string(),
-                    users.to_string(),
-                ]
+                let mut words = vec!["net-up".into(), pool.clone(), subnet.to_string()];
+                if *users != 0 {
+                    words.push(users.to_string());
+                }
+                words
             }
             Self::NetDown { pool } => vec!["net-down".into(), pool.clone()],
             Self::Reconcile { pools } => {
@@ -1595,7 +1599,7 @@ fn reserve_pool(settings: &Settings, pool: &str, users: u32) -> Result<(), Strin
     }
     if let Some(owner) = pool_jails(settings)?
         .keys()
-        .find(|name| !ranges.contains_key(*name))
+        .find(|name| !ranges.get(*name).is_some_and(Option::is_some))
     {
         return Err(format!(
             "pool {owner} still has jails without a recorded UID range"
@@ -1876,6 +1880,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
 /// The pool's jails, as the helper answers `list`: the folders marked with the pool's name. The launcher ends each at
 /// its start, and its sweep ends those it does not know.
 pub fn list_jails(settings: &Settings, pool: &str) -> Result<String, String> {
+    let _lock = start_lock(settings)?;
     let names = pool_jails(settings)?.remove(pool).unwrap_or_default();
     Ok(json!(names).to_string())
 }
@@ -1890,12 +1895,12 @@ fn pool_jails(settings: &Settings) -> Result<BTreeMap<String, Vec<String>>, Stri
     };
     for entry in entries {
         let entry = entry.map_err(|error| format!("{}: {error}", path.display()))?;
-        let mark = entry.path().join("arca-pool");
-        let pool = match fs::read_to_string(&mark) {
-            Ok(pool) if pool == workspace::MARK => continue,
-            Ok(pool) => pool_ok(&pool)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("{}: {error}", mark.display())),
+        let pool = match fs::read_to_string(entry.path().join("arca-pool")) {
+            Ok(pool) if pool != workspace::MARK => pool,
+            _ => continue,
+        };
+        let Ok(pool) = pool_ok(&pool) else {
+            continue;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         pools.entry(pool).or_default().push(name);
@@ -1921,6 +1926,42 @@ pub fn settings_file_is_roots(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+
+    #[test]
+    fn a_leftover_legacy_jail_blocks_both_pools_from_reserving_a_range() {
+        let dir = std::env::temp_dir().join(format!("arca-fc-legacy-pool-{}", std::process::id()));
+        fs::create_dir(&dir).expect("test directory");
+        let settings = Settings {
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            jails: dir.clone(),
+            store: dir.clone(),
+            images: dir.clone(),
+            uid_base: 200_000,
+            gid: rustix::process::getegid().as_raw(),
+        };
+        let jail = settings.jail("legacy-job");
+        fs::create_dir_all(&jail).expect("legacy jail");
+        fs::write(jail.join("arca-pool"), "legacy").expect("mark");
+        let failure = reconcile_pools(
+            &settings,
+            &["second".to_string()],
+            |pool, name| {
+                assert_eq!((pool, name), ("legacy", "legacy-job"));
+                Err("jail remains".to_string())
+            },
+            |_| panic!("the jail remains"),
+        );
+        assert!(failure.unwrap_err().contains("jail remains"));
+        assert!(jail.is_dir());
+        assert!(reserve_pool(&settings, "legacy", 1).is_err());
+        assert!(reserve_pool(&settings, "second", 0).is_err());
+        assert_eq!(
+            pool_ranges(&settings).expect("ranges").get("legacy"),
+            Some(&None)
+        );
+        fs::remove_dir_all(dir).expect("remove test directory");
+    }
 
     #[test]
     fn a_removed_pools_range_stays_reserved_until_its_jail_tap_and_rules_are_gone() {

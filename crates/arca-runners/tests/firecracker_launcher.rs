@@ -402,12 +402,14 @@ fn the_root_helper_refuses_anything_outside_its_command_set() {
         "",
         "rm -rf /",
         "net-up acme",
-        "net-up acme 10.217.0.0/24 extra",
-        "net-up acme 8.8.8.0/24",
-        "net-up acme 10.217.0.1/24",
-        "net-up acme 10.0.0.0/8",
-        "net-up Acme 10.217.0.0/24",
-        "net-up ../acme 10.217.0.0/24",
+        "net-up acme 10.217.0.0/24 0 extra",
+        "net-up acme 10.217.0.0/24 256",
+        "net-up acme 8.8.8.0/24 0",
+        "net-up acme 10.217.0.1/24 0",
+        "net-up acme 10.0.0.0/8 0",
+        "net-up Acme 10.217.0.0/24 0",
+        "net-up ../acme 10.217.0.0/24 0",
+        "reconcile ../acme",
         "jail-restore acme other-0-00000001 0123456789abcdef 10.217.0.0/24 0 0",
         "jail-restore acme acme 0123456789abcdef 10.217.0.0/24 0 0",
         "jail-restore acme acme-0-0000/../x 0123456789abcdef 10.217.0.0/24 0 0",
@@ -437,6 +439,8 @@ fn the_root_helper_refuses_anything_outside_its_command_set() {
         );
     }
     for accepted in [
+        "net-up acme 10.217.0.0/24",
+        "net-up acme 10.217.0.0/24 1",
         "net-down acme",
         "reconcile",
         "reconcile acme second",
@@ -453,10 +457,9 @@ fn the_root_helper_refuses_anything_outside_its_command_set() {
             Command::parse(&words(accepted)).unwrap_or_else(|why| panic!("{accepted:?}: {why}"));
         assert_eq!(command.args(), words(accepted), "args read back");
     }
-    let subnet = config().subnet;
-    let command = format!("net-up acme {subnet} 0");
-    let parsed = Command::parse(&words(&command)).expect("net-up with a UID range");
-    assert_eq!(parsed.args(), words(&command));
+    let explicit = Command::parse(&words("net-up acme 10.217.0.0/24 0")).expect("explicit zero");
+    assert!(matches!(explicit, Command::NetUp { users: 0, .. }));
+    assert_eq!(explicit.args(), words("net-up acme 10.217.0.0/24"));
 }
 
 #[test]

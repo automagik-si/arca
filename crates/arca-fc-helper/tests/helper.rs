@@ -1410,6 +1410,11 @@ fn a_started_jails_root_is_open_to_the_jails_group_again() {
 fn list_names_the_pools_jail_folders_only_whatever_the_parent_cgroup_holds() {
     let lab = Lab::new();
     lab.jail("acme-0-1", "acme", &[]);
+    lab.jail("other-empty", "", &[]);
+    lab.jail("other-invalid", "Not a pool", &[]);
+    let unreadable = lab.jail("other-unreadable", "other", &[]).join("arca-pool");
+    fs::write(unreadable, [0xff]).expect("mark with invalid UTF-8");
+    fs::write(lab.dir.join("jails/firecracker/stray-file"), "").expect("stray file");
     // A process directly in `arca-fc` with a machine's `--id` and no folder: only a helper from before each jail had a
     // cgroup of its own left one there, and the helper does not look for it (docs/RUNNERS.md).
     let mut stray = Daemon::new("acme-0-5");
