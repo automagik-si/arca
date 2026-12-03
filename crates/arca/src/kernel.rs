@@ -1086,6 +1086,42 @@ impl Kernel {
         Ok(outcomes)
     }
 
+    /// Persists a tenant display label without running any provider or plugin operation.
+    pub(crate) fn set_tenant_label(
+        &mut self,
+        id: &str,
+        label: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        let entry_id = arca_kernel::ownership::tenant_entry(id);
+        let previous = self
+            .entries()
+            .iter()
+            .find(|entry| entry.id.0 == entry_id && entry.plugin.0 == "arca.tenant")
+            .cloned()
+            .ok_or_else(|| KernelError::Journal("tenant record disappeared".into()))?;
+        let mut updated = previous.clone();
+        let config = updated
+            .config
+            .as_object_mut()
+            .ok_or_else(|| KernelError::Journal("tenant record is not an object".into()))?;
+        if let Some(label) = label {
+            config.insert("label".into(), json!(label));
+        } else {
+            config.remove("label");
+        }
+        if updated == previous {
+            return Ok(());
+        }
+        updated.digest =
+            Digest::of(arca_kernel::canon::canonical_json(&updated.config)?.as_bytes());
+        let signed = self.store.put_metadata(&previous, &updated, now_ms)?;
+        self.reconciler
+            .resume_metadata(&signed, &previous, now_ms)?;
+        self.applied_seq.publish(Some(signed.document.seq));
+        Ok(())
+    }
+
     /// Declines the waiting plan with `plan`. Its objects are retained, and the decline is persisted before it is reported.
     /// Returns `None` when no plan waits under that digest, and otherwise the plan's objects that still exist.
     pub fn decline(&mut self, plan: &Digest) -> Result<Option<Vec<ObjectRef>>, KernelError> {

@@ -162,6 +162,29 @@ impl DesiredStore {
         changes: Vec<EntryChange>,
         now_ms: u64,
     ) -> Result<SignedDocument, KernelError> {
+        self.propose_with_converged(changes, self.converged.clone(), now_ms)
+    }
+
+    /// Replaces an entry after a metadata-only change. A matching converged record moves forward in the same save.
+    pub(crate) fn put_metadata(
+        &mut self,
+        previous: &Entry,
+        updated: &Entry,
+        now_ms: u64,
+    ) -> Result<SignedDocument, KernelError> {
+        let mut converged = self.converged.clone();
+        if let Some(entry) = converged.iter_mut().find(|entry| *entry == previous) {
+            *entry = updated.clone();
+        }
+        self.propose_with_converged(vec![EntryChange::Put(updated.clone())], converged, now_ms)
+    }
+
+    fn propose_with_converged(
+        &mut self,
+        changes: Vec<EntryChange>,
+        converged: Vec<Entry>,
+        now_ms: u64,
+    ) -> Result<SignedDocument, KernelError> {
         let mut named = BTreeSet::new();
         for change in &changes {
             if !named.insert(change.id().0.as_str()) {
@@ -219,10 +242,11 @@ impl DesiredStore {
         };
         let next = StateFile {
             current: Some(signed.clone()),
-            converged: self.converged.clone(),
+            converged,
             retained: records(&self.retained),
         };
         self.persist(&next)?;
+        self.converged = next.converged;
         self.current = Some(signed.clone());
         self.applied = Some(applied);
         Ok(signed)
