@@ -2746,7 +2746,16 @@ fn when_dev_moves_during_the_atomic_push_the_release_is_merged_on_the_new_tip() 
     fs::write(
         &hook,
         format!(
-            "#!/bin/sh\nset -eu\ngit --git-dir=\"$2\" update-ref refs/heads/dev {newer} {before}\nrm -- \"$0\"\n"
+            r#"#!/bin/sh
+set -eu
+if git --git-dir="$2" show-ref --verify --quiet refs/tags/v0.8.0; then
+    echo 'the rejected push still landed the tag' >&2
+    exit 1
+fi
+if [ "$(git --git-dir="$2" rev-parse refs/heads/dev)" = "{before}" ]; then
+    git --git-dir="$2" update-ref refs/heads/dev {newer} {before}
+fi
+"#
         ),
     )
     .expect("write the hook");
@@ -2792,6 +2801,46 @@ fn when_the_release_merge_conflicts_the_tag_and_release_are_skipped() {
     assert_eq!(lab.remote(&["rev-parse", "dev"]), newer);
     assert!(!lab.remote_has_tag("v0.8.0"));
     assert!(lab.created().is_empty());
+}
+
+#[test]
+fn when_a_new_crate_keeps_the_old_version_the_tag_and_release_are_skipped() {
+    let lab = Lab::new("new-crate");
+    lab.hand_over("0.8.0", "");
+    lab.dev_changes("feat(b): add a workspace crate", |other| {
+        put(
+            other,
+            "crates/b/Cargo.toml",
+            "[package]\nname = \"b\"\nversion.workspace = true\n",
+        );
+        put(other, "crates/b/src/lib.rs", "// b\n");
+        rewrite(
+            other,
+            "Cargo.lock",
+            "[[package]]\nname = \"dep\"",
+            "[[package]]\nname = \"b\"\nversion = \"0.1.0-alpha.7\"\n\n[[package]]\nname = \"dep\"",
+        );
+        lab.version_sh(other, &["check"]);
+    });
+    let newer = lab.remote(&["rev-parse", "dev"]);
+    let (publish, check) = lab.check("cut", "0.8.0");
+    assert_eq!(check.code, Some(0), "{}", check.said);
+    let commit = check.outputs.get("commit").expect("the verified commit");
+    let push = lab.step(
+        "Push dev and the tag",
+        &publish,
+        &[("VERSION", "0.8.0"), ("COMMIT", commit.as_str())],
+    );
+    assert_eq!(push.code, Some(0), "{}", push.said);
+    assert_eq!(lab.remote(&["rev-parse", "dev"]), newer, "{}", push.said);
+    assert!(!lab.remote_has_tag("v0.8.0"));
+    assert!(!push.outputs.contains_key("pushed"));
+    assert!(
+        push.said
+            .contains("::notice::Cargo.lock packages with a stale version: b"),
+        "{}",
+        push.said
+    );
 }
 
 /// Each way a handover is not exactly a release, with the words of the one check that must catch it. Every other part

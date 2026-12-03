@@ -610,7 +610,8 @@ jobs:
           base=$(git rev-parse "${COMMIT}^")
           git fetch -q origin dev
           dev=$(git rev-parse origin/dev)
-          while true; do
+          max_attempts=5
+          for ((attempt = 1; attempt <= max_attempts; attempt++)); do
             git merge-base --is-ancestor "${base}" "${dev}" || stop "the release commit's parent is no longer on dev"
             tip="${COMMIT}"
             if [[ "${dev}" != "${base}" ]]; then
@@ -623,6 +624,23 @@ jobs:
                 exit 0
               fi
               [[ "${status}" == 0 ]] || stop "could not merge the release commit into dev"
+              # A clean merge can keep an old version on a workspace crate added since the cut.
+              stale=$(git show "${tree}:Cargo.lock" | awk -v want="version = \"${VERSION}\"" '
+                function report_stale() {
+                  if (inside && !sourced && version != want) {
+                    printf "%s%s", separator, name
+                    separator = ", "
+                  }
+                }
+                /^\[/ { report_stale(); inside = ($0 == "[[package]]"); name = version = ""; sourced = 0; next }
+                inside && /^name = / { name = $3; gsub(/^"|"$/, "", name) }
+                inside && /^version = / { version = $0 }
+                inside && /^source = / { sourced = 1 }
+                END { report_stale() }') || stop "could not check workspace versions in the merged Cargo.lock"
+              if [[ -n "${stale}" ]]; then
+                echo "::notice::Cargo.lock packages with a stale version: ${stale}. The merge to v${VERSION} was skipped, so this run publishes nothing. The run for the newer push releases these changes too."
+                exit 0
+              fi
               tip=$(git -c user.name="github-actions[bot]" \
                 -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
                 commit-tree "${tree}" -p "${dev}" -p "${COMMIT}" -m "chore(release): merge v${VERSION} into dev")
@@ -630,7 +648,7 @@ jobs:
             # If a push advances dev again, neither ref lands. Retry from the new tip.
             if git push -q --atomic origin "${tip}:refs/heads/dev" "refs/tags/v${VERSION}"; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"
-              break
+              exit 0
             fi
             git fetch -q origin dev
             latest=$(git rev-parse origin/dev)
@@ -638,6 +656,7 @@ jobs:
             git merge-base --is-ancestor "${dev}" "${latest}" || stop "dev was rewritten during the release push"
             dev="${latest}"
           done
+          stop "dev kept moving during the release push after ${max_attempts} attempts"
 
       - name: Publish the release
         id: publish
