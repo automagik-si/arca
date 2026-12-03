@@ -1,5 +1,4 @@
-//! `route_add`, `route_remove` and `route_list`: the names a person types to reach an instance of this node, served by
-//! the node's edge ([`crate::route`]).
+//! Routes and the embedded Tailscale listener on the node's edge ([`crate::route`]).
 //!
 //! A route is kept in the desired-state record of the edge, so an add or a remove is a change of that record like any
 //! other: the reconciler writes the edge's NIC rules from it (each route's target opened on its port). Then the kernel
@@ -7,10 +6,10 @@
 //! runs, reloads Caddy in it. A reload Caddy refuses leaves the old config serving; the route stays recorded and the
 //! answer says the reload failed, so the next change, or the same add again, writes it once more.
 //!
-//! Both writes take a doctor token, or run from a proposal the owner approved (`action_propose`), as `service_connect`
-//! does. `route_list` is a read.
+//! Route writes take a doctor token or run from a proposal the owner approved (`action_propose`).
+//! Configuring the tailnet listener takes a doctor token. `route_list` is a read.
 use super::*;
-use crate::route::{self, CloudflareIngress, EdgeRecord, Reach, Route};
+use crate::route::{self, CloudflareIngress, EdgeRecord, Reach, Route, TailnetEdge};
 use crate::service::{ServiceConfig, ServiceGrant};
 use arca_incus::exec::{ExecCommand, ServiceFile};
 use arca_kernel::desired::Entry;
@@ -20,6 +19,7 @@ pub(super) fn allowed(verb: &str) -> &'static [&'static str] {
     match verb {
         "route_add" => &["hostname", "instance", "project", "port", "reach"],
         "route_remove" => &["hostname"],
+        "edge_tailnet_configure" => &["nodeName", "clear"],
         "edge_cloudflare_configure" => &[
             "clear",
             "accountId",
@@ -44,12 +44,23 @@ fn hostname_arg(args: &Value) -> Result<String, CallError> {
         })
 }
 
-/// The node's edge: the one service of the node's own project whose record carries routes, as its template says.
 fn edge_of(entries: &[Entry]) -> Option<(Entry, ServiceConfig)> {
-    service_entries(entries)
-        .into_iter()
-        .filter(|(_, cfg)| cfg.edge.is_some() && cfg.tenant.is_none() && !cfg.adopted)
-        .min_by(|a, b| a.1.name.cmp(&b.1.name))
+    node_edge(&service_entries(entries)).cloned()
+}
+
+fn tailnet_arg(args: &Value) -> Result<Option<TailnetEdge>, CallError> {
+    match (args.get("nodeName"), args.get("clear")) {
+        (Some(name), None) => name.as_str().and_then(TailnetEdge::new).map(Some).ok_or_else(|| {
+            CallError::Invalid(
+                "nodeName must be one lowercase DNS label, 1 to 63 letters, digits or hyphens, with no leading or trailing hyphen"
+                    .into(),
+            )
+        }),
+        (None, Some(clear)) if clear == true => Ok(None),
+        _ => Err(CallError::Invalid(
+            "provide either nodeName or clear: true".into(),
+        )),
+    }
 }
 
 /// What a refusal says, in words, for an answer's note.
@@ -114,13 +125,28 @@ impl ServiceHandler {
         if self.verb == "edge_cloudflare_configure" {
             return self.configure_cloudflare(args, caller, entries, now);
         }
-        let hostname = hostname_arg(args)?;
+        let configuring = self.verb == "edge_tailnet_configure";
+        let hostname = (!configuring).then(|| hostname_arg(args)).transpose()?;
         let (edge_entry, mut edge) = edge_of(entries).ok_or_else(no_edge)?;
         let before = edge.edge.clone().unwrap_or_default();
         let mut record = before.clone();
-        let removing = self.verb == "route_remove";
-        let mut answer = if removing {
-            match record.remove(&hostname) {
+        let mut answer = match hostname.as_deref() {
+            None => {
+                let tailnet = tailnet_arg(args)?;
+                if tailnet.is_none()
+                    && record
+                        .routes
+                        .iter()
+                        .any(|route| route.reach == Reach::Tailnet)
+                {
+                    return Err(service_refused(
+                        "remove the tailnet routes with route_remove before clearing the embedded tailnet",
+                    ));
+                }
+                record.tailnet = tailnet;
+                json!({ "tailnet": record.tailnet })
+            }
+            Some(hostname) if self.verb == "route_remove" => match record.remove(hostname) {
                 Some(removed) => {
                     let mut view = removed.view();
                     view["removed"] = json!(true);
@@ -133,28 +159,31 @@ impl ServiceHandler {
                     "url": format!("https://{hostname}"),
                     "removed": false,
                 }),
+            },
+            Some(hostname) => {
+                let route = self.route_from(args, hostname, &edge, entries)?;
+                let view = route.view();
+                record.put(route);
+                view
             }
-        } else {
-            let route = self.route_from(args, &hostname, &edge, entries)?;
-            let view = route.view();
-            record.put(route);
-            view
         };
-        let was_public = before
-            .find(&hostname)
-            .is_some_and(|route| route.reach == Reach::Public);
-        let is_public = record
-            .find(&hostname)
-            .is_some_and(|route| route.reach == Reach::Public);
-        if record.cloudflare.is_some() {
+        let mut sync = false;
+        if record.cloudflare.is_some()
+            && let Some(hostname) = hostname
+        {
+            let was_public = before
+                .find(&hostname)
+                .is_some_and(|route| route.reach == Reach::Public);
+            let is_public = record
+                .find(&hostname)
+                .is_some_and(|route| route.reach == Reach::Public);
             if is_public {
                 record.cloudflare_removals.remove(&hostname);
             } else if was_public {
                 record.cloudflare_removals.insert(hostname);
             }
+            sync = was_public || is_public || !record.cloudflare_removals.is_empty();
         }
-        let sync = record.cloudflare.is_some()
-            && (was_public || is_public || !record.cloudflare_removals.is_empty());
         let applied = self.apply_edge_record(&edge_entry, &mut edge, &record, caller, now, sync)?;
         if sync {
             self.sync_cloudflare(&edge_entry, &mut edge, record, &applied, now, &mut answer);
@@ -163,8 +192,8 @@ impl ServiceHandler {
             "name": edge.name,
             "address": edge_address(&edge),
         });
-        let gone = removing && answer["removed"] == true;
-        let none = removing && answer["removed"] == false;
+        let gone = answer["removed"] == true;
+        let none = answer["removed"] == false;
         let note = match &applied {
             Ok(Applied { reloaded: true, kept: true }) if none => Some(
                 "this node had no route of that name; the edge's config was written again from the routes it has, and Caddy took it"
@@ -183,6 +212,9 @@ impl ServiceHandler {
             )),
             Err(why) if none => Some(format!(
                 "this node had no route of that name, and the edge did not take its config: {why}. Remove it again once the edge runs"
+            )),
+            Err(why) if configuring => Some(format!(
+                "the tailnet configuration is recorded, but the edge did not take it: {why}. Call edge_tailnet_configure again to retry"
             )),
             Err(why) => Some(format!(
                 "the route is recorded, but the edge did not take its new config: {why}. Add the route again once the edge runs"
@@ -442,6 +474,17 @@ impl ServiceHandler {
                 CallError::Invalid("reach: expected public, tailnet, lan or private".into())
             })?,
         };
+        if reach == Reach::Tailnet
+            && edge
+                .edge
+                .as_ref()
+                .and_then(route::EdgeRecord::tailnet)
+                .is_none()
+        {
+            return Err(service_refused(
+                "configure the edge's embedded tailnet with edge_tailnet_configure before adding a tailnet route",
+            ));
+        }
         if instance == edge.instance && project == edge.project {
             return Err(service_refused("a route cannot point at the edge itself"));
         }

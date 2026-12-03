@@ -551,6 +551,10 @@ mod tests {
         private.hostname = "lan.example.com".into();
         private.reach = Reach::Lan;
         record.put(private);
+        let mut tailnet = record.find(HOST).unwrap().clone();
+        tailnet.hostname = "tail.example.com".into();
+        tailnet.reach = Reach::Tailnet;
+        record.put(tailnet);
         let mock = Mock::start(dns_exchange(json!([])).into_iter().chain([ok(json!({}))])).await;
         mock.client(REQUEST_TIMEOUT)
             .reconcile(&record, EDGE)

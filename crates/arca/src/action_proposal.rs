@@ -1039,7 +1039,7 @@ impl ActionKind {
                     ),
                     row(
                         "Effect",
-                        "The edge serves this address with a certificate of its own and passes each request to the instance on this port, and its firewall lets it reach that port. An address that already has a route is pointed here instead.",
+                        "The edge passes requests to the instance on this port and opens the port in its firewall. Cloudflare serves HTTPS for a tunneled public route, Tailscale supplies certificates for embedded routes under .ts.net, and the edge obtains all other certificates through Cloudflare DNS-01. Adding an address that already has a route moves it here.",
                     ),
                 ]
             }

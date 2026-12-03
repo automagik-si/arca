@@ -82,6 +82,126 @@ fn record(rig: &Rig) -> EdgeRecord {
     rig.service_config("edge").edge.expect("an edge record")
 }
 
+#[test]
+fn embedded_tailnet_configuration_controls_tailnet_routes() {
+    let rig = edge_rig();
+    let add = json!({
+        "hostname": "tail.example.com", "instance": "app", "project": "other", "port": 8080, "reach": "tailnet"
+    });
+    let denied = rig.call("route_add", add.clone()).unwrap_err();
+    assert!(
+        matches!(denied, CallError::Refused { message, .. } if message.contains("edge_tailnet_configure"))
+    );
+    assert!(record(&rig).routes.is_empty());
+    assert_eq!(edge_execs(&rig), 0);
+
+    for invalid in [
+        json!({}),
+        json!({"clear":false}),
+        json!({"clear":null}),
+        json!({"nodeName":null}),
+        json!({"nodeName":"Edge"}),
+        json!({"nodeName":"edge\n{}"}),
+        json!({"nodeName":"edge", "clear":true}),
+        json!({"nodeName":"edge", "stateDir":"/tmp"}),
+    ] {
+        assert!(matches!(
+            rig.call("edge_tailnet_configure", invalid),
+            Err(CallError::Invalid(_))
+        ));
+    }
+    assert!(matches!(
+        rig.handlers["edge_tailnet_configure"].call(
+            json!({"nodeName":"edge"}),
+            &Caller {
+                token_id: "viewer".into(),
+                scope: Scope::Viewer,
+                tools: None,
+                limits: Default::default()
+            },
+        ),
+        Err(CallError::Forbidden { .. })
+    ));
+    assert_eq!(edge_execs(&rig), 0);
+
+    reload(&rig, 0);
+    let configured = rig
+        .call("edge_tailnet_configure", json!({"nodeName":"edge-one"}))
+        .unwrap();
+    assert_eq!(configured["tailnet"], json!({"nodeName":"edge-one"}));
+    assert_eq!(configured["applied"], true);
+    assert_eq!(configured["reloaded"], true);
+    assert_eq!(record(&rig).tailnet.unwrap().node_name, "edge-one");
+    assert!(written(&rig).contains("\t\tedge-one {\n\t\t\tstate_dir /data/tsnet\n"));
+    assert_eq!(file(&rig, EDGE_CONFIG_KEPT), Some(written(&rig)));
+
+    reload(&rig, 0);
+    let added = rig.call("route_add", add).unwrap();
+    assert_eq!(added["reach"], "tailnet");
+    assert_eq!(added["reloaded"], true);
+    assert!(written(&rig).contains("\n\tbind tailscale/edge-one\n"));
+    assert_eq!(
+        rig.call("route_list", json!({})).unwrap()["routes"][0]["reach"],
+        "tailnet"
+    );
+    let before = edge_execs(&rig);
+    let denied = rig
+        .call("edge_tailnet_configure", json!({"clear":true}))
+        .unwrap_err();
+    assert!(
+        matches!(denied, CallError::Refused { message, .. } if message.contains("route_remove"))
+    );
+    assert_eq!(edge_execs(&rig), before);
+    assert_eq!(record(&rig).tailnet.unwrap().node_name, "edge-one");
+
+    reload(&rig, 0);
+    let renamed = rig
+        .call("edge_tailnet_configure", json!({"nodeName":"edge-two"}))
+        .unwrap();
+    assert_eq!(renamed["tailnet"], json!({"nodeName":"edge-two"}));
+    assert_eq!(renamed["reloaded"], true);
+    assert!(written(&rig).contains("\n\tbind tailscale/edge-two\n"));
+    assert!(!written(&rig).contains("edge-one"));
+
+    reload(&rig, 0);
+    rig.call("route_remove", json!({"hostname":"tail.example.com"}))
+        .unwrap();
+    rig.fake.set_instance_status(PROJECT, "edge", "Stopped");
+    let before = edge_execs(&rig);
+    let cleared = rig
+        .call("edge_tailnet_configure", json!({"clear":true}))
+        .unwrap();
+    assert!(cleared["tailnet"].is_null());
+    assert_eq!(cleared["applied"], true);
+    assert_eq!(cleared["reloaded"], false);
+    assert_eq!(edge_execs(&rig), before);
+    assert_eq!(record(&rig), EdgeRecord::default());
+    assert!(!written(&rig).contains("tailscale"));
+}
+
+#[test]
+fn a_refused_tailnet_reload_keeps_the_previous_file_and_can_be_retried() {
+    let rig = edge_rig();
+    let args = json!({"nodeName":"edge"});
+    reload(&rig, 1);
+    let refused = rig.call("edge_tailnet_configure", args.clone()).unwrap();
+    assert_eq!(refused["applied"], false);
+    assert_eq!(refused["reloaded"], false);
+    assert!(
+        refused["note"]
+            .as_str()
+            .unwrap()
+            .contains("edge_tailnet_configure again")
+    );
+    assert_eq!(record(&rig).tailnet.unwrap().node_name, "edge");
+    assert_eq!(written(&rig), route::caddyfile(&EdgeRecord::default(), &[]));
+    assert!(file(&rig, EDGE_CONFIG_KEPT).is_none());
+    reload(&rig, 0);
+    let retried = rig.call("edge_tailnet_configure", args).unwrap();
+    assert_eq!(retried["reloaded"], true);
+    assert_eq!(file(&rig, EDGE_CONFIG_KEPT), Some(written(&rig)));
+}
+
 fn egress(rig: &Rig) -> Vec<Value> {
     rig.get(&format!(
         "/1.0/network-acls/{PROJECT}-svc-edge?project=default"
@@ -165,6 +285,7 @@ fn route_add_records_the_route_writes_the_whole_config_reloads_and_opens_the_tar
     let list = rig.call("route_list", json!({})).expect("the list");
     assert_eq!(list["edge"]["name"], "edge");
     assert_eq!(list["routes"][0]["hostname"], "llm.example.com");
+    assert_eq!(list["routes"][0]["reach"], "private");
     assert_eq!(list["routes"].as_array().map(Vec::len), Some(1));
 }
 
@@ -298,6 +419,11 @@ fn edge_script(live: Option<&str>, kept: Option<&str>) -> (String, String, Strin
             .as_nanos()
     ));
     fs::create_dir_all(&work).unwrap();
+    let tsnet = work.join("tsnet");
+    if kept.is_some() {
+        fs::create_dir(&tsnet).unwrap();
+        fs::set_permissions(&tsnet, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let (live_path, kept_path, args, caddy) = (
         work.join("Caddyfile"),
         work.join("kept"),
@@ -312,7 +438,11 @@ fn edge_script(live: Option<&str>, kept: Option<&str>) -> (String, String, Strin
     }
     fs::write(
         &caddy,
-        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", args.display()),
+        format!(
+            "#!/bin/sh\nset -e\ntest -d '{}'\nprintf '%s\\n' \"$@\" > '{}'\n",
+            tsnet.display(),
+            args.display()
+        ),
     )
     .unwrap();
     fs::set_permissions(&caddy, fs::Permissions::from_mode(0o755)).unwrap();
@@ -326,6 +456,10 @@ fn edge_script(live: Option<&str>, kept: Option<&str>) -> (String, String, Strin
         .output()
         .expect("the shell runs");
     assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::metadata(&tsnet).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
     let ran = (
         fs::read_to_string(&live_path).unwrap_or_default(),
         fs::read_to_string(&args).unwrap_or_default(),
@@ -620,29 +754,29 @@ fn a_link_to_the_edge_and_the_removal_of_a_linked_service_answer_in_their_schema
 #[test]
 fn route_reach_modes_are_accepted_and_the_omitted_reach_stays_private() {
     let rig = edge_rig();
-    for (label, reach) in [
-        ("public", Some(Reach::Public)),
-        ("lan", Some(Reach::Lan)),
-        ("tailnet", Some(Reach::Tailnet)),
-        ("private", Some(Reach::Private)),
-        ("default", None),
+    reload(&rig, 0);
+    rig.call("edge_tailnet_configure", json!({"nodeName":"edge"}))
+        .unwrap();
+    for (label, reach, expected) in [
+        ("public", Some("public"), Reach::Public),
+        ("lan", Some("lan"), Reach::Lan),
+        ("tailnet", Some("tailnet"), Reach::Tailnet),
+        ("private", Some("private"), Reach::Private),
+        ("default", None, Reach::Private),
     ] {
         let hostname = format!("{label}.example.com");
         let mut args = json!({"hostname":hostname,"instance":"app","project":"other","port":8317});
         if let Some(reach) = reach {
-            args["reach"] = json!(reach.as_str());
+            args["reach"] = json!(reach);
         }
         reload(&rig, 0);
         let answer = rig.call("route_add", args).unwrap();
-        assert_eq!(answer["reach"], reach.unwrap_or(Reach::Private).as_str());
+        assert_eq!(answer["reach"], expected.as_str());
         assert_eq!(answer["applied"], true);
+        assert_eq!(record(&rig).find(&hostname).unwrap().reach, expected);
     }
     let list = rig.call("route_list", json!({})).unwrap();
     assert_eq!(list["routes"].as_array().unwrap().len(), 5);
-    assert_eq!(
-        record(&rig).find("default.example.com").unwrap().reach,
-        Reach::Private
-    );
 }
 
 #[test]

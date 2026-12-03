@@ -172,7 +172,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 107] = [
+static VERBS: [Verb; 108] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -265,7 +265,7 @@ static VERBS: [Verb; 107] = [
     },
     Verb {
         name: "action_propose",
-        summary: "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. Nothing changes until the owner approves it.",
+        summary: "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. A route_add proposal supports private (default, RFC1918 and 100.64.0.0/10), public (Cloudflare tunnel or direct HTTPS), tailnet (embedded Tailscale listener), and lan (RFC1918 only). Nothing changes until the owner approves it.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -1620,7 +1620,7 @@ static VERBS: [Verb; 107] = [
     },
     Verb {
         name: "reach_list",
-        summary: "The node's connectors and their edge and state. Tailscale reports stopped, waiting-sign-in, gave-up, unknown or running, with its tailnet name and address when available. Never returns a sign-in link.",
+        summary: "List the node's connectors, their edge and state. Standalone Tailscale connectors include tailnet name and address when available. The embedded Tailscale row includes nodeName and reflects the edge's running state.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: false,
@@ -1634,8 +1634,23 @@ static VERBS: [Verb; 107] = [
         target: Target::Node,
     },
     Verb {
+        name: "edge_tailnet_configure",
+        summary: "Set the name of the edge's embedded Tailscale node or clear it after removing all tailnet routes. Writes the edge config and reloads Caddy when running. The answer gives the desired tailnet config and whether Caddy took it.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_edge_tailnet,
+        cut: no_cut,
+        params: edge_tailnet_params,
+        result: edge_tailnet_result,
+        target: Target::Node,
+    },
+    Verb {
         name: "route_add",
-        summary: "Serve a hostname over HTTPS from this node's edge to an Incus instance and TCP port. Certificates use the Cloudflare DNS challenge. Reach lan allows RFC1918 clients, tailnet allows the tailnet range, and private (default) allows both. Public permits any client and syncs to a configured Cloudflare tunnel. An Arca service needs a link from the edge. Adding an existing hostname updates its target. Arca records the route, applies the edge firewall and reloads Caddy. The answer reports any reload or sync failure. From an approved proposal or a doctor token.",
+        summary: "Serve a hostname over HTTPS from this node's edge to an Incus instance and TCP port. On host HTTPS, private (default) allows RFC1918 and 100.64.0.0/10, and lan allows only RFC1918. Public routes use the configured Cloudflare tunnel with managed DNS, or direct HTTPS. Tailnet routes use embedded Tailscale and get Tailscale certificates for .ts.net names. Direct HTTPS and custom tailnet names use Cloudflare DNS-01. An Arca service needs a link from the edge. Reusing a hostname updates its target. Arca records the route, applies the edge firewall and reloads Caddy. The answer reports reload and sync failures. From an approved proposal or a doctor token.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -2124,8 +2139,11 @@ fn reach_row() -> Value {
         }, "required":["name", "kind", "edge", "state"]})
 }
 fn reach_list_result() -> Value {
+    let mut row = reach_row();
+    row["properties"]["embedded"] = json!({"type":"boolean", "const":true});
+    row["properties"]["nodeName"] = tailnet_node_name_schema();
     json!({"type":"object", "additionalProperties":false,
-        "properties":{"connectors":{"type":"array", "items":reach_row()}}, "required":["connectors"]})
+        "properties":{"connectors":{"type":"array", "items":row}}, "required":["connectors"]})
 }
 fn summary_reach(v: &Value) -> String {
     match v["name"].as_str() {
@@ -2139,6 +2157,64 @@ fn summary_reach(v: &Value) -> String {
         ),
     }
 }
+
+fn tailnet_node_name_schema() -> Value {
+    json!({
+        "description": "One lowercase DNS label, without a leading or trailing hyphen.",
+        "type": "string", "minLength": 1, "maxLength": 63,
+        "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    })
+}
+
+fn edge_tailnet_params() -> Value {
+    // MCP tool parameters are a flat object. The handler validates the choice between the two operations.
+    let mut node_name = tailnet_node_name_schema();
+    node_name["description"] =
+        json!("Set the node name using one lowercase DNS label. Omit clear when setting it.");
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "nodeName": node_name,
+            "clear": {"type": "boolean", "const": true, "description": "Disable the embedded tailnet after removing its routes. Omit nodeName when clearing it."}
+        }
+    })
+}
+
+fn edge_tailnet_result() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "edge": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}, "address": {"type": "string"}},
+                "required": ["name", "address"]
+            },
+            "tailnet": {
+                "type": ["object", "null"],
+                "properties": {"nodeName": tailnet_node_name_schema()},
+                "required": ["nodeName"]
+            },
+            "applied": {"type": "boolean"},
+            "reloaded": {"type": "boolean"},
+            "note": {"type": "string"}
+        },
+        "required": ["edge", "tailnet", "applied", "reloaded"]
+    })
+}
+
+fn summary_edge_tailnet(v: &Value) -> String {
+    let change = match v["tailnet"]["nodeName"].as_str() {
+        Some(name) => format!("Embedded Tailscale node {name} configured."),
+        None => "Embedded Tailscale cleared.".into(),
+    };
+    match v["note"].as_str() {
+        Some(note) => format!("{change} {note}"),
+        None => change,
+    }
+}
+
+const ROUTE_REACH: [&str; 4] = ["private", "public", "tailnet", "lan"];
 
 fn route_add_params() -> Value {
     json!({
@@ -2164,8 +2240,8 @@ fn route_add_params() -> Value {
                 "type": "integer"
             },
             "reach": {
-                "description": "lan allows RFC1918 clients. tailnet allows the tailnet range. private (default) allows both. public allows any address on HTTPS and uses the configured Cloudflare tunnel.",
-                "enum": ["private", "public", "tailnet", "lan"],
+                "description": "private (default) allows RFC1918 and 100.64.0.0/10 on host HTTPS. lan allows only RFC1918 on host HTTPS. public uses the configured Cloudflare tunnel (internal HTTP on port 8080 by default) or direct host HTTPS on port 443. tailnet uses the embedded Tailscale listener.",
+                "enum": ROUTE_REACH,
                 "type": "string"
             }
         },
@@ -2252,7 +2328,7 @@ fn route_view_schema() -> Value {
             "project": { "type": "string" },
             "address": { "type": "string" },
             "port": { "maximum": 65535, "minimum": 1, "type": "integer" },
-            "reach": { "enum": ["private", "public", "tailnet", "lan"], "type": "string" }
+            "reach": { "enum": ROUTE_REACH, "type": "string" }
         },
         "required": ["hostname", "url", "instance", "project", "address", "port", "reach"],
         "type": "object"

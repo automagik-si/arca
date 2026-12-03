@@ -6465,6 +6465,7 @@ pub fn service_handlers_with_reach(
         "route_add",
         "route_remove",
         "route_list",
+        "edge_tailnet_configure",
         "edge_cloudflare_configure",
         "reach_connect",
         "reach_disconnect",
@@ -7357,6 +7358,16 @@ pub(crate) fn service_entries(
                 .map(|config| (entry.clone(), config))
         })
         .collect()
+}
+
+/// The node's own edge, selected the same way for route writes and reach reads.
+pub(crate) fn node_edge(
+    records: &[(arca_kernel::desired::Entry, crate::service::ServiceConfig)],
+) -> Option<&(arca_kernel::desired::Entry, crate::service::ServiceConfig)> {
+    records
+        .iter()
+        .filter(|(_, cfg)| cfg.edge.is_some() && cfg.tenant.is_none() && !cfg.adopted)
+        .min_by(|a, b| a.1.name.cmp(&b.1.name))
 }
 
 fn split_list(text: Option<&str>) -> Vec<&str> {
@@ -8487,9 +8498,11 @@ impl ServiceHandler {
             "function_secret_set" => &["name", "key", "value"],
             "function_run" => &["name"],
             "function_runs" => &["name", "limit", "run"],
-            "route_add" | "route_remove" | "route_list" | "edge_cloudflare_configure" => {
-                service_routes::allowed(self.verb)
-            }
+            "route_add"
+            | "route_remove"
+            | "route_list"
+            | "edge_tailnet_configure"
+            | "edge_cloudflare_configure" => service_routes::allowed(self.verb),
             _ => &[],
         };
         let object = args
@@ -8505,6 +8518,7 @@ impl ServiceHandler {
                 | "service_release"
                 | "reach_connect"
                 | "reach_disconnect"
+                | "edge_tailnet_configure"
                 | "edge_cloudflare_configure"
         ) && !self.verb.starts_with("function_")
             && !self.verb.starts_with("route_");
@@ -8548,6 +8562,7 @@ impl ServiceHandler {
                 | "function_run"
                 | "route_add"
                 | "route_remove"
+                | "edge_tailnet_configure"
                 | "edge_cloudflare_configure"
         ) && caller.scope < Scope::Doctor
         {
@@ -8632,6 +8647,7 @@ impl ServiceHandler {
                 | "function_secret_set"
                 | "route_add"
                 | "route_remove"
+                | "edge_tailnet_configure"
                 | "edge_cloudflare_configure"
         ) {
             Some(self.writes.lock().map_err(|_| internal())?)
@@ -8809,7 +8825,12 @@ impl ServiceHandler {
         if self.verb == "service_labels_set" {
             return self.call_labels(&args, &entries);
         }
-        if self.verb.starts_with("route_") || self.verb == "edge_cloudflare_configure" {
+        if self.verb.starts_with("route_")
+            || matches!(
+                self.verb,
+                "edge_tailnet_configure" | "edge_cloudflare_configure"
+            )
+        {
             return self.call_routes(&args, caller, &entries, now);
         }
         if matches!(
@@ -9125,7 +9146,9 @@ impl ServiceHandler {
                 }
                 // A PEM block is hidden whole before the log is cut into lines: cut first, its lines are no longer
                 // one block. Each line is then cleaned and hidden again, a secret of several lines line by line.
-                let connector = crate::reach::kind(&self.cfg, &config).is_some();
+                // The edge console can still contain sign-in links after its tailnet is cleared.
+                let connector =
+                    crate::reach::kind(&self.cfg, &config).is_some() || config.edge.is_some();
                 let identifiers = if connector {
                     crate::reach::connector_log_identifiers(&text)
                 } else {

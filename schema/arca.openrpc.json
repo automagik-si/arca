@@ -4444,7 +4444,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of route_add: Serve a hostname over HTTPS from this node's edge to an Incus instance and TCP port. Certificates use the Cloudflare DNS challenge. Reach lan allows RFC1918 clients, tailnet allows the tailnet range, and private (default) allows both. Public permits any client and syncs to a configured Cloudflare tunnel. An Arca service needs a link from the edge. Adding an existing hostname updates its target. Arca records the route, applies the edge firewall and reloads Caddy. The answer reports any reload or sync failure. From an approved proposal or a doctor token. Example: {\"hostname\":\"app.example.com\",\"instance\":\"web\",\"port\":8080}",
+                "description": "The args of route_add: Serve a hostname over HTTPS from this node's edge to an Incus instance and TCP port. On host HTTPS, private (default) allows RFC1918 and 100.64.0.0/10, and lan allows only RFC1918. Public routes use the configured Cloudflare tunnel with managed DNS, or direct HTTPS. Tailnet routes use embedded Tailscale and get Tailscale certificates for .ts.net names. Direct HTTPS and custom tailnet names use Cloudflare DNS-01. An Arca service needs a link from the edge. Reusing a hostname updates its target. Arca records the route, applies the edge firewall and reloads Caddy. The answer reports reload and sync failures. From an approved proposal or a doctor token. Example: {\"hostname\":\"app.example.com\",\"instance\":\"web\",\"port\":8080}",
                 "examples": [
                   {
                     "hostname": "app.example.com",
@@ -4478,7 +4478,7 @@
                     "type": "string"
                   },
                   "reach": {
-                    "description": "lan allows RFC1918 clients. tailnet allows the tailnet range. private (default) allows both. public allows any address on HTTPS and uses the configured Cloudflare tunnel.",
+                    "description": "private (default) allows RFC1918 and 100.64.0.0/10 on host HTTPS. lan allows only RFC1918 on host HTTPS. public uses the configured Cloudflare tunnel (internal HTTP on port 8080 by default) or direct host HTTPS on port 443. tailnet uses the embedded Tailscale listener.",
                     "enum": [
                       "private",
                       "public",
@@ -4894,7 +4894,7 @@
           "type": "object"
         }
       },
-      "summary": "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. Nothing changes until the owner approves it.",
+      "summary": "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. A route_add proposal supports private (default, RFC1918 and 100.64.0.0/10), public (Cloudflare tunnel or direct HTTPS), tailnet (embedded Tailscale listener), and lan (RFC1918 only). Nothing changes until the owner approves it.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -17935,10 +17935,21 @@
                       "null"
                     ]
                   },
+                  "embedded": {
+                    "const": true,
+                    "type": "boolean"
+                  },
                   "kind": {
                     "type": "string"
                   },
                   "name": {
+                    "type": "string"
+                  },
+                  "nodeName": {
+                    "description": "One lowercase DNS label, without a leading or trailing hyphen.",
+                    "maxLength": 63,
+                    "minLength": 1,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
                     "type": "string"
                   },
                   "state": {
@@ -17975,12 +17986,99 @@
           "type": "object"
         }
       },
-      "summary": "The node's connectors and their edge and state. Tailscale reports stopped, waiting-sign-in, gave-up, unknown or running, with its tailnet name and address when available. Never returns a sign-in link.",
+      "summary": "List the node's connectors, their edge and state. Standalone Tailscale connectors include tailnet name and address when available. The embedded Tailscale row includes nodeName and reflects the edge's running state.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": true,
       "x-arca-scope": "doctor",
       "x-arca-writes": false
+    },
+    {
+      "name": "edge_tailnet_configure",
+      "params": [
+        {
+          "name": "clear",
+          "required": false,
+          "schema": {
+            "const": true,
+            "description": "Disable the embedded tailnet after removing its routes. Omit nodeName when clearing it.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "nodeName",
+          "required": false,
+          "schema": {
+            "description": "Set the node name using one lowercase DNS label. Omit clear when setting it.",
+            "maxLength": 63,
+            "minLength": 1,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "applied": {
+              "type": "boolean"
+            },
+            "edge": {
+              "properties": {
+                "address": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "address"
+              ],
+              "type": "object"
+            },
+            "note": {
+              "type": "string"
+            },
+            "reloaded": {
+              "type": "boolean"
+            },
+            "tailnet": {
+              "properties": {
+                "nodeName": {
+                  "description": "One lowercase DNS label, without a leading or trailing hyphen.",
+                  "maxLength": 63,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "nodeName"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "edge",
+            "tailnet",
+            "applied",
+            "reloaded"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Set the name of the edge's embedded Tailscale node or clear it after removing all tailnet routes. Writes the edge config and reloads Caddy when running. The answer gives the desired tailnet config and whether Caddy took it.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
     },
     {
       "name": "route_add",
@@ -18029,7 +18127,7 @@
           "name": "reach",
           "required": false,
           "schema": {
-            "description": "lan allows RFC1918 clients. tailnet allows the tailnet range. private (default) allows both. public allows any address on HTTPS and uses the configured Cloudflare tunnel.",
+            "description": "private (default) allows RFC1918 and 100.64.0.0/10 on host HTTPS. lan allows only RFC1918 on host HTTPS. public uses the configured Cloudflare tunnel (internal HTTP on port 8080 by default) or direct host HTTPS on port 443. tailnet uses the embedded Tailscale listener.",
             "enum": [
               "private",
               "public",
@@ -18119,7 +18217,7 @@
           "type": "object"
         }
       },
-      "summary": "Serve a hostname over HTTPS from this node's edge to an Incus instance and TCP port. Certificates use the Cloudflare DNS challenge. Reach lan allows RFC1918 clients, tailnet allows the tailnet range, and private (default) allows both. Public permits any client and syncs to a configured Cloudflare tunnel. An Arca service needs a link from the edge. Adding an existing hostname updates its target. Arca records the route, applies the edge firewall and reloads Caddy. The answer reports any reload or sync failure. From an approved proposal or a doctor token.",
+      "summary": "Serve a hostname over HTTPS from this node's edge to an Incus instance and TCP port. On host HTTPS, private (default) allows RFC1918 and 100.64.0.0/10, and lan allows only RFC1918. Public routes use the configured Cloudflare tunnel with managed DNS, or direct HTTPS. Tailnet routes use embedded Tailscale and get Tailscale certificates for .ts.net names. Direct HTTPS and custom tailnet names use Cloudflare DNS-01. An Arca service needs a link from the edge. Reusing a hostname updates its target. Arca records the route, applies the edge firewall and reloads Caddy. The answer reports reload and sync failures. From an approved proposal or a doctor token.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
