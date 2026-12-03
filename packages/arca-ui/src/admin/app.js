@@ -164,7 +164,7 @@ export async function* logEvents(body) {
   throw new Error('Fluxo de logs interrompido.');
 }
 
-export function mountAdmin(document, { installTheme, renderCard }) {
+export function mountAdmin(document, { installTheme, renderCard, mountChiefOfStaff }) {
   const byId = (id) => document.getElementById(id);
   const navigation = byId('navigation');
   const title = byId('page-title');
@@ -310,6 +310,7 @@ export function mountAdmin(document, { installTheme, renderCard }) {
   }
 
   function openDetails(label, trigger) {
+    chief.collapse(false);
     closeDetails(false);
     detailRead = new AbortController();
     detailTrigger = trigger;
@@ -344,6 +345,7 @@ export function mountAdmin(document, { installTheme, renderCard }) {
   function authFailure(error) {
     if (error.status !== 401 && error.status !== 403) return false;
     activeRead?.abort();
+    chief.disable();
     closeDetails(false);
     modal.close();
     modal.replaceChildren();
@@ -374,6 +376,7 @@ export function mountAdmin(document, { installTheme, renderCard }) {
       if (session?.role !== 'owner') throw new AdminApiError(403);
       navigation.hidden = false;
       byId('session-label').hidden = false;
+      chief.enable();
       await load('overview');
     } catch (error) {
       if (!authFailure(error)) {
@@ -932,6 +935,9 @@ export function mountAdmin(document, { installTheme, renderCard }) {
 
   modal.addEventListener('close', () => {
     if (!modal.open) modal.replaceChildren();
+  });
+  const chief = mountChiefOfStaff(document, {
+    renderCard, request, authFailure, onOpen: () => closeDetails(false), onExecuted: () => void load(),
   });
   void authenticate();
 }

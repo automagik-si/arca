@@ -40,19 +40,22 @@ const files = new Map([
   ['shared/logos/triskle-three-colours.svg', readFileSync(brandFile('logo/svg/triskle-three-colours.svg'))],
 ]);
 
-for (const [bundle, mount] of [
-  ['admin', 'mountAdmin'],
-  ['self-hosted', 'mountOnboarding'],
-  ['canvas', 'mountCanvas'],
-  ['invitee', null],
+for (const [bundle, entry, dependencies = ['theme.js', 'json-render.js']] of [
+  ['admin', 'mountAdmin(document, { installTheme, renderCard, mountChiefOfStaff });', [
+    'theme.js', 'json-render.js', 'trusted-url.js', 'admin/chief-of-staff/voice.js', 'admin/chief-of-staff/app.js',
+  ]],
+  ['self-hosted', 'mountOnboarding(document, { installTheme, renderCard });'],
+  ['canvas', 'mountCanvas(document, { installTheme, renderCard });'],
+  ['invitee'],
+  ['ap', 'mountApproval(document, { installTheme });', ['theme.js', 'trusted-url.js']],
 ]) {
   for (const name of ['index.html', 'app.css']) {
     const path = bundle + '/' + name;
     files.set(path, Buffer.from(readSource(path)));
   }
   const script = bundle + '/app.js';
-  const parts = ['theme.js', 'json-render.js', script].map(readSource);
-  if (mount) parts.push(mount + '(document, { installTheme, renderCard });\n');
+  const parts = [...dependencies, script].map(readSource);
+  if (entry) parts.push(entry + '\n');
   files.set(script, Buffer.from(parts.join('\n')));
 }
 

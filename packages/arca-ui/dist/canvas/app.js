@@ -18,10 +18,10 @@ export function installTheme(root, toggle) {
   function apply() {
     const theme = resolveTheme(preference, system.matches);
     root.dataset.theme = theme;
-    toggle.setAttribute('aria-pressed', String(theme === 'dark'));
+    toggle?.setAttribute('aria-pressed', String(theme === 'dark'));
   }
 
-  toggle.addEventListener('click', () => {
+  toggle?.addEventListener('click', () => {
     preference = root.dataset.theme === 'dark' ? 'light' : 'dark';
     apply();
     try {

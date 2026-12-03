@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Arca · Revisar aprovação</title>
+  <link rel="icon" href="/shared/arca-ark/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/shared/arca-ark/apple-touch-icon-180.png">
+  <link rel="stylesheet" href="/shared/tokens.css">
+  <link rel="stylesheet" href="/shared/arca-ds.css">
+  <link rel="stylesheet" href="/ap/app.css">
+  <script type="module" src="/ap/app.js"></script>
+</head>
+<body>
+  <main class="approval-view">
+    <article class="arca-card approval-card" data-card-type="ApprovalCard" aria-labelledby="approval-title">
+      <span class="ark-logo" role="img" aria-label="Arca"></span>
+      <p id="approval-badge" class="arca-pill" hidden></p>
+      <h1 id="approval-title" class="arca-title">Revisar aprovação</h1>
+      <p id="approval-summary" class="arca-muted" hidden></p>
+      <section id="approval-diff" class="approval-diff" aria-labelledby="diff-title" hidden>
+        <h2 id="diff-title">Alterações solicitadas</h2>
+        <div id="diff-rows"></div>
+      </section>
+      <p id="approval-warning" class="approval-warning" hidden></p>
+      <div id="approval-actions" class="approval-actions" hidden>
+        <button id="approve" class="arca-button arca-button-primary" type="button">Aprovar</button>
+        <a id="approval-identity" class="arca-button arca-button-primary" rel="noreferrer" hidden></a>
+        <button id="decline" class="arca-button" type="button">Recusar</button>
+      </div>
+      <p id="approval-feedback" role="status" tabindex="-1">Carregando aprovação…</p>
+      <p id="approval-timer" class="arca-muted" role="timer" hidden></p>
+      <button id="approval-retry" class="arca-button" type="button" hidden>Tentar novamente</button>
+      <a id="approval-sign-in" class="arca-button arca-button-primary" rel="noreferrer" hidden>Entrar com Automagik ID</a>
+      <a id="whatsapp-return" class="arca-button" rel="noreferrer" hidden>Voltar ao WhatsApp</a>
+    </article>
+  </main>
+</body>
+</html>
