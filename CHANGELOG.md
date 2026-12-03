@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.72.0 (2026-12-03)
+
+- Merge pull request #425 from automagik-si/feat/ing-g7-cloud-front-dns-adopt
+
 ## 0.71.1 (2026-12-03)
 
 - Merge pull request #422 from automagik-si/feat/one-ui-stage1-admin-ui
