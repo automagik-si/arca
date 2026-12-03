@@ -19,8 +19,8 @@ name: Release
 #            scripts/release.sh as cut. Like cut, it reads and writes nothing of the repository's: its token is read-only,
 #            and it hands over one file, the binary.
 #   publish  may write, and runs no code of the repository and none of its scripts: git, gh, sha256sum and openssl
-#            from the runner's image, on the lines written in this file. It checks what was handed over (the bundle is exactly
-#            one commit on top of dev, named as a release commit, touching only the files that state the version;
+#            from the runner's image, on the lines written in this file. It checks what was handed over (the bundle is
+#            exactly one commit on top of the dev commit used to cut, touching only the files that state the version;
 #            the tag points at it; SHA256SUMS matches the binary and the installer; the installer is the release
 #            commit's own), pushes dev and the tag in one atomic push, and publishes the GitHub release `v<version>`
 #            with
@@ -37,8 +37,8 @@ name: Release
 # So a dependency that turns hostile in a build script, a test or an install script finds no token that can push to
 # dev or touch a published release. What it can put into the release commit is bounded by what publish checks before
 # it pushes, and that is exactly this:
-#   - the commit is one commit on dev's tip; its whole message is `chore(release): v<version>`; the tag is an
-#     annotated tag of that name on it, and its whole message is `Automagik Arca <version>`;
+#   - the commit has one parent, the dev commit used to cut, which must still be in dev's history. Its whole message
+#     is `chore(release): v<version>`. The annotated tag of that name points to it and says `Automagik Arca <version>`;
 #   - it changes six files and no other, and no file's kind or mode: Cargo.toml, Cargo.lock, CHANGELOG.md, the
 #     canvas package's package.json and package-lock.json, and scripts/install.sh;
 #   - in the four manifests and lock files, each changed line is a version line of the workspace (found in dev's
@@ -60,17 +60,18 @@ name: Release
 # the binary it builds, the words of the changelog lines and the release notes, and which version number the
 # release takes. This design does not stop that.
 #
-# Nothing is taken when anything before the push fails: no version, no tag. When dev moved while a run was cutting,
-# neither the commit nor the tag lands, the run ends cleanly, and the run for the newer push releases those changes
-# too. Runs queue one at a time, across all four jobs, and a run that has started is never cancelled.
+# Nothing is taken when anything before the push fails. When dev has advanced, publish merges the release commit
+# into the current dev tip and pushes dev and the original tag atomically before publishing the built files.
+# A merge conflict leaves dev and the tag untouched and the run ends with a notice. The newer push's run then
+# releases the combined changes. Runs queue one at a time across all four jobs, and a running release finishes.
+# The next run checks out the current dev and sees any version and tag published by the previous run.
 #
 # When the push landed but the publishing failed, the tag has no release (a draft does not count as one). The next
 # run, by a push or by hand, sees that first: it builds that tag again and publishes it, and takes no new version.
 # Run it again for what came after.
 #
-# The workflow's own push starts no run: GitHub starts none for a push made with the workflow token. So the release
-# commit has no CI run of its own. What covers it is this cut's own gate, which ran on its parent; the commit adds
-# only the version and the changelog section, and the release files are then built from it.
+# The workflow's own push starts no run. The release commit and any merge that brings it into dev use the workflow
+# token. The cut's gate runs on the release commit's parent and the release files are built from the release commit.
 #
 # Keep that push on the workflow token. A push made with a personal or an app token starts the workflows again, CI
 # and this one, for the release commit; do not move to such a token without a guard that stops those runs.
@@ -409,7 +410,6 @@ jobs:
           ! grep -qxF -- "${tag}" <<< "${published}" || stop "${tag} is already published"
 
           git fetch -q origin dev
-          dev=$(git rev-parse origin/dev)
           on_remote=$(git ls-remote origin "refs/tags/${tag}")
           if [[ "${MODE}" == "finish" ]]; then
             # The tag is already on the remote; nothing is pushed.
@@ -425,22 +425,15 @@ jobs:
           # The bundle holds one thing: the tag. It is an annotated tag on a commit.
           heads=$(git bundle list-heads "${HANDOVER}/release.bundle")
           [[ "$(wc -l <<< "${heads}")" == 1 && "${heads#* }" == "refs/tags/${tag}" ]] || stop "the bundle does not hold ${tag} alone"
-          # Its commit stands on one parent, which the bundle's own first lines name. When that parent is no longer
-          # dev's tip, dev moved while this run was cutting: nothing is pushed, and the run for the newer push
-          # releases these changes too.
-          parents=$(LC_ALL=C sed -n -e '/^$/q' -e 's/^-\([0-9a-f]\{40\}\).*$/\1/p' "${HANDOVER}/release.bundle")
-          [[ "${parents}" =~ ^[0-9a-f]{40}$ ]] || stop "the bundle does not stand on exactly one commit"
-          if [[ "${parents}" != "${dev}" ]]; then
-            git merge-base --is-ancestor "${parents}" "${dev}" 2>/dev/null || stop "the bundle does not stand on dev"
-            echo "::notice::dev moved on while this run cut ${tag}; the run for the newer push releases these changes too"
-            echo "moved=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          # Validate against the cut's parent, even when dev has advanced since the cut.
+          base=$(LC_ALL=C sed -n -e '/^$/q' -e 's/^-\([0-9a-f]\{40\}\).*$/\1/p' "${HANDOVER}/release.bundle")
+          [[ "${base}" =~ ^[0-9a-f]{40}$ ]] || stop "the bundle does not stand on exactly one commit"
+          git merge-base --is-ancestor "${base}" origin/dev 2>/dev/null || stop "the bundle does not stand on dev"
           git fetch -q "${HANDOVER}/release.bundle" "refs/tags/${tag}:refs/tags/${tag}" || stop "the bundle cannot be read on top of dev"
           [[ "$(git for-each-ref --format='%(objecttype) %(tag) %(*objecttype)' "refs/tags/${tag}")" == "tag ${tag} commit" ]] ||
             stop "${tag} is not an annotated tag of that name on a commit"
           commit=$(git rev-parse "refs/tags/${tag}^{commit}")
-          [[ "$(git rev-list --parents -n 1 "${commit}")" == "${commit} ${dev}" ]] || stop "the release commit is not exactly one commit on top of dev"
+          [[ "$(git rev-list --parents -n 1 "${commit}")" == "${commit} ${base}" ]] || stop "the release commit is not exactly one commit on top of the cut base"
           # The whole message of the commit and of the tag, not their first lines alone: a line such as "Fixes #1"
           # in a message acts on the repository when the commit reaches the default branch.
           [[ "$(git cat-file commit "${commit}" | sed '1,/^$/d')" == "chore(release): ${tag}" ]] ||
@@ -449,20 +442,20 @@ jobs:
             stop "the tag's message is not exactly Automagik Arca ${VERSION}"
           # A release commit states the version and the changelog section, and nothing else. It changes exactly the
           # six files that state them, and in each file exactly the expected lines, checked one by one below. What a
-          # file said before is read from dev's own commit, never from the new one: a manifest or a lock file can
-          # carry code (a [patch] entry, a script, a dependency pointed somewhere else), and the installer is code.
+          # file said before is read from the cut base. A manifest or a lock file can carry code (a [patch] entry,
+          # a script, a dependency pointed somewhere else), and the installer is code.
           files=$'CHANGELOG.md\nCargo.lock\nCargo.toml\npackages/arca-canvas-dsh/package-lock.json\npackages/arca-canvas-dsh/package.json\n'"${INSTALLER}"
-          [[ "$(git diff --name-only --no-renames "${dev}" "${commit}" | LC_ALL=C sort)" == "${files}" ]] ||
+          [[ "$(git diff --name-only --no-renames "${base}" "${commit}" | LC_ALL=C sort)" == "${files}" ]] ||
             stop "the release commit does not change exactly the six files that state the version"
-          [[ -z "$(git diff --raw --no-renames "${dev}" "${commit}" | awk 'substr($1, 2) != $2 || $5 != "M"')" ]] ||
+          [[ -z "$(git diff --raw --no-renames "${base}" "${commit}" | awk 'substr($1, 2) != $2 || $5 != "M"')" ]] ||
             stop "the release commit changes a file's kind or mode"
-          old=$(git show "${dev}:Cargo.toml" |
+          old=$(git show "${base}:Cargo.toml" |
             awk '/^\[/ { inside = ($0 == "[workspace.package]") } inside && /^version = "[^"]*"$/ { gsub(/^version = "|"$/, ""); print; exit }')
           [[ -n "${old}" && "${old}" != "${VERSION}" ]] || stop "dev's own version cannot be read, or is ${VERSION} already"
           # changes <file>: each change in the file as "<line>:<old text> => <new text>". A change is one line
           # replaced in place by one line; any other shape of change prints REFUSED.
           changes() {
-            git diff -U0 --no-color --no-ext-diff --no-renames "${dev}" "${commit}" -- "$1" | awk '
+            git diff -U0 --no-color --no-ext-diff --no-renames "${base}" "${commit}" -- "$1" | awk '
               /^@@ / {
                 if (state || $2 ~ /,/ || $3 ~ /,/ || substr($2, 2) != substr($3, 2)) bad = 1
                 at = substr($2, 2); hunks++; state = 1; next
@@ -474,7 +467,7 @@ jobs:
               END { if (bad || state) print "REFUSED" }'
           }
           # where <file> <awk program>: the line numbers the program prints for dev's own copy of the file.
-          where() { git show "${dev}:$1" | awk "$2"; }
+          where() { git show "${base}:$1" | awk "$2"; }
           # wanted <file> <text before the number> <line number>...: adds to `want` the changes that file must show.
           # At each of those lines dev's own copy must say <text>"<old version>", with or without a comma after it (a
           # JSON line has one unless it is the last of its object), and the change puts the new version in its place.
@@ -484,7 +477,7 @@ jobs:
             shift 2
             [[ "$#" -gt 0 ]] || stop "dev's own ${file} has no version line to move"
             for line in "$@"; do
-              was=$(git show "${dev}:${file}" | sed -n "${line}p")
+              was=$(git show "${base}:${file}" | sed -n "${line}p")
               [[ "${was}" == "${before}\"${old}\"" || "${was}" == "${before}\"${old}\"," ]] ||
                 stop "dev's own ${file} does not say ${old} at line ${line}"
               want+="${line}:${was} => ${before}\"${VERSION}\"${was##*\"}"$'\n'
@@ -492,7 +485,7 @@ jobs:
           }
           # Cargo.toml: the workspace's version line.
           want=""
-          # shellcheck disable=SC2046
+          # shellcheck disable=SC2046,SC2016
           wanted Cargo.toml 'version = ' $(where Cargo.toml '/^\[/ { inside = ($0 == "[workspace.package]") } inside && /^version = / { print NR; exit }')
           [[ "$(changes Cargo.toml)"$'\n' == "${want}" ]] || stop "Cargo.toml changes something other than the workspace version line"
           # Cargo.lock: the version line of each package that dev's own lock holds with no source: the workspace's
@@ -522,7 +515,7 @@ jobs:
           # as install.sh is checked to be this commit's installer.
           at=$(where "${INSTALLER}" '/^ARCA_VERSION=/ { print NR }')
           [[ "${at}" =~ ^[0-9]+$ ]] || stop "dev's own ${INSTALLER} does not have exactly one ARCA_VERSION line"
-          [[ "$(git show "${dev}:${INSTALLER}" | sed -n "${at}p")" == "ARCA_VERSION=${old}" ]] ||
+          [[ "$(git show "${base}:${INSTALLER}" | sed -n "${at}p")" == "ARCA_VERSION=${old}" ]] ||
             stop "dev's own ${INSTALLER} does not say ARCA_VERSION=${old} at line ${at}"
           [[ "$(changes "${INSTALLER}")" == "${at}:ARCA_VERSION=${old} => ARCA_VERSION=${VERSION}" ]] ||
             stop "${INSTALLER} changes something other than its ARCA_VERSION line"
@@ -533,7 +526,7 @@ jobs:
           # control character and no "<": nothing added can stand as a heading, break a line, or open a tag or a
           # comment. What a list line says is a commit's subject, and is not judged.
           log=$(git show "${commit}:CHANGELOG.md")
-          added=$(git diff -U0 --no-color --no-ext-diff --no-renames "${dev}" "${commit}" -- CHANGELOG.md | awk '
+          added=$(git diff -U0 --no-color --no-ext-diff --no-renames "${base}" "${commit}" -- CHANGELOG.md | awk '
             /^@@ / { hunks++; split($2, was, ","); if (was[2] != "0") bad = 1; split($3, now, ","); at = substr(now[1], 2); next }
             !hunks && /^(diff --git |index |--- |\+\+\+ )/ { next }
             /^\+/ { print at; at++; next }
@@ -541,7 +534,7 @@ jobs:
             END { if (bad || !hunks) print "REFUSED" }')
           [[ "${added}" != *REFUSED* ]] || stop "CHANGELOG.md has a line removed or changed"
           # Counted, not stopped at the first: a command that stops reading early fails the pipe it reads from.
-          controls=$(git diff -U0 --no-color --no-ext-diff --no-renames "${dev}" "${commit}" -- CHANGELOG.md |
+          controls=$(git diff -U0 --no-color --no-ext-diff --no-renames "${base}" "${commit}" -- CHANGELOG.md |
             LC_ALL=C grep -a '^+' | LC_ALL=C grep -ac '[[:cntrl:]]' || true)
           [[ "${controls}" == 0 ]] || stop "CHANGELOG.md gains a control character"
           read -r unreleased heading end < <(awk -v want="## ${VERSION} (" '
@@ -613,18 +606,38 @@ jobs:
           COMMIT: ${{ steps.check.outputs.commit }}
         run: |
           set -euo pipefail
-          # Atomic: when dev moved meanwhile (a second push), neither lands, so no tag names a release commit dev
-          # never got. The newer push's own run (queued behind this one) then releases these changes with its
-          # own, so this run stops here, cleanly: no version, and the steps and the job after it skip.
-          if ! git push -q --atomic origin "${COMMIT}:refs/heads/dev" "refs/tags/v${VERSION}"; then
-            git fetch -q origin dev
-            if [[ "$(git rev-parse origin/dev)" != "$(git rev-parse "${COMMIT}^")" ]]; then
-              echo "::notice::dev moved on while this run cut v${VERSION}; the run for the newer push releases these changes too"
-              exit 0
+          stop() { echo "::error::$*"; exit 1; }
+          base=$(git rev-parse "${COMMIT}^")
+          git fetch -q origin dev
+          dev=$(git rev-parse origin/dev)
+          while true; do
+            git merge-base --is-ancestor "${base}" "${dev}" || stop "the release commit's parent is no longer on dev"
+            tip="${COMMIT}"
+            if [[ "${dev}" != "${base}" ]]; then
+              # Merge the trees without checking out files or running hooks. Keep version files at their known paths.
+              status=0
+              tree=$(git -c merge.renames=false merge-tree --write-tree "${dev}" "${COMMIT}") || status=$?
+              if [[ "${status}" == 1 ]]; then
+                printf '%s\n' "${tree}"
+                echo "::notice::dev moved on while this run cut v${VERSION}; merging the release commit conflicts, so this run publishes nothing. The run for the newer push releases these changes too."
+                exit 0
+              fi
+              [[ "${status}" == 0 ]] || stop "could not merge the release commit into dev"
+              tip=$(git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit-tree "${tree}" -p "${dev}" -p "${COMMIT}" -m "chore(release): merge v${VERSION} into dev")
             fi
-            exit 1
-          fi
-          echo "pushed=true" >> "$GITHUB_OUTPUT"
+            # If a push advances dev again, neither ref lands. Retry from the new tip.
+            if git push -q --atomic origin "${tip}:refs/heads/dev" "refs/tags/v${VERSION}"; then
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
+              break
+            fi
+            git fetch -q origin dev
+            latest=$(git rev-parse origin/dev)
+            [[ "${latest}" != "${dev}" ]] || exit 1
+            git merge-base --is-ancestor "${dev}" "${latest}" || stop "dev was rewritten during the release push"
+            dev="${latest}"
+          done
 
       - name: Publish the release
         id: publish

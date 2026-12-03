@@ -1273,6 +1273,10 @@ fn the_release_workflow_runs_on_dev_and_by_hand_only_one_run_at_a_time() {
     );
     assert!(top.contains("\nconcurrency:\n  group: release\n  cancel-in-progress: false\n"));
     assert!(!rules.contains("cancel-in-progress: true"));
+    assert!(
+        job(&rules, "cut")
+            .contains("          ref: dev\n          fetch-depth: 0\n          fetch-tags: true\n")
+    );
     // GitHub's hosted runner, always: a self-hosted one keeps its cache beside this workflow's write token.
     // Three jobs on the x86_64 image, and the one that builds the aarch64 binary on GitHub's own arm64 image.
     assert_eq!(rules.matches("runs-on: ubuntu-24.04\n").count(), 3);
@@ -1462,12 +1466,17 @@ fn the_jobs_that_can_write_run_nothing_of_the_repository() {
             "actions/download-artifact"
         ]
     );
-    // One atomic push carries the commit and the tag, and it is the only push of dev in the workflow.
+    // One atomic push carries dev and the tag, and it is the only push of dev in the workflow.
     assert!(publish.contains(
-        "git push -q --atomic origin \"${COMMIT}:refs/heads/dev\" \"refs/tags/v${VERSION}\""
+        "git push -q --atomic origin \"${tip}:refs/heads/dev\" \"refs/tags/v${VERSION}\""
     ));
     assert_eq!(rules.matches("refs/heads/dev").count(), 1);
     assert_eq!(rules.matches("gh release create").count(), 1);
+    assert!(publish.contains(concat!(
+        "- name: Publish the release\n        id: publish\n",
+        "        if: steps.check.outputs.commit != '' && ",
+        "(needs.cut.outputs.mode == 'finish' || steps.push.outputs.pushed == 'true')",
+    )));
     // The checksums are this job's own reading of the two files, and SHA256SUMS is compared with them byte for byte:
     // no checker's own way of reading a line decides what is published.
     assert!(
@@ -2500,7 +2509,6 @@ fn the_publishing_job_checks_what_it_was_handed_pushes_both_at_once_and_publishe
     let (publish, check) = lab.check("cut", "0.8.0");
     assert_eq!(check.code, Some(0), "{}", check.said);
     let commit = check.outputs.get("commit").expect("the commit").clone();
-    assert!(!check.outputs.contains_key("moved"));
     assert_eq!(
         lab.remote(&["rev-parse", "dev"]),
         before,
@@ -2637,67 +2645,153 @@ fn the_publishing_job_checks_what_it_was_handed_pushes_both_at_once_and_publishe
 }
 
 #[test]
-fn when_dev_moved_before_the_check_nothing_is_pushed_and_the_run_ends_cleanly() {
+fn when_dev_moved_the_release_is_published_and_the_queued_run_cuts_the_next_version() {
     let lab = Lab::new("moved");
+    lab.someone_pushes("crates/a/src/a.rs", "feat(a): the first push");
+    let first = lab.remote(&["rev-parse", "dev"]);
     lab.hand_over("0.8.0", "");
-    lab.someone_pushes("crates/a/src/b.rs", "feat(a): a newer push");
+    lab.someone_pushes("crates/a/src/b.rs", "feat(a): the second push");
     let newer = lab.remote(&["rev-parse", "dev"]);
 
-    let (_, check) = lab.check("cut", "0.8.0");
+    let (publish, check) = lab.check("cut", "0.8.0");
     assert_eq!(check.code, Some(0), "{}", check.said);
-    assert_eq!(check.outputs.get("moved").map(String::as_str), Some("true"));
-    assert!(
-        !check.outputs.contains_key("commit"),
-        "no commit, so the push and the publishing are skipped"
+    let commit = check
+        .outputs
+        .get("commit")
+        .unwrap_or_else(|| panic!("a clean handover must still be accepted: {}", check.said));
+    assert_eq!(
+        git_at(&publish, &["rev-parse", &format!("{commit}^")]),
+        first
     );
-    assert!(
-        check
-            .said
-            .contains("::notice::dev moved on while this run cut v0.8.0")
+    let env = [
+        ("VERSION", "0.8.0"),
+        ("COMMIT", commit.as_str()),
+        ("PRERELEASE", "false"),
+    ];
+    let push = lab.step("Push dev and the tag", &publish, &env);
+    assert_eq!(push.code, Some(0), "{}", push.said);
+    assert_eq!(push.outputs.get("pushed").map(String::as_str), Some("true"));
+    let merged = lab.remote(&["rev-parse", "dev"]);
+    assert_eq!(
+        lab.remote(&["rev-list", "--parents", "-n", "1", "dev"]),
+        format!("{merged} {newer} {commit}")
     );
-    assert_eq!(lab.remote(&["rev-parse", "dev"]), newer);
-    assert!(!lab.remote_has_tag("v0.8.0"));
-    assert_eq!(lab.created(), "");
+    assert_eq!(lab.remote(&["rev-parse", "v0.8.0^{commit}"]), *commit);
+    assert_eq!(
+        lab.remote(&["show", "dev:crates/a/src/b.rs"]),
+        "feat(a): the second push"
+    );
+    let done = lab.step("Publish the release", &publish, &env);
+    assert_eq!(done.code, Some(0), "{}", done.said);
+    assert_eq!(done.outputs.get("sha"), Some(commit));
+    assert!(lab.created().starts_with("release create v0.8.0 "));
+    assert!(lab.created().contains("arca-0.8.0-linux-aarch64"));
+
+    lab.releases("v0.8.0 published\nv0.1.0-alpha.7 published\n");
+    let queued = lab.clone_as("queued");
+    assert_eq!(git_at(&queued, &["rev-parse", "HEAD"]), merged);
+    lab.version_sh(&queued, &["check"]);
+    assert!(
+        lab.remote(&["show", "dev:Cargo.toml"])
+            .contains("version = \"0.8.0\"")
+    );
+    let plan = lab.step("What this run does", &queued, &[]);
+    assert_eq!(plan.code, Some(0), "{}", plan.said);
+    let kind = plan.outputs.get("kind").expect("the release kind");
+    let last = plan.outputs.get("last").expect("the last release");
+    assert_eq!(plan.outputs.get("mode").map(String::as_str), Some("cut"));
+    assert_eq!(kind, "full");
+    assert_eq!(last, "v0.8.0");
+    // The fixture manifests are only version fields. Run the cut step with its Cargo check stubbed.
+    let cargo = lab.dir().join("bin/cargo");
+    fs::write(
+        &cargo,
+        "#!/bin/sh\n[ \"$*\" = 'metadata --locked --format-version 1' ]\n",
+    )
+    .expect("write the Cargo stub");
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).expect("mode");
+    let cut = lab.step(
+        "Version, commit and tag",
+        &queued,
+        &[("KIND", kind), ("LAST", last)],
+    );
+    assert_eq!(cut.code, Some(0), "{}", cut.said);
+    assert_eq!(
+        cut.outputs.get("version").map(String::as_str),
+        Some("0.9.0")
+    );
+    assert_eq!(git_at(&queued, &["rev-parse", "v0.9.0^{}^"]), merged);
+    let changelog = git_at(&queued, &["show", "v0.9.0:CHANGELOG.md"]);
+    assert!(changelog.contains("- feat(a): the second push"));
+    assert!(!changelog.contains("- chore(release):"));
 }
 
 #[test]
-fn when_dev_moves_between_the_check_and_the_push_neither_the_commit_nor_the_tag_lands() {
+fn when_dev_moves_during_the_atomic_push_the_release_is_merged_on_the_new_tip() {
     let lab = Lab::new("refused");
     lab.hand_over("0.8.0", "");
     let (publish, check) = lab.check("cut", "0.8.0");
     assert_eq!(check.code, Some(0), "{}", check.said);
     let commit = check.outputs.get("commit").expect("the commit").clone();
 
-    lab.someone_pushes("crates/a/src/b.rs", "feat(a): a newer push");
-    let newer = lab.remote(&["rev-parse", "dev"]);
+    let before = lab.remote(&["rev-parse", "dev"]);
+    let other = lab.clone_as("other");
+    put(&other, "crates/a/src/b.rs", "// a newer push\n");
+    git_at(&other, &["add", "-A"]);
+    git_at(&other, &["commit", "-qm", "feat(a): a newer push"]);
+    let newer = git_at(&other, &["rev-parse", "HEAD"]);
+    lab.remote(&["fetch", "-q", other.to_str().expect("fixture path"), "HEAD"]);
+    // Advance the bare fixture's dev after Git reads the remote refs for the first push.
+    let hook = publish.join(".git/hooks/pre-push");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nset -eu\ngit --git-dir=\"$2\" update-ref refs/heads/dev {newer} {before}\nrm -- \"$0\"\n"
+        ),
+    )
+    .expect("write the hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("mode");
     let push = lab.step(
         "Push dev and the tag",
         &publish,
         &[("VERSION", "0.8.0"), ("COMMIT", commit.as_str())],
     );
+    assert_eq!(push.code, Some(0), "{}", push.said);
+    assert_eq!(push.outputs.get("pushed").map(String::as_str), Some("true"));
+    assert!(push.said.contains("failed to push"), "{}", push.said);
+    let merged = lab.remote(&["rev-parse", "dev"]);
     assert_eq!(
-        push.code,
-        Some(0),
-        "a refused push is a clean end: {}",
-        push.said
+        lab.remote(&["rev-list", "--parents", "-n", "1", "dev"]),
+        format!("{merged} {newer} {commit}")
     );
-    assert!(
-        !push.outputs.contains_key("pushed"),
-        "so the publishing is skipped"
+    assert_eq!(lab.remote(&["rev-parse", "v0.8.0^{commit}"]), commit);
+}
+
+#[test]
+fn when_the_release_merge_conflicts_the_tag_and_release_are_skipped() {
+    let lab = Lab::new("conflict");
+    lab.hand_over("0.8.0", "");
+    lab.dev_changes("fix(a): change the workspace version", |other| {
+        lab.version_sh(other, &["set", "0.7.0"]);
+    });
+    let newer = lab.remote(&["rev-parse", "dev"]);
+    let (publish, check) = lab.check("cut", "0.8.0");
+    assert_eq!(check.code, Some(0), "{}", check.said);
+    let commit = check.outputs.get("commit").expect("the verified commit");
+    let push = lab.step(
+        "Push dev and the tag",
+        &publish,
+        &[("VERSION", "0.8.0"), ("COMMIT", commit.as_str())],
     );
-    assert!(
-        push.said
-            .contains("::notice::dev moved on while this run cut v0.8.0")
-    );
-    assert_eq!(
-        lab.remote(&["rev-parse", "dev"]),
-        newer,
-        "dev is the newer push's"
-    );
-    assert!(
-        !lab.remote_has_tag("v0.8.0"),
-        "atomic: the tag did not land either"
-    );
+    assert_eq!(push.code, Some(0), "{}", push.said);
+    assert!(!push.outputs.contains_key("pushed"));
+    assert!(push.said.contains(
+        "::notice::dev moved on while this run cut v0.8.0; merging the release commit conflicts"
+    ));
+    assert!(push.said.contains("Cargo.toml"));
+    assert_eq!(lab.remote(&["rev-parse", "dev"]), newer);
+    assert!(!lab.remote_has_tag("v0.8.0"));
+    assert!(lab.created().is_empty());
 }
 
 /// Each way a handover is not exactly a release, with the words of the one check that must catch it. Every other part
@@ -2795,7 +2889,7 @@ const REFUSED: [(&str, &str); 64] = [
     ),
     (
         "an extra commit",
-        "the release commit is not exactly one commit on top of dev",
+        "the release commit is not exactly one commit on top of the cut base",
     ),
     (
         "another subject",
