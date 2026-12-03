@@ -1,12 +1,13 @@
 //! Firecracker's API over its Unix socket, and the guest agent through the vsock socket: plain blocking calls, one
 //! connection each.
 
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use arca_fc_agent::{Request, Response};
+use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use serde_json::Value;
 
 use crate::launcher::LaunchError;
@@ -115,16 +116,61 @@ pub fn agent(
     request: &Request,
     timeout: Duration,
 ) -> Result<(Response, Option<Vec<u8>>), LaunchError> {
-    let failed = |error: std::io::Error| LaunchError(format!("the guest agent: {error}"));
-    let mut stream = connect(vsock, timeout).map_err(failed)?;
+    let stream = connect(vsock, timeout).map_err(agent_io)?;
+    let (answer, body) = agent_exchange(stream, request)?;
+    if answer.ok {
+        Ok((answer, body))
+    } else {
+        Err(LaunchError(format!(
+            "the guest agent refused: {}",
+            answer.error.unwrap_or_default()
+        )))
+    }
+}
+
+/// One agent exchange under a single deadline, including replies that refuse the request.
+pub fn agent_reply(
+    vsock: &Path,
+    request: &Request,
+    timeout: Duration,
+) -> Result<(Response, Option<Vec<u8>>), LaunchError> {
+    let until = Instant::now() + timeout;
+    // A full Unix listen queue must fail immediately instead of blocking in connect.
+    let fd = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .map_err(io::Error::from)
+    .map_err(agent_io)?;
+    let addr = SocketAddrUnix::new(vsock)
+        .map_err(io::Error::from)
+        .map_err(agent_io)?;
+    net::connect(&fd, &addr)
+        .map_err(io::Error::from)
+        .map_err(agent_io)?;
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false).map_err(agent_io)?;
+    agent_exchange(AgentStream { stream, until }, request)
+}
+
+fn agent_io(error: io::Error) -> LaunchError {
+    LaunchError(format!("the guest agent: {error}"))
+}
+
+fn agent_exchange(
+    mut stream: impl Read + Write,
+    request: &Request,
+) -> Result<(Response, Option<Vec<u8>>), LaunchError> {
     stream
         .write_all(format!("CONNECT {}\n", arca_fc_agent::PORT).as_bytes())
-        .map_err(failed)?;
+        .map_err(agent_io)?;
     // Firecracker answers `OK <host port>\n` once the guest accepted, byte by byte so nothing past it is read.
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     while line.len() < 64 {
-        match stream.read(&mut byte).map_err(failed)? {
+        match stream.read(&mut byte).map_err(agent_io)? {
             0 => {
                 return Err(LaunchError(
                     "the guest agent is not listening yet".to_string(),
@@ -140,13 +186,39 @@ pub fn agent(
             String::from_utf8_lossy(&line)
         )));
     }
-    let (answer, body) = arca_fc_agent::call(stream, request).map_err(failed)?;
-    if answer.ok {
-        Ok((answer, body))
-    } else {
-        Err(LaunchError(format!(
-            "the guest agent refused: {}",
-            answer.error.unwrap_or_default()
-        )))
+    arca_fc_agent::call(stream, request).map_err(agent_io)
+}
+
+struct AgentStream {
+    stream: UnixStream,
+    until: Instant,
+}
+
+impl AgentStream {
+    fn remaining(&self) -> io::Result<Duration> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(left)
+        }
+    }
+}
+
+impl Read for AgentStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for AgentStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
     }
 }

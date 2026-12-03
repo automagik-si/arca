@@ -161,9 +161,24 @@ pub(crate) fn readiness(
 }
 
 pub(crate) fn live(node: &NodeConfig, config: &ServiceConfig) -> Result<Value, CallError> {
-    let running = running(node, config)?;
+    Ok(live_row(node, config, running(node, config)?))
+}
+
+pub(crate) fn status(node: &NodeConfig, config: &ServiceConfig) -> Result<Value, CallError> {
+    let inspection = with(node, config, |workspace| workspace.inspect())?;
+    let mut live = live_row(node, config, inspection.running);
+    if let Some(release) = inspection.running_release() {
+        live["runningRelease"] = match release {
+            Ok(record) => json!(record),
+            Err(problem) => json!({ "problem": problem }),
+        };
+    }
+    Ok(live)
+}
+
+fn live_row(node: &NodeConfig, config: &ServiceConfig, running: bool) -> Value {
     let started = fs::read_to_string(state_dir(node, config).join("started")).ok();
-    Ok(json!({
+    json!({
         "name": config.instance,
         "project": config.project,
         "type": crate::service::VM_KIND,
@@ -171,7 +186,7 @@ pub(crate) fn live(node: &NodeConfig, config: &ServiceConfig) -> Result<Value, C
         "last_used_at": started,
         "config": { "limits.cpu": "2", "limits.memory": "4GiB" },
         "devices": { "root": { "type": "disk", "path": "/", "size": "20GiB" } }
-    }))
+    })
 }
 
 fn network(node: &NodeConfig, config: &ServiceConfig) -> Result<WorkspaceNetwork, CallError> {

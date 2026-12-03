@@ -22,7 +22,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::{Guest, Identity, Role, Start, WorkspaceStart, unhex};
+use serde::Deserialize;
+
+use crate::{Guest, Identity, Release, Role, RunningRelease, Start, WorkspaceStart, unhex};
 
 pub const SCRIPT_PATH: &str = "/usr/local/sbin/arca-job";
 pub const JIT_PATH: &str = "/run/arca-job-jit";
@@ -31,6 +33,48 @@ pub const EXIT_PATH: &str = "/var/log/arca-job/exit";
 pub const RUNNER_LOG_PATH: &str = "/var/log/arca-job/runner.log";
 /// Where a workspace's identity files live: its read-only root links `/etc/{hostname,hosts,resolv.conf}` here.
 pub const RUN_ETC: &str = "/run/arca-etc";
+const FOLLOW_RECORD: &str = "/data/arca-automagik/follow.json";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FollowRecord {
+    schema: u64,
+    current: FollowRelease,
+    previous: Option<FollowRelease>,
+    pending: Option<FollowRelease>,
+    refused: Option<String>,
+    retry_after: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct FollowRelease {
+    version: String,
+    #[serde(rename = "ref")]
+    reference: String,
+}
+
+impl FollowRelease {
+    fn into_release(self) -> Result<Release, String> {
+        Ok(Release {
+            version: self.version,
+            digest: release_digest(&self.reference)?,
+        })
+    }
+}
+
+fn release_digest(reference: &str) -> Result<String, String> {
+    reference
+        .split_once('@')
+        .and_then(|(_, digest)| {
+            let hex = digest.strip_prefix("sha256:")?;
+            (hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            .then(|| digest.to_owned())
+        })
+        .ok_or_else(|| "the release record has an invalid image digest".into())
+}
 
 /// The machine the agent runs in.
 pub struct SystemGuest {
@@ -211,6 +255,31 @@ impl Guest for SystemGuest {
         self.machine
             .run("/usr/lib/arca/workspace", &["ready"])
             .is_ok()
+    }
+
+    fn workspace_release(&self) -> Result<RunningRelease, String> {
+        let text = self
+            .machine
+            .read(FOLLOW_RECORD)
+            .ok_or("the release record could not be read")?;
+        let record: FollowRecord =
+            serde_json::from_str(&text).map_err(|_| "the release record is invalid")?;
+        if record.schema != 1 {
+            return Err("the release record has an unsupported schema".into());
+        }
+        Ok(RunningRelease {
+            current: record.current.into_release()?,
+            previous: record
+                .previous
+                .map(FollowRelease::into_release)
+                .transpose()?,
+            pending: record
+                .pending
+                .map(FollowRelease::into_release)
+                .transpose()?,
+            refused: record.refused.as_deref().map(release_digest).transpose()?,
+            retry_after: record.retry_after,
+        })
     }
 
     fn workspace_update_now(&self) -> Result<(), String> {
@@ -451,6 +520,49 @@ mod tests {
             scope.spawn(|| crate::serve(agent, guest).expect("serve"));
             crate::call(host, request).expect("call").0
         })
+    }
+
+    #[test]
+    fn workspace_release_reads_the_follow_record() {
+        use std::io::{BufRead as _, BufReader};
+
+        let image = "example/server";
+        let digest = |digit: &str| format!("sha256:{}", digit.repeat(64));
+        let release = |version, digit| {
+            serde_json::json!({
+                "version": version,
+                "ref": format!("{image}@{}", digest(digit)),
+            })
+        };
+        let record = serde_json::json!({
+            "schema": 1,
+            "current": release("3.2.0", "a"),
+            "previous": release("3.1.0", "b"),
+            "pending": release("3.4.0", "c"),
+            "refused": format!("{image}@{}", digest("d")),
+            "retryAfter": 3600,
+        });
+        let machine = Record::with_file(FOLLOW_RECORD, &record.to_string());
+        let workspace = guest(Role::Workspace, &machine);
+        let (mut host, agent) = UnixStream::pair().expect("pair");
+        host.write_all(b"{\"op\":\"workspaceRelease\"}\n").unwrap();
+        crate::serve(agent, &workspace).unwrap();
+        let mut line = String::new();
+        BufReader::new(host).read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            serde_json::json!({
+                "ok": true,
+                "runningRelease": {
+                    "current": { "version": "3.2.0", "digest": digest("a") },
+                    "previous": { "version": "3.1.0", "digest": digest("b") },
+                    "pending": { "version": "3.4.0", "digest": digest("c") },
+                    "refused": digest("d"),
+                    "retryAfter": 3600,
+                }
+            })
+        );
+        assert!(machine.steps().is_empty());
     }
 
     fn identity(address: &str, gateway: &str) -> Identity {
