@@ -23,10 +23,11 @@
 //! durable refuses the call before any change. The start sent after a failed restart has its own `separate_start` line,
 //! written before it is sent, and the `end` line's outcome is then `started_after_restart`, `running_after_restart` (the
 //! start was not needed in the end) or the restart's failure. A restart still running when Arca stops waiting has a
-//! `restart_unfinished` line.
+//! `restart_unfinished` line. Startup uses the journal to recover Firecracker workspaces.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -52,6 +53,7 @@ pub const INSTANCE_ACTIONS_FILE: &str = "instance-actions.jsonl";
 const RESTART_UNKNOWN: &str = "InstanceRestartUnknown";
 /// A journal past this size is set aside as `<name>.1`, replacing the one set aside before, and a new one is begun.
 const MAX_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
+const RECOVERY_ACTION_PREFIX: &str = "ia-recovery-";
 
 /// The kernel's current retained set, read at each call.
 pub type Retained = Arc<dyn Fn() -> Result<RetainedEntries, String> + Send + Sync>;
@@ -144,6 +146,196 @@ impl InstanceLifecycle {
         self
     }
 
+    /// Check the workspaces once at node startup, off the listener thread.
+    pub(crate) fn recover_workspaces(&self) {
+        let Some((node, kernel)) = &self.workspace else {
+            return;
+        };
+        let (writes, records) = {
+            let kernel = kernel.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                kernel.write_gate(),
+                crate::handlers::service_entries(kernel.entries()),
+            )
+        };
+        for (_, record) in records
+            .into_iter()
+            .filter(|(_, record)| record.backend.is_some())
+        {
+            if let Err(error) = self.recover_workspace(node, kernel, &writes, &record) {
+                eprintln!("arca: workspace {} recovery: {error:?}", record.name);
+            }
+        }
+    }
+
+    fn recover_workspace(
+        &self,
+        node: &crate::config::NodeConfig,
+        kernel: &Mutex<Kernel>,
+        writes: &Mutex<()>,
+        original: &crate::service::ServiceConfig,
+    ) -> Result<(), CallError> {
+        use crate::workspace;
+
+        let take_write = || writes.lock().unwrap_or_else(PoisonError::into_inner);
+        let take_lifecycle = || self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let current_record = || {
+            self.workspace_record(&original.project, &original.instance)
+                .map(|record| {
+                    record.filter(|record| record.backend.is_some() && record.id == original.id)
+                })
+        };
+        let write = take_write();
+        let Some(record) = current_record()? else {
+            return Ok(());
+        };
+        let lifecycle = take_lifecycle();
+        let Some((action, mut pending)) =
+            self.workspace_intent(&record).map_err(workspace::refused)?
+        else {
+            eprintln!("arca: workspace {} has no unfinished action", record.name);
+            return Ok(());
+        };
+        workspace::import::check_lifecycle(node, &record)?;
+        let lock = workspace::start_lock(node, &record)?;
+        drop(lifecycle);
+        drop(write);
+
+        let ready = workspace::readiness(node, &record)?;
+        let mut write = Some(take_write());
+        let mut lifecycle = Some(take_lifecycle());
+        let Some(record) = current_record()? else {
+            return Ok(());
+        };
+        let (outcome, status, error) = match ready {
+            Some(true) => {
+                if action == StateAction::Stop {
+                    eprintln!(
+                        "arca: workspace {} is ready; leaving the interrupted stop unapplied",
+                        record.name
+                    );
+                }
+                ("recovered_running", Some("Running".into()), None)
+            }
+            _ if pending
+                .last()
+                .is_some_and(|id| id.starts_with(RECOVERY_ACTION_PREFIX)) =>
+            {
+                eprintln!(
+                    "arca: workspace {} recovery ended after an interrupted repair",
+                    record.name
+                );
+                ("recovery_aborted", None, None)
+            }
+            _ => {
+                // Keep the original lock through the journal ends, even if the repair fails.
+                let action_lock = lock.try_clone().map_err(workspace::refused)?;
+                let now = crate::handlers::now_ms();
+                let last = lifecycle.as_mut().expect("lifecycle gate");
+                **last += 1;
+                let id = format!("{RECOVERY_ACTION_PREFIX}{now}-{}", **last);
+                self.append(&json!({
+                    "kind": "begin", "id": id, "at_ms": now, "action": action.as_str(),
+                    "project": record.project, "instance": record.instance, "workspace_id": record.id,
+                }))
+                .map_err(workspace::refused)?;
+                pending.push(id);
+                drop(lifecycle.take());
+                drop(write.take());
+                let result =
+                    Self::workspace_action(node, action, &record, action_lock, |starting| {
+                        let ready = starting.wait();
+                        let _write = take_write();
+                        let _lifecycle = take_lifecycle();
+                        starting.finish(kernel, &record, ready)
+                    });
+                write = Some(take_write());
+                lifecycle = Some(take_lifecycle());
+                match result {
+                    Ok(done) => {
+                        if let Some(after_stop) = &self.after_stop {
+                            after_stop(&done.state.name, None);
+                        }
+                        (done.outcome, Some(done.state.status), None)
+                    }
+                    Err(error) => ("recovery_failed", None, Some(error)),
+                }
+            }
+        };
+        for id in pending {
+            self.append(&json!({
+                "kind": "end", "id": id, "outcome": outcome, "status": status,
+                "code": error.as_ref().map(|_| "WorkspaceMicrovm"), "uuid": null,
+            }))
+            .map_err(workspace::refused)?;
+        }
+        drop(lifecycle);
+        drop(write);
+        error.map_or(Ok(()), Err)
+    }
+
+    /// Use the latest unfinished power request after this workspace's last settled action.
+    fn workspace_intent(
+        &self,
+        record: &crate::service::ServiceConfig,
+    ) -> std::io::Result<Option<(StateAction, Vec<String>)>> {
+        let Some(workspace_id) = record.id.as_deref() else {
+            return Ok(None);
+        };
+        let mut begins = Vec::new();
+        let mut ends = HashMap::new();
+        for path in [self.rotated_journal(), self.journal.clone()] {
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for line in BufReader::new(file).lines() {
+                let Ok(row) = serde_json::from_str::<Value>(&line?) else {
+                    continue; // A crash can leave a partial last row.
+                };
+                let Some(id) = row["id"].as_str() else {
+                    continue;
+                };
+                match row["kind"].as_str() {
+                    Some("begin")
+                        if row["project"] == record.project
+                            && row["instance"] == record.instance
+                            && row["at_ms"].as_u64().is_some_and(|at| at >= record.created)
+                            && row["workspace_id"] == workspace_id =>
+                    {
+                        let action = match row["action"].as_str() {
+                            Some("start" | "restart") => StateAction::Restart,
+                            Some("stop") => StateAction::Stop,
+                            _ => continue,
+                        };
+                        begins.push((id.to_owned(), action));
+                    }
+                    Some("end") => {
+                        ends.insert(id.to_owned(), row["outcome"].as_str().map(str::to_owned));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut pending = Vec::new();
+        let mut action = None;
+        for (id, request) in begins {
+            match ends.get(&id).map(|outcome| outcome.as_deref()) {
+                Some(Some("stopped" | "already_stopped" | "started" | "restarted")) => {
+                    pending.clear();
+                    action = None;
+                }
+                Some(_) => {}
+                None => {
+                    pending.push(id);
+                    action = Some(request);
+                }
+            }
+        }
+        Ok(action.map(|action| (action, pending)))
+    }
+
     fn workspace_record(
         &self,
         project: &str,
@@ -195,13 +387,14 @@ impl InstanceLifecycle {
         node: &crate::config::NodeConfig,
         action: StateAction,
         record: &crate::service::ServiceConfig,
+        lock: File,
         finish: impl FnOnce(crate::workspace::Starting) -> Result<(), CallError>,
     ) -> Result<Done, CallError> {
         use arca_microvm::stop::StopOutcome;
 
         let (changed, outcome, shutdown) = match action {
             StateAction::Stop => {
-                let shutdown = crate::workspace::stop(node, record)?;
+                let shutdown = crate::workspace::stop_locked(node, record, &lock)?;
                 let changed = shutdown != StopOutcome::AlreadyStopped;
                 (
                     changed,
@@ -214,7 +407,6 @@ impl InstanceLifecycle {
                 )
             }
             StateAction::Start => {
-                let lock = crate::workspace::start_lock(node, record)?;
                 let state = Self::workspace_state(node, record)?;
                 if state.status == "Running" {
                     return Ok(Done {
@@ -231,8 +423,7 @@ impl InstanceLifecycle {
                 (true, "started", None)
             }
             StateAction::Restart => {
-                let shutdown = crate::workspace::stop(node, record)?;
-                let lock = crate::workspace::start_lock(node, record)?;
+                let shutdown = crate::workspace::stop_locked(node, record, &lock)?;
                 finish(crate::workspace::start(node, record, lock)?)?;
                 (true, "restarted", Some(shutdown))
             }
@@ -413,6 +604,13 @@ impl InstanceLifecycle {
         } else {
             None
         };
+        let workspace_lock = workspace
+            .as_ref()
+            .map(|record| {
+                let (node, _) = self.workspace.as_ref().expect("workspace record");
+                crate::workspace::start_lock(node, record)
+            })
+            .transpose()?;
         let take_lifecycle = || self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let mut last = take_lifecycle();
         *last += 1;
@@ -428,6 +626,7 @@ impl InstanceLifecycle {
             "project": project,
             "tenant": arca_kernel::ownership::tenant_of_project(project),
             "instance": instance,
+            "workspace_id": workspace.as_ref().and_then(|record| record.id.as_deref()),
         }))
         .map_err(|_| {
             refused(
@@ -435,9 +634,9 @@ impl InstanceLifecycle {
                 "the instance action journal could not be written, so nothing was changed",
             )
         })?;
-        let outcome = if let Some(record) = &workspace {
+        let outcome = if let (Some(record), Some(lock)) = (&workspace, workspace_lock) {
             let (node, kernel) = self.workspace.as_ref().expect("workspace record");
-            Self::workspace_action(node, action, record, |starting| {
+            Self::workspace_action(node, action, record, lock, |starting| {
                 // The guest accepted the start. Only this workspace stays locked.
                 drop(lifecycle.take());
                 drop(write.take());
@@ -879,6 +1078,10 @@ impl InstanceLifecycle {
         })
     }
 
+    fn rotated_journal(&self) -> PathBuf {
+        self.journal.with_extension("jsonl.1")
+    }
+
     /// Appends one line and syncs it. A journal that is not a private regular file is refused, never replaced.
     fn append(&self, row: &Value) -> std::io::Result<()> {
         match fs::symlink_metadata(&self.journal) {
@@ -888,9 +1091,7 @@ impl InstanceLifecycle {
                 ));
             }
             Ok(meta) if meta.len() > MAX_JOURNAL_BYTES => {
-                let mut aside = self.journal.clone().into_os_string();
-                aside.push(".1");
-                fs::rename(&self.journal, aside)?;
+                fs::rename(&self.journal, self.rotated_journal())?;
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1172,8 +1373,8 @@ mod tests {
     use arca_providers::incus::{Family, IncusProvider};
     use arca_reconcile::PluginSet;
     use arca_runners::firecracker::helper::{API_SOCKET, VSOCK_SOCKET};
-    use std::io::{BufRead as _, BufReader, Read as _};
-    use std::os::unix::net::UnixListener;
+    use std::io::Read as _;
+    use std::os::unix::net::{UnixListener, UnixStream};
 
     fn workspace_fixture(
         dir: &Path,
@@ -1276,8 +1477,9 @@ mod tests {
         let ready = "arca-automagik-workspace: progress answers done\n";
         fs::write(&progress, ready).unwrap();
 
+        let lock = crate::workspace::start_lock(&node, &record).unwrap();
         let answer =
-            InstanceLifecycle::workspace_action(&node, StateAction::Start, &record, |_| {
+            InstanceLifecycle::workspace_action(&node, StateAction::Start, &record, lock, |_| {
                 panic!("a running workspace needs no start")
             });
         let progress = fs::read_to_string(progress).unwrap();
@@ -1327,22 +1529,7 @@ mod tests {
                 let mut stream = BufReader::new(api.accept().unwrap().0);
                 let mut request = String::new();
                 stream.read_line(&mut request).unwrap();
-                let mut length = 0;
-                loop {
-                    let mut header = String::new();
-                    stream.read_line(&mut header).unwrap();
-                    if let Some(value) = header.strip_prefix("Content-Length:") {
-                        length = value.trim().parse::<usize>().unwrap();
-                    }
-                    if header.trim().is_empty() {
-                        break;
-                    }
-                }
-                stream.read_exact(&mut vec![0; length]).unwrap();
-                stream
-                    .get_mut()
-                    .write_all(b"HTTP/1.1 204 OK\r\n\r\n")
-                    .unwrap();
+                answer_firecracker(&request, stream);
                 if request.starts_with("PUT /actions ") {
                     break;
                 }
@@ -1467,6 +1654,298 @@ mod tests {
     fn starting_a_workspace_without_a_node_image_uses_its_stored_image() {
         assert_workspace_rootfs(None, "workspace.ext4");
         assert_workspace_rootfs(Some("missing.ext4"), "workspace.ext4");
+    }
+
+    #[test]
+    fn startup_recovery_skips_a_ready_guest_without_an_action() {
+        assert_startup_recovery("settled-ready", None, Some(0), "", None);
+    }
+
+    #[test]
+    fn startup_recovery_skips_an_unready_guest_without_an_action() {
+        assert_startup_recovery("settled-unready", None, None, "", None);
+    }
+
+    #[test]
+    fn startup_recovery_preserves_a_guest_that_becomes_ready() {
+        assert_startup_recovery(
+            "transient",
+            Some("stop"),
+            Some(1),
+            "",
+            Some("recovered_running"),
+        );
+    }
+
+    #[test]
+    fn startup_recovery_restarts_an_interrupted_start_after_repeated_misses() {
+        assert_startup_recovery(
+            "start",
+            Some("start"),
+            None,
+            "stop\nclean\nboot\n",
+            Some("restarted"),
+        );
+    }
+
+    #[test]
+    fn startup_recovery_stops_an_interrupted_stop_after_repeated_misses() {
+        assert_startup_recovery("stop", Some("stop"), None, "stop\nclean\n", Some("stopped"));
+    }
+
+    #[test]
+    fn startup_recovery_ignores_a_refused_stop() {
+        assert_startup_recovery("refused", Some("stop"), None, "", Some("refused"));
+    }
+
+    #[test]
+    fn startup_recovery_ignores_an_unclosed_legacy_stop() {
+        assert_startup_recovery("legacy", Some("stop"), None, "", None);
+    }
+
+    #[test]
+    fn startup_recovery_does_not_repeat_an_interrupted_repair() {
+        assert_startup_recovery("repair", Some("start"), None, "", Some("recovery_aborted"));
+    }
+
+    #[test]
+    fn startup_recovery_honors_a_later_completed_stop() {
+        assert_startup_recovery("superseded", Some("start"), None, "", None);
+    }
+
+    #[test]
+    fn startup_recovery_repairs_a_start_after_an_already_running_retry() {
+        assert_startup_recovery(
+            "already-running",
+            Some("start"),
+            None,
+            "stop\nclean\nboot\n",
+            Some("restarted"),
+        );
+    }
+
+    fn assert_startup_recovery(
+        tag: &str,
+        action: Option<&str>,
+        ready_after: Option<usize>,
+        expected: &str,
+        outcome: Option<&str>,
+    ) {
+        let dir = std::env::temp_dir().join(format!("arca-wsr-{}-{tag}", std::process::id()));
+        let helper = r#"
+                dir=$1; shift
+                case "$1 $2" in
+                    'workspace inspect')
+                        running=false
+                        if [ -f "$dir/up" ]; then running=true; fi
+                        printf '{"root":"%s","running":%s}' "$dir" "$running";;
+                    'workspace wait')
+                        test ! -e "$dir/up";;
+                    'workspace clean')
+                        test ! -e "$dir/up" || exit 1
+                        rm -f "$dir/mapped"
+                        printf 'clean\n' >> "$dir/calls";;
+                    'workspace boot')
+                        test ! -e "$dir/up" && test ! -e "$dir/mapped" || exit 1
+                        touch "$dir/up" "$dir/ready" "$dir/mapped"
+                        printf 'boot\n' >> "$dir/calls"
+                        printf '{"root":"%s"}' "$dir";;
+                    *) exit 1;;
+                esac"#;
+        let (incus, node, kernel, record) = workspace_fixture(&dir, helper);
+        if tag != "superseded" {
+            fs::write(dir.join("up"), []).unwrap();
+            fs::write(dir.join("mapped"), []).unwrap();
+        }
+        fs::write(dir.join("calls"), []).unwrap();
+        let kernel = Arc::new(Mutex::new(kernel));
+        let writes = kernel.lock().unwrap().write_gate();
+        let lifecycle = Arc::new(
+            InstanceLifecycle::new(
+                incus.socket().into(),
+                ProjectFamily::new(["arcak-svc"], []).unwrap(),
+                || Ok(Default::default()),
+                &dir,
+            )
+            .with_workspace(Arc::new(node), kernel),
+        );
+        let id = if tag == "repair" {
+            "ia-recovery-test"
+        } else {
+            "interrupted"
+        };
+        let begin = |id, action, workspace_id| {
+            lifecycle
+                .append(&json!({
+                    "kind": "begin", "id": id, "action": action,
+                    "at_ms": now_ms(), "project": record.project, "instance": record.instance,
+                    "workspace_id": workspace_id,
+                }))
+                .unwrap();
+        };
+        if tag == "stop" {
+            begin("older", "start", record.id.as_deref());
+            fs::rename(&lifecycle.journal, lifecycle.rotated_journal()).unwrap();
+        }
+        if let Some(action) = action {
+            begin(id, action, record.id.as_deref().filter(|_| tag != "legacy"));
+        }
+        if tag == "refused" {
+            fs::rename(&lifecycle.journal, lifecycle.rotated_journal()).unwrap();
+            lifecycle
+                .append(&json!({
+                    "kind": "end", "id": id, "outcome": "refused",
+                }))
+                .unwrap();
+        }
+        if let Some((action, outcome)) = match tag {
+            "superseded" => Some(("stop", "stopped")),
+            "already-running" => Some(("start", "already_running")),
+            _ => None,
+        } {
+            begin("later", action, record.id.as_deref());
+            lifecycle
+                .append(&json!({
+                    "kind": "end", "id": "later", "outcome": outcome,
+                }))
+                .unwrap();
+        }
+
+        let vsock = UnixListener::bind(dir.join(VSOCK_SOCKET)).unwrap();
+        let api = UnixListener::bind(dir.join(API_SOCKET)).unwrap();
+        let guest_dir = dir.clone();
+        let guest_lifecycle = Arc::clone(&lifecycle);
+        let guest = std::thread::spawn(move || {
+            let mut probes = 0;
+            let mut probes_before_stop = None;
+            let mut gates_free = true;
+            for conn in vsock.incoming() {
+                let mut stream = BufReader::new(conn.unwrap());
+                let mut line = String::new();
+                if stream.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                assert!(line.starts_with("CONNECT "));
+                stream.get_mut().write_all(b"OK 1\n").unwrap();
+                line.clear();
+                stream.read_line(&mut line).unwrap();
+                let mut ready = guest_dir.join("ready").exists();
+                match serde_json::from_str::<arca_fc_agent::Request>(&line).unwrap() {
+                    arca_fc_agent::Request::WorkspaceStop => {
+                        probes_before_stop = Some(probes);
+                        fs::remove_file(guest_dir.join("up")).unwrap();
+                        OpenOptions::new()
+                            .append(true)
+                            .open(guest_dir.join("calls"))
+                            .unwrap()
+                            .write_all(b"stop\n")
+                            .unwrap();
+                    }
+                    arca_fc_agent::Request::WorkspaceReady => {
+                        if !ready {
+                            gates_free &= writes.try_lock().is_ok()
+                                && guest_lifecycle.gate.try_lock().is_ok();
+                        }
+                        ready |= ready_after.is_some_and(|misses| probes >= misses);
+                        probes += 1;
+                    }
+                    arca_fc_agent::Request::Hello
+                    | arca_fc_agent::Request::Identity(_)
+                    | arca_fc_agent::Request::WorkspaceStart(_) => {}
+                    request => panic!("unexpected request: {request:?}"),
+                }
+                writeln!(stream.get_mut(), "{}", json!({"ok": true, "ready": ready})).unwrap();
+            }
+            (probes, probes_before_stop, gates_free)
+        });
+        let firecracker = std::thread::spawn(move || {
+            let mut empty_connections = 0;
+            for conn in api.incoming() {
+                let mut stream = BufReader::new(conn.unwrap());
+                let mut line = String::new();
+                if stream.read_line(&mut line).unwrap() == 0 {
+                    // Allow a boot socket probe or the two connections that end the test.
+                    empty_connections += 1;
+                    if empty_connections == 2 {
+                        break;
+                    }
+                    continue;
+                }
+                let started = line.starts_with("PUT /actions ");
+                answer_firecracker(&line, stream);
+                if started {
+                    break;
+                }
+            }
+        });
+
+        lifecycle.recover_workspaces();
+
+        drop(UnixStream::connect(dir.join(VSOCK_SOCKET)));
+        drop(UnixStream::connect(dir.join(API_SOCKET)));
+        drop(UnixStream::connect(dir.join(API_SOCKET)));
+        let (probes, probes_before_stop, gates_free) = guest.join().unwrap();
+        firecracker.join().unwrap();
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        let running = dir.join("up").exists();
+        let mapped = dir.join("mapped").exists();
+        let journal = fs::read_to_string(lifecycle.rotated_journal()).unwrap_or_default()
+            + &fs::read_to_string(&lifecycle.journal).unwrap_or_default();
+        drop(incus);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(calls, expected, "{tag}");
+        assert_eq!(
+            running,
+            tag != "superseded" && expected != "stop\nclean\n",
+            "{tag}"
+        );
+        assert_eq!(mapped, running, "{tag}");
+        match tag {
+            "start" | "stop" | "already-running" => {
+                assert!(probes_before_stop.unwrap() >= 2, "{tag}");
+            }
+            "transient" => assert_eq!(probes, 2, "{tag}"),
+            "repair" => assert!(probes >= 2, "{tag}"),
+            _ => assert_eq!(probes, 0, "{tag}"),
+        }
+        assert!(
+            gates_free,
+            "readiness probes must release both gates: {tag}"
+        );
+        let rows: Vec<Value> = journal
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let end = |id: &str| {
+            rows.iter()
+                .find(|row| row["kind"] == "end" && row["id"] == id)
+                .and_then(|row| row["outcome"].as_str())
+        };
+        assert_eq!(end(id), outcome, "{tag}");
+        if tag == "stop" {
+            assert_eq!(end("older"), outcome, "{tag}");
+        }
+    }
+
+    fn answer_firecracker(request: &str, mut stream: BufReader<UnixStream>) {
+        assert!(request.starts_with("PUT "));
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            stream.read_line(&mut header).unwrap();
+            if let Some(value) = header.strip_prefix("Content-Length:") {
+                length = value.trim().parse::<usize>().unwrap();
+            }
+            if header.trim().is_empty() {
+                break;
+            }
+        }
+        stream.read_exact(&mut vec![0; length]).unwrap();
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 204 OK\r\n\r\n")
+            .unwrap();
     }
 
     #[test]

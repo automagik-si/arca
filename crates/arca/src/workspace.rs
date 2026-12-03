@@ -3,6 +3,7 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use arca_fc_agent::{Identity, WorkspaceStart};
 use arca_incus::UnixIncus;
@@ -146,6 +147,16 @@ pub(crate) fn create(node: &NodeConfig, config: &ServiceConfig) -> Result<(), Ca
 pub(crate) fn running(node: &NodeConfig, config: &ServiceConfig) -> Result<bool, CallError> {
     with(node, config, |workspace| {
         workspace.inspect().map(|state| state.running)
+    })
+}
+
+/// Wait briefly for a surviving VM. A stopped VM has no guest to ask.
+pub(crate) fn readiness(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+) -> Result<Option<bool>, CallError> {
+    with(node, config, |workspace| {
+        workspace.readiness(Duration::from_secs(30))
     })
 }
 
@@ -338,7 +349,15 @@ pub(crate) fn stop(
     node: &NodeConfig,
     config: &ServiceConfig,
 ) -> Result<arca_microvm::stop::StopOutcome, CallError> {
-    let _lock = start_lock(node, config)?;
+    let lock = start_lock(node, config)?;
+    stop_locked(node, config, &lock)
+}
+
+pub(crate) fn stop_locked(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+    _lock: &File,
+) -> Result<arca_microvm::stop::StopOutcome, CallError> {
     with(node, config, |workspace| workspace.stop())
 }
 

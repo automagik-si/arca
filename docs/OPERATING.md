@@ -6917,6 +6917,21 @@ exit. If the VM remains, Arca sends SIGKILL to the verified Firecracker process 
 response identifies the fallback and says when SIGKILL was used. Stop succeeds after the VM has exited, the jail
 is removed and the data disk is unmapped. Restart uses the same shutdown before starting the workspace again.
 
+### Recovering a Firecracker workspace when Arca starts
+
+Arca considers a workspace for recovery only if `instance-actions.jsonl` contains an action that begins with
+that workspace's service ID and has no matching end. A workspace without such an action is logged and left
+alone. The latest unfinished Start or Restart requests a running workspace. An unfinished Stop requests a
+stopped workspace.
+
+With the workspace's Start lock held, Arca gives a running VM about 30 seconds to report guest readiness.
+As soon as the guest reports ready, Arca leaves it serving and records `recovered_running`, even if the
+interrupted action was a Stop. If the VM is down or the window expires, Arca uses the regular Stop or Restart
+path to complete the interrupted action.
+
+Arca records the outcome in the instance action journal. A failed repair is logged. If Arca was interrupted
+during the repair itself and the guest still cannot report ready, the next pass records `recovery_aborted`.
+
 ### On a tailnet instead
 
 With `settings.reach` set to `tailnet` the workspace is reachable from your own tailnet and from nowhere else: no
