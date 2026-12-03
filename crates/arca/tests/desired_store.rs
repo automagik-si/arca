@@ -252,8 +252,7 @@ fn reopening_drops_orphaned_convergence_and_preserves_current_and_retained_entri
 
     // Simulate an older writer leaving an orphan in the unsigned convergence cache.
     let path = scratch.path("desired.json");
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     state["converged"].as_array_mut().unwrap().push(json!(entry(
         "removed-record",
         "toy.scratch",
@@ -301,7 +300,9 @@ fn recreating_an_identical_workspace_service_record_applies_it_again() {
     }];
     let mut kernel = open();
     assert_eq!(
-        kernel.propose(vec![EntryChange::Put(service)], NOW).unwrap(),
+        kernel
+            .propose(vec![EntryChange::Put(service)], NOW)
+            .unwrap(),
         applied
     );
     let original = kernel.entries()[0].clone();
@@ -313,7 +314,9 @@ fn recreating_an_identical_workspace_service_record_applies_it_again() {
     kernel.remove_service_spent(spent, NOW).unwrap();
     assert!(kernel.entries().is_empty());
     assert_eq!(
-        kernel.propose(vec![EntryChange::Put(original)], NOW).unwrap(),
+        kernel
+            .propose(vec![EntryChange::Put(original)], NOW)
+            .unwrap(),
         applied
     );
 }

@@ -58,6 +58,18 @@ struct StateFile {
     retained: Vec<RetainedRecord>,
 }
 
+impl StateFile {
+    fn prune_converged(&mut self) {
+        let held: BTreeSet<&EntryId> = self
+            .current
+            .iter()
+            .flat_map(|signed| signed.document.entries.iter().map(|entry| &entry.id))
+            .chain(self.retained.iter().map(|record| &record.entry))
+            .collect();
+        self.converged.retain(|entry| held.contains(&entry.id));
+    }
+}
+
 /// One retained entry: the plugin that owned it and the digest of the declined plan.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,7 +101,7 @@ impl DesiredStore {
     /// refused and nothing is changed.
     pub fn open(dir: &Path, key: NodeKey) -> Result<Self, KernelError> {
         let lock = lock_state_dir(dir)?;
-        let state = read_state(&dir.join(STATE_FILE))?;
+        let mut state = read_state(&dir.join(STATE_FILE))?;
         let signer = key.public();
         let applied = match &state.current {
             None => None,
@@ -108,6 +120,7 @@ impl DesiredStore {
                 }
             }
         };
+        state.prune_converged();
         let retained = state
             .retained
             .into_iter()
@@ -240,11 +253,12 @@ impl DesiredStore {
             }
             Err(refusal) => return Err(KernelError::Refused(refusal)),
         };
-        let next = StateFile {
+        let mut next = StateFile {
             current: Some(signed.clone()),
             converged,
             retained: records(&self.retained),
         };
+        next.prune_converged();
         self.persist(&next)?;
         self.converged = next.converged;
         self.current = Some(signed.clone());
@@ -320,11 +334,12 @@ impl DesiredStore {
         converged: Vec<Entry>,
         retained: Retained,
     ) -> Result<(), KernelError> {
-        let next = StateFile {
+        let mut next = StateFile {
             current: self.current.clone(),
             converged,
             retained: records(&retained),
         };
+        next.prune_converged();
         self.persist(&next)?;
         self.converged = next.converged;
         self.retained = retained;

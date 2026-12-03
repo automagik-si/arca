@@ -401,6 +401,8 @@ impl<S: JournalStore> Reconciler<S> {
         }
         let mut gone: BTreeSet<EntryId> = self.journal.live_entries().into_iter().collect();
         gone.extend(self.applied_by.keys().cloned());
+        // After a restart, an entry with no journaled effects is known only through convergence.
+        gone.extend(self.converged.keys().cloned());
         for id in gone {
             if carried.contains(&id) {
                 continue;

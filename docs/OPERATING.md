@@ -4041,6 +4041,10 @@ A call sends `initialize` and then `tools/call`, each on its own connection. Its
 It refuses a state file that is a link, is not mode 0600, does not parse, or is not signed by this node's key. It refuses a lock
 file that is a link or is not owned by that user. Each refusal is a config or runtime failure, and nothing is served.
 
+Convergence records are kept only while the entry is in the current document or in the retained set. A removed service
+can apply again when recreated with the same configuration. On startup, Arca drops older convergence records whose
+entries are absent from both sets and saves the cleaned state.
+
 A removal of a desired entry whose objects are class B (deleted by an Incus delete) does not delete them. It waits as a delete
 plan until an owner approves it. A plan lapses fifteen minutes after it was made. `plan_list` leaves a lapsed plan out, and an
 approval for it is refused as `Expired`. Nothing is deleted and nothing is reverted when a plan lapses: the objects stay where
