@@ -651,13 +651,19 @@ bootstrap_incus() {
     say "Setting up Incus with apt and the incus-admin group."
     if ! have incus || ! systemctl cat incus.service </dev/null >/dev/null 2>&1; then
         privileged apt-get update || fail "apt-get update failed. Check the apt output and retry."
+        set --
         if ! apt-cache show incus </dev/null >/dev/null 2>&1; then
             add_zabbly_repository
+        elif [ "$os_id" = debian ] &&
+            ! apt-get -s install incus </dev/null >/dev/null 2>&1 &&
+            apt-get -s -t "${os_suite}-backports" install incus </dev/null >/dev/null 2>&1
+        then
+            set -- -t "${os_suite}-backports"
         fi
-        privileged apt-get install -y incus ||
+        privileged apt-get install -y "$@" incus ||
             fail "The Incus apt package could not be installed. Check the apt output and retry."
         if ! have incus; then
-            privileged apt-get install -y incus-client ||
+            privileged apt-get install -y "$@" incus-client ||
                 fail "The Incus client could not be installed. Check the apt output and retry."
         fi
     fi
@@ -667,7 +673,7 @@ bootstrap_incus() {
         fail "Incus did not become ready. Check journalctl -u incus.service, then retry."
     # Incus 6.0.0 has no --columns here. The C locale keeps MANAGED values stable.
     if ! pools=$(privileged incus --force-local storage list --format csv) ||
-        ! networks=$(LC_ALL=C privileged incus --force-local network list --format csv)
+        ! networks=$(privileged env LC_ALL=C incus --force-local network list --format csv)
     then
         fail "Could not inspect Incus storage and networks. Check the daemon and retry."
     fi
@@ -688,12 +694,16 @@ bootstrap_incus() {
         done
         [ -z "$continuation" ] || continue
         [ -n "$csv_quoted" ] || network_fields=$network_fields$network_row
-        network_fields=${network_fields#*,}
-        network_fields=${network_fields#*,}
-        if [ "${network_fields%%,*}" = YES ]; then
-            managed_network=yes
-            break
-        fi
+        case $network_fields in
+            *,*,*)
+                network_fields=${network_fields#*,}
+                network_fields=${network_fields#*,}
+                if [ "${network_fields%%,*}" = YES ]; then
+                    managed_network=yes
+                    break
+                fi
+                ;;
+        esac
     done <<EOF_NETWORKS
 $networks
 EOF_NETWORKS

@@ -42,8 +42,9 @@ impl Machine {
             path,
             _socket: socket,
         };
-        for program in "uname id getconf sha256sum mktemp mkdir chmod mv rm cat ls find sleep expr"
-            .split_whitespace()
+        for program in
+            "env uname id getconf sha256sum mktemp mkdir chmod mv rm cat ls find sleep expr"
+                .split_whitespace()
         {
             let found = Command::new("sh")
                 .args(["-c", "command -v \"$1\"", "sh", program])
@@ -91,6 +92,7 @@ exit 1
             "sudo",
             r#"#!/bin/sh
 printf '%s\n' "$*" >>"$FAKE_DIR/sudo.log"
+unset LC_ALL LANGUAGE
 exec "$@"
 "#,
         );
@@ -281,7 +283,7 @@ fn installs_and_initializes_incus_then_reexecs_the_piped_install_once() {
         "systemctl enable --now incus.socket incus.service",
         "incus admin waitready --timeout=30",
         "incus --force-local storage list --format csv",
-        "incus --force-local network list --format csv",
+        "env LC_ALL=C incus --force-local network list --format csv",
         "incus admin init --minimal",
     ] {
         assert!(elevate.lines().any(|command| command == line), "{elevate}");
@@ -314,40 +316,100 @@ fn installs_and_initializes_incus_then_reexecs_the_piped_install_once() {
 }
 
 #[test]
+fn installs_incus_and_its_client_from_debian_backports_when_needed() {
+    let machine = Machine::new();
+    machine.take_away_socket_access();
+    fs::write(
+        machine.path.join("os-release"),
+        "ID=debian\nVERSION_CODENAME=bookworm\n",
+    )
+    .unwrap();
+    fs::rename(
+        machine.path.join("bin/incus"),
+        machine.path.join("fake/incus"),
+    )
+    .unwrap();
+    machine.tool(
+        "apt-get",
+        r#"#!/bin/sh
+printf '%s\n' "$*" >>"$FAKE_DIR/apt-get.log"
+case "$*" in
+    update | "-s -t bookworm-backports install incus" | "install -y -t bookworm-backports incus") ;;
+    "install -y -t bookworm-backports incus-client") mv "$FAKE_DIR/incus" "$TOOLS/incus" ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    assert_success(machine.run(&["--install-incus"], false));
+    assert_eq!(
+        machine.log("apt-get").lines().collect::<Vec<_>>(),
+        [
+            "update",
+            "-s install incus",
+            "-s -t bookworm-backports install incus",
+            "install -y -t bookworm-backports incus",
+            "install -y -t bookworm-backports incus-client",
+        ]
+    );
+    let elevate = machine.log("sudo");
+    assert_eq!(
+        elevate
+            .lines()
+            .filter(|line| line.starts_with("apt-get install "))
+            .collect::<Vec<_>>(),
+        [
+            "apt-get install -y -t bookworm-backports incus",
+            "apt-get install -y -t bookworm-backports incus-client",
+        ]
+    );
+    assert!(!elevate.contains("zabbly"), "{elevate}");
+}
+
+#[test]
 fn only_a_managed_network_or_existing_pool_skips_initialization() {
-    for (unmanaged, managed, pool) in [
+    let unmanaged = "lo,loopback,NO,\"fixture,YES\",0,\n";
+    let multiline = "lo,loopback,NO,,,\"fixture,YES\nlo,loopback,YES\",0,\n";
+    for (pools, networks, should_initialize) in [
+        ("", "YES\n", true),
+        ("", "foo,YES\n", true),
+        ("", "incusbr0,bridge,YES,,1,CREATED\n", false),
+        ("", unmanaged, true),
+        ("", multiline, true),
+        ("", "lo,loopback,NO,\"fixture,\"\"YES\"\"\",0,\n", true),
         (
-            "lo,loopback,NO,\"fixture,YES\",0,\n",
-            "incusbr0,bridge,YES,,1,CREATED\n",
-            "default,dir,fixture-source,,1,CREATED\n",
+            "",
+            concat!(
+                "lo,loopback,NO,\"fixture,\"\"YES\"\"\",0,\n",
+                "incusbr0,bridge,YES,,1,CREATED\n",
+            ),
+            false,
         ),
         (
-            "lo,loopback,NO,,,\"fixture,YES\nlo,loopback,YES\",0,\n",
-            "incusbr0,bridge,YES,,,,1,CREATED\n",
-            "default,dir,,,,,1,CREATED\n",
+            "",
+            concat!(
+                "lo,loopback,NO,,,\"fixture,YES\nlo,loopback,YES\",0,\n",
+                "incusbr0,bridge,YES,,,,1,CREATED\n",
+            ),
+            false,
         ),
+        ("default,dir,fixture-source,,1,CREATED\n", unmanaged, false),
+        ("default,dir,,,,,1,CREATED\n", multiline, false),
+        ("default,dir,,1,CREATED\n", unmanaged, false),
     ] {
-        for (pools, networks, should_initialize) in [
-            ("", unmanaged.to_owned(), true),
-            ("", format!("{unmanaged}{managed}"), false),
-            (pool, unmanaged.to_owned(), false),
-            ("default,dir,,1,CREATED\n", unmanaged.to_owned(), false),
-        ] {
-            let machine = Machine::new();
-            machine.take_away_socket_access();
-            fs::write(machine.path.join("fake/pools.csv"), pools).unwrap();
-            fs::write(machine.path.join("fake/networks.csv"), &networks).unwrap();
-            assert_success(machine.run(&["--install-incus"], false));
-            let elevate = machine.log("sudo");
-            assert_eq!(
-                elevate
-                    .lines()
-                    .filter(|line| *line == "incus admin init --minimal")
-                    .count(),
-                usize::from(should_initialize),
-                "pools: {pools:?}, networks: {networks:?}\n{elevate}"
-            );
-        }
+        let machine = Machine::new();
+        machine.take_away_socket_access();
+        fs::write(machine.path.join("fake/pools.csv"), pools).unwrap();
+        fs::write(machine.path.join("fake/networks.csv"), networks).unwrap();
+        assert_success(machine.run(&["--install-incus"], false));
+        let elevate = machine.log("sudo");
+        assert_eq!(
+            elevate
+                .lines()
+                .filter(|line| *line == "incus admin init --minimal")
+                .count(),
+            usize::from(should_initialize),
+            "pools: {pools:?}, networks: {networks:?}\n{elevate}"
+        );
     }
 }
 
@@ -365,9 +427,14 @@ fn a_group_handoff_that_cannot_reach_incus_stops_without_trying_again() {
 }
 
 #[test]
-fn rejects_a_zabbly_key_that_does_not_match_the_pinned_fingerprint() {
+fn installs_from_zabbly_on_debian_only_after_verifying_the_key() {
     let machine = Machine::new();
     machine.take_away_socket_access();
+    fs::write(
+        machine.path.join("os-release"),
+        "ID=debian\nVERSION_CODENAME=bookworm\n",
+    )
+    .unwrap();
     machine.tool("apt-cache", "#!/bin/sh\nexit 1\n");
     machine.tool(
         "curl",
@@ -393,4 +460,22 @@ printf '%s\n' 'pub:::::::::' 'fpr:::::::::incorrect-fingerprint:'
     assert!(String::from_utf8_lossy(&result.stderr).contains("fingerprint does not match"));
     assert_eq!(machine.log("sudo").trim(), "apt-get update");
     assert!(machine.home().read_dir().unwrap().next().is_none());
+
+    machine.tool(
+        "gpg",
+        r#"#!/bin/sh
+printf '%s\n' 'pub:::::::::' 'fpr:::::::::4EFC590696CB15B87C73A3AD82CC8797C838DCFD:'
+"#,
+    );
+    machine.tool("install", "#!/bin/sh\nexit 0\n");
+    assert_success(machine.run(&["--install-incus"], false));
+    let elevate = machine.log("sudo");
+    assert!(elevate.contains("arca-zabbly-incus.sources"), "{elevate}");
+    assert!(
+        elevate
+            .lines()
+            .any(|line| line == "apt-get install -y incus"),
+        "{elevate}"
+    );
+    assert!(!elevate.contains("bookworm-backports"), "{elevate}");
 }
