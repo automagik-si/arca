@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Arca · Projetos e aprovações</title>
+  <link rel="icon" href="/shared/arca-ark/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/shared/arca-ark/apple-touch-icon-180.png">
+  <link rel="stylesheet" href="/shared/tokens.css">
+  <link rel="stylesheet" href="/shared/arca-ds.css">
+  <link rel="stylesheet" href="/canvas/app.css">
+  <script type="module" src="/canvas/app.js"></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="topbar">
+      <span class="ark-logo" role="img" aria-label="Arca"></span>
+      <div id="project-controls" class="project-controls" hidden>
+        <label class="visually-hidden" for="project-switcher">Projeto ou nó</label>
+        <select id="project-switcher" class="arca-field"></select>
+        <button id="canvas-toggle" class="arca-button arca-button-small" type="button"
+          aria-expanded="false" aria-controls="canvas">Abrir Canvas</button>
+      </div>
+      <div class="topbar-actions">
+        <button id="approvals-toggle" class="arca-button arca-button-small" type="button"
+          aria-controls="approvals" hidden>Aprovações <span id="approval-count" class="count"></span></button>
+        <button id="theme-toggle" class="arca-button arca-button-small arca-button-quiet"
+          type="button" aria-pressed="false">Tema escuro</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="workspace" class="workspace" data-mode="closed" hidden>
+    <div id="arrival" class="arrival" role="status">
+      <p id="arrival-message">Carregando seus projetos e aprovações…</p>
+      <button id="retry-aggregate" class="arca-button arca-button-small" type="button" hidden>
+        Tentar novamente
+      </button>
+    </div>
+    <section id="canvas" aria-labelledby="project-title" hidden>
+      <div class="project-hero">
+        <div class="project-heading">
+          <div>
+            <p id="project-kind" class="project-kind"></p>
+            <h1 id="project-title" class="arca-title" tabindex="-1"></h1>
+          </div>
+          <button id="expand-canvas" class="arca-button arca-button-small" type="button"
+            aria-pressed="false">Tela inteira</button>
+        </div>
+        <div class="project-health">
+          <span id="health-state" class="arca-pill"></span>
+          <p id="health-summary"></p>
+        </div>
+      </div>
+      <div id="resources" class="resources"></div>
+      <div class="project-details">
+        <section aria-labelledby="services-title">
+          <h2 id="services-title" class="section-title">Serviços</h2>
+          <div id="services" class="service-list"></div>
+        </section>
+        <section aria-labelledby="activity-title">
+          <h2 id="activity-title" class="section-title">Ações recentes</h2>
+          <div id="activity" class="activity arca-card"></div>
+        </section>
+      </div>
+    </section>
+    <section id="approvals" class="approvals" aria-labelledby="approvals-title" hidden>
+      <div class="approvals-heading">
+        <h2 id="approvals-title" class="arca-title" tabindex="-1">Aprovações</h2>
+      </div>
+      <p id="approvals-empty" class="arca-card arca-muted" hidden>Nenhuma aprovação pendente.</p>
+      <div id="approval-list" class="approval-list"></div>
+    </section>
+  </main>
+
+  <main id="approval-target" class="approval-target" hidden>
+    <h1 class="arca-title">Revisar aprovação</h1>
+    <div id="target-card" class="approval-list"></div>
+  </main>
+</body>
+</html>

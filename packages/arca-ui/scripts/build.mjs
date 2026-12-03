@@ -38,19 +38,23 @@ const files = new Map([
   ['shared/tokens.css', Buffer.from(tokens)],
   ['shared/arca-ds.css', Buffer.from(readSource('arca-ds.css'))],
   ['shared/logos/triskle-three-colours.svg', readFileSync(brandFile('logo/svg/triskle-three-colours.svg'))],
-  ['admin/index.html', Buffer.from(readSource('admin/index.html'))],
-  ['admin/app.css', Buffer.from(readSource('admin/app.css'))],
-  ['admin/app.js', Buffer.from([
-    ...['theme.js', 'json-render.js', 'admin/app.js'].map(readSource),
-    'mountAdmin(document, { installTheme, renderCard });\n',
-  ].join('\n'))],
-  ['self-hosted/index.html', Buffer.from(readSource('self-hosted/index.html'))],
-  ['self-hosted/app.css', Buffer.from(readSource('self-hosted/app.css'))],
-  ['self-hosted/app.js', Buffer.from([
-    ...['theme.js', 'json-render.js', 'self-hosted/app.js'].map(readSource),
-    'mountOnboarding(document, { installTheme, renderCard });\n',
-  ].join('\n'))],
 ]);
+
+for (const [bundle, mount] of [
+  ['admin', 'mountAdmin'],
+  ['self-hosted', 'mountOnboarding'],
+  ['canvas', 'mountCanvas'],
+]) {
+  for (const name of ['index.html', 'app.css']) {
+    const path = bundle + '/' + name;
+    files.set(path, Buffer.from(readSource(path)));
+  }
+  const script = bundle + '/app.js';
+  files.set(script, Buffer.from([
+    ...['theme.js', 'json-render.js', script].map(readSource),
+    mount + '(document, { installTheme, renderCard });\n',
+  ].join('\n')));
+}
 
 for (const [name, contents] of fontFiles) files.set('shared/fonts/' + name, contents);
 
