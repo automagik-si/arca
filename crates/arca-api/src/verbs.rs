@@ -115,7 +115,7 @@ pub const LINKED_NODE: &str = "linkedNode";
 /// The verbs that take [`NODE`]: the MCP door's linked reads and `action_propose`. The `owner_approval_*` verbs address
 /// the kernel that owns the requests. The approval page calls that kernel directly with its relay token.
 /// Not the `support_*` verbs either: a report is filed, read and picked up on the node it is filed with.
-pub const NODE_VERBS: [&str; 31] = [
+pub const NODE_VERBS: [&str; 32] = [
     "arca_status",
     "node_metrics",
     "watch_report",
@@ -147,6 +147,7 @@ pub const NODE_VERBS: [&str; 31] = [
     "os_update",
     "reach_list",
     "route_list",
+    "ingress_status",
 ];
 
 /// `schema` with the optional [`NODE`] property.
@@ -172,7 +173,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 108] = [
+static VERBS: [Verb; 111] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -265,7 +266,7 @@ static VERBS: [Verb; 108] = [
     },
     Verb {
         name: "action_propose",
-        summary: "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. A route_add proposal supports private (default, RFC1918 and 100.64.0.0/10), public (Cloudflare tunnel or direct HTTPS), tailnet (embedded Tailscale listener), and lan (RFC1918 only). Nothing changes until the owner approves it.",
+        summary: "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. A route_add proposal supports private (default, RFC1918 and 100.64.0.0/10), public (Cloudflare tunnel or direct HTTPS), tailnet (embedded Tailscale listener), and lan (RFC1918 only). An ingress_setup proposal configures the node edge and its optional connectors. Nothing changes until the owner approves it.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -1709,6 +1710,51 @@ static VERBS: [Verb; 108] = [
         target: Target::Node,
     },
     Verb {
+        name: "ingress_setup",
+        summary: "Configure embedded Tailscale and link a Cloudflare connector to the node edge's internal listener. Creating the edge on the node's private HTTPS address requires an owner-approved action_propose. A doctor can configure an existing edge directly. Set credentials separately with service_secret_set.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_ingress_setup,
+        cut: no_cut,
+        params: ingress_setup_params,
+        result: ingress_setup_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "ingress_status",
+        summary: "Show the node edge, connector and credential presence, routes grouped by reach, and legacy connector warnings.",
+        class: VerbClass::L,
+        min_scope: Scope::Viewer,
+        writes: false,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_ingress_status,
+        cut: no_cut,
+        params: on_node!(empty_params),
+        result: ingress_status_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "ingress_sync",
+        summary: "Refresh route target IPv4 addresses, rewrite the edge config, reload Caddy when running, and reconcile public Cloudflare ingress and managed DNS.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_ingress_sync,
+        cut: no_cut,
+        params: empty_params,
+        result: ingress_sync_result,
+        target: Target::Node,
+    },
+    Verb {
         name: "instance_import",
         summary: "Move one virtual machine from an outside hypervisor into Incus, from an approved proposal. source is the outside hypervisor's own description of the VM (the onevm show -x XML; Arca never talks to the outside hypervisor). With the source powered off, Arca makes the VM with its CPUs, memory, firmware, MACs and inbound rules, copies each Ceph disk from the node's source pool into the Incus pool, seeds cloud-init, starts it and reads it back on port 22. A failure before the start removes what it made; the source is never written. Needs kernel.instanceImport.",
         class: VerbClass::L,
@@ -2264,6 +2310,215 @@ fn cloudflare_properties() -> Value {
         "tunnelService": { "type": "string" },
         "tunnelPort": { "description": "Internal HTTP port. Defaults to 8080. Caddy reserves 80, 443 and 2019.", "type": "integer", "minimum": 1, "maximum": 65535 }
     })
+}
+
+fn ingress_setup_params() -> Value {
+    let cf = cloudflare_properties();
+    let mut port = cf["tunnelPort"].clone();
+    port["anyOf"] = json!([
+        {"maximum":79}, {"minimum":81, "maximum":442},
+        {"minimum":444, "maximum":2018}, {"minimum":2020}
+    ]);
+    params(vec![
+        (
+            "edge_name",
+            false,
+            service_name_schema("Defaults to the existing edge or edge."),
+        ),
+        ("tailnet_hostname", false, tailnet_node_name_schema()),
+        (
+            "tailnet",
+            false,
+            params(vec![("hostname", true, tailnet_node_name_schema())]),
+        ),
+        (
+            "cloudflare",
+            false,
+            params(vec![
+                ("account_id", true, cf["accountId"].clone()),
+                ("tunnel_id", true, cf["tunnelId"].clone()),
+                (
+                    "connector_name",
+                    false,
+                    service_name_schema("Defaults to the linked connector or tunnel."),
+                ),
+                ("internal_port", false, port),
+            ]),
+        ),
+    ])
+}
+
+fn ingress_edge_result() -> Value {
+    result(vec![("name", true, string()), ("state", true, string())])
+}
+
+fn ingress_tailnet_result() -> Value {
+    result(vec![
+        ("configured", true, boolean()),
+        ("hostname", false, tailnet_node_name_schema()),
+        ("binding", false, string()),
+        ("state", true, string()),
+    ])
+}
+
+fn ingress_cloudflare_result() -> Value {
+    let cf = cloudflare_properties();
+    result(vec![
+        ("configured", true, boolean()),
+        ("account_id", false, cf["accountId"].clone()),
+        ("tunnel_id", false, cf["tunnelId"].clone()),
+        ("connector", false, string()),
+        ("connector_state", false, string()),
+        ("internal_port", false, cf["tunnelPort"].clone()),
+        ("linked", true, boolean()),
+        ("ingress_token_set", true, boolean()),
+        ("api_token_set", true, boolean()),
+        ("tunnel_token_set", true, boolean()),
+        (
+            "pending_dns_removals",
+            true,
+            json!({"type":"array", "items":hostname_schema()}),
+        ),
+    ])
+}
+
+fn ingress_setup_result() -> Value {
+    let mut edge = ingress_edge_result();
+    edge["properties"]["created"] = boolean();
+    edge["required"]
+        .as_array_mut()
+        .expect("fields")
+        .push(json!("created"));
+    let mut cf = ingress_cloudflare_result();
+    cf["properties"]["connector_created"] = boolean();
+    cf["required"]
+        .as_array_mut()
+        .expect("fields")
+        .push(json!("connector_created"));
+    let missing = result(vec![("service", true, string()), ("env", true, string())]);
+    result(vec![
+        ("edge", true, edge),
+        ("tailnet", true, ingress_tailnet_result()),
+        ("cloudflare", true, cf),
+        ("caddy_reloaded", true, boolean()),
+        (
+            "missing_secrets",
+            true,
+            json!({"type":"array", "items":missing}),
+        ),
+        ("note", false, string()),
+        ("cloudflare_note", false, string()),
+    ])
+}
+
+fn ingress_status_result() -> Value {
+    let mut edge = ingress_edge_result();
+    edge["properties"]["lan_addresses"] = json!({"type":"array", "items":string()});
+    edge["properties"]["ports"] = json!({"type":"array", "items":{"type":"integer"}});
+    edge["properties"]["image"] = string();
+    edge["properties"]["version_differs"] = boolean();
+    edge["required"].as_array_mut().expect("fields").extend([
+        json!("lan_addresses"),
+        json!("ports"),
+        json!("image"),
+        json!("version_differs"),
+    ]);
+    let group = result(vec![
+        ("count", true, json!({"type":"integer", "minimum":0})),
+        (
+            "routes",
+            true,
+            json!({"type":"array", "items":route_view_schema()}),
+        ),
+    ]);
+    let warning = result(vec![
+        (
+            "code",
+            true,
+            one_of(&["standalone_tailscale", "direct_tunnel_link"]),
+        ),
+        ("service", true, string()),
+        ("target", false, string()),
+    ]);
+    result(vec![
+        ("configured", true, boolean()),
+        ("edge", true, nullable(edge)),
+        ("tailnet", true, ingress_tailnet_result()),
+        ("cloudflare", true, ingress_cloudflare_result()),
+        (
+            "routes",
+            true,
+            result(
+                ROUTE_REACH
+                    .into_iter()
+                    .map(|reach| (reach, true, group.clone()))
+                    .collect(),
+            ),
+        ),
+        (
+            "legacy_warnings",
+            true,
+            json!({"type":"array", "items":warning}),
+        ),
+    ])
+}
+
+fn ingress_sync_result() -> Value {
+    let skipped = result(vec![
+        ("instance", true, string()),
+        ("project", true, string()),
+        (
+            "reason",
+            true,
+            one_of(&["unavailable", "stopped", "no_ipv4"]),
+        ),
+    ]);
+    result(vec![
+        ("edge", true, ingress_edge_result()),
+        (
+            "routes_checked",
+            true,
+            json!({"type":"integer", "minimum":0}),
+        ),
+        (
+            "routes_updated",
+            true,
+            json!({"type":"integer", "minimum":0}),
+        ),
+        (
+            "routes_skipped",
+            true,
+            json!({"type":"array", "items":skipped}),
+        ),
+        ("caddy_reloaded", true, boolean()),
+        ("cloudflare_synced", true, boolean()),
+        (
+            "pending_dns_removals",
+            true,
+            json!({"type":"array", "items":hostname_schema()}),
+        ),
+        ("note", false, string()),
+        ("cloudflare_note", false, string()),
+    ])
+}
+
+fn summary_ingress_setup(v: &Value) -> String {
+    let name = v["edge"]["name"].as_str().unwrap_or("edge");
+    let missing = v["missing_secrets"].as_array().map_or(0, Vec::len);
+    format!("Ingress configured on {name}. Missing credentials: {missing}.")
+}
+
+fn summary_ingress_status(v: &Value) -> String {
+    match v["edge"]["name"].as_str() {
+        Some(name) => format!("Ingress is configured on {name}."),
+        None => "Ingress has no edge yet.".into(),
+    }
+}
+
+fn summary_ingress_sync(v: &Value) -> String {
+    let checked = v["routes_checked"].as_u64().unwrap_or(0);
+    let updated = v["routes_updated"].as_u64().unwrap_or(0);
+    format!("Checked {checked} routes and updated {updated} backend addresses.")
 }
 
 fn edge_cloudflare_params() -> Value {
@@ -4910,7 +5165,7 @@ fn plan_list_result() -> Value {
 }
 
 /// The verbs an action proposal may name. The list is closed here and checked by the handler again.
-pub(crate) const ACTION_NAMES: [&str; 36] = [
+pub(crate) const ACTION_NAMES: [&str; 37] = [
     "reach_connect",
     "reach_disconnect",
     "service_create",
@@ -4944,6 +5199,7 @@ pub(crate) const ACTION_NAMES: [&str; 36] = [
     "instance_move_finish",
     "route_add",
     "route_remove",
+    "ingress_setup",
     "instance_import",
     "instance_import_undo",
     "github_link",
@@ -5025,7 +5281,7 @@ pub fn kernel_filled(action: &str) -> &'static [&'static str] {
 }
 
 /// One `args` of each action, as an assistant proposes it: the fields it must name, and no field in [`KERNEL_FILLED`].
-const ACTION_EXAMPLES: [(&str, &str); 36] = [
+const ACTION_EXAMPLES: [(&str, &str); 37] = [
     ("reach_connect", r#"{"kind":"tailscale"}"#),
     ("reach_disconnect", r#"{"name":"node-ts"}"#),
     ("service_create", r#"{"name":"nats","template":"nats"}"#),
@@ -5086,6 +5342,7 @@ const ACTION_EXAMPLES: [(&str, &str); 36] = [
         r#"{"hostname":"app.example.com","instance":"web","port":8080}"#,
     ),
     ("route_remove", r#"{"hostname":"app.example.com"}"#),
+    ("ingress_setup", r#"{"tailnet_hostname":"edge"}"#),
     (
         "instance_import",
         r#"{"name":"web-1","project":"people","pool":"remote","bridge":"br0","source":"<VM><ID>7</ID><NAME>web-1</NAME><TEMPLATE><VCPU>2</VCPU><MEMORY>4096</MEMORY><DISK><DISK_ID>0</DISK_ID><IMAGE_ID>12</IMAGE_ID><SIZE>20480</SIZE><SOURCE>src-pool/web-1-root</SOURCE><TM_MAD>ceph</TM_MAD></DISK><NIC><NIC_ID>0</NIC_ID><MAC>02:00:c0:00:02:0a</MAC><BRIDGE>br0</BRIDGE></NIC></TEMPLATE></VM>"}"#,

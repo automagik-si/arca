@@ -50,7 +50,7 @@ impl ServiceHandler {
             caller,
             entries,
             now,
-            true,
+            service_wiring::LinkChange::Disconnect,
         )?;
         Ok(answer.get("edge").cloned().unwrap_or(Value::Null))
     }
@@ -78,7 +78,7 @@ impl ServiceHandler {
                 caller,
                 &entries,
                 now,
-                false,
+                service_wiring::LinkChange::Connect,
             )
             .map_err(|_| partial("linking it to the edge"))?;
         if linked["edge"]["applied"] == false {

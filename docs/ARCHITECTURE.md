@@ -28,6 +28,28 @@ Those are the 18 crates under `crates/`. Beside them: `packages/arca-canvas-dsh`
 
 The API version, `0.1.0`, is the version of the verb contract in `schema/`. It moves on its own, not with each release.
 
+## Unified ingress
+
+The node's edge service owns the desired record for its Caddy routes, embedded Tailscale, and Cloudflare tunnel.
+`ingress_setup` uses the same service write lock and configuration checks as the lower-level service and edge
+verbs. It creates or reuses the edge and links a cloudflared service only to the internal HTTP listener.
+`action_propose` can prepare setup for owner approval. Credentials travel through `service_secret_set`. The
+desired state keeps secret references and proposals carry only configuration fields.
+
+`ingress_status` projects the desired record and selected Incus state into a viewer snapshot. Its route groups
+are `public`, `tailnet`, `lan`, and legacy `private`. It reports standalone Tailscale and direct cloudflared
+application links as migration warnings. The standalone `templates/tailscale.json` connector, often called
+`edge-ts`, is deprecated in favor of embedded Tailscale on `arca-edge`.
+
+`ingress_sync` refreshes backend addresses before the reconciler applies the edge's route policy and Caddyfile.
+Arca keeps a copy of an accepted configuration on the edge's data volume. Cloudflare tunnel ingress and managed
+DNS are derived from public routes only. Pending DNS removals stay in the edge record until reconciliation succeeds.
+Tailnet routes bind to the embedded listener. LAN routes permit RFC1918 clients and private routes also permit
+clients in the Tailscale address range.
+
+The tenant record also carries an optional display label. `tenant_label_set` updates it independently of the
+tenant's identity, project and network allocation.
+
 ## The kernel update
 
 Arca updates its own programs with nobody at a terminal (`crates/arca/src/self_update.rs`; operating notes in

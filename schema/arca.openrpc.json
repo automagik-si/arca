@@ -2771,6 +2771,7 @@
                           "instance_move_finish",
                           "route_add",
                           "route_remove",
+                          "ingress_setup",
                           "instance_import",
                           "instance_import_undo",
                           "github_link"
@@ -2916,6 +2917,7 @@
               "instance_move_finish",
               "route_add",
               "route_remove",
+              "ingress_setup",
               "instance_import",
               "instance_import_undo",
               "github_link"
@@ -4520,6 +4522,92 @@
               },
               {
                 "additionalProperties": false,
+                "description": "The args of ingress_setup: Configure embedded Tailscale and link a Cloudflare connector to the node edge's internal listener. Creating the edge on the node's private HTTPS address requires an owner-approved action_propose. A doctor can configure an existing edge directly. Set credentials separately with service_secret_set. Example: {\"tailnet_hostname\":\"edge\"}",
+                "examples": [
+                  {
+                    "tailnet_hostname": "edge"
+                  }
+                ],
+                "properties": {
+                  "cloudflare": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "account_id": {
+                        "pattern": "^[a-fA-F0-9]{32}$",
+                        "type": "string"
+                      },
+                      "connector_name": {
+                        "description": "Defaults to the linked connector or tunnel.",
+                        "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+                        "type": "string"
+                      },
+                      "internal_port": {
+                        "anyOf": [
+                          {
+                            "maximum": 79
+                          },
+                          {
+                            "maximum": 442,
+                            "minimum": 81
+                          },
+                          {
+                            "maximum": 2018,
+                            "minimum": 444
+                          },
+                          {
+                            "minimum": 2020
+                          }
+                        ],
+                        "description": "Internal HTTP port. Defaults to 8080. Caddy reserves 80, 443 and 2019.",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "tunnel_id": {
+                        "pattern": "^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "account_id",
+                      "tunnel_id"
+                    ],
+                    "type": "object"
+                  },
+                  "edge_name": {
+                    "description": "Defaults to the existing edge or edge.",
+                    "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+                    "type": "string"
+                  },
+                  "tailnet": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "hostname": {
+                        "description": "One lowercase DNS label, without a leading or trailing hyphen.",
+                        "maxLength": 63,
+                        "minLength": 1,
+                        "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "hostname"
+                    ],
+                    "type": "object"
+                  },
+                  "tailnet_hostname": {
+                    "description": "One lowercase DNS label, without a leading or trailing hyphen.",
+                    "maxLength": 63,
+                    "minLength": 1,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+                    "type": "string"
+                  }
+                },
+                "title": "ingress_setup",
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "description": "The args of instance_import: Move one virtual machine from an outside hypervisor into Incus, from an approved proposal. source is the outside hypervisor's own description of the VM (the onevm show -x XML; Arca never talks to the outside hypervisor). With the source powered off, Arca makes the VM with its CPUs, memory, firmware, MACs and inbound rules, copies each Ceph disk from the node's source pool into the Incus pool, seeds cloud-init, starts it and reads it back on port 22. A failure before the start removes what it made; the source is never written. Needs kernel.instanceImport. Example: {\"bridge\":\"br0\",\"name\":\"web-1\",\"pool\":\"remote\",\"project\":\"people\",\"source\":\"<VM><ID>7</ID><NAME>web-1</NAME><TEMPLATE><VCPU>2</VCPU><MEMORY>4096</MEMORY><DISK><DISK_ID>0</DISK_ID><IMAGE_ID>12</IMAGE_ID><SIZE>20480</SIZE><SOURCE>src-pool/web-1-root</SOURCE><TM_MAD>ceph</TM_MAD></DISK><NIC><NIC_ID>0</NIC_ID><MAC>02:00:c0:00:02:0a</MAC><BRIDGE>br0</BRIDGE></NIC></TEMPLATE></VM>\"}",
                 "examples": [
                   {
@@ -4792,6 +4880,7 @@
                 "instance_move_finish",
                 "route_add",
                 "route_remove",
+                "ingress_setup",
                 "instance_import",
                 "instance_import_undo",
                 "github_link"
@@ -4894,7 +4983,7 @@
           "type": "object"
         }
       },
-      "summary": "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. A route_add proposal supports private (default, RFC1918 and 100.64.0.0/10), public (Cloudflare tunnel or direct HTTPS), tailnet (embedded Tailscale listener), and lan (RFC1918 only). Nothing changes until the owner approves it.",
+      "summary": "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. A route_add proposal supports private (default, RFC1918 and 100.64.0.0/10), public (Cloudflare tunnel or direct HTTPS), tailnet (embedded Tailscale listener), and lan (RFC1918 only). An ingress_setup proposal configures the node edge and its optional connectors. Nothing changes until the owner approves it.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -5302,6 +5391,7 @@
                 "instance_move_finish",
                 "route_add",
                 "route_remove",
+                "ingress_setup",
                 "instance_import",
                 "instance_import_undo",
                 "github_link"
@@ -18570,6 +18660,786 @@
         }
       },
       "summary": "Configure this node's edge with a dedicated remotely managed Cloudflare tunnel. Arca replaces that tunnel's ingress with the node's public routes and manages their DNS records. Link the cloudflared service to the edge with service_connect. Set CLOUDFLARE_INGRESS_TOKEN on the edge with tunnel write, zone read and DNS write permissions, or grant those permissions to CLOUDFLARE_API_TOKEN for ingress and ACME. Clear removes local settings and closes the internal listener. Remove public routes before clearing if Cloudflare should also remove their managed DNS. Existing remote resources survive a clear or tunnel change.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
+    },
+    {
+      "name": "ingress_setup",
+      "params": [
+        {
+          "name": "cloudflare",
+          "required": false,
+          "schema": {
+            "additionalProperties": false,
+            "properties": {
+              "account_id": {
+                "pattern": "^[a-fA-F0-9]{32}$",
+                "type": "string"
+              },
+              "connector_name": {
+                "description": "Defaults to the linked connector or tunnel.",
+                "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+                "type": "string"
+              },
+              "internal_port": {
+                "anyOf": [
+                  {
+                    "maximum": 79
+                  },
+                  {
+                    "maximum": 442,
+                    "minimum": 81
+                  },
+                  {
+                    "maximum": 2018,
+                    "minimum": 444
+                  },
+                  {
+                    "minimum": 2020
+                  }
+                ],
+                "description": "Internal HTTP port. Defaults to 8080. Caddy reserves 80, 443 and 2019.",
+                "maximum": 65535,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "tunnel_id": {
+                "pattern": "^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "account_id",
+              "tunnel_id"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "name": "edge_name",
+          "required": false,
+          "schema": {
+            "description": "Defaults to the existing edge or edge.",
+            "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "tailnet",
+          "required": false,
+          "schema": {
+            "additionalProperties": false,
+            "properties": {
+              "hostname": {
+                "description": "One lowercase DNS label, without a leading or trailing hyphen.",
+                "maxLength": 63,
+                "minLength": 1,
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "hostname"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "name": "tailnet_hostname",
+          "required": false,
+          "schema": {
+            "description": "One lowercase DNS label, without a leading or trailing hyphen.",
+            "maxLength": 63,
+            "minLength": 1,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "caddy_reloaded": {
+              "type": "boolean"
+            },
+            "cloudflare": {
+              "properties": {
+                "account_id": {
+                  "pattern": "^[a-fA-F0-9]{32}$",
+                  "type": "string"
+                },
+                "api_token_set": {
+                  "type": "boolean"
+                },
+                "configured": {
+                  "type": "boolean"
+                },
+                "connector": {
+                  "type": "string"
+                },
+                "connector_created": {
+                  "type": "boolean"
+                },
+                "connector_state": {
+                  "type": "string"
+                },
+                "ingress_token_set": {
+                  "type": "boolean"
+                },
+                "internal_port": {
+                  "description": "Internal HTTP port. Defaults to 8080. Caddy reserves 80, 443 and 2019.",
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "linked": {
+                  "type": "boolean"
+                },
+                "pending_dns_removals": {
+                  "items": {
+                    "description": "A DNS name such as app.example.com: lowercase letters, digits and -, at least two labels, no wildcard.",
+                    "maxLength": 253,
+                    "minLength": 3,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "tunnel_id": {
+                  "pattern": "^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$",
+                  "type": "string"
+                },
+                "tunnel_token_set": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "configured",
+                "linked",
+                "ingress_token_set",
+                "api_token_set",
+                "tunnel_token_set",
+                "pending_dns_removals",
+                "connector_created"
+              ],
+              "type": "object"
+            },
+            "cloudflare_note": {
+              "type": "string"
+            },
+            "edge": {
+              "properties": {
+                "created": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "state",
+                "created"
+              ],
+              "type": "object"
+            },
+            "missing_secrets": {
+              "items": {
+                "properties": {
+                  "env": {
+                    "type": "string"
+                  },
+                  "service": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "service",
+                  "env"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "note": {
+              "type": "string"
+            },
+            "tailnet": {
+              "properties": {
+                "binding": {
+                  "type": "string"
+                },
+                "configured": {
+                  "type": "boolean"
+                },
+                "hostname": {
+                  "description": "One lowercase DNS label, without a leading or trailing hyphen.",
+                  "maxLength": 63,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "configured",
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "edge",
+            "tailnet",
+            "cloudflare",
+            "caddy_reloaded",
+            "missing_secrets"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Configure embedded Tailscale and link a Cloudflare connector to the node edge's internal listener. Creating the edge on the node's private HTTPS address requires an owner-approved action_propose. A doctor can configure an existing edge directly. Set credentials separately with service_secret_set.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
+    },
+    {
+      "name": "ingress_status",
+      "params": [
+        {
+          "name": "node",
+          "required": false,
+          "schema": {
+            "description": "Ask a linked node instead of this kernel: the name of one of its linked hosts (arca_status lists them under approval.linkedHosts). Your own access is checked here first; the call then runs on that node and its answer comes back as that node gave it, with linkedNode naming it (a proposal waits on that node, and this kernel's approval page shows it with the node named). A name that is not linked, or a node that does not answer, is an error, never this kernel's answer. Absent: this kernel.",
+            "maxLength": 253,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "cloudflare": {
+              "properties": {
+                "account_id": {
+                  "pattern": "^[a-fA-F0-9]{32}$",
+                  "type": "string"
+                },
+                "api_token_set": {
+                  "type": "boolean"
+                },
+                "configured": {
+                  "type": "boolean"
+                },
+                "connector": {
+                  "type": "string"
+                },
+                "connector_state": {
+                  "type": "string"
+                },
+                "ingress_token_set": {
+                  "type": "boolean"
+                },
+                "internal_port": {
+                  "description": "Internal HTTP port. Defaults to 8080. Caddy reserves 80, 443 and 2019.",
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "linked": {
+                  "type": "boolean"
+                },
+                "pending_dns_removals": {
+                  "items": {
+                    "description": "A DNS name such as app.example.com: lowercase letters, digits and -, at least two labels, no wildcard.",
+                    "maxLength": 253,
+                    "minLength": 3,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "tunnel_id": {
+                  "pattern": "^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$",
+                  "type": "string"
+                },
+                "tunnel_token_set": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "configured",
+                "linked",
+                "ingress_token_set",
+                "api_token_set",
+                "tunnel_token_set",
+                "pending_dns_removals"
+              ],
+              "type": "object"
+            },
+            "configured": {
+              "type": "boolean"
+            },
+            "edge": {
+              "properties": {
+                "image": {
+                  "type": "string"
+                },
+                "lan_addresses": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "ports": {
+                  "items": {
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "state": {
+                  "type": "string"
+                },
+                "version_differs": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "name",
+                "state",
+                "lan_addresses",
+                "ports",
+                "image",
+                "version_differs"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "legacy_warnings": {
+              "items": {
+                "properties": {
+                  "code": {
+                    "enum": [
+                      "standalone_tailscale",
+                      "direct_tunnel_link"
+                    ],
+                    "type": "string"
+                  },
+                  "service": {
+                    "type": "string"
+                  },
+                  "target": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "service"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "routes": {
+              "properties": {
+                "lan": {
+                  "properties": {
+                    "count": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "routes": {
+                      "items": {
+                        "properties": {
+                          "address": {
+                            "type": "string"
+                          },
+                          "hostname": {
+                            "type": "string"
+                          },
+                          "instance": {
+                            "type": "string"
+                          },
+                          "port": {
+                            "maximum": 65535,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "project": {
+                            "type": "string"
+                          },
+                          "reach": {
+                            "enum": [
+                              "private",
+                              "public",
+                              "tailnet",
+                              "lan"
+                            ],
+                            "type": "string"
+                          },
+                          "url": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "hostname",
+                          "url",
+                          "instance",
+                          "project",
+                          "address",
+                          "port",
+                          "reach"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "count",
+                    "routes"
+                  ],
+                  "type": "object"
+                },
+                "private": {
+                  "properties": {
+                    "count": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "routes": {
+                      "items": {
+                        "properties": {
+                          "address": {
+                            "type": "string"
+                          },
+                          "hostname": {
+                            "type": "string"
+                          },
+                          "instance": {
+                            "type": "string"
+                          },
+                          "port": {
+                            "maximum": 65535,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "project": {
+                            "type": "string"
+                          },
+                          "reach": {
+                            "enum": [
+                              "private",
+                              "public",
+                              "tailnet",
+                              "lan"
+                            ],
+                            "type": "string"
+                          },
+                          "url": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "hostname",
+                          "url",
+                          "instance",
+                          "project",
+                          "address",
+                          "port",
+                          "reach"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "count",
+                    "routes"
+                  ],
+                  "type": "object"
+                },
+                "public": {
+                  "properties": {
+                    "count": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "routes": {
+                      "items": {
+                        "properties": {
+                          "address": {
+                            "type": "string"
+                          },
+                          "hostname": {
+                            "type": "string"
+                          },
+                          "instance": {
+                            "type": "string"
+                          },
+                          "port": {
+                            "maximum": 65535,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "project": {
+                            "type": "string"
+                          },
+                          "reach": {
+                            "enum": [
+                              "private",
+                              "public",
+                              "tailnet",
+                              "lan"
+                            ],
+                            "type": "string"
+                          },
+                          "url": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "hostname",
+                          "url",
+                          "instance",
+                          "project",
+                          "address",
+                          "port",
+                          "reach"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "count",
+                    "routes"
+                  ],
+                  "type": "object"
+                },
+                "tailnet": {
+                  "properties": {
+                    "count": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "routes": {
+                      "items": {
+                        "properties": {
+                          "address": {
+                            "type": "string"
+                          },
+                          "hostname": {
+                            "type": "string"
+                          },
+                          "instance": {
+                            "type": "string"
+                          },
+                          "port": {
+                            "maximum": 65535,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "project": {
+                            "type": "string"
+                          },
+                          "reach": {
+                            "enum": [
+                              "private",
+                              "public",
+                              "tailnet",
+                              "lan"
+                            ],
+                            "type": "string"
+                          },
+                          "url": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "hostname",
+                          "url",
+                          "instance",
+                          "project",
+                          "address",
+                          "port",
+                          "reach"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "count",
+                    "routes"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "private",
+                "public",
+                "tailnet",
+                "lan"
+              ],
+              "type": "object"
+            },
+            "tailnet": {
+              "properties": {
+                "binding": {
+                  "type": "string"
+                },
+                "configured": {
+                  "type": "boolean"
+                },
+                "hostname": {
+                  "description": "One lowercase DNS label, without a leading or trailing hyphen.",
+                  "maxLength": 63,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "configured",
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "configured",
+            "edge",
+            "tailnet",
+            "cloudflare",
+            "routes",
+            "legacy_warnings"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Show the node edge, connector and credential presence, routes grouped by reach, and legacy connector warnings.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": true,
+      "x-arca-scope": "viewer",
+      "x-arca-writes": false
+    },
+    {
+      "name": "ingress_sync",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "caddy_reloaded": {
+              "type": "boolean"
+            },
+            "cloudflare_note": {
+              "type": "string"
+            },
+            "cloudflare_synced": {
+              "type": "boolean"
+            },
+            "edge": {
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "state"
+              ],
+              "type": "object"
+            },
+            "note": {
+              "type": "string"
+            },
+            "pending_dns_removals": {
+              "items": {
+                "description": "A DNS name such as app.example.com: lowercase letters, digits and -, at least two labels, no wildcard.",
+                "maxLength": 253,
+                "minLength": 3,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "routes_checked": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "routes_skipped": {
+              "items": {
+                "properties": {
+                  "instance": {
+                    "type": "string"
+                  },
+                  "project": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "enum": [
+                      "unavailable",
+                      "stopped",
+                      "no_ipv4"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "instance",
+                  "project",
+                  "reason"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "routes_updated": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "edge",
+            "routes_checked",
+            "routes_updated",
+            "routes_skipped",
+            "caddy_reloaded",
+            "cloudflare_synced",
+            "pending_dns_removals"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Refresh route target IPv4 addresses, rewrite the edge config, reload Caddy when running, and reconcile public Cloudflare ingress and managed DNS.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,

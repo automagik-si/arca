@@ -4244,6 +4244,8 @@ mod formula_exec;
 mod golden;
 #[path = "services/hung_mark.rs"]
 mod hung_mark;
+#[path = "services/ingress.rs"]
+mod ingress;
 #[path = "services/kernel_access.rs"]
 mod kernel_access;
 #[path = "services/nats.rs"]

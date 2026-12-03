@@ -87,6 +87,7 @@ pub enum ActionKind {
     ReachDisconnect,
     RouteAdd,
     RouteRemove,
+    IngressSetup,
     InstanceImport,
     InstanceImportUndo,
     GithubLink,
@@ -149,7 +150,7 @@ fn setting_words(value: &Value) -> String {
 
 impl ActionKind {
     /// Every allowed action, in the order the table documents them.
-    pub const ALL: [ActionKind; 36] = [
+    pub const ALL: [ActionKind; 37] = [
         Self::ServiceCreate,
         Self::ServiceRemove,
         Self::ServiceUpdate,
@@ -183,6 +184,7 @@ impl ActionKind {
         Self::ReachDisconnect,
         Self::RouteAdd,
         Self::RouteRemove,
+        Self::IngressSetup,
         Self::InstanceImport,
         Self::InstanceImportUndo,
         Self::GithubLink,
@@ -257,6 +259,9 @@ impl ActionKind {
             }
             Self::RouteAdd => "Ask your assistant to stop serving the address.",
             Self::RouteRemove => "Ask your assistant to serve the address again.",
+            Self::IngressSetup => {
+                "Remove affected routes before clearing a listener. Remove any unused connector or edge separately."
+            }
             Self::InstanceImport => {
                 "Ask your assistant to undo the import: the VM is stopped and removed with its disks and rules. Then power the source on again in the outside hypervisor: it was never written."
             }
@@ -356,6 +361,7 @@ impl ActionKind {
             Self::ReachDisconnect => "reach_disconnect",
             Self::RouteAdd => "route_add",
             Self::RouteRemove => "route_remove",
+            Self::IngressSetup => "ingress_setup",
             Self::InstanceImport => "instance_import",
             Self::InstanceImportUndo => "instance_import_undo",
             Self::GithubLink => "github_link",
@@ -400,6 +406,29 @@ impl ActionKind {
             }
         }
         schema
+    }
+
+    fn prepare_stored(
+        self,
+        mut args: Value,
+        postgres_image: Option<&str>,
+    ) -> Result<Value, String> {
+        use crate::handlers::ingress::{EDGE_CREATE, EdgeCreate};
+
+        // An ingress proposal binds these facts after validating the caller's settings.
+        let edge_create = if self == Self::IngressSetup {
+            args.as_object_mut()
+                .and_then(|args| args.remove(EDGE_CREATE))
+        } else {
+            None
+        };
+        let mut args = self.prepare(&args, postgres_image)?;
+        if let Some(edge_create) = edge_create {
+            EdgeCreate::deserialize(&edge_create)
+                .map_err(|error| format!("args/{EDGE_CREATE}: {error}"))?;
+            args[EDGE_CREATE] = edge_create;
+        }
+        Ok(args)
     }
 
     /// The template of a create whose proposal names no fingerprint of the template's content: a `service_create`,
@@ -542,6 +571,9 @@ impl ActionKind {
                     }
                 }
             }
+            Self::IngressSetup => crate::ingress::Setup::from_validated(&args)
+                .map(|_| ())
+                .map_err(|error| format!("args: {}", crate::ingress::argument_words(&error)))?,
             Self::ServicePublish => {
                 if args["reach"].as_str() != Some("tailnet") {
                     return Err("args/reach: the only reach is the owner's tailnet".to_string());
@@ -1015,6 +1047,32 @@ impl ActionKind {
                     "Create the connector, link it to this node's edge and start it. Sign in as the owner after approving; the sign-in link is never shown to an assistant. The connector gives up after 10 minutes without sign-in; restart it to try again.",
                 ),
             ],
+            Self::IngressSetup => {
+                let create = &args[crate::handlers::ingress::EDGE_CREATE];
+                let mut rows = vec![row(
+                    "Edge",
+                    args["edge_name"].as_str().unwrap_or("Existing node edge"),
+                )];
+                rows.extend(service_access_rows(create));
+                if let Some(host) = args["tailnet_hostname"].as_str().or(args["tailnet"]["hostname"].as_str()) {
+                    rows.push(row("Embedded Tailscale hostname", host));
+                }
+                if let Some(account) = args["cloudflare"]["account_id"].as_str() {
+                    rows.extend([
+                        row("Cloudflare account", account),
+                        row("Cloudflare tunnel", args["cloudflare"]["tunnel_id"].as_str().unwrap_or_default()),
+                        row("Cloudflare connector", args["cloudflare"]["connector_name"].as_str().unwrap_or("Reuse the linked connector or create tunnel")),
+                        row("Internal HTTP port", &args["cloudflare"]["internal_port"].as_u64().unwrap_or(8080).to_string()),
+                    ]);
+                }
+                let effect = if create.is_object() {
+                    "Create the edge stopped with its private HTTPS port and configure the requested listeners. The Cloudflare connector reaches the edge only. Set credentials separately."
+                } else {
+                    "Configure the requested listeners on the existing edge. The Cloudflare connector reaches the edge only. Set credentials separately."
+                };
+                rows.push(row("Effect", effect));
+                rows
+            }
             Self::RouteAdd => {
                 let reach = args["reach"]
                     .as_str()
@@ -1112,15 +1170,22 @@ impl ActionKind {
         // What the node read from the template when a create was proposed, and filled in. They close the card: the
         // image, the row a person reads (a database's card has it second already), and last the fingerprint of the
         // template's content, which the create is held to.
-        if matches!(self, Self::ServiceCreate | Self::ReachConnect)
-            && let Some(image) = args["image"].as_str()
+        let template_args = if self == Self::IngressSetup {
+            &args[crate::handlers::ingress::EDGE_CREATE]
+        } else {
+            args
+        };
+        if matches!(
+            self,
+            Self::ServiceCreate | Self::ReachConnect | Self::IngressSetup
+        ) && let Some(image) = template_args["image"].as_str()
         {
             rows.push(row("Image", &image_words(image)));
         }
         if matches!(
             self,
-            Self::ServiceCreate | Self::PostgresCreate | Self::ReachConnect
-        ) && let Some(digest) = args["templateDigest"].as_str()
+            Self::ServiceCreate | Self::PostgresCreate | Self::ReachConnect | Self::IngressSetup
+        ) && let Some(digest) = template_args["templateDigest"].as_str()
         {
             rows.push(row("Template content", &template_content_words(digest)));
         }
@@ -1308,6 +1373,7 @@ impl ActionKind {
                 "Disconnect and erase the connector {}. Remove the machine's remaining entry in Tailscale's admin page yourself",
                 text("name")
             ),
+            Self::IngressSetup => "Configure this node’s ingress".into(),
             Self::RouteAdd => format!(
                 "Serve https://{} from the instance {} on port {}",
                 text("hostname").to_ascii_lowercase(),
@@ -2485,7 +2551,7 @@ impl ActionProposalStore {
                         "a proposed event names an action this build lacks".to_string()
                     })?;
                     let args = action
-                        .prepare(&proposal.args, postgres_image)
+                        .prepare_stored(proposal.args, postgres_image)
                         .map_err(|why| format!("a proposed event fails its validation: {why}"))?;
                     let digest = action_args_digest(action.as_str(), &args).ok_or_else(|| {
                         "a proposed event's arguments do not canonicalize".to_string()

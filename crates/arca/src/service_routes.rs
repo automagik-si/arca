@@ -44,11 +44,11 @@ fn hostname_arg(args: &Value) -> Result<String, CallError> {
         })
 }
 
-fn edge_of(entries: &[Entry]) -> Option<(Entry, ServiceConfig)> {
+pub(super) fn edge_of(entries: &[Entry]) -> Option<(Entry, ServiceConfig)> {
     node_edge(&service_entries(entries)).cloned()
 }
 
-fn tailnet_arg(args: &Value) -> Result<Option<TailnetEdge>, CallError> {
+pub(super) fn tailnet_arg(args: &Value) -> Result<Option<TailnetEdge>, CallError> {
     match (args.get("nodeName"), args.get("clear")) {
         (Some(name), None) => name.as_str().and_then(TailnetEdge::new).map(Some).ok_or_else(|| {
             CallError::Invalid(
@@ -63,8 +63,91 @@ fn tailnet_arg(args: &Value) -> Result<Option<TailnetEdge>, CallError> {
     }
 }
 
+/// Parse the settings shared by both Cloudflare configuration entry points.
+pub(super) fn cloudflare_arg(
+    args: &Value,
+    edge_name: &str,
+    node_tag: String,
+) -> Result<CloudflareIngress, CallError> {
+    let account_id = args["accountId"]
+        .as_str()
+        .filter(|id| route::cloudflare_id_ok(id))
+        .ok_or_else(|| CallError::Invalid("accountId: expected 32 hex digits".into()))?;
+    let tunnel_id = args["tunnelId"]
+        .as_str()
+        .filter(|id| route::tunnel_id_ok(id))
+        .ok_or_else(|| CallError::Invalid("tunnelId: expected a hyphenated UUID".into()))?;
+    let tunnel_service = args["tunnelService"]
+        .as_str()
+        .filter(|name| crate::service::service_name_ok(name))
+        .filter(|name| *name != edge_name)
+        .ok_or_else(|| {
+            CallError::Invalid(
+                "tunnelService: expected a separate Cloudflare connector service".into(),
+            )
+        })?;
+    let tunnel_port = match args.get("tunnelPort") {
+        None => route::DEFAULT_TUNNEL_PORT,
+        Some(port) => port.as_u64().and_then(|port| u16::try_from(port).ok())
+            .filter(|port| CloudflareIngress::port_ok(*port))
+            .ok_or_else(|| CallError::Invalid("tunnelPort: expected a TCP port from 1 to 65535, outside Caddy's HTTP, HTTPS and admin ports".into()))?,
+    };
+    Ok(CloudflareIngress {
+        account_id: account_id.to_ascii_lowercase(),
+        tunnel_id: tunnel_id.to_ascii_lowercase(),
+        tunnel_service: tunnel_service.into(),
+        tunnel_port,
+        node_tag,
+    })
+}
+
+pub(super) fn validate_cloudflare_port(
+    edge: &ServiceConfig,
+    config: &CloudflareIngress,
+) -> Result<(), CallError> {
+    let port = config.tunnel_port;
+    if edge.on_host_bridge()
+        || edge.ports.first() == Some(&port)
+        || edge.droidd_port == Some(port)
+        || edge
+            .kernel_access
+            .as_ref()
+            .is_some_and(|link| link.port == port)
+        || edge
+            .published
+            .as_ref()
+            .is_some_and(|host| host.port == port)
+        || edge
+            .incoming
+            .iter()
+            .any(|grant| grant.port == port && grant.consumer != config.tunnel_service)
+        || edge
+            .health
+            .as_ref()
+            .is_some_and(|health| health.port == port)
+        || edge
+            .private_port
+            .as_ref()
+            .is_some_and(|host| host.port == port)
+        || edge.lan.as_ref().is_some_and(|host| host.port == port)
+    {
+        return Err(service_refused(
+            "the tunnel needs a separate internal port on the managed service network",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn clear_dns_removals_on_tunnel_change(before: &EdgeRecord, record: &mut EdgeRecord) {
+    let identity =
+        |config: &CloudflareIngress| (config.account_id.clone(), config.tunnel_id.clone());
+    if before.cloudflare.as_ref().map(identity) != record.cloudflare.as_ref().map(identity) {
+        record.cloudflare_removals.clear();
+    }
+}
+
 /// What a refusal says, in words, for an answer's note.
-fn words(error: &CallError) -> String {
+pub(super) fn words(error: &CallError) -> String {
     match error {
         CallError::Refused { message, .. }
         | CallError::UntrustedRefused { message, .. }
@@ -74,7 +157,7 @@ fn words(error: &CallError) -> String {
     }
 }
 
-fn no_edge() -> CallError {
+pub(super) fn no_edge() -> CallError {
     service_refused(
         "this node has no edge yet: create one from the arca-edge template (service_create), set its CLOUDFLARE_API_TOKEN secret and start it, then add the route",
     )
@@ -106,9 +189,31 @@ pub(super) fn edge_fact(entries: &[Entry]) -> String {
 
 /// What writing an edge's config did: Caddy took it (or the edge does not run, so it reads it when it starts), and
 /// whether the copy on the edge's data volume ([`ServiceFile::EdgeConfigKept`]) was written too.
-struct Applied {
-    reloaded: bool,
-    kept: bool,
+pub(super) struct Applied {
+    pub(super) reloaded: bool,
+    pub(super) kept: bool,
+}
+
+/// Ingress results never relay diagnostics produced in the edge, which may contain a sign-in URL.
+pub(super) fn apply_note(applied: &Result<Applied, String>) -> Option<&'static str> {
+    match applied {
+        Ok(Applied {
+            reloaded: true,
+            kept: true,
+        }) => None,
+        Ok(Applied {
+            reloaded: true,
+            kept: false,
+        }) => Some(
+            "Caddy reloaded, but its data volume copy could not be saved. Retry with ingress_sync.",
+        ),
+        Ok(Applied {
+            reloaded: false, ..
+        }) => Some("The edge reads the new configuration when it starts."),
+        Err(_) => Some(
+            "The edge configuration could not be applied. Check the edge and retry with ingress_sync.",
+        ),
+    }
 }
 
 impl ServiceHandler {
@@ -246,87 +351,20 @@ impl ServiceHandler {
             }
             record.cloudflare = None;
         } else {
-            let account_id = args["accountId"]
-                .as_str()
-                .filter(|id| route::cloudflare_id_ok(id))
-                .ok_or_else(|| CallError::Invalid("accountId: expected 32 hex digits".into()))?;
-            let tunnel_id = args["tunnelId"]
-                .as_str()
-                .filter(|id| route::tunnel_id_ok(id))
-                .ok_or_else(|| CallError::Invalid("tunnelId: expected a hyphenated UUID".into()))?;
-            let tunnel_service = args["tunnelService"]
-                .as_str()
-                .filter(|name| crate::service::service_name_ok(name))
-                .filter(|name| *name != edge.name)
-                .ok_or_else(|| {
-                    CallError::Invalid(
-                        "tunnelService: expected a separate Cloudflare connector service".into(),
-                    )
-                })?;
-            let tunnel_port = match args.get("tunnelPort") {
-                None => route::DEFAULT_TUNNEL_PORT,
-                Some(port) => port.as_u64().and_then(|port| u16::try_from(port).ok())
-                    .filter(|port| CloudflareIngress::port_ok(*port))
-                    .ok_or_else(|| CallError::Invalid("tunnelPort: expected a TCP port from 1 to 65535, outside Caddy's HTTP, HTTPS and admin ports".into()))?,
-            };
-            if edge.on_host_bridge()
-                || edge.ports.first() == Some(&tunnel_port)
-                || edge.droidd_port == Some(tunnel_port)
-                || edge
-                    .kernel_access
-                    .as_ref()
-                    .is_some_and(|link| link.port == tunnel_port)
-                || edge
-                    .published
-                    .as_ref()
-                    .is_some_and(|publication| publication.port == tunnel_port)
-                || edge.incoming.iter().any(|grant| grant.port == tunnel_port)
-                || edge
-                    .health
-                    .as_ref()
-                    .is_some_and(|health| health.port == tunnel_port)
-                || edge
-                    .private_port
-                    .as_ref()
-                    .is_some_and(|host| host.port == tunnel_port)
-                || edge
-                    .lan
-                    .as_ref()
-                    .is_some_and(|host| host.port == tunnel_port)
-            {
-                return Err(service_refused(
-                    "the tunnel needs a separate internal port on the managed service network",
-                ));
-            }
+            let config = cloudflare_arg(args, &edge.name, lock(&self.kernel)?.node_id().to_hex())?;
+            validate_cloudflare_port(&edge, &config)?;
             if let Some((_, connector)) = service_entries(entries)
                 .into_iter()
-                .find(|(_, cfg)| cfg.name == tunnel_service)
+                .find(|(_, cfg)| cfg.name == config.tunnel_service)
                 && !super::service_wiring::cloudflare_connector(&self.cfg, &connector)
             {
                 return Err(service_refused(
                     "tunnelService must name a cloudflared service on this node's service network",
                 ));
             }
-            let config = CloudflareIngress {
-                account_id: account_id.to_ascii_lowercase(),
-                tunnel_id: tunnel_id.to_ascii_lowercase(),
-                tunnel_service: tunnel_service.into(),
-                tunnel_port,
-                node_tag: lock(&self.kernel)?.node_id().to_hex(),
-            };
             record.cloudflare = Some(config);
         }
-        if before
-            .cloudflare
-            .as_ref()
-            .map(|config| (&config.account_id, &config.tunnel_id))
-            != record
-                .cloudflare
-                .as_ref()
-                .map(|config| (&config.account_id, &config.tunnel_id))
-        {
-            record.cloudflare_removals.clear();
-        }
+        clear_dns_removals_on_tunnel_change(&before, &mut record);
         let sync = record.cloudflare.is_some()
             && (record
                 .routes
@@ -348,7 +386,7 @@ impl ServiceHandler {
         Ok(answer)
     }
 
-    fn apply_edge_record(
+    pub(super) fn apply_edge_record(
         &self,
         entry: &Entry,
         edge: &mut ServiceConfig,
@@ -398,44 +436,55 @@ impl ServiceHandler {
         now: u64,
         answer: &mut Value,
     ) {
-        let result = (|| {
-            if applied.is_err() {
-                return Err("Cloudflare synchronization is waiting for the edge config and firewall. Retry the same change".into());
-            }
-            let config = record.cloudflare.as_ref().expect("configured");
-            if record
-                .routes
-                .iter()
-                .any(|route| route.reach == Reach::Public)
-                && config.connector_address(&edge.incoming).is_none()
-            {
-                return Err("Link the configured Cloudflare connector to the edge with service_connect, then retry the route change".into());
-            }
-            let address = edge
-                .ipv4
-                .parse()
-                .map_err(|_| "The edge has no usable service IPv4 address")?;
-            let token = crate::cloudflare_api::token(
-                &self.cfg.state_dir.join("secrets"),
-                &entry.id,
-                &edge.secret_refs,
-            )
-            .map_err(|error| error.to_string())?;
-            crate::cloudflare_api::sync(&record, address, token)
-                .map_err(|error| error.to_string())?;
-            if !record.cloudflare_removals.is_empty() {
-                record.cloudflare_removals.clear();
-                edge.edge = Some(record);
-                self.put(std::slice::from_ref(edge), now).map_err(|_| {
-                    "Cloudflare took the change, but the node could not confirm the DNS cleanup in desired state. Retry the route change"
-                })?;
-            }
-            Ok::<(), String>(())
-        })();
+        let result = self.reconcile_cloudflare(entry, edge, &mut record, applied, now);
         answer["cloudflareSynced"] = json!(result.is_ok());
         if let Err(note) = result {
             answer["cloudflareNote"] = json!(note);
         }
+    }
+
+    pub(super) fn reconcile_cloudflare(
+        &self,
+        entry: &Entry,
+        edge: &ServiceConfig,
+        record: &mut EdgeRecord,
+        applied: &Result<Applied, String>,
+        now: u64,
+    ) -> Result<(), String> {
+        if applied.is_err() {
+            return Err("Cloudflare synchronization is waiting for the edge config and firewall. Retry the same change".into());
+        }
+        let config = record.cloudflare.as_ref().expect("configured");
+        if record
+            .routes
+            .iter()
+            .any(|route| route.reach == Reach::Public)
+            && config.connector_address(&edge.incoming).is_none()
+        {
+            return Err("Link the configured Cloudflare connector to the edge with service_connect, then retry the route change".into());
+        }
+        let address = edge
+            .ipv4
+            .parse()
+            .map_err(|_| "The edge has no usable service IPv4 address")?;
+        let token = crate::cloudflare_api::token(
+            &self.cfg.state_dir.join("secrets"),
+            &entry.id,
+            &edge.secret_refs,
+        )
+        .map_err(|error| error.to_string())?;
+        crate::cloudflare_api::sync(record, address, token).map_err(|error| error.to_string())?;
+        if !record.cloudflare_removals.is_empty() {
+            let mut cleared = record.clone();
+            cleared.cloudflare_removals.clear();
+            let mut edge = edge.clone();
+            edge.edge = Some(cleared);
+            self.put(&[edge], now).map_err(|_| {
+                    "Cloudflare took the change, but the node could not confirm the DNS cleanup in desired state. Retry the route change"
+                })?;
+            record.cloudflare_removals.clear();
+        }
+        Ok(())
     }
 
     /// The route an add asks for, with the target's address as Incus has it now.

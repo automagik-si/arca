@@ -6427,9 +6427,9 @@ A route is kept in the edge's own desired-state record, so it is signed node sta
 
 1. **The address it listens on.** The template listens on port 443 of one host address that the node's config names
    in `kernel.serviceListenAddresses`, as [A service port on one host address](#a-service-port-on-one-host-address)
-   explains, for example the node's own LAN address `198.51.100.7`. Its create therefore runs only from a proposal the
-   owner approves: `action_propose` with `{"action": "service_create", "args": {"name": "edge", "template":
-   "arca-edge"}}`.
+   explains, for example the node's own LAN address `198.51.100.7`. The owner approves creation through `action_propose`
+   with `{"action": "ingress_setup", "args": {}}` or `{"action": "service_create", "args": {"name": "edge",
+   "template": "arca-edge"}}`.
 2. **Its Cloudflare token.** `service_secret_set` with `{"name": "edge", "key": "CLOUDFLARE_API_TOKEN", "value":
    "<token>"}`. The token needs Zone, DNS, Edit on each zone whose names the edge serves. It is kept like every
    template secret (a private file, and the container's environment).
@@ -6447,6 +6447,59 @@ device's loopback. A connect or a disconnect, and the removal of a linked servic
 Caddy (a stopped edge reads it at its next start), and the routes are left as they are. A linked service that sends no
 header is served as it is, from its own address (Caddy 2.11.9 `proxy_protocol` uses the header only when one comes);
 every other address's header is ignored, as before.
+
+### Unified ingress
+
+1. On a node without an edge, propose `{"action": "ingress_setup", "args": {}}` with `action_propose`
+   and approve it with the owner's passkey. A direct call returns `NotApproved` before creating any services.
+   On a node with an edge, a doctor token can call `ingress_setup` directly to configure Tailscale or add,
+   link, or reconfigure a Cloudflare connector. To configure embedded Tailscale and a dedicated, remotely
+   managed Cloudflare tunnel in the same call, supply their non-secret settings in `args` or in the direct call.
+
+   ```json
+   {
+     "tailnet_hostname": "edge",
+     "cloudflare": {
+       "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "tunnel_id": "01234567-89ab-cdef-0123-456789abcdef"
+     }
+   }
+   ```
+
+   `edge_name` defaults to the existing edge or `edge`. The card for a new edge binds the sole address in
+   `kernel.serviceListenAddresses`, TCP port 443, the `arca-edge` image with its digest, and the template's
+   content fingerprint. With several addresses, first create the edge with an
+   owner-approved `service_create` that names its private binding. The structured result shows which
+   services were created, whether Caddy reloaded, and which credentials to set. The optional
+   `tailnet: { "hostname": "edge" }` form replaces `tailnet_hostname`. Cloudflare's `connector_name`
+   defaults to the linked cloudflared service or `tunnel`, and `internal_port` defaults to 8080.
+   Arca connects that service to the edge's internal HTTP listener. Run setup again to add the other
+   listener later. It keeps the existing routes and any listener settings you omit.
+
+2. Set credentials with `service_secret_set`. On the edge, set `CLOUDFLARE_API_TOKEN` for Cloudflare
+   DNS-01 and `TS_AUTHKEY` for initial embedded Tailscale enrollment. For managed tunnel ingress,
+   set `CLOUDFLARE_INGRESS_TOKEN` on the edge unless its API token already has tunnel write,
+   zone read, and DNS write permissions. Set `TUNNEL_TOKEN` on the connector. Start the stopped
+   services with `instance_start` after supplying their credentials. Use `route_add` for each hostname.
+   Once the tunnel and zone exist and its credentials are set, Arca manages Cloudflare tunnel ingress
+   and public DNS for the public routes.
+
+| Reach | Listener and access |
+| --- | --- |
+| `public` | The configured Cloudflare tunnel, or direct HTTPS if there is no tunnel. |
+| `tailnet` | Embedded Tailscale. Use a `.ts.net` hostname for a native Tailscale certificate. |
+| `lan` | Host HTTPS, restricted to RFC1918 client addresses. |
+| `private` | Legacy host HTTPS, allowing RFC1918 and `100.64.0.0/10` client addresses. This remains the default reach. |
+
+`ingress_status {}` is available to a viewer. It shows the edge and connector states, which secrets
+are set, routes grouped by reach, pending DNS removals, and any standalone Tailscale connectors or
+direct cloudflared-to-application links. It reports embedded Tailscale state from the edge instance.
+
+`ingress_sync {}` takes a doctor token. It refreshes backend IPv4 addresses from Incus, rewrites the
+Caddyfile, reloads Caddy on a running edge, and retries Cloudflare reconciliation and pending managed
+DNS removals. Stopped or unreadable backends keep their previous address and appear in `routes_skipped`.
+Only `public` routes are written to the tunnel and public DNS. Check `caddy_reloaded`,
+`cloudflare_synced` and any notes in the result.
 
 ### `route_add`, `route_remove`, `route_list`
 
@@ -6497,7 +6550,7 @@ record moves, ask the edge directly:
 curl --resolve app.example.com:443:198.51.100.7 https://app.example.com/
 ```
 
-For public routes through the node's edge, use a dedicated remotely managed Cloudflare tunnel. Set its connector's
+For manual configuration of public routes through the node's edge, use a dedicated remotely managed Cloudflare tunnel. Set its connector's
 `TUNNEL_TOKEN` with `service_secret_set`, link the `cloudflare-tunnel` service to the edge with `service_connect`, and
 start the connector. Set `CLOUDFLARE_INGRESS_TOKEN` on the edge with tunnel write, zone read, and DNS write permissions.
 The edge falls back to `CLOUDFLARE_API_TOKEN` when the ingress token is absent.
@@ -6510,8 +6563,7 @@ routes use the embedded Tailscale listener.
 When a public route changes, Arca applies the edge configuration and firewall first, then updates the tunnel's ingress
 and creates or removes a proxied CNAME. A DNS record must carry this node's ownership comment before Arca can update or
 delete it. A conflict or API failure keeps the local desired state and returns `cloudflareSynced: false` with a
-`cloudflareNote`. Retry the same route change after correcting the cause. If an application's address changes, add the
-same route again to refresh the edge's backend. The tunnel keeps pointing to the edge.
+`cloudflareNote`. Retry the same route change after correcting the cause. After an application's address changes, run `ingress_sync` to refresh the edge's backends. The tunnel keeps pointing to the edge.
 
 `edge_cloudflare_configure` with `{"clear": true}` clears local settings and closes the internal listener. To remove a
 hostname from Cloudflare as well, remove its route and confirm synchronization before clearing the settings.
@@ -6599,8 +6651,9 @@ with `{"clear":true}`. Clearing keeps the persisted Tailscale state.
 
 ### Legacy standalone connector
 
-Embedded Tailscale supersedes the standalone `tailscale` template. Existing connectors such as `edge-ts` and
-legacy `private` routes remain supported during migration. Keep the standalone connector serving its existing
+The standalone `templates/tailscale.json` template (often named `edge-ts`) is deprecated. Use the embedded
+Tailscale listener on `arca-edge` for new configurations. Existing connectors and legacy `private` routes
+remain supported during migration. Keep the standalone connector serving its existing
 routes until the embedded listener is ready. Edges using the previous image repository can continue serving
 those routes. Changing the image repository requires creating an edge from the new template because
 `service_update` keeps the service's recorded repository.
@@ -8262,7 +8315,8 @@ The verbs:
 | Verb | What it does |
 | --- | --- |
 | `tenant_create {id?, caps?}` | Creates a tenant. Inside the node's policy (caps at or under `defaultCaps`, room in `capacity`, `maxTenants` and `createRate`) it needs no approval, from a token whose tool allowlist names `tenant_create`. Caps above a default run only from a proposal the owner approved (`action_propose`, then the approval). A refusal names the limit; past the rate it gives the time of the next allowed create. Out of room is the refusal `capacity` (always with `scope: "node"` here) and past the rate is `rate`, each with fields beside the code (see "Refusals for want of room and for asking too often"). Without `id` one is made: 8 lowercase base32 characters. |
-| `tenant_list` | Every tenant: its id, block, caps, and what its records use. |
+| `tenant_label_set {id, label}` | Sets the display label with a doctor token. Use a short, single-line string or `null` to clear it. The tenant keeps its id, limits, and network. |
+| `tenant_list` | Every tenant's id, optional display label, block, caps, and what its records use. |
 | `tenant_status {id}` | One tenant, with the number of instances its project holds. |
 | `tenant_usage {id}` | Per instance: `name` (the Incus instance), `service` (the service's name), `kind` (`container` or `vm`), `state`, `limitsCpu`, `limitsMemory`, `rootDiskSize`, and for an instance of a provisional deploy `provisional: true` and `deploy`. No time and no measured use. |
 | `deploy_confirm {tenant, deploy}` | Makes a deploy's services ordinary. Only the token that opened the deploy, while it is provisional. |
