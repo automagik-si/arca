@@ -665,15 +665,38 @@ bootstrap_incus() {
         fail "Could not enable and start Incus. Check systemctl status incus.socket incus.service."
     privileged incus admin waitready --timeout=30 ||
         fail "Incus did not become ready. Check journalctl -u incus.service, then retry."
-    if ! pools=$(privileged incus --force-local storage list --format csv --columns n) ||
-        ! networks=$(privileged incus --force-local network list --format csv --columns nm)
+    # Incus 6.0.0 has no --columns here. The C locale keeps MANAGED values stable.
+    if ! pools=$(privileged incus --force-local storage list --format csv) ||
+        ! networks=$(LC_ALL=C privileged incus --force-local network list --format csv)
     then
         fail "Could not inspect Incus storage and networks. Check the daemon and retry."
     fi
-    case "$networks" in
-        *',YES'*) managed_network=yes ;;
-        *) managed_network=no ;;
-    esac
+    managed_network=no
+    csv_quoted=
+    while IFS= read -r network_row; do
+        # Discard quoted CSV text so its commas and newlines cannot change the third field.
+        continuation=$csv_quoted
+        network_fields=
+        while [ "${network_row#*\"}" != "$network_row" ]; do
+            if [ -z "$csv_quoted" ]; then
+                network_fields=$network_fields${network_row%%\"*}
+                csv_quoted=1
+            else
+                csv_quoted=
+            fi
+            network_row=${network_row#*\"}
+        done
+        [ -z "$continuation" ] || continue
+        [ -n "$csv_quoted" ] || network_fields=$network_fields$network_row
+        network_fields=${network_fields#*,}
+        network_fields=${network_fields#*,}
+        if [ "${network_fields%%,*}" = YES ]; then
+            managed_network=yes
+            break
+        fi
+    done <<EOF_NETWORKS
+$networks
+EOF_NETWORKS
     if [ -z "$pools" ] && [ "$managed_network" = no ]; then
         privileged incus admin init --minimal ||
             fail "Incus minimal initialization failed. Check the Incus output and retry."
