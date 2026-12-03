@@ -4,7 +4,7 @@ Serve `dist/admin/index.html` at `/admin` and `/admin/`, the admin scripts and s
 
 ## Session, errors, and writes
 
-The UI calls `GET /session` first. An authenticated owner receives `{"data":{"role":"owner"}}`. Each operation independently verifies the session and owner role. Sign-out is available to any authenticated session. All API responses use `Cache-Control: no-store`.
+The UI calls `GET /session` first. An authenticated owner receives `{"data":{"role":"owner"}}`. Every API endpoint, including the log stream, independently verifies the session and owner role, except `POST /signout`, which requires only an authenticated session. All API responses use `Cache-Control: no-store`.
 
 | HTTP | Meaning |
 | --- | --- |

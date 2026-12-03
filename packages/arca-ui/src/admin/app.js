@@ -539,6 +539,10 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
       try {
         result = await submit();
       } catch (reason) {
+        if (reason?.name === 'AbortError') {
+          if (modal.open) modal.close();
+          return;
+        }
         if (form.isConnected && !authFailure(reason)) {
           error.textContent = privateView ? 'Não foi possível concluir a ação. Tente novamente.' : reason.message;
         }
@@ -593,15 +597,25 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
           completed(result);
           return;
         }
-        const finish = mutation(resource('approvals', result.approvalId), { signal });
+        let finish = mutation(resource('approvals', result.approvalId), { signal });
         const statement = privateView ? explanation : result.statement.replace(/\p{C}/gu, (character) =>
           '[U+' + character.codePointAt(0).toString(16).toUpperCase().padStart(4, '0') + ']');
         const publicSummary = !privateView && typeof result.says === 'string' && result.says !== result.statement;
         let assertion;
-        modalForm('Confirmar com chave de acesso', node('p', 'arca-muted', publicSummary ? result.says : null),
+        modalForm('Confirmar com chave de acesso', publicSummary ? node('p', 'arca-muted', result.says) : null,
           [node('p', 'arca-muted', statement)], 'Usar chave de acesso', async () => {
             assertion ??= await ownerAssertion(result.publicKey, signal);
-            const completed = await ownerResult(await finish({ assertion }), signal);
+            let response;
+            try {
+              response = await finish({ assertion });
+            } catch (error) {
+              if (error instanceof AdminApiError) {
+                assertion = undefined;
+                finish = mutation(resource('approvals', result.approvalId), { signal });
+              }
+              throw error;
+            }
+            const completed = await ownerResult(response, signal);
             if (completed.approvalId) throw new Error('A confirmação da operação ainda está pendente.');
             return completed;
           }, completed, privateView);

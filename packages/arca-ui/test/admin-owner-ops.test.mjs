@@ -492,3 +492,105 @@ test('a passkey approval displays the signed statement as text and waits for com
   await visible(page.getByText('Cadastro aprovado.'));
   assert.equal(post('approvals/signup-approval').length, 1);
 });
+
+test('a rejected passkey approval requests a fresh assertion and key on retry', async (t) => {
+  const { page, data, writes, post } = await fixture(t);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
+    protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true,
+    isUserVerified: true, automaticPresenceSimulation: true,
+  } });
+  const credentialId = await page.evaluate(async () => {
+    const credential = await navigator.credentials.create({ publicKey: {
+      rp: { id: 'localhost', name: 'Arca' },
+      user: { id: new Uint8Array([2]), name: 'owner', displayName: 'Owner' },
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+    } });
+    return credential.id;
+  });
+  const challenge = Buffer.alloc(32, 9).toString('base64url');
+  writes.set(signupPath, () => ({
+    approvalId: 'retry-approval', says: 'Aprovar cadastro', statement: 'Aprovar cadastro',
+    publicKey: { challenge, rpId: 'localhost', userVerification: 'required',
+      allowCredentials: [{ type: 'public-key', id: credentialId }] },
+  }));
+  writes.set('approvals/retry-approval', () => {
+    if (post('approvals/retry-approval').length === 1) {
+      return { status: 409, error: { code: 'Conflict', message: 'Assinatura rejeitada. Tente novamente.' } };
+    }
+    data.customers.items[0].status = 'active';
+    data.requests.requests.shift();
+    return { state: 'done' };
+  });
+  await tab(page, 'Clientes');
+  await queue(page).click();
+  await confirm(page, page, 'Aprovar cadastro');
+  const sign = dialog(page, 'Confirmar com chave de acesso');
+  await visible(sign);
+  assert.equal(await sign.locator('p.arca-muted').count(), 1);
+  await button(sign, 'Usar chave de acesso').click();
+  await visible(sign.getByText('Assinatura rejeitada. Tente novamente.'));
+  await button(sign, 'Usar chave de acesso').click();
+  await visible(page.getByText('Cadastro aprovado.'));
+  const attempts = post('approvals/retry-approval');
+  assert.equal(attempts.length, 2);
+  assert.notEqual(attempts[0].key, attempts[1].key);
+  assert.notEqual(attempts[0].body.assertion.response.signature, attempts[1].body.assertion.response.signature);
+});
+
+test('a network failure on passkey approval reuses the signed assertion and key on retry', async (t) => {
+  const { page, data, writes, post } = await fixture(t);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
+    protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true,
+    isUserVerified: true, automaticPresenceSimulation: true,
+  } });
+  const credentialId = await page.evaluate(async () => {
+    const credential = await navigator.credentials.create({ publicKey: {
+      rp: { id: 'localhost', name: 'Arca' },
+      user: { id: new Uint8Array([3]), name: 'owner', displayName: 'Owner' },
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+    } });
+    return credential.id;
+  });
+  const challenge = Buffer.alloc(32, 11).toString('base64url');
+  writes.set(signupPath, () => ({
+    approvalId: 'net-approval', says: 'Aprovar cadastro', statement: 'Aprovar cadastro',
+    publicKey: { challenge, rpId: 'localhost', userVerification: 'required',
+      allowCredentials: [{ type: 'public-key', id: credentialId }] },
+  }));
+  writes.set('approvals/net-approval', () => {
+    data.customers.items[0].status = 'active';
+    data.requests.requests.shift();
+    return { state: 'done' };
+  });
+  const seen = [];
+  await page.route('**/admin/api/approvals/net-approval', async (route) => {
+    const req = route.request();
+    const payload = JSON.parse(req.postData());
+    seen.push({ key: req.headers()['idempotency-key'], signature: payload.assertion.response.signature });
+    if (seen.length === 1) {
+      await route.abort('failed');
+      return;
+    }
+    await route.fallback();
+  });
+  await tab(page, 'Clientes');
+  await queue(page).click();
+  await confirm(page, page, 'Aprovar cadastro');
+  const sign = dialog(page, 'Confirmar com chave de acesso');
+  await button(sign, 'Usar chave de acesso').click();
+  await visible(sign.getByText('Não foi possível se conectar à API.'));
+  await button(sign, 'Usar chave de acesso').click();
+  await visible(page.getByText('Cadastro aprovado.'));
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].key, seen[1].key);
+  assert.equal(seen[0].signature, seen[1].signature);
+  assert.equal(post('approvals/net-approval').length, 1);
+});
