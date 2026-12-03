@@ -38,13 +38,16 @@ const files = new Map([
   ['shared/tokens.css', Buffer.from(tokens)],
   ['shared/arca-ds.css', Buffer.from(readSource('arca-ds.css'))],
   ['shared/logos/triskle-three-colours.svg', readFileSync(brandFile('logo/svg/triskle-three-colours.svg'))],
-  ['self-hosted/index.html', Buffer.from(readSource('self-hosted/index.html'))],
-  ['self-hosted/app.css', Buffer.from(readSource('self-hosted/app.css'))],
-  ['self-hosted/app.js', Buffer.from([
-    ...['theme.js', 'json-render.js', 'self-hosted/app.js'].map(readSource),
-    'mountOnboarding(document, { installTheme, renderCard });\n',
-  ].join('\n'))],
 ]);
+
+for (const target of ['self-hosted', 'invitee']) {
+  for (const name of ['index.html', 'app.css']) {
+    files.set(target + '/' + name, Buffer.from(readSource(target + '/' + name)));
+  }
+  const bundle = ['theme.js', 'json-render.js', target + '/app.js'].map(readSource);
+  if (target === 'self-hosted') bundle.push('mountOnboarding(document, { installTheme, renderCard });\n');
+  files.set(target + '/app.js', Buffer.from(bundle.join('\n')));
+}
 
 for (const [name, contents] of fontFiles) files.set('shared/fonts/' + name, contents);
 
@@ -61,37 +64,50 @@ const manifest = [...files.keys()].sort().map((path) => {
 });
 files.set('manifest.sha256', Buffer.from(manifest.join('')));
 
-function checkDist() {
+function syncDist() {
   const expected = new Set(files.keys());
   const folders = new Set([...expected].flatMap((path) => {
     const parts = path.split('/');
     return parts.slice(0, -1).map((_, index) => parts.slice(0, index + 1).join('/'));
   }));
-  const root = lstatSync(dist, { throwIfNoEntry: false });
-  if (!root) return ['Missing dist/'];
-  if (!root.isDirectory()) return ['Expected a directory at dist/'];
+  const distEntry = packageFile('dist');
+  const root = lstatSync(distEntry, { throwIfNoEntry: false });
+  if (check && !root) return ['Missing dist/'];
+  if (check && !root.isDirectory()) return ['Expected a directory at dist/'];
+  if (root && !root.isDirectory()) rmSync(distEntry, { force: true });
   const issues = [];
 
   function visit(folder, prefix = '') {
     for (const entry of readdirSync(folder, { withFileTypes: true })) {
       const path = prefix + entry.name;
+      const target = new URL(encodeURIComponent(entry.name), folder);
       if (entry.isDirectory() && folders.has(path)) {
-        visit(new URL(entry.name + '/', folder), path + '/');
+        visit(new URL(target.href + '/'), path + '/');
       } else if (!entry.isFile() || !expected.delete(path)) {
-        issues.push('Unexpected ' + path);
-      } else if (!readFileSync(new URL(path, dist)).equals(files.get(path))) {
-        issues.push('Changed ' + path);
+        if (check) issues.push('Unexpected ' + path);
+        else rmSync(target, { recursive: true, force: true });
+      } else if (!readFileSync(target).equals(files.get(path))) {
+        if (check) issues.push('Changed ' + path);
+        else writeFileSync(target, files.get(path));
       }
     }
   }
 
-  visit(dist);
-  for (const path of expected) issues.push('Missing ' + path);
+  if (root?.isDirectory()) visit(dist);
+  for (const path of expected) {
+    if (check) {
+      issues.push('Missing ' + path);
+    } else {
+      const target = fileURLToPath(new URL(path, dist));
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, files.get(path));
+    }
+  }
   return issues.sort();
 }
 
+const issues = syncDist();
 if (check) {
-  const issues = checkDist();
   if (issues.length) {
     console.error(issues.join('\n'));
     process.exitCode = 1;
@@ -99,11 +115,5 @@ if (check) {
     console.log('Verified ' + manifest.length + ' assets and manifest.sha256');
   }
 } else {
-  rmSync(dist, { recursive: true, force: true });
-  for (const [path, contents] of files) {
-    const target = fileURLToPath(new URL(path, dist));
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, contents);
-  }
   console.log('Built ' + manifest.length + ' assets and manifest.sha256');
 }
