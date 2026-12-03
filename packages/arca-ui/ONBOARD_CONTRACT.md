@@ -44,8 +44,16 @@ upstream token values and maps its font URLs to the bundled files.
 | `GET /onboard/{path}` | `self-hosted/{path}` |
 | `GET /shared/{path}` | `shared/{path}` |
 
-The API is same-origin. Requests with bodies and JSON responses use
+The API requires a loopback Host and checks the Origin of browser POST
+requests against that Host. The Unix listener also requires a direct
+local peer. Requests with bodies and JSON responses use
 `Content-Type: application/json`.
+
+The PT-BR wizard goes from the skippable Arca Ark splash through arrival,
+provider selection and a short launch into Doctor chat. Reduced motion
+opens only the interactive screens. A node with a configured provider
+opens chat directly. The provider pill reopens provider selection and
+preserves the conversation. Pairing is available through the cluster API.
 
 ### `GET /api/local/bootstrap`
 
@@ -82,21 +90,28 @@ The API is same-origin. Requests with bodies and JSON responses use
 ```
 
 `idStatus.mode` is `deferred` or `ready`. `providerUrl` is the Automagik ID
-service URL supplied at runtime. In `ready` mode, the onboarding page offers
-that service's recognition and creation flow, then reads `connected` and
-`userName` from bootstrap. Each cluster peer has a string `name` and boolean
-`connected` field. The UI displays Canvas shortcuts only when `hasProjects`
-is true.
+service URL supplied at runtime. In `ready` mode, the arrival screen links
+to the HTTPS service or shows the connected identity from bootstrap. In
+`deferred` mode, the user continues locally. Each cluster peer has a string
+`name` and boolean `connected` field. The chat offers the project prompt only
+when `hasProjects` is true.
 
 ### `POST /api/local/provider`
 
 Request fields
 
-- `kind` is one of `claude-acp`, `codex-acp`, `deepseek-key` or `deepseek-account`.
-- `apiKey` is an optional string used with `deepseek-key`.
+- `kind` is one of `claude-acp`, `codex-acp` or `deepseek-key`.
+- `apiKey` is required for `deepseek-key`. The server trims it, checks it
+  through DeepSeek's authenticated models endpoint and saves it atomically
+  in `local-provider.json` with mode `0600`. Responses omit the key.
+
+For Claude Code or Codex, the server checks that the corresponding binary
+is executable on the Arca process's PATH. The wizard disables choices
+reported as unavailable by bootstrap.
 
 `200 OK` returns `{ "ok": true, "configured": true, "kind": "…", "label": "…" }`.
-`400` returns `{ "error": "…" }`.
+Errors use `{ "error": "…" }` with `400` for invalid input or unavailable
+executables, `401` for a rejected key and `502` for an upstream failure.
 
 ### `POST /api/local/cluster/join`
 
@@ -124,9 +139,31 @@ Send `{ "minutes": 15 }` or omit `minutes`. `200 OK` returns
 
 Send `{ "message": "…" }` with an optional `history` array of preceding
 turns. Each turn has a `role` of `user` or `assistant` and a string `content`.
+The message and each turn are limited to 4,000 UTF-8 bytes. The server accepts
+at most 100 turns and sends the most recent 12 to the provider.
 
 `200 OK` returns
-`{ "reply": "…", "provider": "…", "cards": [], "hasProjects": false }`.
+`{ "reply": "…", "provider": "…", "cards": [], "hasProjects": false }`,
+where `provider` is the display label. The Doctor has four read-only
+inspections.
+
+| Tool | Data |
+| --- | --- |
+| `node_status` | Node name, Arca version, Incus reachability, project and peer counts, and instance counts by status |
+| `list_projects_and_instances` | Incus project names and instance names, projects, types, statuses, and IPv4 addresses |
+| `list_services` | Managed services with Incus status, edge status and route counts by reach, or containers in the Incus `arca` project if desired state is unavailable |
+| `node_metrics` | CPU count and load averages, host memory, root filesystem capacity and host uptime |
+
+With DeepSeek, the server calls Chat Completions and returns tool results to
+the model for up to four tool rounds. Claude Code and Codex receive the
+inspection results as prompt context in a bounded subprocess with closed
+stdin. The selected provider receives the conversation and the node facts
+used to produce the answer.
+
+Errors use `{ "error": "…" }`. Invalid input or missing provider
+configuration returns `400`. Rejected DeepSeek credentials return `401`.
+A failed or timed-out model call returns `502` and chat shows the error
+while keeping the message available to retry.
 
 Each item in `cards` is a JSON Render spec with a string `root` referencing
 an entry in the `elements` object. Each element has `type` and `props`, and

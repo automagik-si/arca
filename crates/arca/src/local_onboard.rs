@@ -23,11 +23,17 @@ use tokio::sync::Mutex;
 
 use crate::adoptions::AdoptionRecord;
 
+#[path = "local_doctor.rs"]
+mod local_doctor;
+use local_doctor::DeepSeek;
+pub(crate) use local_doctor::ServiceFacts;
+
 const PROVIDER_FILE: &str = "local-provider.json";
 const MANAGED_LINK: &str = "local-link-enabled";
 const INCUS_BUDGET: Duration = Duration::from_secs(2);
 const JOIN_BUDGET: Duration = Duration::from_secs(15);
-const DOCTOR_BUDGET: Duration = Duration::from_secs(20);
+const DOCTOR_BUDGET: Duration = Duration::from_secs(60);
+const USER_LOCAL_BIN_DIRS: [&str; 4] = [".local/bin", ".cargo/bin", ".bun/bin", ".npm-global/bin"];
 const MESSAGE_LIMIT: usize = 4_000;
 const HISTORY_LIMIT: usize = 100;
 const DOCTOR_CONTEXT_LIMIT: usize = 12;
@@ -37,6 +43,10 @@ pub(crate) struct LocalOnboard {
     state_dir: PathBuf,
     incus_socket: PathBuf,
     has_managed_services: Box<dyn Fn() -> bool + Send + Sync>,
+    service_facts: Box<dyn Fn() -> Option<ServiceFacts> + Send + Sync>,
+    provider_path: Option<std::ffi::OsString>,
+    provider_home: Option<PathBuf>,
+    deepseek: DeepSeek,
     link_config: arca_link::Config,
     managed_link: Mutex<Option<Link>>,
 }
@@ -46,6 +56,7 @@ impl LocalOnboard {
         cfg: &crate::config::NodeConfig,
         node_name: String,
         has_managed_services: impl Fn() -> bool + Send + Sync + 'static,
+        service_facts: impl Fn() -> Option<ServiceFacts> + Send + Sync + 'static,
     ) -> Self {
         let mut link_config = cfg.link.clone().unwrap_or_default();
         link_config
@@ -60,6 +71,10 @@ impl LocalOnboard {
             state_dir: cfg.state_dir.clone(),
             incus_socket: cfg.incus.socket.clone(),
             has_managed_services: Box::new(has_managed_services),
+            service_facts: Box::new(service_facts),
+            provider_path: env::var_os("PATH"),
+            provider_home: env::var_os("HOME").map(PathBuf::from),
+            deepseek: DeepSeek::new("https://api.deepseek.com"),
             link_config,
             managed_link: Mutex::new(None),
         }
@@ -292,7 +307,6 @@ enum ProviderKind {
     ClaudeAcp,
     CodexAcp,
     DeepseekKey,
-    DeepseekAccount,
 }
 
 impl ProviderKind {
@@ -300,8 +314,15 @@ impl ProviderKind {
         match self {
             Self::ClaudeAcp => "Claude Code (ACP)",
             Self::CodexAcp => "Codex (ACP)",
-            Self::DeepseekKey => "DeepSeek (API key)",
-            Self::DeepseekAccount => "DeepSeek (account)",
+            Self::DeepseekKey => "DeepSeek (chave API)",
+        }
+    }
+
+    fn acp(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::ClaudeAcp => Some(("claude", "Claude Code não está instalado nesta máquina.")),
+            Self::CodexAcp => Some(("codex", "Codex não está instalado nesta máquina.")),
+            Self::DeepseekKey => None,
         }
     }
 }
@@ -345,17 +366,21 @@ async fn set_provider(
     body: Result<Json<Provider>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let mut provider = input(body)?;
-    if provider.kind == ProviderKind::DeepseekKey {
-        let key = provider.api_key.as_deref().unwrap_or_default().trim();
-        if key.is_empty() || key.len() > 4096 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(ApiError::bad("A valid DeepSeek API key is required."));
+    if let Some((program, missing)) = provider.kind.acp() {
+        if local.executable(program).is_none() {
+            return Err(ApiError::bad(missing));
         }
-        provider.api_key = Some(key.to_owned());
-    } else {
         provider.api_key = None;
+    } else {
+        let key = provider.api_key.as_deref().unwrap_or_default().trim();
+        if !valid_api_key(key) {
+            return Err(ApiError::bad("Informe uma chave API DeepSeek válida."));
+        }
+        local.deepseek.validate(key).await?;
+        provider.api_key = Some(key.to_owned());
     }
     let kind = provider.kind;
-    let failed = || ApiError::internal("Provider settings could not be saved.");
+    let failed = || ApiError::internal("Não foi possível salvar o provedor de IA.");
     let bytes = serde_json::to_vec(&provider).map_err(|_| failed())?;
     tokio::task::spawn_blocking(move || atomic_private(&local.state_dir, PROVIDER_FILE, &bytes))
         .await
@@ -366,15 +391,31 @@ async fn set_provider(
     ))
 }
 
-fn executable_on_path(executable: &str) -> bool {
-    env::var_os("PATH").is_some_and(|path| {
-        env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .any(|dir| {
-                let path = dir.join(executable);
+fn valid_api_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 4096 && key.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+impl LocalOnboard {
+    fn executable(&self, executable: &str) -> Option<PathBuf> {
+        let path_dirs = self
+            .provider_path
+            .as_ref()
+            .into_iter()
+            .flat_map(env::split_paths)
+            .filter(|dir| dir.is_absolute());
+        let home_dirs = self
+            .provider_home
+            .as_ref()
+            .filter(|home| home.is_absolute())
+            .into_iter()
+            .flat_map(|home| USER_LOCAL_BIN_DIRS.iter().map(move |sub| home.join(sub)));
+        path_dirs
+            .chain(home_dirs)
+            .map(|dir| dir.join(executable))
+            .find(|path| {
                 path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
             })
-    })
+    }
 }
 
 #[derive(Serialize)]
@@ -419,8 +460,8 @@ async fn bootstrap(State(local): State<Arc<LocalOnboard>>) -> Result<Json<Value>
             "kind": kind,
             "label": kind.map(ProviderKind::label),
             "detectedAcp": [
-                {"id": ProviderKind::ClaudeAcp, "label": ProviderKind::ClaudeAcp.label(), "available": executable_on_path("claude")},
-                {"id": ProviderKind::CodexAcp, "label": ProviderKind::CodexAcp.label(), "available": executable_on_path("codex")}
+                {"id": ProviderKind::ClaudeAcp, "label": ProviderKind::ClaudeAcp.label(), "available": local.executable("claude").is_some()},
+                {"id": ProviderKind::CodexAcp, "label": ProviderKind::CodexAcp.label(), "available": local.executable("codex").is_some()}
             ]
         },
         "cluster": {"linked": !facts.peers.is_empty(), "peerCount": facts.peers.len(), "peers": facts.peers}
@@ -507,70 +548,6 @@ struct ChatTurn {
     content: String,
 }
 
-fn doctor_status(node: &str, facts: &NodeFacts) -> String {
-    let incus = if facts.incus_ready {
-        "responde"
-    } else {
-        "indisponível"
-    };
-    let projects = if facts.has_projects {
-        "encontrados"
-    } else {
-        "nenhum encontrado"
-    };
-    format!(
-        "Nó {node}. Incus: {incus}. Projetos ou serviços: {projects}. Pares na malha: {}.",
-        facts.peers.len()
-    )
-}
-
-async fn deepseek_reply(key: &str, request: &DoctorRequest, status: &str) -> Option<String> {
-    let roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .ok()?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    let client = reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(DOCTOR_BUDGET)
-        .build()
-        .ok()?;
-    let prompt = format!(
-        "Você é o Doctor do Arca. Responda em português do Brasil, de forma breve e prática. Use o estado do nó informado, indique quando não souber e nunca alegue ter executado ações. Estado: {status}"
-    );
-    let mut messages = vec![json!({"role": "system", "content": prompt})];
-    messages.extend(request.recent_history().iter().map(|turn| json!(turn)));
-    messages.push(json!({"role": "user", "content": request.message}));
-    let mut response = client
-        .post("https://api.deepseek.com/chat/completions")
-        .bearer_auth(key)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(
-            json!({"model": "deepseek-chat", "messages": messages, "max_tokens": 512}).to_string(),
-        )
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if bytes.len() + chunk.len() > 64 * 1024 {
-            return None;
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let reply: Value = serde_json::from_slice(&bytes).ok()?;
-    let reply = reply["choices"][0]["message"]["content"].as_str()?.trim();
-    (!reply.is_empty()).then(|| reply.replace(key, "[redigido]"))
-}
-
 async fn doctor(
     State(local): State<Arc<LocalOnboard>>,
     body: Result<Json<DoctorRequest>, JsonRejection>,
@@ -585,50 +562,29 @@ async fn doctor(
             .any(|turn| turn.content.len() > MESSAGE_LIMIT)
     {
         return Err(ApiError::bad(
-            "The message or chat history is out of bounds.",
+            "A mensagem ou o histórico excede os limites da conversa.",
         ));
     }
-    let facts = local.clone().facts().await?;
-    let status = doctor_status(&local.node_name, &facts);
-    let mut deepseek_unavailable = false;
-    if let Some(Provider {
-        kind: ProviderKind::DeepseekKey,
-        api_key: Some(key),
-    }) = read_provider(&local.state_dir)
-        && !key.is_empty()
-    {
-        if let Ok(Some(reply)) =
-            tokio::time::timeout(DOCTOR_BUDGET, deepseek_reply(&key, &request, &status)).await
-        {
-            return Ok(Json(
-                json!({"reply": reply, "provider": "deepseek-key", "cards": [], "hasProjects": facts.has_projects}),
-            ));
+    let unconfigured =
+        || ApiError::bad("Configure um provedor de IA antes de conversar com o Doctor.");
+    let provider = read_provider(&local.state_dir).ok_or_else(unconfigured)?;
+    let reply = match provider.kind.acp() {
+        Some((program, missing)) => {
+            let path = local
+                .executable(program)
+                .ok_or(ApiError(StatusCode::BAD_GATEWAY, missing))?;
+            local_doctor::acp_reply(local, provider.kind, path, &request).await?
         }
-        deepseek_unavailable = true;
-    }
-
-    let message = request.message.to_lowercase();
-    let guidance = if ["cluster", "pair", "pare", "malha"]
-        .iter()
-        .any(|word| message.contains(word))
-    {
-        "Na seção de cluster, gere um link para outro nó ou cole o link recebido. Use o link antes que ele expire."
-    } else {
-        "Você pode consultar o estado do nó, configurar um provedor ou parear outro nó pela interface local."
+        None => {
+            let key = provider
+                .api_key
+                .as_deref()
+                .filter(|key| valid_api_key(key))
+                .ok_or_else(unconfigured)?;
+            local_doctor::deepseek_reply(local, key, &request).await?
+        }
     };
-    let incus_guidance = if facts.incus_ready {
-        ""
-    } else {
-        " Confira se o Incus está rodando e se o usuário do Arca tem acesso ao socket configurado."
-    };
-    let mode = if deepseek_unavailable {
-        "A consulta ao DeepSeek falhou. Resposta do Doctor local."
-    } else {
-        "Resposta do Doctor local."
-    };
-    Ok(Json(
-        json!({"reply": format!("{mode} {status} {guidance}{incus_guidance}"), "provider": "local", "cards": [], "hasProjects": facts.has_projects}),
-    ))
+    Ok(Json(json!(reply)))
 }
 
 #[cfg(test)]

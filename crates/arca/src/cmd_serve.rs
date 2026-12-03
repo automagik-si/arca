@@ -987,6 +987,15 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                 })
             }
         },
+        {
+            let kernel = Arc::clone(&kernel);
+            move || {
+                let kernel = kernel.try_lock().ok()?;
+                Some(crate::local_onboard::ServiceFacts::from_entries(
+                    kernel.entries(),
+                ))
+            }
+        },
     ));
     let local_router = Arc::clone(&local).router();
     let loopback_router = loopback_router.merge(local_router.clone());

@@ -1651,7 +1651,7 @@ static VERBS: [Verb; 111] = [
     },
     Verb {
         name: "route_add",
-        summary: "Serve a hostname over HTTPS from this node's edge to an Incus instance and TCP port. On host HTTPS, private (default) allows RFC1918 and 100.64.0.0/10, and lan allows only RFC1918. Public routes use the configured Cloudflare tunnel with managed DNS, or direct HTTPS. Tailnet routes use embedded Tailscale and get Tailscale certificates for .ts.net names. Direct HTTPS and custom tailnet names use Cloudflare DNS-01. An Arca service needs a link from the edge. Reusing a hostname updates its target. Arca records the route, applies the edge firewall and reloads Caddy. The answer reports reload and sync failures. From an approved proposal or a doctor token.",
+        summary: "Serve a hostname from this node's edge to an Incus instance or Firecracker workspace on one TCP port. Private (default) allows RFC1918 and 100.64.0.0/10 over host HTTPS, lan allows RFC1918, and tailnet uses embedded Tailscale. Public uses a configured Cloudflare tunnel or direct HTTPS. With a tunnel, adopt_unmanaged_dns explicitly adopts the hostname's unmanaged CNAME once. A node Incus service needs an edge link. A workspace firewall opens only this port from the edge. Reusing the hostname replaces the route. Requires a doctor token or owner approval.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1666,7 +1666,7 @@ static VERBS: [Verb; 111] = [
     },
     Verb {
         name: "route_remove",
-        summary: "Stop serving a hostname from this node's edge: its site leaves the edge's config, Caddy is reloaded and the edge's firewall no longer opens its target for it. The instance itself is not touched. A hostname with no route still has the config written again and reloaded, so a remove whose reload failed is retried by removing again. Runs from an approved proposal or a doctor token.",
+        summary: "Stop serving a hostname from this node's edge. Arca reloads Caddy and closes this route's access to the backend, including the workspace firewall grant if no other route uses it. Removing an absent hostname rewrites and reloads the config so a failed reload can be retried. Requires a doctor token or owner approval.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1741,7 +1741,7 @@ static VERBS: [Verb; 111] = [
     },
     Verb {
         name: "ingress_sync",
-        summary: "Refresh route target IPv4 addresses, rewrite the edge config, reload Caddy when running, and reconcile public Cloudflare ingress and managed DNS.",
+        summary: "Refresh route addresses from Incus or Firecracker workspace records, reapply running workspace firewalls, reload the running edge, and reconcile Cloudflare ingress and managed DNS. With a configured tunnel, adopt_hostnames explicitly adopts unmanaged CNAMEs for the listed current public routes once. Requires a doctor token.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1750,7 +1750,7 @@ static VERBS: [Verb; 111] = [
         output_key: None,
         summary_text: summary_ingress_sync,
         cut: no_cut,
-        params: empty_params,
+        params: ingress_sync_params,
         result: ingress_sync_result,
         target: Target::Node,
     },
@@ -2267,14 +2267,19 @@ fn route_add_params() -> Value {
         "additionalProperties": false,
         "properties": {
             "hostname": hostname_schema(),
+            "adopt_unmanaged_dns": {
+                "description": "With public reach and a configured Cloudflare tunnel, adopt an unmanaged CNAME for this exact hostname once.",
+                "type": "boolean",
+                "default": false
+            },
             "instance": {
-                "description": "The Incus instance that serves the route, on this node.",
+                "description": "The Incus instance or Firecracker workspace that serves the route on this node.",
                 "maxLength": 63,
                 "minLength": 1,
                 "type": "string"
             },
             "project": {
-                "description": "The instance's Incus project. Default: the node's service project.",
+                "description": "The backend's project. Default: the node's service project.",
                 "maxLength": 63,
                 "minLength": 1,
                 "type": "string"
@@ -2292,6 +2297,20 @@ fn route_add_params() -> Value {
             }
         },
         "required": ["hostname", "instance", "port"],
+        "type": "object"
+    })
+}
+fn ingress_sync_params() -> Value {
+    json!({
+        "additionalProperties": false,
+        "properties": {
+            "adopt_hostnames": {
+                "description": "With a configured Cloudflare tunnel, adopt unmanaged CNAMEs once for these existing public route hostnames.",
+                "type": "array",
+                "items": hostname_schema(),
+                "default": []
+            }
+        },
         "type": "object"
     })
 }

@@ -206,8 +206,15 @@ impl ServiceHandler {
     pub(super) fn put(&self, configs: &[ServiceConfig], now: u64) -> Result<(), CallError> {
         let changes = configs.iter().map(change).collect::<Result<Vec<_>, _>>()?;
         if matches!(self.verb, "service_connect" | "service_disconnect") {
-            for config in configs.iter().filter(|config| config.backend.is_some()) {
-                crate::workspace::sync_network(&self.cfg, config)?;
+            let mut workspaces = configs
+                .iter()
+                .filter(|config| config.backend.is_some())
+                .peekable();
+            if workspaces.peek().is_some() {
+                let edge = crate::workspace::edge(lock(&self.kernel)?.entries());
+                for config in workspaces {
+                    crate::workspace::sync_network(&self.cfg, config, edge.as_ref())?;
+                }
             }
         }
         let outcomes = lock(&self.kernel)?

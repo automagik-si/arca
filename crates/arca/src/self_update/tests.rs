@@ -574,12 +574,99 @@ fn a_node_on_the_newest_release_changes_nothing_and_journals_the_look() {
     assert_eq!(journal_steps(&m.state), ["check"]);
     let state = read_state(&m.state).expect("a state");
     assert_eq!(state["result"], "up-to-date");
+    assert_eq!(state["available"], "1.0.0");
     assert_eq!(state["failed"], false);
     assert!(!alert_input(&m.state, 1).value.failed);
     let status = status_json(&UpdateConfig::default(), &m.state);
-    assert_eq!(status["available"], "1.0.0");
     assert_eq!(status["lastResult"], "up-to-date");
     assert_eq!(status["current"], env!("CARGO_PKG_VERSION"));
+}
+
+fn status_for_saved_check(available: Option<&str>, result: &str, reason: Option<&str>) -> Value {
+    let mut state = json!({
+        "result": result,
+        "reason": reason,
+    });
+    if let Some(version) = available {
+        state["available"] = json!(version);
+    }
+    status_for_saved_state(state)
+}
+
+fn status_for_saved_state(mut state: Value) -> Value {
+    let dir = scratch("status");
+    let path = dir.0.join(UPDATE_DIR).join(STATE_FILE);
+    state["checkedAtMs"] = json!(1000);
+    let saved = state.to_string();
+    write_private(&path, &saved).expect("save the check");
+
+    let status = status_json(&UpdateConfig::default(), &dir.0);
+    assert_eq!(status["current"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(status["lastCheckAt"], state["checkedAtMs"]);
+    assert_eq!(status["lastResult"], state["result"]);
+    assert_eq!(fs::read_to_string(&path).expect("saved check"), saved);
+    status
+}
+
+#[test]
+fn status_hides_a_saved_release_older_than_the_running_program() {
+    let status = status_for_saved_check(Some("0.0.0"), "unsigned", Some("the release is unsigned"));
+    assert_eq!(status["available"], Value::Null);
+    assert_eq!(status["lastReason"], "the release is unsigned");
+}
+
+#[test]
+fn status_keeps_the_saved_reason_for_a_rolled_back_release() {
+    let reason = "the service did not come back after the update";
+    let status = status_for_saved_state(json!({
+        "available": "0.0.0",
+        "result": "rolled-back",
+        "reason": reason,
+        "failed": true,
+        "rolledBack": "0.0.0",
+    }));
+    assert_eq!(status["available"], Value::Null);
+    assert_eq!(status["failed"], true);
+    assert_eq!(status["lastReason"], reason);
+}
+
+#[test]
+fn status_keeps_a_null_reason_for_an_up_to_date_check() {
+    let status = status_for_saved_check(Some(env!("CARGO_PKG_VERSION")), "up-to-date", None);
+    assert_eq!(status["available"], Value::Null);
+    assert_eq!(status["lastReason"], Value::Null);
+}
+
+#[test]
+fn status_keeps_the_saved_reason_after_installing_the_running_version() {
+    let reason = "the update completed";
+    let status = status_for_saved_check(Some(env!("CARGO_PKG_VERSION")), "updated", Some(reason));
+    assert_eq!(status["available"], Value::Null);
+    assert_eq!(status["lastReason"], reason);
+}
+
+#[test]
+fn status_shows_a_saved_release_newer_than_the_running_program() {
+    let major: u64 = env!("CARGO_PKG_VERSION_MAJOR").parse().expect("major");
+    let newer = format!("{}.0.0", major + 1);
+    let status = status_for_saved_check(Some(&newer), "unsigned", Some("the release is unsigned"));
+    assert_eq!(status["available"], newer);
+    assert_eq!(status["lastReason"], "the release is unsigned");
+}
+
+#[test]
+fn status_keeps_a_missing_saved_release_as_null() {
+    let status = status_for_saved_check(None, "unsigned", Some("the release is unsigned"));
+    assert_eq!(status["available"], Value::Null);
+    assert_eq!(status["lastReason"], "the release is unsigned");
+}
+
+#[test]
+fn status_keeps_an_unparsable_saved_release_as_written() {
+    let status =
+        status_for_saved_check(Some("unknown"), "unsigned", Some("the release is unsigned"));
+    assert_eq!(status["available"], "unknown");
+    assert_eq!(status["lastReason"], "the release is unsigned");
 }
 
 #[test]

@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="pt-BR">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Arca · Local setup</title>
+  <title>Arca · Configuração local</title>
   <link rel="icon" type="image/png" sizes="32x32" href="/shared/arca-ark/favicon-32.png">
   <link rel="icon" type="image/svg+xml" sizes="any" href="/shared/arca-ark/favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="/shared/arca-ark/apple-touch-icon-180.png">
@@ -18,104 +18,101 @@
   <div class="ark-splash" data-ark-splash hidden>
     <canvas aria-hidden="true"></canvas>
     <button class="arca-button arca-button-quiet arca-button-small splash-skip" type="button">
-      Skip intro <span aria-hidden="true">→</span>
+      Pular introdução <span aria-hidden="true">→</span>
     </button>
   </div>
   <header id="app-header" class="app-header">
     <div id="chat-heading" class="chat-heading" hidden>
       <span class="ark-logo header-logo" role="img" aria-label="Arca"></span>
-      <h1 id="doctor-title" tabindex="-1">Local Doctor</h1>
+      <h1 id="doctor-title" tabindex="-1">Doctor local</h1>
     </div>
     <button id="theme-toggle" class="arca-button arca-button-quiet arca-button-small" type="button"
-      aria-pressed="false">Dark mode</button>
+      aria-pressed="false">Tema escuro</button>
   </header>
 
   <main id="stage" class="stage">
-    <section id="wizard" class="screen wizard" aria-label="Local setup">
+    <section id="wizard" class="screen wizard" aria-label="Configuração inicial do Arca">
       <div class="wizard-shell">
+        <div id="wizard-progress" class="wizard-progress" role="img" aria-label="Etapa 2 de 2" hidden>
+          <span></span><span></span>
+        </div>
         <span class="ark-logo wizard-logo" data-ark-splash-home role="img" aria-label="Arca"></span>
         <p id="node-pill" class="arca-pill node-pill" hidden></p>
-        <div id="wizard-progress" class="wizard-progress" role="img" hidden>
-          <span></span><span></span><span></span>
-        </div>
 
         <section id="loading-step" class="wizard-step">
-          <h1 class="arca-title" tabindex="-1">Opening Arca</h1>
-          <p id="bootstrap-status" class="step-description" role="status">Reading this node’s setup.</p>
+          <h1 class="arca-title" tabindex="-1">Abrindo o Arca</h1>
+          <p id="bootstrap-status" class="step-description" role="status">Lendo a configuração do nó…</p>
           <button id="retry-bootstrap" class="arca-button arca-button-primary step-action" type="button"
-            hidden>Try again</button>
+            hidden>Tentar novamente</button>
         </section>
 
         <section id="identity-step" class="wizard-step" hidden>
-          <h1 class="arca-title" tabindex="-1">Welcome to Arca</h1>
+          <h1 class="arca-title" tabindex="-1">Seu Arca está pronto pra começar</h1>
           <p id="identity-description" class="step-description"></p>
-          <div id="identity-connect" class="identity-connect" hidden>
-            <img class="identity-mark" src="/shared/logos/triskle-three-colours.svg" width="104" height="104" alt="">
-            <a id="identity-link" class="arca-button" target="_blank" rel="noreferrer">
-              Connect or create your Automagik ID <span aria-hidden="true">↗</span>
+          <div id="identity-connect" class="choice-group" hidden>
+            <a id="identity-link" class="choice" target="_blank" rel="noreferrer">
+              <span class="choice-icon" aria-hidden="true">
+                <img src="/shared/logos/triskle-three-colours.svg" width="22" height="22" alt="">
+              </span>
+              <span class="choice-copy">
+                <strong>Conectar ou criar seu Automagik ID</strong>
+                <span>Use o mesmo ID em toda a família Automagik.</span>
+              </span>
+              <span class="choice-arrow" aria-hidden="true">↗</span>
             </a>
           </div>
           <button id="continue-identity" class="arca-button arca-button-primary step-action" type="button">
-            Continue <span aria-hidden="true">→</span>
+            Continuar neste nó <span aria-hidden="true">→</span>
           </button>
         </section>
 
         <section id="provider-step" class="wizard-step" hidden>
-          <h1 class="arca-title" tabindex="-1">Choose your AI provider</h1>
-          <p class="step-description">Give your local Doctor a provider to work with.</p>
-          <div id="provider-choices" class="choice-group" role="group" aria-label="AI providers">
-            <button class="choice" type="button" data-provider="claude-acp">
-              <span class="choice-icon choice-lilac" aria-hidden="true">Cl</span>
+          <h1 class="arca-title" tabindex="-1">Qual IA o Doctor deve usar?</h1>
+          <p class="step-description">Como o Doctor roda aqui na sua máquina, escolha o provedor.</p>
+          <div id="provider-choices" class="choice-group" role="group" aria-label="Provedores locais">
+            <button class="choice" type="button" data-provider="claude-acp" disabled>
+              <span class="choice-icon" aria-hidden="true">C</span>
               <span class="choice-copy">
-                <strong>Claude Code (ACP) <span class="detected" hidden>Detected</span></strong>
-                <span>Use the Claude Code agent on this node.</span>
+                <strong>Claude Code (ACP) <span class="detected" hidden>✓ Encontrado</span></strong>
+                <span class="availability" data-available="Usa o Claude Code desta máquina.">Não instalado nesta máquina</span>
               </span>
-              <span class="choice-arrow" aria-hidden="true">→</span>
+              <span class="choice-arrow" aria-hidden="true">›</span>
             </button>
-            <button class="choice" type="button" data-provider="codex-acp">
-              <span class="choice-icon" aria-hidden="true">Cx</span>
+            <button class="choice" type="button" data-provider="codex-acp" disabled>
+              <span class="choice-icon" aria-hidden="true">G</span>
               <span class="choice-copy">
-                <strong>Codex (ACP) <span class="detected" hidden>Detected</span></strong>
-                <span>Use the Codex agent on this node.</span>
+                <strong>Codex (ACP) <span class="detected" hidden>✓ Encontrado</span></strong>
+                <span class="availability" data-available="Usa o Codex desta máquina.">Não instalado nesta máquina</span>
               </span>
-              <span class="choice-arrow" aria-hidden="true">→</span>
+              <span class="choice-arrow" aria-hidden="true">›</span>
             </button>
+          </div>
+          <div class="choice-group">
             <button id="deepseek-choice" class="choice" type="button" aria-controls="provider-key-form"
               aria-expanded="false">
-              <span class="choice-icon choice-cyan" aria-hidden="true">Ds</span>
-              <span class="choice-copy">
-                <strong>DeepSeek</strong>
-                <span>Connect with an API key.</span>
+              <span class="choice-icon choice-cyan" aria-hidden="true">
+                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                  stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="8" cy="15" r="5"/><path d="m12 11 7-7 2 2-2 2 1.5 1.5"/>
+                </svg>
               </span>
-              <span class="choice-arrow" aria-hidden="true">→</span>
+              <span class="choice-copy">
+                <strong>Colar chave API DeepSeek</strong>
+                <span>Use uma chave própria, salva nesta máquina.</span>
+              </span>
+              <span class="choice-arrow" aria-hidden="true">›</span>
             </button>
-          </div>
-          <form id="provider-key-form" class="inline-form" autocomplete="off" hidden>
-            <label for="provider-key">DeepSeek API key</label>
-            <input id="provider-key" class="arca-field" type="password" autocomplete="off" spellcheck="false"
-              required>
-            <button class="arca-button arca-button-primary" type="submit">Use DeepSeek</button>
-          </form>
-          <p id="provider-error" class="arca-error step-feedback" role="alert"></p>
-        </section>
-
-        <section id="cluster-step" class="wizard-step" hidden>
-          <h1 class="arca-title" tabindex="-1">Connect your cluster</h1>
-          <p class="step-description">Join your personal cluster or start with this node on its own.</p>
-          <div id="wizard-pairing" class="pairing-slot">
-            <form id="pairing-form" class="inline-form" autocomplete="off">
-              <label for="pairing-link">Pairing link</label>
-              <p id="pairing-help" class="field-help">Paste the link printed by <code>arca link pair</code>.</p>
-              <input id="pairing-link" class="arca-field" type="text" inputmode="url" autocomplete="off"
-                autocapitalize="off" spellcheck="false" aria-describedby="pairing-help" required>
-              <button class="arca-button arca-button-primary" type="submit">Join cluster</button>
-              <p id="pairing-error" class="arca-error" role="alert"></p>
+            <form id="provider-key-form" class="inline-form" autocomplete="off" hidden>
+              <label for="provider-key">Chave API DeepSeek</label>
+              <input id="provider-key" class="arca-field" type="password" placeholder="sk-…"
+                autocomplete="off" spellcheck="false" maxlength="4096" required>
+              <button class="arca-button arca-button-primary" type="submit">Conectar e abrir</button>
             </form>
           </div>
-          <div class="cluster-status" data-cluster-status role="status"></div>
-          <button id="continue-cluster" class="arca-button arca-button-quiet step-action" type="button">
-            Continue standalone <span aria-hidden="true">→</span>
-          </button>
+          <p id="provider-status" class="step-feedback arca-muted" role="status"></p>
+          <p id="provider-error" class="arca-error step-feedback" role="alert"></p>
+          <button id="back-from-provider" class="arca-button arca-button-quiet arca-button-small step-action"
+            type="button">← Voltar</button>
         </section>
       </div>
     </section>
@@ -123,57 +120,53 @@
     <section id="launch" class="screen launch" aria-labelledby="launch-title" hidden>
       <div class="launch-inner">
         <canvas id="launch-flight" aria-hidden="true"></canvas>
-        <svg aria-hidden="true" class="launch-scribble" viewBox="0 0 128 16">
-          <polyline class="scribble-track" points="2,9 24,7 42,10 63,6 86,8 105,6 126,8"></polyline>
-          <polyline class="scribble-fill" pathLength="1" points="2,9 24,7 42,10 63,6 86,8 105,6 126,8"></polyline>
-        </svg>
-        <h1 id="launch-title" tabindex="-1">Opening your local Doctor</h1>
-        <p id="launch-detail" class="arca-muted"></p>
+        <div class="launch-caption">
+          <svg aria-hidden="true" class="launch-scribble" viewBox="0 0 112 14">
+            <polyline class="scribble-track" pathLength="1" points="3 10 10 4 13 10 21 4 24 10 32 4 35 10 43 4 46 10 54 4 57 10 65 4 68 10 76 4 79 10 87 4 90 10 98 4 101 10 109 4"/>
+            <polyline class="scribble-fill" pathLength="1" points="3 10 10 4 13 10 21 4 24 10 32 4 35 10 43 4 46 10 54 4 57 10 65 4 68 10 76 4 79 10 87 4 90 10 98 4 101 10 109 4"/>
+          </svg>
+          <h1 id="launch-title" tabindex="-1">Ligando seu Doctor…</h1>
+          <p id="launch-detail" class="arca-muted"></p>
+        </div>
       </div>
     </section>
 
     <section id="chat" class="screen chat" aria-labelledby="doctor-title" hidden>
-      <div class="chat-thread">
-        <div class="chat-receipt">
-          <p><strong id="chat-node"></strong> <span id="chat-provider" class="arca-muted"></span></p>
-          <div class="cluster-status" data-cluster-status role="status"></div>
+      <div class="chat-body">
+        <div class="chat-thread">
+          <div class="chat-receipt">
+            <div class="chat-node-meta">
+              <span id="chat-node-icon" class="chat-node-icon" aria-hidden="true"></span>
+              <div><strong id="chat-node"></strong><p id="chat-node-status" class="arca-muted"></p></div>
+            </div>
+            <button id="chat-provider" class="arca-pill provider-pill" type="button"></button>
+          </div>
+          <div id="conversation" class="conversation" role="log" aria-label="Conversa com o Doctor">
+            <div class="doctor-message">
+              <div class="doctor-byline"><span class="doctor-mark" aria-hidden="true">D</span>Doctor</div>
+              <p>Posso consultar o estado deste nó. O que você quer montar primeiro?</p>
+            </div>
+          </div>
+          <div class="starters" role="group" aria-label="Sugestões de perguntas">
+            <button class="arca-button arca-button-small" type="button" data-message="Como está este nó?">
+              Como está este nó?
+            </button>
+            <button class="arca-button arca-button-small" type="button" data-message="Quais serviços estão rodando?">
+              Quais serviços estão rodando?
+            </button>
+            <button id="projects-starter" class="arca-button arca-button-small" type="button"
+              data-message="Quais são os projetos deste nó?" hidden>Ver projetos</button>
+          </div>
         </div>
-        <div id="conversation" class="conversation" role="log" aria-label="Doctor conversation">
-          <div class="bubble bubble-doctor">I’m your local Doctor. Ask me about this node or tell me what you’d like to set up.</div>
-        </div>
-        <div class="starters" role="group" aria-label="Conversation starters">
-          <button class="arca-button arca-button-small" type="button" data-message="Check this node">
-            Check this node
-          </button>
-          <button class="arca-button arca-button-small" type="button" data-message="What can I set up?">
-            What can I set up?
-          </button>
-          <button id="projects-starter" class="arca-button arca-button-small" type="button"
-            data-message="Show my projects" hidden>Show my projects</button>
-          <button id="chat-join" class="arca-button arca-button-small" type="button" aria-controls="chat-pairing"
-            aria-expanded="false" hidden>Join a cluster</button>
-        </div>
-        <section id="chat-pairing" class="pairing-slot" aria-labelledby="chat-pairing-title" hidden>
-          <h2 id="chat-pairing-title">Join a cluster</h2>
-          <div id="chat-pairing-form"></div>
-          <button id="close-pairing" class="arca-button arca-button-quiet arca-button-small"
-            type="button">Back to chat</button>
-        </section>
       </div>
       <div class="chat-foot">
         <form id="chat-form" class="composer" autocomplete="off">
-          <textarea id="chat-message" aria-label="Message the local Doctor" placeholder="Message Doctor"
-            rows="1" required></textarea>
-          <button id="voice-button" class="arca-button arca-button-quiet arca-button-small icon-button"
-            type="button" aria-label="Voice input">
-            <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor"
-              stroke-width="1.7" stroke-linecap="round">
-              <rect x="9" y="3" width="6" height="12" rx="3"></rect>
-              <path d="M5 11a7 7 0 0 0 14 0m-7 7v3m-3 0h6"></path>
-            </svg>
-          </button>
-          <button id="send-message" class="arca-button arca-button-primary arca-button-small" type="submit">
-            Send <span aria-hidden="true">↑</span>
+          <textarea id="chat-message" aria-label="Mensagem para o Doctor" placeholder="Pergunte ao Doctor…"
+            rows="1" maxlength="4000" required></textarea>
+          <button id="send-message" class="arca-button arca-button-primary arca-button-small" type="submit"
+            aria-label="Enviar">
+            <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-7 7 7-7 7 7"/></svg>
           </button>
         </form>
         <p id="chat-status" class="chat-feedback" role="status"></p>

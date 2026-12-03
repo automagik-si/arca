@@ -84,10 +84,8 @@ fn config() -> Value {
     json!({"account_id":ACCOUNT,"tunnel_id":TUNNEL,"internal_port":8181})
 }
 
-fn approve_setup(rig: &Rig, args: Value) -> arca::kernel::ApprovedAction {
-    use arca::handlers::{ActionSlot, action_statement, approve_action, plan_handlers_served};
-
-    let passkey = webauthn::SoftPasskey::from_seed(7);
+fn propose_setup(rig: &Rig, args: Value) -> Value {
+    use arca::handlers::{ActionSlot, plan_handlers_served};
     let handlers = plan_handlers_served(
         rig.kernel.clone(),
         Arc::new(|| NOW),
@@ -106,9 +104,15 @@ fn approve_setup(rig: &Rig, args: Value) -> arca::kernel::ApprovedAction {
         tools: None,
         limits: Default::default(),
     };
-    let proposal = handlers["action_propose"]
+    handlers["action_propose"]
         .call(json!({"action":"ingress_setup", "args":args}), &viewer)
-        .unwrap();
+        .unwrap()
+}
+
+fn approve_setup_proposal(rig: &Rig, proposal: &Value) -> arca::kernel::ApprovedAction {
+    use arca::handlers::{action_statement, approve_action};
+
+    let passkey = webauthn::SoftPasskey::from_seed(7);
     let id = proposal["id"].as_str().unwrap();
     let statement = action_statement(
         "node1",
@@ -137,7 +141,7 @@ fn setup_executor(rig: &Rig) -> arca::handlers::ActionExecutor {
 }
 
 fn approved_setup(rig: &Rig, args: Value) -> Value {
-    let approved = approve_setup(rig, args);
+    let approved = approve_setup_proposal(rig, &propose_setup(rig, args));
     let result = setup_executor(rig)
         .run(&approved.action, &approved.args, &approved.grant)
         .unwrap();
@@ -173,6 +177,88 @@ fn add(rig: &Rig, hostname: &str, instance: &str, reach: &str) -> Value {
 
 fn files(rig: &Rig, path: &str) -> String {
     String::from_utf8(rig.fake.service_files()[&format!("{PROJECT}/edge:{path}")].clone()).unwrap()
+}
+
+#[test]
+fn approved_setup_binds_edge_registry_and_private_destinations_across_journal_reload() {
+    use arca::action_proposal::ActionProposalStore;
+    use arca::config::ServiceDestination;
+    use arca_netproject::destination::Destination;
+
+    let (mut rig, _owner) = ingress_rig();
+    let destination = Destination {
+        address: std::net::Ipv4Addr::new(100, 64, 0, 20),
+        port: 8443,
+    };
+    Arc::make_mut(&mut rig.cfg)
+        .kernel
+        .service_destinations
+        .push(ServiceDestination {
+            service: "edge".into(),
+            address: destination.address.to_string(),
+            port: destination.port,
+        });
+    rig.handlers = service_handlers(rig.kernel.clone(), Arc::new(|| NOW), rig.cfg.clone())
+        .into_iter()
+        .collect();
+    let registry = "https://ghcr.io";
+    let password = "synthetic-pull-password";
+    let (_, setter) = arca::registry::registry_handlers(rig.cfg.clone())
+        .into_iter()
+        .find(|(verb, _)| *verb == "registry_secret_set")
+        .unwrap();
+    setter
+        .call(
+            json!({"server":registry,"username":"puller","password":password}),
+            &Caller {
+                token_id: "doctor".into(),
+                scope: Scope::Doctor,
+                tools: None,
+                limits: Default::default(),
+            },
+        )
+        .unwrap();
+    let proposal = propose_setup(&rig, json!({}));
+    let id = proposal["id"].as_str().unwrap();
+    let reopened = ActionProposalStore::open(&rig.dir, NOW, None);
+    let stored = reopened.get(id).unwrap();
+    assert_eq!(stored.args, proposal["args"]);
+    assert_eq!(stored.args_digest, proposal["argsDigest"]);
+    assert_eq!(stored.args["edge_create"]["registry"], registry);
+    assert_eq!(
+        stored.args["edge_create"]["destinations"],
+        json!([destination])
+    );
+    let row = |label| {
+        stored
+            .details
+            .iter()
+            .find(|row| row.label == label)
+            .unwrap()
+            .value
+            .as_str()
+    };
+    assert_eq!(row("Registry"), arca::registry::card_words(registry));
+    assert!(row("Private network").contains(&format!(
+        "{} on tcp port {}",
+        destination.address, destination.port
+    )));
+    assert!(!proposal.to_string().contains(password));
+
+    let approved = approve_setup_proposal(&rig, &proposal);
+    assert_eq!(approved.args, stored.args);
+    let answer = setup_executor(&rig)
+        .run(&approved.action, &approved.args, &approved.grant)
+        .unwrap();
+    assert_eq!(answer["edge"]["created"], true);
+    let kernel = rig.kernel.lock().unwrap();
+    let config = &kernel
+        .entries()
+        .iter()
+        .find(|entry| entry.id.0 == "service-edge")
+        .unwrap()
+        .config;
+    assert_eq!(config["destinations"], json!([destination]));
 }
 
 #[test]
@@ -405,7 +491,10 @@ fn incremental_setup_preserves_configuration_and_refuses_collisions_before_writi
 #[test]
 fn approved_setup_reuses_the_node_handler_and_preserves_existing_routes() {
     let (rig, _owner) = ingress_rig();
-    let approved = approve_setup(&rig, json!({"tailnet_hostname":"edge"}));
+    let approved = approve_setup_proposal(
+        &rig,
+        &propose_setup(&rig, json!({"tailnet_hostname":"edge"})),
+    );
     assert_eq!(call(&rig, "ingress_status", json!({}))["configured"], false);
     let actions = setup_executor(&rig);
     let mut tampered = approved.args.clone();

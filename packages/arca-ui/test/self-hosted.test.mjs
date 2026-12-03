@@ -27,7 +27,7 @@ function writeJson(response, status, data) {
   response.end(JSON.stringify(data));
 }
 
-async function createFixture(t, { reducedMotion = 'reduce', colorScheme = 'light', complete = false } = {}) {
+async function createFixture(t, { reducedMotion = 'reduce', colorScheme = 'light', complete = false, viewport } = {}) {
   const bootstrap = {
     nodeName: 'test-node',
     arcaVersion: '0.60.0',
@@ -46,7 +46,6 @@ async function createFixture(t, { reducedMotion = 'reduce', colorScheme = 'light
     },
     cluster: { linked: false, peerCount: 0, peers: [] },
   };
-  const peer = { name: 'peer-node', connected: true };
   const requests = [];
   const expectedFailures = [];
   const failures = [];
@@ -63,29 +62,26 @@ async function createFixture(t, { reducedMotion = 'reduce', colorScheme = 'light
       const body = JSON.parse(Buffer.concat(chunks).toString());
       requests.push({ url, contentType: request.headers['content-type'], body });
       if (url === '/api/local/provider') {
-        const { kind } = body;
-        const label = kind === 'deepseek-key' ? 'DeepSeek' : 'Codex (ACP)';
+        const { kind, apiKey } = body;
+        if (kind === 'deepseek-key' && apiKey === 'recusada') {
+          expectedFailures.push({ url, status: 401 });
+          return writeJson(response, 401, { error: 'Chave da DeepSeek recusada. Verifique a chave e tente novamente.' });
+        }
+        const label = kind === 'deepseek-key' ? 'DeepSeek (chave API)' : 'Codex (ACP)';
         Object.assign(bootstrap.provider, { configured: true, kind, label });
         return writeJson(response, 200, { ok: true, configured: true, kind, label });
       }
-      if (url === '/api/local/cluster/join') {
-        if (body.link !== 'pairing-link') {
-          expectedFailures.push({ url, status: 400 });
-          return writeJson(response, 400, { error: 'The pairing link is invalid.' });
-        }
-        bootstrap.cluster = { linked: true, peerCount: 1, peers: [peer] };
-        return writeJson(response, 200, { ok: true, peerName: peer.name, peerCount: 1, peers: [peer] });
-      }
-      if (url === '/api/local/cluster/pair') {
-        return writeJson(response, 200, { ok: true, link: 'pairing-link', expiresInMinutes: body.minutes ?? 15 });
-      }
       if (url === '/api/local/doctor/chat') {
+        if (body.message === 'Falha do provedor') {
+          expectedFailures.push({ url, status: 502 });
+          return writeJson(response, 502, { error: 'Não foi possível falar com a DeepSeek agora.' });
+        }
         return writeJson(response, 200, {
-          reply: 'This node is ready.',
+          reply: 'O nó está pronto.',
           provider: bootstrap.provider.label,
           cards: [
-            card('InstallProgressCard', { title: 'Node setup', progress: 100 }),
-            card('OpenProductCard', { product: 'Canvas', label: 'Open Canvas', url: '/canvas' }),
+            card('ProjectStatsCard', { title: 'Visão do nó', stats: [{ label: 'Projetos', value: 1 }] }),
+            card('OpenProductCard', { title: 'Abrir Canvas', product: 'Canvas', label: 'Abrir Canvas' }),
             card('UnknownCard', { summary: markup }),
           ],
           hasProjects: bootstrap.hasProjects,
@@ -123,7 +119,7 @@ async function createFixture(t, { reducedMotion = 'reduce', colorScheme = 'light
     }
   });
   const origin = 'http://' + loopback + ':' + server.address().port;
-  page = await browser.newPage({ reducedMotion, colorScheme });
+  page = await browser.newPage({ reducedMotion, colorScheme, viewport });
   page.setDefaultTimeout(7000);
   page.setDefaultNavigationTimeout(8000);
 
@@ -150,7 +146,7 @@ async function createFixture(t, { reducedMotion = 'reduce', colorScheme = 'light
   page.on('requestfailed', (request) => failures.push([request.url(), request.failure()?.errorText]));
 
   return {
-    page, origin, bootstrap, peer, requests, loaded, expectedFailures,
+    page, origin, bootstrap, requests, loaded, expectedFailures,
     open: () => page.goto(origin + '/onboard'),
     assertClean() {
       assert.deepEqual(consoleErrors, []);
@@ -174,15 +170,15 @@ test('plays the Page B splash and settles the logo into first-launch setup', { t
   assert.equal(await splash.locator('canvas').evaluate((canvas) => canvas.width > 300), true);
   assert.equal(await page.locator('#stage').evaluate((stage) => stage.inert), true);
   await waitHidden(splash);
-  await waitVisible(heading(page, 'Welcome to Arca'));
-  assert.equal(await heading(page, 'Welcome to Arca').evaluate((node) => node === document.activeElement), true);
-  assert.equal(await page.locator('#node-pill').textContent(), fixture.bootstrap.nodeName);
+  await waitVisible(heading(page, 'Seu Arca está pronto pra começar'));
+  assert.equal(await heading(page, 'Seu Arca está pronto pra começar').evaluate((node) => node === document.activeElement), true);
+  assert.equal(await page.locator('#node-pill').textContent(), fixture.bootstrap.nodeName + ' · Arca ' + fixture.bootstrap.arcaVersion);
   assert.equal(await page.locator('#stage').evaluate((stage) => stage.inert), false);
   const landing = page.locator('.ark-splash-home');
   await waitVisible(landing);
-  await button(page, 'Continue').click();
+  await button(page, 'Continuar neste nó').click();
   assert.equal(await landing.count(), 0);
-  await waitVisible(heading(page, 'Choose your AI provider'));
+  await waitVisible(heading(page, 'Qual IA o Doctor deve usar?'));
   fixture.assertClean();
 });
 
@@ -191,10 +187,10 @@ test('lets users skip the splash with a pointer or the keyboard', { timeout: 150
     const fixture = await createFixture(t, { reducedMotion: 'no-preference' });
     const { page } = fixture;
     await fixture.open();
-    await waitVisible(button(page, 'Skip intro'));
-    if (input === 'pointer') await button(page, 'Skip intro').click();
+    await waitVisible(button(page, 'Pular introdução'));
+    if (input === 'pointer') await button(page, 'Pular introdução').click();
     else await page.keyboard.press('Escape');
-    await waitVisible(heading(page, 'Welcome to Arca'));
+    await waitVisible(heading(page, 'Seu Arca está pronto pra começar'));
     await waitHidden(page.locator('[data-ark-splash]'));
     fixture.assertClean();
   }
@@ -211,15 +207,15 @@ test('uses a reduced-motion welcome, follows the system theme, and loads all ass
     observer.observe(document, { subtree: true, attributes: true, attributeFilter: ['class'] });
   });
   await fixture.open();
-  await waitVisible(heading(page, 'Welcome to Arca'));
+  await waitVisible(heading(page, 'Seu Arca está pronto pra começar'));
   assert.equal(await page.evaluate(() => window.splashShown), false);
   const html = page.locator('html');
   assert.equal(await html.getAttribute('data-theme'), 'dark');
   await page.emulateMedia({ colorScheme: 'light' });
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
-  await button(page, 'Dark mode').click();
+  await button(page, 'Tema escuro').click();
   assert.equal(await html.getAttribute('data-theme'), 'dark');
-  await button(page, 'Dark mode').click();
+  await button(page, 'Tema escuro').click();
   assert.equal(await html.getAttribute('data-theme'), 'light');
 
   const assets = await page.evaluate(async () => {
@@ -245,21 +241,20 @@ test('uses a reduced-motion welcome, follows the system theme, and loads all ass
     '/shared/arca-ark/arca-ark-horizontal.svg', '/shared/arca-ark/favicon.svg',
     '/shared/arca-ark/favicon-32.png', '/shared/arca-ark/apple-touch-icon-180.png',
     '/shared/fonts/fredoka-latin.woff2', '/shared/fonts/dm-sans-latin.woff2',
-    '/shared/logos/triskle-three-colours.svg',
   ]) {
     assert.ok(loaded.has(path), path);
   }
 
-  assert.match(await page.locator('#identity-description').textContent(), /single Automagik ID/);
+  assert.match(await page.locator('#identity-description').textContent(), /Seu Automagik ID/);
   assert.equal(await page.locator('#identity-step form').count(), 0);
   assert.equal(await page.getByRole('link', { name: /Automagik ID/ }).count(), 0);
   assert.equal(await page.locator('input[type=email]').count(), 0);
-  await button(page, 'Continue').click();
-  await waitVisible(heading(page, 'Choose your AI provider'));
+  await button(page, 'Continuar neste nó').click();
+  await waitVisible(heading(page, 'Qual IA o Doctor deve usar?'));
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.waitForLoadState('networkidle');
   await page.reload();
-  await waitVisible(heading(page, 'Welcome to Arca'));
+  await waitVisible(heading(page, 'Seu Arca está pronto pra começar'));
   assert.equal(await html.getAttribute('data-theme'), 'light');
   fixture.assertClean();
 });
@@ -271,144 +266,182 @@ test('uses the ready identity hook and updates recognition from bootstrap', { ti
   identity.protocol = 'https:';
   Object.assign(bootstrap.idStatus, { mode: 'ready', providerUrl: identity.href });
   await fixture.open();
-  const link = page.getByRole('link', { name: /Connect or create your Automagik ID/ });
+  const link = page.getByRole('link', { name: /Conectar ou criar seu Automagik ID/ });
   await waitVisible(link);
+  await link.locator('img').evaluate((img) => img.decode());
+  assert.ok(fixture.loaded.has('/shared/logos/triskle-three-colours.svg'));
   assert.equal(await link.getAttribute('href'), identity.href);
   assert.equal(await page.locator('#identity-step form').count(), 0);
   bootstrap.idStatus.connected = true;
   bootstrap.idStatus.userName = 'Account display name';
-  await waitVisible(page.getByText(/Signed in with Automagik ID as Account display name/));
+  await waitVisible(page.getByText(/Automagik ID conectado como Account display name/));
   await waitHidden(link);
-  await button(page, 'Continue').click();
-  await waitVisible(heading(page, 'Choose your AI provider'));
+  await button(page, 'Continuar neste nó').click();
+  await waitVisible(heading(page, 'Qual IA o Doctor deve usar?'));
   fixture.assertClean();
 });
 
-test('configures detected ACP, pairs a cluster, flies into Doctor, and renders safe chat cards', { timeout: 24000 }, async (t) => {
-  const fixture = await createFixture(t, { reducedMotion: 'no-preference' });
-  const { page, peer, requests, expectedFailures } = fixture;
-  await page.addInitScript(() => {
-    window.flightScenes = [];
-    let flight;
-    Object.defineProperty(window, 'ArcaArkFlight', {
-      configurable: true,
-      get: () => flight,
-      set(api) {
-        const mount = api.mount;
-        api.mount = (canvas, options) => {
-          const player = mount(canvas, options);
-          if (canvas.id !== 'launch-flight') return player;
-          window.flightScenes.push(options.scene);
-          const setScene = player.setScene;
-          player.setScene = (name) => {
-            window.flightScenes.push(name);
-            setScene(name);
+test('selects an available provider, launches straight into Doctor, and renders answers and errors',
+  { timeout: 24000 }, async (t) => {
+    const fixture = await createFixture(t, { reducedMotion: 'no-preference' });
+    const { page, requests, expectedFailures } = fixture;
+    await page.addInitScript(() => {
+      window.flightScenes = [];
+      window.wizardTransitions = 0;
+      const startTransition = document.startViewTransition.bind(document);
+      document.startViewTransition = (update) => {
+        window.wizardTransitions++;
+        return startTransition(update);
+      };
+      let flight;
+      Object.defineProperty(window, 'ArcaArkFlight', {
+        configurable: true,
+        get: () => flight,
+        set(api) {
+          const mount = api.mount;
+          api.mount = (canvas, options) => {
+            const player = mount(canvas, options);
+            if (canvas.id !== 'launch-flight') return player;
+            window.flightScenes.push(options.scene);
+            const setScene = player.setScene;
+            player.setScene = (name) => {
+              window.flightScenes.push(name);
+              setScene(name);
+            };
+            return player;
           };
-          return player;
-        };
-        flight = api;
-      },
+          flight = api;
+        },
+      });
     });
-  });
 
-  await fixture.open();
-  await waitVisible(button(page, 'Skip intro'));
-  await button(page, 'Skip intro').click();
-  await button(page, 'Continue').click();
-  const claude = button(page, /Claude Code \(ACP\)/);
-  const codex = button(page, /Codex \(ACP\)/);
-  assert.equal(await claude.getByText('Detected').isVisible(), false);
-  assert.equal(await codex.getByText('Detected').isVisible(), true);
-  await codex.click();
-  await waitVisible(heading(page, 'Connect your cluster'));
-  assert.deepEqual(requests[0], {
-    url: '/api/local/provider', contentType: 'application/json', body: { kind: 'codex-acp' },
-  });
-
-  const pairing = page.getByRole('textbox', { name: 'Pairing link' });
-  await pairing.fill('invalid-link');
-  await button(page, /^Join cluster$/).click();
-  await waitVisible(page.getByRole('alert').getByText('The pairing link is invalid.'));
-  assert.deepEqual(expectedFailures, [{ url: '/api/local/cluster/join', status: 400 }]);
-  await pairing.fill('pairing-link');
-  await button(page, /^Join cluster$/).click();
-  await waitVisible(page.locator('#cluster-step').getByText('peer-node · Connected'));
-  assert.deepEqual(requests.slice(1, 3).map(({ url, body }) => [url, body]), [
-    ['/api/local/cluster/join', { link: 'invalid-link' }],
-    ['/api/local/cluster/join', { link: 'pairing-link' }],
-  ]);
-  await button(page, 'Open Doctor').click();
-  await waitVisible(heading(page, 'Opening your local Doctor'));
-  await waitVisible(heading(page, 'Local Doctor'));
-  assert.deepEqual(await page.evaluate(() => window.flightScenes), ['loop', 'leave']);
-  await waitVisible(page.locator('#chat').getByText('peer-node · Connected'));
-  peer.connected = false;
-  await waitVisible(page.locator('#chat').getByText('peer-node · Disconnected'));
-  assert.equal(await button(page, 'Join a cluster').count(), 0);
-
-  await button(page, 'Check this node').click();
-  await waitVisible(page.getByText('This node is ready.', { exact: true }));
-  await waitVisible(heading(page, 'Node setup'));
-  assert.equal(await page.getByRole('progressbar', { name: 'Install progress' }).getAttribute('value'), '100');
-  assert.equal(await page.locator('.arca-card-fallback').last().textContent(), markup);
-  assert.equal(await page.locator('#conversation script, #conversation img, #conversation a').count(), 0);
-  assert.equal(await page.getByRole('button', { name: /Canvas/ }).count(), 0);
-  assert.equal(await page.getByRole('link', { name: /Canvas/ }).count(), 0);
-  assert.equal(await page.title(), 'Arca · Local setup');
-  assert.deepEqual(requests[3].body, { message: 'Check this node', history: [] });
-
-  const message = page.getByRole('textbox', { name: 'Message the local Doctor' });
-  await message.fill('What did you check?');
-  await message.press('Enter');
-  await waitVisible(page.getByText('This node is ready.', { exact: true }).nth(1));
-  assert.deepEqual(requests[4].body, {
-    message: 'What did you check?',
-    history: [
-      { role: 'user', content: 'Check this node' },
-      { role: 'assistant', content: 'This node is ready.' },
-    ],
-  });
-  await button(page, 'Voice input').click();
-  await waitVisible(page.getByText('Voice input is coming soon.'));
-  fixture.assertClean();
-});
-
-test('pastes a DeepSeek key, continues standalone with reduced motion, and pairs later in chat',
-  { timeout: 15000 }, async (t) => {
-    const fixture = await createFixture(t);
-    const { page, requests } = fixture;
     await fixture.open();
-    await button(page, 'Continue').click();
-    await button(page, /DeepSeek/).click();
-    const key = page.getByLabel('DeepSeek API key');
-    const inputValue = 'example input';
+    await button(page, 'Pular introdução').click();
+    await button(page, 'Continuar neste nó').click();
+    const claude = button(page, /Claude Code \(ACP\)/);
+    const codex = button(page, /Codex \(ACP\)/);
+    assert.equal(await claude.isDisabled(), true);
+    assert.equal(await claude.getByText('Não instalado nesta máquina').isVisible(), true);
+    assert.equal(await codex.isEnabled(), true);
+    assert.equal(await codex.getByText('✓ Encontrado').isVisible(), true);
+    assert.equal(await page.locator('#cluster-step, #pairing-link').count(), 0);
+    assert.equal(await button(page, /conta DeepSeek/).count(), 0);
+
+    await button(page, /Colar chave API DeepSeek/).click();
+    const key = page.getByLabel('Chave API DeepSeek', { exact: true });
     assert.equal(await key.getAttribute('type'), 'password');
+    assert.equal(await key.getAttribute('placeholder'), 'sk-…');
+    await key.fill('recusada');
+    await button(page, 'Conectar e abrir').click();
+    await waitVisible(page.locator('#provider-error'));
+    assert.match(await page.locator('#provider-error').textContent(), /Verifique a chave/);
+    assert.equal(await claude.isDisabled(), true);
+    assert.equal(await heading(page, 'Doctor local').isVisible(), false);
+
+    const inputValue = 'mock-input';
     await key.fill(inputValue);
-    await button(page, 'Use DeepSeek').click();
-    await waitVisible(heading(page, 'Connect your cluster'));
-    assert.deepEqual(requests[0].body, { kind: 'deepseek-key', apiKey: inputValue });
+    await button(page, 'Conectar e abrir').click();
+    await waitVisible(page.getByRole('heading', { name: /Ligando seu Doctor/ }));
+    await waitVisible(heading(page, 'Doctor local'));
     assert.equal(await key.inputValue(), '');
-    await button(page, 'Continue standalone').click();
-    await waitVisible(heading(page, 'Local Doctor'));
-    assert.equal(await heading(page, 'Opening your local Doctor').count(), 0);
-    const join = button(page, 'Join a cluster');
-    await waitVisible(join);
-    await join.click();
-    await page.getByLabel('Pairing link').fill('pairing-link');
-    await button(page, /^Join cluster$/).click();
-    await waitVisible(page.locator('#chat').getByText('peer-node · Connected'));
-    await waitHidden(join);
-    assert.deepEqual(requests[1].body, { link: 'pairing-link' });
+    assert.deepEqual(requests[1], {
+      url: '/api/local/provider', contentType: 'application/json',
+      body: { kind: 'deepseek-key', apiKey: inputValue },
+    });
+    assert.deepEqual(await page.evaluate(() => window.flightScenes), ['loop', 'leave']);
+    assert.equal(await page.evaluate(() => window.wizardTransitions), 3);
+
+    const message = page.getByRole('textbox', { name: 'Mensagem para o Doctor' });
+    await message.fill('Como está o meu nó?');
+    await message.press('Enter');
+    await waitVisible(page.getByText('O nó está pronto.', { exact: true }));
+    await waitVisible(heading(page, 'Visão do nó'));
+    assert.equal(await page.locator('.doctor-byline').count(), 2);
+    assert.equal(await page.locator('.arca-card-stats dd').textContent(), '1');
+    assert.equal(await page.locator('.arca-card-fallback').textContent(), markup);
+    assert.equal(await page.locator('#conversation script, #conversation img, #conversation a').count(), 0);
+    assert.equal(await page.getByText('Abrir Canvas').count(), 0);
+    assert.equal(await button(page, 'Ver projetos').count(), 0);
+    assert.deepEqual(requests[2].body, { message: 'Como está o meu nó?', history: [] });
+
+    await message.fill('Falha do provedor');
+    await message.press('Enter');
+    await waitVisible(page.locator('#chat-error'));
+    assert.equal(await page.locator('#chat-error').textContent(), 'Não foi possível falar com a DeepSeek agora.');
+    assert.equal(await message.inputValue(), 'Falha do provedor');
+    assert.equal(await page.locator('.doctor-byline').count(), 2);
+    assert.deepEqual(requests[3].body, {
+      message: 'Falha do provedor',
+      history: [
+        { role: 'user', content: 'Como está o meu nó?' },
+        { role: 'assistant', content: 'O nó está pronto.' },
+      ],
+    });
+    assert.deepEqual(expectedFailures.map(({ status }) => status), [401, 502]);
+    assert.equal(requests.some(({ url }) => url.includes('/cluster/')), false);
     fixture.assertClean();
   });
 
-test('opens Doctor directly for a completed node', { timeout: 10000 }, async (t) => {
+test('switches providers and preserves the conversation on a narrow screen', { timeout: 15000 }, async (t) => {
+  const fixture = await createFixture(t, { complete: true, viewport: { width: 320, height: 640 } });
+  const { page, requests } = fixture;
+  await fixture.open();
+  await waitVisible(heading(page, 'Doctor local'));
+  const checkWidth = async () => assert.equal(await page.evaluate(
+    () => document.documentElement.scrollWidth === window.innerWidth,
+  ), true);
+  await button(page, 'Tema escuro').click();
+  assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+  await checkWidth();
+  await button(page, 'Como está este nó?').click();
+  await waitVisible(heading(page, 'Visão do nó'));
+  await button(page, /Trocar provedor de IA · Codex/).click();
+  await waitVisible(heading(page, 'Qual IA o Doctor deve usar?'));
+  await button(page, 'Voltar à conversa').click();
+  await waitVisible(heading(page, 'Visão do nó'));
+  await button(page, /Trocar provedor de IA · Codex/).click();
+  await button(page, /Colar chave API DeepSeek/).click();
+  await checkWidth();
+  await page.getByLabel('Chave API DeepSeek').fill('mock-input');
+  await button(page, 'Conectar e abrir').click();
+  await waitVisible(button(page, /Trocar provedor de IA · DeepSeek/));
+  await waitVisible(heading(page, 'Visão do nó'));
+  assert.equal(await page.locator('#launch').isVisible(), false);
+  assert.equal(requests[1].body.kind, 'deepseek-key');
+  await button(page, 'Tema escuro').click();
+  assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+  await checkWidth();
+  fixture.assertClean();
+});
+
+test('lets a node with projects configure its first provider with reduced motion', { timeout: 12000 }, async (t) => {
+  const fixture = await createFixture(t);
+  const { page, bootstrap, requests } = fixture;
+  bootstrap.onboardingComplete = bootstrap.hasProjects = true;
+  for (const provider of bootstrap.provider.detectedAcp) provider.available = false;
+  await fixture.open();
+  await button(page, 'Continuar neste nó').click();
+  for (const provider of [/Claude Code \(ACP\)/, /Codex \(ACP\)/]) {
+    assert.equal(await button(page, provider).isDisabled(), true);
+    assert.equal(await button(page, provider).getByText('Não instalado nesta máquina').isVisible(), true);
+  }
+  await button(page, /Colar chave API DeepSeek/).click();
+  await page.getByLabel('Chave API DeepSeek').fill('mock-input');
+  await button(page, 'Conectar e abrir').click();
+  await waitVisible(heading(page, 'Doctor local'));
+  assert.equal(await page.locator('#launch').isVisible(), false);
+  await waitVisible(button(page, 'Ver projetos'));
+  assert.equal(requests.length, 1);
+  fixture.assertClean();
+});
+
+test('opens Doctor directly for a node with a configured provider', { timeout: 10000 }, async (t) => {
   const fixture = await createFixture(t, { complete: true, reducedMotion: 'no-preference' });
   const { page } = fixture;
   await fixture.open();
-  await waitVisible(heading(page, 'Local Doctor'));
+  await waitVisible(heading(page, 'Doctor local'));
   await waitHidden(page.locator('[data-ark-splash]'));
-  await waitHidden(heading(page, 'Welcome to Arca'));
+  await waitHidden(heading(page, 'Seu Arca está pronto pra começar'));
   assert.deepEqual(fixture.requests, []);
   fixture.assertClean();
 });

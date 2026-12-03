@@ -189,10 +189,18 @@ fn live_row(node: &NodeConfig, config: &ServiceConfig, running: bool) -> Value {
     })
 }
 
-fn network(node: &NodeConfig, config: &ServiceConfig) -> Result<WorkspaceNetwork, CallError> {
+pub(crate) fn edge(entries: &[Entry]) -> Option<ServiceConfig> {
+    crate::handlers::node_edge(&service_entries(entries)).map(|(_, edge)| edge.clone())
+}
+
+fn network(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+    edge: Option<&ServiceConfig>,
+) -> Result<WorkspaceNetwork, CallError> {
     let read = UnixIncus::new(node.incus.socket.clone());
     let hosts = host_observation(&read)?;
-    let policy = crate::service::policy(config, &hosts).workspace_rules();
+    let policy = crate::service::workspace_policy(config, &hosts, edge);
     let rules = |rules: Vec<PolicyRule>| {
         rules
             .into_iter()
@@ -215,9 +223,13 @@ fn network(node: &NodeConfig, config: &ServiceConfig) -> Result<WorkspaceNetwork
     })
 }
 
-pub(crate) fn sync_network(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
+pub(crate) fn sync_network(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+    edge: Option<&ServiceConfig>,
+) -> Result<(), CallError> {
     if running(node, config)? {
-        let rules = network(node, config)?;
+        let rules = network(node, config, edge)?;
         with(node, config, |workspace| workspace.network(rules))?;
     }
     Ok(())
@@ -279,6 +291,7 @@ impl Starting {
 
 pub(crate) fn start(
     node: &NodeConfig,
+    kernel: &Mutex<Kernel>,
     config: &ServiceConfig,
     lock: File,
 ) -> Result<Starting, CallError> {
@@ -304,7 +317,8 @@ pub(crate) fn start(
             .map_err(|why| refused(format!("could not read workspace secret {key}: {why}")))
         })
         .collect::<Result<_, _>>()?;
-    let rules = network(node, config)?;
+    let edge = edge(kernel.lock().map_err(refused)?.entries());
+    let rules = network(node, config, edge.as_ref())?;
     let mut seed = [0; 64];
     getrandom::fill(&mut seed).map_err(refused)?;
     let identity = Identity {

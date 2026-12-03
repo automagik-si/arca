@@ -4,6 +4,23 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.73.0 (2026-12-03)
+
+- Merge pull request #423 from automagik-si/feat/stage5-real-onboard-doctor
+
+## 0.72.0 (2026-12-03)
+
+- Merge pull request #425 from automagik-si/feat/ing-g7-cloud-front-dns-adopt
+
+## 0.71.1 (2026-12-03)
+
+- Merge pull request #422 from automagik-si/feat/one-ui-stage1-admin-ui
+
+## 0.71.0 (2026-12-03)
+
+- Merge pull request #420 from automagik-si/fix/417-agent-call-deadline
+- Merge pull request #421 from automagik-si/test/418-pileup-settle-reads
+
 ## 0.70.0 (2026-12-03)
 
 - Merge pull request #416 from automagik-si/feat/410-workspace-release-status-2

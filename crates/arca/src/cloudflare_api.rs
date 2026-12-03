@@ -29,6 +29,7 @@ pub(crate) enum Error {
     Response(&'static str),
     NoZone,
     UnmanagedDnsRecord(String),
+    ProtectedDnsRecord(String),
 }
 
 impl fmt::Display for Error {
@@ -52,6 +53,10 @@ impl fmt::Display for Error {
             ),
             Self::NoZone => f.write_str(
                 "Cloudflare has no accessible zone for a route hostname. Check token zone access",
+            ),
+            Self::ProtectedDnsRecord(hostname) => write!(
+                f,
+                "{hostname}: Cloudflare routing manages only CNAME records"
             ),
             Self::UnmanagedDnsRecord(hostname) => write!(
                 f,
@@ -99,12 +104,17 @@ pub(crate) fn token(
     ))
 }
 
-pub(crate) fn sync(record: &EdgeRecord, edge: Ipv4Addr, token: Secret) -> Result<(), Error> {
+pub(crate) fn sync(
+    record: &EdgeRecord,
+    edge: Ipv4Addr,
+    token: Secret,
+    adopt: &BTreeSet<String>,
+) -> Result<(), Error> {
     #[cfg(test)]
     if let Some(api) = TEST_API.with(|api| api.borrow().clone()) {
-        return sync_at(&api, record, edge, token);
+        return sync_at(&api, record, edge, token, adopt);
     }
-    sync_at(API, record, edge, token)
+    sync_at(API, record, edge, token, adopt)
 }
 
 #[cfg(test)]
@@ -112,13 +122,19 @@ thread_local! {
     static TEST_API: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-fn sync_at(api: &str, record: &EdgeRecord, edge: Ipv4Addr, token: Secret) -> Result<(), Error> {
+fn sync_at(
+    api: &str,
+    record: &EdgeRecord,
+    edge: Ipv4Addr,
+    token: Secret,
+    adopt: &BTreeSet<String>,
+) -> Result<(), Error> {
     let client = Client::new(api, token, REQUEST_TIMEOUT)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| Error::Setup("Cloudflare synchronization could not start"))?;
-    runtime.block_on(client.reconcile(record, edge))
+    runtime.block_on(client.reconcile(record, edge, adopt))
 }
 
 struct Client {
@@ -233,7 +249,12 @@ impl Client {
         Err(Error::Response(operation))
     }
 
-    async fn reconcile(&self, record: &EdgeRecord, edge: Ipv4Addr) -> Result<(), Error> {
+    async fn reconcile(
+        &self,
+        record: &EdgeRecord,
+        edge: Ipv4Addr,
+        adopt: &BTreeSet<String>,
+    ) -> Result<(), Error> {
         let config = record
             .cloudflare
             .as_ref()
@@ -278,12 +299,26 @@ impl Client {
             removals.chain(public.iter().copied().map(|hostname| (hostname, true)))
         {
             let result = match self.zone(config, hostname, &mut zones).await {
-                Ok(zone) => self.dns(config, hostname, &zone, present).await,
+                Ok((zone, apex)) => {
+                    self.dns(
+                        config,
+                        hostname,
+                        &zone,
+                        present,
+                        apex,
+                        present && adopt.contains(hostname),
+                    )
+                    .await
+                }
                 Err(error) => Err(error),
             };
             match result {
                 Ok(()) => {}
-                Err(error @ (Error::UnmanagedDnsRecord(_) | Error::NoZone)) => {
+                Err(
+                    error @ (Error::UnmanagedDnsRecord(_)
+                    | Error::ProtectedDnsRecord(_)
+                    | Error::NoZone),
+                ) => {
                     // Each zone and name is independent once the tunnel accepts the new ingress config.
                     if failure.is_none() || matches!(error, Error::UnmanagedDnsRecord(_)) {
                         failure = Some(error);
@@ -300,13 +335,13 @@ impl Client {
         config: &CloudflareIngress,
         hostname: &str,
         cache: &mut BTreeMap<String, Option<String>>,
-    ) -> Result<String, Error> {
+    ) -> Result<(String, bool), Error> {
         let operation = "looking up a DNS zone";
         let mut suffix = hostname;
         while let Some((_, parent)) = suffix.split_once('.') {
             if let Some(zone) = cache.get(suffix) {
                 if let Some(id) = zone {
-                    return Ok(id.clone());
+                    return Ok((id.clone(), suffix == hostname));
                 }
             } else {
                 let zones = self
@@ -316,14 +351,18 @@ impl Client {
                         operation,
                     )
                     .await?;
-                let mut matching = zones.iter().filter(|zone| zone["name"] == suffix);
+                let mut matching = zones.iter().filter(|zone| {
+                    zone["name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(suffix))
+                });
                 if let Some(zone) = matching.next() {
                     let id = cf_id(zone, operation)?;
                     if matching.next().is_some() {
                         return Err(Error::Response(operation));
                     }
                     cache.insert(suffix.into(), Some(id.into()));
-                    return Ok(id.into());
+                    return Ok((id.into(), suffix == hostname));
                 }
                 cache.insert(suffix.into(), None);
             }
@@ -338,6 +377,8 @@ impl Client {
         hostname: &str,
         zone: &str,
         present: bool,
+        apex: bool,
+        adopt: bool,
     ) -> Result<(), Error> {
         let path = format!("/zones/{zone}/dns_records");
         let operation = "looking up DNS records";
@@ -353,8 +394,15 @@ impl Client {
             })
             .filter_map(Result::transpose)
             .collect::<Result<Vec<_>, _>>()?;
-        if records.iter().any(|record| record["comment"] != marker) {
+        let adoptable = adopt
+            && !apex
+            && matches!(records.as_slice(), [record] if record["type"] == "CNAME"
+                && record["comment"].as_str().is_none_or(|comment| !comment.starts_with("arca-managed:")));
+        if !adoptable && records.iter().any(|record| record["comment"] != marker) {
             return Err(Error::UnmanagedDnsRecord(hostname.into()));
+        }
+        if records.iter().any(|record| record["type"] != "CNAME") {
+            return Err(Error::ProtectedDnsRecord(hostname.into()));
         }
         let records = records
             .into_iter()
@@ -384,7 +432,7 @@ impl Client {
                     .await?;
             }
             [(id, record)] => {
-                if record["type"] != "CNAME"
+                if record["comment"] != marker
                     || !record["content"].as_str().is_some_and(|target| {
                         target.trim_end_matches('.').eq_ignore_ascii_case(&content)
                     })
@@ -455,6 +503,7 @@ pub(crate) mod tests {
             hostname: HOST.into(),
             instance: "app".into(),
             project: "default".into(),
+            workspace_id: None,
             address: Ipv4Addr::new(198, 51, 100, 21),
             port: 8300,
             reach: Reach::Public,
@@ -593,7 +642,7 @@ pub(crate) mod tests {
         record.put(tailnet);
         let mock = Mock::start(dns_exchange(json!([])).into_iter().chain([ok(json!({}))])).await;
         mock.client(REQUEST_TIMEOUT)
-            .reconcile(&record, EDGE)
+            .reconcile(&record, EDGE, &BTreeSet::new())
             .await
             .unwrap();
         let seen = mock.received();
@@ -638,7 +687,7 @@ pub(crate) mod tests {
         )
         .await;
         mock.client(REQUEST_TIMEOUT)
-            .reconcile(&record, EDGE)
+            .reconcile(&record, EDGE, &BTreeSet::new())
             .await
             .unwrap();
         assert_eq!(
@@ -652,7 +701,7 @@ pub(crate) mod tests {
 
         let mock = Mock::start(dns_exchange(json!([dns_record()]))).await;
         mock.client(REQUEST_TIMEOUT)
-            .reconcile(&record, EDGE)
+            .reconcile(&record, EDGE, &BTreeSet::new())
             .await
             .unwrap();
         assert_eq!(mock.received().len(), 4);
@@ -666,7 +715,7 @@ pub(crate) mod tests {
         )
         .await;
         mock.client(REQUEST_TIMEOUT)
-            .reconcile(&record, EDGE)
+            .reconcile(&record, EDGE, &BTreeSet::new())
             .await
             .unwrap();
         let seen = mock.received();
@@ -685,7 +734,7 @@ pub(crate) mod tests {
 
         let mock = Mock::start(dns_exchange(json!([]))).await;
         mock.client(REQUEST_TIMEOUT)
-            .reconcile(&record, EDGE)
+            .reconcile(&record, EDGE, &BTreeSet::new())
             .await
             .unwrap();
         assert_eq!(mock.received().len(), 4);
@@ -707,7 +756,7 @@ pub(crate) mod tests {
                 Mock::start([(StatusCode::SERVICE_UNAVAILABLE, json!({}), Duration::ZERO)]).await;
             let _ = mock
                 .client(REQUEST_TIMEOUT)
-                .reconcile(&record, EDGE)
+                .reconcile(&record, EDGE, &BTreeSet::new())
                 .await
                 .unwrap_err();
             bodies.push(mock.received()[0].2.clone());
@@ -741,7 +790,7 @@ pub(crate) mod tests {
             }
             let error = mock
                 .client(REQUEST_TIMEOUT)
-                .reconcile(&record, EDGE)
+                .reconcile(&record, EDGE, &BTreeSet::new())
                 .await
                 .unwrap_err();
             assert_eq!(error, Error::UnmanagedDnsRecord(HOST.into()));
@@ -755,6 +804,54 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn adoption_never_changes_other_record_types_the_zone_apex_or_another_nodes_cname() {
+        let adopt = BTreeSet::from([HOST.into()]);
+        for kind in ["A", "AAAA", "MX", "TXT", "NS", "SRV", "CAA"] {
+            let mut unmanaged = dns_record();
+            unmanaged["type"] = json!(kind);
+            unmanaged["comment"] = Value::Null;
+            let mock = Mock::start(dns_exchange(json!([unmanaged]))).await;
+            assert_eq!(
+                mock.client(REQUEST_TIMEOUT)
+                    .reconcile(&record(), EDGE, &adopt)
+                    .await,
+                Err(Error::UnmanagedDnsRecord(HOST.into()))
+            );
+            assert!(
+                mock.received()[1..]
+                    .iter()
+                    .all(|(method, _, _)| *method == Method::GET)
+            );
+        }
+
+        let mut unmanaged = dns_record();
+        unmanaged["comment"] = json!("arca-managed:another-node");
+        let mock = Mock::start(dns_exchange(json!([unmanaged.clone()]))).await;
+        assert_eq!(
+            mock.client(REQUEST_TIMEOUT)
+                .reconcile(&record(), EDGE, &adopt)
+                .await,
+            Err(Error::UnmanagedDnsRecord(HOST.into()))
+        );
+        assert_eq!(mock.received().len(), 4);
+
+        unmanaged["comment"] = Value::Null;
+        let mock = Mock::start([
+            ok(json!({})),
+            ok(json!([{"id":ZONE,"name":HOST}])),
+            ok(json!([unmanaged])),
+        ])
+        .await;
+        assert_eq!(
+            mock.client(REQUEST_TIMEOUT)
+                .reconcile(&record(), EDGE, &adopt)
+                .await,
+            Err(Error::UnmanagedDnsRecord(HOST.into()))
+        );
+        assert_eq!(mock.received().len(), 3);
+    }
+
+    #[tokio::test]
     async fn the_ownership_check_reads_all_dns_pages_before_mutating_records() {
         let mut responses = dns_exchange(json!([dns_record()]));
         responses[3].1["result_info"] = json!({"total_pages": 2});
@@ -764,7 +861,7 @@ pub(crate) mod tests {
         let mock = Mock::start(responses.into_iter().chain([ok(json!([unmanaged]))])).await;
         let error = mock
             .client(REQUEST_TIMEOUT)
-            .reconcile(&record(), EDGE)
+            .reconcile(&record(), EDGE, &BTreeSet::new())
             .await
             .unwrap_err();
         assert_eq!(error, Error::UnmanagedDnsRecord(HOST.into()));
@@ -803,7 +900,7 @@ pub(crate) mod tests {
             .await;
             let error = mock
                 .client(timeout)
-                .reconcile(&record(), EDGE)
+                .reconcile(&record(), EDGE, &BTreeSet::new())
                 .await
                 .unwrap_err();
             assert_eq!(error, expected);

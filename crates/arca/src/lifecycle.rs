@@ -252,17 +252,25 @@ impl InstanceLifecycle {
                 }))
                 .map_err(workspace::refused)?;
                 pending.push(id);
-                drop(lifecycle.take());
-                drop(write.take());
-                let result =
-                    Self::workspace_action(node, action, &record, action_lock, |starting| {
+                let result = Self::workspace_action(
+                    node,
+                    kernel,
+                    action,
+                    &record,
+                    action_lock,
+                    |starting| {
+                        drop(lifecycle.take());
+                        drop(write.take());
                         let ready = starting.wait();
                         let _write = take_write();
                         let _lifecycle = take_lifecycle();
                         starting.finish(kernel, &record, ready)
-                    });
-                write = Some(take_write());
-                lifecycle = Some(take_lifecycle());
+                    },
+                );
+                if write.is_none() {
+                    write = Some(take_write());
+                    lifecycle = Some(take_lifecycle());
+                }
                 match result {
                     Ok(done) => {
                         if let Some(after_stop) = &self.after_stop {
@@ -402,6 +410,7 @@ impl InstanceLifecycle {
 
     fn workspace_action(
         node: &crate::config::NodeConfig,
+        kernel: &Mutex<Kernel>,
         action: StateAction,
         record: &crate::service::ServiceConfig,
         lock: File,
@@ -436,12 +445,12 @@ impl InstanceLifecycle {
                         outcome: "already_running",
                     });
                 }
-                finish(crate::workspace::start(node, record, lock)?)?;
+                finish(crate::workspace::start(node, kernel, record, lock)?)?;
                 (true, "started", None)
             }
             StateAction::Restart => {
                 let shutdown = crate::workspace::stop_locked(node, record, &lock)?;
-                finish(crate::workspace::start(node, record, lock)?)?;
+                finish(crate::workspace::start(node, kernel, record, lock)?)?;
                 (true, "restarted", Some(shutdown))
             }
         };
@@ -653,7 +662,7 @@ impl InstanceLifecycle {
         })?;
         let outcome = if let (Some(record), Some(lock)) = (&workspace, workspace_lock) {
             let (node, kernel) = self.workspace.as_ref().expect("workspace record");
-            Self::workspace_action(node, action, record, lock, |starting| {
+            Self::workspace_action(node, kernel, action, record, lock, |starting| {
                 // The guest accepted the start. Only this workspace stays locked.
                 drop(lifecycle.take());
                 drop(write.take());
@@ -1487,7 +1496,7 @@ mod tests {
             'workspace inspect') printf '%s' '{"root":"/jail/root","running":true}';;
             *) exit 1;;
         esac"#;
-        let (incus, node, _kernel, record) = workspace_fixture(&dir, helper);
+        let (incus, node, kernel, record) = workspace_fixture(&dir, helper);
         let state = dir.join("workspace-microvms").join(record.entry_id());
         fs::create_dir_all(&state).unwrap();
         let progress = state.join("progress");
@@ -1495,10 +1504,14 @@ mod tests {
         fs::write(&progress, ready).unwrap();
 
         let lock = crate::workspace::start_lock(&node, &record).unwrap();
-        let answer =
-            InstanceLifecycle::workspace_action(&node, StateAction::Start, &record, lock, |_| {
-                panic!("a running workspace needs no start")
-            });
+        let answer = InstanceLifecycle::workspace_action(
+            &node,
+            &Mutex::new(kernel),
+            StateAction::Start,
+            &record,
+            lock,
+            |_| panic!("a running workspace needs no start"),
+        );
         let progress = fs::read_to_string(progress).unwrap();
         drop(incus);
         fs::remove_dir_all(dir).unwrap();
