@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.67.0 (2026-12-03)
+
+- Merge pull request #408 from automagik-si/feat/ing-g5-unified-ingress-verbs
+
 ## 0.66.0 (2026-12-03)
 
 - Merge pull request #407 from automagik-si/fix/366-fc-crash-mid-start
