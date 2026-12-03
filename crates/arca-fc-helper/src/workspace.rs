@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 mod import;
 
 pub const DATA_DISK: &str = "data";
+/// Successful Wait response when the workspace is still running after the deadline.
+pub const WORKSPACE_WAIT_TIMEOUT: &str = "timeout";
 pub(super) const MARK: &str = "workspace/";
 const BRIDGE: &str = "arcak-svcbr";
 pub const WORKSPACE_GATEWAY: Ipv4Addr = Ipv4Addr::new(169, 254, 1, 1);
@@ -379,17 +381,14 @@ fn processes(cgroups: &Path, group: &Path) -> Result<Vec<u32>, String> {
     }
 }
 
-fn wait_for_exit(cgroups: &Path, group: &Path, id: &str) -> Result<(), String> {
-    let until = Instant::now() + Duration::from_secs(30);
+fn wait_for_exit(cgroups: &Path, group: &Path, until: Instant) -> Result<bool, String> {
     while !processes(cgroups, group)?.is_empty() {
         if Instant::now() >= until {
-            return Err(format!(
-                "workspace {id} did not shut down in 30 seconds; its disk is still mapped"
-            ));
+            return Ok(false);
         }
         std::thread::park_timeout(Duration::from_millis(50));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn is_workspace_process(process: &Path, root: &fs::Metadata, executable: &fs::Metadata) -> bool {
@@ -536,7 +535,11 @@ fn clean_jail(
     let jail = settings.jail(&name);
     let lock = lock_jail(&jail)?;
     let group = cgroup(cgroups, &name);
-    wait_for_exit(cgroups, &group, id)?;
+    if !wait_for_exit(cgroups, &group, Instant::now() + Duration::from_secs(30))? {
+        return Err(format!(
+            "workspace {id} did not shut down in 30 seconds; its disk is still mapped"
+        ));
+    }
     // Removal of a populated cgroup fails. Cleanup must never signal the group.
     match remove_cgroup_until(Instant::now() + END_WAIT, || remove_group(&group)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -592,8 +595,9 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
             Ok(String::new())
         }
         WorkspaceCommand::Wait(id) => {
-            wait_for_exit(cgroups, &cgroup(cgroups, &name(id)), id)?;
-            Ok(String::new())
+            let group = cgroup(cgroups, &name(id));
+            let exited = wait_for_exit(cgroups, &group, Instant::now() + Duration::from_secs(30))?;
+            Ok(if exited { "" } else { WORKSPACE_WAIT_TIMEOUT }.into())
         }
         WorkspaceCommand::Kill(id) => Ok(kill(settings, cgroups, id)?.to_string()),
         WorkspaceCommand::Clean(id) | WorkspaceCommand::Remove(id) => {
@@ -681,6 +685,22 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         result.unwrap();
         assert!(!group_remains, "clean must remove the empty cgroup");
+    }
+
+    #[test]
+    fn wait_distinguishes_a_populated_cgroup_from_a_read_error() {
+        let cgroups = std::env::temp_dir().join(format!("ws-wait-test-{}", std::process::id()));
+        let group = cgroup(&cgroups, "workspace");
+        let procs = group.join("cgroup.procs");
+        fs::create_dir_all(&group).unwrap();
+        fs::write(&procs, "42\n").unwrap();
+        let timed_out = wait_for_exit(&cgroups, &group, Instant::now());
+        fs::remove_file(&procs).unwrap();
+        let failed = wait_for_exit(&cgroups, &group, Instant::now());
+        fs::remove_dir_all(&cgroups).unwrap();
+
+        assert_eq!(timed_out, Ok(false));
+        assert!(failed.unwrap_err().contains("cgroup.procs"));
     }
 
     #[test]

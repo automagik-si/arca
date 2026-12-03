@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use arca_fc_agent::Request;
 use arca_runners::firecracker::api;
-use arca_runners::firecracker::helper::{API_SOCKET, Command, VSOCK_SOCKET, WorkspaceCommand};
+use arca_runners::firecracker::helper::{
+    API_SOCKET, Command, VSOCK_SOCKET, WORKSPACE_WAIT_TIMEOUT, WorkspaceCommand,
+};
 use arca_runners::launcher::LaunchError;
 use serde_json::json;
 
@@ -43,9 +45,7 @@ impl Workspace<'_> {
         let live = self.inspect()?;
         let outcome = if !live.running {
             StopOutcome::AlreadyStopped
-        } else if shutdown(&live.root)
-            .and_then(|()| self.wait_for_exit())
-            .is_ok()
+        } else if (shutdown(&live.root).is_ok() && self.wait_for_exit().is_ok_and(|exited| exited))
             || !self.inspect()?.running
         {
             StopOutcome::Guest
@@ -61,8 +61,15 @@ impl Workspace<'_> {
         }
     }
 
-    fn wait_for_exit(&self) -> Result<(), LaunchError> {
-        self.command(WorkspaceCommand::Wait(self.id.into()))
+    fn wait_for_exit(&self) -> Result<bool, LaunchError> {
+        let answer = self
+            .helper
+            .run(&Command::Workspace(WorkspaceCommand::Wait(self.id.into())))?;
+        match answer.trim() {
+            "" => Ok(true),
+            WORKSPACE_WAIT_TIMEOUT => Ok(false),
+            _ => Err(LaunchError("invalid workspace wait response".into())),
+        }
     }
 
     fn stop_through_firecracker(&self, root: &Path) -> Result<StopOutcome, LaunchError> {
@@ -74,7 +81,7 @@ impl Workspace<'_> {
             Some(&json!({"action_type": "SendCtrlAltDel"})),
             FIRECRACKER_ACTION_TIMEOUT,
         );
-        if self.wait_for_exit().is_ok() {
+        if self.wait_for_exit()? {
             return Ok(StopOutcome::Firecracker);
         }
         let answer = self
@@ -94,15 +101,21 @@ mod tests {
     use arca_runners::firecracker::helper::Helper;
     use serde_json::Value;
     use std::fs;
-    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    enum WaitResult {
+        Exited,
+        TimedOut,
+        Failed,
+    }
+
     struct StopHelper {
         root: PathBuf,
-        graceful_exits: bool,
+        wait_result: WaitResult,
         state: Mutex<(bool, Vec<&'static str>)>,
     }
 
@@ -117,11 +130,15 @@ mod tests {
                 "inspect" => Ok(json!({"root": self.root, "running": *running}).to_string()),
                 "wait" => {
                     calls.push("wait");
-                    if self.graceful_exits {
-                        *running = false;
-                        Ok(String::new())
-                    } else {
-                        Err(LaunchError("workspace shutdown timed out".into()))
+                    match self.wait_result {
+                        WaitResult::Exited => {
+                            *running = false;
+                            Ok(String::new())
+                        }
+                        WaitResult::TimedOut => Ok(WORKSPACE_WAIT_TIMEOUT.into()),
+                        WaitResult::Failed => {
+                            Err(LaunchError("could not read cgroup.procs".into()))
+                        }
                     }
                 }
                 "kill" => {
@@ -140,18 +157,30 @@ mod tests {
         }
     }
 
-    struct ReleaseListeners<'a>([&'a Path; 2]);
+    fn accept(listener: UnixListener) -> Option<BufReader<UnixStream>> {
+        use rustix::net::sockopt::{Timeout, set_socket_timeout};
 
-    impl Drop for ReleaseListeners<'_> {
-        fn drop(&mut self) {
-            // Wake listeners that the node never reached, including during unwinding.
-            for path in self.0 {
-                drop(UnixStream::connect(path));
+        let timeout = Some(Duration::from_secs(5));
+        set_socket_timeout(&listener, Timeout::Recv, timeout).unwrap();
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_read_timeout(timeout).unwrap();
+                stream.set_write_timeout(timeout).unwrap();
+                Some(BufReader::new(stream))
             }
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                None
+            }
+            Err(error) => panic!("accept fake Firecracker connection: {error}"),
         }
     }
 
-    fn assert_fallback(agent_reachable: bool, graceful_exits: bool, expected: &[&str]) {
+    fn assert_fallback(
+        agent_reachable: bool,
+        wait_result: WaitResult,
+        outcome: Result<StopOutcome, &str>,
+        expected_calls: &[&str],
+    ) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
             "ws-stop-{}-{}",
@@ -165,7 +194,7 @@ mod tests {
         let guest = agent_reachable.then(|| UnixListener::bind(&guest_path).unwrap());
         let helper = StopHelper {
             root: root.clone(),
-            graceful_exits,
+            wait_result,
             state: Mutex::new((true, Vec::new())),
         };
         let workspace = Workspace {
@@ -174,11 +203,12 @@ mod tests {
             kernel: "vmlinux",
         };
         let result = std::thread::scope(|scope| {
-            let _release = ReleaseListeners([&guest_path, &api_path]);
             if let Some(guest) = guest {
                 let helper = &helper;
                 scope.spawn(move || {
-                    let mut stream = BufReader::new(guest.accept().unwrap().0);
+                    let Some(mut stream) = accept(guest) else {
+                        return;
+                    };
                     let mut line = String::new();
                     if stream.read_line(&mut line).unwrap() == 0 {
                         return;
@@ -200,7 +230,9 @@ mod tests {
             }
             let helper = &helper;
             scope.spawn(move || {
-                let mut stream = BufReader::new(api.accept().unwrap().0);
+                let Some(mut stream) = accept(api) else {
+                    return;
+                };
                 let mut line = String::new();
                 if stream.read_line(&mut line).unwrap() == 0 {
                     return;
@@ -233,33 +265,50 @@ mod tests {
         });
         fs::remove_dir_all(root).unwrap();
         assert_eq!(
-            result.unwrap(),
-            if graceful_exits {
-                StopOutcome::Firecracker
-            } else {
-                StopOutcome::Killed
-            }
+            result.as_ref().copied().map_err(|error| error.0.as_str()),
+            outcome
         );
-        assert_eq!(helper.state.into_inner().unwrap().1, expected);
+        assert_eq!(helper.state.into_inner().unwrap().1, expected_calls);
     }
 
     #[test]
     fn guest_refusal_uses_graceful_shutdown_and_cleans() {
-        assert_fallback(true, true, &["guest refused", "graceful", "wait", "clean"]);
+        assert_fallback(
+            true,
+            WaitResult::Exited,
+            Ok(StopOutcome::Firecracker),
+            &["guest refused", "graceful", "wait", "clean"],
+        );
     }
 
     #[test]
     fn graceful_timeout_kills_then_cleans() {
         assert_fallback(
             true,
-            false,
+            WaitResult::TimedOut,
+            Ok(StopOutcome::Killed),
             &["guest refused", "graceful", "wait", "kill", "clean"],
         );
     }
 
     #[test]
+    fn graceful_wait_error_skips_kill_and_cleanup() {
+        assert_fallback(
+            true,
+            WaitResult::Failed,
+            Err("could not read cgroup.procs"),
+            &["guest refused", "graceful", "wait"],
+        );
+    }
+
+    #[test]
     fn unreachable_agent_still_uses_graceful_shutdown_and_cleans() {
-        assert_fallback(false, true, &["graceful", "wait", "clean"]);
+        assert_fallback(
+            false,
+            WaitResult::Exited,
+            Ok(StopOutcome::Firecracker),
+            &["graceful", "wait", "clean"],
+        );
     }
 
     #[test]
