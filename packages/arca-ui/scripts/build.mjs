@@ -44,16 +44,16 @@ for (const [bundle, mount] of [
   ['admin', 'mountAdmin'],
   ['self-hosted', 'mountOnboarding'],
   ['canvas', 'mountCanvas'],
+  ['invitee', null],
 ]) {
   for (const name of ['index.html', 'app.css']) {
     const path = bundle + '/' + name;
     files.set(path, Buffer.from(readSource(path)));
   }
   const script = bundle + '/app.js';
-  files.set(script, Buffer.from([
-    ...['theme.js', 'json-render.js', script].map(readSource),
-    mount + '(document, { installTheme, renderCard });\n',
-  ].join('\n')));
+  const parts = ['theme.js', 'json-render.js', script].map(readSource);
+  if (mount) parts.push(mount + '(document, { installTheme, renderCard });\n');
+  files.set(script, Buffer.from(parts.join('\n')));
 }
 
 for (const [name, contents] of fontFiles) files.set('shared/fonts/' + name, contents);
