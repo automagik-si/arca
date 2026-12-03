@@ -1,0 +1,10 @@
+{
+  "name": "arca-doctor-replica-profile",
+  "private": true,
+  "type": "module",
+  "dsh": {
+    "profile": {
+      "bundles": ["@deepseek-ai/dsh-base"]
+    }
+  }
+}
