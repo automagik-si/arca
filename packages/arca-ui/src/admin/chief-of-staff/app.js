@@ -1,5 +1,7 @@
+const chiefBuildInPublic = 'build_in_public_summary';
 const chiefOperations = new Map([
   ['incident_diagnostics', 'Diagnóstico de incidentes'],
+  [chiefBuildInPublic, 'Resumo semanal'],
   ['instance_move', 'Executar migração'],
   ['pricing_margin', 'Publicar preços'],
   ['ptax_credit_grant', 'Conceder crédito PTAX'],
@@ -16,9 +18,9 @@ function proposalCard(document, renderCard, proposal, resumeId) {
 
   const { kind, state, spec } = proposal;
   const pricing = kind === 'pricing_margin';
-  const diagnosis = kind === 'incident_diagnostics';
-  if ((diagnosis && state !== 'read_only') ||
-      (state === 'read_only' && !diagnosis && !pricing) ||
+  const readOnly = kind === 'incident_diagnostics' || kind === chiefBuildInPublic;
+  if ((readOnly && state !== 'read_only') ||
+      (state === 'read_only' && !readOnly && !pricing) ||
       (pricing ? typeof proposal.overrideBelowCost !== 'boolean' : Object.hasOwn(proposal, 'overrideBelowCost')) ||
       (state !== 'read_only' && (typeof proposal.expiresAt !== 'string' ||
         !Number.isFinite(Date.parse(proposal.expiresAt)))) ||
@@ -56,6 +58,7 @@ function mountChiefOfStaff(document, { renderCard, request, authFailure, onOpen,
   let stopRecording;
   let audio;
   let previousChat;
+  let buildSummaryKey;
 
   function node(tag, className, text) {
     const element = document.createElement(tag);
@@ -120,8 +123,7 @@ function mountChiefOfStaff(document, { renderCard, request, authFailure, onOpen,
     return (error.status === 401 || (error.status === 403 && error.code === 'Forbidden')) && authFailure(error);
   }
 
-  function showProposal(proposal, resumeId) {
-    const card = proposalCard(document, renderCard, proposal, resumeId);
+  function showProposal(proposal, resumeId, card = proposalCard(document, renderCard, proposal, resumeId)) {
     if (!card) {
       const previous = cards.get(proposal?.id);
       previous?.remove();
@@ -264,6 +266,37 @@ function mountChiefOfStaff(document, { renderCard, request, authFailure, onOpen,
     }
   }
 
+  async function runBuildInPublic() {
+    if (!session) return;
+    open();
+    if (sending || capture) return;
+    const { signal } = session;
+    sending = true;
+    updateComposer();
+    say('Gerando resumo semanal…');
+    try {
+      buildSummaryKey ??= view.crypto.randomUUID();
+      const body = { action: chiefBuildInPublic };
+      const result = await request('chief-of-staff/chat', { body, idempotencyKey: buildSummaryKey, signal });
+      if (signal.aborted) return;
+      const proposal = result?.proposal;
+      const card = proposal?.kind === chiefBuildInPublic && proposalCard(document, renderCard, proposal);
+      if (!card) throw new Error('Invalid weekly summary');
+      buildSummaryKey = undefined;
+      showProposal(proposal, undefined, card);
+      say('');
+    } catch (error) {
+      if (!signal.aborted && !isSessionFailure(error)) {
+        say('Não foi possível gerar o resumo. Tente novamente.', true);
+      }
+    } finally {
+      if (!signal.aborted) {
+        sending = false;
+        updateComposer();
+      }
+    }
+  }
+
   async function toggleVoice() {
     if (stopRecording) return stopRecording();
     if (capture || !session || sidebar.hidden || sending || audio) return;
@@ -332,6 +365,7 @@ function mountChiefOfStaff(document, { renderCard, request, authFailure, onOpen,
   updateComposer();
   return {
     collapse,
+    runBuildInPublic,
     enable() {
       if (session) return;
       session = new AbortController();
@@ -346,6 +380,7 @@ function mountChiefOfStaff(document, { renderCard, request, authFailure, onOpen,
       collapse(false);
       session?.abort();
       session = threadId = audio = previousChat = undefined;
+      buildSummaryKey = undefined;
       sending = false;
       input.value = '';
       history.replaceChildren();
