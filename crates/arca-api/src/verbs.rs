@@ -265,7 +265,7 @@ static VERBS: [Verb; 108] = [
     },
     Verb {
         name: "action_propose",
-        summary: "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. Route proposals cover public ingress through a configured Cloudflare tunnel, embedded Tailscale, and LAN access. Nothing changes until the owner approves it.",
+        summary: "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. A route_add proposal supports private (default, RFC1918 and 100.64.0.0/10), public (Cloudflare tunnel or direct HTTPS), tailnet (embedded Tailscale listener), and lan (RFC1918 only). Nothing changes until the owner approves it.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -1650,7 +1650,7 @@ static VERBS: [Verb; 108] = [
     },
     Verb {
         name: "route_add",
-        summary: "Serve a hostname over HTTPS from this node's edge to an Incus instance and TCP port. Public routes use the configured Cloudflare tunnel and managed DNS, or direct HTTPS if no tunnel is configured. Tailnet routes use the embedded Tailscale listener and get Tailscale certificates for .ts.net names. Direct HTTPS and custom tailnet names use Cloudflare DNS-01. LAN routes accept private networks and the tailnet address range. An Arca service needs a link from the edge. Adding an existing hostname updates its target. Arca records the route, applies the edge firewall and reloads Caddy. The answer reports any reload or sync failure. From an approved proposal or a doctor token.",
+        summary: "Serve a hostname over HTTPS from this node's edge to an Incus instance and TCP port. On host HTTPS, private (default) allows RFC1918 and 100.64.0.0/10, and lan allows only RFC1918. Public routes use the configured Cloudflare tunnel with managed DNS, or direct HTTPS. Tailnet routes use embedded Tailscale and get Tailscale certificates for .ts.net names. Direct HTTPS and custom tailnet names use Cloudflare DNS-01. An Arca service needs a link from the edge. Reusing a hostname updates its target. Arca records the route, applies the edge firewall and reloads Caddy. The answer reports reload and sync failures. From an approved proposal or a doctor token.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -2214,8 +2214,7 @@ fn summary_edge_tailnet(v: &Value) -> String {
     }
 }
 
-const ROUTE_REACH: [&str; 3] = ["public", "tailnet", "lan"];
-const ROUTE_REACH_INPUT: [&str; 4] = ["public", "tailnet", "lan", "private"];
+const ROUTE_REACH: [&str; 4] = ["private", "public", "tailnet", "lan"];
 
 fn route_add_params() -> Value {
     json!({
@@ -2241,8 +2240,8 @@ fn route_add_params() -> Value {
                 "type": "integer"
             },
             "reach": {
-                "description": "public uses the configured Cloudflare tunnel or direct HTTPS. tailnet uses the embedded Tailscale listener. lan (default) allows private networks and the tailnet address range on the host listener. The legacy value private is accepted as lan.",
-                "enum": ROUTE_REACH_INPUT,
+                "description": "private (default) allows RFC1918 and 100.64.0.0/10 on host HTTPS. lan allows only RFC1918 on host HTTPS. public uses the configured Cloudflare tunnel (internal HTTP on port 8080 by default) or direct host HTTPS on port 443. tailnet uses the embedded Tailscale listener.",
+                "enum": ROUTE_REACH,
                 "type": "string"
             }
         },

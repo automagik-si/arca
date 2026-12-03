@@ -6420,7 +6420,7 @@ A route is kept in the edge's own desired-state record, so it is signed node sta
 | `hostname` | The name, lowercase, at least two labels, no wildcard. One route per name. |
 | `instance`, `project` | The Incus instance that answers, in any project of this node: an Arca service, or an instance Arca only knows (such as one in `default`). `project` defaults to the service project. |
 | `port` | The instance's tcp port. The edge speaks plain HTTP to it. |
-| `reach` | `lan` (default) allows Caddy's private ranges and `100.64.0.0/10` on the host listener. Other addresses get 403. The legacy value `private` is accepted as `lan`. `public` uses the configured Cloudflare tunnel or direct host HTTPS. `tailnet` uses the embedded Tailscale listener. |
+| `reach` | `lan` allows only `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16` (RFC1918) on host HTTPS `:443`. The legacy `private` mode is the default and also allows `100.64.0.0/10` on that listener. Both return 403 to other addresses. `tailnet` uses the embedded Tailscale listener (`tsnet`). `public` uses the configured Cloudflare tunnel (internal HTTP `:8080` by default) or direct host HTTPS `:443`. |
 | `address` | The instance's own IPv4 address, read from Incus when the route is added: the edge connects there. |
 
 ### The edge
@@ -6437,9 +6437,9 @@ A route is kept in the edge's own desired-state record, so it is signed node sta
    data volume (`/data`), so an update keeps them.
 
 The edge's port device sends the PROXY protocol header (`proxy_protocol` on the Incus proxy device, set only for an
-edge), and Caddy reads each client's own address from it. Without it every visitor would come from the device's
-loopback and a private route could not tell the local network from the internet. The edge speaks HTTP/1.1 and HTTP/2
-(the device carries tcp, not the UDP of HTTP/3).
+edge), and Caddy reads each client's own address from it. If the header is missing or times out, Caddy uses the
+device's loopback address and `lan` and `private` routes return 403. The edge speaks HTTP/1.1 and HTTP/2
+(the device carries TCP).
 
 A service linked to the edge (`service_connect` with `"to"` the edge), such as a connector that hands the edge its
 visitors, may send the PROXY header too: the Caddyfile allows it from each linked service's own address, besides the
@@ -6488,8 +6488,8 @@ What the edge reaches:
 
 ### DNS and Cloudflare ingress
 
-For LAN routes and public routes without a configured tunnel, point a DNS-only `A` record at the edge address
-clients can reach. The certificate uses the Cloudflare DNS challenge. For tailnet routes, follow
+For `lan` and `private` routes, and for `public` routes without a configured tunnel, point a DNS-only `A` record at
+the edge address clients can reach. The certificate uses the Cloudflare DNS challenge. For tailnet routes, follow
 [Embedded Tailscale in `arca-edge`](#embedded-tailscale-in-arca-edge). To check a host HTTPS route before the DNS
 record moves, ask the edge directly:
 
@@ -6504,8 +6504,8 @@ The edge falls back to `CLOUDFLARE_API_TOKEN` when the ingress token is absent.
 
 Call `edge_cloudflare_configure` with `accountId`, `tunnelId`, and `tunnelService`. The connector forwards the original
 hostname to the edge over HTTP on the internal service network. The default listener port is 8080, and only the
-named, linked connector can reach it. LAN routes still use the host HTTPS listener on port 443. Tailnet routes
-continue to use the embedded Tailscale listener.
+named, linked connector can reach it. `lan` and `private` routes use the host HTTPS listener on port 443. `tailnet`
+routes use the embedded Tailscale listener.
 
 When a public route changes, Arca applies the edge configuration and firewall first, then updates the tunnel's ingress
 and creates or removes a proxied CNAME. A DNS record must carry this node's ownership comment before Arca can update or

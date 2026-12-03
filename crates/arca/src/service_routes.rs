@@ -469,7 +469,7 @@ impl ServiceHandler {
                 CallError::Invalid("port: expected a tcp port from 1 to 65535".into())
             })?;
         let reach = match args.get("reach") {
-            None => Reach::Lan,
+            None => Reach::Private,
             Some(value) => value.as_str().and_then(Reach::parse).ok_or_else(|| {
                 CallError::Invalid("reach: expected public, tailnet, lan or private".into())
             })?,

@@ -1019,7 +1019,7 @@ impl ActionKind {
                 let reach = args["reach"]
                     .as_str()
                     .and_then(crate::route::Reach::parse)
-                    .unwrap_or(crate::route::Reach::Lan);
+                    .unwrap_or(crate::route::Reach::Private);
                 let project = match text("project") {
                     "" => arca_netproject::PROJECT,
                     project => project,

@@ -258,7 +258,7 @@ fn route_add_records_the_route_writes_the_whole_config_reloads_and_opens_the_tar
     assert_eq!(answer["hostname"], "llm.example.com");
     assert_eq!(answer["url"], "https://llm.example.com");
     assert_eq!(answer["address"], TARGET);
-    assert_eq!(answer["reach"], "lan");
+    assert_eq!(answer["reach"], "private");
     assert_eq!(answer["applied"], true);
     assert_eq!(answer["reloaded"], true);
     assert_eq!(answer["edge"]["name"], "edge");
@@ -268,7 +268,7 @@ fn route_add_records_the_route_writes_the_whole_config_reloads_and_opens_the_tar
         project: "other".into(),
         address: TARGET.parse().unwrap(),
         port: 8317,
-        reach: Reach::Lan,
+        reach: Reach::Private,
     };
     assert_eq!(record(&rig).routes, vec![expected]);
     assert_eq!(written(&rig), route::caddyfile(&record(&rig), &[]));
@@ -285,6 +285,7 @@ fn route_add_records_the_route_writes_the_whole_config_reloads_and_opens_the_tar
     let list = rig.call("route_list", json!({})).expect("the list");
     assert_eq!(list["edge"]["name"], "edge");
     assert_eq!(list["routes"][0]["hostname"], "llm.example.com");
+    assert_eq!(list["routes"][0]["reach"], "private");
     assert_eq!(list["routes"].as_array().map(Vec::len), Some(1));
 }
 
@@ -477,7 +478,7 @@ fn the_edge_entrypoint_puts_the_kept_config_back_after_a_rebuild_and_keeps_a_new
         project: "other".into(),
         address: TARGET.parse().unwrap(),
         port: 8080,
-        reach: Reach::Lan,
+        reach: Reach::Private,
     });
     let kept = route::caddyfile(&routed, &[]);
     let newer = route::caddyfile(&EdgeRecord::default(), &[]);
@@ -751,7 +752,7 @@ fn a_link_to_the_edge_and_the_removal_of_a_linked_service_answer_in_their_schema
 }
 
 #[test]
-fn route_reach_modes_are_accepted_and_legacy_private_and_default_use_lan() {
+fn route_reach_modes_are_accepted_and_the_omitted_reach_stays_private() {
     let rig = edge_rig();
     reload(&rig, 0);
     rig.call("edge_tailnet_configure", json!({"nodeName":"edge"}))
@@ -760,8 +761,8 @@ fn route_reach_modes_are_accepted_and_legacy_private_and_default_use_lan() {
         ("public", Some("public"), Reach::Public),
         ("lan", Some("lan"), Reach::Lan),
         ("tailnet", Some("tailnet"), Reach::Tailnet),
-        ("private", Some("private"), Reach::Lan),
-        ("default", None, Reach::Lan),
+        ("private", Some("private"), Reach::Private),
+        ("default", None, Reach::Private),
     ] {
         let hostname = format!("{label}.example.com");
         let mut args = json!({"hostname":hostname,"instance":"app","project":"other","port":8317});
