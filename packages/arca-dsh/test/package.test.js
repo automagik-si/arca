@@ -124,7 +124,7 @@ test('the npm artifact is self-contained and every runtime file is declared', as
     || ['locale/pt-br.json', 'profile/prompt.md', 'package.json'].includes(file)).sort());
   await assert.rejects(verifyImports(installed, entries, new Set([...files].filter(file => file !== 'profile/prompt.md'))), /references unpacked file profile\/prompt.md/);
   assert.throws(() => localFile(installed, 'index.js', '../outside.js', files), /escapes the package/);
-  assert.throws(() => verifyPublic('example', 'https://unapproved.invalid/'), /unexpected host/);
+  assert.throws(() => verifyPublic('example', 'https://192.0.2.1/'), /unexpected host/);
 
   // Use only production dependencies installed by npm ci from the committed lockfile.
   for (const [path, info] of Object.entries(lock.packages)) {

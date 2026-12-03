@@ -271,7 +271,7 @@ async function replicaConfig(t, port = 8788) {
   const creds = join(dir, 'creds')
   await writeFile(creds, 'fake NATS credentials')
   const env = {
-    DOCTOR_NATS_SERVERS: 'nats://127.0.0.1:1', DOCTOR_NATS_CREDS: creds, DOCTOR_NATS_BUCKET: 'TEST_DOCTOR',
+    DOCTOR_NATS_SERVERS: 'nats://nats.example.test:4222', DOCTOR_NATS_CREDS: creds, DOCTOR_NATS_BUCKET: 'TEST_DOCTOR',
     DOCTOR_REPLICA_ID: 'a', DOCTOR_ROUTER_ORIGIN: 'https://router.example.test', DOCTOR_FLEET_TOKEN: 'fleet-secret',
     DOCTOR_ARCA_ORIGIN: origin, DOCTOR_ISSUER: issuer, DOCTOR_PROVIDER: 'fake', DOCTOR_MODEL: 'fake-model',
     DOCTOR_HOST: '127.0.0.1', DOCTOR_PORT: String(port), DOCTOR_DEPLOY_IDLE_MS: '500',
@@ -303,7 +303,7 @@ function fakeReplica() {
     } },
     dependencies: {
       connect: async ({ servers, authenticator }) => {
-        assert.deepEqual(servers, ['nats://127.0.0.1:1'])
+        assert.deepEqual(servers, ['nats://nats.example.test:4222'])
         assert.equal(authenticator, 'fake NATS credentials')
         return { isClosed: () => closed > 0, close: async () => { closed++ } }
       },
