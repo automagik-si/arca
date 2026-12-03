@@ -396,7 +396,9 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
 }
 
 /// The host's side of one request on a connected stream: the answer, and the bytes a `logs` answer carries. An answer to
-/// any other request that announces bytes is refused.
+/// any other request that announces bytes is refused: nothing is allocated for the size it names, and nothing is read
+/// after the reply line. The line is read through a buffer, so body bytes that arrive in the same read as its end
+/// are taken off the stream with it and dropped.
 pub fn call<S: Read + Write>(
     stream: S,
     request: &Request,
@@ -411,7 +413,8 @@ pub fn call<S: Read + Write>(
     let answer: Response = serde_json::from_str(&line)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let body = match answer.size {
-        // Only `logs` carries a body: any other answer that announces one is refused before a byte of it is read.
+        // Only `logs` carries a body: any other answer that announces one is refused before any read past the buffered
+        // read that held the reply line, and before anything is sized by it.
         Some(_) if *request != Request::Logs => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -590,22 +593,22 @@ mod tests {
         }
     }
 
-    /// A guest that answers one line and then offers endless body bytes, counting every read past the line.
+    /// A guest whose first reads hand over `first`, then offer endless body bytes, counting every read past `first`.
     struct Announcing {
-        line: Vec<u8>,
-        body_reads: usize,
+        first: Vec<u8>,
+        later_reads: usize,
     }
 
     impl Read for Announcing {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.line.is_empty() {
-                self.body_reads += 1;
+            if self.first.is_empty() {
+                self.later_reads += 1;
                 buf.fill(0);
                 return Ok(buf.len());
             }
-            let n = buf.len().min(self.line.len());
-            buf[..n].copy_from_slice(&self.line[..n]);
-            self.line.drain(..n);
+            let n = buf.len().min(self.first.len());
+            buf[..n].copy_from_slice(&self.first[..n]);
+            self.first.drain(..n);
             Ok(n)
         }
     }
@@ -620,15 +623,28 @@ mod tests {
     }
 
     #[test]
-    fn a_body_on_a_request_other_than_logs_is_refused_before_a_byte_of_it_is_read() {
+    fn a_body_on_a_request_other_than_logs_is_refused_with_no_read_after_its_line() {
+        let line = format!("{{\"ok\":true,\"size\":{}}}\n", 16 << 20);
         for request in [Request::WorkspaceRelease, Request::Hello, Request::Status] {
+            // The line alone, then a body that never ends: nothing past the line is read.
             let mut guest = Announcing {
-                line: format!("{{\"ok\":true,\"size\":{}}}\n", 16 << 20).into_bytes(),
-                body_reads: 0,
+                first: line.clone().into_bytes(),
+                later_reads: 0,
             };
             let error = call(&mut guest, &request).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{request:?}");
-            assert_eq!(guest.body_reads, 0, "{request:?}");
+            assert_eq!(guest.later_reads, 0, "{request:?}");
+
+            // The line and a short body in one read, as a socket can deliver them: the buffered read takes the body
+            // bytes that came with the line, and the call still refuses without reading again.
+            let mut guest = Announcing {
+                first: format!("{line}body").into_bytes(),
+                later_reads: 0,
+            };
+            let error = call(&mut guest, &request).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{request:?}");
+            assert!(guest.first.is_empty(), "{request:?}");
+            assert_eq!(guest.later_reads, 0, "{request:?}");
         }
     }
 

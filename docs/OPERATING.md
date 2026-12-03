@@ -6966,8 +6966,9 @@ guest cannot save an activation. The node reports the install settings separatel
 and `installServerVersion` in `settings`.
 
 The node checks the record before it shows it. Each version is `x.y.z` as the follower writes it, each digest and
-`refused` is `sha256:` and 64 lower-case hex digits, and `retryAfter` comes only with `refused`. The node takes no
-other bytes from the guest on this request.
+`refused` is `sha256:` and 64 lower-case hex digits, and `retryAfter` comes only with `refused`. An answer to this
+request, or to any request other than `logs`, that announces a body is refused. The node sizes nothing by it and reads
+nothing after the reply line; body bytes that arrive in the same read as its end are dropped with it.
 
 If the guest fails to answer within one second, cannot read its record, runs an older agent or sends a record that
 fails that check, the rest of `service_status` still answers and `runningRelease.problem` explains why the release
