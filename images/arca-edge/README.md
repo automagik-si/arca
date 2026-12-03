@@ -1,4 +1,4 @@
-# arca-edge image spike
+# arca-edge image
 
 The image builds Caddy `v2.11.9` with `github.com/caddy-dns/cloudflare`
 `v0.2.4` and `github.com/tailscale/caddy-tailscale`
@@ -20,9 +20,32 @@ docker image rm arca-edge:spike
 The smoke test checks the exact module IDs `dns.providers.cloudflare` and
 `tailscale`, the Alpine runtime tools, and Caddyfile validation with container
 networking disabled. The image boots with a simple HTTP response on `:8080`
-until Arca supplies its generated configuration. Publishing to `ghcr.io` is
-disabled for this spike. CI loads a native image for smoke testing and exports
-the two-platform OCI archive to the runner's temporary directory.
+until Arca supplies its generated configuration. The PR spike workflow loads a
+native image for smoke testing and exports a two-platform OCI archive locally.
+
+## Publish and verify
+
+The [`arca-edge image` workflow](../../.github/workflows/arca-edge-image.yml)
+runs when image or workflow files change on `dev`. It can also run manually by
+selecting `dev` in GitHub Actions. After the native smoke test passes, it
+publishes `ghcr.io/automagik-si/arca-edge` for `linux/amd64` and `linux/arm64`
+under the full Git commit SHA tag, with BuildKit provenance and an SBOM. Cosign
+uses GitHub Actions OIDC to sign the published image index by digest.
+
+Copy the digest reference and `cosign verify` command from the workflow run
+summary. To verify with Cosign 3, replace `<digest>` with the published
+`sha256:…` value.
+
+```sh
+cosign verify \
+  --certificate-identity 'https://github.com/automagik-si/arca/.github/workflows/arca-edge-image.yml@refs/heads/dev' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  'ghcr.io/automagik-si/arca-edge@<digest>'
+```
+
+Use the verified `ghcr.io/automagik-si/arca-edge@sha256:…` reference when
+configuring Arca. GitHub creates the package with private visibility. A package
+admin can make it public in the package settings to allow anonymous pulls.
 
 ## Tri-mode Caddyfile
 
