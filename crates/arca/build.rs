@@ -2,6 +2,10 @@
 //! triple. A build with no git checkout of this workspace (a source archive, say) records `unknown` for the commit and
 //! still builds.
 
+use std::env;
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
 use std::path::Path;
 use std::process::Command;
 
@@ -66,4 +70,60 @@ fn main() {
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
     println!("cargo:rustc-env=ARCA_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=ARCA_BUILD_TARGET={target}");
+    embed_ui().expect("generate embedded onboarding UI");
+}
+
+fn watch_asset(path: &Path) {
+    println!("cargo:rerun-if-changed={}", path.display());
+}
+
+fn embed(root: &Path, dir: &Path, generated: &mut String) -> io::Result<()> {
+    watch_asset(dir);
+    let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_unstable_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            embed(root, &path, generated)?;
+        } else if kind.is_file() {
+            watch_asset(&path);
+            let name = path.strip_prefix(root).expect("asset under dist");
+            let name = name.to_str().expect("UTF-8 asset name");
+            writeln!(generated, "    ({name:?}, include_bytes!({path:?})),").unwrap();
+        }
+    }
+    Ok(())
+}
+
+fn embed_ui() -> io::Result<()> {
+    let manifest = env::current_dir()?;
+    let packages = manifest.join("../../packages");
+    let ui = packages.join("arca-ui");
+    let dist = ui.join("dist");
+    let mut generated = String::from("static ASSETS: &[(&str, &[u8])] = &[\n");
+    if dist.join("self-hosted/index.html").is_file() {
+        if dist.join("manifest.sha256").is_file() {
+            watch_asset(&dist.join("manifest.sha256"));
+        }
+        watch_asset(&dist);
+        embed(&dist, &dist.join("self-hosted"), &mut generated)?;
+        if dist.join("shared").is_dir() {
+            embed(&dist, &dist.join("shared"), &mut generated)?;
+        }
+    } else {
+        // Watch an existing parent so the first appearance of the UI also triggers a rebuild.
+        let parent = dist.ancestors().find(|path| path.is_dir()).unwrap();
+        watch_asset(parent);
+        generated.push_str(
+            "    (\"self-hosted/index.html\", include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/onboard_fallback.html\"))),\n",
+        );
+        watch_asset(&manifest.join("src/onboard_fallback.html"));
+    }
+    generated.push_str("];\n");
+    fs::write(
+        Path::new(&env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"))
+            .join("ui_embed_generated.rs"),
+        generated,
+    )
 }
