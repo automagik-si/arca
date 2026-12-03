@@ -4,6 +4,11 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.74.0 (2026-12-03)
+
+- Merge pull request #428 from automagik-si/fix/426-g7-refusals
+- Merge pull request #424 from automagik-si/fix/419-status-available-not-newer
+
 ## 0.73.0 (2026-12-03)
 
 - Merge pull request #423 from automagik-si/feat/stage5-real-onboard-doctor
