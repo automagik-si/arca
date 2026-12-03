@@ -107,7 +107,7 @@ node takes a new token after `arca token reload` or a restart.
 | `arca host-network install [--takeover <unit>] [--bridges <a,b>] [--replace] [--dry-run]` | the host's forwarding and firewall now (root only, `--dry-run` too) | the steps and the declared state it wrote, and the root part's first reading |
 | `arca host-network run` | nothing: it is the root part the system unit runs (root only) | nothing |
 | `arca link serve [--config <file>]` | runs the node's link until SIGTERM or SIGINT | nothing on a clean run |
-| `arca link pair [--config <file>] [--minutes <n>]` | the running link's status | `{ "link", "expires" }` as JSON on stdout; a terminal QR on stderr |
+| `arca link pair [--config <file>] [--minutes <n>]` | the running link's status | `{ "link", "expires", "endpointId", "name" }` as JSON on stdout, with a terminal QR on stderr |
 | `arca link join [--] <link> [--config <file>]` | pairs with the endpoint in the link | `{ "id", "name" }` as JSON |
 | `arca link peers [--config <file>]` | the paired peers file and, while serving, the path each is reached on | the peers array, as JSON |
 | `arca link remove [--] <name> [--config <file>]` | removes every peer with that name through the running link, or from disk when stopped | `{ "removed": <count> }` as JSON |
@@ -619,6 +619,9 @@ the host peer locally; when a local server is running, it reuses that server's e
 
 `pair`, `join`, `peers` and `remove` print JSON on stdout. `pair` draws its terminal QR on stderr, so redirecting stdout
 captures only JSON. The link and QR contain the pairing code; keep them private until the code is used or expires.
+The pairing result gives the iroh public key as `endpointId`, the link's display `name` and its expiry in epoch
+milliseconds as `expires`. Peer listings give the endpoint id, name, pairing time, last-seen time and available path.
+The node's MCP bearer is still required on calls and log streams forwarded over `arca/mcp/1`.
 
 ## Tokens
 
@@ -690,7 +693,8 @@ runs, with the refusal `OutsideTokenServices`, whose words never name a service:
 - every other verb reaches the whole node (`arca_status`, `journal_list`, `plan_list`, the tenant, database, function,
   route, storage and GitHub verbs, and the rest) and is refused. `tools/list` does not offer them to a limited token;
 - a call with `node` is refused: the limit is this node's, and a linked node does not hold it;
-- every GET route (`/metrics`, `/alerts`) is refused with `403`: its answer has no cut.
+- the [service log stream](#live-service-logs) uses the same service and tenant checks. Node-wide GET routes such as
+  `/metrics` and `/alerts` return `403`.
 
 **Older releases and new lines.** From this release on, a line `<key>=<value>` whose key the release does not know leaves
 only that token out: the node loads every other token, writes one line on stderr each time it reads its tokens ("token
@@ -716,8 +720,9 @@ The token reaches the tenant-aware service, instance and snapshot verbs, plus `d
 within its scope, tool list and service list. Of the verbs without `tenant`, only `arca_status`, `tenant_list`, `tenant_status`, `tenant_usage` and
 `action_propose` are available. The tenant list contains only its own row; status and usage default an omitted `id` to its own and refuse another.
 A proposal resolves its inner arguments and checks the action's tenant, scope, tools and services before saving it.
-Every other node verb, including `node_metrics` and `watch_report`, is refused. Every linked-node argument and every
-GET and POST route outside `/mcp` is refused too. The tool list applies these same limits. No binding gives an approval or a standing grant.
+Every other node verb, including `node_metrics` and `watch_report`, is refused. The
+[service log stream](#live-service-logs) is the HTTP route available to bound tokens. A linked-node argument is refused.
+The tool list applies these same limits. No binding gives an approval or a standing grant.
 
 A token handed down by a bound parent must bind to the same tenant and remain within the parent's other limits.
 An unbound parent may hand down a bound child when that child's resolved services are within its own list.
@@ -2820,6 +2825,11 @@ on when the two differ. The mode is chosen at startup, in this order:
    clears the sample ring, and ends the probing. The window and the cadence use a monotonic clock, so a wall-clock step
    does not end the window early.
 
+The `node_metrics` RPC gives the same kernel identifier as `arca_status.node` in its top-level `node`. Both `latest`
+and `mean` use percent for `cpu.usedPct`, bytes for `memory.*Bytes` and each storage pool's `*Bytes`, and watts for
+`power.measuredPowerW`. The power figure sums the sensors that contributed and can omit parts of the machine.
+Unavailable readings are `null`; both samples are `null` until the first sample is published.
+
 The name comparison cannot tell two machines apart when both keep the same default name, such as two stock images still
 named `ubuntu`: a match reads as local. The sampler has no way to resolve that ambiguity from names alone. Set
 `incus.local` in `node.json` on that node; an explicit `true` or `false` always wins and ends the question.
@@ -3297,6 +3307,7 @@ The answer has one row per instance, in the order asked: its `project`, `name` a
 no-go, and eight `checks`, always all eight and always in this order. Each check is `ok` or not, with a `detail` an
 operator can act on, `findings` (each with its `subject`, `ok`, `detail` and a `proposal`), and `risks` that do not
 block the move by themselves. `go` is true only when every check is ok.
+The reply's top-level `go` is true when every instance row passes.
 
 | Check | What it reads | Not ok when |
 |-------|---------------|-------------|
@@ -3471,6 +3482,7 @@ it: move its data into a custom volume first), a spot-check file that cannot be 
 could never compare would always pass), and a name the target already holds, instance or custom volume (a move never
 replaces one). A custom volume the target lacks is not a no-go here, unlike in the preflight: the move takes it
 along, in the same rounds.
+The plan reply's `phase` is `planned` when a digest is available and `blocked` when it has blockers.
 
 When every instance passes, the plan is frozen, one private file in `instance-move-plans/` in the state directory, and
 named by its `digest`, a SHA-256 over the canonical plan without its times. The plan names this node and the target, the
@@ -3650,6 +3662,10 @@ such as `web: 1.20GB (3.00MB/s)`: decimal units, rounded to two decimals, counte
 measured total, the rate Incus reports, the elapsed time, the time left (while an object is sent whole, from the rate;
 `null` when it cannot be said), each round with its mode and bytes and the final round's bytes apart (see "Delta
 rounds"), the downtime once moved, the reason and the checks. `finish` says whether a finish is offered and what it would delete.
+After cleanup, `finish.outcome` records its `phase`, the epoch-millisecond time `at`, and the `deleted`, `kept`, and
+`snapshotsDeleted` lists. The move's phase becomes `finished` once the finish call records an outcome. The cleanup
+phase is `partly_finished` when the call had to keep anything and `finished` when cleanup completed. The approved
+finish call returns the same fields and includes backend error details in `kept` when an operation failed.
 
 **4. Finishing.** `instance_move_finish` is a card of its own (`action_propose` with `{move}`), offered only after the
 move ended with at least one verified instance, never on a timer and never by itself. Its card lists each source
@@ -5688,6 +5704,9 @@ Notes on the names above:
 
 ### The alert events: `GET /alerts?after=<seq>`
 
+`alerts_list` gives the current firing and unknown alerts and recent resolves. Its top-level `node` and
+`at` identify the node and the read time in epoch milliseconds even when all lists are empty.
+
 `/alerts` returns one `arca.alert.v1` object per line (`application/x-ndjson`), oldest first. It returns the events whose `seq`
 is above `after`, which defaults to 0, and at most 500 of them per page. To read all of them, start with `after=0` and
 then ask again with `after` set to the largest `seq` of the last page, until a page is empty. A value that is not a whole
@@ -5704,6 +5723,38 @@ event's `alertId` is its own `seq`, and its resolve is a new event with the same
 
 Events are written only when their commit works, so an event that waits after a failed commit is not in `/alerts` until the
 next commit that works (see "Store failure").
+
+### Live service logs
+
+`GET /v1/services/{name}/logs?lines=50` streams a single service's log over HTTP, including the HTTP carried over a
+paired `arca/mcp/1` stream. Send the destination node's bearer token in `Authorization`. The token must admit
+`service_logs` and the requested service. Add `tenant=<id>` for a tenant service. A tenant-bound token defaults to its
+own tenant and gets `403` for a different tenant. The route's initial response is `401` for a missing or invalid token,
+`403` for a disallowed request, `400` for invalid arguments, `404` for a missing service or log, `502` for other log
+read failures, and `504` when the first read exceeds its deadline. The node allows eight concurrent streams in total,
+two per token, and four per tenant for tenant log streams. Reaching any applicable limit returns `429`. Requests
+with an `Origin` header get `403`.
+
+```sh
+curl --no-buffer --unix-socket /run/arca/arca.sock \
+  -H "Authorization: Bearer $(cat <token file>)" 'http://arca/v1/services/web/logs?lines=20'
+```
+
+The reply is UTF-8 `text/event-stream` with `Cache-Control: no-store`. The stream replays the last 1 to 200 lines
+(50 by default), then checks the current 200-line window about every two seconds for console-backed services and
+every ten seconds for journal-backed services, including while they fall back to the console. The live route reads
+the journal without writing command audit rows. Each `log` event
+carries JSON with `line`, `source` (`journal` or `console`), and `truncated`. Lines use the redaction of
+`service_logs` and are capped at 2,000 UTF-8 bytes after redaction. Treat the resulting text as untrusted.
+
+A `gap` event with data `{}` means the source changed or the previous window could no longer be matched. Live
+delivery depends on overlap between snapshots. Repeated lines can make consecutive windows indistinguishable
+even when new lines arrived. The stream sends keep-alive comments during idle polls.
+
+Before a server-side close, the stream sends `event: end` with JSON such as `{"reason":"budget"}`. `budget` means
+the stream sent 1,000 events, `lifetime` means five minutes elapsed, and `unreadable` means a later read failed.
+Clients can reconnect after those reasons for a fresh bounded replay. `revoked` means the token expired, was
+revoked, or its authorization changed. Clients should stop and obtain valid authorization before reconnecting.
 
 ## Support reports
 

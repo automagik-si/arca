@@ -842,11 +842,13 @@ tests: `own_project_and_network_observe_are_scoped`, `own_project_and_network_ob
 (Rule 82, which states that type's own limits), outside the effect journal and unavailable to plugins or Provider. For the
 closed enum it refuses adopted, OCI, foreign, retained, retiring, stopped and UUID-mismatched instances. Identity
 comes from the newest live class-B instance effect, and a post-exec UUID check discards output from a changed instance.
-Every step has an in-instance SIGKILL timeout, a client deadline, a 64 KiB recording cap, and a synced private exec audit with
-no argv or output. Client deadlines mark that UUID hung; only key cleanup, daemon stop and, once the mark has aged (Rule 82), one journal
-read at a time remain permitted. Recordings are
-deleted on every outcome. After acquiring the state lock, startup sweeps at most 256 validated unfinished audit operations,
-newest first, by their exact recording names. A sweep failure does not stop serve.
+Every step has an in-instance SIGKILL timeout, a client deadline and a 64 KiB recording cap. The private exec audit
+syncs each step and stores no argv or output. The live service log route skips audit writes for its fixed journal
+read. Client deadlines mark that UUID hung; only key cleanup, daemon stop and, once the mark has aged (Rule 82), one
+journal read at a time remain permitted. Each read attempts to delete both recordings when Incus returns an operation
+ID. After acquiring the state lock, startup sweeps at most 256 validated unfinished audit operations, newest first,
+by their exact recording names. A sweep failure does not stop serve. Recordings from a live poll interrupted by a
+crash have no audit operation for the sweep to find.
 
 Tailnet keys travel only in the root:0600 files request at the fixed key path. No environment, argv, result, error, audit,
 journal or public metadata contains them. Publication is serialized by an async mutex; its lock precedes the writes lock

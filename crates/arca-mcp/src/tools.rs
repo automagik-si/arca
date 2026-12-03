@@ -9,6 +9,16 @@ pub trait ToolHandler: Send + Sync {
         args: serde_json::Value,
         caller: &Caller,
     ) -> Result<serde_json::Value, CallError>;
+
+    /// Reads a snapshot for the live service log route. The server uses this only for `service_logs` streams, which
+    /// may need a cheaper read path than the one-shot tool.
+    fn read_service_log_stream(
+        &self,
+        args: serde_json::Value,
+        caller: &Caller,
+    ) -> Result<serde_json::Value, CallError> {
+        self.call(args, caller)
+    }
 }
 
 /// The kernels a call may name with `node` ([`arca_api::verbs::NODE`]): this kernel's linked hosts. The MCP door checks

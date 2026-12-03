@@ -1,10 +1,11 @@
-//! Audited service exec outside the effect journal. Provider and plugin effects have no access to this capability.
+//! Service exec outside the effect journal. Provider and plugin effects have no access to this capability.
 //! Lock order is publish_gate, writes, kernel. Journal reads acquire no such lock and have four permits.
 //!
 //! Two kinds of command run here. The closed list ([`ExecCommand`], Rule 50) through [`ServiceExec::run`], and a
 //! command a template's formula declares ([`DeclaredCommand`], Rule 82) through [`ServiceExec::run_formula`]. Both
-//! share the audit, the identity checks and the hung mark; a declared command also runs in an OCI container, keeps the
-//! tail of its output in place of a cap, and is never run in an instance that is marked.
+//! share the audit, the identity checks and the hung mark. Live journal polls use the same journal command without
+//! the audit rows. A declared command also runs in an OCI container, keeps the tail of its output in place of a cap,
+//! and is never run in an instance that is marked.
 
 use crate::{
     app_formula::{AppUpdate, AppVersion, version_ok},
@@ -14,8 +15,8 @@ use crate::{
 use arca_incus::{
     IncusError, Owned, ProjectFamily, UnixIncusWriter,
     exec::{
-        ExecCommand, FormulaCommand, FormulaStart, FormulaState, SERVICE_PROJECT, node_ok,
-        past_limit, valid_operation_id,
+        ExecCommand, FormulaCommand, FormulaStart, FormulaState, JournalLines, SERVICE_PROJECT,
+        node_ok, past_limit, valid_operation_id,
     },
     read::Tail,
 };
@@ -397,9 +398,32 @@ impl ServiceExec {
         secrets: &[String],
         until: Option<Instant>,
     ) -> Result<Vec<u8>, ExecError> {
+        self.run_command(target, command, secrets, until, Some((token, verb)))
+    }
+    /// Reads a live snapshot under the caller's journal permit. Only the bounded journal command can run here.
+    pub(crate) fn read_live_journal(
+        &self,
+        target: &ExecTarget,
+        lines: JournalLines,
+    ) -> Result<Vec<u8>, ExecError> {
+        self.run_command(target, &ExecCommand::Journal(lines), &[], None, None)
+    }
+    fn run_command(
+        &self,
+        target: &ExecTarget,
+        command: &ExecCommand,
+        secrets: &[String],
+        until: Option<Instant>,
+        audit: Option<(&str, &str)>,
+    ) -> Result<Vec<u8>, ExecError> {
         let started = Instant::now();
-        let id = self.sequence.fetch_add(1, Ordering::SeqCst);
-        self.append(&json!({"kind":"start","id":id,"at_ms":now(),"token_id":token,"verb":verb,"step":command.step(),"entry":target.entry.0,"project":target.service.project,"instance":target.service.instance,"uuid":target.uuid,"lines":command.lines()}))?;
+        let id = if let Some((token, verb)) = audit {
+            let id = self.sequence.fetch_add(1, Ordering::SeqCst);
+            self.append(&json!({"kind":"start","id":id,"at_ms":now(),"token_id":token,"verb":verb,"step":command.step(),"entry":target.entry.0,"project":target.service.project,"instance":target.service.instance,"uuid":target.uuid,"lines":command.lines()}))?;
+            Some(id)
+        } else {
+            None
+        };
         let limit = Duration::from_secs(command.seconds() + 3);
         let budget = until.map_or(limit, |end| {
             limit.min(end.saturating_duration_since(Instant::now()))
@@ -428,7 +452,9 @@ impl ServiceExec {
                 .start_service_exec(&owned, command, budget.min(Duration::from_secs(10)))
                 .map_err(|e| self.error(target, watch, e))?;
             op = Some(operation.clone());
-            self.append(&json!({"kind":"op","id":id,"op":operation,"instance":target.service.name,"project":SERVICE_PROJECT}))?;
+            if let Some(id) = id {
+                self.append(&json!({"kind":"op","id":id,"op":operation,"instance":target.service.name,"project":SERVICE_PROJECT}))?;
+            }
             let status = writer
                 .wait_service_exec(&operation)
                 .map_err(|e| self.error(target, watch, e))?;
@@ -469,7 +495,9 @@ impl ServiceExec {
         }
         // Try both deletions, even if waiting, parsing, reading, or appending the operation failed.
         let output_left = self.delete_outputs(target, op.as_deref(), until)?;
-        self.end(id, &result, exit, started, bytes, output_left)?;
+        if let Some(id) = id {
+            self.end(id, &result, exit, started, bytes, output_left)?;
+        }
         result
     }
     /// Runs a command a template's formula declares (Rule 82), in a `system` or an OCI container of the node's own

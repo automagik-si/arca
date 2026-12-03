@@ -198,7 +198,12 @@ fn bare(at: u64) -> HostSample {
 fn every_field_matches_the_value_worked_out_by_hand() {
     let scratch = Scratch::new("fields");
     write_first_tree(scratch.path());
-    let fake = FakeIncus::start(scratch.path(), fake_state()).expect("start the fake Incus");
+    let rapl = "sys/class/powercap/intel-rapl:0";
+    write(scratch.path(), &format!("{rapl}/name"), "package-0\n");
+    write(scratch.path(), &format!("{rapl}/energy_uj"), "1000000\n");
+    let mut state = fake_state();
+    state.instances[0]["config"] = json!({"environment.API_KEY": "sample-secret-example"});
+    let fake = FakeIncus::start(scratch.path(), state).expect("start the fake Incus");
     let mut sampler = sampler_for(scratch.path(), fake.socket(), &["default"], 5_000, 60);
 
     let first = sampler.sample(1_000).clone();
@@ -213,7 +218,20 @@ fn every_field_matches_the_value_worked_out_by_hand() {
     assert_eq!(first.cpu.cores, 4, "four numbered CPU lines");
 
     write_second_counters(scratch.path());
+    write(scratch.path(), &format!("{rapl}/energy_uj"), "51000000\n");
     let second = sampler.sample(6_000).clone();
+    let metrics = node_metrics(&sampler, Some(1), 6_000);
+    conforms(&(verb("node_metrics").unwrap().result)(), &metrics).unwrap();
+    for window in ["latest", "mean"] {
+        let row = &metrics[window];
+        assert_eq!(row["cpu"]["usedPct"], 25.0);
+        assert_eq!(row["memory"]["usedBytes"], 8_192_000_000_u64);
+        assert_eq!(row["pools"][0]["usedBytes"], 1_073_741_824_u64);
+        assert_eq!(row["power"]["measuredPowerW"], 10.0);
+    }
+    let serialized = metrics.to_string();
+    assert!(!serialized.contains("sample-secret-example"));
+    assert!(!serialized.contains("environment.API_KEY"));
 
     assert_eq!(second.at, 6_000);
     assert_eq!(second.cpu.used_pct, Some(25.0));

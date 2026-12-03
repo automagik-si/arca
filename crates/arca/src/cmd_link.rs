@@ -85,13 +85,22 @@ pub fn link(args: &[String]) -> Result<Option<Value>, Failure> {
         "peers" => {
             // While `link serve` runs, each peer also shows the path it is reached on now.
             let paths = state.paths().map_err(failure)?;
-            let mut peers = json!(state.peers().map_err(failure)?);
-            for peer in peers.as_array_mut().into_iter().flatten() {
-                if let Some(path) = peer["name"].as_str().and_then(|n| paths.get(n)) {
-                    peer["path"] = json!({"via": path.via, "addr": path.addr, "named": path.named});
-                }
-            }
-            return Ok(Some(peers));
+            let peers = state
+                .peers()
+                .map_err(failure)?
+                .into_iter()
+                .map(|peer| {
+                    let mut row = json!({
+                        "id": peer.id, "name": peer.name, "paired": peer.paired, "seen": peer.seen
+                    });
+                    if let Some(path) = paths.get(&peer.name) {
+                        row["path"] =
+                            json!({"via": path.via, "addr": path.addr, "named": path.named});
+                    }
+                    row
+                })
+                .collect();
+            return Ok(Some(Value::Array(peers)));
         }
         "pair" => {
             let minutes = flags

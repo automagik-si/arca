@@ -10,9 +10,12 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PairOutput {
     pub link: String,
     pub expires: u64,
+    pub endpoint_id: String,
+    pub name: String,
 }
 
 /// Parsed without retaining the input in errors or debug output.
@@ -108,7 +111,7 @@ impl State {
     /// Allows callers to supply a clock, including expiry tests without sleeping.
     pub fn pair_at(&self, minutes: u64, now: u64) -> Result<PairOutput> {
         let _lock = self.lock()?;
-        let status = self.status()?;
+        let endpoint = self.running_endpoint()?;
         let mut random = [0; 16];
         runtime(getrandom::fill(&mut random))?;
         let code = URL_SAFE_NO_PAD.encode(random);
@@ -118,7 +121,7 @@ impl State {
             &Pending {
                 code: code.clone(),
                 expires,
-                name: status.name.clone(),
+                name: endpoint.status.name.clone(),
                 failures: 0,
                 tries: BTreeMap::new(),
             },
@@ -126,10 +129,12 @@ impl State {
         Ok(PairOutput {
             link: format!(
                 "arca://pair?v=1&n={}&c={code}&t={}",
-                encode(&status.name),
-                encode(&status.ticket)
+                encode(&endpoint.status.name),
+                encode(&endpoint.ticket)
             ),
             expires,
+            endpoint_id: endpoint.status.id,
+            name: endpoint.status.name,
         })
     }
 

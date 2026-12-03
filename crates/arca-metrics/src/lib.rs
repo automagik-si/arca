@@ -41,7 +41,8 @@ pub use probe::ProbeTarget;
 pub use sample::{
     Cpu, DEFAULT_MINUTES, HostSample, LatencyReading, Load, MODE_PROBE_EVERY_MS, Memory,
     MonotonicClock, Network, NicCounters, NotRead, PROVISIONAL_WINDOW_MS, Pool, ProjectCount, Psi,
-    REMOTE_HOST_REASON, RESOURCES_REASON, Readings, Sampler, SamplerConfig, mean, node_metrics,
+    REMOTE_HOST_REASON, RESOURCES_REASON, Readings, Sampler, SamplerConfig, mean, metrics_row,
+    node_metrics,
 };
 pub use smart::{DriveReading, DrivesReading};
 pub use usage::{INSTANCE_CPU_MAX, InstanceCpu, InstanceThreads};

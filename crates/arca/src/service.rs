@@ -4441,6 +4441,8 @@ fn credential_patterns() -> &'static [(regex::Regex, &'static str)] {
             (r#"(?i)\b((?:access_|refresh_|id_|auth_)?token|api[_-]?key|apikey|auth[_-]?key|client_secret|secret|passw(?:or)?d)=[^\s&"'<>]+"#, "$1=[secret]"),
             (r#"(?i)(authorization["']?\s*[:=]\s*["']?)(?:(?:bearer|basic|token)\s+)?[^\s"',]+"#, "$1[secret]"),
             (r#"(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]{16,}=*"#, "$1 [secret]"),
+            (r"arca_[A-Za-z0-9_-]{43,}", "[secret]"),
+            (r#"arca://pair\?[^\s"'<>]+"#, "[secret]"),
             // Repository installation tokens are minted in memory, never stored secret references.
             // Covers both opaque and stateless GitHub installation-token formats.
             (r"\bghs_[A-Za-z0-9_.-]+", "[secret]"),
@@ -4616,9 +4618,55 @@ pub fn redact_hidden(text: &str, hidden: &Hidden) -> String {
     out
 }
 
+/// Clean and redact the whole snapshot before cutting it to the requested tail.
+pub(crate) fn log_tail(
+    text: &str,
+    secrets: &[String],
+    connector: bool,
+    limit: usize,
+) -> Vec<String> {
+    let (text, hidden, identifiers) = if connector {
+        let identifiers = crate::reach::connector_log_identifiers(text);
+        let (text, hidden) = crate::reach::connector_log(text, secrets);
+        (text, hidden, identifiers)
+    } else {
+        (redact_blocks(text), values_to_hide(secrets), Vec::new())
+    };
+    // Hide multiline credentials before splitting, then clean each selected line
+    // before checking it again for secrets wrapped in escape sequences.
+    let mut lines: Vec<_> = text
+        .rsplit(['\n', '\r'])
+        .filter(|line| !line.trim().is_empty())
+        .map(clean_log)
+        .filter(|line| !line.is_empty())
+        .take(limit)
+        .map(|line| {
+            let line = redact_hidden(&line, &hidden);
+            if connector {
+                let line = crate::reach::finish_connector_log(&line);
+                crate::reach::redact_connector_identifiers(&line, &identifiers)
+            } else {
+                line
+            }
+        })
+        .collect();
+    lines.reverse();
+    lines
+}
+
 #[cfg(test)]
 mod redaction_tests {
     use super::*;
+
+    #[test]
+    fn oauth_access_and_refresh_tokens_are_redacted_in_full() {
+        let suffix = format!("{}xyz", "a".repeat(40));
+        let line = format!("issued (arca_at_{suffix}) and (arca_rt_{suffix})");
+        assert_eq!(
+            log_tail(&line, &[], false, 1),
+            ["issued ([secret]) and ([secret])"]
+        );
+    }
 
     /// Lines of letters made from a counter: no value of a real secret.
     fn lines(seed: u32, count: usize, width: usize) -> Vec<String> {

@@ -3212,6 +3212,7 @@ fn instance_move_plan_params() -> Value {
 fn instance_move_plan_result() -> Value {
     result(vec![
         ("go", true, boolean()),
+        ("phase", false, one_of(&["planned", "blocked"])),
         ("digest", true, nullable(string())),
         ("expiresAt", true, nullable(int())),
         ("target", true, string()),
@@ -3336,6 +3337,17 @@ fn instance_move_status_result() -> Value {
                 ("available", true, boolean()),
                 ("reason", true, string()),
                 ("deletes", true, array(string())),
+                (
+                    "outcome",
+                    false,
+                    nullable(result(vec![
+                        ("phase", true, move_finish_phase()),
+                        ("at", true, nullable(int())),
+                        ("deleted", true, array(string())),
+                        ("kept", true, array(string())),
+                        ("snapshotsDeleted", true, array(string())),
+                    ])),
+                ),
             ]),
         ),
     ]);
@@ -3367,11 +3379,17 @@ fn instance_move_finish_params() -> Value {
 fn instance_move_finish_result() -> Value {
     result(vec![
         ("move", true, string()),
+        ("phase", false, move_finish_phase()),
+        ("at", false, int()),
         ("deleted", true, array(string())),
         ("kept", true, array(string())),
         ("snapshotsDeleted", true, array(string())),
         ("message", true, string()),
     ])
+}
+
+fn move_finish_phase() -> Value {
+    one_of(&["finished", "partly_finished"])
 }
 
 /// A short line for `instance_move_finish`.
@@ -3500,6 +3518,7 @@ fn instance_move_preflight_result() -> Value {
             ]),
         ),
         ("live", true, boolean()),
+        ("go", false, boolean()),
         ("rows", true, array(row)),
     ])
 }
@@ -4725,6 +4744,7 @@ fn node_metrics_params() -> Value {
 
 fn node_metrics_result() -> Value {
     result(vec![
+        ("node", false, string()),
         ("at", true, int()),
         ("minutes", true, int()),
         ("latest", true, nullable(host_sample())),
@@ -5655,6 +5675,8 @@ fn alerts_list_params() -> Value {
 
 fn alerts_list_result() -> Value {
     result(vec![
+        ("node", false, string()),
+        ("at", false, int()),
         (
             "firing",
             true,
