@@ -2198,15 +2198,30 @@ pub fn status_json(update: &UpdateConfig, state_dir: &Path) -> Value {
             .filter(|v| !v.is_null())
             .unwrap_or(Value::Null)
     };
+    let current = env!("CARGO_PKG_VERSION");
+    let available = text("available");
+    let stale = available.as_str().is_some_and(|version| {
+        Version::parse(version).is_some()
+            && Version::parse(current).is_some()
+            && !newer(version, current)
+    });
+    let (available, reason) = if stale {
+        (
+            Value::Null,
+            json!("The saved update check predates the running program."),
+        )
+    } else {
+        (available, text("reason"))
+    };
     json!({
         "automatic": update.automatic,
         "channel": update.channel.as_str(),
         "window": update.window,
-        "current": env!("CARGO_PKG_VERSION"),
-        "available": text("available"),
+        "current": current,
+        "available": available,
         "lastCheckAt": text("checkedAtMs"),
         "lastResult": text("result"),
-        "lastReason": text("reason"),
+        "lastReason": reason,
         "lastUpdateAt": text("updatedAtMs"),
         "failed": state.get("failed").and_then(Value::as_bool).unwrap_or(false),
     })
