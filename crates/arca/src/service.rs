@@ -1159,6 +1159,34 @@ pub fn policy(cfg: &ServiceConfig, hosts: &Value) -> TenantPolicy {
     }
 }
 
+/// The workspace's existing policy plus explicit routes from the managed node edge.
+pub(crate) fn workspace_policy(
+    cfg: &ServiceConfig,
+    hosts: &Value,
+    edge: Option<&ServiceConfig>,
+) -> TenantPolicy {
+    let mut policy = policy(cfg, hosts).workspace_rules();
+    if let Some(edge) = edge.filter(|edge| edge.tenant.is_none() && !edge.adopted)
+        && let Some(record) = &edge.edge
+        && let Ok(source) = edge.ipv4.parse::<Ipv4Addr>()
+    {
+        policy
+            .ingress
+            .extend(record.workspace_ports(cfg).into_iter().map(|port| {
+                // Like the legacy front, this source must arrive from the service bridge.
+                PolicyRule::new(
+                    Purpose::Front,
+                    true,
+                    vec![format!("{}/32", cfg.ipv4)],
+                    "the node's edge to one routed workspace port",
+                )
+                .from_address(source)
+                .on("tcp", &port.to_string())
+            }));
+    }
+    policy
+}
+
 /// Reject private ranges outside this service /24 before allowing internet traffic. A tenant's service also rejects
 /// the service /24 outside its tenant's block.
 pub fn egress(cfg: &ServiceConfig, hosts: &Value) -> Vec<Value> {

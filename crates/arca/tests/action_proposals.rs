@@ -756,14 +756,38 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                     .keys()
                 {
                     assert!(
-                        ["hostname", "instance", "project", "port", "reach"]
-                            .contains(&field.as_str()),
+                        [
+                            "hostname",
+                            "instance",
+                            "project",
+                            "port",
+                            "reach",
+                            "adopt_unmanaged_dns"
+                        ]
+                        .contains(&field.as_str()),
                         "route_add field {field} is not on the card"
                     );
                 }
+                assert!(shown.iter().all(|(label, _)| *label != "Cloudflare DNS"));
+                let mut adopt = prepared.clone();
+                adopt["adopt_unmanaged_dns"] = json!(true);
+                assert!(
+                    action.prepare(&adopt, None).is_err(),
+                    "adoption needs public reach"
+                );
+                adopt["reach"] = json!("public");
+                let adopt = action.prepare(&adopt, None).unwrap();
+                let details = action.details(&adopt);
+                assert!(details.iter().any(|row| {
+                    row.label == "Cloudflare DNS" && row.value.contains("unmanaged CNAME")
+                }));
             } else {
                 assert_eq!(shown[1].0, "Edge");
-                assert!(shown[2].1.contains("not touched"));
+                assert!(
+                    shown[2]
+                        .1
+                        .contains("grant for this port when its last route is removed")
+                );
             }
             continue;
         }

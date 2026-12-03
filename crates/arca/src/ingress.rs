@@ -6,8 +6,8 @@ use crate::route::{
 use crate::service::{self, ServiceConfig, TemplateContent};
 use arca_kernel::desired::Entry;
 use service_routes::{
-    Applied, apply_note, clear_dns_removals_on_tunnel_change, cloudflare_arg, edge_of, no_edge,
-    tailnet_arg, validate_cloudflare_port,
+    Applied, EdgeApply, apply_note, clear_dns_removals_on_tunnel_change, cloudflare_arg, edge_of,
+    no_edge, tailnet_arg, validate_cloudflare_port,
 };
 use service_wiring::{LinkChange, cloudflare_connector, secret_reference_in};
 use std::net::Ipv4Addr;
@@ -24,6 +24,10 @@ pub(crate) struct EdgeCreate {
     private_port: service::PrivateListen,
     image: String,
     template_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    destinations: Vec<arca_netproject::destination::Destination>,
 }
 
 pub(crate) struct Setup<'a> {
@@ -178,11 +182,21 @@ pub(super) fn enrich_setup_proposal(
         let hosts = host_observation(&read).ok();
         let private = private_port_for(cfg, &content.template, false, None, hosts.as_ref(), None)?
             .ok_or_else(internal)?;
+        let registry = crate::registry::server_of(&content.template.image)
+            .filter(|server| crate::registry::credential_set(cfg, server));
+        let destinations = destinations_for(cfg, name, false, None)?;
+        if let Some(hosts) = &hosts
+            && let Some(why) = own_address_refusal(name, &destinations, hosts)
+        {
+            return Err(service_refused(why));
+        }
         args["edge_name"] = json!(name);
         args[EDGE_CREATE] = json!(EdgeCreate {
             private_port: private,
             image: service::template_image(&content.template),
             template_digest: content.bound().map_err(service_template_error)?.to_string(),
+            registry,
+            destinations,
         });
     }
     Ok(args)
@@ -264,7 +278,10 @@ impl ServiceHandler {
                 edge_create,
                 now,
             ),
-            "ingress_sync" => self.ingress_sync(caller, &read, &self.ingress_entries()?, now),
+            "ingress_sync" => {
+                let entries = lock(&self.kernel)?.entries().to_vec();
+                self.ingress_sync(caller, &read, &entries, &args, now)
+            }
             _ => unreachable!("registered ingress verb"),
         }
     }
@@ -318,6 +335,12 @@ impl ServiceHandler {
             args["privatePort"] = private_port_arg(&edge_create.private_port);
             args["image"] = json!(edge_create.image);
             args["templateDigest"] = json!(edge_create.template_digest);
+            if let Some(registry) = edge_create.registry {
+                args["registry"] = json!(registry);
+            }
+            if !edge_create.destinations.is_empty() {
+                args["destinations"] = json!(edge_create.destinations);
+            }
         }
         if let Some(refusal) = service_external::recorded_refusal(&self.cfg, create.verb, &args) {
             return Err(refusal);
@@ -419,7 +442,16 @@ impl ServiceHandler {
             clear_dns_removals_on_tunnel_change(&before, &mut record);
         }
         let applied = (edge_created || linked || record != before)
-            .then(|| self.apply_edge_record(&entry, &mut edge, &record, caller, now, false))
+            .then(|| {
+                self.apply_edge_record(
+                    &entry,
+                    &mut edge,
+                    &record,
+                    caller,
+                    now,
+                    EdgeApply::default(),
+                )
+            })
             .transpose()?;
         let cloudflare_note = applied
             .as_ref()
@@ -432,8 +464,15 @@ impl ServiceHandler {
                         || !record.cloudflare_removals.is_empty())
             })
             .and_then(|applied| {
-                self.reconcile_cloudflare(&entry, &edge, &mut record, applied, now)
-                    .err()
+                self.reconcile_cloudflare(
+                    &entry,
+                    &edge,
+                    &mut record,
+                    applied,
+                    now,
+                    &BTreeSet::new(),
+                )
+                .err()
             });
         let records = node_services(&entries);
         let state = service_state(read, &edge);
@@ -508,38 +547,71 @@ impl ServiceHandler {
         caller: &Caller,
         read: &UnixIncus,
         entries: &[Entry],
+        args: &Value,
         now: u64,
     ) -> Result<Value, CallError> {
         let (entry, mut edge) = edge_of(entries).ok_or_else(no_edge)?;
         let mut record = edge.edge.clone().unwrap_or_default();
+        let adopt = adoption_hostnames(args, &record)?;
         let checked = record.routes.len();
         let mut updated = 0;
         let mut targets = BTreeMap::new();
+        let workspaces: BTreeMap<_, _> = service_entries(entries)
+            .into_iter()
+            .filter(|(_, workspace)| workspace.backend.is_some())
+            .map(|(_, workspace)| {
+                (
+                    (workspace.project.clone(), workspace.instance.clone()),
+                    workspace,
+                )
+            })
+            .collect();
         for route in &mut record.routes {
-            let address = targets
-                .entry((route.project.clone(), route.instance.clone()))
-                .or_insert_with(|| live_address(read, route));
-            if let Ok(address) = address
-                && route.address != *address
-            {
-                route.address = *address;
-                updated += 1;
+            let key = (route.project.clone(), route.instance.clone());
+            let target = targets
+                .entry((key.clone(), route.workspace_id.clone()))
+                .or_insert_with(|| self.live_route(read, route, workspaces.get(&key)));
+            if let Ok((address, workspace_id)) = target {
+                if route.address != *address {
+                    route.address = *address;
+                    updated += 1;
+                }
+                route.workspace_id.clone_from(workspace_id);
             }
         }
         let skipped = targets
             .into_iter()
-            .filter_map(|((project, instance), result)| {
+            .filter_map(|(((project, instance), _), result)| {
                 result
                     .err()
                     .map(|reason| json!({"project":project, "instance":instance, "reason":reason}))
             })
             .collect::<Vec<_>>();
 
-        let applied = self.apply_edge_record(&entry, &mut edge, &record, caller, now, true)?;
+        let workspaces = workspaces
+            .values()
+            .filter(|workspace| {
+                record
+                    .routes
+                    .iter()
+                    .any(|route| route.targets_workspace(workspace))
+            })
+            .collect::<Vec<_>>();
+        let applied = self.apply_edge_record(
+            &entry,
+            &mut edge,
+            &record,
+            caller,
+            now,
+            EdgeApply {
+                force: true,
+                workspaces: &workspaces,
+            },
+        )?;
         let cf_result = record
             .cloudflare
             .is_some()
-            .then(|| self.reconcile_cloudflare(&entry, &edge, &mut record, &applied, now));
+            .then(|| self.reconcile_cloudflare(&entry, &edge, &mut record, &applied, now, &adopt));
         let mut answer = json!({
             "edge": {"name":edge.name, "state":service_state(read, &edge)},
             "routes_checked":checked,
@@ -557,6 +629,63 @@ impl ServiceHandler {
         }
         Ok(answer)
     }
+    fn live_route(
+        &self,
+        read: &UnixIncus,
+        route: &route::Route,
+        workspace: Option<&ServiceConfig>,
+    ) -> Result<(Ipv4Addr, Option<String>), &'static str> {
+        if !route.ok() {
+            return Err("unavailable");
+        }
+        match workspace {
+            Some(workspace)
+                if route.workspace_id.is_none() || route.targets_workspace(workspace) =>
+            {
+                let id = workspace.id.clone().ok_or("unavailable")?;
+                if !crate::workspace::running(&self.cfg, workspace).map_err(|_| "unavailable")? {
+                    return Err("stopped");
+                }
+                let address = workspace.ipv4.parse().map_err(|_| "no_ipv4")?;
+                Ok((address, Some(id)))
+            }
+            _ if route.workspace_id.is_some() => Err("unavailable"),
+            _ => live_address(read, route).map(|address| (address, None)),
+        }
+    }
+}
+
+fn adoption_hostnames(args: &Value, record: &EdgeRecord) -> Result<BTreeSet<String>, CallError> {
+    if record.cloudflare.is_none()
+        && args["adopt_hostnames"]
+            .as_array()
+            .is_some_and(|names| !names.is_empty())
+    {
+        return Err(CallError::Invalid(
+            "adopt_hostnames: requires a configured Cloudflare tunnel".into(),
+        ));
+    }
+    args["adopt_hostnames"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_ascii_lowercase)
+                .filter(|hostname| {
+                    route::hostname_ok(hostname)
+                        && record
+                            .find(hostname)
+                            .is_some_and(|route| route.reach == Reach::Public)
+                })
+                .ok_or_else(|| {
+                    CallError::Invalid(
+                        "adopt_hostnames: each hostname must name a current public route".into(),
+                    )
+                })
+        })
+        .collect()
 }
 
 fn node_services(entries: &[Entry]) -> Vec<(Entry, ServiceConfig)> {
@@ -601,9 +730,6 @@ fn service_state(read: &UnixIncus, service: &ServiceConfig) -> &'static str {
 }
 
 fn live_address(read: &UnixIncus, route: &route::Route) -> Result<Ipv4Addr, &'static str> {
-    if !route.ok() {
-        return Err("unavailable");
-    }
     let path = format!(
         "/1.0/instances/{}?project={}&recursion=1",
         route.instance, route.project
@@ -728,18 +854,32 @@ mod tests {
     const DNS: &str = "cccccccccccccccccccccccccccccccc";
     const NOW: u64 = 1_793_361_600_000;
 
-    #[tokio::test]
-    async fn sync_retries_managed_dns_and_reconciles_only_public_routes() {
-        let dir = std::env::temp_dir().join(format!("arca-ingress-test-{}", std::process::id()));
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Rig {
+        fake: FakeIncus,
+        kernel: Arc<Mutex<Kernel>>,
+        handlers: BTreeMap<&'static str, Arc<dyn ToolHandler>>,
+        dir: Scratch,
+    }
+
+    fn rig() -> Rig {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "arca-ingress-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let _scratch = Scratch(dir.clone());
+        let scratch = Scratch(dir.clone());
         let state = FakeState {
             server: json!({}),
             projects: vec![],
@@ -766,6 +906,25 @@ mod tests {
                 "kernel":{
                     "projects":[PROJECT], "droiddProjects":["other"], "serviceCidr":"192.0.2.0/24",
                 },
+                "runners": {"pools": [{
+                    "name":"workspaces", "binding":"test", "launcher":"firecracker",
+                    "budget":{"cpu":2,"memory":"2GiB"},
+                    "classes":[{"labels":["test"],"cpu":2,"memory":"2GiB","max":1}],
+                    "firecracker":{"kernel":"vmlinux","rootfs":"runner.ext4","subnet":"192.0.2.0/28",
+                        "helper":["sh","-c",r#"
+                            case "$2 $3" in
+                                'workspace inspect')
+                                    running=true
+                                    if [ -e "$1/stopped-$4" ]; then running=false; fi
+                                    printf '{"root":"/fake","running":%s}' "$running";;
+                                'workspace network')
+                                    [ ! -e "$1/refuse-network" ] || exit 1
+                                    printf '%s\n' "$5" >> "$1/network-$4";;
+                                *) exit 1;;
+                            esac
+                        "#,"helper",dir]
+                    }
+                }]},
             }))
             .unwrap(),
         );
@@ -827,18 +986,71 @@ mod tests {
             NOW,
         )
         .unwrap();
-        let tag = kernel.node_id().to_hex();
-        let handlers = service_handlers(Arc::new(Mutex::new(kernel)), Arc::new(|| NOW), node)
+        let kernel = Arc::new(Mutex::new(kernel));
+        let handlers = service_handlers(kernel.clone(), Arc::new(|| NOW), node)
             .into_iter()
-            .collect::<BTreeMap<_, _>>();
+            .collect();
+        Rig {
+            fake,
+            kernel,
+            handlers,
+            dir: scratch,
+        }
+    }
 
+    impl Rig {
+        fn call(&self, verb: &str, args: Value) -> Value {
+            let caller = Caller {
+                token_id: "doctor".into(),
+                scope: Scope::Doctor,
+                tools: None,
+                limits: Default::default(),
+            };
+            self.handlers[verb].call(args, &caller).unwrap()
+        }
+
+        fn tag(&self) -> String {
+            self.kernel.lock().unwrap().node_id().to_hex()
+        }
+
+        fn configure(&self) {
+            self.call(
+                "service_create",
+                json!({"name":"edge","template":"arca-edge","start":false}),
+            );
+            let setup = self.call(
+                "ingress_setup",
+                json!({
+                    "tailnet_hostname":"edge","cloudflare":{"account_id":ACCOUNT,"tunnel_id":TUNNEL}
+                }),
+            );
+            assert_eq!(setup["cloudflare"]["linked"], true);
+        }
+
+        fn set_token(&self) {
+            self.call(
+                "service_secret_set",
+                json!({"name":"edge","key":INGRESS_TOKEN,"value":TEST_SECRET}),
+            );
+        }
+
+        fn reload(&self) {
+            self.fake
+                .script_exec(ExecScript::new(ExecCommand::EdgeReload.argv(), 0, ""));
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_retries_managed_dns_and_reconciles_only_public_routes() {
+        let rig = rig();
+        let tag = rig.tag();
         let responses = [
             (StatusCode::SERVICE_UNAVAILABLE, json!({}), Duration::ZERO),
             ok(json!({})), // replace tunnel ingress on retry
             ok(json!([])), // no zone called retired.example.com
             ok(json!([{"name":"example.com","id":ZONE}])),
             ok(
-                json!([{"id":DNS,"name":"retired.example.com","comment":format!("arca-managed:{tag}")}]),
+                json!([{"id":DNS,"name":"retired.example.com","type":"CNAME","comment":format!("arca-managed:{tag}")}]),
             ),
             ok(json!({})), // delete retired DNS
             ok(json!([])), // no zone called public.example.com
@@ -846,15 +1058,8 @@ mod tests {
             ok(json!({})), // create public DNS
         ];
         let received = run_against_mock(responses, move || {
-            let caller = Caller {
-                token_id:"doctor".into(), scope:Scope::Doctor, tools:None, limits:Default::default(),
-            };
-            let call = |verb, args| handlers[verb].call(args, &caller).unwrap();
-            call("service_create", json!({"name":"edge","template":"arca-edge","start":false}));
-            let setup = call("ingress_setup", json!({
-                "tailnet_hostname":"edge","cloudflare":{"account_id":ACCOUNT,"tunnel_id":TUNNEL}
-            }));
-            assert_eq!(setup["cloudflare"]["linked"], true);
+            let call = |verb, args| rig.call(verb, args);
+            rig.configure();
             for (hostname, reach) in [
                 ("public.example.com", "public"), ("retired.example.com", "public"),
                 ("tailnet.example.com", "tailnet"), ("lan.example.com", "lan"),
@@ -866,14 +1071,14 @@ mod tests {
             }
             let removed = call("route_remove", json!({"hostname":"retired.example.com"}));
             assert_eq!(removed["cloudflareSynced"], false);
-            call("service_secret_set", json!({"name":"edge","key":INGRESS_TOKEN,"value":TEST_SECRET}));
+            rig.set_token();
 
-            fake.set_instance_status(PROJECT, "edge", "Running");
-            fake.set_instance_device("other", "backend", "eth0", json!({
+            rig.fake.set_instance_status(PROJECT, "edge", "Running");
+            rig.fake.set_instance_device("other", "backend", "eth0", json!({
                 "type":"nic","network":"br1","ipv4.address":"203.0.113.46",
             }));
             let sync = || {
-                fake.script_exec(ExecScript::new(ExecCommand::EdgeReload.argv(), 0, ""));
+                rig.reload();
                 call("ingress_sync", json!({}))
             };
             let failed = sync();
@@ -889,7 +1094,7 @@ mod tests {
             let status = call("ingress_status", json!({}));
             assert_eq!(status["cloudflare"]["pending_dns_removals"], json!([]));
             assert_eq!(status["routes"]["public"]["routes"][0]["address"], "203.0.113.46");
-            let file = &fake.service_files()[&format!("{PROJECT}/edge:/data/Caddyfile")];
+            let file = &rig.fake.service_files()[&format!("{PROJECT}/edge:/data/Caddyfile")];
             let caddy = std::str::from_utf8(file).unwrap();
             assert_eq!(caddy.matches("reverse_proxy 203.0.113.46:8000").count(), 4);
         }).await;
@@ -914,5 +1119,316 @@ mod tests {
                 assert!(!path.contains(ignored) && !body.to_string().contains(ignored));
             }
         }
+    }
+    fn dns_exchange(records: Value) -> [crate::cloudflare_api::tests::Response; 4] {
+        [
+            ok(json!({})),
+            ok(json!([])),
+            ok(json!([{"name":"example.com","id":ZONE}])),
+            ok(records),
+        ]
+    }
+
+    fn public_route(hostname: &str) -> Value {
+        json!({
+            "hostname":hostname,"reach":"public","instance":"backend","project":"other","port":8080
+        })
+    }
+
+    #[tokio::test]
+    async fn route_add_requires_opt_in_to_adopt_an_exact_cname() {
+        const HOST: &str = "app.example.com";
+        let rig = rig();
+        let tag = rig.tag();
+        let target = format!("{TUNNEL}.cfargotunnel.com");
+        let records = json!([
+            {"id":DNS,"name":HOST,"type":"CNAME","content":target,"proxied":true,"ttl":1},
+            {"id":"d".repeat(32),"name":"unrelated.example.com","type":"CNAME"}
+        ]);
+        let responses = dns_exchange(records.clone())
+            .into_iter()
+            .chain(dns_exchange(records))
+            .chain([ok(json!({}))])
+            .chain(["A", "MX", "TXT"].into_iter().flat_map(|record_type| {
+                dns_exchange(json!([{"id":DNS,"name":HOST,"type":record_type}]))
+            }));
+        let received = run_against_mock(responses, move || {
+            rig.configure();
+            rig.set_token();
+            let mut args = public_route(HOST);
+            let refused = rig.call("route_add", args.clone());
+            assert_eq!(refused["cloudflareSynced"], false);
+            assert!(
+                refused["cloudflareNote"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unmanaged_dns_record")
+            );
+            args["adopt_unmanaged_dns"] = json!(true);
+            let adopted = rig.call("route_add", args.clone());
+            assert_eq!(adopted["cloudflareSynced"], true);
+            for _ in ["A", "MX", "TXT"] {
+                let refused = rig.call("route_add", args.clone());
+                assert_eq!(refused["cloudflareSynced"], false);
+                assert!(
+                    refused["cloudflareNote"]
+                        .as_str()
+                        .unwrap()
+                        .contains("unmanaged_dns_record")
+                );
+            }
+            let kernel = rig.kernel.lock().unwrap();
+            let (_, edge) = edge_of(kernel.entries()).unwrap();
+            assert!(!json!(edge.edge).to_string().contains("adopt"));
+        })
+        .await;
+        let mutations: Vec<_> = received
+            .iter()
+            .filter(|(_, path, _)| path.contains("/dns_records/"))
+            .collect();
+        assert_eq!(
+            mutations,
+            [&(
+                Method::PUT,
+                format!("/zones/{ZONE}/dns_records/{DNS}"),
+                json!({"type":"CNAME","name":HOST,"content":target,"proxied":true,"ttl":1,
+                   "comment":format!("arca-managed:{tag}")}),
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn ingress_sync_adopts_only_listed_public_routes_and_does_not_keep_the_opt_in() {
+        const FIRST: &str = "first.example.com";
+        const LAST: &str = "last.example.com";
+        let rig = rig();
+        let tag = rig.tag();
+        let first = json!([{"id":DNS,"name":FIRST,"type":"CNAME"}]);
+        let last = json!([{"id":"d".repeat(32),"name":LAST,"type":"CNAME"}]);
+        let responses = dns_exchange(first.clone())
+            .into_iter()
+            .chain([ok(json!({})), ok(json!([])), ok(last.clone())])
+            // Simulate the ownership comment being removed again after the first sync.
+            .chain(dns_exchange(first))
+            .chain([ok(json!([])), ok(last)]);
+        let received = run_against_mock(responses, move || {
+            rig.configure();
+            for hostname in [FIRST, LAST] {
+                rig.call("route_add", public_route(hostname));
+            }
+            let mut private = public_route("private.example.com");
+            private["reach"] = json!("private");
+            rig.call("route_add", private.clone());
+            rig.set_token();
+            let caller = Caller {
+                token_id: "doctor".into(),
+                scope: Scope::Doctor,
+                tools: None,
+                limits: Default::default(),
+            };
+            for host in [
+                "private.example.com",
+                "missing.example.com",
+                "*.example.com",
+            ] {
+                assert!(matches!(
+                    rig.handlers["ingress_sync"].call(json!({"adopt_hostnames":[host]}), &caller),
+                    Err(CallError::Invalid(_))
+                ));
+            }
+            private["adopt_unmanaged_dns"] = json!(true);
+            assert!(matches!(
+                rig.handlers["route_add"].call(private, &caller),
+                Err(CallError::Invalid(_))
+            ));
+
+            let sync = rig.call(
+                "ingress_sync",
+                json!({"adopt_hostnames":[FIRST.to_ascii_uppercase()]}),
+            );
+            assert_eq!(sync["cloudflare_synced"], false);
+            assert!(sync["cloudflare_note"].as_str().unwrap().contains(LAST));
+            let retry = rig.call("ingress_sync", json!({}));
+            assert_eq!(retry["cloudflare_synced"], false);
+            assert!(
+                retry["cloudflare_note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unmanaged_dns_record")
+            );
+        })
+        .await;
+        let mutations: Vec<_> = received
+            .iter()
+            .filter(|(method, path, _)| *method != Method::GET && path.contains("/dns_records"))
+            .collect();
+        assert_eq!(mutations.len(), 1);
+        assert_eq!(mutations[0].1, format!("/zones/{ZONE}/dns_records/{DNS}"));
+        assert_eq!(mutations[0].2["name"], FIRST);
+        assert_eq!(mutations[0].2["comment"], format!("arca-managed:{tag}"));
+    }
+
+    #[tokio::test]
+    async fn a_public_workspace_route_updates_only_its_firewall_and_preserves_the_legacy_front() {
+        const HOST: &str = "workspace.example.com";
+        const TENANT: &str = "abcdefgh";
+        const OTHER_TENANT: &str = "ijklmnop";
+        const ID: &str = "svc_11111111111111111111111111111111";
+        const OTHER_ID: &str = "svc_22222222222222222222222222222222";
+        const IP: &str = "192.0.2.32";
+        const OTHER_IP: &str = "192.0.2.48";
+        const FRONT: &str = "192.0.2.27";
+        let rig = rig();
+        let tag = rig.tag();
+        let project = format!("arcak-t-{TENANT}");
+        let instance = format!("workspace-{TENANT}");
+        let managed = json!([{"id":DNS,"name":HOST,"type":"CNAME","proxied":true,"ttl":1,
+            "content":format!("{TUNNEL}.cfargotunnel.com"),"comment":format!("arca-managed:{tag}")}]);
+        let responses = dns_exchange(json!([]))
+            .into_iter()
+            .chain([ok(json!({}))])
+            .chain(dns_exchange(managed.clone()))
+            .chain(dns_exchange(managed.clone()))
+            .chain(dns_exchange(managed))
+            .chain([ok(json!({}))]);
+        let received = run_against_mock(responses, move || {
+            rig.configure();
+            rig.set_token();
+            let record = |tenant, id, ip, block| {
+                let config = json!({
+                    "id":id,"name":"workspace","template":"cloud-automagik-workspace",
+                    "instance":format!("workspace-{tenant}"),"project":format!("arcak-t-{tenant}"),
+                    "ipv4":ip,"gateway":"192.0.2.1","ports":[8080,8081],"created":NOW,
+                    "source":{},"pool":"pool1","bridge":"arcak-svcbr",
+                    "backend":{"type":"firecracker","rootfs":"workspace.ext4"},
+                    "tenant":{"id":tenant,"block":block,"front":FRONT},
+                });
+                crate::desired_store::EntryChange::Put(service_entry(
+                    &service::entry_id(Some(tenant), "workspace"), "arca.service", config,
+                ))
+            };
+            rig.kernel.lock().unwrap().propose(vec![
+                record(TENANT, ID, IP, "192.0.2.32/28"),
+                record(OTHER_TENANT, OTHER_ID, OTHER_IP, "192.0.2.48/28"),
+            ], NOW).unwrap();
+            let (edge, workspace, other_workspace) = {
+                let kernel = rig.kernel.lock().unwrap();
+                let workspace = crate::workspace::record(kernel.entries(), &project, &instance).unwrap();
+                let other = crate::workspace::record(
+                    kernel.entries(), &format!("arcak-t-{OTHER_TENANT}"), &format!("workspace-{OTHER_TENANT}"),
+                ).unwrap();
+                (edge_of(kernel.entries()).unwrap().1, workspace, other)
+            };
+            let base_policy = service::workspace_policy(&workspace, &json!({}), Some(&edge));
+            let log = rig.dir.0.join(format!("network-{ID}"));
+            let other_log = rig.dir.0.join(format!("network-{OTHER_ID}"));
+            let network_log = || {
+                fs::read_to_string(&log).unwrap().lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            rig.fake.set_instance_status(PROJECT, "edge", "Running");
+            let request = json!({
+                "hostname":HOST,"reach":"public","instance":instance,"project":project,"port":8080
+            });
+            rig.reload();
+            let added = rig.call("route_add", request.clone());
+            assert_eq!(added["cloudflareSynced"], true);
+            assert_eq!(added["reloaded"], true);
+            assert_eq!(added["address"], IP);
+            let rules = network_log();
+            assert_eq!(rules.len(), 1);
+            let expected = json!({
+                "allow":true,"source":format!("{}/32", edge.ipv4),"destination":[format!("{IP}/32")],
+                "protocol":"tcp","ports":["8080"],"front":true
+            });
+            assert_eq!(rules[0]["ingress"].as_array().unwrap().len(), 2);
+            assert_eq!(rules[0]["ingress"][0]["source"], format!("{FRONT}/32"));
+            assert_eq!(rules[0]["ingress"][0]["ports"], json!(["8080", "8081"]));
+            assert_eq!(rules[0]["ingress"][1], expected);
+
+            let edge = edge_of(rig.kernel.lock().unwrap().entries()).unwrap().1;
+            let routed_policy = service::workspace_policy(&workspace, &json!({}), Some(&edge));
+            assert_eq!(routed_policy.egress, base_policy.egress);
+            assert!(routed_policy.egress.iter().any(|rule| {
+                use arca_netproject::tenant::Purpose;
+                !rule.allow && rule.purpose == Purpose::OutsideBlock
+                    && rule.destination.iter().any(|range| range.starts_with(OTHER_IP))
+            }));
+            let other_rules = service::workspace_policy(&other_workspace, &json!({}), Some(&edge));
+            assert_eq!(other_rules, service::workspace_policy(&other_workspace, &json!({}), None));
+            assert_eq!(edge.edge.as_ref().unwrap().find(HOST).unwrap().workspace_id.as_deref(), Some(ID));
+            let mut replacement = workspace.clone();
+            replacement.id = Some(OTHER_ID.into());
+            assert_eq!(
+                service::workspace_policy(&replacement, &json!({}), Some(&edge)).ingress,
+                base_policy.ingress
+            );
+
+            // Simulate a route recorded before the workspace acquired its current address.
+            let mut stale = edge;
+            stale.edge.as_mut().unwrap().routes[0].address = Ipv4Addr::new(192, 0, 2, 33);
+            rig.kernel.lock().unwrap().propose(vec![
+                crate::desired_store::EntryChange::Put(service_entry(
+                    &stale.entry_id(), "arca.service", json!(stale),
+                )),
+            ], NOW).unwrap();
+            rig.reload();
+            let synced = rig.call("ingress_sync", json!({}));
+            assert_eq!(synced["routes_skipped"], json!([]));
+            assert_eq!(synced["routes_updated"], 1);
+            assert_eq!(synced["caddy_reloaded"], true);
+            assert_eq!(synced["cloudflare_synced"], true);
+            let kept = &rig.fake.service_files()[&format!("{PROJECT}/edge:/data/Caddyfile")];
+            assert!(std::str::from_utf8(kept).unwrap().contains(&format!("reverse_proxy {IP}:8080")));
+            assert_eq!(network_log(), [rules[0].clone(), rules[0].clone()]);
+
+            let stopped = rig.dir.0.join(format!("stopped-{ID}"));
+            fs::write(&stopped, "").unwrap();
+            rig.reload();
+            let synced = rig.call("ingress_sync", json!({}));
+            assert_eq!(synced["routes_skipped"], json!([{
+                "project":project,"instance":instance,"reason":"stopped"
+            }]));
+            assert_eq!(synced["cloudflare_synced"], true);
+            assert_eq!(network_log().len(), 2);
+            fs::remove_file(stopped).unwrap();
+
+            // A failed revocation keeps the route in desired state for a retry.
+            let failure = rig.dir.0.join("refuse-network");
+            fs::write(&failure, "").unwrap();
+            let remove = json!({"hostname":HOST});
+            let caller = Caller {
+                token_id:"doctor".into(),scope:Scope::Doctor,tools:None,limits:Default::default(),
+            };
+            assert!(matches!(
+                rig.handlers["route_remove"].call(remove.clone(), &caller),
+                Err(CallError::Refused { .. })
+            ));
+            assert_eq!(rig.call("route_list", json!({}))["routes"][0]["hostname"], HOST);
+            fs::remove_file(failure).unwrap();
+            rig.reload();
+            let removed = rig.call("route_remove", remove);
+            assert_eq!(removed["removed"], true);
+            assert_eq!(removed["cloudflareSynced"], true);
+            let rules = network_log();
+            assert_eq!(rules.len(), 3);
+            assert_eq!(rules[2]["ingress"], json!([rules[0]["ingress"][0]]));
+            assert_eq!(rules[2]["egress"], rules[0]["egress"]);
+            assert!(!other_log.exists());
+            assert!(!rig.fake.requests().iter().any(|req| req.path.contains(&format!("/instances/{instance}?"))));
+        }).await;
+        for index in [0, 5, 9] {
+            let request = &received[index];
+            let ingress = &request.2["config"]["ingress"];
+            assert_eq!(request.0, Method::PUT, "{index}");
+            assert_eq!(ingress[0]["hostname"], HOST);
+            assert!(ingress[0]["service"].as_str().unwrap().ends_with(":8080"));
+        }
+        assert_eq!(
+            received[13].2["config"]["ingress"],
+            json!([{"service":"http_status:404"}])
+        );
+        assert_eq!(received[17].0, Method::DELETE);
     }
 }
