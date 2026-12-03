@@ -1,6 +1,6 @@
 //! Node-side lifecycle for the Cloud workspace backend.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -117,6 +117,28 @@ fn state_dir(node: &NodeConfig, config: &ServiceConfig) -> PathBuf {
         .join(config.entry_id())
 }
 
+/// Take this workspace's lock without waiting under the node's write gate.
+pub(crate) fn start_lock(node: &NodeConfig, config: &ServiceConfig) -> Result<File, CallError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let dir = state_dir(node, config);
+    fs::create_dir_all(&dir).map_err(refused)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join("start.lock"))
+        .map_err(refused)?;
+    file.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => {
+            refused("the workspace is still starting; retry after it finishes")
+        }
+        TryLockError::Error(error) => refused(error),
+    })?;
+    Ok(file)
+}
+
 pub(crate) fn create(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
     with(node, config, |workspace| workspace.create())
 }
@@ -175,11 +197,65 @@ pub(crate) fn sync_network(node: &NodeConfig, config: &ServiceConfig) -> Result<
     Ok(())
 }
 
+const INSTALL_PROGRESS: &str = "arca-automagik-workspace: progress install done\narca-automagik-workspace: progress signature done\n";
+
+fn start_progress(path: &std::path::Path, answers: &str) -> Result<(), CallError> {
+    fs::write(
+        path,
+        format!("{INSTALL_PROGRESS}arca-automagik-workspace: progress answers {answers}\n"),
+    )
+    .map_err(refused)
+}
+
+/// The VM accepted WorkspaceStart. The lock stays held until readiness and its
+/// result have been recorded, even while the node's gates are released.
+pub(crate) struct Starting {
+    guest: arca_microvm::start::Starting,
+    rootfs: Option<String>,
+    progress: PathBuf,
+    _lock: File,
+}
+
+impl Starting {
+    pub(crate) fn wait(&self) -> Result<(), CallError> {
+        self.guest.wait().map_err(refused)
+    }
+
+    /// Record the outcome under the node's write gate. Re-read the record so
+    /// changes made during the wait are preserved.
+    pub(crate) fn finish(
+        self,
+        kernel: &Mutex<Kernel>,
+        config: &ServiceConfig,
+        ready: Result<(), CallError>,
+    ) -> Result<(), CallError> {
+        let result = ready.and_then(|()| {
+            if let Some(rootfs) = self.rootfs {
+                let unsaved = || refused("the workspace root image could not be saved");
+                let mut kernel = kernel.lock().map_err(|_| unsaved())?;
+                let mut current = record(kernel.entries(), &config.project, &config.instance)
+                    .filter(|current| current.id == config.id)
+                    .ok_or_else(unsaved)?;
+                current.backend = Some(ServiceBackend::Firecracker { rootfs });
+                let value = serde_json::to_value(&current).map_err(refused)?;
+                let entry = service_entry(&current.entry_id(), "arca.service", value);
+                kernel
+                    .propose(vec![EntryChange::Put(entry)], now_ms())
+                    .map_err(|_| unsaved())?;
+            }
+            Ok(())
+        });
+        let answers = if result.is_ok() { "done" } else { "failed" };
+        let progress = start_progress(&self.progress, answers);
+        result.and(progress)
+    }
+}
+
 pub(crate) fn start(
     node: &NodeConfig,
-    kernel: &Mutex<Kernel>,
     config: &ServiceConfig,
-) -> Result<(), CallError> {
+    lock: File,
+) -> Result<Starting, CallError> {
     let Some(ServiceBackend::Firecracker { rootfs }) = &config.backend else {
         return Err(refused("the service has no Firecracker root image"));
     };
@@ -215,14 +291,8 @@ pub(crate) fn start(
         dns: vec![rules.dns.to_string()],
     };
     let dir = state_dir(node, config);
-    fs::create_dir_all(&dir).map_err(refused)?;
     let progress = dir.join("progress");
-    let install = "arca-automagik-workspace: progress install done\narca-automagik-workspace: progress signature done\n";
-    fs::write(
-        &progress,
-        format!("{install}arca-automagik-workspace: progress answers working\n"),
-    )
-    .map_err(refused)?;
+    start_progress(&progress, "working")?;
     let result = with(node, config, |workspace| {
         let current = node
             .kernel
@@ -238,7 +308,7 @@ pub(crate) fn start(
                         )))
                         .is_ok_and(|answer| answer.trim() == "true")
             });
-        workspace.start(
+        let guest = workspace.start(
             current.unwrap_or(rootfs),
             rules,
             identity,
@@ -248,33 +318,24 @@ pub(crate) fn start(
                     .map_err(|error| LaunchError(error.to_string()))
             },
         )?;
-        if let Some(rootfs) = current {
-            let mut config = config.clone();
-            config.backend = Some(ServiceBackend::Firecracker {
-                rootfs: rootfs.clone(),
-            });
-            let value =
-                serde_json::to_value(&config).map_err(|error| LaunchError(error.to_string()))?;
-            let entry = service_entry(&config.entry_id(), "arca.service", value);
-            let unsaved = || LaunchError("the workspace root image could not be saved".into());
-            kernel
-                .lock()
-                .map_err(|_| unsaved())?
-                .propose(vec![EntryChange::Put(entry)], now_ms())
-                .map_err(|_| unsaved())?;
-        }
-        Ok(())
+        Ok((guest, current.cloned()))
     });
-    let answers = if result.is_ok() { "done" } else { "failed" };
-    fs::write(
-        &progress,
-        format!("{install}arca-automagik-workspace: progress answers {answers}\n"),
-    )
-    .map_err(refused)?;
-    result
+    match result {
+        Ok((guest, rootfs)) => Ok(Starting {
+            guest,
+            rootfs,
+            progress,
+            _lock: lock,
+        }),
+        Err(error) => {
+            let _ = start_progress(&progress, "failed");
+            Err(error)
+        }
+    }
 }
 
 pub(crate) fn stop(node: &NodeConfig, config: &ServiceConfig) -> Result<bool, CallError> {
+    let _lock = start_lock(node, config)?;
     with(node, config, |workspace| workspace.stop())
 }
 
@@ -284,6 +345,7 @@ pub(crate) fn update_now(node: &NodeConfig, config: &ServiceConfig) -> Result<()
 }
 
 pub(crate) fn remove(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
+    let _lock = start_lock(node, config)?;
     with(node, config, |workspace| workspace.remove())?;
     let _ = fs::remove_dir_all(state_dir(node, config));
     Ok(())

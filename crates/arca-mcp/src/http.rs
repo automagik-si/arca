@@ -716,7 +716,11 @@ pub async fn serve_unix_bound(
         root: false,
         permits: permits(),
     };
-    axum::serve(listener, router).await
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<UnixPeer>(),
+    )
+    .await
 }
 
 /// Serves `router` on a second unix socket at `path`, the services socket: mode 0600, bound as [`serve_unix`] binds
@@ -1102,6 +1106,20 @@ where
     }
 }
 
+/// Process credentials on the owning Unix socket. These come from the kernel at accept time.
+#[derive(Clone, Copy, Debug)]
+pub struct UnixPeer {
+    pub pid: Option<u32>,
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, OwnerListener>>
+    for UnixPeer
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, OwnerListener>) -> Self {
+        *stream.remote_addr()
+    }
+}
+
 /// The listener of a unix socket: it serves only a peer whose credentials carry `uid`, and root when `root` is set, at
 /// most [`MAX_CONNECTIONS`] at once.
 struct OwnerListener {
@@ -1114,28 +1132,29 @@ struct OwnerListener {
 
 impl axum::serve::Listener for OwnerListener {
     type Io = Permitted<UnixStream>;
-    type Addr = tokio::net::unix::SocketAddr;
+    type Addr = UnixPeer;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
             let permit = take_permit(&self.permits).await;
             match self.listener.accept().await {
-                Ok((stream, peer))
+                Ok((stream, _)) => {
+                    let credentials = stream.peer_cred().ok();
                     if owner_admitted(
-                        stream.peer_cred().ok().map(|cred| cred.uid()),
+                        credentials.as_ref().map(|cred| cred.uid()),
                         self.uid,
                         self.root,
-                    ) =>
-                {
-                    return (
-                        Permitted {
-                            io: stream,
-                            _permit: permit,
-                        },
-                        peer,
-                    );
+                    ) {
+                        let pid = credentials.and_then(|cred| u32::try_from(cred.pid()?).ok());
+                        return (
+                            Permitted {
+                                io: stream,
+                                _permit: permit,
+                            },
+                            UnixPeer { pid },
+                        );
+                    }
                 }
-                Ok((stream, _)) => drop(stream),
                 Err(_) => {
                     drop(permit);
                     tokio::time::sleep(ACCEPT_RETRY).await;
@@ -1145,7 +1164,7 @@ impl axum::serve::Listener for OwnerListener {
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.listener.local_addr()
+        self.listener.local_addr().map(|_| UnixPeer { pid: None })
     }
 }
 

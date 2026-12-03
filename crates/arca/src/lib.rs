@@ -54,6 +54,7 @@ pub mod instance_move;
 pub mod kernel;
 pub mod lifecycle;
 pub mod linked;
+mod local_onboard;
 pub mod mcp_oauth;
 pub mod move_preflight;
 pub mod omni;
@@ -70,6 +71,7 @@ pub mod service_import;
 mod service_rebind;
 pub mod storage;
 pub mod support_reports;
+mod ui_embed;
 pub mod vm_import;
 mod workspace;
 

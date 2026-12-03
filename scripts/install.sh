@@ -7,6 +7,8 @@
 #   sh install.sh --door               the same, and the door is opened again after an earlier --no-door
 #   sh install.sh --enable-changes     the same, and then the node may make changes, each only after the owner
 #                                      approves it with a passkey: it runs `arca init --enable-changes --yes`
+#   sh install.sh --install-incus     install and configure Incus with sudo if this user cannot reach it
+#   sh install.sh --open              open the first-access UI when the node is ready
 #   sh install.sh --uninstall          remove the program and the service this script installed
 #   sh install.sh --help
 #
@@ -22,11 +24,9 @@
 #   ~/.config/systemd/user/arca.service      where `systemctl --user` answers: the node as a service, enabled, started
 #   ~/.local/state/arca-install/             this script's own note of the program it installed, for --uninstall
 #
-# What it never does: it never runs sudo or su and refuses to run as root, never writes outside this user's home and
-# runtime directory (XDG_RUNTIME_DIR), never changes a config it did not write, never prints the token, never reads
-# its standard input (so `curl ... | sh` works), never puts an older program over a newer one unless `--version`
-# asks, and never repairs the machine: when something is missing it says what and how to fix it, and stops before it
-# has changed anything.
+# Without --install-incus it uses no sudo and writes only in this user's home and runtime directory (XDG_RUNTIME_DIR).
+# It refuses root, leaves configs it did not write alone, keeps tokens private, and asks for --version before putting an
+# older program over a newer one. Commands take no input from the script stream, so `curl ... | sh` works.
 #
 # The one config it writes again is its own, letter for letter, from an earlier run, and only for the door: to add
 # it when this run replaces a program from before the door with one that has it, to do what --door or --no-door
@@ -46,7 +46,7 @@
 #
 # How it ends:
 #   0   the node runs and answered `arca_status`, and Incus answers the node
-#   1   refused or failed; the words say what, and a refusal has changed nothing
+#   1   refused or failed; the words say what and how to continue
 #   3   the program is installed and this script started no node; the words say why and give the one command
 #
 # A second run downloads the release again, replaces the program in place and restarts the service.
@@ -55,11 +55,35 @@
 # (the name the Incus client itself reads); ARCA_INSTALL_WAIT, how many seconds to wait for the started node's first
 # answer (30); and, for the tests, ARCA_INSTALL_RUN_ROOT, where per-user runtime directories live (/run/user), and
 # ARCA_INSTALL_TCP_TABLES, the files that list this machine's TCP sockets (/proc/net/tcp and /proc/net/tcp6).
+# Keep the script available for the group handoff even when the caller pipes it into sh.
+# The inner script is also checked as POSIX shell.
+copy_installer_source() {
+    if command -v cat >/dev/null 2>&1; then
+        command cat
+    else
+        # Let the normal preflight report a missing cat.
+        while IFS= read -r source_line; do
+            printf '%s\n' "$source_line"
+        done
+    fi
+}
+
+main() {
+    installer_source=$(
+        # Some shells use a temporary file to pass a large here-document.
+        if [ -n "${HOME-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ]; then
+            TMPDIR=$HOME
+            export TMPDIR
+        fi
+        copy_installer_source <<'ARCA_INSTALL_SCRIPT'
 set -eu
+installer_source=$1
+shift
+unset _ARCA_INSTALL_SOURCE
 
 # The release this script installs. `--version` names another. The script never asks GitHub which release is the
 # newest: each release carries its own copy of this script, with this line set to that release.
-ARCA_VERSION=0.60.0
+ARCA_VERSION=0.62.0
 
 RELEASES=https://github.com/automagik-si/arca/releases
 GUIDE=https://github.com/automagik-si/arca/blob/dev/docs/OPERATING.md
@@ -118,10 +142,12 @@ Install Automagik Arca as a read-only node for this user.
   sh install.sh --help
 
 It needs Linux on x86_64 or aarch64 with glibc $GLIBC_MAJOR.$GLIBC_MINOR or newer, curl, sha256sum, and an Incus this user can reach.
-It never runs sudo, and it changes nothing outside this user's home and runtime directory.
+Without --install-incus it uses no sudo and writes only in this user's home and runtime directory.
 A program from release $DOOR_SINCE on answers MCP clients of this machine at http://127.0.0.1:PORT/mcp (PORT is
 ${DOOR_PORTS%% *}, or the next free one), with a token. It opens no address another machine can reach.
 
+  sh install.sh --install-incus      if Incus is unreachable, set it up using sudo and apt on supported Debian/Ubuntu
+  sh install.sh --open               open the first-access UI when a browser launcher is available
   sh install.sh --no-door            open no TCP port at all; a later run without a flag keeps it that way
   sh install.sh --door               open the door again
   sh install.sh --enable-changes     after installing, let the node make changes: what an assistant proposes runs
@@ -518,6 +544,175 @@ check_incus() {
     fi
 }
 
+# Only the explicit --install-incus path calls this.
+privileged() {
+    command sudo "$@" </dev/null
+}
+
+incus_usable() {
+    [ -S "$incus_socket" ] && [ -r "$incus_socket" ] && [ -w "$incus_socket" ] &&
+        curl -fsS --max-time 10 --unix-socket "$incus_socket" -o /dev/null http://incus/1.0 </dev/null 2>/dev/null
+}
+
+incus_distribution() {
+    os_id=
+    os_suite=
+    # Read os-release as data. The same parser is used with a fixture on the scratch machine.
+    os_release=${ARCA_INSTALL_OS_RELEASE:-/etc/os-release}
+    [ -r "$os_release" ] || return 1
+    while IFS='=' read -r key value; do
+        value=${value#\"}
+        value=${value%\"}
+        case $key in
+            ID) os_id=$value ;;
+            VERSION_CODENAME) os_suite=$value ;;
+        esac
+    done <"$os_release"
+    case "$os_id:$os_suite" in
+        ubuntu:jammy | ubuntu:noble | ubuntu:resolute | debian:bookworm | debian:trixie) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+install_archive_file() {
+    if exists "$2"; then
+        # Reuse an identical file if an earlier run was interrupted between the key and source writes.
+        if [ -L "$2" ] || [ ! -f "$2" ] ||
+            ! archive_new_sum=$(sha256sum <"$1") || ! archive_old_sum=$(sha256sum <"$2") ||
+            [ "$archive_new_sum" != "$archive_old_sum" ]
+        then
+            fail "An existing Zabbly apt file differs at $2. Check it before trying again."
+        fi
+    elif ! privileged install -m 0644 "$1" "$2"; then
+        fail "Could not configure the signed Zabbly apt archive. Check /etc/apt before trying again."
+    fi
+}
+
+add_zabbly_repository() {
+    # The archive's published primary key, pinned independently of the download.
+    fingerprint=4EFC590696CB15B87C73A3AD82CC8797C838DCFD
+    have gpg || fail "Incus is missing from apt and gpg is needed to verify the Zabbly archive key." \
+        "Install gnupg, or enable an Ubuntu/Debian archive that carries incus, and try again."
+    have install || fail "--install-incus needs the install utility to add the Zabbly archive."
+    tmp=$(mktemp -d "$HOME/.arca-incus.XXXXXX") || fail "Could not create a temporary directory for the Zabbly archive."
+    curl -fsSL --proto '=https' --tlsv1.2 --max-time 30 -o "$tmp/zabbly.asc" https://pkgs.zabbly.com/key.asc </dev/null ||
+        fail "Could not download the Zabbly archive key over HTTPS; check the network and try again."
+    key_listing=$(gpg --no-options --homedir "$tmp" --batch --with-colons --show-keys "$tmp/zabbly.asc" 2>/dev/null) ||
+        fail "Could not read the Zabbly archive key; no repository was added."
+    primary_count=0
+    primary_fingerprint=
+    while IFS=: read -r record _a _b _c _d _e _f _g _h field _rest; do
+        case $record in
+            pub) primary_count=$((primary_count + 1)) ;;
+            fpr) [ -n "$primary_fingerprint" ] || primary_fingerprint=$field ;;
+        esac
+    done <<EOF_KEYS
+$key_listing
+EOF_KEYS
+    [ "$primary_count" = 1 ] && [ "$primary_fingerprint" = "$fingerprint" ] ||
+        fail "The Zabbly archive key fingerprint does not match; no repository was added."
+    keyring=/etc/apt/keyrings/arca-zabbly-incus.asc
+    source_list=/etc/apt/sources.list.d/arca-zabbly-incus.sources
+    case $arch in
+        x86_64) apt_arch=amd64 ;;
+        aarch64) apt_arch=arm64 ;;
+    esac
+    cat >"$tmp/incus.sources" <<EOF_SOURCE
+Types: deb
+URIs: https://pkgs.zabbly.com/incus/stable
+Suites: $os_suite
+Components: main
+Architectures: $apt_arch
+Signed-By: $keyring
+EOF_SOURCE
+    privileged install -d -m 0755 /etc/apt/keyrings ||
+        fail "Could not prepare the apt keyring directory. Check /etc/apt before trying again."
+    install_archive_file "$tmp/zabbly.asc" "$keyring"
+    install_archive_file "$tmp/incus.sources" "$source_list"
+    cleanup
+    privileged apt-get update || fail "apt-get update failed for the Zabbly archive. Check the apt output and retry."
+}
+
+bootstrap_incus() {
+    [ "${_ARCA_INSTALL_SG_REEXEC:-0}" != 1 ] ||
+        fail "Incus still cannot be reached after entering incus-admin." \
+            "Check the socket path and permissions, then rerun with --install-incus."
+    have sudo || fail "--install-incus needs sudo to install or configure Incus." \
+        "Install sudo or ask your administrator to configure Incus, then run the installer again."
+    if ! incus_distribution || ! have apt-get || ! have apt-cache; then
+        fail "--install-incus needs a supported Debian or Ubuntu Linux with apt-get." \
+            "Use Ubuntu 22.04, 24.04 or 26.04 LTS, Debian 12 or 13, or configure Incus before running the installer."
+    fi
+    if ! have systemctl || ! have sg; then
+        fail "--install-incus needs systemctl and sg." \
+            "Install the systemd and login utilities, or ask your administrator to configure Incus."
+    fi
+    user=$(id -un) || fail "Could not identify the current user for incus-admin."
+    say "Setting up Incus with apt and the incus-admin group."
+    if ! have incus || ! systemctl cat incus.service </dev/null >/dev/null 2>&1; then
+        privileged apt-get update || fail "apt-get update failed. Check the apt output and retry."
+        if ! apt-cache show incus </dev/null >/dev/null 2>&1; then
+            add_zabbly_repository
+        fi
+        privileged apt-get install -y incus ||
+            fail "The Incus apt package could not be installed. Check the apt output and retry."
+        if ! have incus; then
+            privileged apt-get install -y incus-client ||
+                fail "The Incus client could not be installed. Check the apt output and retry."
+        fi
+    fi
+    privileged systemctl enable --now incus.socket incus.service ||
+        fail "Could not enable and start Incus. Check systemctl status incus.socket incus.service."
+    privileged incus admin waitready --timeout=30 ||
+        fail "Incus did not become ready. Check journalctl -u incus.service, then retry."
+    if ! pools=$(privileged incus --force-local storage list --format csv --columns n) ||
+        ! networks=$(privileged incus --force-local network list --format csv --columns nm)
+    then
+        fail "Could not inspect Incus storage and networks. Check the daemon and retry."
+    fi
+    case "$networks" in
+        *',YES'*) managed_network=yes ;;
+        *) managed_network=no ;;
+    esac
+    if [ -z "$pools" ] && [ "$managed_network" = no ]; then
+        privileged incus admin init --minimal ||
+            fail "Incus minimal initialization failed. Check the Incus output and retry."
+    fi
+    privileged usermod -aG incus-admin "$user" ||
+        fail "Could not add this user to incus-admin. Check the group and retry."
+    group_launch=1
+    if [ ! -r "$incus_socket" ] || [ ! -w "$incus_socket" ]; then
+        # Only version and flags from the parser are interpolated. Each belongs to a fixed shell-safe alphabet.
+        reexec_flags=--install-incus
+        [ "$version_named" = 0 ] || reexec_flags="$reexec_flags --version=$version"
+        [ -z "$door_flag" ] || reexec_flags="$reexec_flags --$door_flag"
+        [ "$enable_flag" = 0 ] || reexec_flags="$reexec_flags --enable-changes"
+        [ "$open_flag" = 0 ] || reexec_flags="$reexec_flags --open"
+        export _ARCA_INSTALL_SG_REEXEC=1 _ARCA_INSTALL_SOURCE="$installer_source"
+        say "Continuing the installer in incus-admin."
+        # shellcheck disable=SC2016
+        exec sg incus-admin -c 'exec /bin/sh -c "$_ARCA_INSTALL_SOURCE" arca-install "$_ARCA_INSTALL_SOURCE" '"$reexec_flags" </dev/null
+    fi
+    incus_usable || fail "Incus was configured but does not answer on the configured socket." \
+        "Check INCUS_SOCKET and systemctl status incus.socket incus.service, then retry."
+}
+
+first_access() {
+    [ "$answered" = 1 ] && [ -n "$door_url" ] && [ -z "$door_shut" ] || return 0
+    door_origin=${door_url%/mcp}
+    case $status in
+        *'"loopback":{"addr":"'"${door_origin#http://}"'","open":true'*) ;;
+        *) return 0 ;;
+    esac
+    onboard_url=$door_origin/onboard
+    # An explicitly selected older release may have an MCP door without an onboarding page.
+    curl -fsS --noproxy '*' --max-time 2 -o /dev/null "$onboard_url" </dev/null 2>/dev/null || return 0
+    say "First-access UI: $onboard_url"
+    if have xdg-open && { [ "$open_flag" = 1 ] || [ -n "${DISPLAY-}${WAYLAND_DISPLAY-}" ]; }; then
+        xdg-open "$onboard_url" </dev/null >/dev/null 2>&1 &
+    fi
+}
+
 check_units() {
     if guide_name=$(guide_unit); then
         problem "this user already runs Arca as a service set up by hand: $unit_dir/$guide_name is there." \
@@ -809,11 +1004,33 @@ start_service() {
         return 0
     fi
 
+    service_command="$bin serve --config $config"
+    # A running user manager keeps the groups it inherited at login. Let the unit acquire the group itself.
+    # Keep this launcher on upgrades by the same installer until the unit is removed.
+    group_marker='# Incus access: incus-admin launcher.'
+    if [ "$group_launch" = 0 ] && [ -r "$unit_file" ]; then
+        while IFS= read -r unit_line; do
+            if [ "$unit_line" = "$group_marker" ]; then
+                group_launch=1
+                break
+            fi
+        done <"$unit_file"
+    fi
+    if [ "$group_launch" = 1 ]; then
+        if ! sg_path=$(command -v sg) || ! plain_path "$sg_path"; then
+            fail "The Arca service needs sg to acquire incus-admin. Install the login utilities and retry."
+        fi
+        group_marker="
+$group_marker"
+        service_command="$sg_path incus-admin -c \"exec '$bin' serve --config '$config'\""
+    else
+        group_marker=
+    fi
     mkdir -p "$unit_dir"
     tmp_file=$(mktemp "$unit_dir/.$UNIT.XXXXXX")
     cat >"$tmp_file" <<EOF
 $UNIT_MARK A second run rewrites this file, and \`install.sh --uninstall\` removes it.
-# It runs the node that $config describes.
+# It runs the node that $config describes.$group_marker
 
 [Unit]
 Description=Automagik Arca node
@@ -822,7 +1039,7 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-ExecStart=$bin serve --config $config
+ExecStart=$service_command
 Restart=on-failure
 RestartSec=10
 UMask=0077
@@ -1152,6 +1369,7 @@ report() {
         say "  To have no door at all: sh install.sh --no-door"
         return "$result"
     fi
+    first_access
     say "Connect an assistant. Two ways work today:"
     say
     if [ -n "$door_url" ]; then
@@ -1254,7 +1472,7 @@ uninstall() {
     say "Run the installer again and the node comes back with the same config and the same token."
 }
 
-main() {
+install_main() {
     # What this script makes is this user's alone, unless it sets a mode itself.
     umask 077
 
@@ -1263,6 +1481,9 @@ main() {
     action=install
     door_flag=
     enable_flag=0
+    install_incus=0
+    open_flag=0
+    group_launch=0
     while [ "$#" -gt 0 ]; do
         case $1 in
             --version)
@@ -1277,6 +1498,8 @@ main() {
                 ;;
             --uninstall) action=uninstall ;;
             --enable-changes) enable_flag=1 ;;
+            --install-incus) install_incus=1 ;;
+            --open) open_flag=1 ;;
             --no-door)
                 [ "$door_flag" != door ] || fail "--door and --no-door are not both given."
                 door_flag=no-door
@@ -1340,9 +1563,20 @@ main() {
     check_machine
     check_user
     check_runtime_dir
-    check_incus
+    if [ "$install_incus" = 0 ]; then
+        check_incus
+    fi
     check_units
     check_installed
+    if [ "$install_incus" = 1 ] && [ "$problems" = 0 ]; then
+        plain_path "$incus_socket" || fail "INCUS_SOCKET must be a plain absolute path."
+        if ! incus_usable; then
+            bootstrap_incus
+        fi
+        if [ "${_ARCA_INSTALL_SG_REEXEC:-0}" = 1 ]; then
+            group_launch=1
+        fi
+    fi
     if [ "$problems" -gt 0 ]; then
         printf 'install: nothing was changed. Fix what is listed above, then run this again.\n' >&2
         exit 1
@@ -1363,4 +1597,12 @@ main() {
 }
 
 # The whole script is read before anything runs, so a download that was cut short does nothing.
+install_main "$@"
+ARCA_INSTALL_SCRIPT
+    ) || exit 1
+    if [ -x /bin/sh ]; then
+        exec /bin/sh -c "$installer_source" "$0" "$installer_source" "$@"
+    fi
+    exec sh -c "$installer_source" "$0" "$installer_source" "$@"
+}
 main "$@"

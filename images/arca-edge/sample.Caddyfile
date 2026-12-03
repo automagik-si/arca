@@ -1,0 +1,36 @@
+{
+	acme_dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	auto_https disable_redirects
+	servers :443 {
+		protocols h1 h2
+		listener_wrappers {
+			proxy_protocol
+			tls
+		}
+	}
+	tailscale {
+		edge {
+			state_dir /data/tsnet
+		}
+	}
+}
+
+https://{$ARCA_EDGE_LAN_NAME}:443 {
+	reverse_proxy {env.ARCA_EDGE_UPSTREAM}
+}
+
+:443 {
+	bind tailscale/edge
+	tls {
+		get_certificate tailscale
+	}
+	reverse_proxy {env.ARCA_EDGE_UPSTREAM} {
+		flush_interval -1
+	}
+}
+
+http://:8080 {
+	reverse_proxy {env.ARCA_EDGE_UPSTREAM} {
+		flush_interval -1
+	}
+}

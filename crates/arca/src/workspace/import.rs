@@ -303,6 +303,11 @@ pub(crate) fn cutover(
         "rollback" => {
             let mut cutover =
                 cutover.ok_or_else(|| refused("there is no workspace import to roll back"))?;
+            if config.backend.is_some() {
+                // Refuse an in-flight start before changing the marker. The node's
+                // write gate keeps a new start out until rollback has finished.
+                drop(super::start_lock(node, &config)?);
+            }
             cutover.phase = Phase::RollingBack;
             save(&path, &cutover)?;
             if config.backend.is_some() {

@@ -963,6 +963,26 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     } else {
         (router.clone(), with_page(false), with_page(true))
     };
+    let local = Arc::new(crate::local_onboard::LocalOnboard::new(
+        &cfg,
+        cfg.link
+            .as_ref()
+            .and_then(|link| link.name.clone())
+            .or_else(|| cfg.serve_host.clone())
+            .unwrap_or_else(|| kernel.lock().expect("kernel open").host().to_owned()),
+        {
+            let kernel = Arc::clone(&kernel);
+            move || {
+                kernel.lock().is_ok_and(|kernel| {
+                    kernel
+                        .retained_entries()
+                        .is_ok_and(|entries| !entries.is_empty())
+                })
+            }
+        },
+    ));
+    let local_router = Arc::clone(&local).router();
+    let loopback_router = loopback_router.merge(local_router.clone());
     // The unix socket carries the page as before, and alone carries the setup code for a terminal of the node's user.
     let router = match (&page, &oauth) {
         (Some(page), Some(oauth)) => with_page(false)
@@ -971,6 +991,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         (Some(page), None) => with_page(false).merge(page.local_router()),
         _ => router,
     };
+    let router = router.merge(Arc::clone(&local).unix_router(local_router));
 
     let pid_path = cfg.state_dir.join(SERVE_PID_FILE);
     let reload_path = cfg.state_dir.join(SERVE_RELOAD_FILE);
@@ -1083,7 +1104,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                 None => std::future::pending().await,
             }
         };
-        tokio::select! {
+        let resume = Arc::clone(&local);
+        let resume_link = tokio::spawn(async move { resume.resume_link().await });
+        let result = tokio::select! {
             // Publish the pid only after this process owns the socket and its console token is written and synced,
             // before any request is served. A refused start never touches a live node's token file; a token write
             // failure stops the start without publishing a pid.
@@ -1110,7 +1133,11 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             result = proxy => result,
             result = services => result,
             () = stop => Ok(()),
-        }
+        };
+        resume_link.abort();
+        let _ = resume_link.await;
+        local.shutdown_link().await;
+        result
     });
     remove_own_pid(&pid_path);
     remove_own_pid(&reload_path);

@@ -56,6 +56,9 @@ impl TenantCaps {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TenantConfig {
     pub id: String,
+    /// Display text. Incus names and ownership follow the tenant id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub project: String,
     pub bridge: String,
     /// The node's service /24.
@@ -793,6 +796,24 @@ impl Plugin for Tenant {
 mod tests {
     use super::*;
 
+    #[test]
+    fn legacy_tenant_json_round_trips_without_a_label() {
+        let legacy = json!({
+            "id": "abcdefgh",
+            "project": tenant_project("abcdefgh", false),
+            "bridge": BRIDGE,
+            "cidr": "192.0.2.0/24",
+            "block": "192.0.2.8/29",
+            "pool": "pool1",
+            "caps": { "instances": 4, "containers": 4, "virtualMachines": 0, "cpu": 4,
+                      "memory": "8GiB", "disk": "64GiB" },
+            "created": 0
+        });
+        let config: TenantConfig = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(config.label, None);
+        assert_eq!(serde_json::to_value(config).unwrap(), legacy);
+    }
+
     /// The rules as they were built before a service could have a destination, kept word for word: what the rules of a
     /// service with none must still be, and what a destination's rules are measured against.
     fn egress_rules_before(
@@ -1488,6 +1509,7 @@ mod tests {
     fn applied(instances: u32, block: &str) -> PluginError {
         let cfg = TenantConfig {
             id: "aaaaaaaa".into(),
+            label: None,
             project: "arcak-t-aaaaaaaa".into(),
             bridge: BRIDGE.into(),
             cidr: "192.0.2.0/24".into(),

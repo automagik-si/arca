@@ -405,8 +405,8 @@ impl IncusConfig {
 pub struct ListenConfig {
     pub unix: PathBuf,
     /// The loopback listener: one loopback address and port, for a client on the same machine that takes an MCP server
-    /// URL. It serves the MCP routes alone, each behind a bearer token, to loopback peers that name it by its own address
-    /// or as `localhost`. Any other address is refused here: it is `tailnet`'s or `proxy`'s.
+    /// URL or opens first-access onboarding. Requests must come from loopback peers that name the listener by its own
+    /// address or as `localhost`. Any other address is refused here: it is `tailnet`'s or `proxy`'s.
     #[serde(default)]
     pub loopback: Option<SocketAddr>,
     #[serde(default)]

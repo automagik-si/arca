@@ -53,6 +53,9 @@ fenced() {
 }
 
 healthy() {
+  if systemctl is-failed --quiet arca-workspace-dsh.service arca-workspace-gate.service; then
+    return 2
+  fi
   systemctl is-active --quiet arca-workspace-dsh.service &&
     systemctl is-active --quiet arca-workspace-gate.service &&
     test -s /data/automagik/gate-view/launch-url &&
@@ -72,7 +75,7 @@ launch_release() {
     systemctl start arca-workspace-dsh.service arca-workspace-gate.service || return 1
   deadline=$((SECONDS + 300))
   until healthy; do
-    if (( SECONDS >= deadline )); then return 1; fi
+    if [[ $? == 2 ]] || (( SECONDS >= deadline )); then return 1; fi
     sleep 1
   done
 }
