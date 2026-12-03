@@ -582,13 +582,13 @@ fn a_node_on_the_newest_release_changes_nothing_and_journals_the_look() {
     assert_eq!(status["current"], env!("CARGO_PKG_VERSION"));
 }
 
-fn status_for_saved_check(available: Option<&str>) -> Value {
+fn status_for_saved_check(available: Option<&str>, result: &str, reason: Option<&str>) -> Value {
     let dir = scratch("status");
     let path = dir.0.join(UPDATE_DIR).join(STATE_FILE);
     let mut state = json!({
         "checkedAtMs": 1000,
-        "result": "unsigned",
-        "reason": "the release is unsigned",
+        "result": result,
+        "reason": reason,
     });
     if let Some(version) = available {
         state["available"] = json!(version);
@@ -606,7 +606,7 @@ fn status_for_saved_check(available: Option<&str>) -> Value {
 
 #[test]
 fn status_hides_a_saved_release_older_than_the_running_program() {
-    let status = status_for_saved_check(Some("0.0.0"));
+    let status = status_for_saved_check(Some("0.0.0"), "unsigned", Some("the release is unsigned"));
     assert_eq!(status["available"], Value::Null);
     assert_eq!(
         status["lastReason"],
@@ -615,34 +615,40 @@ fn status_hides_a_saved_release_older_than_the_running_program() {
 }
 
 #[test]
-fn status_hides_a_saved_release_equal_to_the_running_program() {
-    let status = status_for_saved_check(Some(env!("CARGO_PKG_VERSION")));
+fn status_keeps_a_null_reason_for_an_up_to_date_check() {
+    let status = status_for_saved_check(Some(env!("CARGO_PKG_VERSION")), "up-to-date", None);
     assert_eq!(status["available"], Value::Null);
-    assert_eq!(
-        status["lastReason"],
-        "The saved update check predates the running program."
-    );
+    assert_eq!(status["lastReason"], Value::Null);
+}
+
+#[test]
+fn status_keeps_the_saved_reason_after_installing_the_running_version() {
+    let reason = "the update completed";
+    let status = status_for_saved_check(Some(env!("CARGO_PKG_VERSION")), "updated", Some(reason));
+    assert_eq!(status["available"], Value::Null);
+    assert_eq!(status["lastReason"], reason);
 }
 
 #[test]
 fn status_shows_a_saved_release_newer_than_the_running_program() {
     let major: u64 = env!("CARGO_PKG_VERSION_MAJOR").parse().expect("major");
     let newer = format!("{}.0.0", major + 1);
-    let status = status_for_saved_check(Some(&newer));
+    let status = status_for_saved_check(Some(&newer), "unsigned", Some("the release is unsigned"));
     assert_eq!(status["available"], newer);
     assert_eq!(status["lastReason"], "the release is unsigned");
 }
 
 #[test]
 fn status_keeps_a_missing_saved_release_as_null() {
-    let status = status_for_saved_check(None);
+    let status = status_for_saved_check(None, "unsigned", Some("the release is unsigned"));
     assert_eq!(status["available"], Value::Null);
     assert_eq!(status["lastReason"], "the release is unsigned");
 }
 
 #[test]
 fn status_keeps_an_unparsable_saved_release_as_written() {
-    let status = status_for_saved_check(Some("unknown"));
+    let status =
+        status_for_saved_check(Some("unknown"), "unsigned", Some("the release is unsigned"));
     assert_eq!(status["available"], "unknown");
     assert_eq!(status["lastReason"], "the release is unsigned");
 }
