@@ -1981,7 +1981,8 @@ receives the new pin in its cloud-init seed and stays stopped. Both read the pin
 If a VM update fails after a write, Arca restores the previous settings and, if the record write was attempted, the
 previous record. It restarts a VM that had been running and checks it over the same window. The call reports
 `rolled_back` when Arca confirms restoration and `rollback_failed` otherwise.
-`service_status.update.pin` shows the recorded pin. The journal records the steps. The root disk and data are preserved.
+`service_status.update.pin` shows the recorded pin; for an `automagik-workspace` it is `update.installPin`. The journal
+records the steps. The root disk and data are preserved.
 Use the separate `{name, settings, tenant?}` mode under **Settings for one service** for other guest settings. An
 `automagik-workspace` VM follows the server lane through its own keeper.
 
@@ -6964,10 +6965,14 @@ and `retryAfter` gives its retry time in Unix seconds when set. The record can l
 guest cannot save an activation. The node reports the install settings separately as `installServerImage`
 and `installServerVersion` in `settings`.
 
-If the guest fails to answer within one second, cannot read its record, or runs an older agent, the rest of
-`service_status` still answers and `runningRelease.problem` explains why the release is unavailable. A stopped
-workspace has no `runningRelease`. Existing workspaces need a rootfs with the new guest agent to report the
-release. Booting the old rootfs again keeps the old agent.
+The node checks the record before it shows it. Each version is `x.y.z` as the follower writes it, each digest and
+`refused` is `sha256:` and 64 lower-case hex digits, and `retryAfter` comes only with `refused`. The node takes no
+other bytes from the guest on this request.
+
+If the guest fails to answer within one second, cannot read its record, runs an older agent or sends a record that
+fails that check, the rest of `service_status` still answers and `runningRelease.problem` explains why the release
+is unavailable. A stopped workspace has no `runningRelease`. Existing workspaces need a rootfs with the new guest
+agent to report the release. Booting the old rootfs again keeps the old agent.
 
 On a running workspace, call `service_update` with `{name, updateNow: true, tenant?}` to queue a check
 immediately. Restart the workspace to activate a staged release. The guest journal records staging, startup

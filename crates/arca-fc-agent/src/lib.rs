@@ -137,6 +137,68 @@ pub struct Release {
     pub digest: String,
 }
 
+/// A release version as the Automagik follower writes it: `x.y.z`, each part `0` or one to nine digits without a
+/// leading zero. The node's `service_status` result schema carries the same pattern.
+pub const VERSION_PATTERN: &str =
+    r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$";
+
+/// Whether `text` is a version as [`VERSION_PATTERN`] spells it.
+pub fn is_version(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|part| {
+            *part == "0"
+                || (!part.is_empty()
+                    && part.len() <= 9
+                    && !part.starts_with('0')
+                    && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// Whether `text` is an image digest as the node takes it: `sha256:` and 64 lower-case hex digits.
+pub fn is_digest(text: &str) -> bool {
+    text.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+impl RunningRelease {
+    /// The record's shape as the follower writes it, checked by the guest before it answers and by the node before it
+    /// shows the answer: every version is [`is_version`], every digest and `refused` is [`is_digest`], and `retryAfter`
+    /// comes only with `refused`.
+    pub fn check(&self) -> Result<(), &'static str> {
+        for release in [
+            Some(&self.current),
+            self.previous.as_ref(),
+            self.pending.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !is_version(&release.version) {
+                return Err("the release record has an invalid version");
+            }
+            if !is_digest(&release.digest) {
+                return Err("the release record has an invalid image digest");
+            }
+        }
+        if self
+            .refused
+            .as_deref()
+            .is_some_and(|digest| !is_digest(digest))
+        {
+            return Err("the release record has an invalid image digest");
+        }
+        if self.retry_after.is_some() && self.refused.is_none() {
+            return Err("the release record has a retry time without a refused release");
+        }
+        Ok(())
+    }
+}
+
 /// One answer. Fields a request does not use are absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -333,7 +395,8 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
     flushed
 }
 
-/// The host's side of one request on a connected stream: the answer, and the bytes a `logs` answer carries.
+/// The host's side of one request on a connected stream: the answer, and the bytes a `logs` answer carries. An answer to
+/// any other request that announces bytes is refused.
 pub fn call<S: Read + Write>(
     stream: S,
     request: &Request,
@@ -348,6 +411,13 @@ pub fn call<S: Read + Write>(
     let answer: Response = serde_json::from_str(&line)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let body = match answer.size {
+        // Only `logs` carries a body: any other answer that announces one is refused before a byte of it is read.
+        Some(_) if *request != Request::Logs => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the agent announced a body for a request that takes none",
+            ));
+        }
         Some(size) if size > MAX_LOGS => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -460,6 +530,107 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_release_record_takes_only_the_followers_versions_and_digests() {
+        for version in ["0.0.0", "3.2.0", "999999999.0.10"] {
+            assert!(is_version(version), "{version}");
+        }
+        for version in [
+            "",
+            "3.2",
+            "3.2.0.1",
+            "03.2.0",
+            "1234567890.0.0",
+            "3.2.x",
+            "3..0",
+            "+3.2.0",
+            "3.2.0\n",
+        ] {
+            assert!(!is_version(version), "{version:?}");
+        }
+        let digest = format!("sha256:{}", "0a".repeat(32));
+        assert!(is_digest(&digest));
+        for digest in [
+            "latest".to_string(),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}", "a".repeat(63)),
+            format!("sha512:{}", "a".repeat(64)),
+        ] {
+            assert!(!is_digest(&digest), "{digest}");
+        }
+        let release = |version: &str| Release {
+            version: version.into(),
+            digest: digest.clone(),
+        };
+        let record = RunningRelease {
+            current: release("3.2.0"),
+            previous: Some(release("3.1.0")),
+            pending: None,
+            refused: Some(digest.clone()),
+            retry_after: Some(60),
+        };
+        assert_eq!(record.check(), Ok(()));
+        let broken = [
+            RunningRelease {
+                pending: Some(release("3.2")),
+                ..record.clone()
+            },
+            RunningRelease {
+                refused: Some("latest".into()),
+                ..record.clone()
+            },
+            RunningRelease {
+                refused: None,
+                ..record.clone()
+            },
+        ];
+        for broken in broken {
+            assert!(broken.check().is_err(), "{broken:?}");
+        }
+    }
+
+    /// A guest that answers one line and then offers endless body bytes, counting every read past the line.
+    struct Announcing {
+        line: Vec<u8>,
+        body_reads: usize,
+    }
+
+    impl Read for Announcing {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.line.is_empty() {
+                self.body_reads += 1;
+                buf.fill(0);
+                return Ok(buf.len());
+            }
+            let n = buf.len().min(self.line.len());
+            buf[..n].copy_from_slice(&self.line[..n]);
+            self.line.drain(..n);
+            Ok(n)
+        }
+    }
+
+    impl Write for Announcing {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_body_on_a_request_other_than_logs_is_refused_before_a_byte_of_it_is_read() {
+        for request in [Request::WorkspaceRelease, Request::Hello, Request::Status] {
+            let mut guest = Announcing {
+                line: format!("{{\"ok\":true,\"size\":{}}}\n", 16 << 20).into_bytes(),
+                body_reads: 0,
+            };
+            let error = call(&mut guest, &request).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{request:?}");
+            assert_eq!(guest.body_reads, 0, "{request:?}");
+        }
+    }
 
     #[derive(Default)]
     struct Recorded {

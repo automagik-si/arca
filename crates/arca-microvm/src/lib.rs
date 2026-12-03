@@ -54,9 +54,13 @@ impl Inspection {
             if !reply.ok {
                 return Err("the workspace guest agent could not read the release record");
             }
-            reply
+            let release = reply
                 .running_release
-                .ok_or("the workspace guest agent did not include a release record")
+                .ok_or("the workspace guest agent did not include a release record")?;
+            release.check().map_err(|_| {
+                "the workspace guest agent sent a release record the node does not accept"
+            })?;
+            Ok(release)
         })
     }
 }

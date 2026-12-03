@@ -6515,7 +6515,10 @@ fn service_status_result() -> Value {
     let release = json!({
         "additionalProperties": false,
         "properties": {
-            "version": { "type": "string" },
+            "version": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
+            },
             "digest": digest,
         },
         "required": ["version", "digest"],
