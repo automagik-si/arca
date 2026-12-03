@@ -496,6 +496,39 @@ fn an_unchanged_applied_entry_is_not_applied_again_and_a_changed_one_is() {
     );
 }
 
+#[test]
+fn removing_entries_without_live_effects_forgets_their_convergence() {
+    let key = NodeKey::generate();
+    let stub = Stub::new(&[]);
+    let mut plugins = PluginSet::new();
+    plugins.add::<Dummy>().expect("the dummy plugin is valid");
+    let service = dummy_entry("service-record", json!({}));
+    let tenant = dummy_entry("tenant-record", json!({}));
+    let held = dummy_entry("retained-record", json!({}));
+    let retained = RetainedSet::empty();
+    retained
+        .retain(held.id.clone(), held.plugin.clone(), held.digest.clone())
+        .expect("retention is recorded");
+    let first = signed(&key, 1, None, vec![service.clone(), tenant.clone()]);
+    let applied = arca_kernel::desired::Applied {
+        seq: first.document.seq,
+        digest: first.document.digest(),
+    };
+    let mut r = Reconciler::open_resuming(
+        DesiredStateGate::new(key.public(), Some(applied.clone())),
+        Journal::open(MemJournal::new()).expect("an empty journal opens"),
+        plugins,
+        Box::new(stub.clone()),
+        retained,
+        vec![service, tenant, held.clone()],
+        NOW,
+    )
+    .expect("the reconciler resumes");
+    let removal = signed(&key, 2, Some(applied.digest), vec![]);
+    assert!(r.reconcile(&removal, NOW).is_empty());
+    assert_eq!(r.converged(), vec![held]);
+}
+
 /// An in-memory journal that counts every line appended to it, so a test can show a call wrote nothing.
 #[derive(Clone, Default)]
 struct Counting {

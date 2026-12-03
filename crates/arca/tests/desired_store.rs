@@ -8,9 +8,12 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 use arca::desired_store::{DesiredStore, EntryChange};
+use arca::kernel::Kernel;
+use arca::service::Service;
 use arca_kernel::KernelError;
 use arca_kernel::canon::Digest;
-use arca_kernel::desired::{Applied, DesiredStateGate, DocRefusal, EntryId, PluginId, Target};
+use arca_kernel::desired::{Applied, DesiredStateGate, DocRefusal, EntryId, Target};
+use arca_reconcile::{Outcome, PluginSet};
 use common::*;
 use serde_json::json;
 
@@ -209,20 +212,110 @@ fn the_state_file_and_the_lock_are_private_to_the_owner() {
 fn the_converged_set_and_the_retained_set_survive_a_reopen() {
     let scratch = Scratch::new("kept");
     let mut store = DesiredStore::open(&scratch.dir, node_key_at(&scratch.dir)).expect("opens");
-    let plan = Digest::of(b"a declined plan");
-    let mut retained = BTreeMap::new();
-    retained.insert(
-        EntryId("old-scratch".to_string()),
-        (PluginId("toy.scratch".to_string()), plan.clone()),
-    );
+    let current = toy_entry("t1");
+    let held = second_toy_entry("t2");
     store
-        .save_applied(vec![toy_entry("t1")], retained.clone())
+        .propose(vec![EntryChange::Put(current.clone())], NOW)
+        .expect("the proposal");
+    let plan = Digest::of(b"a declined plan");
+    let retained = BTreeMap::from([(held.id.clone(), (held.plugin.clone(), plan))]);
+    store
+        .save_applied(vec![current.clone(), held.clone()], retained.clone())
         .expect("the applied state is saved");
     drop(store);
-    let reopened = DesiredStore::open(&scratch.dir, node_key_at(&scratch.dir)).expect("opens");
-    assert_eq!(reopened.converged(), &[toy_entry("t1")][..]);
+    let mut reopened = DesiredStore::open(&scratch.dir, node_key_at(&scratch.dir)).expect("opens");
+    assert_eq!(reopened.converged(), &[current.clone(), held]);
     assert_eq!(reopened.retained(), &retained);
-    assert!(reopened.current().is_none(), "no document was proposed");
+    reopened
+        .save_applied(reopened.converged().to_vec(), BTreeMap::new())
+        .expect("the retained entry ages out");
+    assert_eq!(reopened.converged(), &[current]);
+}
+
+#[test]
+fn reopening_drops_orphaned_convergence_and_preserves_current_and_retained_entries() {
+    let scratch = Scratch::new("orphaned");
+    let mut store = DesiredStore::open(&scratch.dir, node_key_at(&scratch.dir)).expect("opens");
+    let current = toy_entry("t1");
+    let held = second_toy_entry("t2");
+    let signed = store
+        .propose(vec![EntryChange::Put(current.clone())], NOW)
+        .expect("the proposal");
+    let retained = BTreeMap::from([(
+        held.id.clone(),
+        (held.plugin.clone(), Digest::of(b"a declined plan")),
+    )]);
+    store
+        .save_applied(vec![current.clone(), held.clone()], retained.clone())
+        .expect("the applied state is saved");
+    drop(store);
+
+    // Simulate an older writer leaving an orphan in the unsigned convergence cache.
+    let path = scratch.path("desired.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["converged"].as_array_mut().unwrap().push(json!(entry(
+        "removed-record",
+        "toy.scratch",
+        json!({ "tag": "old" }),
+    )));
+    fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let reopened = DesiredStore::open(&scratch.dir, node_key_at(&scratch.dir)).expect("opens");
+    assert_eq!(reopened.current(), Some(&signed));
+    assert_eq!(reopened.retained(), &retained);
+    assert_eq!(reopened.converged(), &[current, held]);
+}
+
+#[test]
+fn recreating_an_identical_workspace_service_record_applies_it_again() {
+    let scratch = Scratch::new("again");
+    let fake = start_fake(&scratch);
+    let open = || {
+        let mut plugins = PluginSet::new();
+        plugins.add::<Service>().expect("the service plugin loads");
+        Kernel::open(
+            &scratch.dir,
+            node_key_at(&scratch.dir),
+            plugins,
+            verifier_for(&scratch, &[], HOST),
+            HOST.to_string(),
+            None,
+            |retained| Ok(Box::new(provider(&scratch, &fake, &retained))),
+            NOW,
+        )
+        .expect("the kernel opens")
+    };
+    let service = entry(
+        "service-workspace",
+        "arca.service",
+        json!({
+            "name": "workspace", "template": "workspace", "instance": "workspace",
+            "ipv4": "", "ports": [], "created": NOW, "source": {},
+            "pool": "", "project": PROJECT, "bridge": "", "gateway": "",
+            "backend": { "type": "firecracker", "rootfs": "workspace" }
+        }),
+    );
+    let applied = vec![Outcome::Applied {
+        entry: service.id.clone(),
+    }];
+    let mut kernel = open();
+    assert_eq!(
+        kernel.propose(vec![EntryChange::Put(service)], NOW).unwrap(),
+        applied
+    );
+    let original = kernel.entries()[0].clone();
+    drop(kernel);
+
+    // The workspace handler manages the VM outside the journal. On restart there are no live effects to index.
+    let mut kernel = open();
+    let spent = kernel.spend_service_removal_authorized(&original.id);
+    kernel.remove_service_spent(spent, NOW).unwrap();
+    assert!(kernel.entries().is_empty());
+    assert_eq!(
+        kernel.propose(vec![EntryChange::Put(original)], NOW).unwrap(),
+        applied
+    );
 }
 
 #[test]
