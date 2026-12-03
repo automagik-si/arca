@@ -5195,19 +5195,24 @@ fn a_failed_daemon_reset_stops_the_persistent_runner_until_it_can_start_clean() 
             "the job boundary could not verify or reset the slot's Docker daemon and caches",
         ) && !pool.dir.join("docker/containers/pool1-s0-run").exists()
     });
-    github.queue(&["arca"], "read caches", 0.1);
+    // The fake Docker removes the directory while the runner still has a poll in flight.
+    // Let that process finish before offering the next job, as a real container removal would.
     writeln!(poll, "continue").expect("release the in-flight poll");
     wait_for(&pool, "the removed fake runner to exit", || {
         pool.dir.join("docker/failed-reset-runner-exited").exists()
     });
+    github.queue(&["arca"], "read caches", 0.1);
     wait_for(
         &pool,
         "a dirty daemon still blocks the slot on retry",
         || {
             pool.output()
-                .contains("the previous runner or Docker daemon could not be removed")
+                .matches("the previous runner or Docker daemon could not be removed")
+                .count()
+                >= 2 // The first refusal is from reaping the failed runner.
         },
     );
+    assert_eq!(github.state().queue.len(), 1);
     assert!(!pool.dir.join("docker/pool1-s0.residue").exists());
     assert_eq!(github.state().registered.len(), 1);
 
