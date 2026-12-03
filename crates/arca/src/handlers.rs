@@ -8618,6 +8618,7 @@ fn service_name(args: &Value) -> Result<String, CallError> {
 /// The approved entry carries its own bound arguments: no internal call can pair the proof with other arguments.
 enum ServiceCall<'a> {
     Direct(Value),
+    LogStream(Value),
     ApprovedDatabase(ApprovedDatabase),
     IngressCreate {
         args: Value,
@@ -8685,6 +8686,16 @@ impl ToolHandler for ServiceHandler {
         }
         Ok(answer)
     }
+
+    fn read_service_log_stream(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
+        if self.verb != "service_logs" {
+            return Err(CallError::NotFound);
+        }
+        if let Some(refusal) = service_external::recorded_refusal(&self.cfg, self.verb, &args) {
+            return Err(refusal);
+        }
+        self.call_service(ServiceCall::LogStream(args), caller, self.verb)
+    }
 }
 
 impl ServiceHandler {
@@ -8709,8 +8720,11 @@ impl ServiceHandler {
         caller: &Caller,
         direction: &str,
     ) -> Result<Value, CallError> {
+        let live_logs = matches!(&call, ServiceCall::LogStream(_));
         let (mut args, database_approval, ingress_content, held, ingress_approved) = match call {
-            ServiceCall::Direct(args) => (args, None, None, None, false),
+            ServiceCall::Direct(args) | ServiceCall::LogStream(args) => {
+                (args, None, None, None, false)
+            }
             ServiceCall::ApprovedDatabase(proof) => {
                 (proof.args().clone(), Some(proof), None, None, false)
             }
@@ -9394,36 +9408,45 @@ impl ServiceHandler {
                 // A virtual machine's log is its console: an exec needs a guest agent the image may not run.
                 // A node that only looks runs no command inside an instance, so it reads the console log, and says so.
                 // When the journal is not read, the answer says why in plain words, so an empty answer is never silent.
-                let journal: Result<String, String> = if reads_as_it_is {
-                    Err(JOURNAL_WATCH_ONLY.into())
+                let journal_unavailable = if reads_as_it_is {
+                    Some(JOURNAL_WATCH_ONLY)
                 } else if config.adopted {
-                    Err("the service is adopted, and Arca runs no command inside an adopted instance".into())
-                } else if config.vm.is_some() {
-                    Err("a virtual machine's log is its console: reading its journal needs a guest agent its image may not run".into())
-                } else if config.tenant.is_some() {
-                    Err(
-                        "the service is a tenant's, and a tenant's log is read from its console"
-                            .into(),
+                    Some(
+                        "the service is adopted, and Arca runs no command inside an adopted instance",
                     )
+                } else if config.vm.is_some() {
+                    Some(
+                        "a virtual machine's log is its console: reading its journal needs a guest agent its image may not run",
+                    )
+                } else if config.tenant.is_some() {
+                    Some("the service is a tenant's, and a tenant's log is read from its console")
                 } else if config.source["protocol"] == "oci" {
-                    Err("an OCI container's log is its console".into())
+                    Some("an OCI container's log is its console")
+                } else {
+                    None
+                };
+                let journal: Result<String, String> = if let Some(why) = journal_unavailable {
+                    Err(why.into())
                 } else if let Some(_permit) = self.exec.journal_permit() {
                     let target = self.exec_target(&entry, &config)?;
                     // A window of the lines asked for can start inside a key: `redact_blocks` hides a text
                     // from its start to an END line no BEGIN line comes before. Reading more lines than asked
                     // would push a busy service's journal over the exec cap, and its log to the console's.
-                    let cmd = arca_incus::exec::ExecCommand::Journal(
-                        arca_incus::exec::JournalLines::new(lines)
-                            .map_err(|_| CallError::Invalid("lines: expected 1 to 200".into()))?,
-                    );
-                    match self.exec.run(
-                        &target,
-                        &caller.token_id,
-                        self.verb,
-                        &cmd,
-                        &service_secret_values(&self.cfg.state_dir.join("secrets")),
-                        None,
-                    ) {
+                    let window = arca_incus::exec::JournalLines::new(lines)
+                        .map_err(|_| CallError::Invalid("lines: expected 1 to 200".into()))?;
+                    let result = if live_logs {
+                        self.exec.read_live_journal(&target, window)
+                    } else {
+                        self.exec.run(
+                            &target,
+                            &caller.token_id,
+                            self.verb,
+                            &arca_incus::exec::ExecCommand::Journal(window),
+                            &service_secret_values(&self.cfg.state_dir.join("secrets")),
+                            None,
+                        )
+                    };
+                    match result {
                         Ok(text) => String::from_utf8(text)
                             .map_err(|_| "the journal's answer was not text".to_string()),
                         Err(error) if error.ownership() => return Err(error.call_error()),
@@ -9463,6 +9486,9 @@ impl ServiceHandler {
                     crate::reach::kind(&self.cfg, &config).is_some() || config.edge.is_some();
                 let lines = crate::service::log_tail(&text, &secrets, connector, lines as usize);
                 let mut answer = json!({ "lines": lines, "source": source });
+                if live_logs && journal_unavailable.is_none() {
+                    answer["journalBacked"] = json!(true);
+                }
                 if let Some(why) = not_read {
                     answer["journalNotRead"] = json!(why);
                 }

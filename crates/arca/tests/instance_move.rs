@@ -2413,6 +2413,28 @@ fn a_finish_keeps_the_source_when_its_copy_is_not_the_one_this_move_made() {
     );
 }
 
+#[test]
+fn finish_status_keeps_backend_error_details_private() {
+    let rig = Rig::new(vec![web()], 100);
+    let id = rig.start(&["web"])["move"].as_str().unwrap().to_string();
+    assert_eq!(rig.wait(&id)["phase"], "moved");
+    let proposal = rig.propose_finish(&id).expect("proposed");
+    rig.source.fail_reads("/1.0/instances/web", 1000, 500);
+
+    let finish = rig.approve(&proposal).expect("finished");
+    let reason = "shop/web: it could not be read";
+    assert!(
+        finish["kept"][0]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{reason}: "))
+    );
+    let status = rig.status(&id);
+    assert_eq!(status["finish"]["outcome"]["kept"], json!([reason]));
+    assert_eq!(status["phase"], "finished");
+    assert_eq!(status["finish"]["outcome"]["phase"], "partly_finished");
+}
+
 /// H3: a source that runs again, and a volume another instance uses, are kept by the finish.
 #[test]
 fn a_finish_keeps_a_running_source_and_a_volume_in_use() {

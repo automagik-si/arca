@@ -613,7 +613,8 @@ mod tests {
             .bind()
             .await
             .unwrap();
-        let dir = std::env::temp_dir().join(format!("arca-sweep-{}", client.id()));
+        let id = client.id().to_string();
+        let dir = std::env::temp_dir().join(format!("arca-sweep-{}", &id[..16]));
         let state = State::new(&dir).unwrap();
         let link = Link::start(state.clone(), Config::default(), Network::local())
             .await

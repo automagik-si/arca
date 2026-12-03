@@ -3663,8 +3663,9 @@ measured total, the rate Incus reports, the elapsed time, the time left (while a
 `null` when it cannot be said), each round with its mode and bytes and the final round's bytes apart (see "Delta
 rounds"), the downtime once moved, the reason and the checks. `finish` says whether a finish is offered and what it would delete.
 After cleanup, `finish.outcome` records its `phase`, the epoch-millisecond time `at`, and the `deleted`, `kept`, and
-`snapshotsDeleted` lists. The finish call returns those same fields. Its phase is `partly_finished` when it had to keep
-anything and `finished` when cleanup completed.
+`snapshotsDeleted` lists. The move's phase becomes `finished` once the finish call records an outcome. The cleanup
+phase is `partly_finished` when the call had to keep anything and `finished` when cleanup completed. The approved
+finish call returns the same fields and includes backend error details in `kept` when an operation failed.
 
 **4. Finishing.** `instance_move_finish` is a card of its own (`action_propose` with `{move}`), offered only after the
 move ended with at least one verified instance, never on a timer and never by itself. Its card lists each source
@@ -5729,8 +5730,10 @@ next commit that works (see "Store failure").
 paired `arca/mcp/1` stream. Send the destination node's bearer token in `Authorization`. The token must admit
 `service_logs` and the requested service. Add `tenant=<id>` for a tenant service. A tenant-bound token defaults to its
 own tenant and gets `403` for a different tenant. The route's initial response is `401` for a missing or invalid token,
-`403` for a disallowed request, `400` for invalid arguments, `404` for a missing service or log, and `429` when all
-eight stream slots are in use. Requests with an `Origin` header get `403`.
+`403` for a disallowed request, `400` for invalid arguments, `404` for a missing service or log, `502` for other log
+read failures, and `504` when the first read exceeds its deadline. The node allows eight concurrent streams in total,
+two per token, and four per tenant for tenant log streams. Reaching any applicable limit returns `429`. Requests
+with an `Origin` header get `403`.
 
 ```sh
 curl --no-buffer --unix-socket /run/arca/arca.sock \
@@ -5738,14 +5741,20 @@ curl --no-buffer --unix-socket /run/arca/arca.sock \
 ```
 
 The reply is UTF-8 `text/event-stream` with `Cache-Control: no-store`. The stream replays the last 1 to 200 lines
-(50 by default), then checks the current 200-line log window about every two seconds. Each `log` event carries
-JSON with `line`, `source` (`journal` or `console`), and `truncated`. Lines use the redaction of `service_logs`
-and are capped at 2,000 UTF-8 bytes after redaction. Treat the resulting text as untrusted.
+(50 by default), then checks the current 200-line window about every two seconds for console-backed services and
+every ten seconds for journal-backed services, including while they fall back to the console. The live route reads
+the journal without writing command audit rows. Each `log` event
+carries JSON with `line`, `source` (`journal` or `console`), and `truncated`. Lines use the redaction of
+`service_logs` and are capped at 2,000 UTF-8 bytes after redaction. Treat the resulting text as untrusted.
 
 A `gap` event with data `{}` means the source changed or the previous window could no longer be matched. Live
-delivery depends on overlap between snapshots. The stream sends keep-alive comments during idle polls and
-closes on disconnect, authorization changes, an unreadable log, 1,000 events, or five minutes. Reconnecting
-starts a fresh bounded replay.
+delivery depends on overlap between snapshots. Repeated lines can make consecutive windows indistinguishable
+even when new lines arrived. The stream sends keep-alive comments during idle polls.
+
+Before a server-side close, the stream sends `event: end` with JSON such as `{"reason":"budget"}`. `budget` means
+the stream sent 1,000 events, `lifetime` means five minutes elapsed, and `unreadable` means a later read failed.
+Clients can reconnect after those reasons for a fresh bounded replay. `revoked` means the token expired, was
+revoked, or its authorization changed. Clients should stop and obtain valid authorization before reconnecting.
 
 ## Support reports
 

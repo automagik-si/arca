@@ -4,7 +4,7 @@
 //! request Arca sent was a GET. Tokens are minted by the binary itself, and no test prints a secret.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -1699,6 +1699,104 @@ fn served_node_clears_a_hung_mark() {
     assert_eq!(read["source"], "journal", "{read}");
     assert_eq!(read["lines"], json!(["journal line"]), "{read}");
     assert_eq!(serve.terminate().code(), Some(0));
+}
+
+#[test]
+fn live_journal_polls_leave_the_exec_audit_unchanged() {
+    use arca_incus::exec::{ExecCommand, JournalLines};
+    use arca_incus::fake::ExecScript;
+
+    let scratch = Scratch::new("journal-stream");
+    let rig = rig(&scratch);
+    let (hash_dir, secrets) = mint_tokens(&scratch);
+    let config = write_config(&scratch, rig.fake.socket(), &hash_dir);
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    cfg["kernel"]["projects"] = json!([arca_netproject::PROJECT]);
+    cfg["kernel"]["serviceCidr"] = json!("192.0.2.0/24");
+    fs::write(&config, cfg.to_string()).unwrap();
+    let templates = scratch.at("state/templates");
+    fs::create_dir(&templates).unwrap();
+    fs::write(
+        templates.join("app.json"),
+        json!({"name":"app","kind":"system","image":"images:debian/13","ports":[],"env":{}})
+            .to_string(),
+    )
+    .unwrap();
+    rig.fake.add_profile(
+        "default",
+        json!({
+            "name": "default", "config": {},
+            "devices": {"root": {"type": "disk", "pool": "default", "path": "/"}}
+        }),
+    );
+    let socket = scratch.at("arca.sock");
+    let mut serve = start_serve(&config);
+    wait_for_server(&mut serve, &socket);
+    let doctor = secret_of(&secrets, "doctor-1");
+    let (status, body) = post(
+        &socket,
+        &[bearer(doctor)],
+        &call(1, "service_create", json!({"name":"app", "template":"app"})),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(tool_result(&body)["state"], "running");
+
+    let journal = ExecCommand::Journal(JournalLines::new(200).unwrap());
+    rig.fake
+        .script_exec(ExecScript::new(journal.argv(), 0, "audited read\n"));
+    let (status, body) = post(
+        &socket,
+        &[bearer(doctor)],
+        &call(2, "service_logs", json!({"name":"app", "lines":200})),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(tool_result(&body)["source"], "journal");
+    let audit_path = scratch.at("state/exec-audit.jsonl");
+    let audit = fs::read_to_string(&audit_path).unwrap();
+    assert_eq!(
+        audit
+            .lines()
+            .map(|row| serde_json::from_str::<Value>(row).unwrap()["kind"].clone())
+            .collect::<Vec<_>>(),
+        ["start", "op", "end"]
+    );
+
+    for snapshot in [
+        "initial\n",
+        "initial\nfirst poll\n",
+        "initial\nfirst poll\nsecond poll\n",
+    ] {
+        rig.fake
+            .script_exec(ExecScript::new(journal.argv(), 0, snapshot));
+    }
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    write!(
+        stream,
+        "GET /v1/services/app/logs HTTP/1.1\r\nHost: arca\r\nAuthorization: Bearer {doctor}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut body = BufReader::new(stream).lines();
+    assert!(body.next().unwrap().unwrap().starts_with("HTTP/1.1 200"));
+    for expected in ["initial", "first poll", "second poll"] {
+        let log = body
+            .find_map(|line| {
+                line.unwrap()
+                    .strip_prefix("data: ")
+                    .map(|data| serde_json::from_str::<Value>(data).unwrap())
+            })
+            .expect("journal log event");
+        assert_eq!(log["source"], "journal");
+        assert_eq!(log["line"], expected);
+    }
+    assert_eq!(
+        fs::read_to_string(audit_path).unwrap().lines().count(),
+        audit.lines().count(),
+        "live journal reads added exec audit rows"
+    );
+    assert_eq!(rig.fake.recordings(), 0);
+    drop(body);
+    assert!(serve.terminate().success());
 }
 
 #[test]

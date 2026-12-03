@@ -412,7 +412,7 @@ impl Server {
             );
         }
         if self.handlers.contains_key("service_logs") {
-            let slots = Arc::new(Semaphore::new(logs::STREAMS));
+            let slots = Arc::new(logs::StreamSlots::default());
             router = router.route(
                 logs::PATH,
                 get(move |state, headers, path, query| {

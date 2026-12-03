@@ -176,27 +176,34 @@ fn the_tail_stops_after_its_event_budget_even_if_logs_keep_arriving() {
     assert!(body.contains("batch 0 line 0"));
     assert!(body.contains("batch 4 line 195"));
     assert!(!body.contains("batch 4 line 196"));
+    assert!(body.contains("event: end\ndata: {\"reason\":\"budget\"}\n\n"));
 }
 
 #[test]
 fn disconnect_releases_a_live_stream_slot_and_token_reload_ends_existing_tails() {
     let door = Door::start();
-    let request = request("web/logs?lines=1", &auth(&door.bound));
+    let bound = request("web/logs?lines=1", &auth(&door.bound));
     let mut streams = Vec::new();
-    for _ in 0..8 {
-        let (head, stream) = start_stream(&door.path, &request);
+    for _ in 0..2 {
+        let (head, stream) = start_stream(&door.path, &bound);
         assert!(head.starts_with("HTTP/1.1 200"));
         streams.push(stream);
     }
     assert!(
-        start_stream(&door.path, &request)
+        start_stream(&door.path, &bound)
             .0
             .starts_with("HTTP/1.1 429")
     );
+    let (head, _other_stream) = start_stream(
+        &door.path,
+        &request("web/logs?lines=1", &auth(&door.limited)),
+    );
+    assert!(head.starts_with("HTTP/1.1 200"));
+
     drop(streams.pop().unwrap());
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
-        let (head, stream) = start_stream(&door.path, &request);
+        let (head, stream) = start_stream(&door.path, &bound);
         if head.starts_with("HTTP/1.1 200") {
             streams.push(stream);
             break;
@@ -213,9 +220,10 @@ fn disconnect_releases_a_live_stream_slot_and_token_reload_ends_existing_tails()
             .read_to_string(&mut body)
             .expect("revoked stream closes");
         assert_eq!(body.matches("event: log\n").count(), 1);
+        assert!(body.contains("event: end\ndata: {\"reason\":\"revoked\"}\n\n"));
     }
     assert_eq!(
-        exchange(&mut connect_unix(&door.path), request.as_bytes()).status,
+        exchange(&mut connect_unix(&door.path), bound.as_bytes()).status,
         401
     );
 }

@@ -4441,7 +4441,7 @@ fn credential_patterns() -> &'static [(regex::Regex, &'static str)] {
             (r#"(?i)\b((?:access_|refresh_|id_|auth_)?token|api[_-]?key|apikey|auth[_-]?key|client_secret|secret|passw(?:or)?d)=[^\s&"'<>]+"#, "$1=[secret]"),
             (r#"(?i)(authorization["']?\s*[:=]\s*["']?)(?:(?:bearer|basic|token)\s+)?[^\s"',]+"#, "$1[secret]"),
             (r#"(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]{16,}=*"#, "$1 [secret]"),
-            (r"arca_[A-Za-z0-9_-]{43}", "[secret]"),
+            (r"arca_[A-Za-z0-9_-]{43,}", "[secret]"),
             (r#"arca://pair\?[^\s"'<>]+"#, "[secret]"),
             // Repository installation tokens are minted in memory, never stored secret references.
             // Covers both opaque and stateless GitHub installation-token formats.
@@ -4657,6 +4657,16 @@ pub(crate) fn log_tail(
 #[cfg(test)]
 mod redaction_tests {
     use super::*;
+
+    #[test]
+    fn oauth_access_and_refresh_tokens_are_redacted_in_full() {
+        let suffix = format!("{}xyz", "a".repeat(40));
+        let line = format!("issued (arca_at_{suffix}) and (arca_rt_{suffix})");
+        assert_eq!(
+            log_tail(&line, &[], false, 1),
+            ["issued ([secret]) and ([secret])"]
+        );
+    }
 
     /// Lines of letters made from a counter: no value of a real secret.
     fn lines(seed: u32, count: usize, width: usize) -> Vec<String> {

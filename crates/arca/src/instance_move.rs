@@ -4640,11 +4640,16 @@ impl MoveRecord {
         live: &BTreeMap<(String, String, String), Progress>,
     ) -> Value {
         let (available, why, deletes) = self.finish_view();
+        let kept = self
+            .finished
+            .as_ref()
+            .and_then(|record| record["kept"].as_array())
+            .map_or(&[][..], Vec::as_slice);
         let outcome = self.finished.as_ref().map(|record| json!({
-            "phase": finish_phase(record["kept"].as_array().is_some_and(|kept| !kept.is_empty())),
+            "phase": finish_phase(!kept.is_empty()),
             "at": record["at"],
             "deleted": record["deleted"].as_array().map_or(&[][..], Vec::as_slice),
-            "kept": record["kept"].as_array().map_or(&[][..], Vec::as_slice),
+            "kept": kept.iter().filter_map(Value::as_str).map(kept_summary).collect::<Vec<_>>(),
             "snapshotsDeleted": record["snapshotsDeleted"].as_array().map_or(&[][..], Vec::as_slice),
         }));
         let results: Vec<Option<&str>> = self
@@ -5215,6 +5220,15 @@ fn finish_phase(has_kept: bool) -> &'static str {
     } else {
         "finished"
     }
+}
+
+/// Keep the finish reason in status without the Incus error appended to the journal entry.
+fn kept_summary(reason: &str) -> &str {
+    [" could not be read:", " could not be deleted:"]
+        .into_iter()
+        .filter_map(|marker| reason.find(marker).map(|start| start + marker.len() - 1))
+        .min()
+        .map_or(reason, |end| &reason[..end])
 }
 
 /// The four verbs of a move, sharing one [`Moves`].
