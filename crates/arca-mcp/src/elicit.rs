@@ -11,15 +11,16 @@
 //! anything else leaves the plan waiting with its normal card, and the call answers as it would without elicitation.
 //!
 //! A listing verb can name several waiting plans ([`TerminalApprover::waiting`]): each is asked in turn on the stream, or
-//! all at once as one `inputRequests` entry each. A session whose passkey is too old to be asked is first sent a URL-mode
-//! elicitation to the page where one passkey tap confirms it ([`Asking::StepUp`]).
+//! all at once as one `inputRequests` entry each. Every question carries an approval card in `_meta`. A stale session
+//! confirms its passkey before a form is offered. A destructive change is confirmed on its own passkey page.
 //!
 //! A session that may be asked is also asked when nobody called: on `2025-11-25` its client opens the server's own stream
 //! with `GET /mcp` (Streamable HTTP, "Listening for Messages from the Server"), and every plan that starts waiting, whoever
 //! proposed it, is put to it there as an `elicitation/create` ([`TerminalApprover::waiting_now`], [`crate::listen`]),
 //! never one that deletes or erases ([`TerminalApprover::approvable_on_stream`]). While the node runs, a stream asks each
-//! plan once in all ([`Terminal::claim_plan`]), and never one a call already asked; a call does not ask a plan whose
-//! question is open on a stream ([`Terminal::claim_for_call`]). `2026-07-28` has
+//! plan once in all ([`Terminal::claim_plan`]), and skips plans offered on a call. One client holds the card while
+//! asking. After the call timeout, an explicit call can replace an unanswered stream question or ask again after an
+//! unanswered round ([`Terminal::claim_for_call`]). `2026-07-28` has
 //! no request from the server outside a call, so a client on it is asked only on its own calls.
 //!
 //! Which clients can be asked is remembered per token id from its last `initialize` (`2025-11-25`) and read from each
@@ -30,16 +31,20 @@
 //! verb with the digest of its arguments and an expiry, so a state is never taken for another caller's or another call's.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arca_approval::{ApprovalCard, ApprovalKind};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use crate::auth::Caller;
+use crate::listen::Stream;
 use crate::tools::CallError;
 
 /// How long a plan's question waits for the terminal by default: under the five minutes a client may keep an idle HTTP call.
@@ -57,6 +62,12 @@ pub struct PendingPlan {
     pub id: String,
     pub message: String,
     pub created_at: u64,
+}
+
+/// The cards a tool call can offer, preserving the reply shape of a single action or a listing.
+pub enum CallOffers {
+    Single(PendingPlan),
+    Listing(Vec<PendingPlan>),
 }
 
 /// Whether the terminal of a caller may be asked to approve.
@@ -88,6 +99,26 @@ pub trait TerminalApprover: Send + Sync {
     /// None by default.
     fn waiting(&self, _verb: &str, _result: &Value, _caller: &Caller) -> Vec<PendingPlan> {
         Vec::new()
+    }
+
+    /// Cards an explicit call may offer in form or URL mode. Implementers can include cards that a form cannot decide.
+    fn call_offers(&self, verb: &str, result: &Value, caller: &Caller) -> Option<CallOffers> {
+        let plans = self.waiting(verb, result, caller);
+        if plans.is_empty() {
+            self.pending(verb, result, caller).map(CallOffers::Single)
+        } else {
+            Some(CallOffers::Listing(plans))
+        }
+    }
+
+    /// Display data for a question, with the tool result when it was asked on a call.
+    fn approval_card(
+        &self,
+        plan: &PendingPlan,
+        _arguments: &Value,
+        _result: Option<&Value>,
+    ) -> ApprovalCard {
+        ApprovalCard::new(ApprovalKind::Plan, plan.message.clone(), None)
     }
 
     /// Approves plan `plan` in the terminal of `caller` and runs it, as the web card's approval does,
@@ -127,11 +158,9 @@ pub(crate) struct Terminal {
     waiting: Mutex<HashMap<String, (String, oneshot::Sender<Value>)>>,
     /// The ids of the tokens whose last `initialize` declared the elicitation capability, with whether it named URL mode.
     capable: Mutex<HashMap<String, Modes>>,
-    /// The states already used to approve, each until it expires: a state approves once.
-    spent: Mutex<HashMap<String, u64>>,
-    /// The plans already put to a terminal, and the ones whose question is open on a stream now, under one lock: a
-    /// stream's claim and its open question are one step, so no call comes in between and asks the plan too.
-    asked: Mutex<Asked>,
+    /// Active call and stream claims share one lock with the history used by unsolicited streams.
+    asked: Arc<Mutex<Asked>>,
+    next_round: AtomicU64,
     /// The server's own streams (`GET /mcp`) by stream id, so a client that lost one resumes it ([`crate::listen`]).
     pub(crate) streams: Mutex<HashMap<String, Arc<crate::listen::Stream>>>,
     /// The session ids given at `initialize`, each with the token it was given to, in the order they were given.
@@ -139,15 +168,107 @@ pub(crate) struct Terminal {
     key: [u8; 32],
 }
 
-/// The plans asked, by id and creation time, each with when (unix seconds), and those whose question is open on a stream.
+type PlanKey = (String, u64);
+
 #[derive(Default)]
 struct Asked {
-    at: HashMap<(String, u64), u64>,
-    open: std::collections::HashSet<(String, u64)>,
+    at: HashMap<PlanKey, u64>,
+    open: HashMap<PlanKey, Active>,
 }
 
-/// How long a plan is remembered as asked: past the longest a plan can wait (a day while the owner's session holds it).
-const ASKED_FOR_S: u64 = 25 * 60 * 60;
+enum Active {
+    Held,
+    Stream(StreamOffer),
+    Modern(Round),
+}
+
+struct StreamOffer {
+    stream: Arc<Stream>,
+    request: String,
+    sent: Instant,
+}
+
+#[derive(Clone)]
+struct Round {
+    state: Arc<str>,
+    until: u64,
+    waiting: bool,
+}
+
+/// A streamed question or a modern answer being processed. Dropping it frees the card for a new call.
+pub(crate) struct Claim {
+    asked: Arc<Mutex<Asked>>,
+    key: PlanKey,
+    held: bool,
+    stream_request: Option<String>,
+    round: Option<Round>,
+}
+
+impl Claim {
+    pub(crate) fn owns(&self, id: &str, created_at: u64) -> bool {
+        self.key.0 == id && self.key.1 == created_at
+    }
+
+    /// Publishes an unsolicited question before making its claim eligible for takeover.
+    pub(crate) fn send_on_stream(
+        &mut self,
+        stream: &Arc<Stream>,
+        request: &str,
+        message: Value,
+    ) -> bool {
+        let Ok(mut asked) = self.asked.lock() else {
+            return false;
+        };
+        if !stream.send(message, Some(request)) {
+            return false;
+        }
+        asked.open.insert(
+            self.key.clone(),
+            Active::Stream(StreamOffer {
+                stream: Arc::clone(stream),
+                request: request.to_string(),
+                sent: Instant::now(),
+            }),
+        );
+        self.stream_request = Some(request.to_string());
+        true
+    }
+
+    /// A cancellation releases the card. The original client can still answer if no new round takes it first.
+    pub(crate) fn park(mut self) {
+        if let Some(mut round) = self.round.take()
+            && let Ok(mut asked) = self.asked.lock()
+        {
+            round.waiting = false;
+            asked.open.insert(self.key.clone(), Active::Modern(round));
+            self.held = false;
+        }
+    }
+
+    pub(crate) fn forget_stream_history(&self) {
+        if let Ok(mut asked) = self.asked.lock() {
+            asked.at.remove(&self.key);
+        }
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if self.held
+            && let Ok(mut asked) = self.asked.lock()
+            && match asked.open.get(&self.key) {
+                Some(Active::Held) => self.stream_request.is_none(),
+                Some(Active::Stream(offer)) => self.stream_request.as_ref() == Some(&offer.request),
+                _ => false,
+            }
+        {
+            asked.open.remove(&self.key);
+        }
+    }
+}
+
+/// Remember unsolicited offers past the longest a plan can wait. An explicit call checks only active claims.
+const STREAM_HISTORY_S: u64 = 25 * 60 * 60;
 
 /// The most session ids remembered at once; the oldest is forgotten first, and its client is told to initialize again.
 const MAX_SESSIONS: usize = 1024;
@@ -161,8 +282,8 @@ impl Terminal {
             timeout,
             waiting: Mutex::new(HashMap::new()),
             capable: Mutex::new(HashMap::new()),
-            spent: Mutex::new(HashMap::new()),
-            asked: Mutex::new(Asked::default()),
+            asked: Arc::new(Mutex::new(Asked::default())),
+            next_round: AtomicU64::new(0),
             streams: Mutex::new(HashMap::new()),
             sessions: Mutex::new(Vec::new()),
             key,
@@ -206,10 +327,10 @@ impl Terminal {
         Some((id, rx))
     }
 
-    pub(crate) fn forget(&self, id: &str) {
-        if let Ok(mut waiting) = self.waiting.lock() {
-            waiting.remove(id);
-        }
+    pub(crate) fn forget(&self, id: &str) -> bool {
+        self.waiting
+            .lock()
+            .is_ok_and(|mut waiting| waiting.remove(id).is_some())
     }
 
     /// Hands a client's JSON-RPC response to the call that asked. `true` when `id` was one this token was asked.
@@ -227,58 +348,106 @@ impl Terminal {
         true
     }
 
-    /// Takes `plan` for a stream: `true` the first time, and its question is then open on the stream; `false` when it was
-    /// asked already, on any stream or call.
-    pub(crate) fn claim_plan(&self, plan: &PendingPlan, now_s: u64) -> bool {
-        let Ok(mut asked) = self.asked.lock() else {
-            return false;
-        };
+    /// Takes a plan for an unsolicited stream only if it has not been offered before.
+    pub(crate) fn claim_plan(&self, plan: &PendingPlan, now_s: u64) -> Option<Claim> {
+        self.claim_plan_inner(plan, now_s, true)
+    }
+
+    /// Takes a waiting plan for a call, replacing an unanswered stream question after the call timeout.
+    pub(crate) fn claim_for_call(&self, plan: &PendingPlan, now_s: u64) -> Option<Claim> {
+        self.claim_plan_inner(plan, now_s, false)
+    }
+
+    fn claim_plan_inner(&self, plan: &PendingPlan, now_s: u64, unsolicited: bool) -> Option<Claim> {
+        let mut asked = self.asked.lock().ok()?;
         asked
             .at
-            .retain(|_, at| now_s.saturating_sub(*at) <= ASKED_FOR_S);
+            .retain(|_, at| now_s.saturating_sub(*at) <= STREAM_HISTORY_S);
+        asked
+            .open
+            .retain(|_, entry| !matches!(entry, Active::Modern(round) if now_s >= round.until));
         let key = (plan.id.clone(), plan.created_at);
-        if asked.at.contains_key(&key) {
-            return false;
+        if unsolicited && asked.at.contains_key(&key) {
+            return None;
+        }
+        match asked.open.get(&key) {
+            Some(Active::Held | Active::Modern(Round { waiting: true, .. })) => return None,
+            Some(Active::Stream(offer)) => {
+                // Removing the pending response and delivery of an answer share the same lock.
+                // If delivery won, the stream keeps the claim through the decision.
+                if unsolicited
+                    || offer.sent.elapsed() < self.timeout
+                    || !self.forget(&offer.request)
+                {
+                    return None;
+                }
+                offer.stream.cancel_question(&offer.request);
+            }
+            _ => {}
         }
         asked.at.insert(key.clone(), now_s);
-        asked.open.insert(key);
-        true
+        asked.open.insert(key.clone(), Active::Held);
+        Some(Claim {
+            asked: Arc::clone(&self.asked),
+            key,
+            held: true,
+            stream_request: None,
+            round: None,
+        })
     }
 
-    /// Takes `plan` for a call that asks it: `false` while its question is open on a stream, else `true`, and no stream
-    /// asks it after. A call asks again a plan it asked before: the owner asked for it.
-    pub(crate) fn claim_for_call(&self, plan: &PendingPlan, now_s: u64) -> bool {
+    fn deadline(&self, now_s: u64) -> u64 {
+        now_s
+            .saturating_add(self.timeout.as_secs())
+            .saturating_add(u64::from(self.timeout.subsec_nanos() != 0))
+    }
+
+    /// Keeps the cards reserved between requests in a modern elicitation round.
+    pub(crate) fn reserve(&self, mut claims: Vec<Claim>, state: &str, now_s: u64) {
         let Ok(mut asked) = self.asked.lock() else {
-            return false;
+            return;
         };
-        let key = (plan.id.clone(), plan.created_at);
-        if asked.open.contains(&key) {
-            return false;
-        }
-        asked.at.insert(key, now_s);
-        true
-    }
-
-    /// Whether the question of `plan` is open on a stream now.
-    pub(crate) fn on_stream(&self, plan: &PendingPlan) -> bool {
-        self.asked
-            .lock()
-            .is_ok_and(|asked| asked.open.contains(&(plan.id.clone(), plan.created_at)))
-    }
-
-    /// The question of `plan` on a stream is over. With `again`, the plan was not decided there (never answered, or the
-    /// session must confirm first), and a stream may ask it again.
-    pub(crate) fn release(&self, plan: &PendingPlan, again: bool) {
-        if let Ok(mut asked) = self.asked.lock() {
-            let key = (plan.id.clone(), plan.created_at);
-            asked.open.remove(&key);
-            if again {
-                asked.at.remove(&key);
-            }
+        let round: Arc<str> = Arc::from(state);
+        let until = self.deadline(now_s);
+        for claim in &mut claims {
+            asked.open.insert(
+                claim.key.clone(),
+                Active::Modern(Round {
+                    state: Arc::clone(&round),
+                    until,
+                    waiting: true,
+                }),
+            );
+            claim.held = false;
         }
     }
 
-    /// Whether `plan` was asked already.
+    /// Takes a signed round once, keeping its cards reserved through the decisions.
+    pub(crate) fn resume(&self, state: &str, now_s: u64) -> Vec<Claim> {
+        let Ok(mut asked) = self.asked.lock() else {
+            return Vec::new();
+        };
+        asked
+            .open
+            .iter_mut()
+            .filter_map(|(key, active)| match active {
+                Active::Modern(round) if round.state.as_ref() == state && now_s < round.until => {
+                    let round = round.clone();
+                    *active = Active::Held;
+                    Some(Claim {
+                        asked: Arc::clone(&self.asked),
+                        key: key.clone(),
+                        held: true,
+                        stream_request: None,
+                        round: Some(round),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether a plan has already been offered on a stream or call.
     pub(crate) fn was_asked(&self, plan: &PendingPlan) -> bool {
         self.asked
             .lock()
@@ -318,18 +487,6 @@ impl Terminal {
         sessions.len() != before
     }
 
-    /// Spends `state`: `true` the first time, `false` when it was spent already. A spent state is remembered until it would
-    /// have expired anyway, so a replay inside its lifetime cannot approve an identical new proposal.
-    pub(crate) fn claim(&self, state: &str, now_s: u64) -> bool {
-        let Ok(mut spent) = self.spent.lock() else {
-            return false;
-        };
-        spent.retain(|_, until| *until >= now_s);
-        spent
-            .insert(state.to_string(), now_s + self.timeout.as_secs() + 1)
-            .is_none()
-    }
-
     /// The `requestState` for a plan: signed, naming the token, the plan, the proposal that was shown (so the reply is built
     /// from it and the approval binds its creation time), the call and an expiry.
     pub(crate) fn sign(
@@ -341,7 +498,7 @@ impl Terminal {
         now_s: u64,
     ) -> String {
         self.seal(json!({
-            "t": token, "p": plan, "v": proposal, "c": call, "x": now_s + self.timeout.as_secs()
+            "t": token, "p": plan, "v": proposal, "c": call, "x": self.deadline(now_s)
         }))
     }
 
@@ -359,16 +516,27 @@ impl Terminal {
             .map(|plan| json!([plan.id, plan.created_at]))
             .collect();
         self.seal(json!({
-            "t": token, "m": plans, "v": listing, "c": call, "x": now_s + self.timeout.as_secs()
+            "t": token, "m": plans, "v": listing, "c": call, "x": self.deadline(now_s)
         }))
     }
 
-    /// The `requestState` of a call that sent the owner to confirm with a passkey: its retry asks again, never twice.
-    pub(crate) fn sign_step_up(&self, token: &str, call: &str, now_s: u64) -> String {
-        self.seal(json!({ "t": token, "s": true, "c": call, "x": now_s + self.timeout.as_secs() }))
+    /// The retry of a session confirmation, or a card that can only be decided in the browser.
+    pub(crate) fn sign_url(
+        &self,
+        token: &str,
+        call: &str,
+        now_s: u64,
+        direct_result: Option<&Value>,
+        confirm_session: bool,
+    ) -> String {
+        self.seal(json!({
+            "t": token, "c": call, "x": self.deadline(now_s),
+            "s": confirm_session, "v": direct_result
+        }))
     }
 
-    fn seal(&self, payload: Value) -> String {
+    fn seal(&self, mut payload: Value) -> String {
+        payload["n"] = json!(self.next_round.fetch_add(1, Ordering::Relaxed));
         let body = URL_SAFE_NO_PAD.encode(payload.to_string());
         let mac = URL_SAFE_NO_PAD.encode(hmac_sha256(&self.key, body.as_bytes()));
         format!("{body}.{mac}")
@@ -396,11 +564,23 @@ impl Terminal {
         if payload["t"] != token || payload["c"] != call {
             return State::Invalid;
         }
-        if payload["x"].as_u64().is_none_or(|x| x < now_s) {
-            return State::Expired;
+        if payload["x"].as_u64().is_none_or(|x| x <= now_s) {
+            return State::Expired(
+                payload["m"]
+                    .is_null()
+                    .then(|| payload.get("v"))
+                    .flatten()
+                    .filter(|value| value.is_object())
+                    .cloned(),
+            );
         }
-        if payload["s"] == true {
-            return State::StepUp;
+        if let Some(confirm_session) = payload["s"].as_bool() {
+            let direct_result = payload.get("v").filter(|value| value.is_object()).cloned();
+            return if confirm_session {
+                State::StepUp(direct_result)
+            } else {
+                State::Browser(direct_result)
+            };
         }
         if let (Some(plans), Some(listing)) = (payload["m"].as_array(), payload.get("v"))
             && listing.is_object()
@@ -447,8 +627,9 @@ pub(crate) enum State {
         listing: Value,
     },
     /// The owner was sent to confirm with a passkey.
-    StepUp,
-    Expired,
+    StepUp(Option<Value>),
+    Browser(Option<Value>),
+    Expired(Option<Value>),
     Invalid,
 }
 
@@ -467,6 +648,78 @@ pub(crate) fn declares_url(capabilities: Option<&Value>) -> bool {
         .and_then(|c| c.get("elicitation"))
         .and_then(Value::as_object)
         .is_some_and(|modes| modes.contains_key("url"))
+}
+
+/// The mode also says which proof settles the question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuestionMode {
+    Form,
+    ConfirmSession,
+    Browser,
+}
+
+pub(crate) struct Question {
+    pub(crate) plan: PendingPlan,
+    pub(crate) card: ApprovalCard,
+    pub(crate) mode: QuestionMode,
+}
+
+impl Question {
+    pub(crate) fn new(
+        mut card: ApprovalCard,
+        plan: PendingPlan,
+        asking: &Asking,
+        modes: Modes,
+    ) -> Option<Self> {
+        let mode = match asking {
+            Asking::No => return None,
+            _ if card.step_up_required || card.destructive => QuestionMode::Browser,
+            Asking::Yes => QuestionMode::Form,
+            Asking::StepUp { url } => {
+                card.require_step_up(false, Some(url.clone()));
+                QuestionMode::ConfirmSession
+            }
+        };
+        let supported = match mode {
+            QuestionMode::Form => modes.form,
+            _ => modes.url && card.step_up_url.is_some(),
+        };
+        supported.then_some(Self { plan, card, mode })
+    }
+
+    pub(crate) fn params(&self, declines: bool, elicitation_id: &str) -> Value {
+        let mut params = match self.mode {
+            QuestionMode::Form => request_params(&self.plan.message, declines),
+            QuestionMode::ConfirmSession => url_params(
+                STEP_UP_MESSAGE,
+                self.card
+                    .step_up_url
+                    .as_deref()
+                    .expect("URL question has a URL"),
+                elicitation_id,
+            ),
+            QuestionMode::Browser => url_params(
+                &format!(
+                    "Confirm this change with your passkey. {}",
+                    self.card.summary
+                ),
+                self.card
+                    .step_up_url
+                    .as_deref()
+                    .expect("URL question has a URL"),
+                elicitation_id,
+            ),
+        };
+        params["_meta"] = json!({ "arca/approvalCard": self.card.json() });
+        params
+    }
+
+    pub(crate) fn request(&self, declines: bool, key: &str) -> Value {
+        json!({
+            "method": "elicitation/create",
+            "params": self.params(declines, key)
+        })
+    }
 }
 
 /// The `elicitation/create` params that send the owner to `url` to confirm with a passkey (URL mode).
@@ -599,15 +852,216 @@ mod tests {
             created_at: 1,
         };
         // The stream's claim and its open question are one step: no call can come in between and ask it too.
-        assert!(terminal.claim_plan(&plan, 10));
+        let _claim = terminal.claim_plan(&plan, 10).expect("stream claim");
         assert!(
-            terminal.on_stream(&plan),
-            "claimed but not yet open on the stream"
-        );
-        assert!(
-            !terminal.claim_for_call(&plan, 11),
+            terminal.claim_for_call(&plan, 11).is_none(),
             "a call does not take it"
         );
+    }
+
+    #[test]
+    fn elicitation_mode_matches_biometric_freshness_and_destructive_policy() {
+        use arca_approval::{ApprovalChange, destructive_action};
+
+        let url = "https://node.example.test/confirm";
+        let modes = Modes {
+            form: true,
+            url: true,
+        };
+        for (action, asking, expected_mode) in [
+            ("instance_restart", Asking::Yes, "form"),
+            (
+                "instance_restart",
+                Asking::StepUp { url: url.into() },
+                "url",
+            ),
+            ("service_remove", Asking::Yes, "url"),
+        ] {
+            let mut card =
+                ApprovalCard::new(ApprovalKind::Plan, "Change a service".into(), Some(900_000));
+            card.changes.push(ApprovalChange {
+                label: "Service".into(),
+                value: "Demo".into(),
+            });
+            if destructive_action(action) {
+                card.require_step_up(true, Some(url.into()));
+            }
+            let plan = PendingPlan {
+                id: "act-000000000001".into(),
+                message: card.summary.clone(),
+                created_at: 1,
+            };
+            let question = Question::new(card, plan, &asking, modes).expect("supported mode");
+            let params = question.params(true, "confirm");
+            let step_up = expected_mode == "url";
+            assert_eq!(params["mode"], expected_mode, "{action}, {asking:?}");
+            assert_eq!(
+                params["_meta"]["arca/approvalCard"],
+                json!({
+                    "kind": "plan",
+                    "summary": "Change a service",
+                    "changes": [{"label": "Service", "value": "Demo"}],
+                    "destructive": action == "service_remove",
+                    "stepUpRequired": step_up,
+                    "stepUpUrl": step_up.then_some(url),
+                    "expiresAt": 900_000,
+                })
+            );
+            if step_up {
+                assert_eq!(params["url"], url);
+                assert!(params.get("requestedSchema").is_none());
+                assert!(
+                    Question::new(
+                        question.card,
+                        question.plan,
+                        &asking,
+                        Modes {
+                            form: true,
+                            url: false
+                        },
+                    )
+                    .is_none()
+                );
+            } else {
+                assert_eq!(params["requestedSchema"]["required"], json!(["approve"]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_tap_reclaims_the_plan_after_five_minutes_and_completes_approval() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct Approver(AtomicBool);
+        impl TerminalApprover for Approver {
+            fn pending(
+                &self,
+                _verb: &str,
+                _result: &Value,
+                _caller: &Caller,
+            ) -> Option<PendingPlan> {
+                None
+            }
+            fn approve(
+                &self,
+                plan: &str,
+                created_at: u64,
+                _caller: &Caller,
+            ) -> Result<Value, CallError> {
+                assert_eq!((plan, created_at), ("act-000000000001", 1));
+                assert!(!self.0.swap(true, Ordering::SeqCst), "approved once");
+                Ok(json!({"approved": true}))
+            }
+        }
+
+        let caller = Caller {
+            token_id: "test-token".to_string(),
+            scope: arca_api::Scope::Admin,
+            tools: None,
+            limits: Default::default(),
+        };
+        let approver = Arc::new(Approver::default());
+        let terminal = Terminal::new(approver.clone(), DEFAULT_TIMEOUT);
+        let plan = PendingPlan {
+            id: "act-000000000001".into(),
+            message: "Restart the service?".into(),
+            created_at: 1,
+        };
+        let start = 10;
+        let first_claim = terminal.claim_for_call(&plan, start).expect("first client");
+        assert!(
+            terminal.claim_for_call(&plan, start + 1).is_none(),
+            "asked in one client at a time"
+        );
+        assert!(
+            terminal.claim_plan(&plan, start + 1).is_none(),
+            "the stream cannot duplicate a call"
+        );
+        let state = terminal.sign(
+            &caller.token_id,
+            &plan.id,
+            &json!({"createdAt": 1}),
+            "call",
+            start,
+        );
+        terminal.reserve(vec![first_claim], &state, start);
+
+        let timeout = start + DEFAULT_TIMEOUT.as_secs();
+        assert!(
+            terminal.claim_for_call(&plan, timeout - 1).is_none(),
+            "the first round is still active"
+        );
+        let late_tap = start + 300;
+        assert!(matches!(
+            terminal.verify(&state, &caller.token_id, "call", late_tap),
+            State::Expired(_)
+        ));
+        let late_claim = terminal
+            .claim_for_call(&plan, late_tap)
+            .expect("the late tap re-asks the pending plan");
+        let retry = terminal.sign(
+            &caller.token_id,
+            &plan.id,
+            &json!({"createdAt": 1}),
+            "call",
+            late_tap,
+        );
+        terminal.reserve(vec![late_claim], &retry, late_tap);
+        assert!(
+            terminal.resume(&state, late_tap).is_empty(),
+            "the old round cannot take the new claim"
+        );
+        let claims = terminal.resume(&retry, late_tap);
+        assert_eq!(claims.len(), 1);
+        assert!(
+            terminal.claim_for_call(&plan, late_tap).is_none(),
+            "still exclusive during the decision"
+        );
+        assert_eq!(
+            terminal
+                .approver
+                .approve(&plan.id, plan.created_at, &caller)
+                .unwrap(),
+            json!({"approved": true})
+        );
+        assert!(approver.0.load(Ordering::SeqCst));
+        assert!(
+            terminal.resume(&retry, late_tap).is_empty(),
+            "a round cannot be answered twice"
+        );
+    }
+
+    #[test]
+    fn a_replaced_card_is_excluded_when_a_cancelled_listing_resumes() {
+        let terminal = Terminal::new(Arc::new(Nobody), DEFAULT_TIMEOUT);
+        let first = PendingPlan {
+            id: "first".into(),
+            message: String::new(),
+            created_at: 1,
+        };
+        let second = PendingPlan {
+            id: "second".into(),
+            message: String::new(),
+            created_at: 2,
+        };
+        let plans = [first, second];
+        let claims = plans
+            .iter()
+            .map(|plan| terminal.claim_for_call(plan, 10).unwrap())
+            .collect();
+        let state = terminal.sign_many("caller", &plans, &json!({}), "call", 10);
+        terminal.reserve(claims, &state, 10);
+        for claim in terminal.resume(&state, 11) {
+            claim.park();
+        }
+        let replacement = terminal
+            .claim_for_call(&plans[0], 12)
+            .expect("the card was released");
+        let resumed = terminal.resume(&state, 12);
+        assert_eq!(resumed.len(), 1);
+        assert!(resumed[0].owns("second", 2));
+        assert!(replacement.owns("first", 1));
     }
 
     #[test]

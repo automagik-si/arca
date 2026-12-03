@@ -1757,7 +1757,7 @@ fn the_session_is_asked_only_about_plans_that_do_not_erase_and_others_list_only(
         &listing,
     )
     .expect("the listing fits its schema");
-    // The door asks about the plan that does not erase, only.
+    // Only the routine plan accepts a terminal form answer.
     let terminal = rig.terminal();
     assert_eq!(terminal.may_ask(&session), Asking::Yes);
     let asked: Vec<String> = terminal
@@ -1766,6 +1766,20 @@ fn the_session_is_asked_only_about_plans_that_do_not_erase_and_others_list_only(
         .map(|plan| plan.id)
         .collect();
     assert_eq!(asked, vec![stop.clone()]);
+    let proposed = proposed(&rig, &remove);
+    let Some(arca_mcp::elicit::CallOffers::Single(removal)) =
+        terminal.call_offers("action_propose", &proposed, &session)
+    else {
+        panic!("the removal was offered");
+    };
+    let card = terminal.approval_card(&removal, &Value::Null, Some(&proposed));
+    assert!(card.destructive && card.step_up_required);
+    assert!(
+        card.step_up_url
+            .as_deref()
+            .unwrap()
+            .starts_with(&format!("{ORIGIN}/approve?card="))
+    );
     // A plan that erases is refused to the session even when reached directly, and nothing runs.
     let created = row(&listing, &remove)["createdAt"].as_u64().expect("made");
     match terminal.approve(&remove, created, &session) {
@@ -2038,7 +2052,7 @@ fn the_sessions_stream_is_put_every_waiting_plan_anyone_proposed_except_the_ones
 }
 
 #[test]
-fn no_stream_carries_an_erasing_plan_for_any_caller_and_the_admin_tokens_own_calls_ask_as_before() {
+fn erasing_plans_require_a_passkey_even_on_the_admin_tokens_own_calls() {
     let (rig, key) = Rig::new("oauth-stream-erasing");
     let (_, access, _) = rig.connected(&key, "Owner app", "viewer approvals");
     let session = rig.caller(&access);
@@ -2068,25 +2082,58 @@ fn no_stream_carries_an_erasing_plan_for_any_caller_and_the_admin_tokens_own_cal
     assert!(!terminal.approvable_on_stream(&remove, created(&rig, &remove)));
     assert!(!terminal.approvable_on_stream(&stop, created(&rig, &stop) + 1));
     assert!(!terminal.approvable_on_stream("act-000000000000", 0));
-    // The admin token's own calls are asked exactly as before, erasing plans included.
+    // An explicit admin call can show the removal, which still needs the owner's passkey.
     assert!(
         terminal
             .pending("action_propose", &proposed(&rig, &remove), &admin)
             .is_some()
     );
+    assert!(matches!(
+        terminal.approve(&remove, created(&rig, &remove), &admin),
+        Err(CallError::Refused { code, .. }) if code == "PasskeyOnly"
+    ));
     let listing = rig
         .pending_handler()
         .call(json!({}), &admin)
         .expect("listed");
-    let mut asked: Vec<String> = terminal
+    let row = |id: &str| {
+        listing["plans"]
+            .as_array()
+            .expect("plans")
+            .iter()
+            .find(|plan| plan["id"] == id)
+            .expect("listed")
+    };
+    assert_eq!(row(&stop)["askedHere"], true);
+    let removal = row(&remove);
+    assert_eq!(removal["askedHere"], false);
+    assert!(
+        removal["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("passkey")),
+        "{listing}"
+    );
+    let asked: Vec<_> = terminal
         .waiting("owner_approval_pending", &listing, &admin)
         .into_iter()
         .map(|plan| plan.id)
         .collect();
-    asked.sort();
-    let mut both = vec![stop.clone(), remove.clone()];
-    both.sort();
-    assert_eq!(asked, both, "{listing}");
+    assert_eq!(asked, vec![stop], "{listing}");
+    let Some(arca_mcp::elicit::CallOffers::Listing(offers)) =
+        terminal.call_offers("owner_approval_pending", &listing, &admin)
+    else {
+        panic!("expected listing offers: {listing}");
+    };
+    let card = terminal.approval_card(
+        offers
+            .iter()
+            .find(|plan| plan.id == remove)
+            .expect("removal offer"),
+        &Value::Null,
+        Some(&listing),
+    );
+    assert!(card.step_up_required);
+    assert!(card.step_up_url.is_some());
 }
 
 // -------------------------------------------------------------------------------------------------------------------

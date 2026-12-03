@@ -74,9 +74,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::approve_page::PageGate;
 use crate::handlers::{Clock, iso_utc};
 use crate::kernel::Kernel;
+use crate::page_gate::PageGate;
 
 /// The clients and grants, in the state directory.
 pub const STORE_FILE: &str = "mcp-oauth.json";
@@ -459,6 +459,10 @@ impl OAuth {
     /// Until when the owner's signed-in session is connected (unix ms; zero when it is not), kept current as grants change.
     pub fn owner_session(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.session_until)
+    }
+
+    pub(crate) fn approval_url(&self) -> String {
+        format!("{}/approve", self.origin)
     }
 
     /// The step-up page of grant `grant`.
@@ -2422,7 +2426,7 @@ async fn rules(State(oauth): State<Arc<OAuth>>, request: Request, next: Next) ->
     if let Some(why) = oauth.gate.as_ref().and_then(|gate| gate()) {
         return refused(
             StatusCode::SERVICE_UNAVAILABLE,
-            crate::approve_page::PAGE_CLOSED,
+            crate::page_gate::PAGE_CLOSED,
             why,
         )
         .into_response();
@@ -2769,11 +2773,7 @@ async fn owner_revoke(State(oauth): State<Arc<OAuth>>, body: Bytes) -> Response 
 /// The proof a terminal's request carries: the random part of the file it made in the state directory.
 fn local_proof(oauth: &OAuth, args: &Value) -> Result<(), Refusal> {
     let proof = args["proof"].as_str().unwrap_or_default();
-    let shaped = proof.len() == crate::approve_page::LOCAL_PROOF_LEN
-        && proof
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if shaped && crate::approve_page::take_local_proof(&oauth.state_dir, proof) {
+    if crate::page_gate::take_local_proof(&oauth.state_dir, proof) {
         Ok(())
     } else {
         Err(refused(

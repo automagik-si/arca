@@ -55,7 +55,7 @@ const SESSION_HEADER: &str = "mcp-session-id";
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -63,6 +63,7 @@ use tokio_stream::StreamExt as _;
 
 use crate::auth::{Caller, IssuedTokens, TokenStore};
 use crate::elicit::TerminalApprover;
+use crate::flight::{Flights, Ran};
 use crate::fresh::{fresh_dir, process_uid};
 use crate::jsonrpc;
 use crate::tools::{CallError, LinkedNodes, ToolHandler};
@@ -115,7 +116,7 @@ pub struct Server {
     /// The linked nodes a call may name with `node` ([`Server::linked_nodes`]).
     pub(crate) linked: Option<Arc<dyn LinkedNodes>>,
     /// The read-only tool runs in flight: an identical call joins one instead of starting another (issue 303).
-    pub(crate) reads: Arc<crate::flight::Flights>,
+    pub(crate) reads: Arc<Flights>,
 }
 
 /// Answers one GET route with a body. The server runs it on a blocking thread, after the bearer check.
@@ -133,6 +134,7 @@ pub trait PostHandler: Send + Sync {
 }
 
 /// A GET or POST route's reply: its content type and its body.
+#[derive(Clone)]
 pub struct GetReply {
     pub content_type: &'static str,
     pub body: Vec<u8>,
@@ -387,11 +389,12 @@ impl Server {
             .map(|approver| crate::elicit::Terminal::new(approver, self.terminal_timeout));
         let mut router = Router::new().route("/mcp", post(mcp).get(listen).delete(end_session));
         for (path, tool, handler) in std::mem::take(&mut self.gets) {
+            let reads = Arc::new(Flights::default());
             router = router.route(
                 path,
                 get(
                     move |state: State<Arc<Server>>, uri: Uri, headers: HeaderMap| {
-                        serve_get(state, handler, tool, uri, headers)
+                        serve_get(state, handler, reads, tool, uri, headers)
                     },
                 ),
             );
@@ -585,6 +588,7 @@ fn sse(answer: jsonrpc::Answer) -> Response {
 async fn serve_get(
     State(server): State<Arc<Server>>,
     handler: Arc<dyn GetHandler>,
+    reads: Arc<Flights<GetReply>>,
     tool: &'static str,
     uri: Uri,
     headers: HeaderMap,
@@ -606,8 +610,15 @@ async fn serve_get(
         return server.forbidden(&caller, tool, false);
     }
     let query = uri.query().map(str::to_string);
-    let outcome = tokio::task::spawn_blocking(move || handler.get(query.as_deref(), &caller)).await;
-    route_reply(&server, &headers, outcome)
+    // This route has its own flights, and each join uses the full caller and query after authentication.
+    let key = Flights::key(tool, &format!("{caller:?}"), &json!(query));
+    let outcome = reads
+        .run(key, move || handler.get(query.as_deref(), &caller))
+        .await;
+    match outcome {
+        Ran::Answered(reply) => route_reply(&server, &headers, reply),
+        Ran::Panicked | Ran::Stopped => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn serve_post(
@@ -634,22 +645,24 @@ async fn serve_post(
         return server.forbidden(&caller, tool, false);
     }
     let path = uri.path().to_string();
-    let outcome = tokio::task::spawn_blocking(move || handler.post(&path, &caller)).await;
-    route_reply(&server, &headers, outcome)
+    match tokio::task::spawn_blocking(move || handler.post(&path, &caller)).await {
+        Ok(reply) => route_reply(&server, &headers, reply),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 /// The HTTP answer of a GET or POST route's handler.
 fn route_reply(
     server: &Server,
     headers: &HeaderMap,
-    outcome: Result<Result<GetReply, CallError>, tokio::task::JoinError>,
+    outcome: Result<GetReply, CallError>,
 ) -> Response {
     match outcome {
-        Ok(Ok(reply)) => ([(header::CONTENT_TYPE, reply.content_type)], reply.body).into_response(),
-        Ok(Err(CallError::Invalid(_))) => StatusCode::BAD_REQUEST.into_response(),
-        Ok(Err(CallError::Forbidden { .. })) => StatusCode::FORBIDDEN.into_response(),
-        Ok(Err(CallError::Unauthenticated)) => server.unauthorized(headers),
-        Ok(Err(CallError::NotFound)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(reply) => ([(header::CONTENT_TYPE, reply.content_type)], reply.body).into_response(),
+        Err(CallError::Invalid(_)) => StatusCode::BAD_REQUEST.into_response(),
+        Err(CallError::Forbidden { .. }) => StatusCode::FORBIDDEN.into_response(),
+        Err(CallError::Unauthenticated) => server.unauthorized(headers),
+        Err(CallError::NotFound) => StatusCode::NOT_FOUND.into_response(),
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

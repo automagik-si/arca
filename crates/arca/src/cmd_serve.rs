@@ -353,45 +353,41 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         node.clone(),
         Arc::clone(&clock),
     ));
+    let status_handler = Arc::new(StatusHandler {
+        update: Some((cfg.update.clone(), cfg.state_dir.clone())),
+        node: node.clone(),
+        mode,
+        applied_seq,
+        started,
+        socket: cfg.incus.socket.clone(),
+        metrics_source: Arc::clone(&metrics_source),
+        approval: cfg.approval.as_ref().map(|approval| ApprovalStatus {
+            linked_hosts: approval
+                .linked_hosts
+                .iter()
+                .map(|host| host.name.clone())
+                .collect(),
+            foreign: foreign.clone(),
+            peer: peers.first().cloned(),
+            peer_sources: peer_sources.clone(),
+        }),
+        loopback: door.clone(),
+        page: cfg
+            .approval_origin
+            .as_ref()
+            .map(|origin| crate::handlers::PageStatus {
+                url: format!("{origin}/approve"),
+                door: door.clone().filter(|door| door.twin().is_some()),
+                kernel: Arc::clone(&kernel),
+            }),
+    });
+    let metrics_handler = Arc::new(MetricsHandler {
+        published: published.clone(),
+    });
     let mut server = Server::new(served_verbs(relayed, keeps_peer_keys), tokens.clone())
         .only_looks(!kernel_mode)
-        .handle(
-            "arca_status",
-            Arc::new(StatusHandler {
-                update: Some((cfg.update.clone(), cfg.state_dir.clone())),
-                node: node.clone(),
-                mode,
-                applied_seq,
-                started,
-                socket: cfg.incus.socket.clone(),
-                metrics_source: Arc::clone(&metrics_source),
-                approval: cfg.approval.as_ref().map(|approval| ApprovalStatus {
-                    linked_hosts: approval
-                        .linked_hosts
-                        .iter()
-                        .map(|host| host.name.clone())
-                        .collect(),
-                    foreign: foreign.clone(),
-                    peer: peers.first().cloned(),
-                    peer_sources: peer_sources.clone(),
-                }),
-                loopback: door.clone(),
-                page: cfg
-                    .approval_origin
-                    .as_ref()
-                    .map(|origin| crate::handlers::PageStatus {
-                        url: format!("{origin}/approve"),
-                        door: door.clone().filter(|door| door.twin().is_some()),
-                        kernel: Arc::clone(&kernel),
-                    }),
-            }),
-        )
-        .handle(
-            "node_metrics",
-            Arc::new(MetricsHandler {
-                published: published.clone(),
-            }),
-        )
+        .handle("arca_status", status_handler.clone())
+        .handle("node_metrics", metrics_handler.clone())
         .handle(
             "os_update",
             Arc::new(OsUpdateHandler {
@@ -682,6 +678,27 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         functions,
         crate::handlers::UpdateOptions::default(),
     );
+    let service_list = service_handlers
+        .iter()
+        .find(|(verb, _)| *verb == "service_list")
+        .map(|(_, handler)| Arc::clone(handler))
+        .expect("Canvas uses the registered service listing");
+    server = server.get_route(
+        "/v1/canvas/aggregate",
+        "arca_status",
+        Arc::new(crate::handlers::CanvasStats {
+            node_name: cfg
+                .link
+                .as_ref()
+                .and_then(|link| link.name.clone())
+                .or_else(|| cfg.serve_host.clone())
+                .unwrap_or_else(|| "This node".to_string()),
+            status: status_handler,
+            metrics: metrics_handler,
+            service_list,
+            state_dir: cfg.state_dir.clone(),
+        }),
+    );
     // The services that follow Automagik's releases are looked at on a timer of their own, as the sweep above is. It
     // asks the network for nothing while no service follows. A timer that cannot start is said on the log.
     if kernel_mode && cfg.kernel.service_cidr.is_some() {
@@ -827,14 +844,14 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         .clone()
         .filter(|door| door.twin().is_some())
         .map(|door| {
-            let gate: crate::approve_page::PageGate = Arc::new(move || door.page_refusal());
+            let gate: crate::page_gate::PageGate = Arc::new(move || door.page_refusal());
             gate
         });
     let oauth = match &cfg.approval_origin {
         Some(origin) => Some(Arc::new(
             crate::mcp_oauth::OAuth::open(
                 origin,
-                &crate::approve_page::rp_id_of(origin),
+                &crate::page_gate::rp_id_of(origin),
                 Arc::clone(&kernel),
                 clock.clone(),
                 &cfg.state_dir,
@@ -842,7 +859,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             .map_err(|e| {
                 Failure::Runtime(format!("the MCP authorization store cannot be opened: {e}"))
             })?
-            .with_gate(page_gate),
+            .with_gate(page_gate.clone()),
         )),
         None => None,
     };
@@ -901,47 +918,21 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     }
     // The one line that prints the first passkey's setup code on a terminal of this machine, with this node's own
     // config by its whole path: the page shows it where it says the machine has no screen.
-    let setup_command = format!(
-        "arca setup-code --config {}",
-        fs::canonicalize(&config_path)
-            .unwrap_or_else(|_| config_path.clone())
-            .display()
+    let page = crate::page_gate::PageRoutes::legacy(
+        &cfg,
+        &config_path,
+        Arc::clone(&kernel),
+        clock.clone(),
+        crate::page_gate::PageAttachments {
+            actions,
+            reach: reach_reads,
+            requests: Arc::clone(&approval_requests),
+            linked_hosts,
+            peer_sync,
+            github: github_signer.clone(),
+            gate: page_gate,
+        },
     );
-    let page = cfg.approval_origin.clone().map(|origin| {
-        let page = crate::approve_page::Page::new(
-            origin,
-            Arc::clone(&kernel),
-            clock.clone(),
-            cfg.state_dir.clone(),
-            Arc::new(crate::approve_page::DesktopDisplay),
-        )
-        .with_canvas_origin(&cfg.canvas_origin)
-        .with_actions(actions)
-        .with_reach(reach_reads)
-        .with_approval_requests(Arc::clone(&approval_requests))
-        .with_linked_hosts(linked_hosts.clone());
-        let page = match &peer_sync {
-            Some(syncer) => page.with_peer_sync(syncer.clone()),
-            None => page,
-        };
-        let page = match &github_signer {
-            Some(signer) => page.with_github(signer.clone()),
-            None => page,
-        };
-        // The exact line, with the config's whole path, is for the page of this machine alone, which only this
-        // machine's accounts can load. A page under any other origin may be public: it keeps the line with a
-        // placeholder, and shows nobody the node user's name or where its files are.
-        let page = if config::page_is_local(&cfg) {
-            page.with_setup_command(setup_command.clone())
-        } else {
-            page
-        };
-        // The page of this machine alone is open only while this node holds both loopback addresses of its port.
-        match door.clone().filter(|door| door.twin().is_some()) {
-            Some(door) => page.with_gate(Arc::new(move || door.page_refusal())),
-            None => page,
-        }
-    });
     // The services socket serves the MCP routes alone: a service with kernel access connects to it, and it never
     // carries the approval page, whose routes need no token. It is taken here, before the page is merged anywhere.
     let services_router = router.clone();
@@ -949,7 +940,11 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     // MCP authorization server, whose issuer is the page's origin.
     let with_page = |trust_forwarded_for: bool| match &page {
         Some(page) => {
-            let mut merged = router.clone().merge(page.router(trust_forwarded_for));
+            let mut merged = router.clone().merge(if trust_forwarded_for {
+                page.proxied.clone()
+            } else {
+                page.direct.clone()
+            });
             if let Some(signer) = &github_signer {
                 merged = merged.merge(crate::github_page::intake_router(signer.clone()));
             }
@@ -1002,9 +997,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     // The unix socket carries the page as before, and alone carries the setup code for a terminal of the node's user.
     let router = match (&page, &oauth) {
         (Some(page), Some(oauth)) => with_page(false)
-            .merge(page.local_router())
+            .merge(page.local.clone())
             .merge(oauth.local_router()),
-        (Some(page), None) => with_page(false).merge(page.local_router()),
+        (Some(page), None) => with_page(false).merge(page.local.clone()),
         _ => router,
     };
     let router = router.merge(Arc::clone(&local).unix_router(local_router));

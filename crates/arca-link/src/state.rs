@@ -113,7 +113,14 @@ impl State {
                 .mode(0o700)
                 .create(&state.dir),
         )?;
-        if runtime(fs::metadata(&state.dir))?.permissions().mode() & 0o077 != 0 {
+        Self::open(state.dir)
+    }
+
+    /// Opens an existing state directory for reads without creating it.
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
+        let state = Self { dir: dir.into() };
+        let metadata = runtime(fs::metadata(&state.dir))?;
+        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
             return Err(Error::Config("link state directory must have mode 0700"));
         }
         Ok(state)

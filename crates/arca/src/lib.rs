@@ -59,6 +59,7 @@ mod local_onboard;
 pub mod mcp_oauth;
 pub mod move_preflight;
 pub mod omni;
+pub mod page_gate;
 mod passkey_change;
 pub mod peer_sync;
 pub(crate) mod reach;

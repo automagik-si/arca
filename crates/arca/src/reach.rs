@@ -16,7 +16,7 @@ pub(crate) fn page_reads(
     kernel: Arc<Mutex<Kernel>>,
     cfg: Arc<NodeConfig>,
     exec: Arc<ServiceExec>,
-) -> crate::approve_page::ReachReads {
+) -> crate::page_gate::ReachReads {
     let caller = Caller {
         token_id: arca_mcp::auth::APPROVED_ACTION_ID.into(),
         scope: arca_api::Scope::Doctor,
@@ -25,7 +25,7 @@ pub(crate) fn page_reads(
     };
     let (rows_kernel, rows_cfg, rows_exec, rows_caller) =
         (kernel.clone(), cfg.clone(), exec.clone(), caller.clone());
-    crate::approve_page::ReachReads {
+    crate::page_gate::ReachReads {
         rows: Arc::new(move || reach_rows(&rows_kernel, &rows_cfg, &rows_exec, &rows_caller)),
         sign_in: Arc::new(move |name| reach_sign_in(&kernel, &cfg, &exec, &caller, name)),
     }

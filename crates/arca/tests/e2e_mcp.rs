@@ -259,6 +259,92 @@ fn tool_result(text: &str) -> Value {
     reply["result"]["structuredContent"].clone()
 }
 
+fn get_canvas(socket: &Path, token: Option<&str>) -> String {
+    let mut stream = UnixStream::connect(socket).expect("connect");
+    stream.set_read_timeout(Some(WAIT)).expect("deadline");
+    let auth = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "GET /v1/canvas/aggregate HTTP/1.1\r\nHost: arca\r\n{auth}Connection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .expect("write the request");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).expect("read the reply");
+    reply
+}
+
+#[test]
+fn the_canvas_endpoint_returns_a_read_only_overview_to_viewers() {
+    let scratch = Scratch::new("canvas");
+    let rig = rig(&scratch);
+    let (hash_dir, secrets) = mint_tokens(&scratch);
+    let config = write_config(&scratch, rig.shim.socket(), &hash_dir);
+    fs::write(
+        scratch.at("state/peers.json"),
+        json!([{
+            "id": "example-peer", "name": "Second node", "paired": 1, "seen": 1,
+            "ticket": "example-ticket",
+        }])
+        .to_string(),
+    )
+    .expect("write the paired nodes");
+    let socket = scratch.at("arca.sock");
+    let mut serve = start_serve(&config);
+    wait_for_server(&mut serve, &socket);
+
+    assert!(get_canvas(&socket, None).starts_with("HTTP/1.1 401"));
+    let reply = get_canvas(&socket, Some(secret_of(&secrets, "viewer-1")));
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let (_, body) = reply.split_once("\r\n\r\n").expect("response body");
+    let body: Value = serde_json::from_str(body).expect("overview");
+    assert_eq!(body["node"]["status"], "Available");
+    assert_eq!(
+        body["linkedNodes"],
+        json!([{"name": "Second node", "connected": false}])
+    );
+    assert!(body["resources"].is_object());
+    assert!(body.get("services").is_some());
+    assert!(serve.terminate().success());
+}
+
+#[test]
+fn the_canvas_endpoint_refuses_tenant_bound_and_service_limited_tokens() {
+    let scratch = Scratch::new("canvas-limits");
+    let rig = rig(&scratch);
+    let (hash_dir, _) = mint_tokens(&scratch);
+    let config = write_config(&scratch, rig.shim.socket(), &hash_dir);
+    let socket = scratch.at("arca.sock");
+    let mut tokens = Vec::new();
+    for (id, limit) in [
+        ("tenant-viewer", ["--tenant", "abcd2345"]),
+        ("service-viewer", ["--services", "example"]),
+    ] {
+        let out_file = scratch.at(id);
+        let minted = arca()
+            .args(["token", "mint", "--scope", "viewer", "--id", id])
+            .args(limit)
+            .arg("--hash-dir")
+            .arg(&hash_dir)
+            .arg("--out")
+            .arg(&out_file)
+            .output()
+            .expect("mint the limited viewer token");
+        assert!(minted.status.success(), "minting {id} succeeds");
+        tokens.push((id, fs::read_to_string(out_file).expect("read the bearer")));
+    }
+
+    let mut serve = start_serve(&config);
+    wait_for_server(&mut serve, &socket);
+    for (id, token) in tokens {
+        let reply = get_canvas(&socket, Some(token.trim_end()));
+        assert!(reply.starts_with("HTTP/1.1 403"), "{id}: {reply}");
+    }
+    assert!(serve.terminate().success());
+}
+
 #[test]
 fn a_viewer_reads_the_watch_and_the_metrics_and_the_shim_saw_only_gets() {
     let scratch = Scratch::new("viewer");

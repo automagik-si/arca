@@ -302,19 +302,13 @@ impl ActionKind {
     /// Whether the action deletes or erases something that cannot be brought back. Such a plan keeps the owner's passkey
     /// card: the owner's signed-in session lists it but never approves it.
     pub fn erases(self, args: &Value) -> bool {
-        match self {
-            Self::ServiceRemove
-            | Self::ReachDisconnect
-            | Self::SnapshotDelete
-            | Self::TenantRemove
-            | Self::DeployRemove
-            | Self::FunctionRemove
-            | Self::InstanceImportUndo
-            | Self::StorageAdd => true,
-            Self::ServiceUpdate => args.get("eraseData").and_then(Value::as_bool) == Some(true),
-            Self::GithubLink => args["step"] == "disconnect",
-            _ => false,
-        }
+        arca_approval::destructive_action(self.as_str())
+            || match self {
+                Self::ReachDisconnect | Self::InstanceImportUndo | Self::StorageAdd => true,
+                Self::ServiceUpdate => args.get("eraseData").and_then(Value::as_bool) == Some(true),
+                Self::GithubLink => args["step"] == "disconnect",
+                _ => false,
+            }
     }
 
     /// Whether the card says what the action takes of the node: a create from a template does.
@@ -2004,6 +1998,31 @@ pub struct ActionProposal {
 }
 
 impl ActionProposal {
+    /// The card shown to a client for this stored proposal.
+    pub(crate) fn approval_card(&self, browser_url: Option<String>) -> arca_approval::ApprovalCard {
+        use arca_approval::{ApprovalCard, ApprovalChange, ApprovalKind};
+
+        let destructive = !self.for_session();
+        let kind = if destructive && arca_approval::destructive_action(&self.action) {
+            ApprovalKind::Removal
+        } else {
+            ApprovalKind::Plan
+        };
+        let mut card = ApprovalCard::new(kind, self.summary.clone(), Some(self.expires_at));
+        card.changes = self
+            .details
+            .iter()
+            .map(|detail| ApprovalChange {
+                label: detail.label.clone(),
+                value: detail.value.clone(),
+            })
+            .collect();
+        if destructive {
+            card.require_step_up(true, browser_url);
+        }
+        card
+    }
+
     /// Whether the owner's signed-in session may approve it: an action that deletes or erases keeps the passkey card, so
     /// it is neither asked there nor held open for it.
     pub fn for_session(&self) -> bool {

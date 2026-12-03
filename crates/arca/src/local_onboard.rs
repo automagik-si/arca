@@ -425,10 +425,13 @@ struct PeerSummary {
 }
 
 fn peers(state: &LinkState) -> Vec<PeerSummary> {
+    read_peers(state).unwrap_or_default()
+}
+
+fn read_peers(state: &LinkState) -> arca_link::Result<Vec<PeerSummary>> {
     let paths = state.paths().unwrap_or_default();
-    state
-        .peers()
-        .unwrap_or_default()
+    Ok(state
+        .peers()?
         .into_iter()
         .map(|peer| PeerSummary {
             connected: paths
@@ -436,7 +439,12 @@ fn peers(state: &LinkState) -> Vec<PeerSummary> {
                 .is_some_and(|path| matches!(path.via.as_str(), "direct" | "relay")),
             name: peer.name,
         })
-        .collect()
+        .collect())
+}
+
+pub(crate) fn linked_peer_summary(state_dir: &Path) -> Option<Value> {
+    let state = LinkState::open(state_dir).ok()?;
+    serde_json::to_value(read_peers(&state).ok()?).ok()
 }
 
 struct NodeFacts {

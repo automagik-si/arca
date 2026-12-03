@@ -24,7 +24,7 @@
 //! - `owner_approval_begin`, `owner_approval_approve` and `owner_approval_deny` (doctor scope): the linked page relays
 //!   the same steps over MCP. It uses its own passkeys for the prompt and the request's kernel decides.
 //!
-//! Page (see `crate::approve_page`): `begin` mints the statement the passkey signs (the request's fields, this kernel's host,
+//! On the approval page, `begin` mints the statement the passkey signs (the request's fields, this kernel's host,
 //! a fresh nonce, issued now, valid 15 minutes) and keeps it on the request; `approve`, within 120 s of `begin`, takes the
 //! request id, that statement and the passkey's proof, checks the statement in full against the request (fields, digest,
 //! host, window, an unused nonce no other request holds), then the proof as the spend will check it
@@ -1002,6 +1002,17 @@ fn listable(row: &Row, host: &str) -> Result<(), String> {
         &(verb.result)(),
         &json!({ "requests": [view_of(row, host)] }),
     )
+}
+
+/// The public fields of a request that can be shown in an elicitation card.
+pub(crate) fn card_changes(fields: &Value) -> Vec<Value> {
+    [("Action", "action"), ("Target", "target")]
+        .into_iter()
+        .filter_map(|(label, field)| {
+            let value = fields[field].as_str()?;
+            Some(json!({"label": label, "value": value}))
+        })
+        .collect()
 }
 
 /// A request as the page and the list show it: never its approval string.
