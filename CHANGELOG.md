@@ -4,6 +4,12 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.65.0 (2026-12-03)
+
+- Merge pull request #403 from automagik-si/feat/ing-g3-tsnet-edge
+- Merge pull request #406 from automagik-si/fix/366-fc-clean-ebusy
+- Merge pull request #405 from automagik-si/fix/366-fc-stop-failed-start
+
 ## 0.64.1 (2026-12-03)
 
 - Merge pull request #404 from automagik-si/fix/install-incus-csv-compat
