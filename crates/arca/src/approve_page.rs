@@ -66,9 +66,10 @@ use crate::handlers::{
 };
 use crate::kernel::Kernel;
 use crate::linked::{self, RelayError};
+use crate::page_gate::take_local_proof;
 pub use crate::page_gate::{
     DesktopDisplay, LOCAL_PROOF_LEN, LOCAL_PROOF_PREFIX, LOCAL_SETUP_CODE_PATH, PAGE_CLOSED,
-    PageGate, ReachReads, ReachSignInRead, SetupCodeDisplay, rp_id_of, take_local_proof,
+    PageGate, ReachReads, ReachSignInRead, SetupCodeDisplay, rp_id_of,
 };
 use crate::passkey_change::{self, write_state_bytes};
 use crate::peer_sync::PeerSyncer;

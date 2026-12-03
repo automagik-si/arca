@@ -98,7 +98,7 @@ const LOCAL_PROOF_FRESH: Duration = Duration::from_secs(60);
 /// [`LOCAL_PROOF_FRESH`], and the file was removed. A link, a directory, another user's file, a file that is not there,
 /// an old file, a file that cannot be removed, and a state directory that was opened up since `serve` checked it at
 /// start are all no proof.
-pub fn take_local_proof(state_dir: &Path, proof: &str) -> bool {
+pub(crate) fn take_local_proof(state_dir: &Path, proof: &str) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if proof.len() != LOCAL_PROOF_LEN
         || !proof

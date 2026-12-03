@@ -632,8 +632,8 @@ tools=service_list,service_logs,journal_list
 ```
 
 The file name is `<id>.hash`, and the id is 1 to 64 lowercase letters, digits or hyphens. The scopes are `viewer`,
-`doctor`, `operator` and `admin`, in that order. `admin` admits every verb `operator` does and one thing more: approving
-a waiting plan from the terminal, described under "Approving a plan from the terminal". **A node holds one admin token
+`doctor`, `operator` and `admin`, in that order. `admin` admits every verb `operator` does and can approve routine
+plans from the terminal, as described under "Approving a plan from the terminal". **A node holds one admin token
 at a time.** `arca token mint --scope admin --id <id>` with another admin token on the node is refused with exit 2,
 names the token that exists and writes nothing. `--replace` mints the new one, then removes the old one's hash file and
 signals the running node to read its tokens (as `token revoke` does), so the old token stops at once and the node never
@@ -2472,25 +2472,44 @@ and a reason the server wrote (it can name a file of the node or a service, and 
 arca: service_status was answered "internal: the tool failed": the kernel could not complete the call
 ```
 
+### Canvas overview
+
+`GET /v1/canvas/aggregate` returns a JSON overview of the local node, resources, services and linked nodes. It takes no
+query parameters and requires a bearer token that admits `arca_status`, `node_metrics`, `service_list` and
+`service_status`. Missing or invalid credentials receive `401`. Tenant-bound and service-limited tokens receive `403`,
+as do tokens whose scope or tool list lacks any of the required reads.
+
+The response includes the node's name, availability and uptime, the latest published CPU and memory figures, service
+names and statuses, and paired node names and connection states. When Incus is unreachable the node is marked
+`Unavailable` and `services` is `null`. Recorded external programs are shown as `Not checked`. Concurrent requests from
+the same caller join the read in progress. The next request after it finishes starts a fresh read.
+
 ### Approving a plan from the terminal
 
-A call by the node's admin token that answers with an action proposal waiting for the owner (`action_propose`) can be
-approved in the terminal of an MCP client that declared the elicitation capability, instead of on the owner's card.
-Every other call is answered as before: a token below `admin`, a client that declared no elicitation, a client that
-declared only URL mode, and any verb that does not answer with a waiting proposal get the same bytes they always got,
-and the card on the approval page waits as always. This path does not touch a delete plan, which keeps its card.
+A call by the node's admin token that returns a routine action proposal waiting for the owner can offer a form in an MCP
+client with form elicitation. An erasing proposal requires the owner's passkey even on the admin token's own call. With
+URL elicitation and an approval page, the client gets a link to the proposal's approval card. An unavailable mode or page
+leaves the proposal waiting for the owner.
 
-- **`2025-11-25`.** The client declares `capabilities.elicitation` at `initialize`; the node remembers it for that
-  token id, so use one client per admin token (the last `initialize` wins, and `arca call` declares none). The call's `POST` is then answered `200` with `text/event-stream`: a priming event, then an
-  `elicitation/create` request in form mode, then, once answered, the call's own reply. The client's answer is a second
-  `POST` of the JSON-RPC response, answered `202`. Only the token that was asked may answer.
-- **`2026-07-28`.** There are no server-to-client requests in this version; the client declares `elicitation` in each
-  request's `params._meta` and the call is answered `resultType: "input_required"` with an `inputRequests.approve`
-  elicitation and a `requestState`. The client sends the call again, with a new id, the same arguments, `inputResponses`
-  and the state. The state is signed (HMAC-SHA256 under a key made when the node starts) and names the token, the plan,
-  the call's verb and arguments and an expiry equal to the wait. A changed, carried-over or spent state is refused
-  (`-32602`); an expired one answers as a call that never asked. A state approves once, and a plan runs once: the
-  proposal is retired as it is approved, so a replay finds none.
+- **`2025-11-25`.** The client declares `capabilities.elicitation` at `initialize`. The node remembers it by token id
+  and uses the last declaration. An eliciting `POST` is answered `200` with `text/event-stream`. The stream sends a priming
+  event, the form- or URL-mode `elicitation/create` request, then the call's reply. The client answers with a second
+  `POST` carrying the JSON-RPC response, which the node answers with `202`. Only the token that was asked may answer.
+- **`2026-07-28`.** The client declares `elicitation` in each request's `params._meta`. The call returns
+  `resultType: "input_required"` with `inputRequests` and a signed `requestState`. A single form uses the `approve` key,
+  a session confirmation or single browser approval uses `stepUp`, and a listing keys each plan's card by its id. The
+  client sends the call again with a new id, the same arguments, `inputResponses` and the state. The node signs the state
+  with HMAC-SHA256 under a key made at startup. The state binds the token, verb, arguments, approval round and expiry.
+  A changed, carried-over or spent form state is refused with `-32602` while it is current. An expired state leaves the
+  plans waiting. For a single proposal the server returns the stored result from that state without rerunning the tool.
+  The next explicit call can ask again if the proposal is still waiting. A fresh round has its own state and a
+  successful form approval can run the stored proposal only once.
+
+Both versions include an `ApprovalCard` in the elicitation's `_meta["arca/approvalCard"]`. It carries `kind`, `summary`,
+`changes`, `destructive`, `stepUpRequired`, `stepUpUrl` and `expiresAt`. A card link of the form
+`/approve?card=<id>&createdAt=<unix-ms>` focuses the approval page on that record. The link omits `createdAt` when the
+card has no creation time. A URL answer opens or acknowledges the browser flow. The owner approves an erasing
+proposal on its card with a passkey.
 
 The question states the plan in the card's words: what it does, its details (where), and until when it waits. The form
 has one field, `approve`, `yes` or `no`. Only an `accept` with `yes` approves and runs the plan, as the card's approval
@@ -2503,12 +2522,10 @@ so `instance-actions.jsonl` and the other journals name it, and nothing writes t
 a cancel, an accept of `no`, a closed connection or no answer within four minutes leaves the plan waiting with its
 normal card, and the call answers as it would without the question.
 
-What this is not: a client's `accept` is the client's answer. A hook of the client (Claude Code's `Elicitation` hook
-can answer a form with no dialog) can give it with no person at the keyboard, so the admin token is a standing right to
-approve, held by whoever holds the token and its client. Keep it to the one terminal that should have it, and `arca
-token mint --replace` when it moves. Step-up authorization (a `403 insufficient_scope` that sends the person to the
-authorization server) puts the approval where the server can tell a person approved; it is built for apps connected by
-their URL (next section), and never grants `admin`.
+An MCP client or its hooks can submit `accept` automatically. An admin token therefore grants whoever holds it and its
+client the right to approve routine plans. Keep it to the one terminal that should have it. Use `arca token mint
+--replace` when it moves. Apps connected by URL can use step-up authorization, which sends the person to the
+authorization server with `403 insufficient_scope` to confirm their authority.
 
 ### Connecting an app by its URL (MCP authorization)
 
@@ -2616,14 +2633,15 @@ confirms it is the owner. A refresh cannot add `approvals` to a grant that was a
   confirm again: the door sends a URL-mode elicitation (`2025-11-25`: an `elicitation/create` on the call's stream, then
   `notifications/elicitation/complete` once confirmed; `2026-07-28`: `input_required` with a URL request) to
   `/oauth/step-up?grant=<id>`, where one tap of the passkey confirms it for another 12 hours (journal: `stepped_up`).
-- **`owner_approval_pending`** (a `viewer` verb, no arguments) lists everything waiting for the owner: action plans,
-  delete plans and approval requests, whoever made them. Each row says whether this session is asked about it
-  (`askedHere`) and, if not, `why`; the answer also names the page (`page`). In a session that may be asked, the door then
-  asks yes or no about each action plan, one question per plan (`2025-11-25`: one `elicitation/create` after another on the
-  call's stream; `2026-07-28`: one `inputRequests` entry per plan, keyed by its id). A `yes` approves and runs it as the card's approval would; a `no`
-  declines it, as **Decline** on the card does; a decline, a cancel or no answer leaves it waiting on its card. The
-  answer's `decisions` says what each plan did (`approved`, `refused`, `declined`, `left`). The same holds for the one
-  question an `action_propose` answer asks in the session: a `no` declines that plan, and the answer says `declinedIn`.
+- **`owner_approval_pending`** (a `viewer` verb, no arguments) lists action plans, delete plans and approval requests,
+  whoever made them. Each row marks plans eligible for a terminal form with `askedHere` and gives other plans a reason
+  in `why`. The listing includes the approval page in `page`. A session that can be asked gets form questions
+  for routine plans and, when the client and page support it, URL questions for cards that require a passkey. On
+  `2025-11-25` the call's stream asks one question at a time. On `2026-07-28` the call returns the questions in
+  `inputRequests`. A form `yes` approves and runs the plan. A form `no` declines it as **Decline** on the card does.
+  Declining or cancelling the prompt, or leaving it unanswered, leaves the plan waiting. The listing's `decisions`
+  records outcomes as `approved`, `refused`, `declined` or `left`. The same form rules apply to a single
+  `action_propose` result, which records a `no` in `declinedIn`.
 - **Asked when nobody called.** A plan another agent proposes comes to the session by itself, with nobody typing. The
   session's client opens the node's own stream, `GET /mcp` with `Accept: text/event-stream` (Streamable HTTP, "Listening
   for Messages from the Server"), and each action plan that starts waiting is put to it there as one
@@ -2632,13 +2650,16 @@ confirms it is the owner. A refresh cannot add `approvals` to a grant that was a
   card, and the stored plan is checked again when the answer comes. `yes` approves and runs it, `no` declines it, and a
   cancel or no answer leaves it on its card. After a yes or a no the node tells the session what became of the plan
   (approved and run, declined, or not run and why) in a message on the same stream. An open question waits for its
-  answer as long as the plan can wait. While the node runs, each plan is asked once across its streams and calls: a plan
-  a call already asked is not put to a stream, and a call does not ask a plan whose question is open on one; after a
-  restart a plan still waiting is asked again. A session whose passkey is older than 12 hours is first sent the step-up
-  page on the stream (once for the plans waiting then), and its plans are asked as soon as the tap confirms it; a yes
-  given after the passkey lapsed runs nothing, brings the step-up page, and the plan is asked again after the tap. Every
-  event has an id of its own; a client that lost the stream and opens it again with `Last-Event-ID` within five minutes
-  is sent its open questions again. The stream ends, with its open questions, as soon as the session may no longer be
+  answer for up to 24 hours while the stream stays open and the plan remains valid. An unsolicited stream skips
+  plans already offered by a stream or call while the node runs. A plan has at most one open question at a time. Once
+  an unanswered stream question has been open for the four-minute call timeout, an explicit call can take it over,
+  cancel the old question and ask again. The cancelled request id can no longer accept an answer or be replayed on
+  resume. If no call takes over, a late answer on the stream is still accepted while the plan is valid. After a
+  restart, a plan still waiting can be asked again. A session whose passkey is older than 12 hours is first sent
+  the step-up page on the stream once for the plans waiting then. The plans are asked when the owner confirms,
+  including after the step-up request times out. A yes given after the passkey lapsed brings the step-up page and
+  the plan is asked again after the tap. Each event has its own id. A client that loses the stream can resume within
+  five minutes using `Last-Event-ID` to receive its open questions again. The stream ends, with its open questions, as soon as the session may no longer be
   asked (its grant revoked), or five minutes after its client went away. Only `2025-11-25` has requests from the node
   outside a call, so `server/discover` offers `2025-11-25` alone, with `cacheScope: "private"`, to a caller the node may
   ask: Claude Code 2.1.327, which discovers first, then initializes on `2025-11-25` and opens the stream with no setting.
@@ -2647,9 +2668,11 @@ confirms it is the owner. A refresh cannot add `approvals` to a grant that was a
   every later request; an id the node did not give that token, or no longer knows after a restart, is answered `404`, so
   the client initializes again, and `DELETE /mcp` with it ends it (`204`). A `GET` or `DELETE` on `/mcp` without a bearer
   is `401`; by any other caller it is `405` with `Allow: POST`.
-- **Plans that delete or erase keep the passkey card.** A delete plan, an approval request and an action that erases
-  (`service_remove`, `snapshot_delete`, `tenant_remove`, `deploy_remove`, `function_remove`, `storage_add`, and
-  `service_update` with `eraseData`) are listed with the page link and never asked in the session.
+- **Cards that require a passkey.** Delete plans, approval requests and erasing action plans are offered as URL-mode
+  questions on explicit calls when a card link is available. They are passkey-only for both the signed-in session
+  and the admin token. Erasing actions include verbs with the words `erase`, `delete`, `destroy`, `wipe`, `purge`
+  or `remove`, including `route_remove`. They also include `reach_disconnect`, `instance_import_undo`,
+  `storage_add`, `service_update` with `eraseData` and `github_link` with `step: "disconnect"`.
 - **Waiting plans stay open, for up to a day.** While a grant with `approvals` is live, the action plans the session may
   approve do not lapse after their fifteen minutes: the node moves their expiry forward each minute, and their card on the
   approval page says **Waiting for your signed-in session**. The card still approves as before. A plan is held at most 24
@@ -2661,7 +2684,7 @@ confirms it is the owner. A refresh cannot add `approvals` to a grant that was a
 Every approval and decline is journalled as the session and the passkey that confirmed it: `action-proposals.jsonl` says
 `approved in the owner's signed-in session oauth:<client id>/<grant id> (passkey <key>)`, or `declined in …`. A session's `accept` is still an answer of
 the client, as in the terminal path above; what it adds is that a passkey of the owner confirmed that client within the
-last 12 hours, and **Disconnect** ends it at once. Calls of the admin token are asked as before.
+last 12 hours, and **Disconnect** ends it at once.
 
 ### Protocol versions
 
@@ -6519,9 +6542,9 @@ Only `public` routes are written to the tunnel and public DNS. Check `caddy_relo
   the edge that serves it), or directly for a `doctor` token, as `service_connect` does.
 - **`route_remove`** `{"hostname": "app.example.com"}`: the site leaves the edge's config, Caddy is reloaded and the
   edge's rules no longer open the instance's port for it. If this was the last route to a workspace port, its
-  workspace firewall grant is also removed. A name with no route still has
-  the config written again and reloaded (`removed: false`), so a remove the edge did not take is retried by removing
-  again.
+  workspace firewall grant is also removed. A proposal for this action is erasing and requires the owner's passkey.
+  A name with no route still has the config written again and reloaded (`removed: false`), so a remove the edge
+  did not take is retried by removing again.
 - **`route_list`** `{}` (viewer): every route, and the edge with the address a person reaches it on.
 
 The answer of a write says `applied` (the edge took the new config: it was written into the edge, and reloaded when the
@@ -7822,9 +7845,11 @@ Who can approve a `github_link` card on the linked node is who can approve any a
 
 - the owner's passkey, with a key the linked node trusts for approvals: the page's button, as above, or the same card
   on an approval page that lists the linked node's plans;
-- the owner's signed-in session on the linked node ("Approving in your own signed-in session"), for `begin` only: it
-  is never asked about a `disconnect`, which erases, and that card keeps its passkey;
-- the terminal of a static `admin` token on the linked node ("Approving a plan from the terminal"), for both.
+- the owner's signed-in session on the linked node ("Approving in your own signed-in session"), for `begin`;
+- the terminal of a static `admin` token on the linked node ("Approving a plan from the terminal"), for `begin`.
+
+A `disconnect` proposal requires the owner's passkey on the approval page. An explicit call can offer its card as
+a URL question.
 
 No other token approves one: the relay token, the linked node's operator and doctor tokens, and the page's node itself
 begin and disconnect nothing without one of these approvals.

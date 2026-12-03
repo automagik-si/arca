@@ -21,8 +21,8 @@ use crate::tools::CallError;
 
 /// How a run ended: the handler's answer, or why there is none.
 #[derive(Clone)]
-pub(crate) enum Ran {
-    Answered(Result<Value, CallError>),
+pub(crate) enum Ran<T> {
+    Answered(Result<T, CallError>),
     /// The handler panicked.
     Panicked,
     /// The run was stopped before it answered (the runtime is shutting down).
@@ -30,19 +30,28 @@ pub(crate) enum Ran {
 }
 
 /// The read-only runs in flight, by key.
-#[derive(Default)]
-pub(crate) struct Flights {
-    runs: Mutex<HashMap<String, watch::Receiver<Option<Ran>>>>,
+pub(crate) struct Flights<T = Value> {
+    runs: Mutex<HashMap<String, watch::Receiver<Option<Ran<T>>>>>,
 }
 
-impl Flights {
+impl<T> Default for Flights<T> {
+    fn default() -> Self {
+        Self {
+            runs: Mutex::default(),
+        }
+    }
+}
+
+impl Flights<Value> {
     /// The key of a call: its verb, its caller (the token with its scope, tool list and limits, as one text) and its
     /// arguments. Arguments are a JSON object, whose keys serde_json keeps sorted, so the same arguments give the same
     /// text.
     pub(crate) fn key(verb: &str, caller: &str, arguments: &Value) -> String {
         format!("{verb}\n{caller}\n{arguments}")
     }
+}
 
+impl<T: Clone + Send + Sync + 'static> Flights<T> {
     /// How many runs are going now.
     #[cfg(test)]
     fn in_flight(&self) -> usize {
@@ -57,8 +66,8 @@ impl Flights {
     pub(crate) async fn run(
         self: &Arc<Self>,
         key: String,
-        call: impl FnOnce() -> Result<Value, CallError> + Send + 'static,
-    ) -> Ran {
+        call: impl FnOnce() -> Result<T, CallError> + Send + 'static,
+    ) -> Ran<T> {
         let mut answer = self.begin(key, call);
         match answer.wait_for(Option::is_some).await {
             Ok(ran) => ran.clone().unwrap_or(Ran::Stopped),
@@ -71,8 +80,8 @@ impl Flights {
     fn begin(
         self: &Arc<Self>,
         key: String,
-        call: impl FnOnce() -> Result<Value, CallError> + Send + 'static,
-    ) -> watch::Receiver<Option<Ran>> {
+        call: impl FnOnce() -> Result<T, CallError> + Send + 'static,
+    ) -> watch::Receiver<Option<Ran<T>>> {
         let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(running) = runs.get(&key) {
             return running.clone();
@@ -109,7 +118,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn identical_calls_in_flight_share_one_run_and_the_table_empties_after_it() {
-        let flights = Arc::new(Flights::default());
+        let flights = Arc::new(Flights::<Value>::default());
         let calls = Arc::new(AtomicUsize::new(0));
         let (open, gate) = std::sync::mpsc::channel::<()>();
         let gate = Arc::new(Mutex::new(gate));
@@ -152,7 +161,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_panicking_run_answers_panicked_and_leaves_the_table() {
-        let flights = Arc::new(Flights::default());
+        let flights = Arc::new(Flights::<Value>::default());
         let ran = flights
             .run(Flights::key("arca_status", "t", &json!({})), || {
                 panic!("a handler bug")

@@ -33,7 +33,7 @@ use crate::http::Server;
 const POLL: Duration = Duration::from_secs(1);
 /// How often an idle connection is sent a comment, so a proxy in between keeps it open.
 const KEEPALIVE: Duration = Duration::from_secs(15);
-/// How long an outcome message remains available to the stream.
+/// How long a stream question or outcome remains available.
 const ANSWER: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a stream with no connection waits for its client to resume it.
 pub(crate) const RESUME_FOR: Duration = Duration::from_secs(5 * 60);
@@ -81,7 +81,7 @@ impl Stream {
     }
 
     /// Sends `message` on the stream; `asks` is the request id when it is a question. `false` once the stream ended.
-    fn send(&self, message: Value, asks: Option<&str>) -> bool {
+    pub(crate) fn send(&self, message: Value, asks: Option<&str>) -> bool {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
@@ -107,6 +107,19 @@ impl Stream {
                 .kept
                 .retain(|(_, asks, _)| asks.as_deref() != Some(request));
         }
+    }
+
+    /// Retires a question before an explicit call can ask it again.
+    pub(crate) fn cancel_question(&self, request: &str) {
+        self.settled(request);
+        self.send(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": request, "reason": "Replaced by a tool call" }
+            }),
+            None,
+        );
     }
 
     fn end(&self) {
@@ -353,8 +366,8 @@ async fn push(server: Arc<Server>, caller: Caller, modes: Modes, stream: Arc<Str
         {
             terminal.forget(&elicitation);
             stream.settled(&elicitation);
+            claim.forget_stream_history();
             if asking == Asking::Yes {
-                claim.forget_stream_history();
                 let complete = json!({
                     "jsonrpc": "2.0",
                     "method": "notifications/elicitation/complete",
@@ -396,9 +409,13 @@ async fn push(server: Arc<Server>, caller: Caller, modes: Modes, stream: Arc<Str
                 }
             }
             Asking::StepUp { .. } if modes.url && confirming.is_none() => {
+                let fresh: HashSet<_> = plans
+                    .iter()
+                    .map(|plan| (plan.id.clone(), plan.created_at))
+                    .filter(|key| !stepped.contains(key))
+                    .collect();
                 for plan in plans {
-                    let key = (plan.id.clone(), plan.created_at);
-                    if stepped.contains(&key) {
+                    if !fresh.contains(&(plan.id.clone(), plan.created_at)) {
                         continue;
                     }
                     let Some(claim) = terminal.claim_plan(&plan, now_seconds()) else {
@@ -415,7 +432,7 @@ async fn push(server: Arc<Server>, caller: Caller, modes: Modes, stream: Arc<Str
                         claim.forget_stream_history();
                         break;
                     };
-                    stepped.insert(key);
+                    stepped.extend(fresh);
                     confirming = Some((request_id, claim, finished));
                     break;
                 }
@@ -427,8 +444,9 @@ async fn push(server: Arc<Server>, caller: Caller, modes: Modes, stream: Arc<Str
             () = stream.until_ended() => break,
         }
     }
-    if let Some((id, _, _)) = confirming {
+    if let Some((id, claim, _)) = confirming {
         terminal.forget(&id);
+        claim.forget_stream_history();
     }
     stream.end();
     terminal.forget_stream(&stream);
@@ -496,7 +514,7 @@ fn ask(
     let Some(question) = Question::new(card, plan, &Asking::Yes, modes) else {
         return true;
     };
-    let Some(claim) = terminal.claim_plan(&question.plan, now_seconds()) else {
+    let Some(mut claim) = terminal.claim_plan(&question.plan, now_seconds()) else {
         return true;
     };
     let Some((request_id, answer)) = terminal.expect(&caller.token_id) else {
@@ -509,7 +527,7 @@ fn ask(
         "method": "elicitation/create",
         "params": question.params(caller.is_issued(), &request_id)
     });
-    if !stream.send(request, Some(&request_id)) {
+    if !claim.send_on_stream(stream, &request_id, request) {
         terminal.forget(&request_id);
         claim.forget_stream_history();
         return false;
@@ -521,7 +539,7 @@ fn ask(
             return;
         };
         let answered = tokio::select! {
-            answered = tokio::time::timeout(terminal.timeout, answer) => answered.ok().and_then(Result::ok),
+            answered = tokio::time::timeout(ANSWER, answer) => answered.ok().and_then(Result::ok),
             () = stream.until_ended() => None,
         };
         terminal.forget(&request_id);

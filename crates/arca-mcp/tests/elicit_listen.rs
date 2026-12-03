@@ -25,6 +25,7 @@ use common::{
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const MODERN: &str = "2026-07-28";
 const VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES_META: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -208,7 +209,7 @@ impl Fixture {
                 "https://box1.example.com/.well-known/oauth-protected-resource/mcp".to_string(),
             )
             .terminal_approval(node.clone() as Arc<dyn TerminalApprover>)
-            .terminal_timeout(Duration::from_secs(5));
+            .terminal_timeout(CALL_TIMEOUT);
         let rt = Runtime::new().expect("runtime");
         let socket = scratch.at("arca.sock");
         let (router, served) = (server.router(), socket.clone());
@@ -735,6 +736,116 @@ fn a_listing_call_does_not_ask_a_plan_whose_question_is_open_on_the_stream() {
     );
     assert_eq!(fixture.answer(&session, &asked["id"], yes()).status, 202);
     assert!(eventually(|| fixture.approvals().len() == 1));
+}
+
+#[test]
+fn a_stream_question_can_be_answered_after_the_call_timeout() {
+    let fixture = Fixture::start("listen-after-timeout", 1);
+    let session = fixture.initialize(form()).expect("a session id");
+    let mut listen = Listen::open(&fixture, &session);
+    fixture.node.propose("act-000000000001", 1);
+    let asked = listen.nth(1);
+
+    assert!(listen.quiet_for(CALL_TIMEOUT + Duration::from_millis(200)));
+    assert_eq!(fixture.answer(&session, &asked["id"], yes()).status, 202);
+    assert!(eventually(|| fixture.approvals().len() == 1));
+}
+
+#[test]
+fn a_listing_call_replaces_an_unanswered_stream_question_after_the_call_timeout() {
+    let fixture = Fixture::start("listen-takeover", 1);
+    let session = fixture.initialize(form()).expect("a session id");
+    let mut listen = Listen::open(&fixture, &session);
+    let plan = "act-000000000001";
+    fixture.node.propose(plan, 1);
+    let asked = listen.nth(1);
+    let prime = listen.ids()[0].clone();
+
+    assert!(listen.quiet_for(CALL_TIMEOUT + Duration::from_millis(200)));
+    let headers = [
+        session_header(&session),
+        ("MCP-Protocol-Version".to_string(), MODERN.to_string()),
+        ("Mcp-Method".to_string(), "tools/call".to_string()),
+        ("Mcp-Name".to_string(), "owner_approval_pending".to_string()),
+    ];
+    let call = |id, round: Value| {
+        let mut params = json!({
+            "name": "owner_approval_pending", "arguments": {},
+            "_meta": { VERSION_META: MODERN, CAPABILITIES_META: form() }
+        });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(round.as_object().unwrap().clone());
+        fixture.post_as(SESSION, &rpc(json!(id), "tools/call", params), &headers)
+    };
+    let offered = call(2, json!({}));
+    assert_eq!(offered.status, 200, "{}", offered.body);
+    let offered = offered.json();
+    assert_eq!(
+        offered["result"]["resultType"], "input_required",
+        "{offered}"
+    );
+    assert!(offered["result"]["inputRequests"][plan].is_object());
+
+    let cancelled = listen.nth(2);
+    assert_eq!(cancelled["method"], "notifications/cancelled");
+    assert_eq!(cancelled["params"]["requestId"], asked["id"]);
+    let stale = fixture.answer(&session, &asked["id"], yes());
+    assert_eq!(stale.json()["error"]["code"], -32600);
+    assert!(fixture.approvals().is_empty());
+
+    let mut resumed = Listen::resume(&fixture, &session, Some(&prime));
+    assert!(
+        resumed.quiet_for(Duration::from_millis(1200)),
+        "{}",
+        resumed.seen
+    );
+    let competing = call(3, json!({})).json();
+    assert_eq!(competing["result"]["resultType"], "complete");
+    assert!(fixture.approvals().is_empty());
+
+    let answer = json!({
+        "requestState": offered["result"]["requestState"],
+        "inputResponses": { (plan): yes() }
+    });
+    let approved = call(4, answer.clone()).json();
+    assert_eq!(
+        approved["result"]["structuredContent"]["decisions"][0]["decision"], "approved",
+        "{approved}"
+    );
+    assert_eq!(call(5, answer).json()["error"]["code"], -32602);
+    assert_eq!(
+        fixture.approvals(),
+        vec![(plan.to_string(), 1, SESSION_ID.to_string())]
+    );
+}
+
+#[test]
+fn a_single_step_up_covers_waiting_plans_and_they_are_asked_after_a_late_confirmation() {
+    let fixture = Fixture::start("listen-step-up-late", 2);
+    let session = fixture
+        .initialize(json!({ "elicitation": { "form": {}, "url": {} } }))
+        .expect("a session id");
+    fixture.node.propose("act-000000000001", 1);
+    fixture.node.propose("act-000000000002", 2);
+    let mut listen = Listen::open(&fixture, &session);
+    let step_up = listen.nth(1);
+    assert_eq!(step_up["params"]["mode"], "url");
+
+    assert!(
+        listen.quiet_for(CALL_TIMEOUT + Duration::from_millis(1200)),
+        "{}",
+        listen.seen
+    );
+    fixture.node.mode.store(1, Ordering::SeqCst);
+    let first = listen.nth(2);
+    let second = listen.nth(3);
+    for asked in [first, second] {
+        assert_eq!(asked["params"]["mode"], "form");
+        assert_eq!(fixture.answer(&session, &asked["id"], yes()).status, 202);
+    }
+    assert!(eventually(|| fixture.approvals().len() == 2));
 }
 
 /// The words of a message the stream told the owner, lowercased.

@@ -2096,15 +2096,44 @@ fn erasing_plans_require_a_passkey_even_on_the_admin_tokens_own_calls() {
         .pending_handler()
         .call(json!({}), &admin)
         .expect("listed");
-    let mut asked: Vec<String> = terminal
+    let row = |id: &str| {
+        listing["plans"]
+            .as_array()
+            .expect("plans")
+            .iter()
+            .find(|plan| plan["id"] == id)
+            .expect("listed")
+    };
+    assert_eq!(row(&stop)["askedHere"], true);
+    let removal = row(&remove);
+    assert_eq!(removal["askedHere"], false);
+    assert!(
+        removal["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("passkey")),
+        "{listing}"
+    );
+    let asked: Vec<_> = terminal
         .waiting("owner_approval_pending", &listing, &admin)
         .into_iter()
         .map(|plan| plan.id)
         .collect();
-    asked.sort();
-    let mut both = vec![stop.clone(), remove.clone()];
-    both.sort();
-    assert_eq!(asked, both, "{listing}");
+    assert_eq!(asked, vec![stop], "{listing}");
+    let Some(arca_mcp::elicit::CallOffers::Listing(offers)) =
+        terminal.call_offers("owner_approval_pending", &listing, &admin)
+    else {
+        panic!("expected listing offers: {listing}");
+    };
+    let card = terminal.approval_card(
+        offers
+            .iter()
+            .find(|plan| plan.id == remove)
+            .expect("removal offer"),
+        &Value::Null,
+        Some(&listing),
+    );
+    assert!(card.step_up_required);
+    assert!(card.step_up_url.is_some());
 }
 
 // -------------------------------------------------------------------------------------------------------------------

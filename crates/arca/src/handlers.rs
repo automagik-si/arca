@@ -901,15 +901,19 @@ impl ToolHandler for MetricsHandler {
 /// An authenticated overview of the local node and its paired nodes.
 pub struct CanvasStats {
     pub node_name: String,
-    pub status: Arc<StatusHandler>,
+    pub status: Arc<dyn ToolHandler>,
     pub metrics: Arc<MetricsHandler>,
     pub service_list: Arc<dyn ToolHandler>,
-    pub service_status: Arc<dyn ToolHandler>,
     pub state_dir: PathBuf,
 }
 
 impl CanvasStats {
     pub fn snapshot(&self, caller: &Caller) -> Result<Value, CallError> {
+        if !(caller.limits.tenant.is_none() && caller.limits.services.is_none()) {
+            return Err(CallError::Forbidden {
+                verb: "arca_status".to_string(),
+            });
+        }
         for name in [
             "arca_status",
             "node_metrics",
@@ -925,20 +929,9 @@ impl CanvasStats {
         let mut status = self.status.call(json!({}), caller)?;
         status["node"] = json!(self.node_name);
         let metrics = self.metrics.call(json!({}), caller)?;
-        let mut services = self.service_list.call(json!({}), caller).ok();
-        if let Some(rows) = services
-            .as_mut()
-            .and_then(|services| services["services"].as_array_mut())
-        {
-            // The list gives the live state of managed services. Recorded programs have their own status read.
-            for row in rows.iter_mut().filter(|row| row["state"] == "recorded") {
-                if let Some(name) = row["name"].as_str()
-                    && let Ok(live) = self.service_status.call(json!({"name": name}), caller)
-                {
-                    row["state"] = live["state"].clone();
-                }
-            }
-        }
+        let services = (status["incusReachable"] == true)
+            .then(|| self.service_list.call(json!({}), caller).ok())
+            .flatten();
         let linked = crate::local_onboard::linked_peer_summary(&self.state_dir);
         Ok(canvas_stats(&status, &metrics, services.as_ref(), linked))
     }
@@ -2913,7 +2906,7 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
             .iter()
             .filter(|proposal| !proposal.expired(now) && proposal.id.starts_with("act-"))
             // The stream never carries a plan that deletes or erases, for any caller, the admin token included: such a
-            // plan keeps its passkey card. The admin token's own calls still ask it, as they always did.
+            // plan keeps its passkey card and can be offered in URL mode on a call.
             .filter(|proposal| !erases(&json!(proposal.action), &proposal.args))
             .map(|proposal| arca_mcp::PendingPlan {
                 id: proposal.id.clone(),
@@ -3111,8 +3104,7 @@ impl ToolHandler for OwnerApprovalPending {
             .iter()
             .filter(|proposal| !proposal.expired(now))
         {
-            let passkey_only =
-                caller.is_issued() && erases(&json!(proposal.action), &proposal.args);
+            let passkey_only = !proposal.for_session();
             let mut row = json!({
                 "id": proposal.id,
                 "kind": "action",
@@ -3125,9 +3117,7 @@ impl ToolHandler for OwnerApprovalPending {
                 "heldForSession": held && proposal.held(now),
             });
             if passkey_only {
-                row["why"] = json!(
-                    "it deletes or erases: it waits for the owner's passkey on the approval page"
-                );
+                row["why"] = json!("it requires the owner's passkey on the approval page");
             } else if !asks {
                 row["why"] = json!(
                     "this session is not the owner's signed-in session: approve it on the approval page"
@@ -3559,6 +3549,46 @@ mod tests {
         assert_eq!(missing["resources"]["cpuUsedPercent"], Value::Null);
         assert_eq!(missing["services"], Value::Null);
         assert_eq!(missing["linkedNodes"], Value::Null);
+    }
+
+    #[test]
+    fn canvas_snapshot_uses_recorded_state_and_skips_listing_when_incus_is_unreachable() {
+        struct Reads(Mutex<VecDeque<Value>>);
+
+        impl ToolHandler for Reads {
+            fn call(&self, _: Value, _: &Caller) -> Result<Value, CallError> {
+                Ok(self.0.lock().unwrap().pop_front().expect("unexpected read"))
+            }
+        }
+
+        let canvas = CanvasStats {
+            node_name: "Example node".into(),
+            status: Arc::new(Reads(Mutex::new(VecDeque::from([
+                json!({"incusReachable": true}),
+                json!({"incusReachable": false}),
+            ])))),
+            metrics: Arc::new(MetricsHandler {
+                published: Published::default(),
+            }),
+            service_list: Arc::new(Reads(Mutex::new(VecDeque::from([json!({
+                "services": [{"name": "example-program", "state": "recorded", "ipv4": "192.0.2.10"}],
+            })])))),
+            state_dir: PathBuf::new(),
+        };
+        let caller = Caller {
+            token_id: "viewer".into(),
+            scope: Scope::Viewer,
+            tools: None,
+            limits: Default::default(),
+        };
+        let reachable = canvas.snapshot(&caller).expect("available overview");
+        assert_eq!(
+            reachable["services"],
+            json!([{"name": "example-program", "status": "Not checked"}])
+        );
+        let unreachable = canvas.snapshot(&caller).expect("unavailable overview");
+        assert_eq!(unreachable["node"]["status"], "Unavailable");
+        assert_eq!(unreachable["services"], Value::Null);
     }
 
     #[test]

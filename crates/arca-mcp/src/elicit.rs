@@ -19,7 +19,8 @@
 //! proposed it, is put to it there as an `elicitation/create` ([`TerminalApprover::waiting_now`], [`crate::listen`]),
 //! never one that deletes or erases ([`TerminalApprover::approvable_on_stream`]). While the node runs, a stream asks each
 //! plan once in all ([`Terminal::claim_plan`]), and skips plans offered on a call. One client holds the card while
-//! asking. After an unanswered round ends, an explicit call can ask again ([`Terminal::claim_for_call`]). `2026-07-28` has
+//! asking. After the call timeout, an explicit call can replace an unanswered stream question or ask again after an
+//! unanswered round ([`Terminal::claim_for_call`]). `2026-07-28` has
 //! no request from the server outside a call, so a client on it is asked only on its own calls.
 //!
 //! Which clients can be asked is remembered per token id from its last `initialize` (`2025-11-25`) and read from each
@@ -40,8 +41,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use crate::auth::Caller;
+use crate::listen::Stream;
 use crate::tools::CallError;
 
 /// How long a plan's question waits for the terminal by default: under the five minutes a client may keep an idle HTTP call.
@@ -174,8 +177,15 @@ struct Asked {
 }
 
 enum Active {
-    Stream,
+    Held,
+    Stream(StreamOffer),
     Modern(Round),
+}
+
+struct StreamOffer {
+    stream: Arc<Stream>,
+    request: String,
+    sent: Instant,
 }
 
 #[derive(Clone)]
@@ -190,12 +200,38 @@ pub(crate) struct Claim {
     asked: Arc<Mutex<Asked>>,
     key: PlanKey,
     held: bool,
+    stream_request: Option<String>,
     round: Option<Round>,
 }
 
 impl Claim {
     pub(crate) fn owns(&self, id: &str, created_at: u64) -> bool {
         self.key.0 == id && self.key.1 == created_at
+    }
+
+    /// Publishes an unsolicited question before making its claim eligible for takeover.
+    pub(crate) fn send_on_stream(
+        &mut self,
+        stream: &Arc<Stream>,
+        request: &str,
+        message: Value,
+    ) -> bool {
+        let Ok(mut asked) = self.asked.lock() else {
+            return false;
+        };
+        if !stream.send(message, Some(request)) {
+            return false;
+        }
+        asked.open.insert(
+            self.key.clone(),
+            Active::Stream(StreamOffer {
+                stream: Arc::clone(stream),
+                request: request.to_string(),
+                sent: Instant::now(),
+            }),
+        );
+        self.stream_request = Some(request.to_string());
+        true
     }
 
     /// A cancellation releases the card. The original client can still answer if no new round takes it first.
@@ -220,7 +256,11 @@ impl Drop for Claim {
     fn drop(&mut self) {
         if self.held
             && let Ok(mut asked) = self.asked.lock()
-            && matches!(asked.open.get(&self.key), Some(Active::Stream))
+            && match asked.open.get(&self.key) {
+                Some(Active::Held) => self.stream_request.is_none(),
+                Some(Active::Stream(offer)) => self.stream_request.as_ref() == Some(&offer.request),
+                _ => false,
+            }
         {
             asked.open.remove(&self.key);
         }
@@ -287,10 +327,10 @@ impl Terminal {
         Some((id, rx))
     }
 
-    pub(crate) fn forget(&self, id: &str) {
-        if let Ok(mut waiting) = self.waiting.lock() {
-            waiting.remove(id);
-        }
+    pub(crate) fn forget(&self, id: &str) -> bool {
+        self.waiting
+            .lock()
+            .is_ok_and(|mut waiting| waiting.remove(id).is_some())
     }
 
     /// Hands a client's JSON-RPC response to the call that asked. `true` when `id` was one this token was asked.
@@ -313,7 +353,7 @@ impl Terminal {
         self.claim_plan_inner(plan, now_s, true)
     }
 
-    /// Takes a waiting plan for an explicit call unless another client is actively asking it.
+    /// Takes a waiting plan for a call, replacing an unanswered stream question after the call timeout.
     pub(crate) fn claim_for_call(&self, plan: &PendingPlan, now_s: u64) -> Option<Claim> {
         self.claim_plan_inner(plan, now_s, false)
     }
@@ -327,19 +367,31 @@ impl Terminal {
             .open
             .retain(|_, entry| !matches!(entry, Active::Modern(round) if now_s >= round.until));
         let key = (plan.id.clone(), plan.created_at);
-        if matches!(
-            asked.open.get(&key),
-            Some(Active::Stream | Active::Modern(Round { waiting: true, .. }))
-        ) || (unsolicited && asked.at.contains_key(&key))
-        {
+        if unsolicited && asked.at.contains_key(&key) {
             return None;
         }
+        match asked.open.get(&key) {
+            Some(Active::Held | Active::Modern(Round { waiting: true, .. })) => return None,
+            Some(Active::Stream(offer)) => {
+                // Removing the pending response and delivery of an answer share the same lock.
+                // If delivery won, the stream keeps the claim through the decision.
+                if unsolicited
+                    || offer.sent.elapsed() < self.timeout
+                    || !self.forget(&offer.request)
+                {
+                    return None;
+                }
+                offer.stream.cancel_question(&offer.request);
+            }
+            _ => {}
+        }
         asked.at.insert(key.clone(), now_s);
-        asked.open.insert(key.clone(), Active::Stream);
+        asked.open.insert(key.clone(), Active::Held);
         Some(Claim {
             asked: Arc::clone(&self.asked),
             key,
             held: true,
+            stream_request: None,
             round: None,
         })
     }
@@ -381,11 +433,12 @@ impl Terminal {
             .filter_map(|(key, active)| match active {
                 Active::Modern(round) if round.state.as_ref() == state && now_s < round.until => {
                     let round = round.clone();
-                    *active = Active::Stream;
+                    *active = Active::Held;
                     Some(Claim {
                         asked: Arc::clone(&self.asked),
                         key: key.clone(),
                         held: true,
+                        stream_request: None,
                         round: Some(round),
                     })
                 }

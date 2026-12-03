@@ -678,13 +678,11 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         functions,
         crate::handlers::UpdateOptions::default(),
     );
-    let service_read = |name| {
-        service_handlers
-            .iter()
-            .find(|(verb, _)| *verb == name)
-            .map(|(_, handler)| Arc::clone(handler))
-            .expect("Canvas uses registered service reads")
-    };
+    let service_list = service_handlers
+        .iter()
+        .find(|(verb, _)| *verb == "service_list")
+        .map(|(_, handler)| Arc::clone(handler))
+        .expect("Canvas uses the registered service listing");
     server = server.get_route(
         "/v1/canvas/aggregate",
         "arca_status",
@@ -697,8 +695,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                 .unwrap_or_else(|| "This node".to_string()),
             status: status_handler,
             metrics: metrics_handler,
-            service_list: service_read("service_list"),
-            service_status: service_read("service_status"),
+            service_list,
             state_dir: cfg.state_dir.clone(),
         }),
     );
