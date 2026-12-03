@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.71.1 (2026-12-03)
+
+- Merge pull request #422 from automagik-si/feat/one-ui-stage1-admin-ui
+
 ## 0.71.0 (2026-12-03)
 
 - Merge pull request #420 from automagik-si/fix/417-agent-call-deadline
