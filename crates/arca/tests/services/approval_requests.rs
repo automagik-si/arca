@@ -88,7 +88,7 @@ impl G7 {
         let logs = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&logs);
         let requests = Arc::new(
-            ApprovalRequests::open(&rig.dir, Some(format!("{ORIGIN}/approve")), NOW)
+            ApprovalRequests::open(&rig.dir, Some(ORIGIN.to_string()), NOW)
                 .expect("the requests open")
                 .with_log(Arc::new(move |line: &str| {
                     captured.lock().expect("logs").push(line.to_string())
@@ -261,7 +261,10 @@ fn g7_owner_approval_request_callers_pending_limits_and_dedupe() {
         .expect("a doctor asks");
     assert!(requests::valid_id(&id_of(&first)));
     assert_eq!(first["state"], "pending");
-    assert_eq!(first["dashboard"], json!(format!("{ORIGIN}/approve")));
+    assert_eq!(
+        first["dashboard"],
+        json!(format!("{ORIGIN}/ap/{}", id_of(&first)))
+    );
     let again = g
         .ask("doctor", Scope::Doctor, delete("pg"))
         .expect("asked again");

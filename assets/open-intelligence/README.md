@@ -20,9 +20,9 @@ not under this repository's Apache licence, and nothing here gives a right to ch
 
 | File | What it is | Used here |
 | --- | --- | --- |
-| `open-intelligence-badge-ink.svg` | The badge in one colour: ink `#11141c` on white. | `README.md` on a light page; the canvas package README |
+| `open-intelligence-badge-ink.svg` | The badge in one colour: ink `#11141c` on white. | `README.md` on a light page |
 | `open-intelligence-badge-ivory.svg` | The same one-colour badge for a dark ground: ivory `#ebe6da` on night `#0e1017`. | `README.md` on a dark page |
-| `open-intelligence-tag.svg` | The one-colour badge at its footer size, 170 px wide, as the pages `arca serve` returns and the canvas carry it inline. It has no SVG namespace, so it is not a file for an `<img>`. It carries ivory on night as attributes; each page's stylesheet recolours the pill, the mark and the words to the page's own ink on its own ground. | the pages and the canvas |
+| `open-intelligence-tag.svg` | The one-colour badge at its footer size, 170 px wide, as the GitHub sign-in page carries it inline. It has no SVG namespace, so it is not a file for an `<img>`. It carries ivory on night as attributes; the page's stylesheet recolours the pill, the mark and the words to the page's own ink on its own ground. | the GitHub sign-in page |
 | `open-intelligence-badge-dark.svg` | The badge with the mark in colour, on a dark ground (ground `#0e1017`, text `#ebe6da`). | no |
 | `open-intelligence-badge-light.svg` | The badge with the mark in colour, for a light page (ground `#ffffff`, text `#11141c`). | no |
 | `open-intelligence-badge-footer.svg` | The badge with the mark in colour at its footer size, 170 px wide, on a light page. | no |
@@ -41,8 +41,7 @@ system names ivory as the one colour for dark grounds.
 
 Nothing is drawn by hand. `render.mjs` loads the design system's bundle, renders `WeUnfold.Badge` and `WeUnfold.Stamp`
 with React and writes the markup out unchanged; a file for an `<img>` only gains the SVG namespace. The same run writes
-the inline footer badge into `crates/arca/src/approve_page.html`, `canvas_signin.html` and `canvas_error.html`, and into
-`packages/arca-canvas-dsh/src/open-intelligence.js`; tests on both sides fail when a page and that file differ.
+the inline footer badge into `crates/arca/src/github_signin.html`.
 
 The mark in the badge and the seal is the design system's default, Golden Circles · Fade: its small cut in the badge,
 its full cut in the seal. we unfold is still choosing between three marks; when it has chosen, run the script again
@@ -86,5 +85,3 @@ In a folder where `react` and `react-dom` 18.3.1 are installed:
 ```sh
 node <this repository>/assets/open-intelligence/render.mjs <weunfold.ai checkout>/design-system
 ```
-
-Then rebuild the canvas bundle (`npm run build` in `packages/arca-canvas-dsh`) and run both test suites.

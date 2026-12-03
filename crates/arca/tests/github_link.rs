@@ -26,7 +26,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arca::approve_page::{Page, SetupCodeDisplay};
 use arca::config::LinkedHost;
 use arca::github_api::Secret;
 use arca::github_handlers::{LINK_VERB, handlers, link_handler};
@@ -35,6 +34,7 @@ use arca::github_signer::{Mode, Signer, Status};
 use arca::handlers::{ActionExecutor, ActionSlot, Clock, plan_handlers_with};
 use arca::kernel::Kernel;
 use arca::linked::{self, RelayError};
+use arca::page_gate::{Page, SetupCodeDisplay};
 use arca_api::{Scope, Verb};
 use arca_approval::{
     ApprovalVerifier, FileNonces, FileSignCounts, OwnerKeys, PasskeyVerifier, PeerPasskeys,
@@ -2530,8 +2530,6 @@ async fn a_form_post_with_a_null_origin_passes_only_from_this_page_and_only_on_i
             "/approve/register",
             "/approve/passkeys/change",
             "/approve/reach/sign-in",
-            arca::canvas::PAGE_PATH,
-            arca::canvas::CHAT_PATH,
             github_page::PAGE_PATH,
             github_page::PREPARE_PATH,
             github_page::INSTALLED_PATH,

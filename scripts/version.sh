@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Automagik Arca's one version. The whole repository carries it: the workspace's crates (Cargo.toml and Cargo.lock),
-# the canvas package (package.json and package-lock.json) and the installer (the ARCA_VERSION line of
+# the UI package (package.json and package-lock.json) and the installer (the ARCA_VERSION line of
 # scripts/install.sh, the release it installs). Nobody writes it by hand: the release workflow
 # (.github/workflows/release.yml) works out the next one from the release tags and writes it with this script.
 #
@@ -101,11 +101,11 @@ fields() {
         ' "$root/$file")"
         echo "$file:${line:-0} [[package]] $name version"
     done
-    for file in packages/arca-canvas-dsh/package.json packages/arca-canvas-dsh/package-lock.json; do
+    for file in packages/arca-ui/package.json packages/arca-ui/package-lock.json; do
         line="$(awk '/^  "version": "[^"]*",?$/ { print NR; exit }' "$root/$file")"
         echo "$file:${line:-0} version"
     done
-    file="packages/arca-canvas-dsh/package-lock.json"
+    file="packages/arca-ui/package-lock.json"
     line="$(awk '
         /^    "": \{$/ { inside = 1; next }
         inside && /^    \}/ { exit }

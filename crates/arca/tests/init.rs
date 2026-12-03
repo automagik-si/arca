@@ -659,7 +659,7 @@ fn init_takes_an_installed_node_to_one_that_changes_things_only_after_a_yes_and_
         .says("It is for a machine where every account, and every agent that shares its network, is trusted")
         .says("check that `arca status` says the page is open")
         .says(&format!(
-            "To open it from your own computer: ssh -o ExitOnForwardFailure=yes -L localhost:{0}:127.0.0.1:{0} THIS_MACHINE (this machine's name or address in place of THIS_MACHINE), then open http://localhost:{0}/approve in its browser.",
+            "To open it from your own computer: ssh -o ExitOnForwardFailure=yes -L localhost:{0}:127.0.0.1:{0} THIS_MACHINE (this machine's name or address in place of THIS_MACHINE), then open http://localhost:{0}/auth/passkeys in its browser.",
             node.port
         ))
         .says("If ssh warns that it could not bind the port, close it")
@@ -1210,7 +1210,7 @@ fn an_approval_page_the_config_already_names_is_kept_whichever_kind_it_is() {
     node.write(&config);
     let said = node.init(&["--enable-changes", "--yes"], "");
     said.ok()
-        .says("https://arca.example.com/approve, the page this config already names: it is kept as it is")
+        .says("https://arca.example.com/auth/passkeys, the page this config already names: it is kept as it is")
         .never_says("localhost")
         .never_says("ssh ")
         .never_says("A phone cannot open this page")
@@ -1411,7 +1411,7 @@ fn status_gives_one_next_step_for_the_first_passkey_and_it_depends_on_whether_th
     let viewer = mint(&node.scratch, &node.hash_dir, "viewer");
     node.init(&["--enable-changes", "--yes"], "").ok();
     let config = node.config.display().to_string();
-    let page = format!("http://localhost:{}/approve", node.port);
+    let page = format!("http://localhost:{}/auth/passkeys", node.port);
     let mut serve = Serve::start(&node.config, node.scratch.at("serve.log"));
     serve.wait_for(&node.socket);
     // The node binds its page's two addresses after it starts: wait for its own word that the page is open.

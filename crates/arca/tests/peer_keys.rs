@@ -18,12 +18,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arca::approve_page::{Page, SetupCodeDisplay};
 use arca::config::LinkedHost;
 use arca::handlers::{
     ActionExecutor, ActionSlot, ApprovalStatus, Clock, StatusHandler, plan_handlers_with,
 };
 use arca::kernel::{AppliedSeq, Kernel, PeerSync};
+use arca::page_gate::{Page, SetupCodeDisplay};
 use arca::peer_sync::{PeerSyncer, SyncOutcome};
 use arca_api::Scope;
 use arca_approval::{
@@ -1630,24 +1630,9 @@ fn the_page_host_syncs_to_a_host_that_names_it_in_another_letter_case() {
 }
 
 #[test]
-fn the_approval_page_renders_the_passkey_list_card_and_posts_a_linked_rows_host() {
-    let html = include_str!("../src/approve_page.html");
-    assert!(html.contains("if (item.kind === \"peerKeys\") return peerKeysCard(item, current);"));
-    assert!(html.contains("[...peerKeys, ...body.plans, ...requests]"));
-    assert!(
-        html.contains(
-            "JSON.stringify({ host: card.linkedHost, statement: card.statement, proof })"
-        )
-    );
-    assert!(html.contains("{ plan: id, approval, host: plan.linkedHost }"));
-    // A linked card's decline names its host too, or the page host would look for the id in its own kernel.
-    let decline = html
-        .split("async function decline(")
-        .nth(1)
-        .and_then(|rest| rest.split("\n}\n").next())
-        .expect("the decline");
-    assert!(
-        decline.contains("plan.linkedHost ? { plan: id, host: plan.linkedHost } : { plan: id }"),
-        "{decline}"
-    );
+fn passkey_cards_are_returned_by_the_api_and_the_retired_page_does_not_render_them() {
+    let (remote, _) = Remote::new("peer-key-card-api");
+    let listed = remote.plans();
+    assert!(listed["peerKeys"].is_array());
+    assert_eq!(remote.request("GET", "/approve/", None).0, 404);
 }

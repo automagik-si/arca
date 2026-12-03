@@ -512,7 +512,7 @@ pub struct StatusHandler {
 /// served; the passkeys are the kernel's own count of the owner passkeys it trusts.
 #[derive(Clone)]
 pub struct PageStatus {
-    /// The page's address: the approval origin and `/approve`.
+    /// The page's address: the approval origin and `/ap`.
     pub url: String,
     /// The door of a page of this machine alone, which is closed while the node does not hold both its addresses.
     pub door: Option<LoopbackDoor>,
@@ -2221,7 +2221,9 @@ impl ToolHandler for ActionPropose {
             .node
             .as_ref()
             .and_then(|node| node.approval_origin.as_ref())
-            .map(|origin| format!("{origin}/approve"));
+            .map(|origin| {
+                crate::page_gate::approval_link(origin, &proposal.id, proposal.created_ms)
+            });
         let mut answer = json!({
             "kind": "action",
             "id": proposal.id,
@@ -2272,13 +2274,12 @@ pub(crate) fn propose_next_step(
     if passkeys > 0 {
         return format!("The owner approves it at {url}. {until}");
     }
+    let origin = url.rsplit_once("/ap/").map_or(url, |(origin, _)| origin);
+    let passkeys_url = format!("{origin}{}", crate::page_gate::PASSKEYS_PATH);
     let mut enrol = format!(
-        "No passkey is trusted on this node yet, so nothing can be approved until the owner enrols one: open {url} and press \"Get a setup code\", or, on a machine with no screen, print the code there with arca setup-code and type it on the page. Then approve it at {url}. {until}"
+        "No passkey is trusted on this node yet, so nothing can be approved until the owner enrols one: open {passkeys_url} and press \"Get a setup code\", or, on a machine with no screen, print the code there with arca setup-code and type it on the page. Then approve it at {url}. {until}"
     );
-    if let Some(port) = url
-        .strip_suffix("/approve")
-        .and_then(arca_approval::localhost_origin_port)
-    {
+    if let Some(port) = arca_approval::localhost_origin_port(origin) {
         enrol.push_str(&format!(
             " The page is on this machine only: from another computer, open it through ssh -o ExitOnForwardFailure=yes -L localhost:{port}:127.0.0.1:{port} and this machine's name or address."
         ));
@@ -2829,11 +2830,13 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
             })
             .or_else(|| self.oauth.as_ref().map(|oauth| oauth.approval_url()));
         let browser_url = page.map(|page| {
-            let mut url = format!("{page}?card={}", plan.id);
-            if plan.created_at != 0 {
-                url.push_str(&format!("&createdAt={}", plan.created_at));
-            }
-            url
+            let base = page
+                .split_once("/ap/")
+                .map_or(page.as_str(), |(origin, _)| origin);
+            let base = base
+                .strip_suffix(crate::page_gate::APPROVAL_PATH)
+                .unwrap_or(base);
+            crate::page_gate::approval_link(base, &plan.id, plan.created_at)
         });
         if plan.id.starts_with("act-") {
             let now = (self.clock)();

@@ -1479,12 +1479,17 @@ fn a_proposal_says_where_to_approve_it_when_it_expires_and_how_to_enrol_a_passke
     // A removal: a create on a node with a config reads its template from the node's state, which this one has none of.
     let remove = |name: &str| json!({ "action": "service_remove", "args": { "name": name } });
     let enrol = local.call(remove("redis"), &caller).expect("proposed");
-    assert_eq!(enrol["approvalUrl"], json!("http://localhost:8443/approve"));
+    let enrol_url = format!(
+        "http://localhost:8443/ap/{}?createdAt={}",
+        enrol["id"].as_str().unwrap(),
+        enrol["createdAt"]
+    );
+    assert_eq!(enrol["approvalUrl"], json!(enrol_url));
     assert_eq!(enrol["passkeysTrusted"], json!(0));
     assert_eq!(
         enrol["nextStep"],
         json!(format!(
-            "No passkey is trusted on this node yet, so nothing can be approved until the owner enrols one: open http://localhost:8443/approve and press \"Get a setup code\", or, on a machine with no screen, print the code there with arca setup-code and type it on the page. Then approve it at http://localhost:8443/approve. {until} The page is on this machine only: from another computer, open it through ssh -o ExitOnForwardFailure=yes -L localhost:8443:127.0.0.1:8443 and this machine's name or address."
+            "No passkey is trusted on this node yet, so nothing can be approved until the owner enrols one: open http://localhost:8443/auth/passkeys and press \"Get a setup code\", or, on a machine with no screen, print the code there with arca setup-code and type it on the page. Then approve it at {enrol_url}. {until} The page is on this machine only: from another computer, open it through ssh -o ExitOnForwardFailure=yes -L localhost:8443:127.0.0.1:8443 and this machine's name or address."
         ))
     );
 
@@ -1495,16 +1500,16 @@ fn a_proposal_says_where_to_approve_it_when_it_expires_and_how_to_enrol_a_passke
     );
     let public = served_propose(&rig, node_with_page(Some("https://arca.example.org")));
     let approve = public.call(remove("cache"), &caller).expect("proposed");
-    assert_eq!(
-        approve["approvalUrl"],
-        json!("https://arca.example.org/approve")
+    let approval_url = format!(
+        "https://arca.example.org/ap/{}?createdAt={}",
+        approve["id"].as_str().unwrap(),
+        approve["createdAt"]
     );
+    assert_eq!(approve["approvalUrl"], json!(approval_url));
     assert_eq!(approve["passkeysTrusted"], json!(1));
     assert_eq!(
         approve["nextStep"],
-        json!(format!(
-            "The owner approves it at https://arca.example.org/approve. {until}"
-        ))
+        json!(format!("The owner approves it at {approval_url}. {until}"))
     );
 }
 
@@ -1554,11 +1559,14 @@ fn a_proposal_on_a_node_that_trusts_another_page_hosts_keys_says_it_is_approved_
     let own = served_propose(&rig, linked(Some("https://arca.example.org")))
         .call(remove("db"), &caller)
         .expect("proposed");
+    let approval_url = format!(
+        "https://arca.example.org/ap/{}?createdAt={}",
+        own["id"].as_str().unwrap(),
+        own["createdAt"]
+    );
     assert_eq!(
         own["nextStep"],
-        json!(format!(
-            "The owner approves it at https://arca.example.org/approve. {until}"
-        ))
+        json!(format!("The owner approves it at {approval_url}. {until}"))
     );
 }
 
@@ -1579,11 +1587,16 @@ fn a_proposal_on_a_public_page_with_no_passkey_says_to_enrol_one_without_an_ssh_
             &caller,
         )
         .expect("proposed");
+    let approval_url = format!(
+        "https://arca.example.org/ap/{}?createdAt={}",
+        answer["id"].as_str().unwrap(),
+        answer["createdAt"]
+    );
     assert_eq!(answer["passkeysTrusted"], json!(0));
     assert_eq!(
         answer["nextStep"],
         json!(format!(
-            "No passkey is trusted on this node yet, so nothing can be approved until the owner enrols one: open https://arca.example.org/approve and press \"Get a setup code\", or, on a machine with no screen, print the code there with arca setup-code and type it on the page. Then approve it at https://arca.example.org/approve. {until}"
+            "No passkey is trusted on this node yet, so nothing can be approved until the owner enrols one: open https://arca.example.org/auth/passkeys and press \"Get a setup code\", or, on a machine with no screen, print the code there with arca setup-code and type it on the page. Then approve it at {approval_url}. {until}"
         ))
     );
 }

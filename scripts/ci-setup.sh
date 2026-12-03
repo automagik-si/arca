@@ -5,8 +5,8 @@
 #   scripts/ci-setup.sh fmt      the Rust toolchain
 #   scripts/ci-setup.sh build    the toolchain and a C compiler (the build scripts of ring and SQLite need one)
 #   scripts/ci-setup.sh test     the same, and the programs the tests start
-#   scripts/ci-setup.sh canvas   where npm and Playwright keep their downloads, and how many test files run at once,
-#                                for packages/arca-canvas-dsh
+#   scripts/ci-setup.sh ui       where npm and Playwright keep their downloads, and how many test files run at once,
+#                                for packages/arca-ui
 #
 # It exists because a job on the runner pool starts in a small image: Ubuntu 24.04 with git, curl, jq, tar and sudo,
 # and no compiler, no rustup and no Node. A GitHub-hosted runner has most of this already, and the same script then
@@ -47,8 +47,8 @@ die() {
 
 mode=${1:-}
 case $mode in
-  fmt | build | test | canvas) ;;
-  *) die "usage: scripts/ci-setup.sh fmt|build|test|canvas" ;;
+  fmt | build | test | ui) ;;
+  *) die "usage: scripts/ci-setup.sh fmt|build|test|ui" ;;
 esac
 [ -n "${RUNNER_TEMP:-}" ] && [ -n "${GITHUB_ENV:-}" ] && [ -n "${GITHUB_PATH:-}" ] ||
   die "this runs inside a GitHub Actions job (RUNNER_TEMP, GITHUB_ENV and GITHUB_PATH are not set)"
@@ -185,12 +185,12 @@ case $mode in
     install_wanted
     setup_rust
     ;;
-  canvas)
+  ui)
     cpus=$(job_cpus)
     {
       echo "npm_config_cache=$cache/npm"
       echo "PLAYWRIGHT_BROWSERS_PATH=$cache/ms-playwright"
-      if [ -n "$cpus" ]; then echo "CANVAS_TEST_CONCURRENCY=$cpus"; fi
+      if [ -n "$cpus" ]; then echo "UI_TEST_CONCURRENCY=$cpus"; fi
     } >>"$GITHUB_ENV"
     say "node runs ${cpus:-as many test files at once as it sees CPUs ($(nproc))}${cpus:+ test files at once}"
     ;;

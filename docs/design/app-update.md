@@ -1217,12 +1217,10 @@ Arca hands over one sign-in link today, a connector's.
   `reach.rs:249-258`). "Only the passkey-checked page route calls this; no tool handler returns its result"
   (`reach.rs:205`), and the link "never enters a status row, error, journal or log" (`reach.rs:2`).
 - **The route.** `POST /approve/reach/sign-in` first answers a statement to sign, then takes the passkey's proof for the
-  action `ReachSignIn`, checks it, reads the link and answers `{signInUrl}` (`approve_page.rs:1252-1304`). The reads
-  behind it store nothing: "Neither handle stores its answer" (`approve_page.rs:309-314`).
-- **The page element.** The approval page's `reach` section (`approve_page.html:388-390`) shows one card per connector:
+  action `ReachSignIn`, checks it, reads the link and answers `{signInUrl}`. The read handles do not store the link.
+- **The previous page element.** The approval page's `reach` section showed one card per connector:
   its name, a state line, and for one waiting for sign-in a button, "Sign in to Tailscale", with a warning line under
-  it. The click opens a blank tab with no opener, sends the proof, and then puts the link in that tab
-  (`approve_page.html:1419-1475`).
+  it. The click opened a blank tab with no opener, sent the proof, and then put the link in that tab.
 - **The masking.** `service_logs` of a connector replaces the vendor's login links by `[sign-in link]` and the
   identifiers it found by `[secret]`, in a last pass over each finished line (`handlers.rs:8778-8806`,
   `reach.rs:276-296`, `reach.rs:398-412`).
@@ -1276,16 +1274,14 @@ status read.
 ### Where it is kept
 
 Nowhere. It is read when the owner asks, answered to the owner's browser, and dropped, as the connector's read is
-today (`approve_page.rs:309-314`). The page's rows of apps hold no link, so the cache the connector rows use
-(`approve_page.rs:1228-1240`) holds none either. The page host's log gets one line per ask, with its outcome alone:
+today. The connector row cache holds no sign-in links. The page host's log gets one line per request with its outcome:
 `arca: sign-in link of <service> on <host>: shown`, `none`, `not running` or `refused <code>`, as the approval page
 logs its outcomes today (`docs/OPERATING.md:4518-4521`).
 
 ### Who may ask, who may see
 
 - **Who sees it:** only a browser signed in on the approval page with the owner's passkey. The page already has that
-  sign-in: one passkey tap makes a session of 12 hours (`canvas.rs:46`, `canvas.rs:236`), which today admits the canvas
-  and the owner's GitHub page (`approve_page.rs:390`). Row 16 admits one more route with it,
+  sign-in. A passkey tap signs in to GitHub linking for 12 hours. Row 16 admits one more route with it,
   `POST /approve/apps/sign-in`. So there is no passkey check each time: one tap counts for 12 hours, as the owner's MCP
   session's passkey counts for 12 hours (`docs/OPERATING.md:2571`). A browser without the sign-in, or with a lapsed one,
   is shown the passkey sign-in first.
@@ -1303,23 +1299,23 @@ logs its outcomes today (`docs/OPERATING.md:4518-4521`).
 ### The page element
 
 The `reach` section gains, beside each connector, one card per service whose template or record declares `signIn`,
-built the way a connector's card is (`approve_page.html:1419-1475`): the service's name as the title; a state line
+using the former connector card as a model. The card shows the service name and a state line
 ("Running", "Not running", or the notice below); the same primary button, "Open the sign-in link"; and a warning line
 under it, "Open the link only yourself: anyone who has it can sign in to <service>." A click opens a blank tab with no
 opener, posts `{name}` (and `host` for a linked node) to `/approve/apps/sign-in` with the page's sign-in, and puts the
 answered link in that tab, as the connector's button does, without the passkey proof. `GET /approve/reach` gains an
 `apps` list with each such service's name, host, whether it runs, the last ask and the last notice; it holds no link.
-The section's heading, "Tailscale" today (`approve_page.html:389`), becomes "Sign-in links".
+The section's heading, "Tailscale" today, becomes "Sign-in links".
 
 ### Through a linked node
 
 Today the page lists the waiting plans of each linked kernel by reading it over its socket with the token in its
 `tokenFile`, and relays the owner's signed approval to it, which that kernel checks itself (`docs/OPERATING.md:193`,
-`docs/OPERATING.md:4501-4514`; `approve_page.rs:24-27`). The door relays tools with `node` the same way
+`docs/OPERATING.md:4501-4514`). The door relays tools with `node` the same way
 (`docs/OPERATING.md:2346-2362`). The owner's session is never asked about a plan that waits on another node
 ("this kernel's terminal is never asked about a plan that waits on another node",
 `docs/OPERATING.md:2361-2362`). And a route that only a node's own socket carries exists today: `POST
-/local/setup-code` (`approve_page.rs:13-17`).
+/local/setup-code`.
 
 - The page host lists each linked node's apps by the same relayed read it makes for plans, and shows them in the same
   section with the node's name.
@@ -1343,7 +1339,7 @@ Today the page lists the waiting plans of each linked kernel by reading it over 
   tool, so no door serves or relays it, and the relay token's other entries admit what they admit today.
 - **Where the route is served.** On the linked node's unix socket alone, the one its MCP door listens on
   (`docs/OPERATING.md:4454-4462`), beside `POST /local/setup-code`, which no TCP listener and no services socket carry
-  (`approve_page.rs:460-469`, `cmd_serve.rs:932-938`).
+  (`cmd_serve.rs:932-938`).
 
 ### After an update: the notice
 

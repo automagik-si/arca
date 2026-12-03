@@ -23,10 +23,14 @@ pub(crate) fn router() -> Router {
             "/onboard/{*path}",
             get(|Path(path): Path<String>| async move { asset("self-hosted", &path) }),
         )
-        .route(
-            "/shared/{*path}",
-            get(|Path(path): Path<String>| async move { asset("shared", &path) }),
-        )
+        .merge(shared_router())
+}
+
+pub(crate) fn shared_router() -> Router {
+    Router::new().route(
+        "/shared/{*path}",
+        get(|Path(path): Path<String>| async move { asset("shared", &path) }),
+    )
 }
 
 fn content_type(path: &str) -> Option<&'static str> {

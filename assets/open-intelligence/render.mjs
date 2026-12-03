@@ -48,37 +48,9 @@ writeFileSync(join(here, 'open-intelligence-tag.svg'), `${tag}\n`);
 
 // The pages the binary serves carry that cut inline, byte for byte.
 const INLINE = /<svg [^>]*aria-label="Open Intelligence badge"[^>]*>[\s\S]*?<\/svg>/;
-for (const page of ['approve_page.html', 'canvas_signin.html', 'canvas_error.html']) {
+for (const page of ['github_signin.html']) {
   const path = join(repo, 'crates/arca/src', page);
   const html = readFileSync(path, 'utf8');
   if (!INLINE.test(html)) throw new Error(`${page} has no Open Intelligence tag to replace`);
   writeFileSync(path, html.replace(INLINE, () => tag));
 }
-
-// The canvas builds its page with DOM calls and never innerHTML, so it takes the same markup as a tree:
-// [tag, attributes, children], a child being another tree or a string of text.
-const unescape = (value) => value.replace(/&(amp|lt|gt|quot|#x27);/g, (_, name) => (
-  { amp: '&', lt: '<', gt: '>', quot: '"', '#x27': "'" }[name]
-));
-function tree(markup) {
-  const root = [null, {}, []];
-  const open = [root];
-  const token = /<\/([\w-]+)>|<([\w-]+)((?:\s+[\w:-]+="[^"]*")*)\s*(\/?)>|([^<]+)/g;
-  for (const [whole, closing, name, attributes, selfClosing, text] of markup.matchAll(token)) {
-    if (closing) open.pop();
-    else if (name) {
-      const node = [name, {}, []];
-      for (const [, key, value] of attributes.matchAll(/([\w:-]+)="([^"]*)"/g)) node[1][key] = unescape(value);
-      open.at(-1)[2].push(node);
-      if (!selfClosing) open.push(node);
-    } else if (text !== undefined) open.at(-1)[2].push(unescape(text));
-    else throw new Error(`unreadable markup: ${whole}`);
-  }
-  if (open.length !== 1 || root[2].length !== 1) throw new Error('the badge is not one closed element');
-  return root[2][0];
-}
-writeFileSync(
-  join(repo, 'packages/arca-canvas-dsh/src/open-intelligence.js'),
-  '// Written by assets/open-intelligence/render.mjs from the we unfold Badge component. Do not edit by hand.\n'
-    + `export const OPEN_INTELLIGENCE_TAG = ${JSON.stringify(tree(tag))};\n`,
-);

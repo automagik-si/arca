@@ -32,9 +32,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arca::approve_page::{self, SetupCodeDisplay};
 use arca::handlers::{ActionExecutor, Clock, OwnerApprovalPending, TerminalApproval};
 use arca::mcp_oauth::OAuth;
+use arca::page_gate::{self, SetupCodeDisplay};
 use arca_api::Scope;
 use arca_mcp::{CallError, Caller, IssuedTokens, Server, TokenStore, ToolHandler, serve_unix};
 use axum::body::Body;
@@ -366,7 +366,7 @@ fn a_throwaway_kernel_on_loopback_for_a_real_client() {
         agent
     };
     let tokens = TokenStore::load(&tokens_dir).expect("the token store loads");
-    let page = approve_page::Page::new(
+    let page = page_gate::Page::new(
         ORIGIN.to_string(),
         Arc::clone(&kernel),
         clock.clone(),
@@ -418,7 +418,7 @@ fn a_throwaway_kernel_on_loopback_for_a_real_client() {
                 clock: clock.clone(),
                 requests: Arc::new(requests),
                 oauth: Some(Arc::clone(&oauth)),
-                page: Some(format!("{ORIGIN}/approve")),
+                page: Some(format!("{ORIGIN}/ap")),
             }),
         );
     for verb in ["action_propose", "plan_list"] {

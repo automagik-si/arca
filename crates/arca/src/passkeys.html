@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arca passkeys · Arca</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<style>
+body { max-width: 40rem; margin: 3rem auto; padding: 0 1rem; background: var(--bg); color: var(--text); font: 1rem var(--font-body), system-ui; }
+h1, h2, button { font-family: var(--font-head), system-ui; }
+label { display: block; margin-top: 1rem; }
+input, button { padding: .5rem; font-size: 1rem; }
+dd { margin: 0 0 .75rem; overflow-wrap: anywhere; }
+</style>
+</head>
+<body data-credential-ids="__ARCA_CREDENTIAL_IDS__" data-setup-command="__ARCA_SETUP_COMMAND__">
+<main>
+<h1>Arca passkeys</h1>
+<p>Trusted passkeys <strong id="trusted"></strong></p>
+<div id="passkeys"></div>
+<p>To print a setup code on the machine running Arca, run <code class="setup-command"></code>.</p>
+<button id="get-code" type="button">Get a setup code</button>
+<label for="setup-code">Setup code</label>
+<input id="setup-code" inputmode="numeric" maxlength="8" autocomplete="off">
+<label for="passkey-label">Passkey name</label>
+<input id="passkey-label" maxlength="80" value="My passkey" autocomplete="off">
+<button id="register" type="button">Add passkey</button>
+<p id="status" role="status" aria-live="polite"></p>
+</main>
+<script>
+const enc = new TextEncoder();
+const APPROVAL_PREFIX = "arca-kernel-approval/v1\narca-kernel-approve\n";
+const NO_PASSKEY = "No Arca passkey was used. If you closed the prompt, try again. If this keeps happening, this device has no passkey Arca knows.";
+const trustedIds = JSON.parse(document.body.dataset.credentialIds || "[]");
+const allowCredentials = trustedIds.map((id) => ({ type: "public-key", id: fromB64url(id) }));
+function fromB64url(value) {
+  const text = atob(value.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(text, (c) => c.charCodeAt(0));
+}
+function b64(bytes) {
+  let text = "";
+  for (const byte of bytes) text += String.fromCharCode(byte);
+  return btoa(text);
+}
+
+// The alg a passkey proof names, from its signature: an ES256 signature is a DER SEQUENCE of at most 72 bytes, and an
+// RS256 one is as long as its RSA modulus, 256 bytes or more.
+function passkeyProofAlg(signature) {
+  return signature.byteLength > 72 ? "RS256" : "ES256";
+}
+
+function b64url(bytes) {
+  return b64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function status(text, tone) {
+  const target = document.getElementById("status");
+  target.textContent = text;
+  target.dataset.tone = tone || "";
+}
+
+function challengeOf(statement) {
+  return crypto.subtle.digest("SHA-256", enc.encode(APPROVAL_PREFIX + statement));
+}
+
+// The passkey's proof over `statement`. With the card's `challenge` computed when the list loaded, nothing is awaited
+// before credentials.get: Safari carries the tap into the passkey prompt only then, and a later tap otherwise brings no
+// prompt at all.
+async function trustedProof(statement, challenge) {
+  if (!allowCredentials.length) {
+    throw new Error(NO_PASSKEY);
+  }
+  const credential = await navigator.credentials.get({
+    publicKey: {
+      challenge: challenge || await challengeOf(statement),
+      rpId: location.hostname,
+      userVerification: "required",
+      timeout: 60000,
+      allowCredentials,
+    },
+  });
+  if (!credential) throw new Error("no passkey was selected");
+  const response = credential.response;
+  const proof = {
+    alg: passkeyProofAlg(response.signature),
+    authenticatorData: b64url(new Uint8Array(response.authenticatorData)),
+    clientDataJSON: b64url(new Uint8Array(response.clientDataJSON)),
+    credentialId: b64url(new Uint8Array(credential.rawId)),
+    kind: "webauthn",
+    signature: b64url(new Uint8Array(response.signature)),
+    v: 1,
+  };
+  return proof;
+}
+
+const LOCAL_PAGE = location.protocol === "http:";
+const SETUP_COMMAND = document.body.dataset.setupCommand;
+document.querySelector(".setup-command").textContent = SETUP_COMMAND;
+const REFUSALS = {
+  Expired: "This approval ran out of time. Reload the page and try again.",
+  Unreachable: "The machine did not answer in time. It may still be working on it: the list shows what is still waiting, so check this card again in a minute.",
+  Replayed: "This approval was already used. Reload the page to see what is still waiting.",
+  NoSuchPlan: "This plan is no longer waiting. Reload the page to see what is left.",
+  Untrusted: "Arca does not trust this passkey. Use the passkey you set up for Arca.",
+  BadSignature: "Arca could not check the passkey's answer. Try again.",
+  NoUserPresence: "Your device did not confirm it was you. Try again.",
+  NoUserVerification: "Your device did not confirm it was you. Try again.",
+  WrongOrigin: "This page's address does not match Arca's settings.",
+  WrongRp: "This page's address does not match Arca's settings.",
+  WrongHost: "This approval was made for a different Arca.",
+};
+
+// Plain words for a failure: the network, the passkey prompt, a refusal, or the server's own message.
+function plain(error) {
+  const message = String((error && error.message) || error);
+  if (error && error.refusal) return REFUSALS[error.refusal] || "Arca did not accept this approval (" + error.refusal + ").";
+  if (error && error.name === "TypeError") return "Can't reach Arca. Check your connection, then try again.";
+  if (error && error.name === "NotAllowedError") return NO_PASSKEY;
+  if (error && error.name === "InvalidStateError") return "This device already has a passkey for Arca.";
+  if (error && error.name === "SecurityError") {
+    if (LOCAL_PAGE && location.hostname !== "localhost") return "Passkeys do not work at an IP address. Open this page as http://localhost:" + location.port + "/auth/passkeys.";
+    return "Passkeys can't be used at this page's address. Open Arca from its usual address.";
+  }
+  if (error && error.name === "NotAllowedError" && LOCAL_PAGE && !allowCredentials.length) return "No passkey was saved. If you closed the prompt, try again. If the browser offered no way to save one, it has no passkey manager: see the note under step 3.";
+  if (message === "A code is already on your screen") return "A code is already showing on the computer that runs Arca. Type that one below.";
+  if (message === "No screen to show the code on") return "The computer that runs Arca has no screen to show the code on. In a terminal on that computer, run: " + SETUP_COMMAND + " Then type the 8 digits it prints below.";
+  const answered = message.match(/answered (\d+)$/);
+  if (answered) return "Arca could not do that just now (error " + answered[1] + "). Try again in a moment.";
+  if (/locked/.test(message)) return message + ". This happens after too many tries, and it unlocks by itself.";
+  const text = message.charAt(0).toUpperCase() + message.slice(1);
+  return /[.!?…]$/.test(text) ? text : text + ".";
+}
+
+// Says what went wrong in the status line. A failure of one card is also said on the card, and the card's note is what
+// comes into view (`onCard`); any other failure brings the status line into view.
+function fail(error, onCard) {
+  const message = String((error && error.message) || error);
+  let tone = "bad";
+  if (error && error.name === "NotAllowedError") tone = "warn";
+  else if (/locked|^Wait /.test(message)) tone = "warn";
+  if (message === "A code is already on your screen") tone = "";
+  status(plain(error), tone);
+  // On a phone the status line is often scrolled out of view: bring it back so the failure is seen.
+  if (tone && !onCard) document.getElementById("status").scrollIntoView({ block: "nearest" });
+}
+
+function showTrusted(count) {
+  document.getElementById("trusted").textContent = String(count);
+  document.body.dataset.trusted = count > 0 ? "yes" : "no";
+  const getCode = document.getElementById("get-code");
+  const field = document.getElementById("setup-code");
+  getCode.hidden = count > 0;
+  field.hidden = document.querySelector("label[for=setup-code]").hidden = count > 0;
+}
+
+async function getCode() {
+  const button = document.getElementById("get-code");
+  button.disabled = true;
+  status("Asking for a setup code…", "wait");
+  try {
+    const answer = await fetch("/approve/setup-code", { method: "POST" });
+    const body = await answer.json().catch(() => ({}));
+    if (!answer.ok) throw new Error(body.message || ("the setup code answered " + answer.status));
+    status("Look at the computer that runs Arca for the 8-digit code, then type it below.");
+    document.getElementById("setup-code").focus();
+  } catch (error) {
+    fail(error);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function register() {
+  const button = document.getElementById("register");
+  button.disabled = true;
+  const input = document.getElementById("setup-code");
+  const setupCode = input.value.trim();
+  try {
+    status("Checking stored passkeys…", "wait");
+    const check = await fetch("/approve/passkeys");
+    if (!check.ok) throw new Error("the passkey check answered " + check.status);
+    const current = await check.json();
+    const passkeysTrusted = current.passkeys.length;
+    showTrusted(passkeysTrusted);
+    const adding = passkeysTrusted > 0;
+    if (!adding) {
+      if (!setupCode) {
+        status("Enter the 8-digit setup code first.", "warn");
+        return;
+      }
+      status("Checking the setup code…", "wait");
+      const verified = await fetch("/approve/setup-code/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ setupCode }),
+      });
+      const checkBody = await verified.json().catch(() => ({}));
+      if (!verified.ok) throw new Error(checkBody.message || ("the setup code check answered " + verified.status));
+      if (!checkBody.verified) throw new Error("The setup code was not verified");
+    }
+    status("Follow your device's prompt to save the passkey…", "wait");
+    const challenge = crypto.getRandomValues(new Uint8Array(32));
+    const user = crypto.getRandomValues(new Uint8Array(16));
+    const credential = await navigator.credentials.create({
+      publicKey: {
+        challenge,
+        rp: { id: location.hostname, name: "Arca approvals" },
+        user: { id: user, name: "owner", displayName: "Owner" },
+        // ES256 first, then RS256: some Windows Hello and TPM authenticators make only RSA keys.
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+        excludeCredentials: allowCredentials,
+        authenticatorSelection: {
+          userVerification: "required",
+          residentKey: "required",
+          requireResidentKey: true,
+        },
+        attestation: "none",
+        timeout: 60000,
+      },
+    });
+    if (!credential) throw new Error("no passkey was created");
+    const publicKey = credential.response.getPublicKey();
+    if (!publicKey) throw new Error("the authenticator returned no public key");
+    const payload = {
+      credentialId: b64url(new Uint8Array(credential.rawId)),
+      publicKey: b64(new Uint8Array(publicKey)),
+      publicKeyAlgorithm: credential.response.getPublicKeyAlgorithm(),
+    };
+    payload.label = document.getElementById("passkey-label").value.trim();
+    if (!adding) payload.setupCode = setupCode;
+    const answer = await fetch("/approve/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const body = await answer.json().catch(() => ({}));
+    if (!answer.ok) throw new Error(body.message || ("the registration answered " + answer.status));
+    if (adding) {
+      status("Confirm with a passkey Arca already trusts…", "wait");
+      await submitChange(body);
+    }
+    if (!allowCredentials.some(({ id }) => b64url(new Uint8Array(id)) === payload.credentialId)) {
+      allowCredentials.push({ type: "public-key", id: fromB64url(payload.credentialId) });
+    }
+    input.value = "";
+    status("Passkey trusted.", "ok");
+    await loadPasskeys();
+  } catch (error) {
+    fail(error);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function submitChange(change) {
+  const proof = await trustedProof(change.statement);
+  const answer = await fetch("/approve/passkeys/change", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...change, proof }),
+  });
+  const result = await answer.json().catch(() => ({}));
+  if (!answer.ok) {
+    const error = new Error(result.message || "Passkey change refused");
+    error.refusal = result.refusal;
+    throw error;
+  }
+}
+
+async function loadPasskeys() {
+  const answer = await fetch("/approve/passkeys");
+  if (!answer.ok) throw new Error("the passkey list answered " + answer.status);
+  const body = await answer.json();
+  const target = document.getElementById("passkeys");
+  target.replaceChildren();
+  showTrusted(body.passkeys.length);
+  for (const key of body.passkeys) {
+    const card = el("article", "card");
+    const added = key.addedAt ? "Added " + new Date(key.addedAt).toLocaleDateString() : "Added date unavailable";
+    card.append(el("h3", "", key.label), el("p", "notice-text", added));
+    const remove = el("button", "btn btn-secondary", "Remove");
+    remove.type = "button";
+    remove.addEventListener("click", async () => {
+      remove.disabled = true;
+      try {
+        const answer = await fetch("/approve/passkeys/change", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target: key.target }),
+        });
+        const pending = await answer.json().catch(() => ({}));
+        if (!answer.ok) throw new Error(pending.message || "Passkey removal refused");
+        status("Confirm removal with a trusted passkey…", "wait");
+        await submitChange({ target: key.target, statement: pending.statement });
+        status("Passkey removed.", "ok");
+        allowCredentials.splice(0);
+        const freshPage = await fetch("/auth/passkeys");
+        if (!freshPage.ok) throw new Error("the passkey list answered " + freshPage.status);
+        const doc = new DOMParser().parseFromString(await freshPage.text(), "text/html");
+        for (const id of JSON.parse(doc.body.dataset.credentialIds || "[]")) {
+          allowCredentials.push({ type: "public-key", id: fromB64url(id) });
+        }
+        await loadPasskeys();
+      } catch (error) { fail(error); remove.disabled = false; }
+    });
+    card.append(remove);
+    target.append(card);
+  }
+}
+
+
+function el(tag, className, text = "") {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  return node;
+}
+
+showTrusted(allowCredentials.length);
+document.getElementById("get-code").addEventListener("click", getCode);
+document.getElementById("register").addEventListener("click", register);
+loadPasskeys().catch(fail);
+</script>
+</body>
+</html>

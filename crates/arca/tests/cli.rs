@@ -2273,7 +2273,13 @@ fn serve_answers_on_the_loopback_listener_only_by_its_own_name_and_with_a_token(
         );
     }
     // The approval page is not on this listener, and a GET is under the same rule.
-    let get = |host: &str| status_of(at, &format!("GET /approve HTTP/1.1\r\nHost: {host}"), "");
+    let get = |host: &str| {
+        status_of(
+            at,
+            &format!("GET /auth/passkeys HTTP/1.1\r\nHost: {host}"),
+            "",
+        )
+    };
     assert!(get(&format!("127.0.0.1:{port}")).starts_with("HTTP/1.1 404"));
     assert!(get(&format!("rebound.example:{port}")).starts_with("HTTP/1.1 403"));
 
@@ -2459,7 +2465,7 @@ fn the_page_of_this_machine_is_on_the_loopback_listener_and_its_setup_code_comes
     // The node takes the port's other loopback address too, a moment after the first; the page opens once it holds
     // both (or once it has found that this machine has no IPv6 loopback).
     let deadline = Instant::now() + LISTEN_WAIT;
-    while !get("/approve", &format!("localhost:{port}")).starts_with("HTTP/1.1 200") {
+    while !get("/auth/passkeys", &format!("localhost:{port}")).starts_with("HTTP/1.1 200") {
         assert!(Instant::now() < deadline, "the page opens");
         thread::sleep(Duration::from_millis(50));
     }
@@ -2470,21 +2476,27 @@ fn the_page_of_this_machine_is_on_the_loopback_listener_and_its_setup_code_comes
         let on_six = |path: &str, host: &str| {
             status_of(six, &format!("GET {path} HTTP/1.1\r\nHost: {host}"), "")
         };
-        assert!(on_six("/approve", &format!("localhost:{port}")).starts_with("HTTP/1.1 200"));
-        assert!(on_six("/approve", &format!("[::1]:{port}")).starts_with("HTTP/1.1 200"));
-        assert!(on_six("/approve", &format!("rebound.example:{port}")).starts_with("HTTP/1.1 403"));
+        assert!(on_six("/auth/passkeys", &format!("localhost:{port}")).starts_with("HTTP/1.1 200"));
+        assert!(on_six("/auth/passkeys", &format!("[::1]:{port}")).starts_with("HTTP/1.1 200"));
+        assert!(
+            on_six("/auth/passkeys", &format!("rebound.example:{port}"))
+                .starts_with("HTTP/1.1 403")
+        );
     }
 
     // The page and its cards answer the listener's own two names, with no token, and no other name.
     for own in [format!("localhost:{port}"), format!("127.0.0.1:{port}")] {
-        assert!(get("/approve", &own).starts_with("HTTP/1.1 200"), "{own}");
+        assert!(
+            get("/auth/passkeys", &own).starts_with("HTTP/1.1 200"),
+            "{own}"
+        );
         assert!(
             get("/approve/plans", &own).starts_with("HTTP/1.1 200"),
             "{own}"
         );
     }
     let rebound = format!("rebound.example:{port}");
-    assert!(get("/approve", &rebound).starts_with("HTTP/1.1 403"));
+    assert!(get("/auth/passkeys", &rebound).starts_with("HTTP/1.1 403"));
     assert!(get("/approve/plans", &rebound).starts_with("HTTP/1.1 403"));
 
     // A POST needs the page's exact origin. The same page opened at the IP address is another origin, and so is a
@@ -2536,7 +2548,7 @@ fn the_page_of_this_machine_is_on_the_loopback_listener_and_its_setup_code_comes
     let printed: Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
     let code = printed["code"].as_str().expect("a code");
     assert!(code.len() == 8 && code.bytes().all(|b| b.is_ascii_digit()));
-    assert_eq!(printed["page"], json!(format!("{origin}/approve")));
+    assert_eq!(printed["page"], json!(format!("{origin}/auth/passkeys")));
     assert_eq!(printed["expiresInSeconds"], json!(600));
     assert!(
         !String::from_utf8_lossy(&out.stderr).contains(code),
@@ -2615,7 +2627,7 @@ fn status_says_whether_changes_are_on_which_page_approves_and_what_to_do_next_fr
         value["approvalOrigin"] = json!(format!("http://localhost:{}", at.port()));
     });
     let port = at.port();
-    let page = format!("http://localhost:{port}/approve");
+    let page = format!("http://localhost:{port}/auth/passkeys");
     let node = scratch.at("node.json");
     let command = format!(
         "arca setup-code --config {}",
@@ -2674,7 +2686,7 @@ fn status_says_whether_changes_are_on_which_page_approves_and_what_to_do_next_fr
     // The page itself names the exact line for a machine with no screen, with this node's config by its whole path.
     let html = reply_of(
         at,
-        &format!("GET /approve HTTP/1.1\r\nHost: localhost:{port}"),
+        &format!("GET /auth/passkeys HTTP/1.1\r\nHost: localhost:{port}"),
         "",
     );
     assert!(
@@ -2810,7 +2822,7 @@ fn while_another_program_holds_the_ports_other_loopback_address_the_page_is_clos
     let closed = format!(
         "this node does not hold [::1]:{port} (address in use: another program holds this port)"
     );
-    for path in ["/approve", "/approve/plans"] {
+    for path in ["/auth/passkeys", "/approve/plans"] {
         let reply = get(path);
         assert!(reply.starts_with("HTTP/1.1 503"), "{path}: {reply}");
         assert!(reply.contains("\"refusal\":\"page_closed\""), "{reply}");
@@ -2849,7 +2861,7 @@ fn while_another_program_holds_the_ports_other_loopback_address_the_page_is_clos
     // terminal gets its code.
     drop(held);
     let deadline = Instant::now() + LISTEN_WAIT;
-    while !get("/approve").starts_with("HTTP/1.1 200") {
+    while !get("/auth/passkeys").starts_with("HTTP/1.1 200") {
         assert!(
             Instant::now() < deadline,
             "the page opens once both addresses are the node's: {}",

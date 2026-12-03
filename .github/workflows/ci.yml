@@ -111,7 +111,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The pool's image has no Node. The same pinned Node as the canvas job.
+      # The pool's image has no Node. The same pinned Node as the UI job.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24.11.0
@@ -201,8 +201,8 @@ jobs:
             if [ -r "$cgroup/$file" ]; then echo "$file:"; sed 's/^/  /' "$cgroup/$file"; fi
           done
 
-  canvas:
-    name: canvas node --test
+  ui:
+    name: arca-ui build and test
     needs: runners
     runs-on: ${{ fromJSON(needs.runners.outputs.standard) }}
     timeout-minutes: 15
@@ -211,21 +211,26 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: packages/arca-canvas-dsh
+        working-directory: packages/arca-ui
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The Node the package's README develops with. On the pool it lands in the runner's tool cache, which is kept.
+      # On the pool the pinned Node lives in the runner's persistent tool cache.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24.11.0
           package-manager-cache: false
       - name: Caches
         working-directory: .
-        run: scripts/ci-setup.sh canvas
+        run: scripts/ci-setup.sh ui
+      - name: Verify and build the committed UI bundle
+        run: |
+          node scripts/build.mjs --check
+          npm run build
+          node scripts/build.mjs --check
       - name: npm ci
-        run: npm ci
+        run: npm ci --no-audit --no-fund
       # The rendering tests drive the Chromium that the pinned Playwright names. Its system libraries are installed
       # with apt, because a pool job starts from a fresh image.
       - name: Chromium
@@ -236,8 +241,8 @@ jobs:
       # after 90 seconds and named, and the run then ends although the test left a server or a browser open: without
       # --test-force-exit Node names the test and still waits for what it left. The cost of that flag: a file whose
       # tests all pass but which leaves something open no longer holds the run up, so that kind of leak is not seen.
-      - name: node --test
-        run: node --test --test-timeout=90000 --test-force-exit ${CANVAS_TEST_CONCURRENCY:+--test-concurrency="$CANVAS_TEST_CONCURRENCY"}
+      - name: UI tests
+        run: node --test --test-timeout=90000 --test-force-exit ${UI_TEST_CONCURRENCY:+--test-concurrency="$UI_TEST_CONCURRENCY"} test/*.test.mjs
 
   # The aarch64 release binary, built as the release builds it and checked, and published nowhere: a build that cannot
   # work on the arm64 runner shows here, on the pull request, and not as a release that stops. It runs on GitHub's own

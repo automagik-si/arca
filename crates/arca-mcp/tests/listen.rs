@@ -1335,10 +1335,10 @@ fn the_services_socket_gives_its_peer_only_what_the_token_gives_and_serves_no_ap
     // The approval page's paths are not on this socket, with a token or without one: 404, and no page. A request
     // that carries an Origin, as the page's own POSTs do, is 403 before its path is looked at.
     for (method, target) in [
-        ("GET", "/approve"),
+        ("GET", "/auth/passkeys"),
         ("GET", "/approve/plans"),
         ("GET", "/approve/passkeys"),
-        ("GET", "/approve/canvas"),
+        ("GET", "/ap/example"),
         ("POST", "/approve/decline"),
         ("POST", "/approve/approve"),
         ("POST", "/approve/setup-code"),
