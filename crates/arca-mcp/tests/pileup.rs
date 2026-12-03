@@ -279,6 +279,7 @@ fn reads_by_other_tokens_and_every_write_run_on_their_own() {
     fx.give_up(&fx.doctor, "write_probe", json!({ "name": "a" }), PATIENCE);
     fx.give_up(&fx.doctor, "write_probe", json!({ "name": "a" }), PATIENCE);
     Fixture::settle(&fx.writes, 2);
+    Fixture::settle(&fx.started, 2);
     let (reads, writes) = (
         fx.started.load(Ordering::SeqCst),
         fx.writes.load(Ordering::SeqCst),
