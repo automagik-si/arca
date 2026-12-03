@@ -1537,16 +1537,22 @@ fn end_cgroup(root: &Path, group: &Path) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+    remove_cgroup_until(until, || fs::remove_dir(group)).map_err(|error| named(group, error))
+}
+
+fn remove_cgroup_until(
+    until: Instant,
+    mut remove: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
     loop {
-        match fs::remove_dir(group) {
-            Ok(()) => return Ok(()),
+        match remove() {
             Err(error)
                 if error.raw_os_error() == Some(rustix::io::Errno::BUSY.raw_os_error())
                     && Instant::now() <= until =>
             {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            Err(error) => return Err(named(group, error)),
+            result => return result,
         }
     }
 }

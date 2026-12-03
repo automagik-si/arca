@@ -192,6 +192,20 @@ fn mapped(image: &str) -> Result<Option<PathBuf>, String> {
         .transpose()
 }
 
+fn unmap_disk(
+    image: &str,
+    mut mapped: impl FnMut(&str) -> Result<Option<PathBuf>, String>,
+    unmap: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(device) = mapped(image)? {
+        unmap(&device)?;
+        if mapped(image)?.is_some() {
+            return Err(format!("the workspace disk {image} is still mapped"));
+        }
+    }
+    Ok(())
+}
+
 fn install_disk(root: &Path, device: &Path, uid: u32, gid: u32) -> Result<(), String> {
     use rustix::fs::{CWD, FileType, Mode, mknodat};
     let meta = fs::metadata(device).map_err(|error| format!("RBD block device: {error}"))?;
@@ -563,7 +577,7 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
             wait_for_exit(cgroups, &group, id)?;
             if lock.is_some() {
                 // Removal of a populated cgroup fails. Cleanup must never signal the group.
-                match fs::remove_dir(&group) {
+                match remove_cgroup_until(Instant::now() + END_WAIT, || fs::remove_dir(&group)) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     result => result.map_err(|error| format!("{}: {error}", group.display()))?,
                 }
@@ -571,12 +585,9 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
                 remove_jail(&jail)?;
             }
             let image = format!("ws-{id}");
-            if let Some(device) = mapped(&image)? {
-                sh("rbd", &rbd_args("unmap", &device.to_string_lossy()))?;
-                if mapped(&image)?.is_some() {
-                    return Err(format!("the workspace disk {image} is still mapped"));
-                }
-            }
+            unmap_disk(&image, mapped, |device| {
+                sh("rbd", &rbd_args("unmap", &device.to_string_lossy()))
+            })?;
             if matches!(command, WorkspaceCommand::Remove(_)) {
                 sh("rbd", &rbd_args("rm", &image))?;
             }
@@ -588,6 +599,43 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_busy_cgroup_removal() {
+        let mut attempts = 0;
+        remove_cgroup_until(Instant::now() + END_WAIT, || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(rustix::io::Errno::BUSY.into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn unmap_rejects_a_disk_that_remains_mapped() {
+        let mut unmapped = false;
+        let result = unmap_disk(
+            "ws-example",
+            |image| {
+                assert_eq!(image, "ws-example");
+                Ok(Some("/dev/rbd1".into()))
+            },
+            |device| {
+                assert_eq!(device, Path::new("/dev/rbd1"));
+                unmapped = true;
+                Ok(())
+            },
+        );
+        assert!(unmapped);
+        assert_eq!(
+            result,
+            Err("the workspace disk ws-example is still mapped".into())
+        );
+    }
 
     #[test]
     fn kill_identity_requires_the_workspaces_root_and_executable() {
