@@ -56,7 +56,7 @@ impl fmt::Display for Error {
             ),
             Self::ProtectedDnsRecord(hostname) => write!(
                 f,
-                "{hostname}: Cloudflare routing manages only CNAME records below the zone apex"
+                "{hostname}: Cloudflare routing manages only CNAME records"
             ),
             Self::UnmanagedDnsRecord(hostname) => write!(
                 f,
@@ -401,7 +401,7 @@ impl Client {
         if !adoptable && records.iter().any(|record| record["comment"] != marker) {
             return Err(Error::UnmanagedDnsRecord(hostname.into()));
         }
-        if apex || records.iter().any(|record| record["type"] != "CNAME") {
+        if records.iter().any(|record| record["type"] != "CNAME") {
             return Err(Error::ProtectedDnsRecord(hostname.into()));
         }
         let records = records

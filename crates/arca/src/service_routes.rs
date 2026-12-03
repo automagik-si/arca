@@ -418,7 +418,7 @@ impl ServiceHandler {
             validate_cloudflare_port(&edge, &config)?;
             if let Some((_, connector)) = service_entries(entries)
                 .into_iter()
-                .find(|(_, cfg)| cfg.name == config.tunnel_service)
+                .find(|(_, cfg)| cfg.tenant.is_none() && cfg.name == config.tunnel_service)
                 && !super::service_wiring::cloudflare_connector(&self.cfg, &connector)
             {
                 return Err(service_refused(

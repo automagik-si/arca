@@ -6517,6 +6517,8 @@ Only `public` routes are written to the tunnel and public DNS. Check `caddy_relo
   Caddy. A name that already has a route is pointed at the new instance and port: that is how a route is moved by hand.
   It runs from a proposal the owner approves (its card names the address, the instance, the port, the reach in words and
   the edge that serves it), or directly for a `doctor` token, as `service_connect` does.
+  An explicit `"adopt_unmanaged_dns": false` is valid for every reach. Setting it to `true` requires public reach
+  and a configured Cloudflare tunnel.
 - **`route_remove`** `{"hostname": "app.example.com"}`: the site leaves the edge's config, Caddy is reloaded and the
   edge's rules no longer open the instance's port for it. If this was the last route to a workspace port, its
   workspace firewall grant is also removed. A name with no route still has
@@ -6571,22 +6573,23 @@ start the connector. Set `CLOUDFLARE_INGRESS_TOKEN` on the edge with tunnel writ
 The edge falls back to `CLOUDFLARE_API_TOKEN` when the ingress token is absent.
 
 Call `edge_cloudflare_configure` with `accountId`, `tunnelId`, and `tunnelService`. The connector forwards the original
-hostname to the edge over HTTP on the internal service network. The default listener port is 8080, and only the
-named, linked connector can reach it. `lan` and `private` routes use the host HTTPS listener on port 443. `tailnet`
-routes use the embedded Tailscale listener.
+hostname to the edge over HTTP on the internal service network. The default listener port is 8080, and only the named,
+linked node connector can reach it. `lan` and `private` routes use the host HTTPS listener on port 443. `tailnet` routes
+use the embedded Tailscale listener.
 
 When a public route changes, Arca applies the edge configuration and firewall first, then updates the tunnel's ingress
-and creates or removes a proxied CNAME. A DNS record must carry this node's ownership comment before Arca can update or
-delete it. A conflict or API failure keeps the local desired state and returns `cloudflareSynced: false` with a
-`cloudflareNote`. Retry the same route change after correcting the cause. After an application's address changes, run `ingress_sync` to refresh the edge's backends. The tunnel keeps pointing to the edge.
+and manages a proxied CNAME, including at the zone apex. During ordinary reconciliation, Arca updates or deletes a
+CNAME only when it carries this node's ownership comment. A conflict or API failure keeps the local desired state and
+returns `cloudflareSynced: false` with a `cloudflareNote`. Retry the same route change after correcting the cause.
+After an application's address changes, run `ingress_sync` to refresh the edge's backends. The tunnel keeps pointing
+to the edge.
 
 To migrate a hand-managed CNAME for a public hostname, add its route with `"adopt_unmanaged_dns": true`.
 For routes already recorded, use `ingress_sync {"adopt_hostnames":["app.example.com"]}` with the
 hostnames to migrate. Each hostname must match a current public route. Arca reconciles the dedicated
 tunnel and updates the exact CNAME in place, points it to the tunnel, and stamps the node's
 `arca-managed` ownership comment. The opt-in applies only to this call. Other unmanaged records still
-cause a conflict, including CNAMEs managed by another node. Cloudflare DNS reconciliation protects
-zone-apex records and record types other than CNAME.
+cause a conflict, including zone-apex CNAMEs, CNAMEs managed by another node, and records of other types.
 
 `edge_cloudflare_configure` with `{"clear": true}` clears local settings and closes the internal listener. To remove a
 hostname from Cloudflare as well, remove its route and confirm synchronization before clearing the settings.

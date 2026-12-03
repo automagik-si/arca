@@ -1136,6 +1136,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_apex_route_creates_keeps_and_removes_its_cname_without_adopting() {
+        const APEX: &str = "example.com";
+        let rig = rig();
+        let managed = json!({
+            "type":"CNAME", "name":APEX, "content":format!("{TUNNEL}.cfargotunnel.com"),
+            "proxied":true, "ttl":1, "comment":format!("arca-managed:{}", rig.tag()),
+        });
+        let mut held = managed.clone();
+        held["id"] = json!(DNS);
+        let mut unmanaged = held.clone();
+        unmanaged.as_object_mut().unwrap().remove("comment");
+        let exchange = |records| {
+            [
+                ok(json!({})),
+                ok(json!([{"name":APEX,"id":ZONE}])),
+                ok(records),
+            ]
+        };
+        let responses = exchange(json!([]))
+            .into_iter()
+            .chain([ok(json!({}))])
+            .chain(exchange(json!([held])))
+            .chain(exchange(json!([held])))
+            .chain([ok(json!({}))])
+            .chain(exchange(json!([unmanaged])));
+        let received = run_against_mock(responses, move || {
+            rig.configure();
+            rig.set_token();
+            let mut args = public_route(APEX);
+            let created = rig.call("route_add", args.clone());
+            assert_eq!(created["cloudflareSynced"], true, "{created}");
+            let kept = rig.call("route_add", args.clone());
+            assert_eq!(kept["cloudflareSynced"], true, "{kept}");
+            let removed = rig.call("route_remove", json!({"hostname":APEX}));
+            assert_eq!(removed["removed"], true);
+            assert_eq!(removed["cloudflareSynced"], true, "{removed}");
+            let status = rig.call("ingress_status", json!({}));
+            assert_eq!(status["cloudflare"]["pending_dns_removals"], json!([]));
+
+            args["adopt_unmanaged_dns"] = json!(true);
+            let refused = rig.call("route_add", args);
+            assert_eq!(refused["cloudflareSynced"], false);
+            assert!(
+                refused["cloudflareNote"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unmanaged_dns_record")
+            );
+        })
+        .await;
+        let dns_mutations: Vec<_> = received
+            .into_iter()
+            .filter(|(method, path, _)| *method != Method::GET && path.contains("/dns_records"))
+            .collect();
+        assert_eq!(
+            dns_mutations,
+            [
+                (Method::POST, format!("/zones/{ZONE}/dns_records"), managed),
+                (
+                    Method::DELETE,
+                    format!("/zones/{ZONE}/dns_records/{DNS}"),
+                    Value::Null,
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn route_add_requires_opt_in_to_adopt_an_exact_cname() {
         const HOST: &str = "app.example.com";
         let rig = rig();

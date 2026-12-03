@@ -782,6 +782,77 @@ fn route_reach_modes_are_accepted_and_the_omitted_reach_stays_private() {
 }
 
 #[test]
+fn non_public_routes_accept_false_and_refuse_true_for_dns_adoption() {
+    let rig = edge_rig();
+    reload(&rig, 0);
+    rig.call("edge_tailnet_configure", json!({"nodeName":"edge"}))
+        .unwrap();
+    for reach in ["private", "lan", "tailnet"] {
+        let hostname = format!("{reach}.example.com");
+        let mut args = json!({
+            "hostname":hostname, "instance":"app", "project":"other", "port":8317,
+            "reach":reach, "adopt_unmanaged_dns":true,
+        });
+        assert!(matches!(
+            rig.call("route_add", args.clone()),
+            Err(CallError::Invalid(message)) if message == "adopt_unmanaged_dns: requires public reach"
+        ));
+        assert!(record(&rig).find(&hostname).is_none());
+
+        args["adopt_unmanaged_dns"] = json!(false);
+        reload(&rig, 0);
+        let added = rig.call("route_add", args).unwrap();
+        assert_eq!(added["reach"], reach);
+        assert_eq!(added["applied"], true);
+        assert_eq!(record(&rig).find(&hostname).unwrap().reach.as_str(), reach);
+    }
+}
+
+#[test]
+fn edge_cloudflare_configure_ignores_tenant_services_with_the_connector_name() {
+    let rig = edge_rig();
+    rig.template("nats", nats_template());
+    rig.call("service_create", json!({"name":"peer","template":"nats"}))
+        .unwrap();
+    let mut tenant_service = rig.service_config("peer");
+    let tenant_id = "a".repeat(8);
+    tenant_service.name = "connector".into();
+    tenant_service.project = arca_kernel::ownership::tenant_project(&tenant_id, false);
+    tenant_service.tenant = Some(service::TenantRef {
+        id: tenant_id,
+        block: "192.0.2.16/29".into(),
+        front: None,
+        deploy: None,
+    });
+    tenant_service.instance = tenant_service.instance_name();
+    tenant_service.ipv4 = "192.0.2.18".into();
+    tenant_service.id = None;
+    let entry = arca::handlers::service_entry(
+        &tenant_service.entry_id(),
+        "arca.service",
+        json!(tenant_service),
+    );
+    rig.kernel
+        .lock()
+        .unwrap()
+        .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW)
+        .unwrap();
+
+    reload(&rig, 0);
+    let configured = rig
+        .call(
+            "edge_cloudflare_configure",
+            json!({
+                "accountId":"a".repeat(32), "tunnelId":"01234567-89ab-cdef-0123-456789abcdef",
+                "tunnelService":"connector",
+            }),
+        )
+        .unwrap();
+    assert_eq!(configured["applied"], true);
+    assert_eq!(record(&rig).cloudflare.unwrap().tunnel_service, "connector");
+}
+
+#[test]
 fn cloudflare_metadata_is_validated_and_only_the_linked_connector_gets_the_http_port() {
     let rig = edge_rig();
     let verb = "edge_cloudflare_configure";
