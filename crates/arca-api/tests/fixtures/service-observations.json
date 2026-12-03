@@ -808,7 +808,8 @@
                     "type": "string"
                   },
                   "version": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
                   }
                 },
                 "required": [
@@ -825,7 +826,8 @@
                     "type": "string"
                   },
                   "version": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
                   }
                 },
                 "required": [
@@ -842,7 +844,8 @@
                     "type": "string"
                   },
                   "version": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
                   }
                 },
                 "required": [

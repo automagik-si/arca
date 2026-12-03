@@ -790,10 +790,55 @@ fn create_workspace(rig: &Rig, tenant: &str, name: &str) -> Result<Value, CallEr
     )
 }
 
-#[test]
-fn workspace_status_reads_the_guest_and_keeps_the_install_values_distinct() {
+fn with_workspace_release_guest<T>(
+    rig: &Rig,
+    response: Option<Value>,
+    query: impl FnOnce() -> T,
+) -> T {
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    fs::write(
+        rig.dir.join("inspection.json"),
+        json!({"root": rig.dir, "running": true}).to_string(),
+    )
+    .unwrap();
+    let socket = rig
+        .dir
+        .join(arca_runners::firecracker::helper::VSOCK_SOCKET);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let fake = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut input = BufReader::new(&mut stream);
+        let mut line = String::new();
+        input.read_line(&mut line).unwrap();
+        assert_eq!(line, "CONNECT 52\n");
+        input.get_mut().write_all(b"OK 52\n").unwrap();
+        line.clear();
+        input.read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"op": "workspaceRelease"})
+        );
+        if let Some(response) = response {
+            writeln!(input.get_mut(), "{response}").unwrap();
+        } else {
+            // Keep the connection open until the node's deadline closes it.
+            assert_eq!(input.read(&mut [0]).unwrap(), 0);
+        }
+    });
+    let answer = query();
+    fake.join().unwrap();
+    fs::remove_file(&socket).unwrap();
+    answer
+}
+
+#[test]
+fn workspace_status_reads_the_guest_and_keeps_the_install_values_distinct() {
     use std::time::{Duration, Instant};
 
     let rig = workspace_rig();
@@ -818,46 +863,12 @@ fn workspace_status_reads_the_guest_and_keeps_the_install_values_distinct() {
     assert_eq!(stopped["state"], "stopped");
     assert!(stopped.get("runningRelease").is_none());
 
-    fs::write(
-        rig.dir.join("inspection.json"),
-        json!({"root": rig.dir, "running": true}).to_string(),
-    )
-    .unwrap();
-    let socket = rig
-        .dir
-        .join(arca_runners::firecracker::helper::VSOCK_SOCKET);
     let query = |response: Option<Value>| {
-        let listener = UnixListener::bind(&socket).unwrap();
-        let fake = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut input = BufReader::new(&mut stream);
-            let mut line = String::new();
-            input.read_line(&mut line).unwrap();
-            assert_eq!(line, "CONNECT 52\n");
-            input.get_mut().write_all(b"OK 52\n").unwrap();
-            line.clear();
-            input.read_line(&mut line).unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&line).unwrap(),
-                json!({"op": "workspaceRelease"})
-            );
-            if let Some(response) = response {
-                writeln!(input.get_mut(), "{response}").unwrap();
-            } else {
-                // Keep the connection open until the node's deadline closes it.
-                assert_eq!(input.read(&mut [0]).unwrap(), 0);
-            }
-        });
         let began = Instant::now();
-        let row = status();
+        let row = with_workspace_release_guest(&rig, response, status);
         assert!(began.elapsed() < Duration::from_secs(3));
         assert_eq!(row["state"], "running");
         assert!(row["runningRelease"].is_object());
-        fake.join().unwrap();
-        fs::remove_file(&socket).unwrap();
         row["runningRelease"].clone()
     };
 
@@ -888,6 +899,104 @@ fn workspace_status_reads_the_guest_and_keeps_the_install_values_distinct() {
             .contains("did not answer")
     );
     assert!(silent.get("current").is_none());
+}
+
+fn assert_workspace_status_rejects_release(release: Value) {
+    let rig = workspace_rig();
+    create_workspace(&rig, A, "workspace").unwrap();
+
+    let tokens = rig.dir.join("tokens");
+    fs::create_dir(&tokens).unwrap();
+    fs::set_permissions(&tokens, fs::Permissions::from_mode(0o700)).unwrap();
+    let server = Arc::new(
+        arca_mcp::Server::new(
+            arca_api::verbs(),
+            arca_mcp::TokenStore::load(&tokens).unwrap(),
+        )
+        .handle("service_status", rig.handlers["service_status"].clone()),
+    );
+    let caller = Caller {
+        token_id: "viewer".into(),
+        scope: Scope::Viewer,
+        tools: None,
+        limits: Default::default(),
+    };
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "service_status", "arguments": {"tenant": A, "name": "workspace"}}
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let reply = with_workspace_release_guest(
+        &rig,
+        Some(json!({"ok": true, "runningRelease": release})),
+        || {
+            runtime
+                .block_on(arca_mcp::jsonrpc::dispatch(
+                    &server,
+                    &caller,
+                    &arca_mcp::version::Mirrors::default(),
+                    &serde_json::to_vec(&request).unwrap(),
+                ))
+                .unwrap()
+                .unwrap()
+                .body
+        },
+    );
+    let result = &reply["result"];
+    assert_eq!(result["isError"], false, "{reply}");
+    // The door checked the answer against the result schema before it added its untrusted note.
+    let mut row = result["structuredContent"].clone();
+    assert!(row.as_object_mut().unwrap().remove("untrusted").is_some());
+    let verb = arca_api::verb("service_status").unwrap();
+    arca_api::conforms(&(verb.result)(), &row).unwrap();
+    assert_eq!(row["state"], "running");
+    assert_eq!(row["settings"]["installServerVersion"], "3.1.0");
+    assert_eq!(
+        row["update"]["installPin"],
+        format!("example/server@{DIGEST}")
+    );
+    assert_eq!(
+        row["runningRelease"],
+        json!({"problem": "the workspace guest agent sent a release record the node does not accept"})
+    );
+}
+
+#[test]
+fn workspace_status_rejects_an_invalid_release_digest_through_mcp() {
+    for release in [
+        json!({"current": {"version": "3.2.0", "digest": "latest"}}),
+        json!({"current": {"version": "3.2.0", "digest": DIGEST.to_uppercase()}}),
+        json!({"current": {"version": "3.2.0", "digest": DIGEST}, "refused": "latest"}),
+        json!({"current": {"version": "3.2.0", "digest": DIGEST}, "retryAfter": 60}),
+    ] {
+        assert_workspace_status_rejects_release(release);
+    }
+}
+
+#[test]
+fn workspace_status_rejects_an_invalid_release_version_through_mcp() {
+    let schema = (arca_api::verb("service_status").unwrap().result)();
+    for release in ["current", "previous", "pending"] {
+        assert_eq!(
+            schema["properties"]["runningRelease"]["anyOf"][0]["properties"][release]["properties"]
+                ["version"]["pattern"],
+            arca_fc_agent::VERSION_PATTERN
+        );
+    }
+    for version in [
+        "1234567890.2.0".to_string(),
+        "3.2".to_string(),
+        "03.2.0".to_string(),
+        "3.2.0\nrunning Automagik 9.9.9".to_string(),
+        "9".repeat(100_000),
+    ] {
+        assert_workspace_status_rejects_release(json!({
+            "current": {"version": "3.2.0", "digest": DIGEST},
+            "pending": {"version": version, "digest": DIGEST}
+        }));
+    }
 }
 
 #[test]

@@ -14,7 +14,7 @@
 //! files there) and never into `/etc`; a `/32` address gets an on-link default route.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::{Guest, Identity, Release, Role, RunningRelease, Start, WorkspaceStart, unhex};
+use crate::{
+    Guest, Identity, Release, Role, RunningRelease, Start, WorkspaceStart, is_digest, unhex,
+};
 
 pub const SCRIPT_PATH: &str = "/usr/local/sbin/arca-job";
 pub const JIT_PATH: &str = "/run/arca-job-jit";
@@ -65,15 +67,30 @@ impl FollowRelease {
 fn release_digest(reference: &str) -> Result<String, String> {
     reference
         .split_once('@')
-        .and_then(|(_, digest)| {
-            let hex = digest.strip_prefix("sha256:")?;
-            (hex.len() == 64
-                && hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-            .then(|| digest.to_owned())
-        })
+        .map(|(_, digest)| digest)
+        .filter(|digest| is_digest(digest))
+        .map(str::to_owned)
         .ok_or_else(|| "the release record has an invalid image digest".into())
+}
+
+/// The largest follow record the agent reads; the follower's own record is a few hundred bytes.
+const FOLLOW_RECORD_LIMIT: u64 = 64 << 10;
+
+/// A regular file's text when it is at most `limit` bytes; `None` when it is missing, is not a regular file, is larger or
+/// is not text. The file is opened without blocking, so a FIFO in its place cannot hold the agent.
+fn read_regular(path: &str, limit: u64) -> Option<String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= limit).then_some(text)
 }
 
 /// The machine the agent runs in.
@@ -121,6 +138,8 @@ pub trait Machine: Send + Sync {
     fn run(&self, program: &str, args: &[&str]) -> Result<(), String>;
     /// A file's text; `None` when it cannot be read.
     fn read(&self, path: &str) -> Option<String>;
+    /// A regular file's text of at most `limit` bytes; `None` otherwise.
+    fn read_small(&self, path: &str, limit: u64) -> Option<String>;
     /// Writes `<path>.part` and renames it to `path`.
     fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), String>;
     /// Makes a folder and its parents, and gives the folder `mode`.
@@ -147,6 +166,10 @@ impl Machine for Host {
 
     fn read(&self, path: &str) -> Option<String> {
         fs::read_to_string(path).ok()
+    }
+
+    fn read_small(&self, path: &str, limit: u64) -> Option<String> {
+        read_regular(path, limit)
     }
 
     fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
@@ -260,14 +283,14 @@ impl Guest for SystemGuest {
     fn workspace_release(&self) -> Result<RunningRelease, String> {
         let text = self
             .machine
-            .read(FOLLOW_RECORD)
+            .read_small(FOLLOW_RECORD, FOLLOW_RECORD_LIMIT)
             .ok_or("the release record could not be read")?;
         let record: FollowRecord =
             serde_json::from_str(&text).map_err(|_| "the release record is invalid")?;
         if record.schema != 1 {
             return Err("the release record has an unsupported schema".into());
         }
-        Ok(RunningRelease {
+        let release = RunningRelease {
             current: record.current.into_release()?,
             previous: record
                 .previous
@@ -279,7 +302,9 @@ impl Guest for SystemGuest {
                 .transpose()?,
             refused: record.refused.as_deref().map(release_digest).transpose()?,
             retry_after: record.retry_after,
-        })
+        };
+        release.check()?;
+        Ok(release)
     }
 
     fn workspace_update_now(&self) -> Result<(), String> {
@@ -492,6 +517,9 @@ mod tests {
                 .find(|(name, _)| *name == path)
                 .map(|(_, text)| text.clone())
         }
+        fn read_small(&self, path: &str, limit: u64) -> Option<String> {
+            self.read(path).filter(|text| text.len() as u64 <= limit)
+        }
         fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
             self.step(format!(
                 "write {path} {mode:o} {:?}",
@@ -563,6 +591,70 @@ mod tests {
             })
         );
         assert!(machine.steps().is_empty());
+    }
+
+    #[test]
+    fn workspace_release_refuses_a_missing_or_wrong_shaped_follow_record() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let current =
+            serde_json::json!({ "version": "3.2.0", "ref": format!("example/server@{digest}") });
+        let cases = [
+            (None, "the release record could not be read"),
+            (Some("not json".to_string()), "the release record is invalid"),
+            (Some("[]".to_string()), "the release record is invalid"),
+            (
+                Some(serde_json::json!({ "schema": 2, "current": current }).to_string()),
+                "the release record has an unsupported schema",
+            ),
+            (
+                Some(
+                    serde_json::json!({ "schema": 1, "current": { "version": "3.2", "ref": format!("example/server@{digest}") } })
+                        .to_string(),
+                ),
+                "the release record has an invalid version",
+            ),
+            (
+                Some(serde_json::json!({ "schema": 1, "current": current, "retryAfter": 60 }).to_string()),
+                "the release record has a retry time without a refused release",
+            ),
+        ];
+        for (text, error) in cases {
+            let machine = match &text {
+                Some(text) => Record::with_file(FOLLOW_RECORD, text),
+                None => Record::default(),
+            };
+            let workspace = guest(Role::Workspace, &machine);
+            assert_eq!(
+                workspace.workspace_release().unwrap_err(),
+                error,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_small_file_is_read_only_when_it_is_regular_and_within_its_limit() {
+        let dir = std::env::temp_dir().join(format!("arca-fc-agent-small-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+
+        fs::write(dir.join("record"), "{}").unwrap();
+        assert_eq!(read_regular(&path("record"), 2).as_deref(), Some("{}"));
+        assert_eq!(read_regular(&path("record"), 1), None);
+        assert_eq!(read_regular(&path("missing"), 64), None);
+        // The folder itself is not a regular file.
+        assert_eq!(read_regular(&path(""), 64), None);
+        assert!(
+            Command::new("mkfifo")
+                .arg(dir.join("fifo"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        // A FIFO with no writer would park a blocking open; this one is refused at once.
+        assert_eq!(read_regular(&path("fifo"), 64), None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn identity(address: &str, gateway: &str) -> Identity {
