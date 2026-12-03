@@ -18,5 +18,8 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
+[dev-dependencies]
+rustix = { workspace = true, features = ["net"] }
+
 [lints]
 workspace = true

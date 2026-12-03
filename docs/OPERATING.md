@@ -6970,16 +6970,24 @@ readiness wait.
 Stop asks the guest to stop workspace services, sync and unmount its data disk, and shut down. This also works
 after a partial start, including one that failed before configuring the relay. If the guest refuses, times out,
 or is unreachable, Arca requests a graceful shutdown through Firecracker's API and waits up to 30 seconds for
-exit. If the VM remains, Arca sends SIGKILL to the verified Firecracker process for that workspace. The
-response identifies the fallback and says when SIGKILL was used. Stop succeeds after the VM has exited, the jail
-is removed and the data disk is unmapped. Restart uses the same shutdown before starting the workspace again.
+exit. A confirmed timeout lets Arca send SIGKILL to the verified Firecracker process for that workspace. A helper
+failure while waiting during this fallback ends Stop with an error, with no SIGKILL. The response identifies the
+fallback and says when SIGKILL was used. Stop succeeds after the VM has exited, the jail is removed and the data
+disk is unmapped. Restart uses the same shutdown before starting the workspace again.
+
+`arca-fc-helper` is installed separately from Arca. The Arca self-updater leaves the helper in place, and the
+fallback recognizes the same timeout response from older helpers.
 
 ### Recovering a Firecracker workspace when Arca starts
 
 Arca considers a workspace for recovery only if `instance-actions.jsonl` contains an action that begins with
-that workspace's service ID and has no matching end. A workspace without such an action is logged and left
-alone. The latest unfinished Start or Restart requests a running workspace. An unfinished Stop requests a
-stopped workspace.
+that workspace's service ID and has no matching end. A newer action ending in `stopped`, `already_stopped`,
+`started`, or `restarted` supersedes older unfinished actions for that workspace. Arca closes those entries
+with a `superseded` end row, including entries from interrupted repairs. An `already_running` retry leaves
+an older unfinished action eligible for recovery because the guest may still be starting.
+
+Arca logs and leaves the workspace alone when no unfinished action remains after its last settled action.
+The latest remaining Start or Restart requests a running workspace. A remaining Stop requests a stopped workspace.
 
 With the workspace's Start lock held, Arca gives a running VM about 30 seconds to report guest readiness.
 As soon as the guest reports ready, Arca leaves it serving and records `recovered_running`, even if the

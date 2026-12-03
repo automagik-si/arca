@@ -4,7 +4,8 @@ umask 077
 
 if [[ $# == 0 ]]; then
   for scenario in slow-seed slow-update rate-limit previous commit-error unreadable-state \
-    seed-copy-error failed-check failed-state-check killed-check low-space update-now early-start-stop; do
+    seed-copy-error failed-check failed-state-check killed-check low-space update-now early-start-stop \
+    normal-stop failed-systemctl-stop; do
     "$BASH" "$0" "$scenario"
     printf 'ok - %s\n' "$scenario"
   done
@@ -99,6 +100,10 @@ systemctl() {
     'start arca-workspace-relay.socket arca-workspace-follow.timer') touch "$work/relay" ;;
     'start --no-block arca-workspace-follow.service') touch "$work/queued" ;;
     'stop arca-workspace-follow.timer arca-workspace-follow.service arca-workspace-start.service') ;;
+    'stop arca-workspace-relay.socket arca-workspace-relay.service arca-workspace-gate.service arca-workspace-dsh.service')
+      printf 'stop relay socket\n' >>"$work/shutdown"
+      return "$stop_status"
+      ;;
     'stop arca-workspace-relay.service arca-workspace-gate.service arca-workspace-dsh.service') ;;
     *) return 90 ;;
   esac
@@ -124,7 +129,8 @@ umount() {
   case $1 in
     "$work/run/arca/release") rm "$1" "$work/bound" ;;
     "$work/data")
-      test -f "$work/data-synced" && touch "$work/data-unmounted"
+      test -f "$work/data-synced" && touch "$work/data-unmounted" || return
+      printf 'unmount data\n' >>"$work/shutdown"
       ;;
     *) return 90 ;;
   esac
@@ -183,7 +189,10 @@ df() {
 cosign() { return 0; }
 skopeo() { touch "$work/fetched"; }
 sync() {
-  if [[ $* == "-f $work/data" ]]; then touch "$work/data-synced"; fi
+  if [[ $* == "-f $work/data" ]]; then
+    touch "$work/data-synced"
+    printf 'sync data\n' >>"$work/shutdown"
+  fi
 }
 date() {
   test "$*" = +%s || return 90
@@ -201,6 +210,7 @@ umoci() {
 export work launcher store image BASH_ENV=$work/bash-env
 export lane_version=3.9.0 lane_digest=$old healthy_after=0 unhealthy='' gate_unfenced=no
 export seed_error=no check_outcome=success free_bytes=$((8 * 1024 * 1024 * 1024)) fixture_now=1800000000
+export stop_status=0
 export -f systemctl mountpoint mount umount install curl cp df cosign skopeo sync date umoci make_payload
 printf 'launch URL\n' >"$work/data/automagik/gate-view/launch-url"
 
@@ -370,6 +380,21 @@ case $1 in
     rm "$work/data-synced"
     "$launcher" stop
     test ! -e "$work/data-synced"
+    ;;
+  normal-stop|failed-systemctl-stop)
+    "$launcher" boot
+    assert_serving "$old_package"
+    mkdir -p "$work/run/systemd/system/arca-workspace-relay.socket.d"
+    printf '[Socket]\nListenStream=3082\n' \
+      >"$work/run/systemd/system/arca-workspace-relay.socket.d/listen.conf"
+    if [[ $1 == failed-systemctl-stop ]]; then stop_status=5; fi
+    status=0
+    "$launcher" stop || status=$?
+    test "$status" = "$stop_status"
+    diff -u <(printf '%s\n' 'stop relay socket' 'sync data' 'unmount data') "$work/shutdown"
+    test ! -e "$ready"
+    test ! -e "$work/bound"
+    test -f "$work/data-unmounted"
     ;;
   *) exit 92 ;;
 esac

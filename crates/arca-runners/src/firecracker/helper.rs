@@ -1,7 +1,7 @@
 //! The root helper as the launcher sees it: its command set ([`arca_fc_helper`], re-exported here) and whoever runs
 //! a command ([`Helper`]): [`ExecHelper`] runs the `arca-fc-helper` binary, the tests give a fake one.
 
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 
 pub use arca_fc_helper::*;
 
@@ -11,6 +11,12 @@ use crate::launcher::LaunchError;
 pub trait Helper: Send + Sync + 'static {
     /// Runs one command and returns what it printed.
     fn run(&self, command: &Command) -> Result<String, LaunchError>;
+
+    /// Waits for the workspace to exit. Returns false only for a confirmed timeout.
+    fn wait_for_workspace_exit(&self, id: &str) -> Result<bool, LaunchError> {
+        let answer = self.run(&Command::Workspace(WorkspaceCommand::Wait(id.into())))?;
+        exited(&answer)
+    }
 }
 
 /// Runs `arca-fc-helper` (with a prefix such as `sudo -n` when the kernel is not root).
@@ -28,27 +34,55 @@ impl ExecHelper {
         }
         Ok(Self { program })
     }
+
+    fn output(&self, args: &[String]) -> Result<Output, LaunchError> {
+        std::process::Command::new(&self.program[0])
+            .args(&self.program[1..])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| LaunchError(format!("the root helper {}: {error}", self.program[0])))
+    }
 }
 
 impl Helper for ExecHelper {
     fn run(&self, command: &Command) -> Result<String, LaunchError> {
-        let output = std::process::Command::new(&self.program[0])
-            .args(&self.program[1..])
-            .args(command.args())
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| {
-                LaunchError(format!("the root helper {}: {error}", self.program[0]))
-            })?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(LaunchError(format!(
-                "the root helper's {} failed ({}): {}",
-                command.args()[0],
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )))
+        let args = command.args();
+        let output = self.output(&args)?;
+        answer(&args[0], &output)
+    }
+
+    fn wait_for_workspace_exit(&self, id: &str) -> Result<bool, LaunchError> {
+        let args = Command::Workspace(WorkspaceCommand::Wait(id.into())).args();
+        let output = self.output(&args)?;
+        // Older helpers use exit 1 for timeouts and runtime failures alike. Match the full
+        // diagnostic for this workspace so only the timeout can lead to Kill.
+        if output.status.code() == Some(1)
+            && String::from_utf8_lossy(&output.stderr).trim_end()
+                == format!("arca-fc-helper: workspace: {}", shutdown_timeout(id))
+        {
+            return Ok(false);
         }
+        exited(&answer(&args[0], &output)?)
+    }
+}
+
+fn answer(command: &str, output: &Output) -> Result<String, LaunchError> {
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(LaunchError(format!(
+            "the root helper's {command} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+fn exited(answer: &str) -> Result<bool, LaunchError> {
+    if answer.trim().is_empty() {
+        Ok(true)
+    } else {
+        Err(LaunchError("invalid workspace wait response".into()))
     }
 }

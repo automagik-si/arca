@@ -19,7 +19,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 mod workspace;
 pub use workspace::{
-    DATA_DISK, WORKSPACE_GATEWAY, WorkspaceCommand, WorkspaceNetwork, WorkspaceRule, workspace_tap,
+    DATA_DISK, WORKSPACE_GATEWAY, WorkspaceCommand, WorkspaceNetwork, WorkspaceRule,
+    shutdown_timeout, workspace_tap,
 };
 
 use serde::Deserialize;
