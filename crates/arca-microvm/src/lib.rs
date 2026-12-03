@@ -11,8 +11,13 @@ pub mod start;
 pub mod stop;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
-use arca_runners::firecracker::helper::{Command, Helper, WorkspaceCommand, WorkspaceNetwork};
+use arca_fc_agent::{Request, RunningRelease};
+use arca_runners::firecracker::api;
+use arca_runners::firecracker::helper::{
+    Command, Helper, VSOCK_SOCKET, WorkspaceCommand, WorkspaceNetwork,
+};
 use arca_runners::launcher::LaunchError;
 use serde::Deserialize;
 
@@ -27,6 +32,33 @@ pub struct Inspection {
     pub root: PathBuf,
     #[serde(default)]
     pub running: bool,
+}
+
+impl Inspection {
+    /// Ask a running guest once, without waiting for it to boot or inspecting its data disk.
+    pub fn running_release(&self) -> Option<Result<RunningRelease, &'static str>> {
+        self.running.then(|| {
+            let (reply, _) = api::agent_reply(
+                &self.root.join(VSOCK_SOCKET),
+                &Request::WorkspaceRelease,
+                Duration::from_secs(1),
+            )
+            .map_err(|_| "the workspace guest agent did not answer the release request")?;
+            if reply
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("not a request: unknown variant `workspaceRelease`"))
+            {
+                return Err("this workspace rootfs has an older guest agent that does not support release status");
+            }
+            if !reply.ok {
+                return Err("the workspace guest agent could not read the release record");
+            }
+            reply
+                .running_release
+                .ok_or("the workspace guest agent did not include a release record")
+        })
+    }
 }
 
 impl Workspace<'_> {

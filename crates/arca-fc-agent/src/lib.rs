@@ -44,6 +44,7 @@ pub enum Request {
     Status,
     WorkspaceStart(WorkspaceStart),
     WorkspaceReady,
+    WorkspaceRelease,
     WorkspaceUpdateNow,
     WorkspaceStop,
 }
@@ -107,10 +108,33 @@ impl Request {
             Self::Start(_) | Self::Wait { .. } | Self::Logs | Self::Status => Some(Role::Runner),
             Self::WorkspaceStart(_)
             | Self::WorkspaceReady
+            | Self::WorkspaceRelease
             | Self::WorkspaceUpdateNow
             | Self::WorkspaceStop => Some(Role::Workspace),
         }
     }
+}
+
+/// The Automagik follower's record, as read from the workspace's mounted data disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningRelease {
+    pub current: Release,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Release>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Release>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    /// Unix seconds, given when the follower has a retry deadline for the refused digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    pub version: String,
+    pub digest: String,
 }
 
 /// One answer. Fields a request does not use are absent.
@@ -124,6 +148,9 @@ pub struct Response {
     pub ready: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// `workspaceRelease`: the workspace follower's current release and any rollback or staging state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_release: Option<RunningRelease>,
     /// `wait`: the script's exit code; absent while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<i64>,
@@ -198,6 +225,9 @@ pub trait Guest: Send + Sync {
     fn workspace_ready(&self) -> bool {
         false
     }
+    fn workspace_release(&self) -> Result<RunningRelease, String> {
+        Err("workspace release status is unavailable".into())
+    }
     fn workspace_update_now(&self) -> Result<(), String> {
         Err("workspace release check is unavailable".into())
     }
@@ -266,6 +296,13 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
         Ok(Request::WorkspaceReady) => Response {
             ready: Some(guest.workspace_ready()),
             ..Response::done()
+        },
+        Ok(Request::WorkspaceRelease) => match guest.workspace_release() {
+            Ok(release) => Response {
+                running_release: Some(release),
+                ..Response::done()
+            },
+            Err(error) => Response::failed(error),
         },
         Ok(Request::WorkspaceUpdateNow) => match guest.workspace_update_now() {
             Ok(()) => Response::done(),

@@ -677,6 +677,32 @@ impl DataVolumeLocator {
     }
 }
 impl ServiceConfig {
+    fn is_automagik_workspace(&self) -> bool {
+        self.backend.is_some()
+            || matches!(
+                self.template.as_str(),
+                "automagik-workspace" | "cloud-automagik-workspace"
+            )
+    }
+
+    /// Guest settings shown in status. The install values have explicit names in this view.
+    pub(crate) fn display_settings(&self) -> Option<Value> {
+        let mut settings = self.vm.as_ref()?.guest_settings()?;
+        if self.is_automagik_workspace()
+            && let Some(settings) = settings.as_object_mut()
+        {
+            for (stored, displayed) in [
+                ("serverImage", "installServerImage"),
+                ("serverVersion", "installServerVersion"),
+            ] {
+                if let Some(value) = settings.remove(stored) {
+                    settings.insert(displayed.into(), value);
+                }
+            }
+        }
+        Some(settings)
+    }
+
     fn has_health_proxy(&self, port: u16) -> bool {
         self.lan.as_ref().is_some_and(|proxy| proxy.port == port)
             || self
@@ -3159,8 +3185,18 @@ pub fn update_view(
     template: Result<&Template, &TemplateError>,
 ) -> Option<Value> {
     let pin = created_pin(cfg, template.ok())?;
+    let pin_key = if cfg.is_automagik_workspace()
+        && template
+            .ok()
+            .and_then(|t| t.update.as_ref())
+            .is_some_and(|update| update.pin == "serverImage")
+    {
+        "installPin"
+    } else {
+        "pin"
+    };
     let unknown =
-        |problem: String| Some(json!({ "pin": pin, "state": "unknown", "problem": problem }));
+        |problem: String| Some(json!({ (pin_key): pin, "state": "unknown", "problem": problem }));
     let template = match template {
         Ok(template) => template,
         Err(error) if error.not_found => {
@@ -3183,7 +3219,7 @@ pub fn update_view(
         ));
     };
     let state = if now == pin { "same" } else { "differs" };
-    Some(json!({ "pin": pin, "templatePin": now, "state": state }))
+    Some(json!({ (pin_key): pin, "templatePin": now, "state": state }))
 }
 
 /// What `service_status` answers under `appUpdate`: that the service has a formula, and where it comes from. Only a
