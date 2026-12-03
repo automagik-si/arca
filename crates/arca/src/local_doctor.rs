@@ -539,7 +539,12 @@ struct ToolFunction {
 
 impl ToolCall {
     fn tool(&self) -> Option<Tool> {
-        let args: BTreeMap<String, Value> = serde_json::from_str(&self.function.arguments).ok()?;
+        let raw = self.function.arguments.trim();
+        let args: BTreeMap<String, Value> = if raw.is_empty() {
+            BTreeMap::new()
+        } else {
+            serde_json::from_str(raw).ok()?
+        };
         if self.kind != "function" || !args.is_empty() {
             return None;
         }
