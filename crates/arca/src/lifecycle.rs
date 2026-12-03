@@ -25,7 +25,7 @@
 //! start was not needed in the end) or the restart's failure. A restart still running when Arca stops waiting has a
 //! `restart_unfinished` line. Startup uses the journal to recover Firecracker workspaces.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -274,7 +274,7 @@ impl InstanceLifecycle {
         error.map_or(Ok(()), Err)
     }
 
-    /// Use the latest unfinished power request that names this workspace's service ID.
+    /// Use the latest unfinished power request after this workspace's last settled action.
     fn workspace_intent(
         &self,
         record: &crate::service::ServiceConfig,
@@ -283,7 +283,7 @@ impl InstanceLifecycle {
             return Ok(None);
         };
         let mut begins = Vec::new();
-        let mut ends = HashSet::new();
+        let mut ends = HashMap::new();
         for path in [self.rotated_journal(), self.journal.clone()] {
             let file = match File::open(path) {
                 Ok(file) => file,
@@ -312,7 +312,7 @@ impl InstanceLifecycle {
                         begins.push((id.to_owned(), action));
                     }
                     Some("end") => {
-                        ends.insert(id.to_owned());
+                        ends.insert(id.to_owned(), row["outcome"].as_str().map(str::to_owned));
                     }
                     _ => {}
                 }
@@ -321,9 +321,16 @@ impl InstanceLifecycle {
         let mut pending = Vec::new();
         let mut action = None;
         for (id, request) in begins {
-            if !ends.contains(&id) {
-                pending.push(id);
-                action = Some(request);
+            match ends.get(&id).map(|outcome| outcome.as_deref()) {
+                Some(Some("stopped" | "already_stopped" | "started" | "restarted")) => {
+                    pending.clear();
+                    action = None;
+                }
+                Some(_) => {}
+                None => {
+                    pending.push(id);
+                    action = Some(request);
+                }
             }
         }
         Ok(action.map(|action| (action, pending)))
@@ -1701,6 +1708,22 @@ mod tests {
         assert_startup_recovery("repair", Some("start"), None, "", Some("recovery_aborted"));
     }
 
+    #[test]
+    fn startup_recovery_honors_a_later_completed_stop() {
+        assert_startup_recovery("superseded", Some("start"), None, "", None);
+    }
+
+    #[test]
+    fn startup_recovery_repairs_a_start_after_an_already_running_retry() {
+        assert_startup_recovery(
+            "already-running",
+            Some("start"),
+            None,
+            "stop\nclean\nboot\n",
+            Some("restarted"),
+        );
+    }
+
     fn assert_startup_recovery(
         tag: &str,
         action: Option<&str>,
@@ -1730,8 +1753,10 @@ mod tests {
                     *) exit 1;;
                 esac"#;
         let (incus, node, kernel, record) = workspace_fixture(&dir, helper);
-        fs::write(dir.join("up"), []).unwrap();
-        fs::write(dir.join("mapped"), []).unwrap();
+        if tag != "superseded" {
+            fs::write(dir.join("up"), []).unwrap();
+            fs::write(dir.join("mapped"), []).unwrap();
+        }
         fs::write(dir.join("calls"), []).unwrap();
         let kernel = Arc::new(Mutex::new(kernel));
         let writes = kernel.lock().unwrap().write_gate();
@@ -1770,6 +1795,18 @@ mod tests {
             lifecycle
                 .append(&json!({
                     "kind": "end", "id": id, "outcome": "refused",
+                }))
+                .unwrap();
+        }
+        if let Some((action, outcome)) = match tag {
+            "superseded" => Some(("stop", "stopped")),
+            "already-running" => Some(("start", "already_running")),
+            _ => None,
+        } {
+            begin("later", action, record.id.as_deref());
+            lifecycle
+                .append(&json!({
+                    "kind": "end", "id": "later", "outcome": outcome,
                 }))
                 .unwrap();
         }
@@ -1858,10 +1895,16 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(calls, expected, "{tag}");
-        assert_eq!(running, expected != "stop\nclean\n", "{tag}");
+        assert_eq!(
+            running,
+            tag != "superseded" && expected != "stop\nclean\n",
+            "{tag}"
+        );
         assert_eq!(mapped, running, "{tag}");
         match tag {
-            "start" | "stop" => assert!(probes_before_stop.unwrap() >= 2, "{tag}"),
+            "start" | "stop" | "already-running" => {
+                assert!(probes_before_stop.unwrap() >= 2, "{tag}");
+            }
             "transient" => assert_eq!(probes, 2, "{tag}"),
             "repair" => assert!(probes >= 2, "{tag}"),
             _ => assert_eq!(probes, 0, "{tag}"),
