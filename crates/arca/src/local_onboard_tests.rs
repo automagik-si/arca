@@ -48,6 +48,7 @@ impl Fixture {
             has_managed_services: Box::new(|| false),
             service_facts: Box::new(|| None),
             provider_path: Some(scratch.0.as_os_str().to_owned()),
+            provider_home: None,
             deepseek: DeepSeek::new(base),
             link_config: arca_link::Config {
                 name: Some("test-node".into()),
@@ -706,5 +707,140 @@ async fn deepseek_stops_after_four_tool_rounds_even_if_the_model_keeps_calling()
     assert_eq!(chat.status, 502);
     assert!(chat.json().get("reply").is_none());
     assert_eq!(calls.load(Ordering::Relaxed), 5);
+    upstream.abort();
+}
+
+#[test]
+fn acp_discovery_falls_back_to_user_local_bin_dirs_when_path_omits_them() {
+    let scratch = Scratch::new();
+    let local_bin = scratch.0.join(".local/bin");
+    let npm_bin = scratch.0.join(".npm-global/bin");
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::create_dir_all(&npm_bin).unwrap();
+
+    let claude = local_bin.join("claude");
+    fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let codex = npm_bin.join("codex");
+    fs::write(&codex, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let non_exec = local_bin.join("not-exec");
+    fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let local = LocalOnboard {
+        node_name: "test-node".into(),
+        state_dir: scratch.0.clone(),
+        incus_socket: scratch.0.join("incus.sock"),
+        has_managed_services: Box::new(|| false),
+        service_facts: Box::new(|| None),
+        provider_path: Some(std::ffi::OsString::from("/nonexistent-path")),
+        provider_home: Some(scratch.0.clone()),
+        deepseek: DeepSeek::new("http://localhost:1"),
+        link_config: arca_link::Config::default(),
+        managed_link: Mutex::new(None),
+    };
+    assert_eq!(local.executable("claude"), Some(claude));
+    assert_eq!(local.executable("codex"), Some(codex));
+    assert_eq!(local.executable("not-exec"), None);
+
+    // Explicit PATH entry takes precedence over fallback user-local bin dirs.
+    let override_dir = scratch.0.join("path-override");
+    fs::create_dir_all(&override_dir).unwrap();
+    let path_claude = override_dir.join("claude");
+    fs::write(&path_claude, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&path_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let with_override = LocalOnboard {
+        provider_path: Some(override_dir.as_os_str().to_owned()),
+        ..local
+    };
+    assert_eq!(with_override.executable("claude"), Some(path_claude));
+
+    // Relative HOME is ignored for executable discovery.
+    let relative_home = LocalOnboard {
+        provider_path: None,
+        provider_home: Some(PathBuf::from("relative-home")),
+        ..with_override
+    };
+    assert_eq!(relative_home.executable("claude"), None);
+}
+
+#[tokio::test]
+async fn deepseek_accepts_empty_tool_arguments_and_rejects_unexpected_ones() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let router = Router::new()
+        .route("/models", get(|| async { StatusCode::OK }))
+        .route(
+            "/chat/completions",
+            post({
+                let calls = calls.clone();
+                move |Json(body): Json<Value>| {
+                    let round = calls.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        match round {
+                            0 => Json(json!({"choices": [{"message": {
+                                "role": "assistant", "content": null, "tool_calls": [
+                                    {
+                                        "id": "call-empty", "type": "function",
+                                        "function": {"name": "node_status", "arguments": ""}
+                                    },
+                                    {
+                                        "id": "call-bad", "type": "function",
+                                        "function": {"name": "node_status", "arguments": "{\"unexpected\":1}"}
+                                    }
+                                ]
+                            }}]})),
+                            _ => {
+                                let tool_messages: Vec<&Value> = body["messages"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .filter(|msg| msg["role"] == "tool")
+                                    .collect();
+                                assert_eq!(tool_messages.len(), 2);
+                                let ok_payload: Value = serde_json::from_str(
+                                    tool_messages[0]["content"].as_str().unwrap(),
+                                )
+                                .unwrap();
+                                assert_eq!(ok_payload["node"], "test-node");
+                                let err_payload: Value = serde_json::from_str(
+                                    tool_messages[1]["content"].as_str().unwrap(),
+                                )
+                                .unwrap();
+                                assert_eq!(
+                                    err_payload["error"],
+                                    "Ferramenta ou argumentos inválidos."
+                                );
+                                Json(json!({"choices": [{"message": {
+                                    "role": "assistant", "content": "Nó inspecionado com sucesso."
+                                }}]}))
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+    let (base, upstream) = deepseek_stub(router).await;
+    let node = Fixture::with_deepseek(&base).await;
+    assert_eq!(
+        node.request(
+            "/api/local/provider",
+            Some(json!({"kind": "deepseek-key", "apiKey": "private-value"})),
+        )
+        .await
+        .status,
+        200
+    );
+    let chat = node
+        .request(
+            "/api/local/doctor/chat",
+            Some(json!({"message": "Como está o nó?"})),
+        )
+        .await;
+    assert_eq!(chat.status, 200);
+    assert_eq!(chat.json()["reply"], "Nó inspecionado com sucesso.");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
     upstream.abort();
 }

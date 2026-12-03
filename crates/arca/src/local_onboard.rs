@@ -32,7 +32,8 @@ const PROVIDER_FILE: &str = "local-provider.json";
 const MANAGED_LINK: &str = "local-link-enabled";
 const INCUS_BUDGET: Duration = Duration::from_secs(2);
 const JOIN_BUDGET: Duration = Duration::from_secs(15);
-const DOCTOR_BUDGET: Duration = Duration::from_secs(20);
+const DOCTOR_BUDGET: Duration = Duration::from_secs(60);
+const USER_LOCAL_BIN_DIRS: [&str; 4] = [".local/bin", ".cargo/bin", ".bun/bin", ".npm-global/bin"];
 const MESSAGE_LIMIT: usize = 4_000;
 const HISTORY_LIMIT: usize = 100;
 const DOCTOR_CONTEXT_LIMIT: usize = 12;
@@ -44,6 +45,7 @@ pub(crate) struct LocalOnboard {
     has_managed_services: Box<dyn Fn() -> bool + Send + Sync>,
     service_facts: Box<dyn Fn() -> Option<ServiceFacts> + Send + Sync>,
     provider_path: Option<std::ffi::OsString>,
+    provider_home: Option<PathBuf>,
     deepseek: DeepSeek,
     link_config: arca_link::Config,
     managed_link: Mutex<Option<Link>>,
@@ -71,6 +73,7 @@ impl LocalOnboard {
             has_managed_services: Box::new(has_managed_services),
             service_facts: Box::new(service_facts),
             provider_path: env::var_os("PATH"),
+            provider_home: env::var_os("HOME").map(PathBuf::from),
             deepseek: DeepSeek::new("https://api.deepseek.com"),
             link_config,
             managed_link: Mutex::new(None),
@@ -394,8 +397,20 @@ fn valid_api_key(key: &str) -> bool {
 
 impl LocalOnboard {
     fn executable(&self, executable: &str) -> Option<PathBuf> {
-        env::split_paths(self.provider_path.as_ref()?)
-            .filter(|dir| dir.is_absolute())
+        let path_dirs = self
+            .provider_path
+            .as_ref()
+            .into_iter()
+            .flat_map(env::split_paths)
+            .filter(|dir| dir.is_absolute());
+        let home_dirs = self
+            .provider_home
+            .as_ref()
+            .filter(|home| home.is_absolute())
+            .into_iter()
+            .flat_map(|home| USER_LOCAL_BIN_DIRS.iter().map(move |sub| home.join(sub)));
+        path_dirs
+            .chain(home_dirs)
             .map(|dir| dir.join(executable))
             .find(|path| {
                 path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
