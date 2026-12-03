@@ -6970,9 +6970,13 @@ readiness wait.
 Stop asks the guest to stop workspace services, sync and unmount its data disk, and shut down. This also works
 after a partial start, including one that failed before configuring the relay. If the guest refuses, times out,
 or is unreachable, Arca requests a graceful shutdown through Firecracker's API and waits up to 30 seconds for
-exit. If the VM remains, Arca sends SIGKILL to the verified Firecracker process for that workspace. The
-response identifies the fallback and says when SIGKILL was used. Stop succeeds after the VM has exited, the jail
-is removed and the data disk is unmapped. Restart uses the same shutdown before starting the workspace again.
+exit. A confirmed timeout lets Arca send SIGKILL to the verified Firecracker process for that workspace. A helper
+failure while waiting during this fallback ends Stop with an error, with no SIGKILL. The response identifies the
+fallback and says when SIGKILL was used. Stop succeeds after the VM has exited, the jail is removed and the data
+disk is unmapped. Restart uses the same shutdown before starting the workspace again.
+
+`arca-fc-helper` is installed separately from Arca. The Arca self-updater leaves the helper in place, and the
+fallback recognizes the same timeout response from older helpers.
 
 ### Recovering a Firecracker workspace when Arca starts
 
