@@ -1074,7 +1074,17 @@ fn ingress_policy(cfg: &ServiceConfig) -> Vec<PolicyRule> {
             what,
         ));
     }
+    let cloudflare = cfg
+        .edge
+        .as_ref()
+        .and_then(|edge| edge.cloudflare.as_ref())
+        .filter(|config| cfg.tenant.is_none() && config.ok());
     for grant in &cfg.incoming {
+        if cloudflare.is_some_and(|config| {
+            config.tunnel_port == grant.port && config.tunnel_service != grant.consumer
+        }) {
+            continue;
+        }
         let what = format!("link from {} to port {}", grant.address, grant.port);
         rules.push(allow(
             Purpose::Link,
@@ -1082,6 +1092,17 @@ fn ingress_policy(cfg: &ServiceConfig) -> Vec<PolicyRule> {
             grant.port.to_string(),
             what,
         ));
+        if let Some(config) = cloudflare
+            && config.tunnel_service == grant.consumer
+            && config.tunnel_port != grant.port
+        {
+            rules.push(allow(
+                Purpose::Link,
+                &grant.address,
+                config.tunnel_port.to_string(),
+                "Cloudflare connector to the internal edge listener".into(),
+            ));
+        }
     }
     // The front reaches the declared application ports, excluding the host's control port.
     if let Some(front) = cfg.tenant.as_ref().and_then(|tenant| tenant.front.as_ref())

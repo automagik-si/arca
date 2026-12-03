@@ -258,7 +258,7 @@ fn route_add_records_the_route_writes_the_whole_config_reloads_and_opens_the_tar
     assert_eq!(answer["hostname"], "llm.example.com");
     assert_eq!(answer["url"], "https://llm.example.com");
     assert_eq!(answer["address"], TARGET);
-    assert_eq!(answer["reach"], "private");
+    assert_eq!(answer["reach"], "lan");
     assert_eq!(answer["applied"], true);
     assert_eq!(answer["reloaded"], true);
     assert_eq!(answer["edge"]["name"], "edge");
@@ -268,7 +268,7 @@ fn route_add_records_the_route_writes_the_whole_config_reloads_and_opens_the_tar
         project: "other".into(),
         address: TARGET.parse().unwrap(),
         port: 8317,
-        reach: Reach::Private,
+        reach: Reach::Lan,
     };
     assert_eq!(record(&rig).routes, vec![expected]);
     assert_eq!(written(&rig), route::caddyfile(&record(&rig), &[]));
@@ -477,7 +477,7 @@ fn the_edge_entrypoint_puts_the_kept_config_back_after_a_rebuild_and_keeps_a_new
         project: "other".into(),
         address: TARGET.parse().unwrap(),
         port: 8080,
-        reach: Reach::Private,
+        reach: Reach::Lan,
     });
     let kept = route::caddyfile(&routed, &[]);
     let newer = route::caddyfile(&EdgeRecord::default(), &[]);
@@ -748,4 +748,179 @@ fn a_link_to_the_edge_and_the_removal_of_a_linked_service_answer_in_their_schema
     );
     assert!(rig.service_config("edge").incoming.is_empty());
     assert!(written(&rig).contains(&allows(&[])));
+}
+
+#[test]
+fn route_reach_modes_are_accepted_and_legacy_private_and_default_use_lan() {
+    let rig = edge_rig();
+    reload(&rig, 0);
+    rig.call("edge_tailnet_configure", json!({"nodeName":"edge"}))
+        .unwrap();
+    for (label, reach, expected) in [
+        ("public", Some("public"), Reach::Public),
+        ("lan", Some("lan"), Reach::Lan),
+        ("tailnet", Some("tailnet"), Reach::Tailnet),
+        ("private", Some("private"), Reach::Lan),
+        ("default", None, Reach::Lan),
+    ] {
+        let hostname = format!("{label}.example.com");
+        let mut args = json!({"hostname":hostname,"instance":"app","project":"other","port":8317});
+        if let Some(reach) = reach {
+            args["reach"] = json!(reach);
+        }
+        reload(&rig, 0);
+        let answer = rig.call("route_add", args).unwrap();
+        assert_eq!(answer["reach"], expected.as_str());
+        assert_eq!(answer["applied"], true);
+        assert_eq!(record(&rig).find(&hostname).unwrap().reach, expected);
+    }
+    let list = rig.call("route_list", json!({})).unwrap();
+    assert_eq!(list["routes"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn cloudflare_metadata_is_validated_and_only_the_linked_connector_gets_the_http_port() {
+    let rig = edge_rig();
+    let verb = "edge_cloudflare_configure";
+    let config = json!({
+        "accountId":"A".repeat(32),
+        "tunnelId":"01234567-89ab-cdef-0123-456789abcdef",
+        "tunnelService":"connector"
+    });
+    for (key, value) in [
+        ("accountId", json!("../account")),
+        ("tunnelId", json!("ab/cd")),
+        ("tunnelService", json!("edge")),
+        ("tunnelPort", json!(2019)),
+        ("tunnelPort", json!(443)),
+        ("clear", json!(true)),
+    ] {
+        let mut invalid = config.clone();
+        invalid[key] = value;
+        assert!(matches!(
+            rig.call(verb, invalid),
+            Err(CallError::Invalid(_))
+        ));
+    }
+    assert!(record(&rig).cloudflare.is_none());
+    let viewer = rig.handlers[verb].call(
+        config.clone(),
+        &Caller {
+            token_id: "viewer".into(),
+            scope: Scope::Viewer,
+            tools: None,
+            limits: Default::default(),
+        },
+    );
+    assert!(matches!(viewer, Err(CallError::Forbidden { .. })));
+    rig.template(
+        "connector",
+        json!({
+            "name":"connector", "kind":"oci", "image":"docker.io/library/example", "digest": DIGEST,
+            "connector":"cloudflare", "ports":[]
+        }),
+    );
+    rig.call(
+        "service_create",
+        json!({"name":"connector","template":"connector"}),
+    )
+    .unwrap();
+    rig.template("nats", nats_template());
+    rig.call("service_create", json!({"name":"peer","template":"nats"}))
+        .unwrap();
+    for name in ["connector", "peer"] {
+        reload(&rig, 0);
+        rig.call("service_connect", json!({"from":name,"to":"edge"}))
+            .unwrap();
+    }
+    let mut invalid = config.clone();
+    invalid["tunnelService"] = json!("peer");
+    assert!(matches!(
+        rig.call(verb, invalid),
+        Err(CallError::Refused { .. })
+    ));
+
+    let door = super::external::Door::over(&rig);
+    reload(&rig, 0);
+    assert_eq!(door.call(verb, config), "ok");
+    let configured = record(&rig).cloudflare.unwrap();
+    assert_eq!(configured.account_id, "a".repeat(32));
+    assert_eq!(configured.tunnel_port, 8080);
+    assert_eq!(
+        rig.call("route_list", json!({})).unwrap()["edge"]["cloudflare"]["tunnelService"],
+        "connector"
+    );
+
+    let acl = || {
+        rig.get(&format!(
+            "/1.0/network-acls/{PROJECT}-svc-edge?project=default"
+        ))
+        .unwrap()
+    };
+    let connector = rig.service_config("connector").ipv4;
+    let peer = rig.service_config("peer").ipv4;
+    let tunnel_sources = || {
+        acl()["ingress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|rule| rule["destination_port"] == "8080")
+            .map(|rule| rule["source"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tunnel_sources(), [format!("{connector}/32")]);
+
+    let args = json!({
+        "hostname":"app.example.com","instance":"app","project":"other","port":8317,"reach":"public",
+    });
+    reload(&rig, 0);
+    let public = rig.call("route_add", args.clone()).unwrap();
+    assert_eq!(public["applied"], true);
+    assert_eq!(public["cloudflareSynced"], false);
+    assert!(
+        public["cloudflareNote"]
+            .as_str()
+            .unwrap()
+            .contains("CLOUDFLARE_INGRESS_TOKEN")
+    );
+    let caddy = written(&rig);
+    let http = caddy.split_once("http://app.example.com:8080 {").unwrap().1;
+    assert!(http.contains(&format!("not remote_ip {connector}/32")));
+    assert!(!http.contains(&peer));
+
+    reload(&rig, 0);
+    rig.call(
+        "service_disconnect",
+        json!({"from":"connector","to":"edge"}),
+    )
+    .unwrap();
+    assert!(tunnel_sources().is_empty());
+    assert!(written(&rig).contains("respond 403"));
+
+    let mut lan = args;
+    lan["reach"] = json!("lan");
+    reload(&rig, 0);
+    let lan = rig.call("route_add", lan).unwrap();
+    assert_eq!(lan["cloudflareSynced"], false);
+    assert_eq!(
+        record(&rig).find("app.example.com").unwrap().reach,
+        Reach::Lan
+    );
+    assert!(record(&rig).cloudflare_removals.contains("app.example.com"));
+    assert!(!written(&rig).contains("http://app.example.com:8080"));
+
+    for removed in [true, false] {
+        reload(&rig, 0);
+        let answer = rig
+            .call("route_remove", json!({"hostname":"app.example.com"}))
+            .unwrap();
+        assert_eq!(answer["removed"], removed);
+        assert_eq!(answer["cloudflareSynced"], false);
+        assert!(record(&rig).cloudflare_removals.contains("app.example.com"));
+    }
+
+    reload(&rig, 0);
+    assert_eq!(door.call(verb, json!({"clear":true})), "ok");
+    assert!(record(&rig).cloudflare.is_none());
+    assert!(tunnel_sources().is_empty());
 }

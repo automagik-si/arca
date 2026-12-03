@@ -500,6 +500,16 @@ impl ActionKind {
             }
         })?;
         match self {
+            Self::TenantCreate
+                if args["label"]
+                    .as_str()
+                    .is_some_and(|label| !arca_api::limits::tenant_label_ok(label)) =>
+            {
+                return Err(
+                    "args/label: use one line without surrounding whitespace or control characters"
+                        .into(),
+                );
+            }
             Self::ServiceRebind => {
                 if args.get("binding").is_none() {
                     return Err(
@@ -907,6 +917,9 @@ impl ActionKind {
                 if args.get("id").is_some() {
                     rows.push(row("Tenant", text("id")));
                 }
+                if let Some(label) = args["label"].as_str().filter(|label| arca_api::limits::tenant_label_ok(label)) {
+                    rows.push(row("Label", label));
+                }
                 let caps = &args["caps"];
                 if caps.is_object() {
                     let number = |key: &str| caps[key].as_u64().unwrap_or(0).to_string();
@@ -1006,7 +1019,7 @@ impl ActionKind {
                 let reach = args["reach"]
                     .as_str()
                     .and_then(crate::route::Reach::parse)
-                    .unwrap_or(crate::route::Reach::Private);
+                    .unwrap_or(crate::route::Reach::Lan);
                 let project = match text("project") {
                     "" => arca_netproject::PROJECT,
                     project => project,
@@ -1026,7 +1039,7 @@ impl ActionKind {
                     ),
                     row(
                         "Effect",
-                        "The edge serves this address with a certificate of its own and passes each request to the instance on this port, and its firewall lets it reach that port. An address that already has a route is pointed here instead.",
+                        "The edge passes requests to the instance on this port and opens the port in its firewall. Cloudflare serves HTTPS for a tunneled public route, Tailscale supplies certificates for embedded routes under .ts.net, and the edge obtains all other certificates through Cloudflare DNS-01. Adding an address that already has a route moves it here.",
                     ),
                 ]
             }

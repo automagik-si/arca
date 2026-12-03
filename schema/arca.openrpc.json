@@ -3946,7 +3946,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of tenant_create: Create a tenant: one restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved. Example: {}",
+                "description": "The args of tenant_create: Create a tenant with an optional display label and a restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved. Example: {}",
                 "examples": [
                   {}
                 ],
@@ -3992,6 +3992,12 @@
                   "id": {
                     "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
                     "pattern": "^[a-z2-7]{8}$",
+                    "type": "string"
+                  },
+                  "label": {
+                    "description": "The tenant's display label, on one line without surrounding whitespace or control characters.",
+                    "maxLength": 63,
+                    "minLength": 1,
                     "type": "string"
                   }
                 },
@@ -4438,7 +4444,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of route_add: Serve an HTTPS hostname on the node's edge to a local instance. On the host listener, private (default) allows RFC1918 and tailnet addresses, lan allows only RFC1918, and public has no address filter. Reach tailnet uses only the listener enabled by edge_tailnet_configure. Tailnet routes under .ts.net use Tailscale certificates. Other names use Cloudflare DNS-01. The edge opens the target address and port. An Arca service needs a link from the edge (service_connect). Re-adding a hostname replaces its route. The edge records the route and reloads Caddy. A refused reload keeps the old config. From an approved proposal or a doctor token. Example: {\"hostname\":\"app.example.com\",\"instance\":\"web\",\"port\":8080}",
+                "description": "The args of route_add: Serve a hostname over HTTPS from this node's edge to an Incus instance and TCP port. Public routes use the configured Cloudflare tunnel and managed DNS, or direct HTTPS if no tunnel is configured. Tailnet routes use the embedded Tailscale listener and get Tailscale certificates for .ts.net names. Direct HTTPS and custom tailnet names use Cloudflare DNS-01. LAN routes accept private networks and the tailnet address range. An Arca service needs a link from the edge. Adding an existing hostname updates its target. Arca records the route, applies the edge firewall and reloads Caddy. The answer reports any reload or sync failure. From an approved proposal or a doctor token. Example: {\"hostname\":\"app.example.com\",\"instance\":\"web\",\"port\":8080}",
                 "examples": [
                   {
                     "hostname": "app.example.com",
@@ -4472,12 +4478,12 @@
                     "type": "string"
                   },
                   "reach": {
-                    "description": "private (default) permits RFC1918 and tailnet addresses on the host listener. lan permits only RFC1918. public has no address filter. tailnet serves only on the embedded Tailscale listener.",
+                    "description": "public uses the configured Cloudflare tunnel or direct HTTPS. tailnet uses the embedded Tailscale listener. lan (default) allows private networks and the tailnet address range on the host listener. The legacy value private is accepted as lan.",
                     "enum": [
-                      "private",
                       "public",
                       "tailnet",
-                      "lan"
+                      "lan",
+                      "private"
                     ],
                     "type": "string"
                   }
@@ -4888,7 +4894,7 @@
           "type": "object"
         }
       },
-      "summary": "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. Nothing changes until the owner approves it.",
+      "summary": "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. Route proposals cover public ingress through a configured Cloudflare tunnel, embedded Tailscale, and LAN access. Nothing changes until the owner approves it.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -12495,6 +12501,16 @@
             "pattern": "^[a-z2-7]{8}$",
             "type": "string"
           }
+        },
+        {
+          "name": "label",
+          "required": false,
+          "schema": {
+            "description": "The tenant's display label, on one line without surrounding whitespace or control characters.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          }
         }
       ],
       "result": {
@@ -12549,6 +12565,9 @@
               "minimum": 0,
               "type": "integer"
             },
+            "label": {
+              "type": "string"
+            },
             "stateProblem": {
               "description": "Present when the create could not read the live state of some instances its address or MAC check is about, in the time it gives those reads: which ones, and why. The create went on and counted their records, leases and devices, so only an address or a MAC that one of their guests set by itself could be missed.",
               "type": "string"
@@ -12600,7 +12619,142 @@
           "type": "object"
         }
       },
-      "summary": "Create a tenant: one restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved.",
+      "summary": "Create a tenant with an optional display label and a restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
+    },
+    {
+      "name": "tenant_label_set",
+      "params": [
+        {
+          "name": "id",
+          "required": true,
+          "schema": {
+            "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "label",
+          "required": true,
+          "schema": {
+            "description": "The tenant's display label, on one line without surrounding whitespace or control characters.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "block": {
+              "type": "string"
+            },
+            "caps": {
+              "additionalProperties": false,
+              "properties": {
+                "containers": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "cpu": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "disk": {
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "instances": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "memory": {
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "virtualMachines": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "instances",
+                "containers",
+                "virtualMachines",
+                "cpu",
+                "memory",
+                "disk"
+              ],
+              "type": "object"
+            },
+            "id": {
+              "type": "string"
+            },
+            "instances": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "label": {
+              "type": "string"
+            },
+            "use": {
+              "properties": {
+                "containers": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "cpu": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "diskBytes": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "instances": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "memoryBytes": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "virtualMachines": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "instances",
+                "containers",
+                "virtualMachines",
+                "cpu",
+                "memoryBytes",
+                "diskBytes"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "id",
+            "block",
+            "caps",
+            "use"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Set a tenant's display label, or clear it with null. The tenant keeps its id and its Incus resources.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -12677,6 +12831,9 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "label": {
+                    "type": "string"
+                  },
                   "use": {
                     "properties": {
                       "containers": {
@@ -12732,7 +12889,7 @@
           "type": "object"
         }
       },
-      "summary": "List the node's tenants, each with its address block, its caps and what its records use of them.",
+      "summary": "List the node's tenants with their labels when set, address blocks, caps and what their records use of those caps.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": true,
@@ -12815,6 +12972,9 @@
               "minimum": 0,
               "type": "integer"
             },
+            "label": {
+              "type": "string"
+            },
             "use": {
               "properties": {
                 "containers": {
@@ -12862,7 +13022,7 @@
           "type": "object"
         }
       },
-      "summary": "One tenant: its address block, its caps, what its records use of them, and how many instances its project holds.",
+      "summary": "One tenant's label when set, address block, caps, what its records use of those caps, and how many instances its project holds.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": true,
@@ -17967,12 +18127,12 @@
           "name": "reach",
           "required": false,
           "schema": {
-            "description": "private (default) permits RFC1918 and tailnet addresses on the host listener. lan permits only RFC1918. public has no address filter. tailnet serves only on the embedded Tailscale listener.",
+            "description": "public uses the configured Cloudflare tunnel or direct HTTPS. tailnet uses the embedded Tailscale listener. lan (default) allows private networks and the tailnet address range on the host listener. The legacy value private is accepted as lan.",
             "enum": [
-              "private",
               "public",
               "tailnet",
-              "lan"
+              "lan",
+              "private"
             ],
             "type": "string"
           }
@@ -17986,6 +18146,12 @@
               "type": "string"
             },
             "applied": {
+              "type": "boolean"
+            },
+            "cloudflareNote": {
+              "type": "string"
+            },
+            "cloudflareSynced": {
               "type": "boolean"
             },
             "edge": {
@@ -18022,7 +18188,6 @@
             },
             "reach": {
               "enum": [
-                "private",
                 "public",
                 "tailnet",
                 "lan"
@@ -18051,7 +18216,7 @@
           "type": "object"
         }
       },
-      "summary": "Serve an HTTPS hostname on the node's edge to a local instance. On the host listener, private (default) allows RFC1918 and tailnet addresses, lan allows only RFC1918, and public has no address filter. Reach tailnet uses only the listener enabled by edge_tailnet_configure. Tailnet routes under .ts.net use Tailscale certificates. Other names use Cloudflare DNS-01. The edge opens the target address and port. An Arca service needs a link from the edge (service_connect). Re-adding a hostname replaces its route. The edge records the route and reloads Caddy. A refused reload keeps the old config. From an approved proposal or a doctor token.",
+      "summary": "Serve a hostname over HTTPS from this node's edge to an Incus instance and TCP port. Public routes use the configured Cloudflare tunnel and managed DNS, or direct HTTPS if no tunnel is configured. Tailnet routes use the embedded Tailscale listener and get Tailscale certificates for .ts.net names. Direct HTTPS and custom tailnet names use Cloudflare DNS-01. LAN routes accept private networks and the tailnet address range. An Arca service needs a link from the edge. Adding an existing hostname updates its target. Arca records the route, applies the edge firewall and reloads Caddy. The answer reports any reload or sync failure. From an approved proposal or a doctor token.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -18082,6 +18247,12 @@
             "applied": {
               "type": "boolean"
             },
+            "cloudflareNote": {
+              "type": "string"
+            },
+            "cloudflareSynced": {
+              "type": "boolean"
+            },
             "edge": {
               "properties": {
                 "address": {
@@ -18116,7 +18287,6 @@
             },
             "reach": {
               "enum": [
-                "private",
                 "public",
                 "tailnet",
                 "lan"
@@ -18175,6 +18345,41 @@
                 "address": {
                   "type": "string"
                 },
+                "cloudflare": {
+                  "properties": {
+                    "accountId": {
+                      "pattern": "^[a-fA-F0-9]{32}$",
+                      "type": "string"
+                    },
+                    "nodeTag": {
+                      "type": "string"
+                    },
+                    "tunnelId": {
+                      "pattern": "^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$",
+                      "type": "string"
+                    },
+                    "tunnelPort": {
+                      "description": "Internal HTTP port. Defaults to 8080. Caddy reserves 80, 443 and 2019.",
+                      "maximum": 65535,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "tunnelService": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "accountId",
+                    "tunnelId",
+                    "tunnelService",
+                    "tunnelPort",
+                    "nodeTag"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
                 "ipv4": {
                   "type": "string"
                 },
@@ -18214,7 +18419,6 @@
                   },
                   "reach": {
                     "enum": [
-                      "private",
                       "public",
                       "tailnet",
                       "lan"
@@ -18252,6 +18456,122 @@
       "x-arca-read-only-hint": true,
       "x-arca-scope": "viewer",
       "x-arca-writes": false
+    },
+    {
+      "name": "edge_cloudflare_configure",
+      "params": [
+        {
+          "name": "accountId",
+          "required": false,
+          "schema": {
+            "pattern": "^[a-fA-F0-9]{32}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "clear",
+          "required": false,
+          "schema": {
+            "const": true,
+            "description": "Set to true by itself to clear local ingress settings.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "tunnelId",
+          "required": false,
+          "schema": {
+            "pattern": "^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "tunnelPort",
+          "required": false,
+          "schema": {
+            "description": "Internal HTTP port. Defaults to 8080. Caddy reserves 80, 443 and 2019.",
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "tunnelService",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "applied": {
+              "type": "boolean"
+            },
+            "cloudflare": {
+              "properties": {
+                "accountId": {
+                  "pattern": "^[a-fA-F0-9]{32}$",
+                  "type": "string"
+                },
+                "nodeTag": {
+                  "type": "string"
+                },
+                "tunnelId": {
+                  "pattern": "^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$",
+                  "type": "string"
+                },
+                "tunnelPort": {
+                  "description": "Internal HTTP port. Defaults to 8080. Caddy reserves 80, 443 and 2019.",
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "tunnelService": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "accountId",
+                "tunnelId",
+                "tunnelService",
+                "tunnelPort",
+                "nodeTag"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "cloudflareNote": {
+              "type": "string"
+            },
+            "cloudflareSynced": {
+              "type": "boolean"
+            },
+            "note": {
+              "type": "string"
+            },
+            "reloaded": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "cloudflare",
+            "applied",
+            "reloaded"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Configure this node's edge with a dedicated remotely managed Cloudflare tunnel. Arca replaces that tunnel's ingress with the node's public routes and manages their DNS records. Link the cloudflared service to the edge with service_connect. Set CLOUDFLARE_INGRESS_TOKEN on the edge with tunnel write, zone read and DNS write permissions, or grant those permissions to CLOUDFLARE_API_TOKEN for ingress and ACME. Clear removes local settings and closes the internal listener. Remove public routes before clearing if Cloudflare should also remove their managed DNS. Existing remote resources survive a clear or tunnel change.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
     },
     {
       "name": "instance_import",

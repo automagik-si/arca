@@ -778,7 +778,8 @@ fn optional_secrets_omit_the_whole_variable_but_an_unset_required_secret_still_s
 }
 
 #[test]
-fn other_services_take_the_edges_provided_target_and_disconnect_without_losing_their_environment() {
+fn other_services_take_the_edges_provided_targets_and_disconnect_without_losing_their_environment()
+{
     let rig = ts_rig();
     let target = linked_edge(&rig);
     let before = instance(&rig, "web")["config"].clone();
@@ -786,9 +787,14 @@ fn other_services_take_the_edges_provided_target_and_disconnect_without_losing_t
     let linked = rig
         .call("service_connect", json!({"from":"web","to":"edge"}))
         .expect("link an ordinary service");
-    assert_eq!(linked["env"], json!(["ARCA_EDGE_TARGET"]));
+    assert_eq!(
+        linked["env"],
+        json!(["ARCA_EDGE_TARGET", "ARCA_EDGE_TUNNEL_TARGET"])
+    );
     let mut expected = before.clone();
     expected["environment.ARCA_EDGE_TARGET"] = json!(target);
+    expected["environment.ARCA_EDGE_TUNNEL_TARGET"] =
+        json!(format!("{}:8080", rig.service_config("edge").ipv4));
     // The link marker and environment-key index also change; every unrelated Incus config key keeps its bytes.
     let config = instance(&rig, "web")["config"].clone();
     for (key, value) in expected.as_object().unwrap() {
@@ -798,11 +804,9 @@ fn other_services_take_the_edges_provided_target_and_disconnect_without_losing_t
     }
     rig.call("service_disconnect", json!({"from":"web","to":"edge"}))
         .expect("disconnect the ordinary service");
-    assert!(
-        instance(&rig, "web")["config"]
-            .get("environment.ARCA_EDGE_TARGET")
-            .is_none()
-    );
+    let config = instance(&rig, "web")["config"].clone();
+    assert!(config.get("environment.ARCA_EDGE_TARGET").is_none());
+    assert!(config.get("environment.ARCA_EDGE_TUNNEL_TARGET").is_none());
     assert_eq!(rig.service_config("web").environment, record);
     assert_eq!(rig.service_config("edge").incoming.len(), 1);
     assert_eq!(rig.service_config("edge").incoming[0].consumer, "edge-ts");

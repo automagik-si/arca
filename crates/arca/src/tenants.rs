@@ -2,6 +2,7 @@
 //! the entry `tenant-<id>`; everything in it is an entry whose record names the tenant's project. Rules 61 to 66 of the
 //! ownership document.
 use super::*;
+use arca_api::limits::tenant_label_ok;
 use arca_kernel::desired::Entry;
 use arca_kernel::ownership::{tenant_entry, tenant_id_ok, tenant_of_project, tenant_project};
 use arca_netproject::tenant::{
@@ -1038,12 +1039,14 @@ pub(super) fn check_remove(
     scope_of(cfg, id_arg(payload)?, entries).map(|_| ())
 }
 
-/// A `tenant_create`'s id, when it names one, and its caps, each checked against the node.
-fn create_args(
-    cfg: &NodeConfig,
-    entries: &[Entry],
-    args: &Value,
-) -> Result<(Option<String>, TenantCaps), CallError> {
+struct CreateArgs {
+    id: Option<String>,
+    label: Option<String>,
+    caps: TenantCaps,
+}
+
+/// The arguments of `tenant_create`, checked against the node.
+fn create_args(cfg: &NodeConfig, entries: &[Entry], args: &Value) -> Result<CreateArgs, CallError> {
     let tenants_cfg = cfg.kernel.tenants.as_ref().ok_or_else(no_tenants)?;
     let id = match args.get("id") {
         None => None,
@@ -1064,6 +1067,11 @@ fn create_args(
     {
         return Err(service_refused(format!("tenant {id} exists")));
     }
+    let label = args
+        .get("label")
+        .map(label_arg)
+        .transpose()?
+        .map(str::to_string);
     let caps: TenantCaps = match args.get("caps") {
         None => tenants_cfg.default_caps.clone(),
         Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
@@ -1081,10 +1089,10 @@ fn create_args(
     if let Some(refusal) = admission_refusal(cfg, entries, &caps) {
         return Err(refusal);
     }
-    Ok((id, caps))
+    Ok(CreateArgs { id, label, caps })
 }
 
-/// `tenant_create`, `tenant_remove`, `tenant_list`, `tenant_status` and `tenant_usage`.
+/// Tenant and deploy tools.
 pub(super) struct TenantHandler {
     pub verb: &'static str,
     pub kernel: Arc<Mutex<Kernel>>,
@@ -1101,6 +1109,7 @@ pub fn tenant_handlers(
     let writes = write_gate(&kernel);
     [
         "tenant_create",
+        "tenant_label_set",
         "tenant_list",
         "tenant_status",
         "tenant_usage",
@@ -1138,6 +1147,13 @@ fn id_arg(args: &Value) -> Result<&str, CallError> {
         .as_str()
         .filter(|id| tenant_id_ok(id))
         .ok_or_else(|| CallError::Invalid("id: expected a tenant id".into()))
+}
+
+fn label_arg(value: &Value) -> Result<&str, CallError> {
+    value
+        .as_str()
+        .filter(|label| tenant_label_ok(label))
+        .ok_or_else(|| CallError::Invalid("label: expected 1 to 63 characters on one line without surrounding whitespace or control characters".into()))
 }
 
 /// The tenant's instances as Incus lists them, with their status and expanded config, and without their live state.
@@ -1180,6 +1196,9 @@ fn status_json(scope: &TenantScope, entries: &[Entry], instances: Option<usize>)
             "diskBytes": held.disk.min(u128::from(u64::MAX)) as u64
         }
     });
+    if let Some(label) = &scope.config.label {
+        status["label"] = json!(label);
+    }
     if let Some(instances) = instances {
         status["instances"] = json!(instances);
     }
@@ -1221,7 +1240,8 @@ fn usage_row(row: &Value) -> Option<Value> {
 impl ToolHandler for TenantHandler {
     fn call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
         let allowed: &[&str] = match self.verb {
-            "tenant_create" => &["id", "caps", "approval"],
+            "tenant_create" => &["id", "label", "caps", "approval"],
+            "tenant_label_set" => &["id", "label"],
             "tenant_remove" => &["id", "approval"],
             "tenant_status" | "tenant_usage" => &["id"],
             "deploy_confirm" | "deploy_rollback" => &["tenant", "deploy"],
@@ -1256,13 +1276,20 @@ impl ToolHandler for TenantHandler {
         if self.cfg.kernel.tenants.is_none() {
             return Err(no_tenants());
         }
-        let writing = matches!(self.verb, "tenant_create" | "tenant_remove");
-        if writing {
-            if caller.scope < Scope::Doctor {
-                return Err(CallError::Forbidden {
-                    verb: self.verb.into(),
-                });
-            }
+        let writing_with_approval = matches!(self.verb, "tenant_create" | "tenant_remove");
+        let setting_label = self.verb == "tenant_label_set";
+        if (writing_with_approval || setting_label) && caller.scope < Scope::Doctor {
+            return Err(CallError::Forbidden {
+                verb: self.verb.into(),
+            });
+        }
+        if setting_label && caller.limits.tenant.is_some() {
+            return Err(CallError::Refused {
+                code: arca_api::tenant::OUTSIDE_TENANT.into(),
+                message: "this verb is not available to a tenant-bound token".into(),
+            });
+        }
+        if writing_with_approval {
             let approved = args
                 .get("approval")
                 .and_then(Value::as_str)
@@ -1326,10 +1353,13 @@ impl ToolHandler for TenantHandler {
                 verb: self.verb.into(),
             });
         }
-        let _write = (writing || deploying)
+        let _write = (writing_with_approval || deploying || setting_label)
             .then(|| self.writes.lock().map_err(|_| internal()))
             .transpose()?;
         let now = (self.clock)();
+        if setting_label {
+            return self.set_label(&args, now);
+        }
         let entries = lock(&self.kernel)?.entries().to_vec();
         let read = UnixIncus::new(self.cfg.incus.socket.clone());
         match self.verb {
@@ -1394,6 +1424,26 @@ impl ToolHandler for TenantHandler {
 }
 
 impl TenantHandler {
+    fn set_label(&self, args: &Value, now: u64) -> Result<Value, CallError> {
+        let id = id_arg(args)?;
+        let label = match args.get("label") {
+            Some(Value::Null) => None,
+            Some(value) => Some(label_arg(value)?),
+            None => {
+                return Err(CallError::Invalid(
+                    "label: expected a string or null".into(),
+                ));
+            }
+        };
+        let mut kernel = lock(&self.kernel)?;
+        let mut scope = scope_of(&self.cfg, id, kernel.entries())?;
+        kernel
+            .set_tenant_label(id, label, now)
+            .map_err(|_| internal())?;
+        scope.config.label = label.map(str::to_string);
+        Ok(status_json(&scope, kernel.entries(), None))
+    }
+
     /// `deploy_confirm` and `deploy_rollback`: for the token that opened the deploy, while it is provisional.
     fn deploy(
         &self,
@@ -1588,7 +1638,7 @@ impl TenantHandler {
         read: &UnixIncus,
         now: u64,
     ) -> Result<Value, CallError> {
-        let (id, caps) = create_args(&self.cfg, entries, args)?;
+        let CreateArgs { id, label, caps } = create_args(&self.cfg, entries, args)?;
         if let Some(refusal) = create_rate_refusal(&self.cfg, now) {
             return Err(refusal);
         }
@@ -1667,6 +1717,7 @@ impl TenantHandler {
         let entry_id = tenant_entry(&id);
         let config = TenantConfig {
             id: id.clone(),
+            label,
             project: project.clone(),
             bridge: arca_netproject::BRIDGE.into(),
             cidr,

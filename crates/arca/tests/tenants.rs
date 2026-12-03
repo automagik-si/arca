@@ -528,6 +528,8 @@ mod gate;
 mod isolation;
 #[path = "tenants/kernel_access.rs"]
 mod kernel_access;
+#[path = "tenants/labels.rs"]
+mod labels;
 #[path = "tenants/nats_pair.rs"]
 mod nats_pair;
 #[path = "tenants/no_new_privileges.rs"]

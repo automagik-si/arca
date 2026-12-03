@@ -350,6 +350,29 @@ impl<S: JournalStore> Reconciler<S> {
         Ok(())
     }
 
+    /// Advance the gate for a signed metadata-only change to an existing entry. When the previous config had applied,
+    /// the updated config is still converged. Otherwise the entry remains eligible for normal reconciliation.
+    pub fn resume_metadata(
+        &mut self,
+        doc: &SignedDocument,
+        previous: &Entry,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        let updated = doc
+            .document
+            .entries
+            .iter()
+            .find(|entry| entry.id == previous.id)
+            .ok_or_else(|| KernelError::Journal("metadata update removed its entry".into()))?;
+        self.gate
+            .accept(doc, now_ms)
+            .map_err(KernelError::Refused)?;
+        if self.converged.get(&previous.id) == Some(previous) {
+            self.converged.insert(updated.id.clone(), updated.clone());
+        }
+        Ok(())
+    }
+
     /// Accepts `doc` at `now_ms` and reconciles toward it. Returns one outcome per applied entry, removal step or refusal.
     pub fn reconcile(&mut self, doc: &SignedDocument, now_ms: u64) -> Vec<Outcome> {
         match self.gate.accept(doc, now_ms) {

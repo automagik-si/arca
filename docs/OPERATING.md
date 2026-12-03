@@ -6420,7 +6420,7 @@ A route is kept in the edge's own desired-state record, so it is signed node sta
 | `hostname` | The name, lowercase, at least two labels, no wildcard. One route per name. |
 | `instance`, `project` | The Incus instance that answers, in any project of this node: an Arca service, or an instance Arca only knows (such as one in `default`). `project` defaults to the service project. |
 | `port` | The instance's tcp port. The edge speaks plain HTTP to it. |
-| `reach` | `private` (the legacy default) allows RFC1918 and 100.64.0.0/10 on the host listener. `lan` allows only 10.0.0.0/8, 172.16.0.0/12, and 192.168.0.0/16. Both return 403 outside their allowed ranges. `public` accepts any client on the host listener. `tailnet` serves the route only on the embedded Tailscale listener. |
+| `reach` | `lan` (default) allows Caddy's private ranges and `100.64.0.0/10` on the host listener. Other addresses get 403. The legacy value `private` is accepted as `lan`. `public` uses the configured Cloudflare tunnel or direct host HTTPS. `tailnet` uses the embedded Tailscale listener. |
 | `address` | The instance's own IPv4 address, read from Incus when the route is added: the edge connects there. |
 
 ### The edge
@@ -6486,20 +6486,35 @@ What the edge reaches:
 - An application that checks where requests come from (Home Assistant's `trusted_proxies`, for example) names the
   edge's address. The client's own address reaches it in `X-Forwarded-For`.
 
-### Names
+### DNS and Cloudflare ingress
 
-The name must lead the person's machine to the edge. For a private route, point the name's `A` record at the address
-the edge listens on (a LAN address, or a tailnet address), not proxied by Cloudflare; the certificate comes by the DNS
-challenge whatever the record says. Until Arca writes these records itself, add them in the Cloudflare dashboard. To
-check a route before the record moves, ask the edge directly:
+For LAN routes and public routes without a configured tunnel, point a DNS-only `A` record at the edge address
+clients can reach. The certificate uses the Cloudflare DNS challenge. For tailnet routes, follow
+[Embedded Tailscale in `arca-edge`](#embedded-tailscale-in-arca-edge). To check a host HTTPS route before the DNS
+record moves, ask the edge directly:
 
 ```sh
 curl --resolve app.example.com:443:198.51.100.7 https://app.example.com/
 ```
 
-A public name through a Cloudflare Tunnel ([Publishing a service through a Cloudflare
-Tunnel](#publishing-a-service-through-a-cloudflare-tunnel)) still points the tunnel's route at the service itself;
-routing the tunnel through the edge is a later step.
+For public routes through the node's edge, use a dedicated remotely managed Cloudflare tunnel. Set its connector's
+`TUNNEL_TOKEN` with `service_secret_set`, link the `cloudflare-tunnel` service to the edge with `service_connect`, and
+start the connector. Set `CLOUDFLARE_INGRESS_TOKEN` on the edge with tunnel write, zone read, and DNS write permissions.
+The edge falls back to `CLOUDFLARE_API_TOKEN` when the ingress token is absent.
+
+Call `edge_cloudflare_configure` with `accountId`, `tunnelId`, and `tunnelService`. The connector forwards the original
+hostname to the edge over HTTP on the internal service network. The default listener port is 8080, and only the
+named, linked connector can reach it. LAN routes still use the host HTTPS listener on port 443. Tailnet routes
+continue to use the embedded Tailscale listener.
+
+When a public route changes, Arca applies the edge configuration and firewall first, then updates the tunnel's ingress
+and creates or removes a proxied CNAME. A DNS record must carry this node's ownership comment before Arca can update or
+delete it. A conflict or API failure keeps the local desired state and returns `cloudflareSynced: false` with a
+`cloudflareNote`. Retry the same route change after correcting the cause. If an application's address changes, add the
+same route again to refresh the edge's backend. The tunnel keeps pointing to the edge.
+
+`edge_cloudflare_configure` with `{"clear": true}` clears local settings and closes the internal listener. To remove a
+hostname from Cloudflare as well, remove its route and confirm synchronization before clearing the settings.
 
 ## Publishing a service through a Cloudflare Tunnel
 

@@ -37,7 +37,7 @@ pub fn postgres_file_of_0_12_0(name: &str) -> String {
 }
 
 #[test]
-fn the_edge_template_and_script_from_before_embedded_tailscale_are_replaced_together() {
+fn the_edge_template_and_script_are_replaced_from_each_previous_version() {
     use std::{fs, time::SystemTime};
 
     let shipped = |name| {
@@ -49,7 +49,7 @@ fn the_edge_template_and_script_from_before_embedded_tailscale_are_replaced_toge
     };
     let json = shipped("arca-edge.json");
     let prior_description = r#"  "description": "This node's edge: Caddy 2.11.9 with the Cloudflare DNS module (caddybuilds/caddy-cloudflare by digest). It serves the node's routes (route_add): https names passed to instances of this node, certificates by Cloudflare DNS challenge. Arca writes its whole Caddyfile and reloads it. Listens on 443 of one address in kernel.serviceListenAddresses; the port device sends the PROXY header. Set CLOUDFLARE_API_TOKEN (Zone DNS Edit) with service_secret_set. Its create runs only from an approved proposal.","#;
-    let old_json = json
+    let cloudflare_json = json
         .replace(json.lines().nth(2).unwrap(), prior_description)
         .replace("ghcr.io/automagik-si/arca-edge", "docker.io/caddybuilds/caddy-cloudflare")
         .replace(
@@ -60,10 +60,11 @@ fn the_edge_template_and_script_from_before_embedded_tailscale_are_replaced_toge
             "  \"env\": {\n    \"CLOUDFLARE_API_TOKEN\": \"{{secret:CLOUDFLARE_API_TOKEN}}\",\n    \"TS_AUTHKEY\": \"{{secret:TS_AUTHKEY}}\"\n  },",
             "  \"env\": { \"CLOUDFLARE_API_TOKEN\": \"{{secret:CLOUDFLARE_API_TOKEN}}\" },",
         )
-        .replace(
-            "  \"secrets\": [\"CLOUDFLARE_API_TOKEN\", \"TS_AUTHKEY\"],\n  \"optionalSecrets\": [\"TS_AUTHKEY\"],",
-            "  \"secrets\": [\"CLOUDFLARE_API_TOKEN\"],",
-        );
+        .replace(", \"TS_AUTHKEY\"],\n  \"optionalSecrets\": [\"TS_AUTHKEY\"],", "],");
+    let before_tunnel_json = cloudflare_json
+        .replace("\"ports\": [443, 8080]", "\"ports\": [443]")
+        .replace(", \"CLOUDFLARE_INGRESS_TOKEN\"", "")
+        .replace(", \"ARCA_EDGE_TUNNEL_TARGET\": \"{{host}}:8080\"", "");
     let script = shipped("arca-edge.sh");
     let old_script = script
         .replace("the arca-edge image (Alpine, BusyBox)", "the caddybuilds/caddy-cloudflare image (Alpine, busybox)")
@@ -72,6 +73,14 @@ fn the_edge_template_and_script_from_before_embedded_tailscale_are_replaced_toge
             "# caddy-tailscale reads optional TS_AUTHKEY directly from the process environment.\nTSNET=$(dirname \"$KEPT\")/tsnet\n(umask 077; mkdir -p \"$TSNET\")\nchmod 700 \"$TSNET\"\n",
             "",
         );
+    let template: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(template["privatePort"]["port"], 443);
+    assert_eq!(template["ports"], serde_json::json!([443, 8080]));
+    assert_eq!(
+        template["optionalSecrets"],
+        serde_json::json!(["TS_AUTHKEY"])
+    );
+
     let dir = std::env::temp_dir().join(format!(
         "arca-templates-edge-{}-{}",
         std::process::id(),
@@ -81,31 +90,39 @@ fn the_edge_template_and_script_from_before_embedded_tailscale_are_replaced_toge
             .as_nanos(),
     ));
     fs::create_dir(&dir).unwrap();
-    for (name, old, hash) in [
+    for (old_json, hash) in [
         (
-            "arca-edge.json",
-            old_json,
+            before_tunnel_json,
             "8ef8905ac30500699bc459bf1c5c00edbb3cb2fb853563f0965cc75d43c48b2c",
         ),
         (
-            "arca-edge.sh",
-            old_script,
-            "0ede6b7c01eae8797786cb34d0485bbd741b8022c15299cc348b8eac3710f744",
+            cloudflare_json,
+            "3b5363afd38986acb2cb53e7f8b14a7a45b3d1d1278e83fe8da8e88c57ce58a3",
         ),
     ] {
+        for (name, old, hash) in [
+            ("arca-edge.json", old_json.as_str(), hash),
+            (
+                "arca-edge.sh",
+                old_script.as_str(),
+                "0ede6b7c01eae8797786cb34d0485bbd741b8022c15299cc348b8eac3710f744",
+            ),
+        ] {
+            assert_eq!(
+                arca_kernel::canon::Digest::of(old.as_bytes()).to_hex(),
+                hash
+            );
+            assert!(arca::cmd_templates::EARLIER.contains(&(name, hash)));
+            fs::write(dir.join(name), old).unwrap();
+        }
+        let report = arca::cmd_templates::install_into(&dir, false).unwrap();
         assert_eq!(
-            arca_kernel::canon::Digest::of(old.as_bytes()).to_hex(),
-            hash
+            report["replaced"],
+            serde_json::json!(["arca-edge.json", "arca-edge.sh"])
         );
-        fs::write(dir.join(name), old).unwrap();
-    }
-    let report = arca::cmd_templates::install_into(&dir, false).unwrap();
-    assert_eq!(
-        report["replaced"],
-        serde_json::json!(["arca-edge.json", "arca-edge.sh"])
-    );
-    for name in ["arca-edge.json", "arca-edge.sh"] {
-        assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), shipped(name));
+        for name in ["arca-edge.json", "arca-edge.sh"] {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), shipped(name));
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }

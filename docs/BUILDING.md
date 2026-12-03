@@ -34,7 +34,7 @@ ships has changed:
    `scripts/install.sh`), writes that version's section of `CHANGELOG.md`, commits them as
    `chore(release): v<version>`, tags the commit `v<version>`, and builds the release files at the tag with
    `scripts/release.sh`.
-4. A second job pushes `dev` and the tag together and publishes the GitHub release with
+4. The publish job pushes `dev` and the tag together and publishes the GitHub release with
    `arca-<version>-linux-x86_64`, `arca-<version>-linux-aarch64` (built by its own job on GitHub's arm64 runner, with
    the same script), `install.sh` (the installer as the release commit holds it, which installs that release) and
    `SHA256SUMS`, the checksums of those three.
@@ -44,12 +44,12 @@ ships has changed:
    fails and prints the one command that moves `main`, for someone whose own access has the workflow scope.
 
 Steps 1 to 3 run the repository's code and its dependencies' (build scripts, tests, a package's install), so their
-job may only read: it holds no token that can write. It hands the release commit, its tag and the files to the second
-job, which holds the token that can write and runs none of that code. Before it pushes, the second job checks the
-release commit against `dev`'s own copy of each file, and the list is all there is:
+job may only read: it holds no token that can write. It hands the release commit, its tag and the files to the publish
+job, which holds the token that can write and runs none of that code. Before it pushes, the publish job checks the
+release commit against the copy of each file from the `dev` commit used to cut:
 
-- one commit on top of `dev`, whose whole message is `chore(release): v<version>`, with an annotated tag of that name
-  whose whole message is `Automagik Arca <version>`;
+- one commit whose parent is the cut's starting point and is still in `dev`'s history. Its whole message is
+  `chore(release): v<version>`. The annotated tag of that name points to it and says `Automagik Arca <version>`;
 - six files changed and no other, none changing its kind or mode;
 - in the manifests and lock files, only the version lines of the workspace's crates and of the canvas package, from
   the old version to the new one. A manifest or a lock file can carry code, so nothing else in them may change in a
@@ -68,6 +68,12 @@ that job builds, the words of the changelog's list lines and of the release note
 version number the release takes. The split keeps such code away from `dev`, `main` and every release already
 published; it does not make the new release's binary trustworthy by itself.
 
+If `dev` advanced during the build, the publish job merges the release commit into the current `dev` tip. It pushes
+that merge and the original tag atomically, then publishes the files built at the tag. If the merge conflicts, the
+job emits a notice and skips the push and publish. The newer push's run then releases the combined changes.
+Merges to `dev` can continue while a release runs. The next release run checks out the current `dev`, where it sees
+the previous version bump and tag and cuts the next version if more changes ship.
+
 If any step before the push fails, no version is taken. If the push landed and the publishing failed, the next run
 publishes that same tag before it does anything else; start one by hand with `gh workflow run release.yml --ref dev`.
 Add `--field prerelease=true` to publish a release that is not shown as Latest. One run works at a time and GitHub
@@ -81,15 +87,12 @@ lists them in `CHANGELOG.md`, one line per change that landed on `dev`. A change
 few sentences under `## Unreleased` in `CHANGELOG.md`; the release puts its heading above them, so they lead its section. Nothing else:
 no version, no tag, no heading.
 
-After each release `dev` on GitHub is one commit ahead of a local `dev`, by the release commit: fast-forward before
-the next push.
+Fast-forward local `dev` before the next push to pick up the release commit and any merge that brought it into `dev`.
 
-The release commit has no CI run of its own: it is pushed with the workflow's own token, and GitHub starts no workflow
-for such a push. The cut's own gate covers it. It ran on the commit's parent, and the release commit adds only the
-version and the changelog section. For the same reason the push stays on the workflow's token: with a personal or an
-app token the release commit would start the workflows again. The release workflow always runs on GitHub's hosted
-runners, never on a self-hosted one, whose kept cache beside a write token would give a pull request a way to write
-`dev`.
+GitHub starts no workflow when the release workflow's own token pushes the release commit or the merge. The cut's
+gate runs on the release commit's parent, and the release files are built from the release commit. A personal or app
+token would start the workflows again. The release workflow always runs on GitHub's hosted runners, never on a
+self-hosted one, whose kept cache beside a write token would give a pull request a way to write `dev`.
 
 `scripts/release.sh` is the one way the release files are built, and it publishes nothing. From a clean tree whose
 HEAD is the tag `v<version>` it runs `scripts/build-portable.sh`, checks that the binary's `--version` names that

@@ -4,6 +4,16 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.63.0 (2026-12-03)
+
+- Merge pull request #400 from automagik-si/feat/ing-g2-tenant-label
+
+## 0.62.0 (2026-12-03)
+
+- Merge pull request #399 from automagik-si/feat/one-ui-1c-onboard-install-embed
+- Merge pull request #398 from automagik-si/feat/ing-g1b-edge-publish-workflow
+- Merge pull request #396 from automagik-si/fix/366-all-fc-4-start-gate
+
 ## 0.61.0 (2026-12-02)
 
 - Merge pull request #397 from automagik-si/feat/ing-g1-edge-tsnet-spike

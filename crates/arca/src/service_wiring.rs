@@ -529,6 +529,18 @@ impl ServiceHandler {
                 "a link hands its consumer the connection values as container environment, which a virtual machine's programs never read; link a container to it instead",
             ));
         }
+        if !disconnect
+            && provider
+                .edge
+                .as_ref()
+                .and_then(|edge| edge.cloudflare.as_ref())
+                .is_some_and(|config| config.tunnel_service == from)
+            && !cloudflare_connector(&self.cfg, &consumer)
+        {
+            return Err(service_refused(
+                "the configured tunnel service must be a cloudflared connector",
+            ));
+        }
         let co = self.live_owned(&ce, &consumer)?;
         let provider_uuid = if provider.backend.is_some() {
             provider.id.clone().unwrap_or_default()
@@ -540,7 +552,7 @@ impl ServiceHandler {
         };
         let original_consumer = consumer.clone();
         let original_provider = provider.clone();
-        let edge_linked = crate::route::linked(&provider.incoming);
+        let edge_linked = provider.incoming.clone();
         let to_edge = provider.edge.is_some();
         let edge = |mut answer: Value| {
             if to_edge && let Some(view) = self.edge_relinked(&pe.id, &edge_linked, caller) {
@@ -632,6 +644,23 @@ impl ServiceHandler {
         self.put(&[consumer], now)?;
         Ok(edge(json!({"env":names})))
     }
+}
+
+pub(super) fn cloudflare_connector(node: &NodeConfig, config: &ServiceConfig) -> bool {
+    if config.tenant.is_some()
+        || config.adopted
+        || config.vm.is_some()
+        || config.function.is_some()
+        || config.on_host_bridge()
+    {
+        return false;
+    }
+    let template = config
+        .connector
+        .is_none()
+        .then(|| service::load_template(&node.state_dir.join("templates"), &config.template).ok())
+        .flatten();
+    service::connector_kind(config, template.as_ref()) == Some("cloudflare")
 }
 
 fn json_output(bytes: &[u8]) -> Result<Value, ExecError> {

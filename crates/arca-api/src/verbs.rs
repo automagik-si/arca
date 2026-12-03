@@ -172,7 +172,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 106] = [
+static VERBS: [Verb; 108] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -265,7 +265,7 @@ static VERBS: [Verb; 106] = [
     },
     Verb {
         name: "action_propose",
-        summary: "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. Nothing changes until the owner approves it.",
+        summary: "Records an inert service, database, GPU assignment, storage, snapshot or instance start, stop or restart action proposal for the owner to approve with a passkey. Route proposals cover public ingress through a configured Cloudflare tunnel, embedded Tailscale, and LAN access. Nothing changes until the owner approves it.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -1065,7 +1065,7 @@ static VERBS: [Verb; 106] = [
     },
     Verb {
         name: "tenant_create",
-        summary: "Create a tenant: one restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved.",
+        summary: "Create a tenant with an optional display label and a restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1079,8 +1079,23 @@ static VERBS: [Verb; 106] = [
         target: Target::Node,
     },
     Verb {
+        name: "tenant_label_set",
+        summary: "Set a tenant's display label, or clear it with null. The tenant keeps its id and its Incus resources.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_tenant,
+        cut: no_cut,
+        params: tenant_label_set_params,
+        result: tenant_status_result,
+        target: Target::Node,
+    },
+    Verb {
         name: "tenant_list",
-        summary: "List the node's tenants, each with its address block, its caps and what its records use of them.",
+        summary: "List the node's tenants with their labels when set, address blocks, caps and what their records use of those caps.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -1095,7 +1110,7 @@ static VERBS: [Verb; 106] = [
     },
     Verb {
         name: "tenant_status",
-        summary: "One tenant: its address block, its caps, what its records use of them, and how many instances its project holds.",
+        summary: "One tenant's label when set, address block, caps, what its records use of those caps, and how many instances its project holds.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -1635,7 +1650,7 @@ static VERBS: [Verb; 106] = [
     },
     Verb {
         name: "route_add",
-        summary: "Serve an HTTPS hostname on the node's edge to a local instance. On the host listener, private (default) allows RFC1918 and tailnet addresses, lan allows only RFC1918, and public has no address filter. Reach tailnet uses only the listener enabled by edge_tailnet_configure. Tailnet routes under .ts.net use Tailscale certificates. Other names use Cloudflare DNS-01. The edge opens the target address and port. An Arca service needs a link from the edge (service_connect). Re-adding a hostname replaces its route. The edge records the route and reloads Caddy. A refused reload keeps the old config. From an approved proposal or a doctor token.",
+        summary: "Serve a hostname over HTTPS from this node's edge to an Incus instance and TCP port. Public routes use the configured Cloudflare tunnel and managed DNS, or direct HTTPS if no tunnel is configured. Tailnet routes use the embedded Tailscale listener and get Tailscale certificates for .ts.net names. Direct HTTPS and custom tailnet names use Cloudflare DNS-01. LAN routes accept private networks and the tailnet address range. An Arca service needs a link from the edge. Adding an existing hostname updates its target. Arca records the route, applies the edge firewall and reloads Caddy. The answer reports any reload or sync failure. From an approved proposal or a doctor token.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1676,6 +1691,21 @@ static VERBS: [Verb; 106] = [
         cut: no_cut,
         params: on_node!(empty_params),
         result: route_list_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "edge_cloudflare_configure",
+        summary: "Configure this node's edge with a dedicated remotely managed Cloudflare tunnel. Arca replaces that tunnel's ingress with the node's public routes and manages their DNS records. Link the cloudflared service to the edge with service_connect. Set CLOUDFLARE_INGRESS_TOKEN on the edge with tunnel write, zone read and DNS write permissions, or grant those permissions to CLOUDFLARE_API_TOKEN for ingress and ACME. Clear removes local settings and closes the internal listener. Remove public routes before clearing if Cloudflare should also remove their managed DNS. Existing remote resources survive a clear or tunnel change.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_edge_cloudflare,
+        cut: no_cut,
+        params: edge_cloudflare_params,
+        result: edge_cloudflare_result,
         target: Target::Node,
     },
     Verb {
@@ -2184,7 +2214,8 @@ fn summary_edge_tailnet(v: &Value) -> String {
     }
 }
 
-const ROUTE_REACH: [&str; 4] = ["private", "public", "tailnet", "lan"];
+const ROUTE_REACH: [&str; 3] = ["public", "tailnet", "lan"];
+const ROUTE_REACH_INPUT: [&str; 4] = ["public", "tailnet", "lan", "private"];
 
 fn route_add_params() -> Value {
     json!({
@@ -2210,8 +2241,8 @@ fn route_add_params() -> Value {
                 "type": "integer"
             },
             "reach": {
-                "description": "private (default) permits RFC1918 and tailnet addresses on the host listener. lan permits only RFC1918. public has no address filter. tailnet serves only on the embedded Tailscale listener.",
-                "enum": ROUTE_REACH,
+                "description": "public uses the configured Cloudflare tunnel or direct HTTPS. tailnet uses the embedded Tailscale listener. lan (default) allows private networks and the tailnet address range on the host listener. The legacy value private is accepted as lan.",
+                "enum": ROUTE_REACH_INPUT,
                 "type": "string"
             }
         },
@@ -2227,6 +2258,68 @@ fn route_remove_params() -> Value {
         "type": "object"
     })
 }
+fn cloudflare_properties() -> Value {
+    json!({
+        "accountId": { "pattern": "^[a-fA-F0-9]{32}$", "type": "string" },
+        "tunnelId": { "pattern": "^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$", "type": "string" },
+        "tunnelService": { "type": "string" },
+        "tunnelPort": { "description": "Internal HTTP port. Defaults to 8080. Caddy reserves 80, 443 and 2019.", "type": "integer", "minimum": 1, "maximum": 65535 }
+    })
+}
+
+fn edge_cloudflare_params() -> Value {
+    let mut props = cloudflare_properties();
+    props["clear"] = json!({
+        "description": "Set to true by itself to clear local ingress settings.",
+        "const": true,
+        "type": "boolean"
+    });
+    json!({
+        "additionalProperties": false,
+        "properties": props,
+        "type": "object"
+    })
+}
+
+fn cloudflare_view_schema() -> Value {
+    let mut props = cloudflare_properties();
+    props["nodeTag"] = json!({ "type": "string" });
+    json!({
+        "properties": props,
+        "required": ["accountId", "tunnelId", "tunnelService", "tunnelPort", "nodeTag"],
+        "type": ["object", "null"]
+    })
+}
+
+fn edge_cloudflare_result() -> Value {
+    json!({
+        "properties": {
+            "cloudflare": cloudflare_view_schema(),
+            "cloudflareSynced": { "type": "boolean" },
+            "cloudflareNote": { "type": "string" },
+            "applied": { "type": "boolean" },
+            "reloaded": { "type": "boolean" },
+            "note": { "type": "string" }
+        },
+        "required": ["cloudflare", "applied", "reloaded"],
+        "type": "object"
+    })
+}
+
+fn summary_edge_cloudflare(v: &Value) -> String {
+    if v["applied"] == false {
+        "Cloudflare settings recorded. The edge could not apply them".into()
+    } else if v["cloudflare"].is_null() {
+        "Cloudflare ingress settings cleared".into()
+    } else if v["cloudflareSynced"] == true {
+        "Cloudflare tunnel and DNS synchronized".into()
+    } else if v["cloudflareSynced"] == false {
+        "Cloudflare ingress settings recorded. Synchronization is pending".into()
+    } else {
+        "Cloudflare ingress settings recorded".into()
+    }
+}
+
 fn route_view_schema() -> Value {
     json!({
         "properties": {
@@ -2256,6 +2349,8 @@ fn route_result() -> Value {
     properties.insert("applied".into(), json!({ "type": "boolean" }));
     properties.insert("reloaded".into(), json!({ "type": "boolean" }));
     properties.insert("note".into(), json!({ "type": "string" }));
+    properties.insert("cloudflareSynced".into(), json!({ "type": "boolean" }));
+    properties.insert("cloudflareNote".into(), json!({ "type": "string" }));
     schema["required"].as_array_mut().expect("a list").extend([
         json!("edge"),
         json!("applied"),
@@ -2281,7 +2376,8 @@ fn route_list_result() -> Value {
                 "properties": {
                     "name": { "type": "string" },
                     "address": { "type": "string" },
-                    "ipv4": { "type": "string" }
+                    "ipv4": { "type": "string" },
+                    "cloudflare": cloudflare_view_schema()
                 },
                 "required": ["name", "address", "ipv4"],
                 "type": ["object", "null"]
@@ -3729,8 +3825,25 @@ fn tenant_id_schema() -> Value {
 fn tenant_create_params() -> Value {
     params(vec![
         ("id", false, tenant_id_schema()),
+        ("label", false, tenant_label_schema()),
         ("caps", false, tenant_caps_schema()),
         ("approval", false, approval_schema()),
+    ])
+}
+
+fn tenant_label_schema() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 63,
+        "description": "The tenant's display label, on one line without surrounding whitespace or control characters."
+    })
+}
+
+fn tenant_label_set_params() -> Value {
+    params(vec![
+        ("id", true, tenant_id_schema()),
+        ("label", true, nullable(tenant_label_schema())),
     ])
 }
 
@@ -3748,6 +3861,7 @@ fn tenant_remove_params() -> Value {
 fn tenant_status_fields() -> Vec<Field> {
     vec![
         ("id", true, string()),
+        ("label", false, string()),
         ("block", true, string()),
         ("caps", true, tenant_caps_schema()),
         (
