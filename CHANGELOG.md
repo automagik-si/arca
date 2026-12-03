@@ -4,6 +4,11 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.64.0 (2026-12-03)
+
+- Merge pull request #401 from automagik-si/feat/ing-g4-cloudflare-tunnel-edge
+- Merge pull request #402 from automagik-si/ci/rel-dev-moved
+
 ## 0.63.0 (2026-12-03)
 
 - Merge pull request #400 from automagik-si/feat/ing-g2-tenant-label
