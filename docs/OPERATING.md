@@ -1981,7 +1981,8 @@ receives the new pin in its cloud-init seed and stays stopped. Both read the pin
 If a VM update fails after a write, Arca restores the previous settings and, if the record write was attempted, the
 previous record. It restarts a VM that had been running and checks it over the same window. The call reports
 `rolled_back` when Arca confirms restoration and `rollback_failed` otherwise.
-`service_status.update.pin` shows the recorded pin. The journal records the steps. The root disk and data are preserved.
+`service_status.update.pin` shows the recorded pin; for an `automagik-workspace` it is `update.installPin`. The journal
+records the steps. The root disk and data are preserved.
 Use the separate `{name, settings, tenant?}` mode under **Settings for one service** for other guest settings. An
 `automagik-workspace` VM follows the server lane through its own keeper.
 
@@ -6189,7 +6190,8 @@ install --replace` from a newer release. `service_status` answers both under `up
 ```
 
 - `pin` is the version the service was created with, from its own record: a container's image and digest, or, for a
-  virtual machine, the image by digest its settings hold under the key its template names in `update.pin`.
+  virtual machine, the image by digest its settings hold under the key its template names in `update.pin`. A
+  workspace's recorded server image appears as `installPin` when the template uses the server image setting.
 - `templatePin` is the one the installed template names now.
 - `state` is `same`, `differs`, or `unknown` with the reason in `problem` (the template is not installed any more,
   cannot be used as it is, or is of another kind now).
@@ -6935,8 +6937,8 @@ settings (the template lists them in `createSettings`). The template supplies th
 | `publicUrl` | With `reach` `tailnet`, the machine's own `https://<machine>.<tailnet>.ts.net`. Otherwise the workspace's exact public origin, as a browser writes it, and a name, never an IP address: `https://` and a host name in lower case; no path and no closing slash; a port only when it is not 443 (1 to 65535, without a leading 0). The gate gets it as `AUTOMAGIK_GATE_ORIGIN` and stops on any other spelling, so the script refuses those first. The server is not given it. It ships empty, which means "not set": the server then starts alone, no gate is started, and every status line says so. |
 | `accessTeamDomain`, `accessAudience`, `accessEmails` | Your Cloudflare Access application for that address: the team's host name alone (`<team>.cloudflareaccess.com`, no `https://`, and no other domain), the application's audience tag, and the e-mail addresses that may sign in: text, one address or several separated by commas (`"owner@example.com, second@example.com"`, 1 to 16). A create that gives a list is refused (`settings.accessEmails: expected a string, the type of the template's default`); a workspace made before with a list keeps it, and its own keeper reads it. None is a secret. Set all three or none; they need `publicUrl`. They ship empty. The gate gets them as `AUTOMAGIK_GATE_ACCESS_TEAM_DOMAIN`, `AUTOMAGIK_GATE_ACCESS_AUD` and `AUTOMAGIK_GATE_ACCESS_EMAILS`: the text unchanged (the gate trims each address and compares without regard to case). An address the script does not take stops the workspace with `settings.accessEmails is 1 to 16 e-mail addresses ...`. |
 | `automagikPnpm` | Required absolute path of pnpm 10 baked into the server image, supplied by its owner. Passed as `AUTOMAGIK_PNPM`, with no fallback. Explicitly pins `/usr/local/bin/pnpm` from the image contract; an empty or missing setting refuses startup. Reconfirm the path for the final reviewed image. |
-| `serverImage` | The verified install digest for both the server and the gate (Automagik 3.160.2). The `service_status` pin reports the recorded pin: this install version, or the last pin `service_update` set. The VM follows the server lane on its own after first boot. |
-| `serverVersion` | The install image's Automagik version (3.160.2), supplied by the template. The keeper uses it for the first comparison with the server lane. |
+| `serverImage` | The verified install digest for both the server and the gate (Automagik 3.160.2). `service_status` shows it as `settings.installServerImage` and the recorded pin as `update.installPin`. The pin can be changed with `service_update`. |
+| `serverVersion` | The install image's Automagik version (3.160.2), supplied by the template. The keeper uses it for the first comparison with the server lane. `service_status` shows it as `settings.installServerVersion`. |
 | `reach` | How people reach the workspace: `cloudflare` (the steps above; also when the setting is left out) or `tailnet` (see "On a tailnet instead" below). |
 
 Three things are not settings. The gate's port is 3082, as Automagik's compose file fixes it. The connector's image
@@ -6955,6 +6957,25 @@ The guest tries a staged release at startup, including one found during that sta
 the server and Cloud gate to become healthy before opening the workspace. If the release fails that check,
 the guest starts the last working release with the same data and skips the failed digest while the lane still
 names it.
+
+`service_status` asks a running Firecracker workspace's guest agent for `runningRelease`. The guest reads
+`follow.json` on its mounted data disk. `current` gives the version and digest the guest's follower has recorded
+as current. First boot seeds it from the rootfs before any health check, so status can report that release while
+the app is still starting. A staged release, or the previous release when the current one fails to start, replaces
+it only after it passes the health check. `previous` and `pending` give the retained and staged releases when
+present. `refused` gives the failed digest and `retryAfter` gives its retry time in Unix seconds when set. The
+record can lag during startup or if the guest cannot save an activation. The node reports the install settings
+separately as `installServerImage` and `installServerVersion` in `settings`.
+
+The node checks the record before it shows it. Each version is `x.y.z` as the follower writes it, each digest and
+`refused` is `sha256:` and 64 lower-case hex digits, and `retryAfter` comes only with `refused`. An answer to this
+request, or to any request other than `logs`, that announces a body is refused. The node sizes nothing by it and reads
+nothing after the reply line; body bytes that arrive in the same read as its end are dropped with it.
+
+If the guest fails to answer within one second, cannot read its record, runs an older agent or sends a record that
+fails that check, the rest of `service_status` still answers and `runningRelease.problem` explains why the release
+is unavailable. A stopped workspace has no `runningRelease`. Existing workspaces need a rootfs with the new guest
+agent to report the release. Booting the old rootfs again keeps the old agent.
 
 On a running workspace, call `service_update` with `{name, updateNow: true, tenant?}` to queue a check
 immediately. Restart the workspace to activate a staged release. The guest journal records staging, startup

@@ -752,6 +752,12 @@ fn workspace_rig() -> Rig {
     let mut caps = policy();
     caps["defaultCaps"]["virtualMachines"] = json!(2);
     let mut rig = two_tenants(caps);
+    let inspection = rig.dir.join("inspection.json");
+    fs::write(
+        &inspection,
+        json!({"root": rig.dir, "running": false}).to_string(),
+    )
+    .unwrap();
     rig.kernel_config["workspaceMicrovm"] = json!({"tenant": A, "rootfs": "workspace.ext4"});
     let subnet = format!("{}/28", std::net::Ipv4Addr::new(10, 0, 0, 0));
     rig.node["runners"] = json!({"pools": [{
@@ -760,13 +766,18 @@ fn workspace_rig() -> Rig {
         "classes": [{"labels": ["test"], "cpu": 2, "memory": "2GiB", "max": 1}],
         "firecracker": {
             "kernel": "vmlinux", "rootfs": "runner.ext4", "subnet": subnet,
-            "helper": ["sh", "-c", "case \"$1 $2\" in 'workspace create') exit 0;; 'workspace inspect') printf '{\"root\":\"/jail/root\",\"running\":false}';; *) exit 1;; esac", "helper"]
+            "helper": ["sh", "-c", "case \"$2 $3\" in 'workspace create') exit 0;; 'workspace inspect') cat \"$1\";; *) exit 1;; esac", "helper", inspection]
         }
     }]});
     let mut template = vm_template();
     template["name"] = json!(WORKSPACE_TEMPLATE);
     template["ports"] = json!([3082]);
-    template["settings"] = json!({"reach": "cloud"});
+    template["settings"] = json!({
+        "reach": "cloud",
+        "serverImage": format!("example/server@{DIGEST}"),
+        "serverVersion": "3.1.0"
+    });
+    template["update"] = json!({"pin": "serverImage"});
     rig.template(WORKSPACE_TEMPLATE, template);
     rig.restart()
 }
@@ -777,6 +788,215 @@ fn create_workspace(rig: &Rig, tenant: &str, name: &str) -> Result<Value, CallEr
         json!({"tenant": tenant, "name": name, "template": WORKSPACE_TEMPLATE, "start": false}),
         Some(&["service_create"]),
     )
+}
+
+fn with_workspace_release_guest<T>(
+    rig: &Rig,
+    response: Option<Value>,
+    query: impl FnOnce() -> T,
+) -> T {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    fs::write(
+        rig.dir.join("inspection.json"),
+        json!({"root": rig.dir, "running": true}).to_string(),
+    )
+    .unwrap();
+    let socket = rig
+        .dir
+        .join(arca_runners::firecracker::helper::VSOCK_SOCKET);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let fake = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut input = BufReader::new(&mut stream);
+        let mut line = String::new();
+        input.read_line(&mut line).unwrap();
+        assert_eq!(line, "CONNECT 52\n");
+        input.get_mut().write_all(b"OK 52\n").unwrap();
+        line.clear();
+        input.read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"op": "workspaceRelease"})
+        );
+        if let Some(response) = response {
+            writeln!(input.get_mut(), "{response}").unwrap();
+        } else {
+            // Keep the connection open until the node's deadline closes it.
+            assert_eq!(input.read(&mut [0]).unwrap(), 0);
+        }
+    });
+    let answer = query();
+    fake.join().unwrap();
+    fs::remove_file(&socket).unwrap();
+    answer
+}
+
+#[test]
+fn workspace_status_reads_the_guest_and_keeps_the_install_values_distinct() {
+    use std::time::{Duration, Instant};
+
+    let rig = workspace_rig();
+    create_workspace(&rig, A, "workspace").unwrap();
+    let status = || {
+        let row = rig
+            .call("service_status", json!({"tenant": A, "name": "workspace"}))
+            .unwrap();
+        let verb = arca_api::verb("service_status").unwrap();
+        arca_api::conforms(&(verb.result)(), &row).unwrap();
+        assert_eq!(row["settings"]["installServerVersion"], "3.1.0");
+        let install_image = format!("example/server@{DIGEST}");
+        assert_eq!(row["settings"]["installServerImage"], install_image);
+        assert_eq!(row["update"]["installPin"], install_image);
+        for key in ["serverVersion", "serverImage"] {
+            assert!(row["settings"].get(key).is_none());
+        }
+        assert!(row["update"].get("pin").is_none());
+        row
+    };
+    let stopped = status();
+    assert_eq!(stopped["state"], "stopped");
+    assert!(stopped.get("runningRelease").is_none());
+
+    let query = |response: Option<Value>| {
+        let began = Instant::now();
+        let row = with_workspace_release_guest(&rig, response, status);
+        assert!(began.elapsed() < Duration::from_secs(3));
+        assert_eq!(row["state"], "running");
+        assert!(row["runningRelease"].is_object());
+        row["runningRelease"].clone()
+    };
+
+    let release = json!({
+        "current": {"version": "3.2.0", "digest": format!("sha256:{}", "b".repeat(64))},
+        "pending": {"version": "3.3.0", "digest": format!("sha256:{}", "c".repeat(64))}
+    });
+    assert_eq!(
+        query(Some(json!({"ok": true, "runningRelease": release}))),
+        release
+    );
+    let old = query(Some(json!({
+        "ok": false,
+        "error": "not a request: unknown variant `workspaceRelease`, expected `hello` at line 1 column 24"
+    })));
+    assert!(
+        old["problem"]
+            .as_str()
+            .unwrap()
+            .contains("older guest agent")
+    );
+    assert!(old.get("current").is_none());
+    let silent = query(None);
+    assert!(
+        silent["problem"]
+            .as_str()
+            .unwrap()
+            .contains("did not answer")
+    );
+    assert!(silent.get("current").is_none());
+}
+
+fn assert_workspace_status_rejects_release(release: Value) {
+    let rig = workspace_rig();
+    create_workspace(&rig, A, "workspace").unwrap();
+
+    let tokens = rig.dir.join("tokens");
+    fs::create_dir(&tokens).unwrap();
+    fs::set_permissions(&tokens, fs::Permissions::from_mode(0o700)).unwrap();
+    let server = Arc::new(
+        arca_mcp::Server::new(
+            arca_api::verbs(),
+            arca_mcp::TokenStore::load(&tokens).unwrap(),
+        )
+        .handle("service_status", rig.handlers["service_status"].clone()),
+    );
+    let caller = Caller {
+        token_id: "viewer".into(),
+        scope: Scope::Viewer,
+        tools: None,
+        limits: Default::default(),
+    };
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "service_status", "arguments": {"tenant": A, "name": "workspace"}}
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let reply = with_workspace_release_guest(
+        &rig,
+        Some(json!({"ok": true, "runningRelease": release})),
+        || {
+            runtime
+                .block_on(arca_mcp::jsonrpc::dispatch(
+                    &server,
+                    &caller,
+                    &arca_mcp::version::Mirrors::default(),
+                    &serde_json::to_vec(&request).unwrap(),
+                ))
+                .unwrap()
+                .unwrap()
+                .body
+        },
+    );
+    let result = &reply["result"];
+    assert_eq!(result["isError"], false, "{reply}");
+    // The door checked the answer against the result schema before it added its untrusted note.
+    let mut row = result["structuredContent"].clone();
+    assert!(row.as_object_mut().unwrap().remove("untrusted").is_some());
+    let verb = arca_api::verb("service_status").unwrap();
+    arca_api::conforms(&(verb.result)(), &row).unwrap();
+    assert_eq!(row["state"], "running");
+    assert_eq!(row["settings"]["installServerVersion"], "3.1.0");
+    assert_eq!(
+        row["update"]["installPin"],
+        format!("example/server@{DIGEST}")
+    );
+    assert_eq!(
+        row["runningRelease"],
+        json!({"problem": "the workspace guest agent sent a release record the node does not accept"})
+    );
+}
+
+#[test]
+fn workspace_status_rejects_an_invalid_release_digest_through_mcp() {
+    for release in [
+        json!({"current": {"version": "3.2.0", "digest": "latest"}}),
+        json!({"current": {"version": "3.2.0", "digest": DIGEST.to_uppercase()}}),
+        json!({"current": {"version": "3.2.0", "digest": DIGEST}, "refused": "latest"}),
+        json!({"current": {"version": "3.2.0", "digest": DIGEST}, "retryAfter": 60}),
+    ] {
+        assert_workspace_status_rejects_release(release);
+    }
+}
+
+#[test]
+fn workspace_status_rejects_an_invalid_release_version_through_mcp() {
+    let schema = (arca_api::verb("service_status").unwrap().result)();
+    for release in ["current", "previous", "pending"] {
+        assert_eq!(
+            schema["properties"]["runningRelease"]["anyOf"][0]["properties"][release]["properties"]
+                ["version"]["pattern"],
+            arca_fc_agent::VERSION_PATTERN
+        );
+    }
+    for version in [
+        "1234567890.2.0".to_string(),
+        "3.2".to_string(),
+        "03.2.0".to_string(),
+        "3.2.0\nrunning Automagik 9.9.9".to_string(),
+        "9".repeat(100_000),
+    ] {
+        assert_workspace_status_rejects_release(json!({
+            "current": {"version": "3.2.0", "digest": DIGEST},
+            "pending": {"version": version, "digest": DIGEST}
+        }));
+    }
 }
 
 #[test]

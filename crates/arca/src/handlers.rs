@@ -8967,12 +8967,17 @@ impl ServiceHandler {
                     let workspace = config
                         .backend
                         .as_ref()
-                        .map(|_| crate::workspace::live(&self.cfg, &config))
+                        .map(|_| crate::workspace::status(&self.cfg, &config))
                         .transpose()?;
                     let live = workspace
                         .as_ref()
                         .or_else(|| service_live_in(&rows, &config.project, &config.instance));
                     let mut view = lock(&self.kernel)?.service_view(&entry.id, &config, live);
+                    if let Some(release) =
+                        workspace.as_ref().and_then(|row| row.get("runningRelease"))
+                    {
+                        view["runningRelease"] = release.clone();
+                    }
                     // A machine on a host bridge has its address only in its live state, so this one call reads the
                     // state of this one instance, when it runs. A service on the service network has its address
                     // in its record, and nothing is read for it. A read that fails still answers: the address is
@@ -9004,9 +9009,7 @@ impl ServiceHandler {
                     if let Some(image) = live.and_then(crate::service::base_image) {
                         view["baseImage"] = json!(image);
                     }
-                    // The settings the machine was created with, as its guest reads them. They never hold a secret:
-                    // a template's secrets are named apart and are never part of this object.
-                    if let Some(settings) = config.vm.as_ref().and_then(|vm| vm.guest_settings()) {
+                    if let Some(settings) = config.display_settings() {
                         view["settings"] = settings;
                     }
                     if let Some(limits) = config

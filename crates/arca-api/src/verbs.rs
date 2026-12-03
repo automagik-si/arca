@@ -5904,13 +5904,19 @@ pub fn summary_service_list(v: &Value) -> String {
 
 /// A short line for a successful `service_status`.
 pub fn summary_service_status(v: &Value) -> String {
-    format!(
+    let mut summary = format!(
         "service {} ({}) {} at {}",
         v["name"].as_str().unwrap_or("?"),
         v["template"].as_str().unwrap_or("?"),
         v["state"].as_str().unwrap_or("?"),
         v["ipv4"].as_str().unwrap_or("?")
-    )
+    );
+    if let Some(version) = v["runningRelease"]["current"]["version"].as_str() {
+        summary.push_str(&format!(", running Automagik {version}"));
+    } else if let Some(problem) = v["runningRelease"]["problem"].as_str() {
+        summary.push_str(&format!(". Running release unavailable: {problem}"));
+    }
+    summary
 }
 
 /// The shared natural service view: the golden's `ServiceViewOut`, closed at every object.
@@ -6505,6 +6511,56 @@ fn service_status_params_base() -> Value {
 
 fn service_status_result() -> Value {
     let mut view = service_details_schema(service_observation_schema());
+    let digest = json!({ "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" });
+    let release = json!({
+        "additionalProperties": false,
+        "properties": {
+            "version": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
+            },
+            "digest": digest,
+        },
+        "required": ["version", "digest"],
+        "type": "object"
+    });
+    view["properties"]["runningRelease"] = json!({
+        "description": "Present on a running Firecracker workspace. The release record read inside the guest, or why it is unavailable.",
+        "anyOf": [
+            {
+                "additionalProperties": false,
+                "properties": {
+                    "current": release,
+                    "previous": release,
+                    "pending": release,
+                    "refused": digest,
+                    "retryAfter": { "description": "Retry time in Unix seconds.", "type": "integer", "minimum": 0 }
+                },
+                "required": ["current"],
+                "type": "object"
+            },
+            {
+                "additionalProperties": false,
+                "properties": { "problem": { "type": "string" } },
+                "required": ["problem"],
+                "type": "object"
+            }
+        ]
+    });
+    view["properties"]["settings"]["description"] = json!(
+        "The virtual machine guest settings and any recorded I/O limits. Automagik workspaces show their stored serverImage and serverVersion as installServerImage and installServerVersion. Never a secret."
+    );
+    view["properties"]["update"]["description"] = json!(
+        "The image by digest recorded for a service beside the image its installed template names. For an Automagik workspace whose template uses the server image setting, this compares install pins. Both come from node records and files. Digests have no order."
+    );
+    view["properties"]["update"]["properties"]["installPin"] = json!({
+        "description": "The recorded install image pin of an Automagik workspace.",
+        "maxLength": 512,
+        "type": "string"
+    });
+    view["properties"]["update"]["properties"]["state"]["description"] = json!(
+        "Whether the recorded pin and template pin are the same or differ, or the template no longer provides a comparable pin."
+    );
     view["properties"]["appUpdate"] = json!({
         "additionalProperties": false,
         "description": "Present only for a service whose installed template has an appUpdate formula: the formula that updates the app inside the service (a health check and a version reader, and for a system container the update command, or instead several components each with all three). It says that the formula exists and where it comes from, and names its components and what it says it restarts or leaves alone; no command is run for it and nothing is read but the template's file. Absent for every other service.",
