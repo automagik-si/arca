@@ -526,6 +526,29 @@ fn boot(
     Ok(json!({ "root": root }).to_string())
 }
 
+fn clean_jail(
+    settings: &Settings,
+    cgroups: &Path,
+    id: &str,
+    mut remove_group: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let name = name(id);
+    let jail = settings.jail(&name);
+    let lock = lock_jail(&jail)?;
+    let group = cgroup(cgroups, &name);
+    wait_for_exit(cgroups, &group, id)?;
+    // Removal of a populated cgroup fails. Cleanup must never signal the group.
+    match remove_cgroup_until(Instant::now() + END_WAIT, || remove_group(&group)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        result => result.map_err(|error| format!("{}: {error}", group.display()))?,
+    }
+    if lock.is_some() {
+        clean_tap(settings, &jail, &name)?;
+        remove_jail(&jail)?;
+    }
+    Ok(())
+}
+
 pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result<String, String> {
     let cgroups = Path::new(CGROUPS);
     match command {
@@ -574,20 +597,7 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
         }
         WorkspaceCommand::Kill(id) => Ok(kill(settings, cgroups, id)?.to_string()),
         WorkspaceCommand::Clean(id) | WorkspaceCommand::Remove(id) => {
-            let name = name(id);
-            let jail = settings.jail(&name);
-            let lock = lock_jail(&jail)?;
-            let group = cgroup(cgroups, &name);
-            wait_for_exit(cgroups, &group, id)?;
-            if lock.is_some() {
-                // Removal of a populated cgroup fails. Cleanup must never signal the group.
-                match remove_cgroup_until(Instant::now() + END_WAIT, || fs::remove_dir(&group)) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    result => result.map_err(|error| format!("{}: {error}", group.display()))?,
-                }
-                clean_tap(settings, &jail, &name)?;
-                remove_jail(&jail)?;
-            }
+            clean_jail(settings, cgroups, id, |group| fs::remove_dir(group))?;
             let image = format!("ws-{id}");
             unmap_disk(&image, mapped, |device| {
                 sh("rbd", &rbd_args("unmap", &device.to_string_lossy()))
@@ -641,6 +651,36 @@ mod tests {
         })
         .unwrap();
         assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn clean_removes_an_empty_cgroup_without_a_jail() {
+        let dir = std::env::temp_dir().join(format!("ws-clean-test-{}", std::process::id()));
+        let settings = Settings {
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            jails: dir.join("jails"),
+            store: dir.join("store"),
+            images: dir.join("images"),
+            uid_base: 1000,
+            gid: 1000,
+        };
+        let id = "svc_0123456789abcdef0123456789abcdef";
+        let cgroups = dir.join("cgroups");
+        let group = cgroup(&cgroups, &name(id));
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.procs"), []).unwrap();
+        assert!(!settings.jail(&name(id)).exists());
+        let result = clean_jail(&settings, &cgroups, id, |path| {
+            assert_eq!(path, group);
+            // cgroupfs removes its virtual files as part of rmdir.
+            fs::remove_file(path.join("cgroup.procs"))?;
+            fs::remove_dir(path)
+        });
+        let group_remains = group.exists();
+        fs::remove_dir_all(&dir).unwrap();
+        result.unwrap();
+        assert!(!group_remains, "clean must remove the empty cgroup");
     }
 
     #[test]
