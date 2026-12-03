@@ -1,11 +1,12 @@
 # Canvas and Unified Approvals contract
 
-Serve `dist/canvas/index.html` at `GET /canvas` and `GET /ap/{id}`. The
+Serve `dist/canvas/index.html` at `GET /canvas`. The
 document loads `/canvas/app.js`, `/canvas/app.css`, and the existing `/shared/*`
 assets from the serving origin. These are integration routes for callers of
 the bundle. The build emits the assets and the sorted SHA-256 manifest with
 `node scripts/build.mjs` from this package. The current local Rust router
-serves onboarding.
+serves onboarding. See the [focused approval contract](CHIEF_OF_STAFF_CONTRACT.md#focused-approval)
+for the standalone `/ap/{id}` bundle.
 
 Use the same authenticated origin for JSON and SSE. JSON requests with bodies
 and JSON responses use `Content-Type: application/json`. Bind every read,
@@ -100,7 +101,7 @@ Send display copy in plain PT-BR text. Dates use RFC 3339 timestamps.
   `https://id.automagik.si` for a pending card that requires it, and `null`
   otherwise. The identity provider owns the passkey ceremony. Bind the
   challenge to the account, approval, operation, expiry, and a server-registered
-  continuation back to `/ap/{id}`. After passkey verification the server
+  continuation back to the appropriate approval view. After passkey verification the server
   records the authorized decision and sends the user back to that view to
   read the receipt.
 - A re-ask reuses the same approval ID while the card remains pending and
@@ -137,16 +138,17 @@ send comment heartbeats as needed. Events carry a single JSON value.
 | `active-project` | `{"kind":"self-hosted","id":"node-home"}` | Select the linked entry in the same switcher used for local changes. Selecting an entry in the browser is local to that tab. |
 | `approval` | `{"id":"solicitacao-demo"}` | Re-fetch the displayed card and refresh the aggregate for the pending count and list. |
 
-`GET /v1/canvas/events?approvalId={id}` is the scoped stream for the dedicated
-approval page. Send only approval events for that authorized ID there. On
+`GET /v1/canvas/events?approvalId={id}` is the scoped stream for the Canvas
+approval view. Send only approval events for that authorized ID there. On
 initial connection or reconnection the client re-reads the relevant JSON
 snapshots. The stream carries IDs and invalidation signals so a reconnect can
 always recover from missed events by reading the canonical endpoints.
 
-## `GET /ap/{id}` and WhatsApp return
+## Canvas approval return handoff
 
-The mobile-friendly target reads and renders just the requested approval. It
-ignores query parameters for navigation. The optional `returnTarget` field
+The Canvas bundle also supports its original dedicated approval view for
+existing hosts. It ignores query parameters for navigation. In that view,
+the optional `returnTarget` field
 exposes **Voltar ao WhatsApp** when it matches `/ap/{id}/return` exactly or the
 absolute HTTPS equivalent on the serving origin. The server-side return handoff
 handler must authorize that route and resolve it to an approved WhatsApp HTTPS
@@ -163,7 +165,7 @@ Cache-Control: no-store
 Referrer-Policy: no-referrer
 ```
 
-Serve the framing policy as a response header on both HTML routes. Use
+Serve the framing policy as a response header on HTML routes. Use
 `nosniff` and correct media types on assets, and `no-store` on the bundle
 entry documents, JSON, SSE, and return handoff. Fonts, artwork, and scripts
 load locally. The only identity navigation is the user's explicit selection
