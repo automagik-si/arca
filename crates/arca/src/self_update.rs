@@ -30,7 +30,6 @@
 //! Every look and every step is journalled in `<stateDir>/kernel-update/journal.jsonl` of each node the run found, and
 //! the last result is in `<stateDir>/kernel-update/state.json`, which `arca_status` and the alert read.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -2201,19 +2200,12 @@ pub fn status_json(update: &UpdateConfig, state_dir: &Path) -> Value {
     };
     let current = env!("CARGO_PKG_VERSION");
     let available = text("available");
-    let order = available
+    let not_newer = available
         .as_str()
         .and_then(Version::parse)
         .zip(Version::parse(current))
-        .map(|(saved, running)| saved.cmp(&running));
-    let (available, reason) = match order {
-        Some(Ordering::Less) => (
-            Value::Null,
-            json!("The saved update check predates the running program."),
-        ),
-        Some(Ordering::Equal) => (Value::Null, text("reason")),
-        _ => (available, text("reason")),
-    };
+        .is_some_and(|(saved, running)| saved <= running);
+    let available = if not_newer { Value::Null } else { available };
     json!({
         "automatic": update.automatic,
         "channel": update.channel.as_str(),
@@ -2222,7 +2214,7 @@ pub fn status_json(update: &UpdateConfig, state_dir: &Path) -> Value {
         "available": available,
         "lastCheckAt": text("checkedAtMs"),
         "lastResult": text("result"),
-        "lastReason": reason,
+        "lastReason": text("reason"),
         "lastUpdateAt": text("updatedAtMs"),
         "failed": state.get("failed").and_then(Value::as_bool).unwrap_or(false),
     })

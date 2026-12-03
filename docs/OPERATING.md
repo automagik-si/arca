@@ -3148,15 +3148,11 @@ Each node the run found keeps:
 |-------|---------|
 | `automatic`, `channel`, `window` | The node's `update` settings. |
 | `current` | The version this node runs. |
-| `available` | The release saved by the last look if it is newer than `current`. This is null if no release was saved or if that release is equal to or older than `current`. Saved version text that cannot be compared is returned as recorded. |
+| `available` | The saved release if it is newer than `current`. An equal, older, or missing release appears as null. Saved version text that cannot be compared is returned as recorded. |
 | `lastCheckAt`, `lastResult` | When the last look ran (epoch milliseconds) and its outcome (`up-to-date`, `updated`, `deferred`, `waiting-for-window`, `check-failed`, `busy`, `unsigned`, `branch-build`, `os-managed`, `failed`, `rolled-back`, `held-back`). |
-| `lastReason` | The saved reason for that outcome, with an exception for an older saved release. |
+| `lastReason` | The saved reason for that outcome, which can be null. |
 | `lastUpdateAt` | When the last update finished. |
 | `failed` | Whether the last settled run failed, was rolled back or held a rolled-back release back: the `kernel-update-failed` alert's reading. |
-
-Only when the saved release is older than `current` does `lastReason` say "The saved update check predates the running
-program." When the saved release equals `current`, `lastReason` keeps the saved value, which can be null. The next
-scheduled check uses the saved check time as usual.
 
 `kernel-update-failed` (warning) reads 1 while the last settled run ended `failed`, `rolled-back` or `held-back`, and
 clears when a later run ends `updated`, `up-to-date`, `unsigned`, `branch-build` or `os-managed`. A look that was put
