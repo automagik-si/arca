@@ -30,6 +30,7 @@
 //! Every look and every step is journalled in `<stateDir>/kernel-update/journal.jsonl` of each node the run found, and
 //! the last result is in `<stateDir>/kernel-update/state.json`, which `arca_status` and the alert read.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -2200,18 +2201,18 @@ pub fn status_json(update: &UpdateConfig, state_dir: &Path) -> Value {
     };
     let current = env!("CARGO_PKG_VERSION");
     let available = text("available");
-    let stale = available.as_str().is_some_and(|version| {
-        Version::parse(version).is_some()
-            && Version::parse(current).is_some()
-            && !newer(version, current)
-    });
-    let (available, reason) = if stale {
-        (
+    let order = available
+        .as_str()
+        .and_then(Version::parse)
+        .zip(Version::parse(current))
+        .map(|(saved, running)| saved.cmp(&running));
+    let (available, reason) = match order {
+        Some(Ordering::Less) => (
             Value::Null,
             json!("The saved update check predates the running program."),
-        )
-    } else {
-        (available, text("reason"))
+        ),
+        Some(Ordering::Equal) => (Value::Null, text("reason")),
+        _ => (available, text("reason")),
     };
     json!({
         "automatic": update.automatic,
