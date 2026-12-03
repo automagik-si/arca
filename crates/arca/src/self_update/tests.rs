@@ -582,6 +582,71 @@ fn a_node_on_the_newest_release_changes_nothing_and_journals_the_look() {
     assert_eq!(status["current"], env!("CARGO_PKG_VERSION"));
 }
 
+fn status_for_saved_check(available: Option<&str>) -> Value {
+    let dir = scratch("status");
+    let path = dir.0.join(UPDATE_DIR).join(STATE_FILE);
+    let mut state = json!({
+        "checkedAtMs": 1000,
+        "result": "unsigned",
+        "reason": "the release is unsigned",
+    });
+    if let Some(version) = available {
+        state["available"] = json!(version);
+    }
+    let saved = state.to_string();
+    write_private(&path, &saved).expect("save the check");
+
+    let status = status_json(&UpdateConfig::default(), &dir.0);
+    assert_eq!(status["current"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(status["lastCheckAt"], state["checkedAtMs"]);
+    assert_eq!(status["lastResult"], state["result"]);
+    assert_eq!(fs::read_to_string(&path).expect("saved check"), saved);
+    status
+}
+
+#[test]
+fn status_hides_a_saved_release_older_than_the_running_program() {
+    let status = status_for_saved_check(Some("0.0.0"));
+    assert_eq!(status["available"], Value::Null);
+    assert_eq!(
+        status["lastReason"],
+        "The saved update check predates the running program."
+    );
+}
+
+#[test]
+fn status_hides_a_saved_release_equal_to_the_running_program() {
+    let status = status_for_saved_check(Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(status["available"], Value::Null);
+    assert_eq!(
+        status["lastReason"],
+        "The saved update check predates the running program."
+    );
+}
+
+#[test]
+fn status_shows_a_saved_release_newer_than_the_running_program() {
+    let major: u64 = env!("CARGO_PKG_VERSION_MAJOR").parse().expect("major");
+    let newer = format!("{}.0.0", major + 1);
+    let status = status_for_saved_check(Some(&newer));
+    assert_eq!(status["available"], newer);
+    assert_eq!(status["lastReason"], "the release is unsigned");
+}
+
+#[test]
+fn status_keeps_a_missing_saved_release_as_null() {
+    let status = status_for_saved_check(None);
+    assert_eq!(status["available"], Value::Null);
+    assert_eq!(status["lastReason"], "the release is unsigned");
+}
+
+#[test]
+fn status_keeps_an_unparsable_saved_release_as_written() {
+    let status = status_for_saved_check(Some("unknown"));
+    assert_eq!(status["available"], "unknown");
+    assert_eq!(status["lastReason"], "the release is unsigned");
+}
+
 #[test]
 fn a_new_release_replaces_every_program_behind_it_and_restarts_shims_then_nodes_then_links() {
     let _serial = serial();
