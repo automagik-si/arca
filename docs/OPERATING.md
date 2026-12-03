@@ -6959,11 +6959,13 @@ the guest starts the last working release with the same data and skips the faile
 names it.
 
 `service_status` asks a running Firecracker workspace's guest agent for `runningRelease`. The guest reads
-`follow.json` on its mounted data disk. `current` gives the version and digest recorded after a healthy start.
-`previous` and `pending` give the retained and staged releases when present. `refused` gives the failed digest
-and `retryAfter` gives its retry time in Unix seconds when set. The record can lag during startup or if the
-guest cannot save an activation. The node reports the install settings separately as `installServerImage`
-and `installServerVersion` in `settings`.
+`follow.json` on its mounted data disk. `current` gives the version and digest the guest's follower has recorded
+as current. First boot seeds it from the rootfs before any health check, so status can report that release while
+the app is still starting. A staged release, or the previous release when the current one fails to start, replaces
+it only after it passes the health check. `previous` and `pending` give the retained and staged releases when
+present. `refused` gives the failed digest and `retryAfter` gives its retry time in Unix seconds when set. The
+record can lag during startup or if the guest cannot save an activation. The node reports the install settings
+separately as `installServerImage` and `installServerVersion` in `settings`.
 
 The node checks the record before it shows it. Each version is `x.y.z` as the follower writes it, each digest and
 `refused` is `sha256:` and 64 lower-case hex digits, and `retryAfter` comes only with `refused`. An answer to this
