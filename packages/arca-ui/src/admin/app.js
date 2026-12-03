@@ -10,6 +10,7 @@ const navigationGroups = [
     ['workloads', 'Workloads', '▦'], ['incidents', 'Incidentes', '△'],
   ]],
   ['Negócio', [['pricing', 'Precificação', '◇'], ['customers', 'Clientes', '◎'], ['invites', 'Convites', '↗']]],
+  ['Economia', [['circuit', 'Custos & Circuito', '◫'], ['public', 'Público / IR', '◉']]],
   ['Sistema', [['settings', 'Configurações', '⚙']]],
 ];
 
@@ -83,7 +84,7 @@ class AdminApiError extends Error {
   }
 }
 
-async function request(path, { body, signal, stream = false, idempotencyKey } = {}) {
+async function request(path, { body, signal, stream = false, idempotencyKey, method = body === undefined ? 'GET' : 'POST' } = {}) {
   const headers = { Accept: stream ? 'text/event-stream' : 'application/json' };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -92,7 +93,7 @@ async function request(path, { body, signal, stream = false, idempotencyKey } = 
   let response;
   try {
     response = await fetch(ADMIN_API + '/' + path, {
-      method: body === undefined ? 'GET' : 'POST',
+      method,
       credentials: 'same-origin',
       redirect: 'error',
       cache: 'no-store',
@@ -114,7 +115,7 @@ async function request(path, { body, signal, stream = false, idempotencyKey } = 
   return payload.data;
 }
 
-function mutation(path) {
+function mutation(path, options) {
   let previousBody;
   let idempotencyKey;
   return (body) => {
@@ -123,7 +124,7 @@ function mutation(path) {
       idempotencyKey = crypto.randomUUID();
       previousBody = serialized;
     }
-    return request(path, { body, idempotencyKey });
+    return request(path, { ...options, body, idempotencyKey });
   };
 }
 
@@ -164,7 +165,7 @@ export async function* logEvents(body) {
   throw new Error('Fluxo de logs interrompido.');
 }
 
-export function mountAdmin(document, { installTheme, renderCard, mountChiefOfStaff }) {
+export function mountAdmin(document, { installTheme, renderCard, mountChiefOfStaff, createAdminEconomy }) {
   const byId = (id) => document.getElementById(id);
   const navigation = byId('navigation');
   const title = byId('page-title');
@@ -386,10 +387,16 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
     }
   }
 
+  const economy = createAdminEconomy(document, {
+    node, wrap, panel, empty, loading, button, primary, field, select, badge, table, meter,
+    authFailure, notice, openDetails, closeDetails, modalForm, request, mutation,
+    runBuildInPublic: () => void chief.runBuildInPublic(),
+  });
   const views = {
     overview: ['overview', overview], nodes: ['nodes', nodes], workloads: ['workloads', workloads],
     incidents: ['incidents', incidents], pricing: ['prices', pricing], customers: ['customers', customers],
     invites: ['invites', invites], settings: ['settings', settings],
+    circuit: [circuitPath, economy.circuit], public: [investorLinksPath, economy.publicAndInvestor],
   };
 
   async function load(key = active, focus = false) {
@@ -409,11 +416,11 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
     try {
       const [path, display] = views[key];
       const data = await request(path, { signal });
-      if (!signal.aborted) content.replaceChildren(...display(data));
+      if (!signal.aborted) content.replaceChildren(...display(data, signal));
     } catch (error) {
       if (!signal.aborted && !authFailure(error)) {
         actions.replaceChildren();
-        content.replaceChildren(failure(error, () => void load(), key === 'settings'));
+        content.replaceChildren(failure(error, () => void load(), ['settings', 'public', 'circuit'].includes(key)));
       }
     } finally {
       if (!signal.aborted) content.setAttribute('aria-busy', 'false');

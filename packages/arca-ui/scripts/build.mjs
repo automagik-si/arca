@@ -41,13 +41,15 @@ const files = new Map([
 ]);
 
 for (const [bundle, entry, dependencies = ['theme.js', 'json-render.js']] of [
-  ['admin', 'mountAdmin(document, { installTheme, renderCard, mountChiefOfStaff });', [
+  ['admin', 'mountAdmin(document, { installTheme, renderCard, mountChiefOfStaff, createAdminEconomy });', [
     'theme.js', 'json-render.js', 'trusted-url.js', 'admin/chief-of-staff/voice.js', 'admin/chief-of-staff/app.js',
+    'open/metrics.js', 'admin/economy/app.js',
   ]],
   ['self-hosted', 'mountOnboarding(document, { installTheme, renderCard });'],
   ['canvas', 'mountCanvas(document, { installTheme, renderCard });'],
   ['invitee'],
   ['ap', 'mountApproval(document, { installTheme });', ['theme.js', 'trusted-url.js']],
+  ['open', 'mountOpen(document, { installTheme });', ['theme.js', 'open/metrics.js']],
 ]) {
   for (const name of ['index.html', 'app.css']) {
     const path = bundle + '/' + name;

@@ -223,8 +223,10 @@ function encodeChiefAudio(view, blob) {
   });
 }
 
+const chiefBuildInPublic = 'build_in_public_summary';
 const chiefOperations = new Map([
   ['incident_diagnostics', 'Diagnóstico de incidentes'],
+  [chiefBuildInPublic, 'Resumo semanal'],
   ['instance_move', 'Executar migração'],
   ['pricing_margin', 'Publicar preços'],
   ['ptax_credit_grant', 'Conceder crédito PTAX'],
@@ -241,9 +243,9 @@ function proposalCard(document, renderCard, proposal, resumeId) {
 
   const { kind, state, spec } = proposal;
   const pricing = kind === 'pricing_margin';
-  const diagnosis = kind === 'incident_diagnostics';
-  if ((diagnosis && state !== 'read_only') ||
-      (state === 'read_only' && !diagnosis && !pricing) ||
+  const readOnly = kind === 'incident_diagnostics' || kind === chiefBuildInPublic;
+  if ((readOnly && state !== 'read_only') ||
+      (state === 'read_only' && !readOnly && !pricing) ||
       (pricing ? typeof proposal.overrideBelowCost !== 'boolean' : Object.hasOwn(proposal, 'overrideBelowCost')) ||
       (state !== 'read_only' && (typeof proposal.expiresAt !== 'string' ||
         !Number.isFinite(Date.parse(proposal.expiresAt)))) ||
@@ -281,6 +283,7 @@ function mountChiefOfStaff(document, { renderCard, request, authFailure, onOpen,
   let stopRecording;
   let audio;
   let previousChat;
+  let buildSummaryKey;
 
   function node(tag, className, text) {
     const element = document.createElement(tag);
@@ -345,8 +348,7 @@ function mountChiefOfStaff(document, { renderCard, request, authFailure, onOpen,
     return (error.status === 401 || (error.status === 403 && error.code === 'Forbidden')) && authFailure(error);
   }
 
-  function showProposal(proposal, resumeId) {
-    const card = proposalCard(document, renderCard, proposal, resumeId);
+  function showProposal(proposal, resumeId, card = proposalCard(document, renderCard, proposal, resumeId)) {
     if (!card) {
       const previous = cards.get(proposal?.id);
       previous?.remove();
@@ -489,6 +491,37 @@ function mountChiefOfStaff(document, { renderCard, request, authFailure, onOpen,
     }
   }
 
+  async function runBuildInPublic() {
+    if (!session) return;
+    open();
+    if (sending || capture) return;
+    const { signal } = session;
+    sending = true;
+    updateComposer();
+    say('Gerando resumo semanal…');
+    try {
+      buildSummaryKey ??= view.crypto.randomUUID();
+      const body = { action: chiefBuildInPublic };
+      const result = await request('chief-of-staff/chat', { body, idempotencyKey: buildSummaryKey, signal });
+      if (signal.aborted) return;
+      const proposal = result?.proposal;
+      const card = proposal?.kind === chiefBuildInPublic && proposalCard(document, renderCard, proposal);
+      if (!card) throw new Error('Invalid weekly summary');
+      buildSummaryKey = undefined;
+      showProposal(proposal, undefined, card);
+      say('');
+    } catch (error) {
+      if (!signal.aborted && !isSessionFailure(error)) {
+        say('Não foi possível gerar o resumo. Tente novamente.', true);
+      }
+    } finally {
+      if (!signal.aborted) {
+        sending = false;
+        updateComposer();
+      }
+    }
+  }
+
   async function toggleVoice() {
     if (stopRecording) return stopRecording();
     if (capture || !session || sidebar.hidden || sending || audio) return;
@@ -557,6 +590,7 @@ function mountChiefOfStaff(document, { renderCard, request, authFailure, onOpen,
   updateComposer();
   return {
     collapse,
+    runBuildInPublic,
     enable() {
       if (session) return;
       session = new AbortController();
@@ -571,6 +605,7 @@ function mountChiefOfStaff(document, { renderCard, request, authFailure, onOpen,
       collapse(false);
       session?.abort();
       session = threadId = audio = previousChat = undefined;
+      buildSummaryKey = undefined;
       sending = false;
       input.value = '';
       history.replaceChildren();
@@ -580,6 +615,326 @@ function mountChiefOfStaff(document, { renderCard, request, authFailure, onOpen,
       updateComposer();
     },
   };
+}
+
+const openNumber = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 6 });
+const openPercent = new Intl.NumberFormat('pt-BR', { style: 'percent', maximumFractionDigits: 2 });
+const irPath = /^\/ir\/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
+
+function isInvestorPath(path) {
+  return path.length <= '/ir/'.length + 2048 && irPath.test(path);
+}
+
+function openCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function openRatio(value) {
+  return Number.isFinite(value) && value >= 0;
+}
+
+export function publicMetrics(data) {
+  const online = data?.nodes?.online;
+  const total = data?.nodes?.total;
+  const vcpu = data?.capacity?.vcpu;
+  const breakEvenPercent = data?.sustainability?.breakEvenPercent;
+  const partnerNodes = data?.circuit?.partnerNodes;
+  const partnerVcpu = data?.circuit?.partnerVcpu;
+  if (![online, total, vcpu, partnerNodes, partnerVcpu].every(openCount) ||
+      online > total || partnerNodes > total || partnerVcpu > vcpu || !openRatio(breakEvenPercent)) {
+    throw new Error('Invalid public metrics');
+  }
+  return { online, total, vcpu, breakEvenPercent, partnerNodes, partnerVcpu };
+}
+
+async function fetchOpenData(path, signal) {
+  return fetch(path, {
+    credentials: 'omit',
+    cache: 'no-store',
+    redirect: 'error',
+    referrerPolicy: 'no-referrer',
+    headers: { Accept: 'application/json' },
+    signal,
+  });
+}
+
+async function loadPublicMetrics(signal) {
+  const response = await fetchOpenData('/open.json', signal);
+  if (!response.ok) throw new Error('Public metrics unavailable');
+  const data = await response.json();
+  return data === null ? null : publicMetrics(data);
+}
+
+function openElement(document, tag, text, className) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
+}
+
+function openStats(document, fields) {
+  const stats = openElement(document, 'dl', undefined, 'open-stats');
+  for (const [label, value, detail] of fields) {
+    const item = openElement(document, 'div', undefined, 'open-stat');
+    item.append(openElement(document, 'dt', label), openElement(document, 'dd', value, 'open-stat-value'));
+    if (detail) item.append(openElement(document, 'dd', detail, 'arca-muted'));
+    stats.append(item);
+  }
+  return stats;
+}
+
+function renderPublicMetrics(document, metrics) {
+  const { online, total, vcpu, breakEvenPercent, partnerNodes, partnerVcpu } = metrics;
+  const grid = openElement(document, 'div', undefined, 'open-metrics');
+  const infrastructure = openSection(document, 'Infraestrutura', openStats(document, [
+    ['Nós online', openNumber.format(online), 'de ' + openNumber.format(total) + ' no total'],
+    ['Capacidade de processamento', openNumber.format(vcpu) + ' vCPUs', 'Processadores virtuais'],
+  ]));
+  const sustainability = openStats(document, [
+    ['Cobertura dos custos', openPercent.format(breakEvenPercent / 100)],
+  ]);
+  const progress = openElement(document, 'progress', undefined, 'arca-card-progress');
+  progress.max = 100;
+  progress.value = Math.min(100, breakEvenPercent);
+  progress.setAttribute('aria-label', 'Progresso até cobrir os custos');
+  const collaboration = openSection(document, 'Circuito colaborativo', openStats(document, [
+    ['Nós de parceiros', openNumber.format(partnerNodes)],
+    ['Capacidade cedida por parceiros', openNumber.format(partnerVcpu) + ' vCPUs'],
+  ]));
+  grid.append(infrastructure, openSection(document, 'Sustentabilidade financeira', sustainability, progress,
+    openElement(document, 'p', 'Em 100%, a receita cobre os custos da operação.', 'arca-muted')), collaboration);
+  return grid;
+}
+
+function openSection(document, label, ...children) {
+  const section = openElement(document, 'section', undefined, 'arca-card open-section');
+  section.append(openElement(document, 'h2', label, 'arca-card-title'), ...children);
+  return section;
+}
+
+const circuitPath = 'economy/circuit';
+const investorLinksPath = 'investor-links';
+const circuitRefreshMs = 15_000;
+
+export function investorHref(value, origin) {
+  if (!origin.startsWith('https://')) return null;
+  const href = trustedHttpsHref(value, origin);
+  return href && isInvestorPath(value.slice(origin.length)) && href === value ? href : null;
+}
+
+function investorLinkRecord(data) {
+  if (typeof data?.id !== 'string' || !/^[A-Za-z0-9]/.test(data.id) ||
+      data.id.length > 128 || /[^A-Za-z0-9_-]/.test(data.id) ||
+      !['active', 'expired', 'revoked'].includes(data.status) ||
+      typeof data.expiresAt !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(data.expiresAt) ||
+      !Number.isFinite(Date.parse(data.expiresAt))) {
+    throw new Error('Invalid investor link metadata');
+  }
+  return { id: data.id, expiresAt: data.expiresAt, status: data.status, url: data.url };
+}
+
+function createAdminEconomy(document, ui) {
+  const view = document.defaultView;
+  const { node, wrap, panel, empty, loading, button, primary, field, select, badge, table, meter,
+    authFailure, notice, openDetails, closeDetails, modalForm, request, mutation } = ui;
+
+  function circuitSnapshot(data) {
+    if (data === null) return empty('Ainda não há dados do circuito.');
+    const { currency, costPerVcpuMinor, partnerNodes, partnerVcpu, partnerCostDeltaMinor, breakEvenPercent } = data;
+    const allocations = [
+      ['Crédito Cloud', data.revenueSplit?.cloudCredit],
+      ['Repasse em dinheiro', data.revenueSplit?.payout],
+      ['Fundo de expansão', data.revenueSplit?.expansionFund],
+    ];
+    if (!['BRL', 'USD'].includes(currency) || ![costPerVcpuMinor, partnerNodes, partnerVcpu].every(openCount) ||
+        !Number.isSafeInteger(partnerCostDeltaMinor) || !openRatio(breakEvenPercent) ||
+        allocations.some(([, share]) => !openCount(share?.amountMinor) || !openRatio(share.percent) || share.percent > 100)) {
+      throw new Error('Invalid circuit metrics');
+    }
+    const kpis = [
+      ['Custo por vCPU', money(costPerVcpuMinor, currency), 'Por mês'],
+      ['Nós parceiros', openNumber.format(partnerNodes), openNumber.format(partnerVcpu) + ' vCPUs de parceiros'],
+      ['Impacto dos parceiros no custo por vCPU', money(partnerCostDeltaMinor, currency), 'Variação mensal'],
+      ['Cobertura dos custos', percent(breakEvenPercent), 'Meta de equilíbrio em 100%'],
+    ];
+    const metrics = wrap('dl', 'metrics', kpis.map(([label, value, note]) =>
+      wrap('div', 'metric', [node('dt', '', label), node('dd', 'metric-value', value), node('dd', 'metric-note', note)])));
+    const split = panel('Distribuição da receita', ...allocations.map(([label, share]) => wrap('div', '', [
+      wrap('div', 'panel-heading', [node('span', '', label),
+        node('strong', 'numeric', money(share.amountMinor, currency) + ' · ' + percent(share.percent))]),
+      meter(label, share.percent),
+    ])));
+    return wrap('div', 'content', [metrics, split, panel('Progresso até o equilíbrio',
+      node('p', 'arca-muted', percent(breakEvenPercent) + ' dos custos cobertos pela receita.'),
+      meter('Progresso até o equilíbrio', breakEvenPercent))]);
+  }
+
+  function circuit(data, signal) {
+    const snapshot = wrap('div', 'content', [circuitSnapshot(data)]);
+    const status = node('p', 'arca-error');
+    status.setAttribute('role', 'status');
+    let timer;
+    async function refresh() {
+      try {
+        const result = await request(circuitPath, { signal });
+        if (signal.aborted) return;
+        snapshot.replaceChildren(circuitSnapshot(result));
+        status.textContent = '';
+      } catch (error) {
+        if (!signal.aborted && !authFailure(error)) {
+          status.textContent = 'Não foi possível atualizar o circuito. Exibindo a última leitura.';
+        }
+      } finally {
+        if (!signal.aborted) timer = view.setTimeout(refresh, circuitRefreshMs);
+      }
+    }
+    timer = view.setTimeout(refresh, circuitRefreshMs);
+    signal.addEventListener('abort', () => view.clearTimeout(timer), { once: true });
+    return [status, snapshot];
+  }
+
+  async function preview(container, signal) {
+    container.replaceChildren(loading('Carregando a prévia pública…'));
+    try {
+      const metrics = await loadPublicMetrics(signal);
+      if (signal.aborted) return;
+      container.replaceChildren(metrics ? renderPublicMetrics(document, metrics)
+        : empty('Ainda não há dados para publicar.'));
+    } catch {
+      if (signal.aborted) return;
+      const error = node('p', 'arca-error', 'Não foi possível carregar os indicadores públicos.');
+      error.setAttribute('role', 'alert');
+      container.replaceChildren(error, button('Recarregar prévia', () => void preview(container, signal)));
+    }
+  }
+
+  function publicAndInvestor(data, signal) {
+    const items = new Map(list(data.items).map((item) => {
+      const record = investorLinkRecord(item);
+      return [record.id, record];
+    }));
+    const previewContent = node('div', 'public-preview');
+    const openLink = node('a', 'arca-button arca-button-small', 'Abrir página pública');
+    openLink.href = '/open';
+    openLink.rel = 'noreferrer';
+    const summary = button('Gerar resumo semanal', () => ui.runBuildInPublic());
+    const links = node('div');
+    let expirationTimer;
+    let manualCopyId;
+    const expires = select([['1', '1 hora'], ['24', '24 horas'], ['168', '7 dias']]);
+    expires.value = '24';
+    const error = node('p', 'arca-error');
+    error.setAttribute('role', 'alert');
+    const issue = primary('Emitir link');
+    issue.type = 'submit';
+    const form = wrap('form', 'form', [field('Validade do link', expires), error, wrap('div', 'actions', [issue])]);
+    let mint = mutation(investorLinksPath, { signal });
+
+    function stateOf(item) {
+      return item.status === 'active' && Date.parse(item.expiresAt) <= Date.now() ? 'expired' : item.status;
+    }
+
+    async function copy(item, trigger) {
+      const url = investorHref(item.url, view.location.origin);
+      if (!url || signal.aborted || stateOf(item) !== 'active') return;
+      try {
+        await view.navigator.clipboard.writeText(url);
+        if (trigger.isConnected && stateOf(item) === 'active') notice.textContent = 'Link de investidor copiado.';
+      } catch {
+        if (!trigger.isConnected || stateOf(item) !== 'active') return;
+        const { body, signal: detailsSignal } = openDetails('Copiar link de investidor', trigger);
+        manualCopyId = item.id;
+        detailsSignal.addEventListener('abort', () => { manualCopyId = undefined; }, { once: true });
+        const address = Object.assign(node('textarea', '', url), { readOnly: true, rows: 2, spellcheck: false });
+        body.append(node('p', 'arca-muted', 'Selecione o endereço para copiar o link.'), field('Endereço do investidor', address));
+        address.focus();
+        address.select();
+      }
+    }
+
+    function revoke(item) {
+      const remove = mutation(investorLinksPath, { method: 'DELETE', signal });
+      modalForm('Revogar link de investidor',
+        node('p', 'arca-muted', 'O link perderá o acesso à Sala de investidores imediatamente.'), [], 'Revogar link',
+        async () => {
+          const result = await remove({ id: item.id });
+          if (result?.revoked !== true) throw new Error('Invalid revocation receipt');
+        }, () => {
+          if (signal.aborted) return;
+          items.set(item.id, { ...item, status: 'revoked', url: undefined });
+          notice.textContent = 'Link de investidor revogado.';
+          renderLinks();
+          issue.focus();
+        }, true);
+    }
+
+    function renderLinks() {
+      view.clearTimeout(expirationTimer);
+      if (manualCopyId && stateOf(items.get(manualCopyId)) !== 'active') {
+        closeDetails(false);
+        issue.focus();
+      }
+      let nextExpiry = Infinity;
+      const rows = [...items.values()].map((item) => {
+        const state = stateOf(item);
+        const controls = [];
+        if (state === 'active') {
+          nextExpiry = Math.min(nextExpiry, Date.parse(item.expiresAt));
+          if (investorHref(item.url, view.location.origin)) {
+            const trigger = button('Copiar link', () => void copy(item, trigger));
+            controls.push(trigger);
+          }
+          controls.push(button('Revogar', () => revoke(item)));
+        }
+        return [date(item.expiresAt), badge(state), controls.length ? wrap('div', 'actions', controls) : '—'];
+      });
+      links.replaceChildren(table('Links de investidor', ['Expira em', 'Estado', 'Ações'], rows,
+        'Nenhum link de investidor emitido.'));
+      if (Number.isFinite(nextExpiry)) {
+        expirationTimer = view.setTimeout(renderLinks, Math.min(2_147_483_647, Math.max(0, nextExpiry - Date.now())));
+      }
+    }
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (signal.aborted || issue.disabled) return;
+      issue.disabled = expires.disabled = true;
+      error.textContent = '';
+      notice.textContent = '';
+      try {
+        const response = await mint({ expiresInHours: Number(expires.value) });
+        if (signal.aborted) return;
+        const item = investorLinkRecord(response);
+        mint = mutation(investorLinksPath, { signal });
+        items.set(item.id, item);
+        renderLinks();
+        if (stateOf(item) === 'active' && investorHref(item.url, view.location.origin)) {
+          notice.textContent = 'Link de investidor emitido.';
+        } else {
+          error.textContent = 'O link emitido não está disponível para cópia.';
+        }
+      } catch (reason) {
+        if (!signal.aborted && !authFailure(reason)) {
+          error.textContent = 'Não foi possível confirmar a emissão. Tente novamente.';
+        }
+      } finally {
+        issue.disabled = expires.disabled = false;
+      }
+    });
+
+    renderLinks();
+    signal.addEventListener('abort', () => view.clearTimeout(expirationTimer), { once: true });
+    void preview(previewContent, signal);
+    return [
+      panel('Prévia da página pública', wrap('div', 'actions', [openLink]), previewContent),
+      panel('Sala de investidores', node('p', 'arca-muted', 'Quem tiver o link pode acessar a sala até o vencimento ou a revogação.'), form, links),
+      panel('Build in Public', node('p', 'arca-muted', 'Prepare com Doctor um resumo dos indicadores públicos e dos marcos da semana.'),
+        wrap('div', 'actions', [summary])),
+    ];
+  }
+
+  return { circuit, publicAndInvestor };
 }
 
 const ADMIN_API = '/admin/api';
@@ -594,6 +949,7 @@ const navigationGroups = [
     ['workloads', 'Workloads', '▦'], ['incidents', 'Incidentes', '△'],
   ]],
   ['Negócio', [['pricing', 'Precificação', '◇'], ['customers', 'Clientes', '◎'], ['invites', 'Convites', '↗']]],
+  ['Economia', [['circuit', 'Custos & Circuito', '◫'], ['public', 'Público / IR', '◉']]],
   ['Sistema', [['settings', 'Configurações', '⚙']]],
 ];
 
@@ -667,7 +1023,7 @@ class AdminApiError extends Error {
   }
 }
 
-async function request(path, { body, signal, stream = false, idempotencyKey } = {}) {
+async function request(path, { body, signal, stream = false, idempotencyKey, method = body === undefined ? 'GET' : 'POST' } = {}) {
   const headers = { Accept: stream ? 'text/event-stream' : 'application/json' };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -676,7 +1032,7 @@ async function request(path, { body, signal, stream = false, idempotencyKey } = 
   let response;
   try {
     response = await fetch(ADMIN_API + '/' + path, {
-      method: body === undefined ? 'GET' : 'POST',
+      method,
       credentials: 'same-origin',
       redirect: 'error',
       cache: 'no-store',
@@ -698,7 +1054,7 @@ async function request(path, { body, signal, stream = false, idempotencyKey } = 
   return payload.data;
 }
 
-function mutation(path) {
+function mutation(path, options) {
   let previousBody;
   let idempotencyKey;
   return (body) => {
@@ -707,7 +1063,7 @@ function mutation(path) {
       idempotencyKey = crypto.randomUUID();
       previousBody = serialized;
     }
-    return request(path, { body, idempotencyKey });
+    return request(path, { ...options, body, idempotencyKey });
   };
 }
 
@@ -748,7 +1104,7 @@ export async function* logEvents(body) {
   throw new Error('Fluxo de logs interrompido.');
 }
 
-export function mountAdmin(document, { installTheme, renderCard, mountChiefOfStaff }) {
+export function mountAdmin(document, { installTheme, renderCard, mountChiefOfStaff, createAdminEconomy }) {
   const byId = (id) => document.getElementById(id);
   const navigation = byId('navigation');
   const title = byId('page-title');
@@ -970,10 +1326,16 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
     }
   }
 
+  const economy = createAdminEconomy(document, {
+    node, wrap, panel, empty, loading, button, primary, field, select, badge, table, meter,
+    authFailure, notice, openDetails, closeDetails, modalForm, request, mutation,
+    runBuildInPublic: () => void chief.runBuildInPublic(),
+  });
   const views = {
     overview: ['overview', overview], nodes: ['nodes', nodes], workloads: ['workloads', workloads],
     incidents: ['incidents', incidents], pricing: ['prices', pricing], customers: ['customers', customers],
     invites: ['invites', invites], settings: ['settings', settings],
+    circuit: [circuitPath, economy.circuit], public: [investorLinksPath, economy.publicAndInvestor],
   };
 
   async function load(key = active, focus = false) {
@@ -993,11 +1355,11 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
     try {
       const [path, display] = views[key];
       const data = await request(path, { signal });
-      if (!signal.aborted) content.replaceChildren(...display(data));
+      if (!signal.aborted) content.replaceChildren(...display(data, signal));
     } catch (error) {
       if (!signal.aborted && !authFailure(error)) {
         actions.replaceChildren();
-        content.replaceChildren(failure(error, () => void load(), key === 'settings'));
+        content.replaceChildren(failure(error, () => void load(), ['settings', 'public', 'circuit'].includes(key)));
       }
     } finally {
       if (!signal.aborted) content.setAttribute('aria-busy', 'false');
@@ -1526,4 +1888,4 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
   void authenticate();
 }
 
-mountAdmin(document, { installTheme, renderCard, mountChiefOfStaff });
+mountAdmin(document, { installTheme, renderCard, mountChiefOfStaff, createAdminEconomy });
