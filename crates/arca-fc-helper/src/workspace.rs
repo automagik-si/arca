@@ -178,8 +178,12 @@ fn rbd_args<'a>(op: &'a str, target: &'a str) -> [&'a str; 8] {
 
 fn mapped(image: &str) -> Result<Option<PathBuf>, String> {
     let output = capture("rbd", &["device", "list", "--format", "json"])?;
+    mapped_device(image, &output)
+}
+
+fn mapped_device(image: &str, output: &str) -> Result<Option<PathBuf>, String> {
     let rows: Vec<serde_json::Value> =
-        serde_json::from_str(&output).map_err(|error| error.to_string())?;
+        serde_json::from_str(output).map_err(|error| error.to_string())?;
     rows.iter()
         .find(|row| row["pool"] == POOL && row["namespace"] == NAMESPACE && row["name"] == image)
         .map(|row| {
@@ -601,6 +605,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_empty_device_is_a_mapping_error() {
+        let listing =
+            r#"[{"pool":"incus","namespace":"arca-workspaces","name":"ws-example","device":""}]"#;
+        assert_eq!(
+            mapped_device("ws-example", listing),
+            Err("the RBD mapping for ws-example has no device".into())
+        );
+    }
+
+    #[test]
+    fn wait_and_kill_round_trip_as_workspace_requests() {
+        let id = "svc_0123456789abcdef0123456789abcdef";
+        for (verb, request) in [
+            ("wait", WorkspaceCommand::Wait(id.into())),
+            ("kill", WorkspaceCommand::Kill(id.into())),
+        ] {
+            let command = Command::Workspace(request);
+            let args = command.args();
+            assert_eq!(args, ["workspace", verb, id]);
+            assert_eq!(Command::parse(&args), Ok(command));
+        }
+    }
+
+    #[test]
     fn retries_busy_cgroup_removal() {
         let mut attempts = 0;
         remove_cgroup_until(Instant::now() + END_WAIT, || {
@@ -635,6 +663,30 @@ mod tests {
             result,
             Err("the workspace disk ws-example is still mapped".into())
         );
+    }
+
+    #[test]
+    fn unmap_rechecks_the_mapping_after_the_command() {
+        use std::cell::Cell;
+
+        let unmapped = Cell::new(false);
+        let mut checks = 0;
+        unmap_disk(
+            "ws-example",
+            |image| {
+                assert_eq!(image, "ws-example");
+                checks += 1;
+                Ok((!unmapped.get()).then(|| "/dev/rbd1".into()))
+            },
+            |device| {
+                assert_eq!(device, Path::new("/dev/rbd1"));
+                unmapped.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(unmapped.get());
+        assert_eq!(checks, 2);
     }
 
     #[test]
