@@ -26,6 +26,7 @@
         aria-expanded="false" aria-controls="chief-sidebar" hidden>Doctor · Chief of Staff</button>
       <button id="theme-toggle" class="arca-button arca-button-small" type="button"
         aria-pressed="false">Tema escuro</button>
+      <button id="sign-out" class="arca-button arca-button-small" type="button" hidden>Sair</button>
     </div>
   </header>
   <div id="shell" class="shell">
@@ -36,6 +37,7 @@
         <div id="page-actions" class="actions"></div>
       </header>
       <div class="stage">
+        <p id="session-error" class="arca-error" role="alert" hidden></p>
         <p id="notice" class="notice" role="status"></p>
         <div id="content" class="content" aria-busy="true">
           <p class="arca-card" role="status">Verificando sessão…</p>
