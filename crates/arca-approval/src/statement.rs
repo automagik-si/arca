@@ -5,10 +5,101 @@ use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::GeneralPurpose;
 use base64::engine::general_purpose::PAD_INDIFFERENT;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::ApprovalRefusal;
 use crate::passkey::parse_proof;
+
+/// Action words that always require a passkey for the specific change.
+pub const DESTRUCTIVE_ACTIONS: &[&str] = &["erase", "delete", "destroy", "wipe", "purge", "remove"];
+
+/// Classifies a verb such as `service_remove` by its words, independent of the display summary.
+pub fn destructive_action(action: &str) -> bool {
+    action
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            DESTRUCTIVE_ACTIONS
+                .iter()
+                .any(|verb| verb.eq_ignore_ascii_case(word))
+        })
+}
+
+/// The source of an approval card. Every source uses the same card fields and step-up policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalKind {
+    Approval,
+    Request,
+    Plan,
+    SizeRequest,
+    Removal,
+    Consent,
+}
+
+impl ApprovalKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approval => "approval",
+            Self::Request => "request",
+            Self::Plan => "plan",
+            Self::SizeRequest => "size request",
+            Self::Removal => "removal",
+            Self::Consent => "consent",
+        }
+    }
+}
+
+/// Display data common to every approval. Times are Unix milliseconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalCard {
+    pub kind: ApprovalKind,
+    pub summary: String,
+    pub changes: Vec<ApprovalChange>,
+    pub destructive: bool,
+    pub step_up_required: bool,
+    pub step_up_url: Option<String>,
+    pub expires_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalChange {
+    pub label: String,
+    pub value: String,
+}
+
+impl ApprovalCard {
+    pub fn new(kind: ApprovalKind, summary: String, expires_at: Option<u64>) -> Self {
+        Self {
+            kind,
+            summary,
+            changes: Vec::new(),
+            destructive: kind == ApprovalKind::Removal,
+            step_up_required: kind == ApprovalKind::Removal,
+            step_up_url: None,
+            expires_at,
+        }
+    }
+
+    /// A destructive action always needs its own proof. A stale session needs a fresh assertion before a form can be used.
+    pub fn require_step_up(&mut self, destructive: bool, url: Option<String>) {
+        self.destructive |= destructive;
+        self.step_up_required = true;
+        self.step_up_url = url;
+    }
+
+    pub fn json(&self) -> Value {
+        json!({
+            "kind": self.kind.as_str(),
+            "summary": self.summary,
+            "changes": self.changes.iter().map(|change| {
+                json!({"label": change.label, "value": change.value})
+            }).collect::<Vec<_>>(),
+            "destructive": self.destructive,
+            "stepUpRequired": self.step_up_required,
+            "stepUpUrl": self.step_up_url,
+            "expiresAt": self.expires_at,
+        })
+    }
+}
 
 /// What an owner approval admits. Droidd's `ARCA_ACTIONS`, plus the service and database verbs an action proposal names.
 /// `install` belongs to the recipes tier and is refused here.

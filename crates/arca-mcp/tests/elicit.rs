@@ -434,6 +434,34 @@ fn a_question_nobody_answers_times_out_and_leaves_the_plan_waiting() {
     assert!(fixture.approvals().is_empty());
 }
 
+#[test]
+fn legacy_a_second_call_waits_until_the_first_question_times_out() {
+    let fixture = Fixture::start("retry-after-timeout", true, Duration::from_millis(500));
+    fixture.initialize(&fixture.admin, form());
+    let mut first = Stream::open(&fixture, &fixture.admin);
+    let first_id = first.request()["id"].clone();
+    let busy = fixture.legacy_call(&fixture.admin);
+    assert_eq!(busy.header("content-type"), Some("application/json"));
+    assert_eq!(busy.json()["result"]["structuredContent"]["id"], PLAN);
+    assert_eq!(first.reply()["result"]["structuredContent"]["id"], PLAN);
+    assert!(fixture.approvals().is_empty());
+
+    let mut retry = Stream::open(&fixture, &fixture.admin);
+    let retry_id = retry.request()["id"].clone();
+    let yes = json!({"action": "accept", "content": {"approve": "yes"}});
+    assert_ne!(first_id, retry_id);
+    assert_ne!(
+        answer(&fixture, &fixture.admin, &first_id, yes.clone()).status,
+        202
+    );
+    assert_eq!(answer(&fixture, &fixture.admin, &retry_id, yes).status, 202);
+    assert_eq!(
+        retry.reply()["result"]["structuredContent"]["approvedIn"],
+        "terminal"
+    );
+    assert_eq!(fixture.approvals().len(), 1);
+}
+
 /// What a node with no terminal approval answers: the baseline the other paths must equal, byte for byte.
 fn baseline(secret_of: impl Fn(&Fixture) -> String, setup: impl Fn(&Fixture, &str)) -> String {
     let plain = Fixture::start("baseline", false, Duration::from_secs(1));
@@ -564,6 +592,47 @@ fn modern_asks_with_input_required_and_a_signed_state_and_an_accept_approves() {
     let replay = retry(&state, propose_args(), yes).json();
     assert_eq!(replay["error"]["code"], -32602, "{replay}");
     assert_eq!(fixture.approvals().len(), 1, "a spent state approved again");
+}
+
+#[test]
+fn modern_a_cancel_releases_the_plan_and_a_new_round_replaces_the_old_one() {
+    let fixture = Fixture::start("modern-retry", true, Duration::from_secs(5));
+    let call = |extra| {
+        fixture
+            .modern_call(&fixture.admin, form(), extra, propose_args())
+            .json()
+    };
+    let first = call(json!({}));
+    let state = first["result"]["requestState"]
+        .as_str()
+        .expect("a first round");
+    let busy = call(json!({}));
+    assert_eq!(busy["result"]["resultType"], "complete", "{busy}");
+
+    let cancelled = call(json!({
+        "requestState": state,
+        "inputResponses": {"approve": {"action": "cancel"}},
+    }));
+    assert_eq!(cancelled["result"]["resultType"], "complete");
+    let reopened = call(json!({}));
+    let reopened = reopened["result"]["requestState"]
+        .as_str()
+        .expect("a new round");
+    assert_ne!(reopened, state);
+
+    let yes = |state| {
+        call(json!({
+            "requestState": state,
+            "inputResponses": {"approve": {"action": "accept", "content": {"approve": "yes"}}},
+        }))
+    };
+    assert_eq!(yes(state)["error"]["code"], -32602);
+    assert!(fixture.approvals().is_empty());
+    assert_eq!(
+        yes(reopened)["result"]["structuredContent"]["approvedIn"],
+        "terminal"
+    );
+    assert_eq!(fixture.approvals().len(), 1);
 }
 
 #[test]

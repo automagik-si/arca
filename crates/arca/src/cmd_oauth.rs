@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::approve_page::{LOCAL_PROOF_LEN, LOCAL_PROOF_PREFIX};
 use crate::mcp_oauth::{LOCAL_CLIENTS_PATH, LOCAL_REVOKE_PATH};
+use crate::page_gate::{LOCAL_PROOF_LEN, LOCAL_PROOF_PREFIX};
 use crate::{Failure, Flags};
 
 /// The longest the node may take to answer.

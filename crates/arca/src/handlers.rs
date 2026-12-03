@@ -16,7 +16,7 @@ use arca_api::Scope;
 use arca_api::refusals::{
     Limit, PROPOSE_AGAIN, RATE_LIMITED, Room, TOO_MANY_PROPOSALS, Whose, retry_after, seconds_until,
 };
-use arca_approval::{ApprovalRefusal, parse_statement};
+use arca_approval::{ApprovalCard, ApprovalKind, ApprovalRefusal, parse_statement};
 use arca_incus::{IncusRead, UnixIncus};
 use arca_kernel::canon::{Digest, params_digest};
 use arca_kernel::desired::EntryId;
@@ -896,6 +896,108 @@ impl ToolHandler for MetricsHandler {
             now_ms(),
         ))
     }
+}
+
+/// An authenticated overview of the local node and its paired nodes.
+pub struct CanvasStats {
+    pub node_name: String,
+    pub status: Arc<StatusHandler>,
+    pub metrics: Arc<MetricsHandler>,
+    pub service_list: Arc<dyn ToolHandler>,
+    pub service_status: Arc<dyn ToolHandler>,
+    pub state_dir: PathBuf,
+}
+
+impl CanvasStats {
+    pub fn snapshot(&self, caller: &Caller) -> Result<Value, CallError> {
+        for name in [
+            "arca_status",
+            "node_metrics",
+            "service_list",
+            "service_status",
+        ] {
+            if !arca_api::verb(name).is_some_and(|verb| caller.admits(verb)) {
+                return Err(CallError::Forbidden {
+                    verb: name.to_string(),
+                });
+            }
+        }
+        let mut status = self.status.call(json!({}), caller)?;
+        status["node"] = json!(self.node_name);
+        let metrics = self.metrics.call(json!({}), caller)?;
+        let mut services = self.service_list.call(json!({}), caller).ok();
+        if let Some(rows) = services
+            .as_mut()
+            .and_then(|services| services["services"].as_array_mut())
+        {
+            // The list gives the live state of managed services. Recorded programs have their own status read.
+            for row in rows.iter_mut().filter(|row| row["state"] == "recorded") {
+                if let Some(name) = row["name"].as_str()
+                    && let Ok(live) = self.service_status.call(json!({"name": name}), caller)
+                {
+                    row["state"] = live["state"].clone();
+                }
+            }
+        }
+        let linked = crate::local_onboard::linked_peer_summary(&self.state_dir);
+        Ok(canvas_stats(&status, &metrics, services.as_ref(), linked))
+    }
+}
+
+impl GetHandler for CanvasStats {
+    fn get(&self, query: Option<&str>, caller: &Caller) -> Result<GetReply, CallError> {
+        if query.is_some_and(|query| !query.is_empty()) {
+            return Err(CallError::Invalid(
+                "This overview takes no query parameters".to_string(),
+            ));
+        }
+        Ok(GetReply {
+            content_type: "application/json",
+            body: serde_json::to_vec(&self.snapshot(caller)?).map_err(|_| internal())?,
+        })
+    }
+}
+
+fn canvas_stats(
+    status: &Value,
+    metrics: &Value,
+    services: Option<&Value>,
+    linked: Option<Value>,
+) -> Value {
+    let latest = &metrics["latest"];
+    let services = services
+        .and_then(|result| result["services"].as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let name = row["name"].as_str()?;
+                    let status = match row["state"].as_str() {
+                        Some("running" | "up") => "Running",
+                        Some("stopped" | "down") => "Stopped",
+                        Some("creating") => "Starting",
+                        Some("failed") => "Needs attention",
+                        Some("recorded") => "Not checked",
+                        _ => "Unknown",
+                    };
+                    Some(json!({ "name": name, "status": status }))
+                })
+                .collect::<Vec<_>>()
+        });
+    json!({
+        "node": {
+            "name": status["node"],
+            "status": if status["incusReachable"] == true { "Available" } else { "Unavailable" },
+            "uptimeSeconds": status["uptimeS"],
+        },
+        "resources": {
+            "measuredAt": latest["at"],
+            "cpuUsedPercent": latest["cpu"]["usedPct"],
+            "memoryUsedBytes": latest["memory"]["usedBytes"],
+            "memoryTotalBytes": latest["memory"]["totalBytes"],
+        },
+        "services": services,
+        "linkedNodes": linked,
+    })
 }
 
 /// `os_update`: the node's OS update state, from the sampler's newest incus-osd read (every ~5 min). `node_metrics` is the host
@@ -2666,19 +2768,13 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
         result: &Value,
         caller: &Caller,
     ) -> Option<arca_mcp::PendingPlan> {
-        if verb != "action_propose" || result["kind"] != "action" {
+        if verb != "action_propose"
+            || result["kind"] != "action"
+            || (caller.is_issued() && erases(&result["action"], &result["args"]))
+        {
             return None;
         }
-        // The owner's signed-in session is never asked about a plan that deletes or erases: it keeps its passkey card.
-        if caller.is_issued() && erases(&result["action"], &result["args"]) {
-            return None;
-        }
-        let id = result["id"].as_str().filter(|id| id.starts_with("act-"))?;
-        Some(arca_mcp::PendingPlan {
-            id: id.to_string(),
-            message: terminal_question(result, caller.is_issued()),
-            created_at: result["createdAt"].as_u64().unwrap_or_default(),
-        })
+        terminal_plan(result, caller.is_issued())
     }
 
     fn waiting(&self, verb: &str, result: &Value, caller: &Caller) -> Vec<arca_mcp::PendingPlan> {
@@ -2690,17 +2786,120 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
             .into_iter()
             .flatten()
             .filter(|plan| plan["askedHere"] == true && plan["kind"] == "action")
-            .filter_map(|plan| {
-                Some(arca_mcp::PendingPlan {
-                    id: plan["id"]
-                        .as_str()
-                        .filter(|id| id.starts_with("act-"))?
-                        .to_string(),
-                    message: terminal_question(plan, caller.is_issued()),
-                    created_at: plan["createdAt"].as_u64()?,
+            .filter_map(|plan| terminal_plan(plan, caller.is_issued()))
+            .collect()
+    }
+
+    fn call_offers(
+        &self,
+        verb: &str,
+        result: &Value,
+        caller: &Caller,
+    ) -> Option<arca_mcp::elicit::CallOffers> {
+        use arca_mcp::elicit::CallOffers;
+
+        if self.may_ask(caller) == arca_mcp::Asking::No {
+            return None;
+        }
+        match verb {
+            "action_propose" if result["kind"] == "action" => {
+                terminal_plan(result, caller.is_issued()).map(CallOffers::Single)
+            }
+            "owner_approval_request" if result["state"] == "pending" => {
+                Some(CallOffers::Single(arca_mcp::PendingPlan {
+                    id: result["id"].as_str()?.to_string(),
+                    message: "Review this approval request.".to_string(),
+                    created_at: 0,
+                }))
+            }
+            OWNER_APPROVAL_PENDING => {
+                let plans = result["plans"]
+                    .as_array()?
+                    .iter()
+                    .filter(|plan| plan["askedHere"] == true || result["page"].is_string())
+                    .filter_map(|plan| terminal_plan(plan, caller.is_issued()))
+                    .collect();
+                Some(CallOffers::Listing(plans))
+            }
+            _ => None,
+        }
+    }
+
+    fn approval_card(
+        &self,
+        plan: &arca_mcp::PendingPlan,
+        arguments: &Value,
+        result: Option<&Value>,
+    ) -> ApprovalCard {
+        let row = result.and_then(|result| {
+            if let Some(rows) = result["plans"].as_array() {
+                rows.iter().find(|row| row["id"].as_str() == Some(&plan.id))
+            } else {
+                Some(result)
+            }
+        });
+        let page = result
+            .and_then(|result| {
+                ["approvalUrl", "dashboard", "page"]
+                    .iter()
+                    .find_map(|field| result[field].as_str().map(str::to_owned))
+            })
+            .or_else(|| self.oauth.as_ref().map(|oauth| oauth.approval_url()));
+        let browser_url = page.map(|page| {
+            let mut url = format!("{page}?card={}", plan.id);
+            if plan.created_at != 0 {
+                url.push_str(&format!("&createdAt={}", plan.created_at));
+            }
+            url
+        });
+        if plan.id.starts_with("act-") {
+            let now = (self.clock)();
+            if let Ok(kernel) = self.kernel.lock()
+                && let Some(proposal) = kernel.action_proposals().iter().find(|proposal| {
+                    proposal.id == plan.id
+                        && proposal.created_ms == plan.created_at
+                        && !proposal.expired(now)
+                })
+            {
+                return proposal.approval_card(browser_url);
+            }
+            // A result may have been overtaken by an approval or by expiry while its reply was being built.
+            let mut card = ApprovalCard::new(ApprovalKind::Plan, plan.message.clone(), None);
+            card.require_step_up(false, None);
+            return card;
+        }
+        let row = row.unwrap_or(&Value::Null);
+        let action = row["action"]
+            .as_str()
+            .or_else(|| arguments["action"].as_str());
+        let destructive =
+            row["kind"] == "delete" || action.is_some_and(arca_approval::destructive_action);
+        let kind = if row["kind"] == "delete" {
+            ApprovalKind::Removal
+        } else {
+            ApprovalKind::Request
+        };
+        let expires = row["expiresAt"]
+            .as_u64()
+            .or_else(|| iso_ms(row["expiresAt"].as_str()));
+        let mut card = ApprovalCard::new(
+            kind,
+            row["summary"].as_str().unwrap_or(&plan.message).to_string(),
+            expires,
+        );
+        let request_changes = crate::approval_requests::card_changes(arguments);
+        let changes = row["details"].as_array().unwrap_or(&request_changes);
+        card.changes = changes
+            .iter()
+            .filter_map(|detail| {
+                Some(arca_approval::ApprovalChange {
+                    label: detail["label"].as_str()?.to_string(),
+                    value: detail["value"].as_str()?.to_string(),
                 })
             })
-            .collect()
+            .collect();
+        card.require_step_up(destructive, browser_url);
+        card
     }
 
     fn waiting_now(&self, caller: &Caller) -> Vec<arca_mcp::PendingPlan> {
@@ -2760,28 +2959,20 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
                 _ => return Err(forbidden()),
             }
         };
-        if caller.is_issued() {
-            let kernel = self.kernel.lock().map_err(|_| internal())?;
-            let proposal = kernel
-                .action_proposals()
-                .iter()
-                .find(|proposal| proposal.id == plan)
-                .cloned();
-            drop(kernel);
-            if let Some(proposal) = proposal
-                && erases(&json!(proposal.action), &proposal.args)
-            {
-                return Err(CallError::Refused {
-                    code: "PasskeyOnly".to_string(),
-                    message: "this plan deletes or erases: it waits for the owner's passkey on the approval page".to_string(),
-                });
-            }
-        }
         let now = (self.clock)();
         // The run is made under a caller of its own, so every journal it writes says terminal approval, never the owner's.
         // No stored token id holds a colon, so no stored token is ever this caller.
         let run_as = format!("{TERMINAL_CALLER}{}", caller.token_id);
         run_approved(&self.kernel, &self.actions, &run_as, |kernel| {
+            if kernel.action_proposals().iter().any(|proposal| {
+                proposal.id == plan && proposal.created_ms == created_at && !proposal.for_session()
+            }) {
+                return Err(CallError::Refused {
+                    code: "PasskeyOnly".to_string(),
+                    message: "Confirm this change with the owner's passkey on its approval card."
+                        .to_string(),
+                });
+            }
             kernel
                 .approve_action_in_terminal(plan, &by, created_at, now)
                 .map_err(action_approval_failure)
@@ -2801,10 +2992,28 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
         let Ok(mut kernel) = self.kernel.lock() else {
             return false;
         };
+        let now = (self.clock)();
+        if !kernel.action_proposals().iter().any(|proposal| {
+            proposal.id == plan && proposal.created_ms == created_at && !proposal.expired(now)
+        }) {
+            return false;
+        }
         kernel
             .decline_action_in_session(plan, &by, created_at)
             .unwrap_or(false)
     }
+}
+
+fn terminal_plan(row: &Value, session: bool) -> Option<arca_mcp::PendingPlan> {
+    Some(arca_mcp::PendingPlan {
+        id: row["id"].as_str()?.to_string(),
+        message: terminal_question(row, session),
+        created_at: if row["kind"] == "request" {
+            0
+        } else {
+            row["createdAt"].as_u64()?
+        },
+    })
 }
 
 /// The question the terminal is asked for a waiting proposal, in the card's words: what it does, where, and until when.
@@ -2952,6 +3161,7 @@ impl ToolHandler for OwnerApprovalPending {
                 "id": request["id"],
                 "kind": "request",
                 "action": fields["action"].as_str().unwrap_or_default().chars().take(64).collect::<String>(),
+                "details": crate::approval_requests::card_changes(fields),
                 "summary": format!(
                     "{} asks the owner to approve {} on {}",
                     request["requester"]["name"].as_str().unwrap_or("someone"),
@@ -3318,6 +3528,38 @@ mod tests {
     use arca_providers::INSTANCES_ALL_PROJECTS;
 
     use super::*;
+
+    #[test]
+    fn canvas_stats_exposes_display_fields_and_keeps_missing_reads_distinct() {
+        let status = json!({
+            "node": "Example node", "uptimeS": 50, "incusReachable": true,
+            "approval": {"trustedKeyFiles": ["hidden"]},
+        });
+        let metrics = json!({"latest": {
+            "at": 1000, "cpu": {"usedPct": 12.5, "reason": "hidden"},
+            "memory": {"usedBytes": 256, "totalBytes": 1024},
+            "pools": [{"name": "hidden"}],
+        }});
+        let services = json!({"services": [{
+            "name": "example", "state": "running", "settings": {"hidden": true},
+        }]});
+        let linked = json!([{"name": "Second node", "connected": false}]);
+        assert_eq!(
+            canvas_stats(&status, &metrics, Some(&services), Some(linked.clone())),
+            json!({
+                "node": {"name": "Example node", "uptimeSeconds": 50, "status": "Available"},
+                "resources": {
+                    "measuredAt": 1000, "cpuUsedPercent": 12.5, "memoryUsedBytes": 256, "memoryTotalBytes": 1024,
+                },
+                "services": [{"name": "example", "status": "Running"}],
+                "linkedNodes": linked,
+            })
+        );
+        let missing = canvas_stats(&status, &json!({"latest": null}), None, None);
+        assert_eq!(missing["resources"]["cpuUsedPercent"], Value::Null);
+        assert_eq!(missing["services"], Value::Null);
+        assert_eq!(missing["linkedNodes"], Value::Null);
+    }
 
     #[test]
     fn adoption_observations_leave_identity_for_the_new_record_write() {
@@ -6426,7 +6668,7 @@ pub fn service_handlers_updating(
 }
 
 /// The served handlers and the page reads sharing their exec handle.
-pub type ServiceHandlersWithReach = (ServiceHandlers, crate::approve_page::ReachReads);
+pub type ServiceHandlersWithReach = (ServiceHandlers, crate::page_gate::ReachReads);
 
 /// Service handlers and the page's reads, using the same exec audit writer and operation ids.
 pub fn service_handlers_with_reach(

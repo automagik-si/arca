@@ -250,6 +250,7 @@ name = "arca-mcp"
 version = "0.72.0"
 dependencies = [
  "arca-api",
+ "arca-approval",
  "axum",
  "base64 0.23.1",
  "getrandom 0.4.3",

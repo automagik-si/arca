@@ -26,14 +26,14 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::auth::Caller;
-use crate::elicit::{Answer, Asking, Modes, PendingPlan, Terminal};
+use crate::elicit::{Answer, Asking, Claim, Modes, PendingPlan, Question, Terminal};
 use crate::http::Server;
 
 /// How often the stream looks for plans that started waiting.
 const POLL: Duration = Duration::from_secs(1);
 /// How often an idle connection is sent a comment, so a proxy in between keeps it open.
 const KEEPALIVE: Duration = Duration::from_secs(15);
-/// How long a question on the stream waits for its answer: as long as a plan can wait. No call is held open by it.
+/// How long an outcome message remains available to the stream.
 const ANSWER: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a stream with no connection waits for its client to resume it.
 pub(crate) const RESUME_FOR: Duration = Duration::from_secs(5 * 60);
@@ -340,22 +340,29 @@ async fn push(server: Arc<Server>, caller: Caller, modes: Modes, stream: Arc<Str
     // The plans the owner was sent to the step-up page for on this stream since the passkey last counted, and that page's
     // open request. A later lapse is another step-up: each plan it finds waiting brings the page again.
     let mut stepped: HashSet<(String, u64)> = HashSet::new();
-    let mut confirming: Option<String> = None;
+    let mut confirming: Option<(String, Claim, tokio::sync::oneshot::Receiver<()>)> = None;
     loop {
         let asking = terminal.approver.may_ask(&caller);
         if asking == Asking::No || stream.ended() || stream.abandoned() {
             break;
         }
-        if asking == Asking::Yes
-            && let Some(elicitation) = confirming.take()
+        if confirming
+            .as_mut()
+            .is_some_and(|(_, _, finished)| asking == Asking::Yes || finished.try_recv().is_ok())
+            && let Some((elicitation, claim, _)) = confirming.take()
         {
-            let complete = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/elicitation/complete",
-                "params": { "elicitationId": elicitation }
-            });
-            if !stream.send(complete, None) {
-                break;
+            terminal.forget(&elicitation);
+            stream.settled(&elicitation);
+            if asking == Asking::Yes {
+                claim.forget_stream_history();
+                let complete = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/elicitation/complete",
+                    "params": { "elicitationId": elicitation }
+                });
+                if !stream.send(complete, None) {
+                    break;
+                }
             }
         }
         if asking == Asking::Yes {
@@ -388,18 +395,29 @@ async fn push(server: Arc<Server>, caller: Caller, modes: Modes, stream: Arc<Str
                     }
                 }
             }
-            Asking::StepUp { url } if modes.url => {
-                let fresh: Vec<(String, u64)> = plans
-                    .iter()
-                    .map(|plan| (plan.id.clone(), plan.created_at))
-                    .filter(|key| !stepped.contains(key))
-                    .collect();
-                if !fresh.is_empty() {
-                    stepped.extend(fresh);
-                    let Some(request_id) = step_up(&server, &caller, &stream, url) else {
+            Asking::StepUp { .. } if modes.url && confirming.is_none() => {
+                for plan in plans {
+                    let key = (plan.id.clone(), plan.created_at);
+                    if stepped.contains(&key) {
+                        continue;
+                    }
+                    let Some(claim) = terminal.claim_plan(&plan, now_seconds()) else {
+                        continue;
+                    };
+                    let card = terminal.approver.approval_card(&plan, &Value::Null, None);
+                    let Some(question) = Question::new(card, plan, &asking, modes) else {
+                        claim.forget_stream_history();
+                        continue;
+                    };
+                    let Some((request_id, finished)) =
+                        step_up(&server, &caller, &stream, &question)
+                    else {
+                        claim.forget_stream_history();
                         break;
                     };
-                    confirming = Some(request_id);
+                    stepped.insert(key);
+                    confirming = Some((request_id, claim, finished));
+                    break;
                 }
             }
             _ => {}
@@ -408,6 +426,9 @@ async fn push(server: Arc<Server>, caller: Caller, modes: Modes, stream: Arc<Str
             () = tokio::time::sleep(POLL) => {}
             () = stream.until_ended() => break,
         }
+    }
+    if let Some((id, _, _)) = confirming {
+        terminal.forget(&id);
     }
     stream.end();
     terminal.forget_stream(&stream);
@@ -419,32 +440,44 @@ fn step_up(
     server: &Arc<Server>,
     caller: &Caller,
     stream: &Arc<Stream>,
-    url: &str,
-) -> Option<String> {
+    question: &Question,
+) -> Option<(String, tokio::sync::oneshot::Receiver<()>)> {
     let terminal = server.terminal.as_ref()?;
     let (request_id, answer) = terminal.expect(&caller.token_id)?;
     let request = json!({
         "jsonrpc": "2.0",
         "id": request_id,
         "method": "elicitation/create",
-        "params": crate::elicit::url_params(crate::elicit::STEP_UP_MESSAGE, url, &request_id)
+        "params": question.params(caller.is_issued(), &request_id)
     });
     if !stream.send(request, Some(&request_id)) {
         terminal.forget(&request_id);
         return None;
     }
+    let timeout = terminal.timeout;
     let (server, stream, id) = (Arc::clone(server), Arc::clone(stream), request_id.clone());
+    let (finish, finished) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        tokio::select! {
-            _ = tokio::time::timeout(ANSWER, answer) => {}
-            () = stream.until_ended() => {}
-        }
+        // An accepted URL remains open until the passkey confirms the session, or this same deadline passes.
+        let deadline = Instant::now() + timeout;
+        let accepted = tokio::select! {
+            response = tokio::time::timeout_at(deadline, answer) => response.ok().and_then(Result::ok)
+                .is_some_and(|response| response["result"]["action"] == "accept"),
+            () = stream.until_ended() => false,
+        };
         stream.settled(&id);
         if let Some(terminal) = server.terminal.as_ref() {
             terminal.forget(&id);
         }
+        if accepted {
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => {}
+                () = stream.until_ended() => {}
+            }
+        }
+        let _ = finish.send(());
     });
-    Some(request_id)
+    Some((request_id, finished))
 }
 
 /// Puts `plan` to `stream` when no stream or call asked it yet, and decides it when the answer comes. `false` when the
@@ -459,31 +492,36 @@ fn ask(
     let Some(terminal) = server.terminal.as_ref() else {
         return false;
     };
-    if !terminal.claim_plan(&plan, now_seconds()) {
+    let card = terminal.approver.approval_card(&plan, &Value::Null, None);
+    let Some(question) = Question::new(card, plan, &Asking::Yes, modes) else {
         return true;
-    }
+    };
+    let Some(claim) = terminal.claim_plan(&question.plan, now_seconds()) else {
+        return true;
+    };
     let Some((request_id, answer)) = terminal.expect(&caller.token_id) else {
-        terminal.release(&plan, true);
+        claim.forget_stream_history();
         return false;
     };
     let request = json!({
         "jsonrpc": "2.0",
         "id": request_id,
         "method": "elicitation/create",
-        "params": crate::elicit::request_params(&plan.message, caller.is_issued())
+        "params": question.params(caller.is_issued(), &request_id)
     });
     if !stream.send(request, Some(&request_id)) {
         terminal.forget(&request_id);
-        terminal.release(&plan, true);
+        claim.forget_stream_history();
         return false;
     }
+    let plan = question.plan;
     let (server, caller, stream) = (Arc::clone(server), caller.clone(), Arc::clone(stream));
     tokio::spawn(async move {
         let Some(terminal) = server.terminal.as_ref() else {
             return;
         };
         let answered = tokio::select! {
-            answered = tokio::time::timeout(ANSWER, answer) => answered.ok().and_then(Result::ok),
+            answered = tokio::time::timeout(terminal.timeout, answer) => answered.ok().and_then(Result::ok),
             () = stream.until_ended() => None,
         };
         terminal.forget(&request_id);
@@ -493,7 +531,6 @@ fn ask(
         });
         if said == Answer::Left {
             // A cancel, no answer, or the stream gone: the plan waits on its card, and no stream asks it again.
-            terminal.release(&plan, false);
             return;
         }
         match terminal.approver.may_ask(&caller) {
@@ -501,7 +538,8 @@ fn ask(
             Asking::StepUp { url } => {
                 // The passkey lapsed while the question was open: nothing runs. The stream sends the step-up page for it
                 // (or, to a client without URL mode, says where it is), and asks it again after the tap.
-                terminal.release(&plan, true);
+                claim.forget_stream_history();
+                drop(claim);
                 if !modes.url {
                     tell(
                         &server,
@@ -517,7 +555,6 @@ fn ask(
                 return;
             }
             Asking::No => {
-                terminal.release(&plan, false);
                 return;
             }
         }
@@ -539,7 +576,7 @@ fn ask(
                 plan.id
             )
         };
-        terminal.release(&plan, false);
+        drop(claim);
         tell(&server, &caller, &stream, &words).await;
     });
     true

@@ -1112,7 +1112,18 @@ async function loadPlans(quiet) {
       if (item.kind === "peerKeys") return peerKeysCard(item, current);
       return item.kind === "action" ? actionCard(item, current) : planCard(item, current);
     };
-    const moved = placeCards(target, drawnPlans, [...peerKeys, ...body.plans, ...requests], keyOf, draw, quiet);
+    const query = new URLSearchParams(location.search);
+    const focus = query.get("card");
+    const created = query.get("createdAt");
+    const cards = [...peerKeys, ...body.plans, ...requests].filter((card) => {
+      if (!focus) return true;
+      if (card.linkedHost) return false;
+      const at = typeof card.createdAt === "number" ? card.createdAt : Date.parse(card.createdAt);
+      if (created && String(at) !== created) return false;
+      const id = card.id || card.plan;
+      return id === focus || (card.plan && "plan-" + card.plan === focus);
+    });
+    const moved = placeCards(target, drawnPlans, cards, keyOf, draw, quiet);
     if (!drawnPlans.length && !target.querySelector(".notice:not(.problem)")) {
       target.replaceChildren(notice("empty", "Nothing to approve", "When Arca wants to change or delete something, it will wait here for your OK."));
     }

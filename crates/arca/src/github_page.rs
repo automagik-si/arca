@@ -1169,7 +1169,7 @@ fn manifest_page(
     let mut response = html(&body, false);
     let web = web_origin(&ctx.signer.endpoints().web);
     let csp =
-        crate::canvas::csp().replace("form-action 'self'", &format!("form-action 'self' {web}"));
+        crate::page_gate::csp().replace("form-action 'self'", &format!("form-action 'self' {web}"));
     if let Ok(value) = HeaderValue::from_str(&csp) {
         response.headers_mut().insert(
             header::HeaderName::from_static("content-security-policy"),

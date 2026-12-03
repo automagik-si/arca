@@ -17,7 +17,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::auth::Caller;
-use crate::elicit::{Asking, Modes, PendingPlan};
+use crate::elicit::{self, Asking, Modes, PendingPlan, Question, QuestionMode, Terminal};
 use crate::http::Server;
 use crate::tools::CallError;
 use crate::version::{self, Era, Mirrors, PROTOCOL_VERSION, SERVER_INFO_META, SUPPORTED_VERSIONS};
@@ -375,10 +375,17 @@ async fn call_tool(
     let mut asking = terminal.is_some();
     // Whether this is the retry of a call that sent the owner to confirm with a passkey: it is never sent there twice.
     let mut stepped = false;
+    let mut direct_result = None;
     if let (Some(terminal), Era::Modern) = (terminal, era)
         && let Some(state) = params.get("requestState").and_then(Value::as_str)
     {
-        match terminal.verify(state, &caller.token_id, &call, now_seconds()) {
+        let now = now_seconds();
+        let checked = terminal.verify(state, &caller.token_id, &call, now);
+        let mut claims = match checked {
+            elicit::State::Invalid | elicit::State::Expired(_) => Vec::new(),
+            _ => terminal.resume(state, now),
+        };
+        match checked {
             crate::elicit::State::Invalid => {
                 return Ok(Some(error_reply(
                     id,
@@ -387,34 +394,45 @@ async fn call_tool(
                     None,
                 )));
             }
-            crate::elicit::State::Expired => asking = false,
-            crate::elicit::State::StepUp => stepped = true,
+            elicit::State::Expired(result) => {
+                asking = false;
+                direct_result = result;
+            }
+            elicit::State::StepUp(result) => {
+                stepped = true;
+                direct_result = result;
+                claims.clear();
+            }
+            elicit::State::Browser(result) => {
+                asking = false;
+                direct_result = result;
+            }
             crate::elicit::State::Many { plans, listing } => {
                 let responses = params.get("inputResponses");
                 let said: Vec<crate::elicit::Answer> = plans
                     .iter()
-                    .map(|(plan, _)| {
+                    .map(|(plan, created_at)| {
+                        // A client can resume the cards it still holds after a cancellation.
+                        if !claims.iter().any(|claim| claim.owns(plan, *created_at)) {
+                            return elicit::Answer::Left;
+                        }
                         responses
                             .and_then(|responses| responses.get(plan))
-                            .map_or(crate::elicit::Answer::Left, crate::elicit::answer)
+                            .map_or(elicit::Answer::Left, elicit::answer)
                     })
                     .collect();
-                // A state is spent once, by the first answer that decides anything: a second use is as a forged one.
-                if said
-                    .iter()
-                    .any(|answer| *answer != crate::elicit::Answer::Left)
-                    && !terminal.claim(state, now_seconds())
-                {
-                    return Ok(Some(error_reply(
-                        id,
-                        INVALID_PARAMS,
-                        "requestState is not valid for this call",
-                        None,
-                    )));
+                if claims.is_empty() {
+                    return Ok(Some(invalid_round(id)));
                 }
+                let hand_back = said.iter().all(|answer| *answer == elicit::Answer::Left);
                 let mut decisions = Vec::new();
                 for ((plan, created_at), answer) in plans.iter().zip(said) {
                     decisions.push(decide(terminal, caller, plan, *created_at, answer).await);
+                }
+                if hand_back {
+                    for claim in claims {
+                        claim.park();
+                    }
                 }
                 let approving = Approving {
                     verb: *verb,
@@ -428,16 +446,10 @@ async fn call_tool(
                 let answer = params
                     .get("inputResponses")
                     .and_then(|responses| responses.get(crate::elicit::APPROVE_KEY));
-                // A state is spent once: a second use of it is as a forged one.
+                if claims.is_empty() {
+                    return Ok(Some(invalid_round(id)));
+                }
                 if answer.is_some_and(crate::elicit::is_yes) {
-                    if !terminal.claim(state, now_seconds()) {
-                        return Ok(Some(error_reply(
-                            id,
-                            INVALID_PARAMS,
-                            "requestState is not valid for this call",
-                            None,
-                        )));
-                    }
                     // The call is not run again: only the exact proposal the question stated is approved, and the
                     // reply is built from it, so a plan the owner decided meanwhile is never approved by this yes.
                     let approving = Approving {
@@ -453,14 +465,6 @@ async fn call_tool(
                 // A no from the owner's signed-in session declines the plan: the state is spent, and the answer is the
                 // proposal the question stated, declined. The call is not run again, so it does not propose it anew.
                 if answer.map(crate::elicit::answer) == Some(crate::elicit::Answer::No) {
-                    if !terminal.claim(state, now_seconds()) {
-                        return Ok(Some(error_reply(
-                            id,
-                            INVALID_PARAMS,
-                            "requestState is not valid for this call",
-                            None,
-                        )));
-                    }
                     let created_at = proposal["createdAt"].as_u64().unwrap_or(0);
                     if decline(terminal, caller, &plan, created_at).await {
                         let approving = Approving {
@@ -471,9 +475,14 @@ async fn call_tool(
                         };
                         return Ok(Some(declined_reply(id, caller, approving)));
                     }
+                } else {
+                    for claim in claims {
+                        claim.park();
+                    }
                 }
                 // A decline, a cancel or no answer leaves the plan waiting: the call answers as it would without asking.
                 asking = false;
+                direct_result = Some(proposal);
             }
         }
     }
@@ -483,11 +492,14 @@ async fn call_tool(
         .services
         .clone()
         .map(|services| (services, arguments.clone()));
+    let approval_args = terminal.map(|_| arguments.clone());
     let owned_caller = caller.clone();
     // A read-only call joins an identical one still running, by the same caller (token, scope, tool list and limits)
     // with the same arguments, instead of starting a handler of its own: a caller that gave up does not stop its
     // handler, so retries would pile them up.
-    let outcome = if verb.read_only_hint() {
+    let outcome = if let Some(result) = direct_result {
+        Ok(Ok(result))
+    } else if verb.read_only_hint() {
         let key = crate::flight::Flights::key(name, &format!("{caller:?}"), &arguments);
         match server
             .reads
@@ -561,27 +573,6 @@ async fn call_tool(
                     tool_failure("internal", "the tool failed"),
                 )));
             }
-            let asked = asked.filter(|_| asking);
-            // A plan whose question is open on the session's stream now is not asked on the call too.
-            let many: Vec<PendingPlan> = asked
-                .as_ref()
-                .map(|(terminal, _, _)| {
-                    terminal
-                        .approver
-                        .waiting(name, &value, caller)
-                        .into_iter()
-                        .filter(|plan| !terminal.on_stream(plan))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let waiting = asked
-                .as_ref()
-                .filter(|(_, asking, modes)| *asking == Asking::Yes && modes.form)
-                .and_then(|(t, _, _)| {
-                    t.approver
-                        .pending(name, &value, caller)
-                        .map(|plan| (*t, plan))
-                });
             let approving = Approving {
                 verb: *verb,
                 proposal: value.clone(),
@@ -592,89 +583,43 @@ async fn call_tool(
                 id.clone(),
                 tool_result(verb, value, cut.as_deref(), server.only_looks),
             );
-            if let Some((terminal, asking, modes)) = asked.filter(|_| !many.is_empty()) {
-                let step_up = match asking {
-                    Asking::Yes if modes.form => None,
-                    Asking::StepUp { url } if modes.url && !stepped => Some(url),
-                    _ => return Ok(Some(reply)),
-                };
-                return Ok(Some(match (era, step_up) {
-                    (Era::Modern, Some(url)) => {
-                        let state = terminal.sign_step_up(&caller.token_id, &call, now_seconds());
-                        result_reply(id, step_up_required(&url, &state))
-                    }
-                    (Era::Modern, None) => {
-                        // A plan a stream took meanwhile is left to the stream.
-                        let many: Vec<PendingPlan> = many
-                            .into_iter()
-                            .filter(|plan| terminal.claim_for_call(plan, now_seconds()))
-                            .collect();
-                        if many.is_empty() {
-                            return Ok(Some(reply));
-                        }
-                        let state = terminal.sign_many(
-                            &caller.token_id,
-                            &many,
-                            &approving.proposal,
-                            &call,
-                            now_seconds(),
-                        );
-                        result_reply(id, many_required(&many, &state, caller.is_issued()))
-                    }
-                    (Era::Legacy, step_up) => {
-                        let asking = ManyAsk {
-                            plans: many,
-                            step_up,
-                            form: modes.form,
-                        };
-                        match ask_many_on_stream(
-                            server,
-                            caller,
-                            id,
-                            asking,
-                            reply.clone(),
-                            approving,
-                        ) {
-                            Some(messages) => {
-                                *stream_out = Some(messages);
-                                Value::Null
-                            }
-                            None => reply,
-                        }
-                    }
-                }));
-            }
-            let Some((terminal, plan)) = waiting else {
+            let Some((terminal, asking, modes)) = asked.filter(|_| asking) else {
                 return Ok(Some(reply));
             };
-            // A plan whose question is open on the session's stream is not asked on the call too; one asked here is not
-            // put to the stream after.
-            if !terminal.claim_for_call(&plan, now_seconds()) {
-                return Ok(Some(reply));
-            }
+            let (plans, listing) =
+                match terminal
+                    .approver
+                    .call_offers(name, &approving.proposal, caller)
+                {
+                    Some(elicit::CallOffers::Single(plan)) => (vec![plan], false),
+                    Some(elicit::CallOffers::Listing(plans)) if !plans.is_empty() => (plans, true),
+                    _ => return Ok(Some(reply)),
+                };
+            let offer = Offer {
+                plans,
+                listing,
+                modes,
+                stepped,
+                arguments: approval_args.unwrap_or_default(),
+            };
             match era {
-                Era::Modern => {
-                    let state = terminal.sign(
-                        &caller.token_id,
-                        &plan.id,
-                        &approving.proposal,
-                        &call,
-                        now_seconds(),
-                    );
-                    Ok(Some(result_reply(
-                        id,
-                        input_required(&plan.message, &state, caller.is_issued()),
-                    )))
-                }
+                Era::Modern => Ok(Some(modern_offer(
+                    terminal,
+                    caller,
+                    &asking,
+                    &call,
+                    id,
+                    offer,
+                    reply,
+                    &approving.proposal,
+                ))),
                 Era::Legacy => {
-                    match ask_on_stream(server, caller, id, plan, reply.clone(), approving) {
-                        Some(messages) => {
-                            *stream_out = Some(messages);
-                            Ok(Some(Value::Null))
-                        }
-                        // No request id could be made: the plan waits on its card, and the call answers as ever.
-                        None => Ok(Some(reply)),
-                    }
+                    *stream_out = legacy_offer(server, caller, id, offer, reply.clone(), approving);
+                    Ok(Some(if stream_out.is_some() {
+                        Value::Null
+                    } else {
+                        reply
+                    }))
                 }
             }
         }
@@ -815,62 +760,114 @@ fn terminal_for<'a>(
     (modes.form || modes.url).then_some((terminal, asking, modes))
 }
 
-/// The `2026-07-28` result that asks about several plans at once: one form request each, keyed by the plan's id.
-fn many_required(plans: &[PendingPlan], state: &str, declines: bool) -> Value {
-    let requests: serde_json::Map<String, Value> = plans
-        .iter()
-        .map(|plan| {
-            (
-                plan.id.clone(),
-                json!({
-                    "method": "elicitation/create",
-                    "params": crate::elicit::request_params(&plan.message, declines)
-                }),
-            )
-        })
-        .collect();
-    json!({
-        "resultType": "input_required",
-        "inputRequests": Value::Object(requests),
-        "requestState": state
-    })
-}
-
-/// The `2026-07-28` result that sends the owner to confirm with a passkey at `url` (URL mode); the retry asks again.
-fn step_up_required(url: &str, state: &str) -> Value {
-    json!({
-        "resultType": "input_required",
-        "inputRequests": {
-            crate::elicit::STEP_UP_KEY: {
-                "method": "elicitation/create",
-                "params": crate::elicit::url_params(crate::elicit::STEP_UP_MESSAGE, url, crate::elicit::STEP_UP_KEY)
-            }
-        },
-        "requestState": state
-    })
-}
-
-/// What a `2025-11-25` stream asks about several plans: the plans, the page to confirm at first when the session must, and
-/// whether its client takes forms.
-struct ManyAsk {
+struct Offer {
     plans: Vec<PendingPlan>,
-    step_up: Option<String>,
-    form: bool,
+    listing: bool,
+    modes: Modes,
+    stepped: bool,
+    arguments: Value,
 }
 
-/// Opens the SSE stream of a `2025-11-25` listing call that asks about several plans. When the session must confirm with a
-/// passkey first, a URL-mode request sends the owner to the page, and the stream waits until the session may be asked,
-/// then says the confirmation is complete. Each plan is then asked in turn; a yes approves and runs it. The last message is
-/// the call's reply: the listing with what was decided. A decline, a timeout or a closed stream leaves the rest waiting.
-fn ask_many_on_stream(
+fn invalid_round(id: Value) -> Value {
+    error_reply(
+        id,
+        INVALID_PARAMS,
+        "requestState is not valid for this call",
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modern_offer(
+    terminal: &Terminal,
+    caller: &Caller,
+    asking: &Asking,
+    call: &str,
+    id: Value,
+    offer: Offer,
+    normal: Value,
+    result: &Value,
+) -> Value {
+    let now = now_seconds();
+    let mut requests = serde_json::Map::new();
+    let mut forms = Vec::new();
+    let mut claims = Vec::new();
+    let mut confirming = false;
+    for plan in offer.plans {
+        let card = terminal
+            .approver
+            .approval_card(&plan, &offer.arguments, Some(result));
+        let Some(question) = Question::new(card, plan, asking, offer.modes) else {
+            continue;
+        };
+        if question.mode == QuestionMode::ConfirmSession && (offer.stepped || confirming) {
+            continue;
+        }
+        let Some(claim) = terminal.claim_for_call(&question.plan, now) else {
+            continue;
+        };
+        let key = match question.mode {
+            QuestionMode::ConfirmSession => elicit::STEP_UP_KEY,
+            QuestionMode::Form if !offer.listing => elicit::APPROVE_KEY,
+            QuestionMode::Browser if !offer.listing => elicit::STEP_UP_KEY,
+            _ => &question.plan.id,
+        };
+        requests.insert(key.to_string(), question.request(caller.is_issued(), key));
+        claims.push(claim);
+        match question.mode {
+            QuestionMode::ConfirmSession => confirming = true,
+            QuestionMode::Form => forms.push(question.plan),
+            QuestionMode::Browser => {}
+        }
+    }
+    if requests.is_empty() {
+        return normal;
+    }
+    let state = if forms.is_empty() {
+        terminal.sign_url(
+            &caller.token_id,
+            call,
+            now,
+            (!offer.listing).then_some(result),
+            confirming,
+        )
+    } else if offer.listing {
+        terminal.sign_many(&caller.token_id, &forms, result, call, now)
+    } else {
+        terminal.sign(&caller.token_id, &forms[0].id, result, call, now)
+    };
+    terminal.reserve(claims, &state, now);
+    result_reply(
+        id,
+        json!({
+            "resultType": "input_required",
+            "inputRequests": requests,
+            "requestState": state,
+        }),
+    )
+}
+
+fn legacy_offer(
     server: &Arc<Server>,
     caller: &Caller,
     id: Value,
-    asking: ManyAsk,
+    offer: Offer,
     normal: Value,
     approving: Approving,
 ) -> Option<tokio::sync::mpsc::Receiver<Value>> {
-    server.terminal.as_ref()?;
+    let terminal = server.terminal.as_ref()?;
+    // Reserve the first question before creating the SSE response. A concurrent caller gets the normal tool reply.
+    let asking = terminal.approver.may_ask(caller);
+    let mut remaining = offer.plans.into_iter();
+    let (first, claim) = remaining.find_map(|plan| {
+        let card =
+            terminal
+                .approver
+                .approval_card(&plan, &offer.arguments, Some(&approving.proposal));
+        let question = Question::new(card, plan, &asking, offer.modes)?;
+        let claim = terminal.claim_for_call(&question.plan, now_seconds())?;
+        Some((question, claim))
+    })?;
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(4);
     let server = Arc::clone(server);
     let caller = caller.clone();
@@ -878,90 +875,164 @@ fn ask_many_on_stream(
         let Some(terminal) = server.terminal.as_ref() else {
             return;
         };
-        if let Some(url) = asking.step_up {
-            let Some((request_id, answer)) = terminal.expect(&caller.token_id) else {
-                let _ = tx.send(normal).await;
-                return;
-            };
-            let request = json!({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "method": "elicitation/create",
-                "params": crate::elicit::url_params(crate::elicit::STEP_UP_MESSAGE, &url, &request_id)
-            });
-            if tx.send(request).await.is_err() {
-                terminal.forget(&request_id);
-                return;
-            }
-            let answered = tokio::select! {
-                answered = tokio::time::timeout(terminal.timeout, answer) => answered.ok().and_then(Result::ok),
-                () = tx.closed() => None,
-            };
-            terminal.forget(&request_id);
-            if answered.is_none_or(|response| response["result"]["action"] != "accept") {
-                let _ = tx.send(normal).await;
-                return;
-            }
-            let deadline = tokio::time::Instant::now() + terminal.timeout;
-            while terminal.approver.may_ask(&caller) != Asking::Yes {
-                if tokio::time::Instant::now() >= deadline {
-                    let _ = tx.send(normal).await;
-                    return;
-                }
-                tokio::select! {
-                    () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
-                    () = tx.closed() => return,
-                }
-            }
-            let complete = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/elicitation/complete",
-                "params": { "elicitationId": request_id }
-            });
-            if tx.send(complete).await.is_err() {
-                return;
-            }
-            if !asking.form {
-                let _ = tx.send(normal).await;
-                return;
-            }
-        }
         let mut decisions = Vec::new();
-        for plan in asking.plans {
-            // Asked here on the owner's request, it is not put to the session's stream after; one a stream took meanwhile is
-            // left to the stream.
-            if !terminal.claim_for_call(&plan, now_seconds()) {
-                continue;
-            }
-            let Some((request_id, answer)) = terminal.expect(&caller.token_id) else {
+        let mut first = Some((first, claim));
+        loop {
+            let (question, claim) = if let Some(first) = first.take() {
+                first
+            } else if let Some(plan) = remaining.next() {
+                let card = terminal.approver.approval_card(
+                    &plan,
+                    &offer.arguments,
+                    Some(&approving.proposal),
+                );
+                let asking = terminal.approver.may_ask(&caller);
+                let Some(question) = Question::new(card, plan, &asking, offer.modes) else {
+                    continue;
+                };
+                let Some(claim) = terminal.claim_for_call(&question.plan, now_seconds()) else {
+                    continue;
+                };
+                (question, claim)
+            } else {
                 break;
             };
-            let request = json!({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "method": "elicitation/create",
-                "params": crate::elicit::request_params(&plan.message, caller.is_issued())
-            });
-            if tx.send(request).await.is_err() {
-                terminal.forget(&request_id);
+            let Some(said) = ask_legacy(
+                terminal,
+                &caller,
+                &tx,
+                &question,
+                &offer.arguments,
+                offer.modes,
+                &approving.proposal,
+            )
+            .await
+            else {
+                break;
+            };
+            if offer.listing {
+                decisions.push(
+                    decide(
+                        terminal,
+                        &caller,
+                        &question.plan.id,
+                        question.plan.created_at,
+                        said,
+                    )
+                    .await,
+                );
+                drop(claim);
+            } else {
+                let reply = match said {
+                    elicit::Answer::Yes => {
+                        approved_reply(terminal, &caller, id, &question.plan.id, approving).await
+                    }
+                    elicit::Answer::No
+                        if decline(
+                            terminal,
+                            &caller,
+                            &question.plan.id,
+                            question.plan.created_at,
+                        )
+                        .await =>
+                    {
+                        declined_reply(id, &caller, approving)
+                    }
+                    _ => normal,
+                };
+                drop(claim);
+                let _ = tx.send(reply).await;
                 return;
             }
-            let answered = tokio::select! {
-                answered = tokio::time::timeout(terminal.timeout, answer) => answered.ok().and_then(Result::ok),
-                () = tx.closed() => {
-                    terminal.forget(&request_id);
-                    return;
-                }
-            };
-            terminal.forget(&request_id);
-            let said = answered.map_or(crate::elicit::Answer::Left, |response| {
-                crate::elicit::answer(&response["result"])
-            });
-            decisions.push(decide(terminal, &caller, &plan.id, plan.created_at, said).await);
         }
-        let _ = tx.send(many_reply(id, approving, decisions)).await;
+        let reply = if decisions.is_empty() {
+            normal
+        } else {
+            many_reply(id, approving, decisions)
+        };
+        let _ = tx.send(reply).await;
     });
     Some(rx)
+}
+
+async fn ask_legacy(
+    terminal: &Terminal,
+    caller: &Caller,
+    tx: &tokio::sync::mpsc::Sender<Value>,
+    question: &Question,
+    arguments: &Value,
+    modes: Modes,
+    result: &Value,
+) -> Option<elicit::Answer> {
+    let deadline = tokio::time::Instant::now() + terminal.timeout;
+    let (request_id, response) = legacy_question(terminal, caller, tx, question, deadline).await?;
+    match question.mode {
+        QuestionMode::Form => return Some(elicit::answer(&response["result"])),
+        QuestionMode::Browser => return Some(elicit::Answer::Left),
+        QuestionMode::ConfirmSession => {}
+    }
+    if response["result"]["action"] != "accept" {
+        return None;
+    }
+    let confirmed = async {
+        loop {
+            match terminal.approver.may_ask(caller) {
+                Asking::Yes => return Some(()),
+                Asking::No => return None,
+                Asking::StepUp { .. } => {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await
+                }
+            }
+        }
+    };
+    tokio::select! {
+        done = tokio::time::timeout_at(deadline, confirmed) => done.ok().flatten()?,
+        () = tx.closed() => return None,
+    }
+    tx.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/elicitation/complete",
+        "params": { "elicitationId": request_id }
+    }))
+    .await
+    .ok()?;
+    let card = terminal
+        .approver
+        .approval_card(&question.plan, arguments, Some(result));
+    let form = Question::new(card, question.plan.clone(), &Asking::Yes, modes)?;
+    if form.mode != QuestionMode::Form {
+        return None;
+    }
+    let (_, response) = legacy_question(terminal, caller, tx, &form, deadline).await?;
+    Some(elicit::answer(&response["result"]))
+}
+
+async fn legacy_question(
+    terminal: &Terminal,
+    caller: &Caller,
+    tx: &tokio::sync::mpsc::Sender<Value>,
+    question: &Question,
+    deadline: tokio::time::Instant,
+) -> Option<(String, Value)> {
+    let (request_id, answer) = terminal.expect(&caller.token_id)?;
+    let sent = tx
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "elicitation/create",
+            "params": question.params(caller.is_issued(), &request_id)
+        }))
+        .await;
+    let response = if sent.is_ok() {
+        tokio::select! {
+            answered = tokio::time::timeout_at(deadline, answer) => answered.ok().and_then(Result::ok),
+            () = tx.closed() => None,
+        }
+    } else {
+        None
+    };
+    terminal.forget(&request_id);
+    response.map(|response| (request_id, response))
 }
 
 /// Asks the node to decline `plan`, made at `created_at`, after `caller` said no. Answers whether it was declined.
@@ -1058,74 +1129,6 @@ fn many_reply(id: Value, approving: Approving, decisions: Vec<Value>) -> Value {
         return result_reply(id, tool_failure("internal", "the tool failed"));
     }
     result_reply(id, tool_result(&verb, proposal, None, only_looks))
-}
-
-/// The `2026-07-28` result that asks for input: one elicitation request and the state the client sends back with its answer.
-fn input_required(message: &str, state: &str, declines: bool) -> Value {
-    json!({
-        "resultType": "input_required",
-        "inputRequests": {
-            crate::elicit::APPROVE_KEY: {
-                "method": "elicitation/create",
-                "params": crate::elicit::request_params(message, declines)
-            }
-        },
-        "requestState": state
-    })
-}
-
-/// Opens the SSE stream of a `2025-11-25` call: first the elicitation request, then, once the terminal answered, timed out
-/// or went away, the call's reply. Yes approves the plan and the reply is the run's; anything else leaves the plan waiting
-/// and the reply is `normal`, the one the call would have had without asking.
-fn ask_on_stream(
-    server: &Arc<Server>,
-    caller: &Caller,
-    id: Value,
-    plan: crate::elicit::PendingPlan,
-    normal: Value,
-    approving: Approving,
-) -> Option<tokio::sync::mpsc::Receiver<Value>> {
-    let terminal = server.terminal.as_ref()?;
-    let (request_id, answer) = terminal.expect(&caller.token_id)?;
-    let (tx, rx) = tokio::sync::mpsc::channel::<Value>(4);
-    let request = json!({
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "method": "elicitation/create",
-        "params": crate::elicit::request_params(&plan.message, caller.is_issued())
-    });
-    if tx.try_send(request).is_err() {
-        terminal.forget(&request_id);
-        return None;
-    }
-    let server = Arc::clone(server);
-    let caller = caller.clone();
-    tokio::spawn(async move {
-        let Some(terminal) = server.terminal.as_ref() else {
-            return;
-        };
-        let decision = tokio::select! {
-            answered = tokio::time::timeout(terminal.timeout, answer) => answered.ok().and_then(Result::ok),
-            () = tx.closed() => None,
-        };
-        terminal.forget(&request_id);
-        let said = decision.map_or(crate::elicit::Answer::Left, |response| {
-            crate::elicit::answer(&response["result"])
-        });
-        let reply = match said {
-            crate::elicit::Answer::Yes => {
-                approved_reply(terminal, &caller, id, &plan.id, approving).await
-            }
-            crate::elicit::Answer::No
-                if decline(terminal, &caller, &plan.id, plan.created_at).await =>
-            {
-                declined_reply(id, &caller, approving)
-            }
-            _ => normal,
-        };
-        let _ = tx.send(reply).await;
-    });
-    Some(rx)
 }
 
 /// What the reply of an approved call is made of: the verb, the proposal its handler answered, and what the door needs to

@@ -8,14 +8,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use getrandom::fill;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -24,6 +21,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use arca_kernel::canon::canonical_json;
 
 use crate::config::canvas_origin_addr;
+pub use crate::page_gate::csp;
 
 /// The exact remote URL and the DSH path each of its assets maps to.
 pub const PAGE_PATH: &str = "/approve/canvas";
@@ -388,51 +386,6 @@ fn cookie_id(headers: &axum::http::HeaderMap) -> Option<String> {
         }
     }
     None
-}
-
-/// The CSP for every `/approve` response. The inline approval script/style, sign-in script/style and error style are hashed;
-/// no inline source is allowed without its hash.
-static CSP: LazyLock<String> = LazyLock::new(|| {
-    let mut scripts = vec!["'self'".to_string()];
-    for (html, tag) in [
-        (include_str!("approve_page.html"), "script"),
-        (SIGN_IN_PAGE, "script"),
-        (include_str!("github_page.html"), "script"),
-    ] {
-        if let Some(hash) = inline_hash(html, tag) {
-            scripts.push(hash);
-        }
-    }
-    let mut styles = vec!["'self'".to_string()];
-    for (html, tag) in [
-        (include_str!("approve_page.html"), "style"),
-        (SIGN_IN_PAGE, "style"),
-        (ERROR_PAGE, "style"),
-        (include_str!("github_page.html"), "style"),
-    ] {
-        if let Some(hash) = inline_hash(html, tag) {
-            styles.push(hash);
-        }
-    }
-    format!(
-        "default-src 'none'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; \
-         base-uri 'none'; object-src 'none'; form-action 'self'; script-src {}; style-src {}",
-        scripts.join(" "),
-        styles.join(" ")
-    )
-});
-
-pub fn csp() -> &'static str {
-    CSP.as_str()
-}
-
-fn inline_hash(html: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = html.find(&open)? + open.len();
-    let end = start + html[start..].find(&close)?;
-    let digest = Sha256::digest(&html.as_bytes()[start..end]);
-    Some(format!("'sha256-{}'", STANDARD.encode(digest)))
 }
 
 /// The parsed head of one streamed DSH chat response.
@@ -922,23 +875,6 @@ mod tests {
             Some("passkey:test".to_string())
         );
         assert_eq!(canvas.session(&headers, 10 + SESSION_TTL_MS), None);
-    }
-
-    #[test]
-    fn csp_hashes_every_inline_source_and_forbids_unsafe_inline() {
-        let policy = csp();
-        assert!(!policy.contains("unsafe-inline"));
-        for (html, tag) in [
-            (include_str!("approve_page.html"), "script"),
-            (include_str!("approve_page.html"), "style"),
-            (SIGN_IN_PAGE, "script"),
-            (SIGN_IN_PAGE, "style"),
-            (ERROR_PAGE, "style"),
-        ] {
-            let hash = inline_hash(html, tag).expect("an inline source");
-            assert!(policy.contains(&hash), "{tag} hash is in the CSP");
-        }
-        assert!(!include_str!("approve_page.html").contains("style=\""));
     }
 
     #[test]

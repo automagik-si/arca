@@ -3,7 +3,7 @@
 //!
 //! The command asks the node that `serve` runs, over its unix socket, at `POST /local/setup-code`. First it makes an
 //! empty file with a random name in the node's state directory, which only the node's user can, and sends that name: the
-//! node answers only a caller whose file it finds there (see `approve_page::local_setup_code`). So the code reaches a
+//! node answers only a caller whose file it finds there. So the code reaches a
 //! terminal of the node's own user and nobody else. The command prints the code, how long it lasts and the page it is typed
 //! on, as JSON on stdout, and one sentence on stderr.
 
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::approve_page::{LOCAL_PROOF_LEN, LOCAL_PROOF_PREFIX, LOCAL_SETUP_CODE_PATH};
+use crate::page_gate::{LOCAL_PROOF_LEN, LOCAL_PROOF_PREFIX, LOCAL_SETUP_CODE_PATH};
 use crate::{Failure, Flags};
 
 /// The longest the node may take to answer.

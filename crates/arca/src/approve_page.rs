@@ -33,8 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arca_approval::passkey::{STATE_PASSKEYS_FILE, format_passkey_line};
 use arca_approval::{
@@ -67,6 +66,10 @@ use crate::handlers::{
 };
 use crate::kernel::Kernel;
 use crate::linked::{self, RelayError};
+pub use crate::page_gate::{
+    DesktopDisplay, LOCAL_PROOF_LEN, LOCAL_PROOF_PREFIX, LOCAL_SETUP_CODE_PATH, PAGE_CLOSED,
+    PageGate, ReachReads, ReachSignInRead, SetupCodeDisplay, rp_id_of, take_local_proof,
+};
 use crate::passkey_change::{self, write_state_bytes};
 use crate::peer_sync::PeerSyncer;
 
@@ -89,41 +92,6 @@ const MAX_GLOBAL_WRONG_CODES: usize = 50;
 /// The digits of a setup code.
 const CODE_DIGITS: u32 = 8;
 const CODE_MODULUS: u32 = 100_000_000;
-
-/// A display the setup code can be shown on. The only production implementation is the desktop notification; the Arca OS
-/// console follow-up supplies another, and tests supply a fake that captures the code.
-pub trait SetupCodeDisplay: Send + Sync {
-    /// Shows `code` transiently. An error means no code should stay valid.
-    fn show(&self, code: &str) -> Result<(), String>;
-}
-
-/// The desktop display: `notify-send -e "Arca setup code" "<code>"`, with no shell and a five-second timeout.
-pub struct DesktopDisplay;
-
-impl SetupCodeDisplay for DesktopDisplay {
-    fn show(&self, code: &str) -> Result<(), String> {
-        let mut child = std::process::Command::new("notify-send")
-            .arg("-e")
-            .arg("Arca setup code")
-            .arg(code)
-            .spawn()
-            .map_err(|_| "No screen to show the code on".to_string())?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(_)) => return Err("No screen to show the code on".to_string()),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("No screen to show the code on".to_string());
-                }
-                Err(_) => return Err("No screen to show the code on".to_string()),
-            }
-        }
-    }
-}
 
 /// The one page state: the configured origin and its rp id, the kernel plans are read from and approved in, the clock, the
 /// state-directory passkeys file, the setup-code budget and the display.
@@ -168,21 +136,6 @@ struct ReachSnapshot {
 /// What the page shows for the terminal's command when `serve` gave it none: the command, with the config to fill in.
 const SETUP_COMMAND: &str =
     "arca setup-code --config CONFIG_FILE (this node's config file in place of CONFIG_FILE)";
-
-/// Why the page is closed right now, in words for the owner, or `None` while it is open. `serve` gives the page of this
-/// machine alone a gate that is closed while the node does not hold both loopback addresses of the page's port.
-pub type PageGate = Arc<dyn Fn() -> Option<String> + Send + Sync>;
-
-/// The refusal code of a page that is closed by its gate.
-pub const PAGE_CLOSED: &str = "page_closed";
-
-/// The path the unix socket alone carries for a setup code on the terminal.
-pub const LOCAL_SETUP_CODE_PATH: &str = "/local/setup-code";
-/// The prefix of the file a terminal's request makes in the state directory to show it can write there. The rest of the
-/// name is the request's own random hexadecimal.
-pub const LOCAL_PROOF_PREFIX: &str = "setup-code-request-";
-/// The length of that random part: 16 bytes in lowercase hexadecimal.
-pub const LOCAL_PROOF_LEN: usize = 32;
 
 /// The transient setup-code state. No code is ever persisted or logged. One is returned in a response only by the unix
 /// socket's [`LOCAL_SETUP_CODE_PATH`], to a caller who can write the node's state directory.
@@ -287,34 +240,6 @@ pub fn router_with(
     display: Arc<dyn SetupCodeDisplay>,
 ) -> Router {
     Page::new(origin, kernel, clock, state_dir, display).router(false)
-}
-
-/// The WebAuthn relying party of the page at `origin`: `localhost` for `http://localhost:<port>`, else the host.
-///
-/// # Panics
-///
-/// Panics when `origin` is not a validated approval origin.
-pub fn rp_id_of(origin: &str) -> String {
-    if arca_approval::localhost_origin_port(origin).is_some() {
-        arca_approval::LOCALHOST_RP.to_string()
-    } else {
-        origin
-            .strip_prefix("https://")
-            .and_then(|authority| authority.split(':').next())
-            .filter(|host| !host.is_empty())
-            .expect("approvalOrigin is validated before the page router is built")
-            .to_string()
-    }
-}
-
-/// The protected connector link read supplied by the service handlers.
-pub type ReachSignInRead = Arc<dyn Fn(&str) -> Result<Option<String>, CallError> + Send + Sync>;
-
-/// Connector reads supplied by the node's service handlers. Neither handle stores its answer.
-#[derive(Clone)]
-pub struct ReachReads {
-    pub rows: Arc<dyn Fn() -> Result<Vec<Value>, CallError> + Send + Sync>,
-    pub sign_in: ReachSignInRead,
 }
 
 /// One approval-page binding, shared by the direct and trusted-proxy routers.
@@ -552,6 +477,48 @@ impl Page {
     }
 }
 
+impl crate::page_gate::PageRoutes {
+    pub(crate) fn legacy(
+        cfg: &crate::config::NodeConfig,
+        config_path: &Path,
+        kernel: Arc<Mutex<Kernel>>,
+        clock: Clock,
+        attachments: crate::page_gate::PageAttachments,
+    ) -> Option<Self> {
+        let origin = cfg.approval_origin.clone()?;
+        let mut page = Page::new(
+            origin,
+            kernel,
+            clock,
+            cfg.state_dir.clone(),
+            Arc::new(DesktopDisplay),
+        )
+        .with_canvas_origin(&cfg.canvas_origin)
+        .with_actions(attachments.actions)
+        .with_reach(attachments.reach)
+        .with_approval_requests(attachments.requests)
+        .with_linked_hosts(attachments.linked_hosts);
+        if let Some(syncer) = attachments.peer_sync {
+            page = page.with_peer_sync(syncer);
+        }
+        if let Some(signer) = attachments.github {
+            page = page.with_github(signer);
+        }
+        if crate::config::page_is_local(cfg) {
+            let path = fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+            page = page.with_setup_command(format!("arca setup-code --config {}", path.display()));
+        }
+        if let Some(gate) = attachments.gate {
+            page = page.with_gate(gate);
+        }
+        Some(Self {
+            direct: page.router(false),
+            proxied: page.router(true),
+            local: page.local_router(),
+        })
+    }
+}
+
 impl PageState {
     fn caller(&self, headers: &HeaderMap) -> String {
         if !self.trust_forwarded_for {
@@ -687,7 +654,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
     if !headers.contains_key("content-security-policy") {
         headers.insert(
             HeaderName::from_static("content-security-policy"),
-            HeaderValue::from_static(canvas::csp()),
+            HeaderValue::from_static(crate::page_gate::csp()),
         );
     }
     headers.insert(
@@ -2409,37 +2376,6 @@ async fn local_setup_code(
     let reply = answer(&code, expires);
     setup.live = Some(LiveCode { code, expires });
     reply
-}
-
-/// How old a terminal request's proof file may be. The command makes it and asks at once.
-const LOCAL_PROOF_FRESH: Duration = Duration::from_secs(60);
-
-/// Takes the proof file of one terminal request: `true` when the state directory, which is still a directory of this
-/// process's own user at mode 0700, held a regular file of that user under the request's name, made within the last
-/// [`LOCAL_PROOF_FRESH`], and the file was removed. A link, a directory, another user's file, a file that is not there,
-/// an old file, a file that cannot be removed, and a state directory that was opened up since `serve` checked it at
-/// start are all no proof.
-pub(crate) fn take_local_proof(state_dir: &Path, proof: &str) -> bool {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let Ok(uid) = arca_approval::effective_uid() else {
-        return false;
-    };
-    let private = fs::symlink_metadata(state_dir).is_ok_and(|dir| {
-        dir.is_dir() && dir.uid() == uid && dir.permissions().mode() & 0o777 == 0o700
-    });
-    if !private {
-        return false;
-    }
-    let path = state_dir.join(format!("{LOCAL_PROOF_PREFIX}{proof}"));
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return false;
-    };
-    let fresh = meta
-        .modified()
-        .ok()
-        .and_then(|made| made.elapsed().ok())
-        .is_some_and(|age| age <= LOCAL_PROOF_FRESH);
-    meta.is_file() && meta.uid() == uid && fresh && fs::remove_file(&path).is_ok()
 }
 
 /// Checks a setup code before the page creates a credential, using the same wrong-try budgets as registration. A correct

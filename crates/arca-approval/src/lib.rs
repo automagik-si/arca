@@ -44,7 +44,8 @@ pub use peer::{
 pub use signers::{SignerLine, TrustRoot, effective_uid, load_signers, signers_trust};
 pub use sshsig::SshSigVerifier;
 pub use statement::{
-    ArcaAction, OwnerApproval, iso_ms, parse_statement, split_approval, valid_enroll_code,
+    ApprovalCard, ApprovalChange, ApprovalKind, ArcaAction, DESTRUCTIVE_ACTIONS, OwnerApproval,
+    destructive_action, iso_ms, parse_statement, split_approval, valid_enroll_code,
 };
 pub use verifier::{ApprovalVerifier, MemNonces, NonceStore, RefuseAll, SignatureVerifier, Spent};
 
