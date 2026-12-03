@@ -424,8 +424,9 @@ async function harness(t, options = {}) {
     store,
     statePath,
     log: options.log ?? (() => {}),
-    turnMs: options.turnMs ?? 2000,
-    setupMs: options.setupMs ?? 1000,
+    // Only deadline tests need short bounds. Normal turns persist state to disk during setup and execution.
+    turnMs: options.turnMs,
+    setupMs: options.setupMs,
     cancelMs: options.cancelMs ?? 1000,
     idleMs: options.idleMs ?? 1000,
     heartbeatMs: options.heartbeatMs ?? 1000,

@@ -6465,6 +6465,7 @@ pub fn service_handlers_with_reach(
         "route_add",
         "route_remove",
         "route_list",
+        "edge_cloudflare_configure",
         "reach_connect",
         "reach_disconnect",
         "reach_list",
@@ -8486,7 +8487,9 @@ impl ServiceHandler {
             "function_secret_set" => &["name", "key", "value"],
             "function_run" => &["name"],
             "function_runs" => &["name", "limit", "run"],
-            "route_add" | "route_remove" | "route_list" => service_routes::allowed(self.verb),
+            "route_add" | "route_remove" | "route_list" | "edge_cloudflare_configure" => {
+                service_routes::allowed(self.verb)
+            }
             _ => &[],
         };
         let object = args
@@ -8502,6 +8505,7 @@ impl ServiceHandler {
                 | "service_release"
                 | "reach_connect"
                 | "reach_disconnect"
+                | "edge_cloudflare_configure"
         ) && !self.verb.starts_with("function_")
             && !self.verb.starts_with("route_");
         if let Some(key) = object
@@ -8544,6 +8548,7 @@ impl ServiceHandler {
                 | "function_run"
                 | "route_add"
                 | "route_remove"
+                | "edge_cloudflare_configure"
         ) && caller.scope < Scope::Doctor
         {
             return Err(CallError::Forbidden {
@@ -8627,6 +8632,7 @@ impl ServiceHandler {
                 | "function_secret_set"
                 | "route_add"
                 | "route_remove"
+                | "edge_cloudflare_configure"
         ) {
             Some(self.writes.lock().map_err(|_| internal())?)
         } else {
@@ -8803,7 +8809,7 @@ impl ServiceHandler {
         if self.verb == "service_labels_set" {
             return self.call_labels(&args, &entries);
         }
-        if self.verb.starts_with("route_") {
+        if self.verb.starts_with("route_") || self.verb == "edge_cloudflare_configure" {
             return self.call_routes(&args, caller, &entries, now);
         }
         if matches!(
@@ -9234,7 +9240,7 @@ impl ServiceHandler {
                             && other.edge.is_some()
                             && other.incoming.iter().any(|grant| grant.consumer == name)
                     })
-                    .map(|(edge, cfg)| (edge.id, crate::route::linked(&cfg.incoming)))
+                    .map(|(edge, cfg)| (edge.id, cfg.incoming))
                     .collect::<Vec<_>>();
                 let _write = self.writes.lock().map_err(|_| internal())?;
                 if crate::workspace::import::eligible(&config) {

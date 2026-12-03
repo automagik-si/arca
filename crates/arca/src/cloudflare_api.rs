@@ -1,0 +1,819 @@
+//! Reconciles a dedicated Cloudflare tunnel and the DNS records owned by this node.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arca_kernel::desired::EntryId;
+use arca_providers::incus::{SECRET_PREFIX, read_entry_secret};
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use crate::github_api::Secret;
+use crate::route::{self, ACME_TOKEN, CloudflareIngress, EdgeRecord, INGRESS_TOKEN, Reach};
+use crate::service;
+
+const API: &str = "https://api.cloudflare.com/client/v4";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const ANSWER_MAX: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Error {
+    Setup(&'static str),
+    Timeout,
+    Transport(&'static str),
+    Status(&'static str, u16),
+    Response(&'static str),
+    NoZone,
+    UnmanagedDnsRecord(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Setup(note) => f.write_str(note),
+            Self::Timeout => {
+                f.write_str("Cloudflare synchronization timed out. Retry the route change")
+            }
+            Self::Transport(operation) => write!(
+                f,
+                "Cloudflare request failed while {operation}. Retry the route change"
+            ),
+            Self::Status(operation, status) => write!(
+                f,
+                "Cloudflare returned HTTP {status} while {operation}. Check token permissions or retry"
+            ),
+            Self::Response(operation) => write!(
+                f,
+                "Cloudflare did not confirm success while {operation}. Check token permissions and retry"
+            ),
+            Self::NoZone => f.write_str(
+                "Cloudflare has no accessible zone for a route hostname. Check token zone access",
+            ),
+            Self::UnmanagedDnsRecord(hostname) => write!(
+                f,
+                "unmanaged_dns_record: {hostname} has a DNS record without this node's ownership comment. Move or remove the conflicting record in Cloudflare, then retry"
+            ),
+        }
+    }
+}
+
+/// Prefer the ingress credential, including an unusable file at that name. Fall back only when it is absent.
+pub(crate) fn token(
+    secrets_dir: &Path,
+    entry: &EntryId,
+    references: &BTreeMap<String, String>,
+) -> Result<Secret, Error> {
+    for key in [INGRESS_TOKEN, ACME_TOKEN] {
+        let named = service::secret_reference(&entry.0, key);
+        let reference = references.get(key).unwrap_or(&named);
+        let path = reference
+            .strip_prefix(SECRET_PREFIX)
+            .filter(|name| {
+                name.split_once('/')
+                    .is_some_and(|(owner, _)| owner == entry.0)
+            })
+            .ok_or(Error::Setup("Cloudflare token must belong to the edge"))?;
+        if !references.contains_key(key)
+            && std::fs::symlink_metadata(secrets_dir.join(path))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        let value = read_entry_secret(secrets_dir, entry, reference).map_err(|_| {
+            Error::Setup("Cloudflare token is unreadable. Use service_secret_set or check the private secret file")
+        })?;
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(Error::Setup(
+                "Cloudflare token is invalid. Set it with service_secret_set",
+            ));
+        }
+        return Ok(Secret::new(value));
+    }
+    Err(Error::Setup(
+        "Set CLOUDFLARE_INGRESS_TOKEN or CLOUDFLARE_API_TOKEN on the edge with service_secret_set",
+    ))
+}
+
+pub(crate) fn sync(record: &EdgeRecord, edge: Ipv4Addr, token: Secret) -> Result<(), Error> {
+    let client = Client::new(API, token, REQUEST_TIMEOUT)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::Setup("Cloudflare synchronization could not start"))?;
+    runtime.block_on(client.reconcile(record, edge))
+}
+
+struct Client {
+    http: reqwest::Client,
+    api: String,
+    token: Secret,
+}
+
+impl Client {
+    fn new(api: &str, token: Secret, timeout: Duration) -> Result<Self, Error> {
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Error::Setup("Cloudflare TLS could not be configured"))?
+        .with_root_certificates(rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        })
+        .with_no_client_auth();
+        let http = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(timeout.min(Duration::from_secs(3)))
+            .timeout(timeout)
+            .build()
+            .map_err(|_| Error::Setup("Cloudflare HTTPS client could not be built"))?;
+        Ok(Self {
+            http,
+            api: api.into(),
+            token,
+        })
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+        operation: &'static str,
+    ) -> Result<Value, Error> {
+        let transport = |error: reqwest::Error| {
+            if error.is_timeout() {
+                Error::Timeout
+            } else {
+                Error::Transport(operation)
+            }
+        };
+        let mut url = reqwest::Url::parse(&format!("{}{path}", self.api))
+            .map_err(|_| Error::Transport(operation))?;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query.iter().copied());
+        }
+        let mut request = self
+            .http
+            .request(method, url)
+            .bearer_auth(self.token.expose());
+        if let Some(body) = body {
+            request = request
+                .header("content-type", "application/json")
+                .body(body.to_string());
+        }
+        let mut response = request.send().await.map_err(transport)?;
+        if !response.status().is_success() {
+            return Err(Error::Status(operation, response.status().as_u16()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(transport)? {
+            if bytes.len() + chunk.len() > ANSWER_MAX {
+                return Err(Error::Response(operation));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let answer: Value =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Response(operation))?;
+        if answer["success"] != true {
+            return Err(Error::Response(operation));
+        }
+        Ok(answer)
+    }
+
+    async fn list(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        operation: &'static str,
+    ) -> Result<Vec<Value>, Error> {
+        let mut found = Vec::new();
+        for page in 1..=100 {
+            let page_arg = page.to_string();
+            let mut query = query.to_vec();
+            query.extend([("page", page_arg.as_str()), ("per_page", "50")]);
+            let answer = self
+                .request(Method::GET, path, &query, None, operation)
+                .await?;
+            let mut batch = answer["result"]
+                .as_array()
+                .cloned()
+                .ok_or(Error::Response(operation))?;
+            let more = answer["result_info"]["total_pages"]
+                .as_u64()
+                .map_or(batch.len() >= 50, |total| total > page);
+            if more && batch.is_empty() {
+                return Err(Error::Response(operation));
+            }
+            found.append(&mut batch);
+            if !more {
+                return Ok(found);
+            }
+        }
+        Err(Error::Response(operation))
+    }
+
+    async fn reconcile(&self, record: &EdgeRecord, edge: Ipv4Addr) -> Result<(), Error> {
+        let config = record
+            .cloudflare
+            .as_ref()
+            .filter(|config| config.ok())
+            .ok_or(Error::Setup("Cloudflare ingress settings are invalid"))?;
+        let public: BTreeSet<&str> = record
+            .routes
+            .iter()
+            .filter(|route| route.reach == Reach::Public && route.ok())
+            .map(|route| route.hostname.as_str())
+            .collect();
+        let mut ingress = public
+            .iter()
+            .map(|hostname| {
+                json!({
+                    "hostname": hostname,
+                    "service": format!("http://{edge}:{}", config.tunnel_port),
+                })
+            })
+            .collect::<Vec<_>>();
+        ingress.push(json!({"service":"http_status:404"}));
+        self.request(
+            Method::PUT,
+            &format!(
+                "/accounts/{}/cfd_tunnel/{}/configurations",
+                config.account_id, config.tunnel_id
+            ),
+            &[],
+            Some(json!({"config":{"ingress":ingress}})),
+            "setting tunnel ingress",
+        )
+        .await?;
+
+        let mut zones = BTreeMap::new();
+        let mut failure = None;
+        let removals = record
+            .cloudflare_removals
+            .iter()
+            .filter(|hostname| !public.contains(hostname.as_str()) && route::hostname_ok(hostname))
+            .map(|hostname| (hostname.as_str(), false));
+        for (hostname, present) in
+            removals.chain(public.iter().copied().map(|hostname| (hostname, true)))
+        {
+            let result = match self.zone(config, hostname, &mut zones).await {
+                Ok(zone) => self.dns(config, hostname, &zone, present).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => {}
+                Err(error @ (Error::UnmanagedDnsRecord(_) | Error::NoZone)) => {
+                    // Each zone and name is independent once the tunnel accepts the new ingress config.
+                    if failure.is_none() || matches!(error, Error::UnmanagedDnsRecord(_)) {
+                        failure = Some(error);
+                    }
+                }
+                Err(error) => return Err(failure.unwrap_or(error)),
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn zone(
+        &self,
+        config: &CloudflareIngress,
+        hostname: &str,
+        cache: &mut BTreeMap<String, Option<String>>,
+    ) -> Result<String, Error> {
+        let operation = "looking up a DNS zone";
+        let mut suffix = hostname;
+        while let Some((_, parent)) = suffix.split_once('.') {
+            if let Some(zone) = cache.get(suffix) {
+                if let Some(id) = zone {
+                    return Ok(id.clone());
+                }
+            } else {
+                let zones = self
+                    .list(
+                        "/zones",
+                        &[("name", suffix), ("account.id", &config.account_id)],
+                        operation,
+                    )
+                    .await?;
+                let mut matching = zones.iter().filter(|zone| zone["name"] == suffix);
+                if let Some(zone) = matching.next() {
+                    let id = cf_id(zone, operation)?;
+                    if matching.next().is_some() {
+                        return Err(Error::Response(operation));
+                    }
+                    cache.insert(suffix.into(), Some(id.into()));
+                    return Ok(id.into());
+                }
+                cache.insert(suffix.into(), None);
+            }
+            suffix = parent;
+        }
+        Err(Error::NoZone)
+    }
+
+    async fn dns(
+        &self,
+        config: &CloudflareIngress,
+        hostname: &str,
+        zone: &str,
+        present: bool,
+    ) -> Result<(), Error> {
+        let path = format!("/zones/{zone}/dns_records");
+        let operation = "looking up DNS records";
+        let marker = format!("arca-managed:{}", config.node_tag);
+        let records = self
+            .list(&path, &[("name.exact", hostname)], operation)
+            .await?;
+        let records = records
+            .iter()
+            .map(|record| {
+                let name = record["name"].as_str().ok_or(Error::Response(operation))?;
+                Ok(name.eq_ignore_ascii_case(hostname).then_some(record))
+            })
+            .filter_map(Result::transpose)
+            .collect::<Result<Vec<_>, _>>()?;
+        if records.iter().any(|record| record["comment"] != marker) {
+            return Err(Error::UnmanagedDnsRecord(hostname.into()));
+        }
+        let records = records
+            .into_iter()
+            .map(|record| Ok((cf_id(record, operation)?, record)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        if !present {
+            for (id, _) in records {
+                self.request(
+                    Method::DELETE,
+                    &format!("{path}/{id}"),
+                    &[],
+                    None,
+                    "deleting managed DNS",
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        let content = format!("{}.cfargotunnel.com", config.tunnel_id.to_ascii_lowercase());
+        let body = json!({
+            "type": "CNAME", "name": hostname, "content": content, "proxied": true, "ttl": 1,
+            "comment": marker,
+        });
+        match records.as_slice() {
+            [] => {
+                self.request(Method::POST, &path, &[], Some(body), "creating managed DNS")
+                    .await?;
+            }
+            [(id, record)] => {
+                if record["type"] != "CNAME"
+                    || !record["content"].as_str().is_some_and(|target| {
+                        target.trim_end_matches('.').eq_ignore_ascii_case(&content)
+                    })
+                    || record["proxied"] != true
+                    || record["ttl"] != 1
+                {
+                    self.request(
+                        Method::PUT,
+                        &format!("{path}/{id}"),
+                        &[],
+                        Some(body),
+                        "updating managed DNS",
+                    )
+                    .await?;
+                }
+            }
+            _ => {
+                return Err(Error::Setup(
+                    "Multiple managed DNS records share a route hostname. Leave one record, then retry",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Response IDs must be valid path segments before they can be used in another request.
+fn cf_id<'a>(record: &'a Value, operation: &'static str) -> Result<&'a str, Error> {
+    record["id"]
+        .as_str()
+        .filter(|id| route::cloudflare_id_ok(id))
+        .ok_or(Error::Response(operation))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::body::to_bytes;
+    use axum::extract::{Request, State};
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse;
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::Mutex;
+
+    const HOST: &str = "app.sub.example.com";
+    const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TUNNEL: &str = "01234567-89ab-cdef-0123-456789abcdef";
+    const ZONE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const DNS: &str = "cccccccccccccccccccccccccccccccc";
+    const TEST_SECRET: &str = "synthetic-credential";
+    const EDGE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
+
+    fn record() -> EdgeRecord {
+        let mut record = EdgeRecord {
+            cloudflare: Some(CloudflareIngress {
+                account_id: ACCOUNT.into(),
+                tunnel_id: TUNNEL.into(),
+                tunnel_service: "tunnel".into(),
+                tunnel_port: 8080,
+                node_tag: "node".into(),
+            }),
+            ..Default::default()
+        };
+        record.put(route::Route {
+            hostname: HOST.into(),
+            instance: "app".into(),
+            project: "default".into(),
+            address: Ipv4Addr::new(198, 51, 100, 21),
+            port: 8300,
+            reach: Reach::Public,
+        });
+        record
+    }
+
+    fn dns_record() -> Value {
+        json!({
+            "id": DNS, "type": "CNAME", "name": HOST,
+            "content": format!("{TUNNEL}.cfargotunnel.com"), "proxied": true, "ttl": 1,
+            "comment": "arca-managed:node"
+        })
+    }
+
+    type Response = (StatusCode, Value, Duration);
+    type Received = (Method, String, Value);
+    type Exchanges = Arc<Mutex<(VecDeque<Response>, Vec<Received>)>>;
+
+    struct Mock {
+        server: tokio::task::JoinHandle<()>,
+        state: Exchanges,
+        origin: String,
+    }
+
+    impl Mock {
+        async fn start(responses: impl IntoIterator<Item = Response>) -> Self {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let state = Arc::new(Mutex::new((responses.into_iter().collect(), Vec::new())));
+            let app = Router::new()
+                .fallback(|State(state): State<Exchanges>, req: Request| async move {
+                    let (parts, body) = req.into_parts();
+                    assert_eq!(
+                        parts.headers[header::AUTHORIZATION],
+                        format!("Bearer {TEST_SECRET}")
+                    );
+                    let body = to_bytes(body, ANSWER_MAX).await.unwrap();
+                    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let (status, response, delay) = {
+                        let mut state = state.lock().unwrap();
+                        state.1.push((parts.method, parts.uri.to_string(), body));
+                        state.0.pop_front().expect("unexpected request")
+                    };
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    (
+                        status,
+                        [(header::LOCATION, "/redirect")],
+                        axum::Json(response),
+                    )
+                        .into_response()
+                })
+                .with_state(state.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self {
+                server,
+                state,
+                origin,
+            }
+        }
+
+        fn client(&self, timeout: Duration) -> Client {
+            Client::new(&self.origin, Secret::new(TEST_SECRET), timeout).unwrap()
+        }
+
+        fn received(&self) -> Vec<Received> {
+            let state = self.state.lock().unwrap();
+            assert!(state.0.is_empty(), "some requests were never sent");
+            state.1.clone()
+        }
+    }
+
+    impl Drop for Mock {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    fn ok(result: Value) -> Response {
+        (
+            StatusCode::OK,
+            json!({"success": true, "result": result}),
+            Duration::ZERO,
+        )
+    }
+
+    fn dns_exchange(held: Value) -> [Response; 4] {
+        [
+            ok(json!({})),
+            ok(json!([])),
+            ok(json!([
+                {"id": ZONE, "name": "sub.example.com"},
+                {"id": "d".repeat(32), "name": "example.com"}
+            ])),
+            ok(held),
+        ]
+    }
+
+    #[tokio::test]
+    async fn public_ingress_points_at_the_edge_and_dns_converges_then_deletes() {
+        let mut record = record();
+        let mut private = record.routes[0].clone();
+        private.hostname = "lan.example.com".into();
+        private.reach = Reach::Lan;
+        record.put(private);
+        let mock = Mock::start(dns_exchange(json!([])).into_iter().chain([ok(json!({}))])).await;
+        mock.client(REQUEST_TIMEOUT)
+            .reconcile(&record, EDGE)
+            .await
+            .unwrap();
+        let seen = mock.received();
+        assert_eq!(
+            seen[0],
+            (
+                Method::PUT,
+                format!("/accounts/{ACCOUNT}/cfd_tunnel/{TUNNEL}/configurations"),
+                json!({
+                    "config": {"ingress": [
+                        {"hostname": HOST, "service": "http://192.0.2.20:8080"},
+                        {"service": "http_status:404"}
+                    ]}
+                })
+            )
+        );
+        assert!(seen[1].1.contains(&format!("name={HOST}")));
+        assert!(seen[2].1.contains("name=sub.example.com"));
+        assert!(
+            seen[3]
+                .1
+                .starts_with(&format!("/zones/{ZONE}/dns_records?"))
+        );
+        assert!(seen[3].1.contains(&format!("name.exact={HOST}")));
+        let mut wanted = dns_record();
+        wanted.as_object_mut().unwrap().remove("id");
+        assert_eq!(
+            seen[4],
+            (
+                Method::POST,
+                format!("/zones/{ZONE}/dns_records"),
+                wanted.clone()
+            )
+        );
+
+        let mut drift = dns_record();
+        drift["content"] = json!("old.example.com");
+        let mock = Mock::start(
+            dns_exchange(json!([drift]))
+                .into_iter()
+                .chain([ok(json!({}))]),
+        )
+        .await;
+        mock.client(REQUEST_TIMEOUT)
+            .reconcile(&record, EDGE)
+            .await
+            .unwrap();
+        assert_eq!(
+            mock.received()[4],
+            (
+                Method::PUT,
+                format!("/zones/{ZONE}/dns_records/{DNS}"),
+                wanted
+            )
+        );
+
+        let mock = Mock::start(dns_exchange(json!([dns_record()]))).await;
+        mock.client(REQUEST_TIMEOUT)
+            .reconcile(&record, EDGE)
+            .await
+            .unwrap();
+        assert_eq!(mock.received().len(), 4);
+
+        record.remove(HOST);
+        record.cloudflare_removals.insert(HOST.into());
+        let mock = Mock::start(
+            dns_exchange(json!([dns_record()]))
+                .into_iter()
+                .chain([ok(json!({}))]),
+        )
+        .await;
+        mock.client(REQUEST_TIMEOUT)
+            .reconcile(&record, EDGE)
+            .await
+            .unwrap();
+        let seen = mock.received();
+        assert_eq!(
+            seen[0].2,
+            json!({"config":{"ingress":[{"service":"http_status:404"}]}})
+        );
+        assert_eq!(
+            seen[4],
+            (
+                Method::DELETE,
+                format!("/zones/{ZONE}/dns_records/{DNS}"),
+                Value::Null
+            )
+        );
+
+        let mock = Mock::start(dns_exchange(json!([]))).await;
+        mock.client(REQUEST_TIMEOUT)
+            .reconcile(&record, EDGE)
+            .await
+            .unwrap();
+        assert_eq!(mock.received().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn tunnel_ingress_is_sorted_and_ignores_backend_address_changes() {
+        let mut record = record();
+        let mut first = record.routes[0].clone();
+        first.hostname = "a.example.com".into();
+        record.routes.push(first);
+        let mut bodies = Vec::new();
+        for backend in [
+            Ipv4Addr::new(198, 51, 100, 30),
+            Ipv4Addr::new(198, 51, 100, 31),
+        ] {
+            record.routes[0].address = backend;
+            let mock =
+                Mock::start([(StatusCode::SERVICE_UNAVAILABLE, json!({}), Duration::ZERO)]).await;
+            let _ = mock
+                .client(REQUEST_TIMEOUT)
+                .reconcile(&record, EDGE)
+                .await
+                .unwrap_err();
+            bodies.push(mock.received()[0].2.clone());
+        }
+        assert_eq!(bodies[0], bodies[1]);
+        assert_eq!(
+            bodies[0]["config"]["ingress"],
+            json!([
+                {"hostname":"a.example.com","service":"http://192.0.2.20:8080"},
+                {"hostname":HOST,"service":"http://192.0.2.20:8080"},
+                {"service":"http_status:404"}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn unmanaged_records_block_every_dns_mutation_for_the_name() {
+        let mut record = record();
+        for (remove, comment) in [
+            (false, Value::Null),
+            (true, json!("arca-managed:another-node")),
+        ] {
+            let mut unmanaged = dns_record();
+            unmanaged["id"] = json!("d".repeat(32));
+            unmanaged["type"] = json!("TXT");
+            unmanaged["comment"] = comment;
+            let mock = Mock::start(dns_exchange(json!([dns_record(), unmanaged]))).await;
+            if remove {
+                record.remove(HOST);
+                record.cloudflare_removals.insert(HOST.into());
+            }
+            let error = mock
+                .client(REQUEST_TIMEOUT)
+                .reconcile(&record, EDGE)
+                .await
+                .unwrap_err();
+            assert_eq!(error, Error::UnmanagedDnsRecord(HOST.into()));
+            assert!(error.to_string().contains("unmanaged_dns_record"));
+            assert!(
+                mock.received()[1..]
+                    .iter()
+                    .all(|(method, _, _)| method == Method::GET)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_ownership_check_reads_all_dns_pages_before_mutating_records() {
+        let mut responses = dns_exchange(json!([dns_record()]));
+        responses[3].1["result_info"] = json!({"total_pages": 2});
+        let mut unmanaged = dns_record();
+        unmanaged["id"] = json!("d".repeat(32));
+        unmanaged.as_object_mut().unwrap().remove("comment");
+        let mock = Mock::start(responses.into_iter().chain([ok(json!([unmanaged]))])).await;
+        let error = mock
+            .client(REQUEST_TIMEOUT)
+            .reconcile(&record(), EDGE)
+            .await
+            .unwrap_err();
+        assert_eq!(error, Error::UnmanagedDnsRecord(HOST.into()));
+        let seen = mock.received();
+        assert!(seen[4].1.contains("page=2"));
+        assert!(seen[1..].iter().all(|(method, _, _)| method == Method::GET));
+    }
+
+    #[tokio::test]
+    async fn transient_failures_redirects_and_error_bodies_are_scrubbed() {
+        for (status, delay, timeout, expected) in [
+            (
+                StatusCode::BAD_GATEWAY,
+                Duration::ZERO,
+                REQUEST_TIMEOUT,
+                Error::Status("setting tunnel ingress", 502),
+            ),
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                Duration::ZERO,
+                REQUEST_TIMEOUT,
+                Error::Status("setting tunnel ingress", 307),
+            ),
+            (
+                StatusCode::OK,
+                Duration::from_secs(2),
+                Duration::from_millis(200),
+                Error::Timeout,
+            ),
+        ] {
+            let mock = Mock::start([(
+                status,
+                json!({"success":false, "errors":[TEST_SECRET]}),
+                delay,
+            )])
+            .await;
+            let error = mock
+                .client(timeout)
+                .reconcile(&record(), EDGE)
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(mock.received().len(), 1);
+            for rendered in [error.to_string(), format!("{error:?}")] {
+                assert!(!rendered.contains(TEST_SECRET));
+                assert!(!rendered.contains(&mock.origin));
+                assert!(!rendered.contains(ACCOUNT));
+            }
+        }
+    }
+
+    #[test]
+    fn ingress_token_precedes_the_acme_token_and_unsafe_files_fail_closed() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "arca-cf-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        let root = scratch.0.join("secrets");
+        let entry = EntryId(service::entry_id(None, "edge"));
+        let acme = service::secret_file(&root, &entry.0, ACME_TOKEN).unwrap();
+        let ingress = service::secret_file(&root, &entry.0, INGRESS_TOKEN).unwrap();
+        let mut refs = BTreeMap::new();
+        service::write_secret(&acme, "fallback-fixture").unwrap();
+        assert_eq!(
+            token(&root, &entry, &refs).unwrap().expose(),
+            "fallback-fixture"
+        );
+        service::write_secret(&ingress, TEST_SECRET).unwrap();
+        assert_eq!(token(&root, &entry, &refs).unwrap().expose(), TEST_SECRET);
+        fs::set_permissions(&ingress, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(token(&root, &entry, &refs).is_err());
+        fs::remove_file(&ingress).unwrap();
+        symlink(&acme, &ingress).unwrap();
+        assert!(token(&root, &entry, &refs).is_err());
+        fs::remove_file(&ingress).unwrap();
+        symlink(ingress.with_extension("missing"), &ingress).unwrap();
+        assert!(token(&root, &entry, &refs).is_err());
+        let rotated = ingress.with_file_name("rotated");
+        service::write_secret(&rotated, TEST_SECRET).unwrap();
+        refs.insert(
+            INGRESS_TOKEN.into(),
+            format!("{SECRET_PREFIX}{}/rotated", entry.0),
+        );
+        assert_eq!(token(&root, &entry, &refs).unwrap().expose(), TEST_SECRET);
+    }
+}

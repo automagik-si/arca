@@ -12,6 +12,7 @@
 //! The render is a pure function of the routes: sorted by hostname, every value checked when the route was made, so
 //! nothing a caller gives can add a line of its own to the file.
 
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use arca_netproject::destination::Destination;
@@ -31,14 +32,21 @@ pub const PRIVATE_RANGES: [&str; 4] = [
     "100.64.0.0/10",
 ];
 
+const LAN_RANGES: [&str; 3] = [PRIVATE_RANGES[0], PRIVATE_RANGES[1], PRIVATE_RANGES[2]];
+const TAILNET_RANGES: [&str; 1] = [PRIVATE_RANGES[3]];
+
 /// Who may reach a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reach {
     /// The local networks and the tailnet ([`PRIVATE_RANGES`]); every other client gets 403.
     Private,
-    /// Anyone who reaches the edge, and (later) the internet through the node's Cloudflare tunnel.
+    /// Anyone who reaches the edge, including through the node's configured Cloudflare tunnel.
     Public,
+    /// Only clients on the local RFC1918 networks.
+    Lan,
+    /// Only clients in the tailnet address range.
+    Tailnet,
 }
 
 impl Reach {
@@ -46,6 +54,8 @@ impl Reach {
         match text {
             "private" => Some(Self::Private),
             "public" => Some(Self::Public),
+            "lan" => Some(Self::Lan),
+            "tailnet" => Some(Self::Tailnet),
             _ => None,
         }
     }
@@ -54,6 +64,17 @@ impl Reach {
         match self {
             Self::Private => "private",
             Self::Public => "public",
+            Self::Lan => "lan",
+            Self::Tailnet => "tailnet",
+        }
+    }
+
+    fn ranges(self) -> &'static [&'static str] {
+        match self {
+            Self::Private => &PRIVATE_RANGES,
+            Self::Lan => &LAN_RANGES,
+            Self::Tailnet => &TAILNET_RANGES,
+            Self::Public => &[],
         }
     }
 
@@ -63,6 +84,8 @@ impl Reach {
             Self::Private => {
                 "only from the local networks and the tailnet (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10); every other address gets 403"
             }
+            Self::Lan => "only from the local RFC1918 networks. Other addresses get 403",
+            Self::Tailnet => "only from the tailnet range (100.64.0.0/10). Other addresses get 403",
             Self::Public => "from any address that reaches the edge, with no address filter",
         }
     }
@@ -105,12 +128,81 @@ impl Route {
     }
 }
 
+pub const DEFAULT_TUNNEL_PORT: u16 = 8080;
+pub const INGRESS_TOKEN: &str = "CLOUDFLARE_INGRESS_TOKEN";
+pub const ACME_TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+
+fn default_tunnel_port() -> u16 {
+    DEFAULT_TUNNEL_PORT
+}
+
+fn hex_segment(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn cloudflare_id_ok(value: &str) -> bool {
+    hex_segment(value, 32)
+}
+
+pub fn tunnel_id_ok(value: &str) -> bool {
+    let mut segments = value.split('-');
+    [8, 4, 4, 4, 12]
+        .into_iter()
+        .all(|len| segments.next().is_some_and(|part| hex_segment(part, len)))
+        && segments.next().is_none()
+}
+
+/// Non-secret settings for a dedicated, remotely managed Cloudflare tunnel.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CloudflareIngress {
+    pub account_id: String,
+    pub tunnel_id: String,
+    pub tunnel_service: String,
+    #[serde(default = "default_tunnel_port")]
+    pub tunnel_port: u16,
+    pub node_tag: String,
+}
+
+impl CloudflareIngress {
+    pub fn port_ok(port: u16) -> bool {
+        !matches!(port, 0 | 80 | 443 | 2019)
+    }
+
+    pub fn ok(&self) -> bool {
+        cloudflare_id_ok(&self.account_id)
+            && tunnel_id_ok(&self.tunnel_id)
+            && crate::service::service_name_ok(&self.tunnel_service)
+            && Self::port_ok(self.tunnel_port)
+            && (1..=64).contains(&self.node_tag.len())
+            && self
+                .node_tag
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    }
+
+    /// The named connector's address, after the caller selects the edge's incoming service links.
+    pub fn connector_address(&self, incoming: &[ServiceGrant]) -> Option<Ipv4Addr> {
+        incoming
+            .iter()
+            .find(|grant| grant.consumer == self.tunnel_service)?
+            .address
+            .parse()
+            .ok()
+    }
+}
+
 /// What an edge's record holds: its routes, sorted by hostname, one per hostname.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EdgeRecord {
     #[serde(default)]
     pub routes: Vec<Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare: Option<CloudflareIngress>,
+    /// DNS removals survive partial failures and a restart after the local route is gone.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cloudflare_removals: BTreeSet<String>,
 }
 
 impl EdgeRecord {
@@ -256,12 +348,43 @@ pub fn destinations(record: &EdgeRecord) -> Vec<Destination> {
 /// - A private site answers 403 to every address outside [`PRIVATE_RANGES`].
 /// - Every site streams its answers unbuffered (`flush_interval -1`), for server-sent events and LLM completions.
 pub fn caddyfile(record: &EdgeRecord, linked: &[Ipv4Addr]) -> String {
+    render(record, linked, None)
+}
+
+pub fn service_caddyfile(record: &EdgeRecord, incoming: &[ServiceGrant], edge: &str) -> String {
+    let network = edge.parse::<Ipv4Addr>().ok().map(|edge| {
+        let connector = record
+            .cloudflare
+            .as_ref()
+            .and_then(|config| config.connector_address(incoming));
+        (edge, connector)
+    });
+    render(record, &linked(incoming), network)
+}
+
+fn render(
+    record: &EdgeRecord,
+    linked: &[Ipv4Addr],
+    network: Option<(Ipv4Addr, Option<Ipv4Addr>)>,
+) -> String {
+    let mut routes: Vec<&Route> = record.routes.iter().filter(|route| route.ok()).collect();
+    routes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+    routes.dedup_by(|a, b| a.hostname == b.hostname);
+    let tunnel_port = record
+        .cloudflare
+        .as_ref()
+        .filter(|config| config.ok() && routes.iter().any(|route| route.reach == Reach::Public))
+        .map(|config| config.tunnel_port);
     let mut out = String::new();
     out.push_str("# Written by Arca from this node's routes (route_add, route_remove). Each change replaces the whole file.\n");
     out.push_str("{\n");
     out.push_str("\tadmin localhost:2019\n");
     out.push_str("\tacme_dns cloudflare {env.CLOUDFLARE_API_TOKEN}\n");
-    out.push_str("\tservers {\n");
+    if tunnel_port.is_some() {
+        out.push_str("\tservers :443 {\n");
+    } else {
+        out.push_str("\tservers {\n");
+    }
     out.push_str("\t\tlistener_wrappers {\n");
     out.push_str("\t\t\tproxy_protocol {\n");
     out.push_str("\t\t\t\ttimeout 5s\n");
@@ -278,9 +401,6 @@ pub fn caddyfile(record: &EdgeRecord, linked: &[Ipv4Addr]) -> String {
     out.push_str("\t\tprotocols h1 h2\n");
     out.push_str("\t}\n");
     out.push_str("}\n");
-    let mut routes: Vec<&Route> = record.routes.iter().filter(|route| route.ok()).collect();
-    routes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
-    routes.dedup_by(|a, b| a.hostname == b.hostname);
     for route in routes {
         out.push('\n');
         out.push_str(&format!(
@@ -292,23 +412,39 @@ pub fn caddyfile(record: &EdgeRecord, linked: &[Ipv4Addr]) -> String {
             route.reach.as_str()
         ));
         out.push_str(&format!("{} {{\n", route.hostname));
-        if route.reach == Reach::Private {
-            out.push_str(&format!(
-                "\t@outside not remote_ip {}\n",
-                PRIVATE_RANGES.join(" ")
-            ));
+        let ranges = route.reach.ranges();
+        if !ranges.is_empty() {
+            out.push_str(&format!("\t@outside not remote_ip {}\n", ranges.join(" ")));
             out.push_str("\trespond @outside 403\n");
         }
-        out.push_str(&format!(
-            "\treverse_proxy {}:{} {{\n",
-            route.address, route.port
-        ));
-        out.push_str("\t\tflush_interval -1\n");
-        out.push_str("\t}\n");
-        out.push_str("\theader -Server\n");
+        proxy(&mut out, route);
         out.push_str("}\n");
+        if route.reach == Reach::Public
+            && let Some(port) = tunnel_port
+        {
+            out.push_str(&format!("\nhttp://{}:{port} {{\n", route.hostname));
+            if let Some((edge, _)) = network {
+                out.push_str(&format!("\tbind {edge}\n"));
+            }
+            if let Some((_, Some(address))) = network {
+                out.push_str(&format!("\t@not_tunnel not remote_ip {address}/32\n"));
+                out.push_str("\trespond @not_tunnel 403\n");
+                proxy(&mut out, route);
+            } else {
+                out.push_str("\trespond 403\n\theader -Server\n");
+            }
+            out.push_str("}\n");
+        }
     }
     out
+}
+
+fn proxy(out: &mut String, route: &Route) {
+    out.push_str(&format!(
+        "\treverse_proxy {}:{} {{\n",
+        route.address, route.port
+    ));
+    out.push_str("\t\tflush_interval -1\n\t}\n\theader -Server\n");
 }
 
 #[cfg(test)]
@@ -386,6 +522,90 @@ mod tests {
         let public = &public[..public.find("\n}\n").unwrap()];
         assert!(!public.contains("remote_ip"));
         assert!(public.contains("reverse_proxy 192.0.2.10:8080"));
+    }
+
+    #[test]
+    fn each_reach_keeps_its_exact_https_allow_list_and_legacy_private_round_trips() {
+        let legacy: EdgeRecord = serde_json::from_value(json!({
+            "routes": [{
+                "hostname":"app.example.com", "instance":"app", "project":"default",
+                "address":"192.0.2.10", "port":8080, "reach":"private"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(legacy.routes[0].reach, Reach::Private);
+        let saved = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(saved["routes"][0]["reach"], "private");
+        assert!(saved.get("cloudflare").is_none());
+
+        for (reach, ranges) in [
+            (Reach::Lan, "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16"),
+            (Reach::Tailnet, "100.64.0.0/10"),
+            (
+                Reach::Private,
+                "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10",
+            ),
+        ] {
+            let mut record = EdgeRecord::default();
+            record.put(route("app.example.com", reach));
+            let rendered = caddyfile(&record, &[]);
+            assert!(rendered.contains(&format!("@outside not remote_ip {ranges}\n")));
+            assert!(rendered.contains("respond @outside 403"));
+            assert_eq!(Reach::parse(reach.as_str()), Some(reach));
+        }
+    }
+
+    #[test]
+    fn the_internal_http_sites_serve_only_public_routes_to_the_named_connector() {
+        let mut record = EdgeRecord {
+            cloudflare: Some(CloudflareIngress {
+                account_id: "a".repeat(32),
+                tunnel_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+                tunnel_service: "tunnel".into(),
+                tunnel_port: DEFAULT_TUNNEL_PORT,
+                node_tag: "node".into(),
+            }),
+            ..EdgeRecord::default()
+        };
+        record.put(route("public.example.com", Reach::Public));
+        record.put(route("lan.example.com", Reach::Lan));
+        let grant = |consumer: &str, address: &str| ServiceGrant {
+            consumer: consumer.into(),
+            address: address.into(),
+            port: 443,
+            uuid: String::new(),
+            provider_uuid: String::new(),
+        };
+        let grants = [grant("tunnel", "192.0.2.30"), grant("peer", "192.0.2.31")];
+        let text = service_caddyfile(&record, &grants, "192.0.2.20");
+        assert!(text.contains("servers :443 {"));
+        assert!(!text.contains("http://lan.example.com"));
+        let tunnel = text
+            .split_once("http://public.example.com:8080 {\n")
+            .unwrap()
+            .1;
+        assert!(tunnel.contains("bind 192.0.2.20"));
+        assert!(tunnel.contains("@not_tunnel not remote_ip 192.0.2.30/32"));
+        assert!(!tunnel.contains("192.0.2.31"));
+        assert!(tunnel.contains("respond @not_tunnel 403"));
+        assert!(tunnel.contains("reverse_proxy 192.0.2.10:8080"));
+        assert!(tunnel.contains("flush_interval -1"));
+        assert!(tunnel.contains("header -Server"));
+        assert_eq!(
+            text,
+            service_caddyfile(
+                &record,
+                &[grants[1].clone(), grants[0].clone()],
+                "192.0.2.20"
+            )
+        );
+        let blocked = service_caddyfile(&record, &grants[1..], "192.0.2.20");
+        let tunnel = blocked
+            .split_once("http://public.example.com:8080 {\n")
+            .unwrap()
+            .1;
+        assert!(tunnel.contains("respond 403"));
+        assert!(!tunnel.contains("reverse_proxy"));
     }
 
     #[test]

@@ -35,3 +35,22 @@ pub fn postgres_file_of_0_12_0(name: &str) -> String {
     );
     before
 }
+
+#[test]
+fn edge_file_of_0_60_0_matches_the_migration_hash() {
+    let name = "arca-edge.json";
+    let now = arca::cmd_templates::SHIPPED
+        .iter()
+        .find(|(shipped, _)| *shipped == name)
+        .expect("a shipped edge")
+        .1;
+    let before = now
+        .replace("\"ports\": [443, 8080]", "\"ports\": [443]")
+        .replace(", \"CLOUDFLARE_INGRESS_TOKEN\"", "")
+        .replace(", \"ARCA_EDGE_TUNNEL_TARGET\": \"{{host}}:8080\"", "");
+    let hash = arca_kernel::canon::Digest::of(before.as_bytes()).to_hex();
+    assert!(arca::cmd_templates::EARLIER.contains(&(name, hash.as_str())));
+    let template: serde_json::Value = serde_json::from_str(now).unwrap();
+    assert_eq!(template["privatePort"]["port"], 443);
+    assert_eq!(template["ports"], serde_json::json!([443, 8080]));
+}
