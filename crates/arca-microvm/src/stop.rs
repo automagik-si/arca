@@ -140,6 +140,17 @@ mod tests {
         }
     }
 
+    struct ReleaseListeners<'a>([&'a Path; 2]);
+
+    impl Drop for ReleaseListeners<'_> {
+        fn drop(&mut self) {
+            // Wake listeners that the node never reached, including during unwinding.
+            for path in self.0 {
+                drop(UnixStream::connect(path));
+            }
+        }
+    }
+
     fn assert_fallback(agent_reachable: bool, graceful_exits: bool, expected: &[&str]) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
@@ -149,8 +160,9 @@ mod tests {
         ));
         fs::create_dir(&root).unwrap();
         let api_path = root.join(API_SOCKET);
+        let guest_path = root.join(VSOCK_SOCKET);
         let api = UnixListener::bind(&api_path).unwrap();
-        let guest = agent_reachable.then(|| UnixListener::bind(root.join(VSOCK_SOCKET)).unwrap());
+        let guest = agent_reachable.then(|| UnixListener::bind(&guest_path).unwrap());
         let helper = StopHelper {
             root: root.clone(),
             graceful_exits,
@@ -162,6 +174,7 @@ mod tests {
             kernel: "vmlinux",
         };
         let result = std::thread::scope(|scope| {
+            let _release = ReleaseListeners([&guest_path, &api_path]);
             if let Some(guest) = guest {
                 let helper = &helper;
                 scope.spawn(move || {
@@ -216,11 +229,7 @@ mod tests {
                     .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
                     .unwrap();
             });
-            let result = workspace.stop();
-            // Release either listener if the node returned before contacting it.
-            drop(UnixStream::connect(root.join(VSOCK_SOCKET)));
-            drop(UnixStream::connect(&api_path));
-            result
+            workspace.stop()
         });
         fs::remove_dir_all(root).unwrap();
         assert_eq!(
