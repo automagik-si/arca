@@ -493,7 +493,7 @@ anything else is refused before any action:
 | `prune <pool> <key>...` | deletes the pool's snapshots whose key is not listed |
 | `end <pool> <name>` | kills the jail's cgroup, then deletes its tap, its jail and the job's disk; fails naming what is left |
 | `list <pool>` | the pool's jails |
-| `workspace wait <id>` | waits up to 30 seconds for the workspace's cgroup to empty and returns `timeout` if it stays populated |
+| `workspace wait <id>` | waits up to 30 seconds for the workspace's cgroup to empty. Exit 0 with empty output means it emptied. On timeout, exits 1 and reports `workspace <id> did not shut down in 30 seconds; its disk is still mapped` on stderr |
 | `workspace kill <id>` | sends SIGKILL through a pidfd to the workspace's Firecracker process after checking its cgroup, chroot, executable and PID namespace |
 | `workspace clean <id>` | waits for the workspace's cgroup to empty, removes the jail and tap, and verifies its data disk is unmapped |
 

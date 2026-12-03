@@ -5,8 +5,6 @@ use std::fmt::Write as _;
 mod import;
 
 pub const DATA_DISK: &str = "data";
-/// Successful Wait response when the workspace is still running after the deadline.
-pub const WORKSPACE_WAIT_TIMEOUT: &str = "timeout";
 pub(super) const MARK: &str = "workspace/";
 const BRIDGE: &str = "arcak-svcbr";
 pub const WORKSPACE_GATEWAY: Ipv4Addr = Ipv4Addr::new(169, 254, 1, 1);
@@ -391,6 +389,18 @@ fn wait_for_exit(cgroups: &Path, group: &Path, until: Instant) -> Result<bool, S
     Ok(true)
 }
 
+/// The Wait error reported when the workspace stays populated through the deadline.
+pub fn shutdown_timeout(id: &str) -> String {
+    format!("workspace {id} did not shut down in 30 seconds; its disk is still mapped")
+}
+
+fn wait(cgroups: &Path, id: &str, until: Instant) -> Result<String, String> {
+    if !wait_for_exit(cgroups, &cgroup(cgroups, &name(id)), until)? {
+        return Err(shutdown_timeout(id));
+    }
+    Ok(String::new())
+}
+
 fn is_workspace_process(process: &Path, root: &fs::Metadata, executable: &fs::Metadata) -> bool {
     let same_file = |entry: &str, expected: &fs::Metadata| {
         fs::metadata(process.join(entry))
@@ -533,12 +543,18 @@ fn clean_jail(
 ) -> Result<(), String> {
     let name = name(id);
     let jail = settings.jail(&name);
-    let lock = lock_jail(&jail)?;
+    let mut lock = lock_jail(&jail)?;
+    let _start_lock = if lock.is_none() {
+        // Serialize removal with jail creation, then check whether a start got there first.
+        let start = start_lock(settings)?;
+        lock = lock_jail(&jail)?;
+        lock.is_none().then_some(start)
+    } else {
+        None
+    };
     let group = cgroup(cgroups, &name);
     if !wait_for_exit(cgroups, &group, Instant::now() + Duration::from_secs(30))? {
-        return Err(format!(
-            "workspace {id} did not shut down in 30 seconds; its disk is still mapped"
-        ));
+        return Err(shutdown_timeout(id));
     }
     // Removal of a populated cgroup fails. Cleanup must never signal the group.
     match remove_cgroup_until(Instant::now() + END_WAIT, || remove_group(&group)) {
@@ -594,11 +610,7 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
             }
             Ok(String::new())
         }
-        WorkspaceCommand::Wait(id) => {
-            let group = cgroup(cgroups, &name(id));
-            let exited = wait_for_exit(cgroups, &group, Instant::now() + Duration::from_secs(30))?;
-            Ok(if exited { "" } else { WORKSPACE_WAIT_TIMEOUT }.into())
-        }
+        WorkspaceCommand::Wait(id) => wait(cgroups, id, Instant::now() + Duration::from_secs(30)),
         WorkspaceCommand::Kill(id) => Ok(kill(settings, cgroups, id)?.to_string()),
         WorkspaceCommand::Clean(id) | WorkspaceCommand::Remove(id) => {
             clean_jail(settings, cgroups, id, |group| fs::remove_dir(group))?;
@@ -659,6 +671,9 @@ mod tests {
 
     #[test]
     fn clean_removes_an_empty_cgroup_without_a_jail() {
+        use rustix::fs::{FlockOperation, flock};
+        use rustix::io::Errno;
+
         let dir = std::env::temp_dir().join(format!("ws-clean-test-{}", std::process::id()));
         let settings = Settings {
             firecracker: "firecracker".into(),
@@ -672,11 +687,17 @@ mod tests {
         let id = "svc_0123456789abcdef0123456789abcdef";
         let cgroups = dir.join("cgroups");
         let group = cgroup(&cgroups, &name(id));
+        fs::create_dir_all(&settings.jails).unwrap();
+        let start = fs::File::create(settings.jails.join(START_LOCK)).unwrap();
         fs::create_dir_all(&group).unwrap();
         fs::write(group.join("cgroup.procs"), []).unwrap();
         assert!(!settings.jail(&name(id)).exists());
         let result = clean_jail(&settings, &cgroups, id, |path| {
             assert_eq!(path, group);
+            assert_eq!(
+                flock(&start, FlockOperation::NonBlockingLockExclusive),
+                Err(Errno::WOULDBLOCK)
+            );
             // cgroupfs removes its virtual files as part of rmdir.
             fs::remove_file(path.join("cgroup.procs"))?;
             fs::remove_dir(path)
@@ -690,16 +711,25 @@ mod tests {
     #[test]
     fn wait_distinguishes_a_populated_cgroup_from_a_read_error() {
         let cgroups = std::env::temp_dir().join(format!("ws-wait-test-{}", std::process::id()));
-        let group = cgroup(&cgroups, "workspace");
+        let id = "svc_0123456789abcdef0123456789abcdef";
+        let group = cgroup(&cgroups, &name(id));
         let procs = group.join("cgroup.procs");
         fs::create_dir_all(&group).unwrap();
         fs::write(&procs, "42\n").unwrap();
-        let timed_out = wait_for_exit(&cgroups, &group, Instant::now());
+        let timed_out = wait(&cgroups, id, Instant::now());
+        fs::write(&procs, []).unwrap();
+        let exited = wait(&cgroups, id, Instant::now());
         fs::remove_file(&procs).unwrap();
-        let failed = wait_for_exit(&cgroups, &group, Instant::now());
+        let failed = wait(&cgroups, id, Instant::now());
         fs::remove_dir_all(&cgroups).unwrap();
 
-        assert_eq!(timed_out, Ok(false));
+        assert_eq!(
+            timed_out,
+            Err(format!(
+                "workspace {id} did not shut down in 30 seconds; its disk is still mapped"
+            ))
+        );
+        assert_eq!(exited, Ok(String::new()));
         assert!(failed.unwrap_err().contains("cgroup.procs"));
     }
 

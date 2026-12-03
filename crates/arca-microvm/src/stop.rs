@@ -5,9 +5,7 @@ use std::time::Duration;
 
 use arca_fc_agent::Request;
 use arca_runners::firecracker::api;
-use arca_runners::firecracker::helper::{
-    API_SOCKET, Command, VSOCK_SOCKET, WORKSPACE_WAIT_TIMEOUT, WorkspaceCommand,
-};
+use arca_runners::firecracker::helper::{API_SOCKET, Command, VSOCK_SOCKET, WorkspaceCommand};
 use arca_runners::launcher::LaunchError;
 use serde_json::json;
 
@@ -62,14 +60,7 @@ impl Workspace<'_> {
     }
 
     fn wait_for_exit(&self) -> Result<bool, LaunchError> {
-        let answer = self
-            .helper
-            .run(&Command::Workspace(WorkspaceCommand::Wait(self.id.into())))?;
-        match answer.trim() {
-            "" => Ok(true),
-            WORKSPACE_WAIT_TIMEOUT => Ok(false),
-            _ => Err(LaunchError("invalid workspace wait response".into())),
-        }
+        self.helper.wait_for_workspace_exit(self.id)
     }
 
     fn stop_through_firecracker(&self, root: &Path) -> Result<StopOutcome, LaunchError> {
@@ -128,19 +119,6 @@ mod tests {
             assert_eq!(args.last().unwrap(), "test-id");
             match args[1].as_str() {
                 "inspect" => Ok(json!({"root": self.root, "running": *running}).to_string()),
-                "wait" => {
-                    calls.push("wait");
-                    match self.wait_result {
-                        WaitResult::Exited => {
-                            *running = false;
-                            Ok(String::new())
-                        }
-                        WaitResult::TimedOut => Ok(WORKSPACE_WAIT_TIMEOUT.into()),
-                        WaitResult::Failed => {
-                            Err(LaunchError("could not read cgroup.procs".into()))
-                        }
-                    }
-                }
                 "kill" => {
                     calls.push("kill");
                     assert!(*running);
@@ -153,6 +131,21 @@ mod tests {
                     Ok(String::new())
                 }
                 _ => panic!("unexpected helper command: {args:?}"),
+            }
+        }
+
+        fn wait_for_workspace_exit(&self, id: &str) -> Result<bool, LaunchError> {
+            assert_eq!(id, "test-id");
+            let mut state = self.state.lock().unwrap();
+            let (running, calls) = &mut *state;
+            calls.push("wait");
+            match self.wait_result {
+                WaitResult::Exited => {
+                    *running = false;
+                    Ok(true)
+                }
+                WaitResult::TimedOut => Ok(false),
+                WaitResult::Failed => Err(LaunchError("could not read cgroup.procs".into())),
             }
         }
     }
