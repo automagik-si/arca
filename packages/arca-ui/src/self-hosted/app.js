@@ -1,40 +1,45 @@
 export function mountOnboarding(document, { installTheme, renderCard }) {
   const view = document.defaultView;
   const element = (id) => document.getElementById(id);
-  const wizard = element('wizard');
   const header = element('app-header');
   const stage = element('stage');
-  const stepNames = ['identity', 'provider', 'cluster'];
-  const steps = ['loading', ...stepNames].map((name) => element(name + '-step'));
-  const progress = element('wizard-progress');
+  const screens = [...stage.querySelectorAll('.screen')];
+  const steps = [...stage.querySelectorAll('.wizard-step')];
   const motion = view.matchMedia('(prefers-reduced-motion: reduce)');
-  const providerChoices = [...document.querySelectorAll('#provider-choices button')];
-  const providerKeyForm = element('provider-key-form');
-  const providerKey = element('provider-key');
+  const acpChoices = [...document.querySelectorAll('[data-provider]')];
+  const keyForm = element('provider-key-form');
+  const keyInput = element('provider-key');
+  const keyChoice = element('deepseek-choice');
   const providerError = element('provider-error');
-  const deepseekChoice = element('deepseek-choice');
-  const pairingForm = element('pairing-form');
-  const pairingInput = element('pairing-link');
-  const pairingError = element('pairing-error');
-  const chatPairing = element('chat-pairing');
-  const chatJoin = element('chat-join');
+  const providerStatus = element('provider-status');
+  const back = element('back-from-provider');
   const chatInput = element('chat-message');
+  const chatProvider = element('chat-provider');
   const chatStatus = element('chat-status');
   const chatError = element('chat-error');
   const starters = [...document.querySelectorAll('[data-message]')];
   const conversation = element('conversation');
   const history = [];
+  const encoder = new TextEncoder();
+  const turnBuffer = new Uint8Array(4000);
   let state;
   let screen = 'wizard';
   let step = 'loading';
   let introPlaying = false;
   let bootstrapPending = false;
   let providerPending = false;
-  let pairingPending = false;
   let chatPending = false;
-  let clusterRevision = 0;
+  let returnedFromChat = false;
 
   installTheme(document.documentElement, element('theme-toggle'));
+
+  function transition(update) {
+    if (!introPlaying && !motion.matches && document.startViewTransition) {
+      document.startViewTransition(update);
+    } else {
+      update();
+    }
+  }
 
   function focusActive() {
     if (introPlaying) return;
@@ -45,34 +50,31 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
   }
 
   function showScreen(name) {
+    const hadChat = screen === 'chat';
     screen = name;
-    for (const panel of [wizard, element('launch'), element('chat')]) panel.hidden = panel.id !== name;
+    for (const panel of screens) panel.hidden = panel.id !== name;
     element('chat-heading').hidden = name !== 'chat';
+    // The composer stays below the conversation. A long thread must not offset the wizard.
+    if (hadChat && name !== 'chat') view.scrollTo(0, 0);
     focusActive();
   }
 
   function showStep(name) {
     step = name;
     for (const panel of steps) panel.hidden = panel.id !== name + '-step';
-    const index = stepNames.indexOf(name);
-    progress.hidden = index < 1;
-    if (index >= 0) {
-      progress.setAttribute('aria-label', 'Step ' + (index + 1) + ' of ' + stepNames.length);
-      [...progress.children].forEach((dot, position) => {
-        dot.dataset.state = position === index ? 'current' : position < index ? 'done' : 'next';
-      });
-    }
-    focusActive();
+    element('wizard-progress').hidden = name !== 'provider' || returnedFromChat;
+    back.textContent = returnedFromChat ? '← Voltar à conversa' : '← Voltar';
+    showScreen('wizard');
   }
 
   function playIntro() {
+    if (motion.matches || !view.ArcaArkSplash) return;
     try {
       if (view.sessionStorage.getItem('ark-splash')) return;
       view.sessionStorage.setItem('ark-splash', '1');
     } catch {
-      // The intro still works when storage is unavailable.
+      // Continue when storage is unavailable.
     }
-    if (motion.matches || !view.ArcaArkSplash) return;
     introPlaying = true;
     header.inert = stage.inert = true;
     view.ArcaArkSplash.run().finally(() => {
@@ -89,25 +91,19 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
       options.headers['Content-Type'] = 'application/json';
       options.body = JSON.stringify(body);
     }
-
     let response;
     try {
       response = await view.fetch('/api/local/' + path, options);
     } catch {
-      throw new Error('Could not reach this node. Try again.');
+      throw new Error('Não foi possível acessar este nó. Tente novamente.');
     }
     const result = await response.json().catch(() => null);
     if (!response.ok || !result || typeof result !== 'object' || Array.isArray(result)) {
       throw new Error(typeof result?.error === 'string' && result.error
         ? result.error
-        : 'This node could not complete the request. Try again.');
+        : 'Este nó não conseguiu concluir a solicitação. Tente novamente.');
     }
     return result;
-  }
-
-  function showError(output, error, privateValue = '') {
-    output.textContent = (privateValue ? error.message.replaceAll(privateValue, '•••') : error.message)
-      .slice(0, 1000);
   }
 
   function updateIdentity(idStatus) {
@@ -120,7 +116,7 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
         const url = new URL(idStatus.providerUrl);
         if (url.protocol === 'https:' && !url.username && !url.password) destination = url;
       } catch {
-        // The provider link is optional until the server supplies a valid URL.
+        // The account service has not supplied a valid destination.
       }
     }
     connect.hidden = !destination;
@@ -129,62 +125,28 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
 
     if (idStatus?.mode === 'ready' && idStatus.connected === true) {
       description.textContent = idStatus.userName
-        ? 'Signed in with Automagik ID as ' + idStatus.userName + '. Continue to set up this node.'
-        : 'Your Automagik ID is connected. Continue to set up this node.';
-    } else if (destination) {
-      description.textContent = 'Use your Automagik ID to connect this node to your account.';
+        ? 'Automagik ID conectado como ' + idStatus.userName + '.'
+        : 'Seu Automagik ID está conectado.';
     } else if (idStatus?.mode === 'ready') {
-      description.textContent = 'Automagik ID is ready. Continue to set up this node.';
+      description.textContent = 'Rodando direto na sua máquina. Conecte seu Automagik ID para usar a mesma conta em toda a família.';
     } else {
-      description.textContent = 'Your single Automagik ID will connect here when it’s available. You can set up this node now.';
+      description.textContent = 'Rodando direto na sua máquina. Seu Automagik ID poderá ser conectado aqui quando estiver disponível.';
     }
   }
 
-  function updateProvider() {
-    const available = new Set(
-      (Array.isArray(state.provider.detectedAcp) ? state.provider.detectedAcp : [])
-        .filter((provider) => provider?.available === true)
-        .map((provider) => provider.id),
-    );
-    for (const choice of providerChoices) {
-      const badge = choice.querySelector('.detected');
-      if (badge) badge.hidden = !available.has(choice.dataset.provider);
+  function updateChoices() {
+    const detected = state.provider.detectedAcp;
+    for (const choice of acpChoices) {
+      const available = Array.isArray(detected) && detected.some(
+        (item) => item?.id === choice.dataset.provider && item.available === true,
+      );
+      choice.disabled = providerPending || !available;
+      choice.querySelector('.detected').hidden = !available;
+      const text = choice.querySelector('.availability');
+      text.textContent = available ? text.dataset.available : 'Não instalado nesta máquina';
     }
-  }
-
-  function clusterSnapshot(cluster) {
-    const peers = (Array.isArray(cluster?.peers) ? cluster.peers : []).filter(
-      (peer) => typeof peer?.name === 'string' && typeof peer.connected === 'boolean',
-    ).map(({ name, connected }) => ({ name, connected }));
-    const peerCount = Number.isSafeInteger(cluster?.peerCount) && cluster.peerCount >= 0
-      ? cluster.peerCount
-      : peers.length;
-    return { linked: cluster?.linked === true, peers, peerCount };
-  }
-
-  function refreshCluster(cluster) {
-    const next = clusterSnapshot(cluster);
-    const previous = state.cluster;
-    if (previous && JSON.stringify(previous) === JSON.stringify(next)) return;
-
-    state.cluster = next;
-    const count = next.peerCount + (next.peerCount === 1 ? ' peer' : ' peers');
-    const summary = next.linked ? 'Cluster linked · ' + count : 'Standalone';
-    for (const status of document.querySelectorAll('[data-cluster-status]')) {
-      const labels = [[summary, next.linked], ...next.peers.map(({ name, connected }) =>
-        [name + (connected ? ' · Connected' : ' · Disconnected'), connected])];
-      status.replaceChildren(...labels.map(([text, connected]) => {
-        const pill = document.createElement('span');
-        pill.className = 'arca-pill';
-        if (connected) pill.dataset.state = 'ready';
-        pill.textContent = text;
-        return pill;
-      }));
-    }
-    pairingForm.hidden = next.linked;
-    chatJoin.hidden = next.linked;
-    if (next.linked && !chatPairing.hidden) closeChatPairing(chatInput);
-    element('continue-cluster').textContent = next.linked ? 'Open Doctor →' : 'Continue standalone →';
+    keyChoice.disabled = back.disabled = keyForm.querySelector('button').disabled = providerPending;
+    keyInput.readOnly = providerPending;
   }
 
   function setProjects(hasProjects) {
@@ -194,49 +156,45 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
   async function loadBootstrap() {
     if (bootstrapPending) return;
     bootstrapPending = true;
-    const revision = clusterRevision;
     const retry = element('retry-bootstrap');
     const status = element('bootstrap-status');
     if (!state) {
       retry.hidden = true;
-      status.textContent = 'Reading this node’s setup.';
+      status.textContent = 'Lendo a configuração do nó…';
     }
     try {
       const data = await request('bootstrap');
-      if (typeof data.nodeName !== 'string' || typeof data.onboardingComplete !== 'boolean' ||
-          !data.provider || typeof data.provider.configured !== 'boolean') {
-        throw new Error('This node returned an incomplete setup response. Try again.');
+      if (typeof data.nodeName !== 'string' || typeof data.arcaVersion !== 'string' ||
+          typeof data.provider?.configured !== 'boolean') {
+        throw new Error('Este nó retornou uma configuração incompleta. Tente novamente.');
       }
       if (state) {
-        if (!pairingPending && revision === clusterRevision) refreshCluster(data.cluster);
         if (screen === 'wizard' && step === 'identity') updateIdentity(data.idStatus);
         if (screen === 'wizard' && step === 'provider' && !providerPending) {
           state.provider.detectedAcp = data.provider.detectedAcp;
-          updateProvider();
+          updateChoices();
         }
         return;
       }
-
-      state = { nodeName: data.nodeName, provider: data.provider };
+      state = data;
       const nodePill = element('node-pill');
-      nodePill.textContent = state.nodeName;
-      nodePill.dataset.state = data.incusReady === true ? 'ready' : 'pending';
+      nodePill.textContent = state.nodeName + ' · Arca ' + state.arcaVersion;
+      nodePill.dataset.state = state.incusReady === true ? 'ready' : 'pending';
       nodePill.hidden = false;
       updateIdentity(data.idStatus);
-      updateProvider();
-      refreshCluster(data.cluster);
+      updateChoices();
       setProjects(data.hasProjects);
-      if (data.onboardingComplete) {
+      if (state.provider.configured) {
         openChat();
       } else {
+        showStep('identity');
         playIntro();
-        showStep(state.provider.configured ? 'cluster' : 'identity');
       }
     } catch (error) {
       if (!state) {
-        showError(status, error);
+        status.textContent = error.message;
         retry.hidden = false;
-        if (document.activeElement === document.body) retry.focus();
+        retry.focus();
       }
     } finally {
       bootstrapPending = false;
@@ -244,189 +202,176 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
   }
 
   function showKeyForm(open) {
-    providerKeyForm.hidden = !open;
-    deepseekChoice.setAttribute('aria-expanded', String(open));
+    keyForm.hidden = !open;
+    keyChoice.setAttribute('aria-expanded', String(open));
     providerError.textContent = '';
-    if (open) providerKey.focus();
-    else providerKey.value = '';
+    if (open) keyInput.focus();
+    else keyInput.value = '';
   }
 
   async function configureProvider(kind, apiKey) {
     if (providerPending) return;
     providerPending = true;
-    const submit = providerKeyForm.querySelector('button');
     const origin = document.activeElement;
     providerError.textContent = '';
-    for (const button of [...providerChoices, submit]) button.disabled = true;
-
+    providerStatus.textContent = 'Verificando provedor…';
+    updateChoices();
     try {
       const result = await request('provider', apiKey === undefined ? { kind } : { kind, apiKey });
-      if (result.ok !== true || result.configured !== true) throw new Error('The provider could not be configured.');
+      if (result.ok !== true || result.configured !== true || typeof result.label !== 'string') {
+        throw new Error('Não foi possível configurar o provedor.');
+      }
       Object.assign(state.provider, { configured: true, kind: result.kind, label: result.label });
       showKeyForm(false);
-      showStep('cluster');
+      transition(returnedFromChat ? openChat : launchDoctor);
     } catch (error) {
-      showError(providerError, error, apiKey);
+      providerError.textContent = (apiKey ? error.message.replaceAll(apiKey, '•••') : error.message).slice(0, 1000);
+      queueMicrotask(() => (apiKey ? keyInput : origin)?.focus());
+      if (apiKey === undefined) void loadBootstrap();
     } finally {
-      for (const button of [...providerChoices, submit]) button.disabled = false;
       providerPending = false;
-      if (step === 'provider') origin?.focus();
+      providerStatus.textContent = '';
+      updateChoices();
     }
   }
 
-  function closeChatPairing(focusTarget) {
-    chatPairing.hidden = true;
-    chatJoin.setAttribute('aria-expanded', 'false');
-    pairingInput.value = '';
-    pairingError.textContent = '';
-    focusTarget.focus();
-  }
-
-  async function joinCluster(event) {
-    event.preventDefault();
-    if (pairingPending || state.cluster.linked) return;
-    const link = pairingInput.value.trim();
-    if (!link) {
-      pairingError.textContent = 'Paste a pairing link to continue.';
-      pairingInput.focus();
-      return;
-    }
-
-    const continueButton = element('continue-cluster');
-    const closeButton = element('close-pairing');
-    const submit = pairingForm.querySelector('button');
-    pairingPending = true;
-    clusterRevision++;
-    for (const button of [submit, continueButton, closeButton]) button.disabled = true;
-    pairingError.textContent = '';
-    let joined = false;
-
-    try {
-      const result = await request('cluster/join', { link });
-      if (result.ok !== true) throw new Error('The node could not join the cluster.');
-      pairingInput.value = '';
-      refreshCluster({ linked: true, peerCount: result.peerCount, peers: result.peers });
-      joined = true;
-      if (screen === 'wizard') {
-        element('cluster-step').querySelector('.step-description').textContent = 'This node joined your personal cluster.';
-      }
-    } catch (error) {
-      showError(pairingError, error, link);
-      pairingInput.focus();
-    } finally {
-      for (const button of [submit, continueButton, closeButton]) button.disabled = false;
-      pairingPending = false;
-      if (joined && screen === 'wizard') continueButton.focus();
-    }
+  function setChatProvider(label) {
+    chatProvider.textContent = label;
+    chatProvider.setAttribute('aria-label', 'Trocar provedor de IA · ' + label);
+    chatProvider.title = 'Trocar provedor de IA';
   }
 
   function openChat() {
+    returnedFromChat = false;
     element('chat-node').textContent = state.nodeName;
-    element('chat-provider').textContent = state.provider.label ?? '';
+    element('chat-node-status').textContent = state.incusReady ? 'Incus disponível' : 'Incus indisponível';
+    element('chat-node-icon').textContent = state.incusReady ? '✓' : '!';
+    element('chat-node-icon').dataset.ready = String(state.incusReady === true);
+    setChatProvider(state.provider.label);
     showScreen('chat');
   }
 
   function launchDoctor() {
-    if (pairingPending || screen !== 'wizard') return;
     if (motion.matches || !view.ArcaArkFlight) {
       openChat();
       return;
     }
-    element('launch-detail').textContent = [state.nodeName, state.provider.label].filter(Boolean).join(' · ');
+    element('launch-title').textContent = 'Ligando seu Doctor em ' + state.nodeName + '…';
+    element('launch-detail').textContent = state.provider.label + ' · preparando conversa';
     showScreen('launch');
 
-    let launchFlight;
+    let flight;
     try {
-      launchFlight = view.ArcaArkFlight.mount(element('launch-flight'), { scene: 'loop', comp: 'ark', sky: true });
+      flight = view.ArcaArkFlight.mount(element('launch-flight'), { scene: 'loop', comp: 'ark', sky: true });
     } catch {
       openChat();
       return;
     }
 
-    const finish = () => {
+    function finish() {
       view.clearTimeout(leaveTimer);
       view.clearTimeout(finishTimer);
       motion.removeEventListener('change', reduce);
-      launchFlight.destroy();
-      openChat();
-    };
+      flight.destroy();
+      transition(openChat);
+    }
     const reduce = () => { if (motion.matches) finish(); };
     const leaveTimer = view.setTimeout(() => {
-      launchFlight.setScene('leave');
-      launchFlight.play();
+      flight.setScene('leave');
+      flight.play();
     }, 1250);
     const finishTimer = view.setTimeout(finish, 2350);
     motion.addEventListener('change', reduce);
-    launchFlight.play();
+    flight.play();
   }
 
-  function appendBubble(kind, text) {
-    const bubble = document.createElement('div');
-    bubble.className = 'bubble bubble-' + kind;
-    bubble.textContent = text;
-    conversation.append(bubble);
-    return bubble;
+  function appendReply(reply, cards) {
+    const entry = document.createElement('div');
+    entry.className = 'doctor-message';
+    entry.append(document.querySelector('.doctor-byline').cloneNode(true));
+    const text = document.createElement('p');
+    text.textContent = reply;
+    entry.append(text, ...cards);
+    conversation.append(entry);
   }
 
   async function sendMessage(message) {
-    if (chatPending || !message) return;
+    if (chatPending || !message || screen !== 'chat') return;
+    if (encoder.encodeInto(message, turnBuffer).read < message.length) {
+      chatError.textContent = 'A mensagem excede o limite de 4.000 bytes.';
+      return;
+    }
     chatPending = true;
     const source = document.activeElement;
     const send = element('send-message');
-    const atBottom = document.documentElement.scrollHeight - view.innerHeight - view.scrollY < 80;
-    for (const button of [send, ...starters]) button.disabled = true;
+    const controls = [send, chatProvider, ...starters];
+    for (const button of controls) button.disabled = true;
     chatError.textContent = '';
-    chatStatus.textContent = 'Doctor is responding…';
-    const userBubble = appendBubble('user', message);
-
+    chatStatus.textContent = 'Doctor está respondendo…';
+    const user = document.createElement('p');
+    user.className = 'bubble-user';
+    user.textContent = message;
+    conversation.append(user);
+    const scrollToLatest = () => conversation.lastElementChild.scrollIntoView({ block: 'nearest' });
+    scrollToLatest();
     try {
       const result = await request('doctor/chat', { message, history });
       if (typeof result.reply !== 'string' || !Array.isArray(result.cards)) {
-        throw new Error('Doctor returned an incomplete response. Try again.');
+        throw new Error('O Doctor retornou uma resposta incompleta. Tente novamente.');
       }
-      history.push({ role: 'user', content: message }, { role: 'assistant', content: result.reply });
-      appendBubble('doctor', result.reply);
-      for (const spec of result.cards) conversation.append(renderCard(document, spec));
-      if (typeof result.provider === 'string') element('chat-provider').textContent = result.provider;
+      const shortcut = '[data-card-type="OpenProductCard"]';
+      const cards = result.cards.map((spec) => renderCard(document, spec)).filter(
+        (card) => result.hasProjects === true || !card.matches(shortcut),
+      );
+      if (result.hasProjects !== true) {
+        for (const card of cards) {
+          for (const child of card.querySelectorAll(shortcut)) child.remove();
+        }
+      }
+      const historyReply = result.reply.slice(0, encoder.encodeInto(result.reply, turnBuffer).read);
+      history.push({ role: 'user', content: message }, { role: 'assistant', content: historyReply });
+      if (history.length > 12) history.splice(0, 2);
+      appendReply(result.reply, cards);
+      if (typeof result.provider === 'string') setChatProvider(result.provider);
       setProjects(result.hasProjects);
       if (chatInput.value.trim() === message) chatInput.value = '';
-      if (atBottom) view.scrollTo(0, document.documentElement.scrollHeight);
+      scrollToLatest();
     } catch (error) {
-      userBubble.remove();
+      user.remove();
       if (!chatInput.value) chatInput.value = message;
-      showError(chatError, error);
+      chatError.textContent = error.message.slice(0, 1000);
     } finally {
       chatPending = false;
       chatStatus.textContent = '';
-      for (const button of [send, ...starters]) button.disabled = false;
+      for (const button of controls) button.disabled = false;
       if (document.activeElement === document.body || source === send) chatInput.focus({ preventScroll: true });
     }
   }
 
   element('retry-bootstrap').addEventListener('click', loadBootstrap);
-  element('continue-identity').addEventListener('click', () => showStep('provider'));
-  for (const button of providerChoices.filter((choice) => choice.dataset.provider)) {
-    button.addEventListener('click', () => {
+  element('continue-identity').addEventListener('click', () => transition(() => showStep('provider')));
+  back.addEventListener('click', () => {
+    showKeyForm(false);
+    transition(returnedFromChat ? openChat : () => showStep('identity'));
+  });
+  chatProvider.addEventListener('click', () => {
+    returnedFromChat = true;
+    transition(() => showStep('provider'));
+    void loadBootstrap();
+  });
+  for (const choice of acpChoices) {
+    choice.addEventListener('click', () => {
       showKeyForm(false);
-      void configureProvider(button.dataset.provider);
+      void configureProvider(choice.dataset.provider);
     });
   }
-  deepseekChoice.addEventListener('click', () => showKeyForm(providerKeyForm.hidden));
-  providerKeyForm.addEventListener('submit', (event) => {
+  keyChoice.addEventListener('click', () => showKeyForm(keyForm.hidden));
+  keyForm.addEventListener('submit', (event) => {
     event.preventDefault();
-    const apiKey = providerKey.value.trim();
+    const apiKey = keyInput.value.trim();
     if (apiKey) void configureProvider('deepseek-key', apiKey);
-    else showError(providerError, new Error('Enter a DeepSeek API key.'));
+    else providerError.textContent = 'Informe uma chave API DeepSeek válida.';
   });
-  pairingForm.addEventListener('submit', joinCluster);
-  element('continue-cluster').addEventListener('click', launchDoctor);
-  chatJoin.addEventListener('click', () => {
-    element('chat-pairing-form').append(pairingForm);
-    chatPairing.hidden = false;
-    chatJoin.setAttribute('aria-expanded', 'true');
-    pairingInput.focus();
-  });
-  element('close-pairing').addEventListener('click', () => closeChatPairing(chatJoin));
   for (const button of starters) {
     button.addEventListener('click', () => void sendMessage(button.dataset.message));
   }
@@ -440,13 +385,11 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
       void sendMessage(chatInput.value.trim());
     }
   });
-  element('voice-button').addEventListener('click', () => {
-    if (!chatPending) chatStatus.textContent = 'Voice input is coming soon.';
-  });
-  view.addEventListener('focus', () => { if (state) void loadBootstrap(); });
-  view.setInterval(() => {
-    if (state && !document.hidden) void loadBootstrap();
-  }, 3000);
+  function refreshWizard() {
+    if (state && screen === 'wizard' && !document.hidden) void loadBootstrap();
+  }
+  view.addEventListener('focus', refreshWizard);
+  view.setInterval(refreshWizard, 3000);
 
   void loadBootstrap();
 }

@@ -574,6 +574,9 @@ impl ActionKind {
             Self::IngressSetup => crate::ingress::Setup::from_validated(&args)
                 .map(|_| ())
                 .map_err(|error| format!("args: {}", crate::ingress::argument_words(&error)))?,
+            Self::RouteAdd => {
+                crate::route::adopt_unmanaged_dns(&args)?;
+            }
             Self::ServicePublish => {
                 if args["reach"].as_str() != Some("tailnet") {
                     return Err("args/reach: the only reach is the owner's tailnet".to_string());
@@ -675,13 +678,8 @@ impl ActionKind {
                     rows.push(row(RAW_LXC_LABEL, &list_words(lines)));
                     rows.extend(loosening_rows(lines));
                 }
-                // The image is on a registry this node holds a credential for: the proposal names the registry (it
-                // is filled in when the proposal is made), and the card says where that credential then rests.
-                if let Some(server) = args.get("registry") {
-                    rows.push(row(
-                        "Registry",
-                        &crate::registry::card_words(server.as_str().unwrap_or("(cannot be read)")),
-                    ));
+                if let Some(registry) = args["registry"].as_str() {
+                    rows.push(row("Registry", &crate::registry::card_words(registry)));
                 }
                 // The row says what will happen, so the owner approves a stopped service knowingly: a create that
                 // said `start: false`, and one whose template is created stopped whatever the call says (the reason
@@ -1054,6 +1052,9 @@ impl ActionKind {
                     args["edge_name"].as_str().unwrap_or("Existing node edge"),
                 )];
                 rows.extend(service_access_rows(create));
+                if let Some(registry) = create["registry"].as_str() {
+                    rows.push(row("Registry", &crate::registry::card_words(registry)));
+                }
                 if let Some(host) = args["tailnet_hostname"].as_str().or(args["tailnet"]["hostname"].as_str()) {
                     rows.push(row("Embedded Tailscale hostname", host));
                 }
@@ -1082,7 +1083,7 @@ impl ActionKind {
                     "" => arca_netproject::PROJECT,
                     project => project,
                 };
-                vec![
+                let mut rows = vec![
                     row(
                         "Address",
                         &format!("https://{}", text("hostname").to_ascii_lowercase()),
@@ -1097,9 +1098,16 @@ impl ActionKind {
                     ),
                     row(
                         "Effect",
-                        "The edge passes requests to the instance on this port and opens the port in its firewall. Cloudflare serves HTTPS for a tunneled public route, Tailscale supplies certificates for embedded routes under .ts.net, and the edge obtains all other certificates through Cloudflare DNS-01. Adding an address that already has a route moves it here.",
+                        "The edge passes requests to the backend on this port. A Firecracker workspace opens that port to the edge's IPv4. Cloudflare serves HTTPS for a tunneled public route, Tailscale supplies certificates for embedded routes under .ts.net, and the edge obtains all other certificates through Cloudflare DNS-01. Adding an address that already has a route moves it here.",
                     ),
-                ]
+                ];
+                if args["adopt_unmanaged_dns"] == true {
+                    rows.push(row(
+                        "Cloudflare DNS",
+                        "Adopt the existing unmanaged CNAME for this hostname if present, and point it to this node's tunnel.",
+                    ));
+                }
+                rows
             }
             Self::RouteRemove => vec![
                 row(
@@ -1112,7 +1120,7 @@ impl ActionKind {
                 ),
                 row(
                     "Effect",
-                    "The edge stops serving this address and no longer opens its instance's port for it. The instance itself is not touched.",
+                    "The edge stops serving this address. For a Firecracker workspace, Arca removes the edge's grant for this port when its last route is removed.",
                 ),
             ],
             // The plan's rows, with the node's fact (the `Ceph` row: the source's cluster and the target's) after the

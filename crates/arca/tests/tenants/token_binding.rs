@@ -25,7 +25,7 @@ fn bound_tokens_use_only_their_tenants_services_and_run_approved_proposals_in_th
     let hashes = rig.dir.join("tokens");
     fs::create_dir(&hashes).unwrap();
     fs::set_permissions(&hashes, fs::Permissions::from_mode(0o700)).unwrap();
-    let tools = "tools=service_list,service_status,service_remove,instance_start,instance_stop,action_propose,tenant_list,tenant_status,tenant_usage,tenant_label_set\n";
+    let tools = "tools=service_list,service_status,service_remove,instance_start,instance_stop,action_propose,tenant_list,tenant_status,tenant_usage,tenant_label_set,route_list,route_add,route_remove,ingress_setup,ingress_status,ingress_sync\n";
     let (bound, text) = mint(Scope::Doctor);
     fs::write(
         hashes.join("bound.hash"),
@@ -72,6 +72,32 @@ fn bound_tokens_use_only_their_tenants_services_and_run_approved_proposals_in_th
             json!({"id": id, "label": label}),
         ));
         assert_eq!(updated["label"], label);
+    }
+    let hostname = "workspace.example.com";
+    for (verb, args) in [
+        ("route_list", json!({})),
+        (
+            "route_add",
+            json!({"hostname":hostname,"project":project(B),"instance":format!("web-{B}"),"port":8080,"reach":"public","adopt_unmanaged_dns":true}),
+        ),
+        ("route_remove", json!({"hostname":hostname})),
+        ("ingress_setup", json!({})),
+        ("ingress_sync", json!({"adopt_hostnames":[hostname]})),
+        ("ingress_status", json!({})),
+    ] {
+        assert_eq!(
+            call(&bound, verb, args.clone())["error"]["data"]["refusal"],
+            "OutsideTokenTenant",
+            "{verb}"
+        );
+        if matches!(verb, "route_add" | "route_remove" | "ingress_setup") {
+            assert_eq!(
+                call(&bound, "action_propose", json!({"action":verb,"args":args}))["error"]["data"]
+                    ["refusal"],
+                "OutsideTokenTenant",
+                "{verb} proposal"
+            );
+        }
     }
     let own_status = answer(call(&bound, "tenant_status", json!({})));
     assert_eq!(own_status["id"], A);

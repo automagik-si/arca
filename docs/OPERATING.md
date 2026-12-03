@@ -6501,9 +6501,10 @@ every other address's header is ignored, as before.
 are set, routes grouped by reach, pending DNS removals, and any standalone Tailscale connectors or
 direct cloudflared-to-application links. It reports embedded Tailscale state from the edge instance.
 
-`ingress_sync {}` takes a doctor token. It refreshes backend IPv4 addresses from Incus, rewrites the
-Caddyfile, reloads Caddy on a running edge, and retries Cloudflare reconciliation and pending managed
-DNS removals. Stopped or unreadable backends keep their previous address and appear in `routes_skipped`.
+`ingress_sync {}` takes a doctor token. It refreshes backend IPv4 addresses from Incus or Firecracker
+workspace records, reapplies the firewall rules on running routed workspaces, rewrites the Caddyfile,
+reloads Caddy on a running edge, and retries Cloudflare reconciliation and pending managed DNS removals.
+Stopped or unreadable backends keep their previous address and appear in `routes_skipped`.
 Only `public` routes are written to the tunnel and public DNS. Check `caddy_reloaded`,
 `cloudflare_synced` and any notes in the result.
 
@@ -6516,7 +6517,8 @@ Only `public` routes are written to the tunnel and public DNS. Check `caddy_relo
   It runs from a proposal the owner approves (its card names the address, the instance, the port, the reach in words and
   the edge that serves it), or directly for a `doctor` token, as `service_connect` does.
 - **`route_remove`** `{"hostname": "app.example.com"}`: the site leaves the edge's config, Caddy is reloaded and the
-  edge's rules no longer open the instance's port for it. The instance is not touched. A name with no route still has
+  edge's rules no longer open the instance's port for it. If this was the last route to a workspace port, its
+  workspace firewall grant is also removed. A name with no route still has
   the config written again and reloaded (`removed: false`), so a remove the edge did not take is retried by removing
   again.
 - **`route_list`** `{}` (viewer): every route, and the edge with the address a person reaches it on.
@@ -6542,6 +6544,12 @@ What the edge reaches:
   gateway.
 - **An Arca service of this node** is reached through a link from the edge: run `service_connect` with `{"from":
   "edge", "to": "<service>"}` first, and use the port the link opens (the service's first port).
+- **A Firecracker tenant workspace** uses its recorded tenant project and instance name. A node doctor can
+  point a route at the workspace's application port without a `service_connect` link. Arca opens inbound TCP
+  on that port from the managed edge's IPv4 on the service bridge. The existing tenant front rule stays in
+  place during per-hostname migration, and the tenant's egress restrictions remain in force. Tenant-bound
+  tokens cannot list or change node routes or use the node ingress verbs. Remove a retired workspace's
+  route to release the routed IPv4 for reuse.
 - An application that checks where requests come from (Home Assistant's `trusted_proxies`, for example) names the
   edge's address. The client's own address reaches it in `X-Forwarded-For`.
 
@@ -6570,6 +6578,14 @@ When a public route changes, Arca applies the edge configuration and firewall fi
 and creates or removes a proxied CNAME. A DNS record must carry this node's ownership comment before Arca can update or
 delete it. A conflict or API failure keeps the local desired state and returns `cloudflareSynced: false` with a
 `cloudflareNote`. Retry the same route change after correcting the cause. After an application's address changes, run `ingress_sync` to refresh the edge's backends. The tunnel keeps pointing to the edge.
+
+To migrate a hand-managed CNAME for a public hostname, add its route with `"adopt_unmanaged_dns": true`.
+For routes already recorded, use `ingress_sync {"adopt_hostnames":["app.example.com"]}` with the
+hostnames to migrate. Each hostname must match a current public route. Arca reconciles the dedicated
+tunnel and updates the exact CNAME in place, points it to the tunnel, and stamps the node's
+`arca-managed` ownership comment. The opt-in applies only to this call. Other unmanaged records still
+cause a conflict, including CNAMEs managed by another node. Cloudflare DNS reconciliation protects
+zone-apex records and record types other than CNAME.
 
 `edge_cloudflare_configure` with `{"clear": true}` clears local settings and closes the internal listener. To remove a
 hostname from Cloudflare as well, remove its route and confirm synchronization before clearing the settings.

@@ -17,7 +17,14 @@ use arca_kernel::desired::Entry;
 /// The fields each route verb takes.
 pub(super) fn allowed(verb: &str) -> &'static [&'static str] {
     match verb {
-        "route_add" => &["hostname", "instance", "project", "port", "reach"],
+        "route_add" => &[
+            "hostname",
+            "instance",
+            "project",
+            "port",
+            "reach",
+            "adopt_unmanaged_dns",
+        ],
         "route_remove" => &["hostname"],
         "edge_tailnet_configure" => &["nodeName", "clear"],
         "edge_cloudflare_configure" => &[
@@ -194,6 +201,12 @@ pub(super) struct Applied {
     pub(super) kept: bool,
 }
 
+#[derive(Default)]
+pub(super) struct EdgeApply<'a> {
+    pub(super) force: bool,
+    pub(super) workspaces: &'a [&'a ServiceConfig],
+}
+
 /// Ingress results never relay diagnostics produced in the edge, which may contain a sign-in URL.
 pub(super) fn apply_note(applied: &Result<Applied, String>) -> Option<&'static str> {
     match applied {
@@ -211,8 +224,15 @@ pub(super) fn apply_note(applied: &Result<Applied, String>) -> Option<&'static s
             reloaded: false, ..
         }) => Some("The edge reads the new configuration when it starts."),
         Err(_) => Some(
-            "The edge configuration could not be applied. Check the edge and retry with ingress_sync.",
+            "The ingress configuration could not be applied. Check the edge and any routed workspaces, then retry with ingress_sync.",
         ),
+    }
+}
+
+fn cloudflare_answer(answer: &mut Value, result: Result<(), String>) {
+    answer["cloudflareSynced"] = json!(result.is_ok());
+    if let Err(note) = result {
+        answer["cloudflareNote"] = json!(note);
     }
 }
 
@@ -232,9 +252,15 @@ impl ServiceHandler {
         }
         let configuring = self.verb == "edge_tailnet_configure";
         let hostname = (!configuring).then(|| hostname_arg(args)).transpose()?;
+        let adopt = route::adopt_unmanaged_dns(args).map_err(CallError::Invalid)?;
         let (edge_entry, mut edge) = edge_of(entries).ok_or_else(no_edge)?;
         let before = edge.edge.clone().unwrap_or_default();
         let mut record = before.clone();
+        if adopt && record.cloudflare.is_none() {
+            return Err(CallError::Invalid(
+                "adopt_unmanaged_dns: requires a configured Cloudflare tunnel".into(),
+            ));
+        }
         let mut answer = match hostname.as_deref() {
             None => {
                 let tailnet = tailnet_arg(args)?;
@@ -274,24 +300,61 @@ impl ServiceHandler {
         };
         let mut sync = false;
         if record.cloudflare.is_some()
-            && let Some(hostname) = hostname
+            && let Some(hostname) = hostname.as_ref()
         {
             let was_public = before
-                .find(&hostname)
+                .find(hostname)
                 .is_some_and(|route| route.reach == Reach::Public);
             let is_public = record
-                .find(&hostname)
+                .find(hostname)
                 .is_some_and(|route| route.reach == Reach::Public);
             if is_public {
-                record.cloudflare_removals.remove(&hostname);
+                record.cloudflare_removals.remove(hostname);
             } else if was_public {
-                record.cloudflare_removals.insert(hostname);
+                record.cloudflare_removals.insert(hostname.clone());
             }
             sync = was_public || is_public || !record.cloudflare_removals.is_empty();
         }
-        let applied = self.apply_edge_record(&edge_entry, &mut edge, &record, caller, now, sync)?;
+        let old_route = hostname.as_deref().and_then(|name| before.find(name));
+        let new_route = hostname.as_deref().and_then(|name| record.find(name));
+        // Close obsolete grants first so a helper failure leaves the route available to retry.
+        if let Some(old) = old_route.filter(|route| route.workspace_id.is_some())
+            && let Some(workspace) = crate::workspace::record(entries, &old.project, &old.instance)
+                .filter(|workspace| old.targets_workspace(workspace))
+            && !before
+                .workspace_ports(&workspace)
+                .is_subset(&record.workspace_ports(&workspace))
+        {
+            let mut revoked = edge.clone();
+            let mut retained = before.clone();
+            retained.remove(&old.hostname);
+            revoked.edge = Some(retained);
+            crate::workspace::sync_network(&self.cfg, &workspace, Some(&revoked)).map_err(|_| {
+                service_refused("The workspace firewall could not revoke the old route. Retry the route change")
+            })?;
+        }
+        let workspace = new_route
+            .filter(|route| route.workspace_id.is_some())
+            .and_then(|route| {
+                crate::workspace::record(entries, &route.project, &route.instance)
+                    .filter(|workspace| route.targets_workspace(workspace))
+            });
+        let applied = self.apply_edge_record(
+            &edge_entry,
+            &mut edge,
+            &record,
+            caller,
+            now,
+            EdgeApply {
+                force: sync,
+                workspaces: workspace.as_ref().as_slice(),
+            },
+        )?;
         if sync {
-            self.sync_cloudflare(&edge_entry, &mut edge, record, &applied, now, &mut answer);
+            let adopt = hostname.into_iter().filter(|_| adopt).collect();
+            let result =
+                self.reconcile_cloudflare(&edge_entry, &edge, &mut record, &applied, now, &adopt);
+            cloudflare_answer(&mut answer, result);
         }
         answer["edge"] = json!({
             "name": edge.name,
@@ -371,7 +434,17 @@ impl ServiceHandler {
                 .iter()
                 .any(|route| route.reach == Reach::Public)
                 || !record.cloudflare_removals.is_empty());
-        let applied = self.apply_edge_record(&entry, &mut edge, &record, caller, now, sync)?;
+        let applied = self.apply_edge_record(
+            &entry,
+            &mut edge,
+            &record,
+            caller,
+            now,
+            EdgeApply {
+                force: sync,
+                ..EdgeApply::default()
+            },
+        )?;
         let mut answer = json!({
             "cloudflare": record.cloudflare,
             "applied": applied.is_ok(),
@@ -381,7 +454,15 @@ impl ServiceHandler {
             answer["note"] = json!(why);
         }
         if sync {
-            self.sync_cloudflare(&entry, &mut edge, record, &applied, now, &mut answer);
+            let result = self.reconcile_cloudflare(
+                &entry,
+                &edge,
+                &mut record,
+                &applied,
+                now,
+                &BTreeSet::new(),
+            );
+            cloudflare_answer(&mut answer, result);
         }
         Ok(answer)
     }
@@ -393,14 +474,14 @@ impl ServiceHandler {
         record: &EdgeRecord,
         caller: &Caller,
         now: u64,
-        sync: bool,
+        apply: EdgeApply<'_>,
     ) -> Result<Result<Applied, String>, CallError> {
         let before = edge.edge.clone().unwrap_or_default();
-        if *record != before || sync || self.verb == "edge_cloudflare_configure" {
+        if *record != before || apply.force || self.verb == "edge_cloudflare_configure" {
             edge.edge = Some(record.clone());
             edge.environment_patch = Some(BTreeSet::new());
             if let Err(error) = self.put(std::slice::from_ref(edge), now) {
-                let saved = sync
+                let saved = apply.force
                     && lock(&self.kernel)?.entries().iter().any(|held| {
                         held.id == entry.id
                             && held
@@ -418,6 +499,17 @@ impl ServiceHandler {
                 return Err(error);
             }
         }
+        // Caddy and Cloudflare only switch traffic after the workspace firewall is ready.
+        let mut workspace_result = Ok(());
+        for workspace in apply.workspaces {
+            let result = crate::workspace::sync_network(&self.cfg, workspace, Some(edge));
+            workspace_result = workspace_result.and(result);
+        }
+        if workspace_result.is_err() {
+            return Ok(Err(
+                "The workspace firewall could not be applied. Retry with ingress_sync".into(),
+            ));
+        }
         Ok(self.write_edge(
             entry,
             edge,
@@ -427,22 +519,6 @@ impl ServiceHandler {
         ))
     }
 
-    fn sync_cloudflare(
-        &self,
-        entry: &Entry,
-        edge: &mut ServiceConfig,
-        mut record: EdgeRecord,
-        applied: &Result<Applied, String>,
-        now: u64,
-        answer: &mut Value,
-    ) {
-        let result = self.reconcile_cloudflare(entry, edge, &mut record, applied, now);
-        answer["cloudflareSynced"] = json!(result.is_ok());
-        if let Err(note) = result {
-            answer["cloudflareNote"] = json!(note);
-        }
-    }
-
     pub(super) fn reconcile_cloudflare(
         &self,
         entry: &Entry,
@@ -450,6 +526,7 @@ impl ServiceHandler {
         record: &mut EdgeRecord,
         applied: &Result<Applied, String>,
         now: u64,
+        adopt: &BTreeSet<String>,
     ) -> Result<(), String> {
         if applied.is_err() {
             return Err("Cloudflare synchronization is waiting for the edge config and firewall. Retry the same change".into());
@@ -473,7 +550,8 @@ impl ServiceHandler {
             &edge.secret_refs,
         )
         .map_err(|error| error.to_string())?;
-        crate::cloudflare_api::sync(record, address, token).map_err(|error| error.to_string())?;
+        crate::cloudflare_api::sync(record, address, token, adopt)
+            .map_err(|error| error.to_string())?;
         if !record.cloudflare_removals.is_empty() {
             let mut cleared = record.clone();
             cleared.cloudflare_removals.clear();
@@ -487,7 +565,7 @@ impl ServiceHandler {
         Ok(())
     }
 
-    /// The route an add asks for, with the target's address as Incus has it now.
+    /// Resolve the target in desired state for a workspace, or through Incus for other backends.
     fn route_from(
         &self,
         args: &Value,
@@ -537,6 +615,28 @@ impl ServiceHandler {
         if instance == edge.instance && project == edge.project {
             return Err(service_refused("a route cannot point at the edge itself"));
         }
+        if let Some(workspace) = crate::workspace::record(entries, &project, &instance) {
+            let workspace_id = workspace
+                .id
+                .ok_or_else(|| service_refused("the Firecracker workspace has no service ID"))?;
+            let address = workspace.ipv4.parse().map_err(|_| {
+                service_refused("the Firecracker workspace has no usable IPv4 address")
+            })?;
+            if Some(port) == workspace.droidd_port {
+                return Err(service_refused(
+                    "a route cannot expose the workspace's management port",
+                ));
+            }
+            return Ok(Route {
+                hostname: hostname.into(),
+                instance,
+                project,
+                workspace_id: Some(workspace_id),
+                address,
+                port,
+                reach,
+            });
+        }
         let read = UnixIncus::new(self.cfg.incus.socket.clone());
         let full = read
             .get(&format!(
@@ -579,6 +679,7 @@ impl ServiceHandler {
             hostname: hostname.to_string(),
             instance,
             project,
+            workspace_id: None,
             address,
             port,
             reach,

@@ -7349,10 +7349,20 @@ fn service_used(
             used.insert(ip);
         }
     }
-    for (_, config) in service_entries(entries) {
+    let records = service_entries(entries);
+    for (_, config) in &records {
         if let Ok(ip) = config.ipv4.parse() {
             used.insert(ip);
         }
+    }
+    // A former workspace's address stays reserved while the edge still routes to it.
+    // A new service must never inherit traffic from the former workspace's hostname.
+    if let Some(edge) = node_edge(&records).and_then(|(_, edge)| edge.edge.as_ref()) {
+        used.extend(
+            edge.routes
+                .iter()
+                .filter_map(|route| route.workspace_id.is_some().then_some(route.address)),
+        );
     }
     used
 }
@@ -8118,7 +8128,7 @@ impl ServiceHandler {
         }
         if config.start {
             let start_lock = crate::workspace::start_lock(&self.cfg, config)?;
-            let starting = crate::workspace::start(&self.cfg, config, start_lock)?;
+            let starting = crate::workspace::start(&self.cfg, &self.kernel, config, start_lock)?;
             drop(write);
             let ready = starting.wait();
             write = self.writes.lock().map_err(|_| internal())?;
@@ -8866,7 +8876,7 @@ impl ServiceHandler {
                 "edge_tailnet_configure" | "edge_cloudflare_configure"
             )
         {
-            return self.call_routes(&args, caller, &entries, now);
+            return self.call_routes(&args, caller, &all_entries, now);
         }
         if matches!(
             self.verb,
