@@ -107,6 +107,12 @@ struct Stopped {
     was: Option<String>,
 }
 
+#[derive(Default)]
+struct WorkspaceIntent {
+    pending: Option<(StateAction, Vec<String>)>,
+    superseded: Vec<String>,
+}
+
 impl InstanceLifecycle {
     /// The lifecycle of one kernel family. `retained` is read at each call, never captured once; the journal lives in
     /// `state_dir`.
@@ -190,9 +196,15 @@ impl InstanceLifecycle {
             return Ok(());
         };
         let lifecycle = take_lifecycle();
-        let Some((action, mut pending)) =
-            self.workspace_intent(&record).map_err(workspace::refused)?
-        else {
+        let intent = self.workspace_intent(&record).map_err(workspace::refused)?;
+        for id in intent.superseded {
+            self.append(&json!({
+                "kind": "end", "id": id, "outcome": "superseded",
+                "status": null, "code": null, "uuid": null,
+            }))
+            .map_err(workspace::refused)?;
+        }
+        let Some((action, mut pending)) = intent.pending else {
             eprintln!("arca: workspace {} has no unfinished action", record.name);
             return Ok(());
         };
@@ -275,12 +287,13 @@ impl InstanceLifecycle {
     }
 
     /// Use the latest unfinished power request after this workspace's last settled action.
+    /// Any older unfinished requests can be closed without touching the guest.
     fn workspace_intent(
         &self,
         record: &crate::service::ServiceConfig,
-    ) -> std::io::Result<Option<(StateAction, Vec<String>)>> {
+    ) -> std::io::Result<WorkspaceIntent> {
         let Some(workspace_id) = record.id.as_deref() else {
-            return Ok(None);
+            return Ok(WorkspaceIntent::default());
         };
         let mut begins = Vec::new();
         let mut ends = HashMap::new();
@@ -319,11 +332,12 @@ impl InstanceLifecycle {
             }
         }
         let mut pending = Vec::new();
+        let mut superseded = Vec::new();
         let mut action = None;
         for (id, request) in begins {
             match ends.get(&id).map(|outcome| outcome.as_deref()) {
                 Some(Some("stopped" | "already_stopped" | "started" | "restarted")) => {
-                    pending.clear();
+                    superseded.append(&mut pending);
                     action = None;
                 }
                 Some(_) => {}
@@ -333,7 +347,10 @@ impl InstanceLifecycle {
                 }
             }
         }
-        Ok(action.map(|action| (action, pending)))
+        Ok(WorkspaceIntent {
+            pending: action.map(|action| (action, pending)),
+            superseded,
+        })
     }
 
     fn workspace_record(
@@ -1710,7 +1727,94 @@ mod tests {
 
     #[test]
     fn startup_recovery_honors_a_later_completed_stop() {
-        assert_startup_recovery("superseded", Some("start"), None, "", None);
+        assert_startup_recovery("superseded", Some("start"), None, "", Some("superseded"));
+    }
+
+    #[test]
+    fn startup_recovery_honors_a_later_already_stopped_outcome() {
+        assert_superseded_recovery("as", &["interrupted"], "start", "stop", "already_stopped");
+    }
+
+    #[test]
+    fn startup_recovery_honors_a_later_completed_start() {
+        assert_superseded_recovery("s", &["interrupted"], "stop", "start", "started");
+    }
+
+    #[test]
+    fn startup_recovery_honors_a_later_restarted_outcome() {
+        assert_superseded_recovery("r", &["interrupted"], "stop", "restart", "restarted");
+    }
+
+    #[test]
+    fn startup_recovery_closes_a_superseded_repair_once() {
+        assert_superseded_recovery(
+            "repair",
+            &["interrupted", "ia-recovery-interrupted"],
+            "start",
+            "stop",
+            "stopped",
+        );
+    }
+
+    fn assert_superseded_recovery(
+        tag: &str,
+        pending: &[&str],
+        interrupted: &str,
+        later: &str,
+        outcome: &str,
+    ) {
+        let dir = std::env::temp_dir().join(format!("arca-wss-{}-{tag}", std::process::id()));
+        let (incus, node, kernel, record) =
+            workspace_fixture(&dir, r#"touch "$1/helper-called"; exit 1"#);
+        let lifecycle = InstanceLifecycle::new(
+            incus.socket().into(),
+            ProjectFamily::new(["arcak-svc"], []).unwrap(),
+            || Ok(Default::default()),
+            &dir,
+        )
+        .with_workspace(Arc::new(node), Arc::new(Mutex::new(kernel)));
+        let begin = |id: &str, action: &str| {
+            lifecycle
+                .append(&json!({
+                    "kind": "begin", "id": id, "action": action, "at_ms": record.created,
+                    "project": record.project, "instance": record.instance, "workspace_id": record.id,
+                }))
+                .unwrap();
+        };
+        for id in pending {
+            begin(id, interrupted);
+        }
+        fs::rename(&lifecycle.journal, lifecycle.rotated_journal()).unwrap();
+        begin("later", later);
+        let settled = json!({"kind": "end", "id": "later", "outcome": outcome});
+        lifecycle.append(&settled).unwrap();
+
+        lifecycle.recover_workspaces();
+        lifecycle.recover_workspaces();
+
+        let helper_called = dir.join("helper-called").exists();
+        let journal = fs::read_to_string(&lifecycle.journal).unwrap();
+        drop(incus);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            !helper_called,
+            "superseded actions must never reach the helper"
+        );
+        let rows: Vec<Value> = journal
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[1], settled);
+        let expected: Vec<Value> = pending
+            .iter()
+            .map(|id| {
+                json!({
+                    "kind": "end", "id": id, "outcome": "superseded",
+                    "status": null, "code": null, "uuid": null,
+                })
+            })
+            .collect();
+        assert_eq!(rows[2..], expected);
     }
 
     #[test]

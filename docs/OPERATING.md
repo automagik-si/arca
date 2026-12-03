@@ -6977,9 +6977,13 @@ is removed and the data disk is unmapped. Restart uses the same shutdown before 
 ### Recovering a Firecracker workspace when Arca starts
 
 Arca considers a workspace for recovery only if `instance-actions.jsonl` contains an action that begins with
-that workspace's service ID and has no matching end. A workspace without such an action is logged and left
-alone. The latest unfinished Start or Restart requests a running workspace. An unfinished Stop requests a
-stopped workspace.
+that workspace's service ID and has no matching end. A newer action ending in `stopped`, `already_stopped`,
+`started`, or `restarted` supersedes older unfinished actions for that workspace. Arca closes those entries
+with a `superseded` end row, including entries from interrupted repairs. An `already_running` retry leaves
+an older unfinished action eligible for recovery because the guest may still be starting.
+
+Arca logs and leaves the workspace alone when no unfinished action remains after its last settled action.
+The latest remaining Start or Restart requests a running workspace. A remaining Stop requests a stopped workspace.
 
 With the workspace's Start lock held, Arca gives a running VM about 30 seconds to report guest readiness.
 As soon as the guest reports ready, Arca leaves it serving and records `recovered_running`, even if the
