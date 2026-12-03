@@ -6889,16 +6889,20 @@ exit. If the VM remains, Arca sends SIGKILL to the verified Firecracker process 
 response identifies the fallback and says when SIGKILL was used. Stop succeeds after the VM has exited, the jail
 is removed and the data disk is unmapped. Restart uses the same shutdown before starting the workspace again.
 
-### Recovering a Firecracker workspace after the node restarts
+### Recovering a Firecracker workspace when Arca starts
 
-When Arca starts, it checks existing Firecracker workspaces for guest readiness and unfinished actions in
-`instance-actions.jsonl`. It leaves a ready guest serving. For an interrupted action or an unready running VM,
-Arca uses the same shutdown and disk cleanup as Stop before booting again if the workspace should be running.
-The latest Start, Restart or Stop request supplies that intent. If there is no recorded request, Arca uses the
-service's initial start setting and whether the VM is still running.
+Arca considers a workspace for recovery only if `instance-actions.jsonl` contains an action that begins with
+that workspace's service ID and has no matching end. A workspace without such an action is logged and left
+alone. The latest unfinished Start or Restart requests a running workspace. An unfinished Stop requests a
+stopped workspace.
 
-Recovery uses the workspace's Start lock and records the outcome for the interrupted action. A failed recovery
-appears in the node log and in the instance action journal.
+With the workspace's Start lock held, Arca gives a running VM about 30 seconds to report guest readiness.
+As soon as the guest reports ready, Arca leaves it serving and records `recovered_running`, even if the
+interrupted action was a Stop. If the VM is down or the window expires, Arca uses the regular Stop or Restart
+path to complete the interrupted action.
+
+Arca records the outcome in the instance action journal. A failed repair is logged. If Arca was interrupted
+during the repair itself and the guest still cannot report ready, the next pass records `recovery_aborted`.
 
 ### On a tailnet instead
 

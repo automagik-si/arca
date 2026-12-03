@@ -26,6 +26,14 @@ impl Starting {
 }
 
 impl Workspace<'_> {
+    /// Ask a running guest whether it becomes ready within the given window.
+    pub fn readiness(&self, window: Duration) -> Result<Option<bool>, LaunchError> {
+        let live = self.inspect()?;
+        Ok(live
+            .running
+            .then(|| guest_with_wait(&live.root, &Request::WorkspaceReady, window).is_ok()))
+    }
+
     pub fn update_now(&self) -> Result<(), LaunchError> {
         let live = self.inspect()?;
         if !live.running {
@@ -84,34 +92,41 @@ impl Workspace<'_> {
 }
 
 fn guest(root: &Path, request: &Request) -> Result<(), LaunchError> {
+    // Allow the guest's 1200-second start unit to finish before giving up on readiness.
+    let wait = Duration::from_secs(match request {
+        Request::WorkspaceReady => 1210,
+        _ => 60,
+    });
+    guest_with_wait(root, request, wait)
+}
+
+fn guest_with_wait(root: &Path, request: &Request, wait: Duration) -> Result<(), LaunchError> {
     let socket = root.join(VSOCK_SOCKET);
     let retry = matches!(request, Request::Hello | Request::WorkspaceReady);
-    // Allow the guest's 1200-second start unit to finish before giving up on readiness.
-    let until = Instant::now()
-        + Duration::from_secs(match request {
-            Request::WorkspaceReady => 1210,
-            _ => 60,
-        });
+    let until = Instant::now() + wait;
     loop {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(LaunchError(if matches!(request, Request::Hello) {
+                "the workspace agent did not come up".into()
+            } else {
+                "the workspace application did not become ready".into()
+            }));
+        }
         match api::agent(
             &socket,
             request,
             if retry {
-                Duration::from_secs(2)
+                Duration::from_secs(2).min(remaining)
             } else {
                 Duration::from_secs(30)
             },
         ) {
             Ok((answer, _)) if !retry || answer.ready == Some(true) => return Ok(()),
             Err(error) if !retry => return Err(error),
-            _ if Instant::now() >= until => {
-                return Err(LaunchError(if matches!(request, Request::Hello) {
-                    "the workspace agent did not come up".into()
-                } else {
-                    "the workspace application did not become ready".into()
-                }));
-            }
-            _ => std::thread::park_timeout(Duration::from_millis(100)),
+            _ => std::thread::park_timeout(
+                Duration::from_millis(100).min(until.saturating_duration_since(Instant::now())),
+            ),
         }
     }
 }

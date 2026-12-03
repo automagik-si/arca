@@ -5,17 +5,15 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use arca_fc_agent::{Identity, Request, WorkspaceStart};
+use arca_fc_agent::{Identity, WorkspaceStart};
 use arca_incus::UnixIncus;
 use arca_kernel::desired::{Entry, EntryId};
 use arca_mcp::CallError;
 use arca_microvm::Workspace;
 use arca_netproject::tenant::{PolicyRule, Purpose};
 use arca_runners::config::FirecrackerConfig;
-use arca_runners::firecracker::api;
 use arca_runners::firecracker::helper::{
-    Command, ExecHelper, VSOCK_SOCKET, WORKSPACE_GATEWAY, WorkspaceCommand, WorkspaceNetwork,
-    WorkspaceRule,
+    Command, ExecHelper, WORKSPACE_GATEWAY, WorkspaceCommand, WorkspaceNetwork, WorkspaceRule,
 };
 use arca_runners::launcher::LaunchError;
 use serde_json::{Value, json};
@@ -152,21 +150,13 @@ pub(crate) fn running(node: &NodeConfig, config: &ServiceConfig) -> Result<bool,
     })
 }
 
-/// Probe a surviving VM once. A stopped VM has no guest to ask.
+/// Wait briefly for a surviving VM. A stopped VM has no guest to ask.
 pub(crate) fn readiness(
     node: &NodeConfig,
     config: &ServiceConfig,
 ) -> Result<Option<bool>, CallError> {
     with(node, config, |workspace| {
-        let state = workspace.inspect()?;
-        Ok(state.running.then(|| {
-            api::agent(
-                &state.root.join(VSOCK_SOCKET),
-                &Request::WorkspaceReady,
-                Duration::from_secs(5),
-            )
-            .is_ok_and(|(response, _)| response.ready == Some(true))
-        }))
+        workspace.readiness(Duration::from_secs(30))
     })
 }
 
