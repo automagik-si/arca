@@ -4,6 +4,11 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.76.0 (2026-12-03)
+
+- Merge pull request #427 from automagik-si/feat/one-ui-stage2-invitee-ui
+- Merge pull request #431 from automagik-si/feat/one-ui-stage3-kernel-approvals
+
 ## 0.75.0 (2026-12-03)
 
 - Merge pull request #429 from automagik-si/feat/one-ui-stage3-canvas-approvals-ui
