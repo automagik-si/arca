@@ -6566,10 +6566,11 @@ What to know:
 
 ### Embedded Tailscale in `arca-edge`
 
-The shipped `arca-edge` image embeds Tailscale through `tsnet`. With that image running on the edge:
+`edge_tailnet_configure` requires the shipped `arca-edge` image, which embeds Tailscale through `tsnet`.
+Upgrade any edge running the legacy `caddy-cloudflare` image before configuring its embedded tailnet.
 
-1. For initial enrollment with an auth key, use `service_secret_set` on the edge with key `TS_AUTHKEY`, then restart
-   the edge so Caddy reads it from its environment. The secret is optional. The edge keeps its Tailscale state on
+1. For initial enrollment, set `TS_AUTHKEY` on the edge with `service_secret_set`, then restart
+   the edge so Caddy reads it from its environment. The edge keeps its Tailscale state on
    its data volume under `/data/tsnet` and can start without the key after enrollment.
 2. Call `edge_tailnet_configure` with `{"nodeName":"edge"}` using a doctor token. The name is a single lowercase
    DNS label of 1 to 63 letters, digits or hyphens, with no leading or trailing hyphen. The answer gives the

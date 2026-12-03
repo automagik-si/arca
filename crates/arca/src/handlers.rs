@@ -9135,7 +9135,9 @@ impl ServiceHandler {
                 }
                 // A PEM block is hidden whole before the log is cut into lines: cut first, its lines are no longer
                 // one block. Each line is then cleaned and hidden again, a secret of several lines line by line.
-                let connector = crate::reach::kind(&self.cfg, &config).is_some();
+                // The edge console can still contain sign-in links after its tailnet is cleared.
+                let connector =
+                    crate::reach::kind(&self.cfg, &config).is_some() || config.edge.is_some();
                 let identifiers = if connector {
                     crate::reach::connector_log_identifiers(&text)
                 } else {

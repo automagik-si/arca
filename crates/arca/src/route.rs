@@ -298,7 +298,7 @@ pub fn destinations(record: &EdgeRecord) -> Vec<Destination> {
 ///   client's own address from it; only the device's loopback connection may send one, and each service `linked` to the
 ///   edge (`service_connect` to it: a connector such as a tailnet node sends one too), by its own address, each once
 ///   in order. A source the list allows that sends no header is served as it is, from its own address.
-/// - The host listener uses HTTP/1.1 and HTTP/2. Tailnet routes have their own listener and no PROXY wrapper.
+/// - Both listeners use HTTP/1.1 and HTTP/2. The tailnet listener has no PROXY wrapper.
 /// - LAN and legacy private routes answer 403 to addresses outside their allowed ranges.
 /// - Every site streams its answers unbuffered (`flush_interval -1`), for server-sent events and LLM completions.
 pub fn caddyfile(record: &EdgeRecord, linked: &[Ipv4Addr]) -> String {
@@ -329,6 +329,12 @@ pub fn caddyfile(record: &EdgeRecord, linked: &[Ipv4Addr]) -> String {
     out.push_str("\t}\n");
     let binding = tailnet.map(TailnetEdge::binding);
     if let Some((node, binding)) = tailnet.zip(binding.as_deref()) {
+        // Starting HTTP/3 on this listener would wait for the Tailscale node to come up.
+        writeln!(
+            out,
+            "\tservers tailscale/{binding}:443 {{\n\t\tprotocols h1 h2\n\t}}"
+        )
+        .expect("writing to a String");
         // caddy-tailscale reads TS_AUTHKEY from the environment when auth_key is omitted.
         writeln!(out, "\ttailscale {{\n\t\t{binding} {{").expect("writing to a String");
         if binding != node.node_name {
@@ -573,6 +579,9 @@ mod tests {
         assert!(
             global.contains("\tservers :443 {\n\t\tlistener_wrappers {\n\t\t\tproxy_protocol {")
         );
+        assert!(global.contains(
+            "\t\tprotocols h1 h2\n\t}\n\tservers tailscale/edge:443 {\n\t\tprotocols h1 h2\n\t}\n"
+        ));
         assert_eq!(rendered.matches("listener_wrappers").count(), 1);
         assert!(!rendered.contains("auth_key"));
         assert!(!rendered.contains("TS_AUTHKEY"));
@@ -619,6 +628,9 @@ mod tests {
             let rendered = caddyfile(&record, &[]);
             assert!(rendered.contains(&format!(
                 "\t\tarca-{name}- {{\n\t\t\thostname {name}\n\t\t\tstate_dir /data/tsnet\n"
+            )));
+            assert!(rendered.contains(&format!(
+                "\tservers tailscale/arca-{name}-:443 {{\n\t\tprotocols h1 h2\n\t}}\n"
             )));
             assert!(rendered.contains(&format!("\tbind tailscale/arca-{name}-\n")));
         }

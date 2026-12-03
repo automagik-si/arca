@@ -35,6 +35,18 @@ fn prepare_edge(rig: &Rig) {
     ));
 }
 
+fn log_comparison_rig() -> Rig {
+    let (rig, key) = rig();
+    connect(&rig, &key, Some("node-ts")).unwrap();
+    rig.template(
+        "app",
+        json!({"name":"app","kind":"oci","image":"docker.io/library/example","digest":DIGEST,"env":{}}),
+    );
+    rig.call("service_create", json!({"name":"app","template":"app"}))
+        .unwrap();
+    rig
+}
+
 fn proposed(rig: &Rig, args: Value) -> Value {
     try_proposed(rig, args).unwrap()
 }
@@ -176,6 +188,53 @@ fn reach_list_reports_embedded_tailscale_alongside_the_standalone_connector() {
             .iter()
             .any(|request| { request.path.contains("/instances/edge/console") })
     );
+}
+
+#[test]
+fn edge_logs_hide_tailnet_login_links_and_keys_even_after_clearing_tailnet() {
+    let (rig, _) = rig();
+    let configured = rig
+        .call(
+            "edge_tailnet_configure",
+            json!({"nodeName":"embedded-edge"}),
+        )
+        .unwrap();
+    assert_eq!(configured["applied"], true);
+    assert_eq!(configured["tailnet"]["nodeName"], "embedded-edge");
+    rig.fake
+        .set_instance_config(PROJECT, "edge", arca::service::ENVKEYS_KEY, "TS_AUTHKEY");
+    rig.fake
+        .set_instance_config(PROJECT, "edge", "environment.TS_AUTHKEY", KEY);
+    rig.fake
+        .set_console_log(PROJECT, "edge", &format!("sign in at {LOGIN}\nkey={KEY}\n"));
+    let viewer = Caller {
+        token_id: "viewer".into(),
+        scope: Scope::Viewer,
+        tools: None,
+        limits: Default::default(),
+    };
+    let assert_redacted = || {
+        let logs = rig.handlers["service_logs"]
+            .call(json!({"name":"edge"}), &viewer)
+            .unwrap();
+        assert_eq!(logs["source"], "console");
+        assert_eq!(
+            logs["lines"],
+            json!(["sign in at [sign-in link]", "key=[secret]"])
+        );
+        let reply = logs.to_string();
+        assert!(!reply.contains(LOGIN));
+        assert!(!reply.contains(KEY));
+    };
+    assert_redacted();
+
+    edge_reload(&rig);
+    let cleared = rig
+        .call("edge_tailnet_configure", json!({"clear":true}))
+        .unwrap();
+    assert_eq!(cleared["applied"], true);
+    assert!(cleared["tailnet"].is_null());
+    assert_redacted();
 }
 
 #[test]
@@ -324,8 +383,7 @@ fn a_later_key_is_used_on_restart_but_is_never_returned_or_journaled() {
 
 #[test]
 fn logs_hide_only_connector_login_links_and_keep_other_lines() {
-    let (rig, key) = rig();
-    connect(&rig, &key, Some("node-ts")).unwrap();
+    let rig = log_comparison_rig();
     let log = format!("before\nvisit {LOGIN}\nhttps://login.tailscale.com/admin/machines\nafter\n");
     rig.fake.set_console_log(PROJECT, "node-ts", &log);
     let logs = rig.call("service_logs", json!({"name":"node-ts"})).unwrap();
@@ -338,9 +396,9 @@ fn logs_hide_only_connector_login_links_and_keep_other_lines() {
             "after"
         ])
     );
-    rig.fake.set_console_log(PROJECT, "edge", &log);
+    rig.fake.set_console_log(PROJECT, "app", &log);
     assert_eq!(
-        rig.call("service_logs", json!({"name":"edge"})).unwrap()["lines"],
+        rig.call("service_logs", json!({"name":"app"})).unwrap()["lines"],
         json!([
             "before",
             format!("visit {LOGIN}"),
@@ -351,13 +409,12 @@ fn logs_hide_only_connector_login_links_and_keep_other_lines() {
 }
 
 fn assert_split_login_hidden(log: &str) {
-    let (rig, key) = rig();
-    connect(&rig, &key, Some("node-ts")).unwrap();
+    let rig = log_comparison_rig();
     rig.fake.set_console_log(PROJECT, "node-ts", log);
     let logs = rig.call("service_logs", json!({"name":"node-ts"})).unwrap();
     assert_eq!(logs["lines"], json!(["visit [sign-in link]"]));
-    rig.fake.set_console_log(PROJECT, "edge", log);
-    let unchanged = rig.call("service_logs", json!({"name":"edge"})).unwrap();
+    rig.fake.set_console_log(PROJECT, "app", log);
+    let unchanged = rig.call("service_logs", json!({"name":"app"})).unwrap();
     assert_eq!(
         unchanged["lines"],
         if log.contains('\r') {
@@ -433,8 +490,7 @@ fn privacy_non_connector_lines(raw: &str) -> Vec<String> {
 }
 
 fn privacy_cases(cases: &[(&str, String)], id: &str, placeholder: bool) {
-    let (rig, key) = rig();
-    connect(&rig, &key, Some("node-ts")).unwrap();
+    let rig = log_comparison_rig();
     let mut failures = Vec::new();
     for (label, raw) in cases {
         let lines = privacy_log_lines(&rig, "node-ts", raw);
@@ -447,7 +503,7 @@ fn privacy_cases(cases: &[(&str, String)], id: &str, placeholder: bool) {
             failures.push(format!("{label}: {lines:?}"));
         }
         assert_eq!(
-            privacy_log_lines(&rig, "edge", raw),
+            privacy_log_lines(&rig, "app", raw),
             privacy_non_connector_lines(raw),
             "{label}"
         );
@@ -556,8 +612,7 @@ fn longest_visible_piece(id: &str, text: &str) -> usize {
 
 #[test]
 fn logs_privacy_identifier_fragments() {
-    let (rig, key) = rig();
-    connect(&rig, &key, Some("node-ts")).unwrap();
+    let rig = log_comparison_rig();
     for raw in [
         "visit https://login.tailscale.com/a/synth\u{1b}[1mQ03aa\u{1b}[0m\n".to_string(),
         "visit https://login.tailscale.com/a/synth\u{7}Q11aa\n".into(),
@@ -579,7 +634,7 @@ fn logs_privacy_identifier_fragments() {
             "{raw:?}"
         );
         assert_eq!(
-            privacy_log_lines(&rig, "edge", &raw),
+            privacy_log_lines(&rig, "app", &raw),
             privacy_non_connector_lines(&raw)
         );
     }
@@ -616,8 +671,7 @@ fn logs_privacy_every_link_offset() {
         "identifier must not overlap ordinary text"
     );
     assert_eq!(cases.len(), 343);
-    let (rig, key) = rig();
-    connect(&rig, &key, Some("node-ts")).unwrap();
+    let rig = log_comparison_rig();
     let mut histogram = std::collections::BTreeMap::new();
     let mut failures = Vec::new();
     for (label, raw) in &cases {
@@ -629,7 +683,7 @@ fn logs_privacy_every_link_offset() {
             failures.push(format!("{label}: longest={longest} {lines:?}"));
         }
         assert_eq!(
-            privacy_log_lines(&rig, "edge", raw),
+            privacy_log_lines(&rig, "app", raw),
             privacy_non_connector_lines(raw),
             "{label}"
         );
@@ -654,8 +708,7 @@ fn privacy_additional_sweep(
     expected_rows: usize,
 ) {
     let url = format!("https://login.tailscale.com/a/{id}");
-    let (rig, key) = rig();
-    connect(&rig, &key, Some("node-ts")).unwrap();
+    let rig = log_comparison_rig();
     let mut failures = Vec::new();
     let mut rows = 0;
     for offset in offsets {
@@ -669,7 +722,7 @@ fn privacy_additional_sweep(
                 ));
             }
             assert_eq!(
-                privacy_log_lines(&rig, "edge", &raw),
+                privacy_log_lines(&rig, "app", &raw),
                 privacy_non_connector_lines(&raw)
             );
             rows += 1;
@@ -745,8 +798,7 @@ fn logs_privacy_short_login_links() {
 
 #[test]
 fn logs_privacy_preserves_earlier_output() {
-    let (rig, key) = rig();
-    connect(&rig, &key, Some("node-ts")).unwrap();
+    let rig = log_comparison_rig();
     let id = "syntheticSweep1234";
     assert!(longest_visible_piece(id, "broken title ordinary line visit [sign-in link] after") < 4);
     let raw = format!(
@@ -764,15 +816,14 @@ fn logs_privacy_preserves_earlier_output() {
     assert!(lines.iter().any(|line| line == "visit [sign-in link]"));
     assert_eq!(lines.last().map(String::as_str), Some("after"));
     assert_eq!(
-        privacy_log_lines(&rig, "edge", &raw),
+        privacy_log_lines(&rig, "app", &raw),
         privacy_non_connector_lines(&raw)
     );
 }
 
 #[test]
 fn logs_privacy_preserves_ordinary_content() {
-    let (rig, key) = rig();
-    connect(&rig, &key, Some("node-ts")).unwrap();
+    let rig = log_comparison_rig();
     for raw in [
         "\u{1b}Ppayload\nline two keeps\nline three keeps\n\u{1b}]8;;\u{1b}\\tail text\n",
         "\u{1b}Ppayload \u{1b}[1mimportant text\u{1b}[0m more \u{1b}\\ after\n",
@@ -786,7 +837,7 @@ fn logs_privacy_preserves_ordinary_content() {
             assert_eq!(lines, ["payload important text more fter"]);
         }
         assert_eq!(
-            privacy_log_lines(&rig, "edge", raw),
+            privacy_log_lines(&rig, "app", raw),
             privacy_non_connector_lines(raw)
         );
     }
@@ -795,15 +846,14 @@ fn logs_privacy_preserves_ordinary_content() {
 #[test]
 fn logs_privacy_two_inserts() {
     let id = "syntheticDouble1234";
-    let (rig, key) = rig();
-    connect(&rig, &key, Some("node-ts")).unwrap();
+    let rig = log_comparison_rig();
     let raw = "visit https://\u{1b}login.tailscale.com/a/synthetic\0Double1234\n";
     assert_eq!(
         privacy_log_lines(&rig, "node-ts", raw),
         ["visit https://[sign-in link]"]
     );
     assert_eq!(
-        privacy_log_lines(&rig, "edge", raw),
+        privacy_log_lines(&rig, "app", raw),
         privacy_non_connector_lines(raw)
     );
     assert_private(&rig, id);
@@ -819,8 +869,7 @@ fn logs_privacy_two_inserts() {
 
 #[test]
 fn logs_privacy_ordinary_output_and_short_identifiers() {
-    let (rig, key) = rig();
-    connect(&rig, &key, Some("node-ts")).unwrap();
+    let rig = log_comparison_rig();
     let raw = "To authenticate, visit:\n\thttps://login.tailscale.com/a/syntheticPlain1234\nlogin.tailscale.com/admin/machines\ngo on and stay up\nhttps://login.tailscale.com/a/go\ngo on\n[sign-in link] followingword\n";
     assert_eq!(
         privacy_log_lines(&rig, "node-ts", raw),
@@ -835,7 +884,7 @@ fn logs_privacy_ordinary_output_and_short_identifiers() {
         ]
     );
     assert_eq!(
-        privacy_log_lines(&rig, "edge", raw),
+        privacy_log_lines(&rig, "app", raw),
         privacy_non_connector_lines(raw)
     );
 }
