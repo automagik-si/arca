@@ -4,6 +4,11 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.75.0 (2026-12-03)
+
+- Merge pull request #429 from automagik-si/feat/one-ui-stage3-canvas-approvals-ui
+- Merge pull request #430 from automagik-si/fix/onboard-acp-local-bin-search
+
 ## 0.74.0 (2026-12-03)
 
 - Merge pull request #428 from automagik-si/fix/426-g7-refusals
