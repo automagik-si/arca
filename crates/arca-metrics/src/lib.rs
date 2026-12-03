@@ -12,6 +12,7 @@ pub mod power;
 pub use osd::rfc3339_ms;
 pub mod probe;
 mod procfs;
+pub use procfs::{CpuReading, CpuTotals, read_cpu, read_load, read_memory, read_uptime_ms};
 mod sample;
 mod smart;
 pub mod usage;

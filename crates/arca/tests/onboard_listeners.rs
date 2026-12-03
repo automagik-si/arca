@@ -68,6 +68,16 @@ async fn assert_loopback_onboarding(base_url: &str, state_dir: &Path) {
             "text/html; charset=utf-8",
         ),
         (
+            "/onboard/app.css",
+            "self-hosted/app.css",
+            "text/css; charset=utf-8",
+        ),
+        (
+            "/onboard/app.js",
+            "self-hosted/app.js",
+            "text/javascript; charset=utf-8",
+        ),
+        (
             "/shared/tokens.css",
             "shared/tokens.css",
             "text/css; charset=utf-8",
@@ -105,7 +115,7 @@ async fn assert_loopback_onboarding(base_url: &str, state_dir: &Path) {
     let provider = http
         .post(format!("{base_url}/api/local/provider"))
         .header(header::CONTENT_TYPE, "application/json")
-        .body(json!({"kind": "codex-acp"}).to_string());
+        .body(json!({"kind": "deepseek-key", "apiKey": " "}).to_string());
     let rejected = provider
         .try_clone()
         .unwrap()
@@ -116,15 +126,15 @@ async fn assert_loopback_onboarding(base_url: &str, state_dir: &Path) {
     assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
     assert!(!state_dir.join("local-provider.json").try_exists().unwrap());
 
-    let accepted = provider
+    let validated = provider
         .header(header::ORIGIN, base_url)
         .send()
         .await
         .unwrap();
-    assert_eq!(accepted.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(&accepted.bytes().await.unwrap()).unwrap();
-    assert_eq!(body["configured"], true);
-    assert_eq!(body["kind"], "codex-acp");
+    assert_eq!(validated.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&validated.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["error"], "Informe uma chave API DeepSeek válida.");
+    assert!(!state_dir.join("local-provider.json").try_exists().unwrap());
 
     let mcp = http
         .post(format!("{base_url}/mcp"))
