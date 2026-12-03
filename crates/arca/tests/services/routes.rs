@@ -82,6 +82,126 @@ fn record(rig: &Rig) -> EdgeRecord {
     rig.service_config("edge").edge.expect("an edge record")
 }
 
+#[test]
+fn embedded_tailnet_configuration_controls_tailnet_routes() {
+    let rig = edge_rig();
+    let add = json!({
+        "hostname": "tail.example.com", "instance": "app", "project": "other", "port": 8080, "reach": "tailnet"
+    });
+    let denied = rig.call("route_add", add.clone()).unwrap_err();
+    assert!(
+        matches!(denied, CallError::Refused { message, .. } if message.contains("edge_tailnet_configure"))
+    );
+    assert!(record(&rig).routes.is_empty());
+    assert_eq!(edge_execs(&rig), 0);
+
+    for invalid in [
+        json!({}),
+        json!({"clear":false}),
+        json!({"clear":null}),
+        json!({"nodeName":null}),
+        json!({"nodeName":"Edge"}),
+        json!({"nodeName":"edge\n{}"}),
+        json!({"nodeName":"edge", "clear":true}),
+        json!({"nodeName":"edge", "stateDir":"/tmp"}),
+    ] {
+        assert!(matches!(
+            rig.call("edge_tailnet_configure", invalid),
+            Err(CallError::Invalid(_))
+        ));
+    }
+    assert!(matches!(
+        rig.handlers["edge_tailnet_configure"].call(
+            json!({"nodeName":"edge"}),
+            &Caller {
+                token_id: "viewer".into(),
+                scope: Scope::Viewer,
+                tools: None,
+                limits: Default::default()
+            },
+        ),
+        Err(CallError::Forbidden { .. })
+    ));
+    assert_eq!(edge_execs(&rig), 0);
+
+    reload(&rig, 0);
+    let configured = rig
+        .call("edge_tailnet_configure", json!({"nodeName":"edge-one"}))
+        .unwrap();
+    assert_eq!(configured["tailnet"], json!({"nodeName":"edge-one"}));
+    assert_eq!(configured["applied"], true);
+    assert_eq!(configured["reloaded"], true);
+    assert_eq!(record(&rig).tailnet.unwrap().node_name, "edge-one");
+    assert!(written(&rig).contains("\t\tedge-one {\n\t\t\tstate_dir /data/tsnet\n"));
+    assert_eq!(file(&rig, EDGE_CONFIG_KEPT), Some(written(&rig)));
+
+    reload(&rig, 0);
+    let added = rig.call("route_add", add).unwrap();
+    assert_eq!(added["reach"], "tailnet");
+    assert_eq!(added["reloaded"], true);
+    assert!(written(&rig).contains("\n\tbind tailscale/edge-one\n"));
+    assert_eq!(
+        rig.call("route_list", json!({})).unwrap()["routes"][0]["reach"],
+        "tailnet"
+    );
+    let before = edge_execs(&rig);
+    let denied = rig
+        .call("edge_tailnet_configure", json!({"clear":true}))
+        .unwrap_err();
+    assert!(
+        matches!(denied, CallError::Refused { message, .. } if message.contains("route_remove"))
+    );
+    assert_eq!(edge_execs(&rig), before);
+    assert_eq!(record(&rig).tailnet.unwrap().node_name, "edge-one");
+
+    reload(&rig, 0);
+    let renamed = rig
+        .call("edge_tailnet_configure", json!({"nodeName":"edge-two"}))
+        .unwrap();
+    assert_eq!(renamed["tailnet"], json!({"nodeName":"edge-two"}));
+    assert_eq!(renamed["reloaded"], true);
+    assert!(written(&rig).contains("\n\tbind tailscale/edge-two\n"));
+    assert!(!written(&rig).contains("edge-one"));
+
+    reload(&rig, 0);
+    rig.call("route_remove", json!({"hostname":"tail.example.com"}))
+        .unwrap();
+    rig.fake.set_instance_status(PROJECT, "edge", "Stopped");
+    let before = edge_execs(&rig);
+    let cleared = rig
+        .call("edge_tailnet_configure", json!({"clear":true}))
+        .unwrap();
+    assert!(cleared["tailnet"].is_null());
+    assert_eq!(cleared["applied"], true);
+    assert_eq!(cleared["reloaded"], false);
+    assert_eq!(edge_execs(&rig), before);
+    assert_eq!(record(&rig), EdgeRecord::default());
+    assert!(!written(&rig).contains("tailscale"));
+}
+
+#[test]
+fn a_refused_tailnet_reload_keeps_the_previous_file_and_can_be_retried() {
+    let rig = edge_rig();
+    let args = json!({"nodeName":"edge"});
+    reload(&rig, 1);
+    let refused = rig.call("edge_tailnet_configure", args.clone()).unwrap();
+    assert_eq!(refused["applied"], false);
+    assert_eq!(refused["reloaded"], false);
+    assert!(
+        refused["note"]
+            .as_str()
+            .unwrap()
+            .contains("edge_tailnet_configure again")
+    );
+    assert_eq!(record(&rig).tailnet.unwrap().node_name, "edge");
+    assert_eq!(written(&rig), route::caddyfile(&EdgeRecord::default(), &[]));
+    assert!(file(&rig, EDGE_CONFIG_KEPT).is_none());
+    reload(&rig, 0);
+    let retried = rig.call("edge_tailnet_configure", args).unwrap();
+    assert_eq!(retried["reloaded"], true);
+    assert_eq!(file(&rig, EDGE_CONFIG_KEPT), Some(written(&rig)));
+}
+
 fn egress(rig: &Rig) -> Vec<Value> {
     rig.get(&format!(
         "/1.0/network-acls/{PROJECT}-svc-edge?project=default"
@@ -298,6 +418,11 @@ fn edge_script(live: Option<&str>, kept: Option<&str>) -> (String, String, Strin
             .as_nanos()
     ));
     fs::create_dir_all(&work).unwrap();
+    let tsnet = work.join("tsnet");
+    if kept.is_some() {
+        fs::create_dir(&tsnet).unwrap();
+        fs::set_permissions(&tsnet, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let (live_path, kept_path, args, caddy) = (
         work.join("Caddyfile"),
         work.join("kept"),
@@ -312,7 +437,11 @@ fn edge_script(live: Option<&str>, kept: Option<&str>) -> (String, String, Strin
     }
     fs::write(
         &caddy,
-        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", args.display()),
+        format!(
+            "#!/bin/sh\nset -e\ntest -d '{}'\nprintf '%s\\n' \"$@\" > '{}'\n",
+            tsnet.display(),
+            args.display()
+        ),
     )
     .unwrap();
     fs::set_permissions(&caddy, fs::Permissions::from_mode(0o755)).unwrap();
@@ -326,6 +455,10 @@ fn edge_script(live: Option<&str>, kept: Option<&str>) -> (String, String, Strin
         .output()
         .expect("the shell runs");
     assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::metadata(&tsnet).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
     let ran = (
         fs::read_to_string(&live_path).unwrap_or_default(),
         fs::read_to_string(&args).unwrap_or_default(),

@@ -18,6 +18,35 @@ const RELEASED: &str = concat!(
 /// The SHA-256 of the released 0.1.0 file, byte for byte. A change to the file is a new release, not an edit.
 const RELEASED_SHA256: &str = "2afb4621ced2dd06cd744b2c883671ba2e76dca52deee54162cf8f4779221ca7";
 
+#[test]
+fn edge_tailnet_configuration_schema_checks_names_and_clear_values() {
+    let configure = verb("edge_tailnet_configure").unwrap();
+    let params = (configure.params)();
+    for args in [json!({"nodeName":"edge-1"}), json!({"clear":true})] {
+        assert!(conforms(&params, &args).is_ok(), "{args}");
+    }
+    for args in [
+        json!({"clear":false}),
+        json!({"nodeName":"edge\n{}"}),
+        json!({"nodeName":"-edge"}),
+        json!({"nodeName":"edge", "authKey":"example"}),
+    ] {
+        assert!(conforms(&params, &args).is_err(), "{args}");
+    }
+    for tailnet in [json!({"nodeName":"edge-1"}), Value::Null] {
+        assert!(
+            conforms(
+                &(configure.result)(),
+                &json!({
+                    "edge":{"name":"edge", "address":"192.0.2.10:443"},
+                    "tailnet":tailnet, "applied":true, "reloaded":false
+                })
+            )
+            .is_ok()
+        );
+    }
+}
+
 fn pretty(doc: &Value) -> String {
     let mut text = serde_json::to_string_pretty(doc).expect("the document serializes");
     text.push('\n');
@@ -129,6 +158,7 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "reach_connect",
             "reach_disconnect",
             "reach_list",
+            "edge_tailnet_configure",
             "route_add",
             "route_remove",
             "route_list",
@@ -337,6 +367,13 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
             true,
         ),
         ("github_link", VerbClass::L, Scope::Doctor, true, true),
+        (
+            "edge_tailnet_configure",
+            VerbClass::L,
+            Scope::Doctor,
+            true,
+            false,
+        ),
         ("route_add", VerbClass::L, Scope::Doctor, true, false),
         ("route_remove", VerbClass::L, Scope::Doctor, true, false),
         ("route_list", VerbClass::L, Scope::Viewer, false, false),

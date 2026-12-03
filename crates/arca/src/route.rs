@@ -2,7 +2,7 @@
 //!
 //! A route is one hostname, the instance that serves it (in any project of this node), the instance's tcp port and
 //! address, and its reach. The routes of a node live in the desired-state record of its edge: the one service made
-//! from a template that says `"edge": true` (the shipped `arca-edge`, Caddy with the Cloudflare DNS module). From them
+//! from a template that says `"edge": true` (the shipped `arca-edge`, Caddy with Cloudflare DNS and Tailscale). From them
 //! the kernel renders the edge's whole Caddyfile ([`caddyfile`]), writes it into the edge and reloads Caddy, and opens
 //! each target address and port in the edge's NIC rules ([`destinations`]).
 //!
@@ -12,6 +12,7 @@
 //! The render is a pure function of the routes: sorted by hostname, every value checked when the route was made, so
 //! nothing a caller gives can add a line of its own to the file.
 
+use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
 use arca_netproject::destination::Destination;
@@ -23,13 +24,12 @@ use serde_json::{Value, json};
 /// Where Caddy reads its config in the edge: the path the `arca-edge` template's entrypoint names.
 pub use arca_incus::exec::EDGE_CONFIG as EDGE_CONFIG_PATH;
 
+/// The RFC1918 address ranges a LAN route answers. Every other client gets 403.
+const LAN_RANGES: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+
 /// The address ranges a private route answers. Every other client gets 403.
-pub const PRIVATE_RANGES: [&str; 4] = [
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "100.64.0.0/10",
-];
+pub const PRIVATE_RANGES: [&str; 4] =
+    [LAN_RANGES[0], LAN_RANGES[1], LAN_RANGES[2], "100.64.0.0/10"];
 
 /// Who may reach a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -39,6 +39,10 @@ pub enum Reach {
     Private,
     /// Anyone who reaches the edge, and (later) the internet through the node's Cloudflare tunnel.
     Public,
+    /// Only the edge's embedded Tailscale listener.
+    Tailnet,
+    /// Only RFC1918 networks, through the host listener.
+    Lan,
 }
 
 impl Reach {
@@ -46,6 +50,8 @@ impl Reach {
         match text {
             "private" => Some(Self::Private),
             "public" => Some(Self::Public),
+            "tailnet" => Some(Self::Tailnet),
+            "lan" => Some(Self::Lan),
             _ => None,
         }
     }
@@ -54,6 +60,8 @@ impl Reach {
         match self {
             Self::Private => "private",
             Self::Public => "public",
+            Self::Tailnet => "tailnet",
+            Self::Lan => "lan",
         }
     }
 
@@ -64,6 +72,10 @@ impl Reach {
                 "only from the local networks and the tailnet (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10); every other address gets 403"
             }
             Self::Public => "from any address that reaches the edge, with no address filter",
+            Self::Tailnet => "only through the edge's embedded Tailscale listener",
+            Self::Lan => {
+                "only from the local networks (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16); every other address gets 403"
+            }
         }
     }
 }
@@ -105,15 +117,47 @@ impl Route {
     }
 }
 
-/// What an edge's record holds: its routes, sorted by hostname, one per hostname.
+/// The non-secret configuration of the edge's embedded Tailscale node.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TailnetEdge {
+    pub node_name: String,
+}
+
+impl TailnetEdge {
+    pub fn new(node_name: &str) -> Option<Self> {
+        dns_label_ok(node_name).then(|| Self {
+            node_name: node_name.into(),
+        })
+    }
+
+    /// These global option names are reserved by caddy-tailscale's Caddyfile parser.
+    fn binding(&self) -> std::borrow::Cow<'_, str> {
+        match self.node_name.as_str() {
+            name @ ("ephemeral" | "tags" | "webui") => format!("arca-{name}-").into(),
+            name => name.into(),
+        }
+    }
+}
+
+/// The edge's routes, sorted by hostname, and its optional embedded Tailscale node.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EdgeRecord {
     #[serde(default)]
     pub routes: Vec<Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet: Option<TailnetEdge>,
 }
 
 impl EdgeRecord {
+    /// The configured node, if its name can safely be used as a Caddyfile token.
+    pub fn tailnet(&self) -> Option<&TailnetEdge> {
+        self.tailnet
+            .as_ref()
+            .filter(|node| dns_label_ok(&node.node_name))
+    }
+
     /// Puts `route` in place of one of the same hostname, keeping the list sorted.
     pub fn put(&mut self, route: Route) {
         self.routes.retain(|held| held.hostname != route.hostname);
@@ -144,17 +188,19 @@ pub fn hostname_ok(name: &str) -> bool {
     }
     let labels: Vec<&str> = name.split('.').collect();
     labels.len() >= 2
-        && labels.iter().all(|label| {
-            (1..=63).contains(&label.len())
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-        })
+        && labels.iter().all(|label| dns_label_ok(label))
         && labels
             .last()
             .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_lowercase()))
+}
+
+fn dns_label_ok(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
 }
 
 /// Whether `project` is an Incus project name a route may name: 1 to 63 of letters, digits, `-` and `_`.
@@ -247,13 +293,13 @@ pub fn destinations(record: &EdgeRecord) -> Vec<Destination> {
 /// The whole Caddyfile of an edge whose record is `record`: the global options, then one site per route in hostname
 /// order. The same routes always render the same bytes.
 ///
-/// - Certificates come by ACME DNS challenge through Cloudflare, with the token the edge's environment holds.
+/// - Certificates come from Tailscale for tailnet routes under `.ts.net` and via Cloudflare DNS challenge otherwise.
 /// - The edge is reached through an Incus proxy device that sends the PROXY protocol header, so Caddy reads the
 ///   client's own address from it; only the device's loopback connection may send one, and each service `linked` to the
 ///   edge (`service_connect` to it: a connector such as a tailnet node sends one too), by its own address, each once
 ///   in order. A source the list allows that sends no header is served as it is, from its own address.
-/// - HTTP/1.1 and HTTP/2 only: the device carries tcp.
-/// - A private site answers 403 to every address outside [`PRIVATE_RANGES`].
+/// - The host listener uses HTTP/1.1 and HTTP/2. Tailnet routes have their own listener and no PROXY wrapper.
+/// - LAN and legacy private routes answer 403 to addresses outside their allowed ranges.
 /// - Every site streams its answers unbuffered (`flush_interval -1`), for server-sent events and LLM completions.
 pub fn caddyfile(record: &EdgeRecord, linked: &[Ipv4Addr]) -> String {
     let mut out = String::new();
@@ -261,7 +307,11 @@ pub fn caddyfile(record: &EdgeRecord, linked: &[Ipv4Addr]) -> String {
     out.push_str("{\n");
     out.push_str("\tadmin localhost:2019\n");
     out.push_str("\tacme_dns cloudflare {env.CLOUDFLARE_API_TOKEN}\n");
-    out.push_str("\tservers {\n");
+    let tailnet = record.tailnet();
+    if tailnet.is_some() {
+        out.push_str("\tauto_https disable_redirects\n");
+    }
+    out.push_str("\tservers :443 {\n");
     out.push_str("\t\tlistener_wrappers {\n");
     out.push_str("\t\t\tproxy_protocol {\n");
     out.push_str("\t\t\t\ttimeout 5s\n");
@@ -277,8 +327,21 @@ pub fn caddyfile(record: &EdgeRecord, linked: &[Ipv4Addr]) -> String {
     out.push_str("\t\t}\n");
     out.push_str("\t\tprotocols h1 h2\n");
     out.push_str("\t}\n");
+    let binding = tailnet.map(TailnetEdge::binding);
+    if let Some((node, binding)) = tailnet.zip(binding.as_deref()) {
+        // caddy-tailscale reads TS_AUTHKEY from the environment when auth_key is omitted.
+        writeln!(out, "\ttailscale {{\n\t\t{binding} {{").expect("writing to a String");
+        if binding != node.node_name {
+            writeln!(out, "\t\t\thostname {}", node.node_name).expect("writing to a String");
+        }
+        out.push_str("\t\t\tstate_dir /data/tsnet\n\t\t}\n\t}\n");
+    }
     out.push_str("}\n");
-    let mut routes: Vec<&Route> = record.routes.iter().filter(|route| route.ok()).collect();
+    let mut routes: Vec<&Route> = record
+        .routes
+        .iter()
+        .filter(|route| route.ok() && (route.reach != Reach::Tailnet || tailnet.is_some()))
+        .collect();
     routes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
     routes.dedup_by(|a, b| a.hostname == b.hostname);
     for route in routes {
@@ -292,12 +355,22 @@ pub fn caddyfile(record: &EdgeRecord, linked: &[Ipv4Addr]) -> String {
             route.reach.as_str()
         ));
         out.push_str(&format!("{} {{\n", route.hostname));
-        if route.reach == Reach::Private {
-            out.push_str(&format!(
-                "\t@outside not remote_ip {}\n",
-                PRIVATE_RANGES.join(" ")
-            ));
+        let ranges: &[_] = match route.reach {
+            Reach::Private => &PRIVATE_RANGES,
+            Reach::Lan => &LAN_RANGES,
+            Reach::Public | Reach::Tailnet => &[],
+        };
+        if !ranges.is_empty() {
+            out.push_str(&format!("\t@outside not remote_ip {}\n", ranges.join(" ")));
             out.push_str("\trespond @outside 403\n");
+        }
+        if route.reach == Reach::Tailnet
+            && let Some(binding) = &binding
+        {
+            writeln!(out, "\tbind tailscale/{binding}").expect("writing to a String");
+            if route.hostname.ends_with(".ts.net") {
+                out.push_str("\ttls {\n\t\tget_certificate tailscale\n\t}\n");
+            }
         }
         out.push_str(&format!(
             "\treverse_proxy {}:{} {{\n",
@@ -400,15 +473,155 @@ mod tests {
         assert!(!text.contains("reverse_proxy"));
     }
 
-    /// The global options of an edge no service is linked to, as every edge had them before links counted.
-    const GLOBAL: &str = "# Written by Arca from this node's routes (route_add, route_remove). Each change replaces the whole file.\n{\n\tadmin localhost:2019\n\tacme_dns cloudflare {env.CLOUDFLARE_API_TOKEN}\n\tservers {\n\t\tlistener_wrappers {\n\t\t\tproxy_protocol {\n\t\t\t\ttimeout 5s\n\t\t\t\tallow 127.0.0.1/32\n\t\t\t}\n\t\t\ttls\n\t\t}\n\t\tprotocols h1 h2\n\t}\n}\n";
+    /// The global options of an edge with no embedded Tailscale node and no linked services.
+    const GLOBAL: &str = "# Written by Arca from this node's routes (route_add, route_remove). Each change replaces the whole file.\n{\n\tadmin localhost:2019\n\tacme_dns cloudflare {env.CLOUDFLARE_API_TOKEN}\n\tservers :443 {\n\t\tlistener_wrappers {\n\t\t\tproxy_protocol {\n\t\t\t\ttimeout 5s\n\t\t\t\tallow 127.0.0.1/32\n\t\t\t}\n\t\t\ttls\n\t\t}\n\t\tprotocols h1 h2\n\t}\n}\n";
 
     #[test]
-    fn an_edge_with_no_linked_service_renders_the_bytes_it_always_had() {
+    fn an_edge_without_tailnet_or_links_renders_only_the_host_listener_options() {
         assert_eq!(caddyfile(&EdgeRecord::default(), &[]), GLOBAL);
         let mut record = EdgeRecord::default();
         record.put(route("a.example.com", Reach::Public));
         assert!(caddyfile(&record, &[]).starts_with(&format!("{GLOBAL}\n# a.example.com")));
+    }
+
+    #[test]
+    fn reach_values_round_trip_and_an_old_edge_record_keeps_its_private_route() {
+        for (name, reach) in [
+            ("private", Reach::Private),
+            ("public", Reach::Public),
+            ("tailnet", Reach::Tailnet),
+            ("lan", Reach::Lan),
+        ] {
+            assert_eq!(Reach::parse(name), Some(reach));
+            assert_eq!(reach.as_str(), name);
+            assert_eq!(serde_json::to_value(reach).unwrap(), name);
+            assert_eq!(serde_json::from_value::<Reach>(json!(name)).unwrap(), reach);
+        }
+        let old = json!({"routes": [{
+            "hostname": "app.example.com", "instance": "app", "project": "default",
+            "address": "192.0.2.10", "port": 8080, "reach": "private"
+        }]});
+        let record: EdgeRecord = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(record.routes[0].reach, Reach::Private);
+        assert!(record.tailnet.is_none());
+        assert_eq!(serde_json::to_value(record).unwrap(), old);
+    }
+
+    #[test]
+    fn tailnet_node_names_are_single_lowercase_dns_labels() {
+        for good in ["a", "1", "edge-2", &"a".repeat(63)] {
+            assert_eq!(TailnetEdge::new(good).unwrap().node_name, good);
+        }
+        for bad in [
+            "",
+            "a.b",
+            "Edge",
+            "-a",
+            "a-",
+            "a_b",
+            "é",
+            "a b",
+            "a\t",
+            "\"edge\"",
+            "edge\nrespond 200",
+            "edge{}",
+            "edge/other",
+            &"a".repeat(64),
+        ] {
+            assert!(TailnetEdge::new(bad).is_none(), "{bad:?}");
+            let record = EdgeRecord {
+                tailnet: Some(TailnetEdge {
+                    node_name: bad.into(),
+                }),
+                routes: vec![route("tail.example.com", Reach::Tailnet)],
+            };
+            assert!(record.tailnet().is_none());
+            assert_eq!(caddyfile(&record, &[]), GLOBAL);
+        }
+        let record = EdgeRecord {
+            routes: vec![route("tail.example.com", Reach::Tailnet)],
+            ..EdgeRecord::default()
+        };
+        assert_eq!(caddyfile(&record, &[]), GLOBAL);
+    }
+
+    #[test]
+    fn mixed_reaches_use_the_sample_listener_and_certificate_syntax() {
+        let sample = include_str!("../../../images/arca-edge/sample.Caddyfile");
+        let mut record = EdgeRecord {
+            tailnet: TailnetEdge::new("edge"),
+            routes: vec![
+                route("tail.example.com", Reach::Tailnet),
+                route("lan.example.com", Reach::Lan),
+                route("edge.example.ts.net", Reach::Tailnet),
+                route("public.example.com", Reach::Public),
+                route("private.example.com", Reach::Private),
+            ],
+        };
+        let rendered = caddyfile(&record, &[]);
+        record.routes.reverse();
+        assert_eq!(rendered, caddyfile(&record, &[]));
+        let (global, sites) = rendered.split_once("\n}\n").unwrap();
+        for sample_syntax in [
+            "\tauto_https disable_redirects\n\tservers :443 {",
+            "\ttailscale {\n\t\tedge {\n\t\t\tstate_dir /data/tsnet\n\t\t}\n\t}",
+            "\tacme_dns cloudflare {env.CLOUDFLARE_API_TOKEN}",
+        ] {
+            assert!(sample.contains(sample_syntax));
+            assert!(global.contains(sample_syntax));
+        }
+        assert!(
+            global.contains("\tservers :443 {\n\t\tlistener_wrappers {\n\t\t\tproxy_protocol {")
+        );
+        assert_eq!(rendered.matches("listener_wrappers").count(), 1);
+        assert!(!rendered.contains("auth_key"));
+        assert!(!rendered.contains("TS_AUTHKEY"));
+        let site = |hostname: &str| {
+            sites
+                .split_once(&format!("\n{hostname} {{\n"))
+                .unwrap()
+                .1
+                .split_once("\n}\n")
+                .unwrap()
+                .0
+        };
+        let native_tls = "\tbind tailscale/edge\n\ttls {\n\t\tget_certificate tailscale\n\t}";
+        assert!(sample.contains(native_tls));
+        assert!(site("edge.example.ts.net").starts_with(native_tls));
+        let custom = site("tail.example.com");
+        assert!(custom.starts_with("\tbind tailscale/edge\n\treverse_proxy"));
+        assert!(!custom.contains("remote_ip"));
+        assert!(!custom.contains("get_certificate"));
+        let lan = site("lan.example.com");
+        assert!(lan.starts_with(
+            "\t@outside not remote_ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16\n\trespond @outside 403\n"
+        ));
+        assert!(!lan.contains("bind "));
+        let public = site("public.example.com");
+        assert!(public.starts_with("\treverse_proxy"));
+        assert!(!public.contains("remote_ip"));
+        let private = site("private.example.com");
+        assert!(private.contains("100.64.0.0/10\n\trespond @outside 403"));
+        for route in &record.routes {
+            assert!(site(&route.hostname).contains(
+                "\treverse_proxy 192.0.2.10:8080 {\n\t\tflush_interval -1\n\t}\n\theader -Server"
+            ));
+        }
+    }
+
+    #[test]
+    fn plugin_options_can_still_be_used_as_tailnet_hostnames() {
+        for name in ["ephemeral", "tags", "webui"] {
+            let record = EdgeRecord {
+                tailnet: TailnetEdge::new(name),
+                routes: vec![route("tail.example.com", Reach::Tailnet)],
+            };
+            let rendered = caddyfile(&record, &[]);
+            assert!(rendered.contains(&format!(
+                "\t\tarca-{name}- {{\n\t\t\thostname {name}\n\t\t\tstate_dir /data/tsnet\n"
+            )));
+            assert!(rendered.contains(&format!("\tbind tailscale/arca-{name}-\n")));
+        }
     }
 
     #[test]

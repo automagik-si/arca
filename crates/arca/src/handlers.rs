@@ -6465,6 +6465,7 @@ pub fn service_handlers_with_reach(
         "route_add",
         "route_remove",
         "route_list",
+        "edge_tailnet_configure",
         "reach_connect",
         "reach_disconnect",
         "reach_list",
@@ -7356,6 +7357,16 @@ pub(crate) fn service_entries(
                 .map(|config| (entry.clone(), config))
         })
         .collect()
+}
+
+/// The node's own edge, selected the same way for route writes and reach reads.
+pub(crate) fn node_edge(
+    records: &[(arca_kernel::desired::Entry, crate::service::ServiceConfig)],
+) -> Option<&(arca_kernel::desired::Entry, crate::service::ServiceConfig)> {
+    records
+        .iter()
+        .filter(|(_, cfg)| cfg.edge.is_some() && cfg.tenant.is_none() && !cfg.adopted)
+        .min_by(|a, b| a.1.name.cmp(&b.1.name))
 }
 
 fn split_list(text: Option<&str>) -> Vec<&str> {
@@ -8486,7 +8497,9 @@ impl ServiceHandler {
             "function_secret_set" => &["name", "key", "value"],
             "function_run" => &["name"],
             "function_runs" => &["name", "limit", "run"],
-            "route_add" | "route_remove" | "route_list" => service_routes::allowed(self.verb),
+            "route_add" | "route_remove" | "route_list" | "edge_tailnet_configure" => {
+                service_routes::allowed(self.verb)
+            }
             _ => &[],
         };
         let object = args
@@ -8502,6 +8515,7 @@ impl ServiceHandler {
                 | "service_release"
                 | "reach_connect"
                 | "reach_disconnect"
+                | "edge_tailnet_configure"
         ) && !self.verb.starts_with("function_")
             && !self.verb.starts_with("route_");
         if let Some(key) = object
@@ -8544,6 +8558,7 @@ impl ServiceHandler {
                 | "function_run"
                 | "route_add"
                 | "route_remove"
+                | "edge_tailnet_configure"
         ) && caller.scope < Scope::Doctor
         {
             return Err(CallError::Forbidden {
@@ -8627,6 +8642,7 @@ impl ServiceHandler {
                 | "function_secret_set"
                 | "route_add"
                 | "route_remove"
+                | "edge_tailnet_configure"
         ) {
             Some(self.writes.lock().map_err(|_| internal())?)
         } else {
@@ -8803,7 +8819,7 @@ impl ServiceHandler {
         if self.verb == "service_labels_set" {
             return self.call_labels(&args, &entries);
         }
-        if self.verb.starts_with("route_") {
+        if self.verb.starts_with("route_") || self.verb == "edge_tailnet_configure" {
             return self.call_routes(&args, caller, &entries, now);
         }
         if matches!(

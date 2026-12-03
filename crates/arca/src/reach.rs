@@ -105,7 +105,7 @@ fn tailnet_name(text: &str) -> Option<&str> {
         .then_some(text)
 }
 
-/// One safe row per connector, including records written before connector kinds were stored on services.
+/// One safe row per connector and one for the edge's embedded Tailscale node when configured.
 pub(crate) fn reach_rows(
     kernel: &Arc<Mutex<Kernel>>,
     cfg: &NodeConfig,
@@ -114,7 +114,30 @@ pub(crate) fn reach_rows(
 ) -> Result<Vec<Value>, CallError> {
     let records = records(kernel)?;
     let incus = UnixIncus::new(cfg.incus.socket.clone());
+    let running = |record: &service::ServiceConfig| {
+        incus
+            .get(&format!(
+                "/1.0/instances/{}?project={}",
+                record.instance, record.project
+            ))
+            .is_ok_and(|row| row["status"] == "Running")
+    };
     let mut rows = Vec::new();
+    if let Some((_, edge)) = crate::handlers::node_edge(&records)
+        && let Some(tailnet) = edge
+            .edge
+            .as_ref()
+            .and_then(crate::route::EdgeRecord::tailnet)
+    {
+        rows.push(json!({
+            "name": edge.name,
+            "kind": "tailscale",
+            "edge": edge.name,
+            "embedded": true,
+            "nodeName": tailnet.node_name,
+            "state": if running(edge) { "running" } else { "stopped" },
+        }));
+    }
     for (entry, record) in &records {
         if record.tenant.is_some() {
             continue;
@@ -131,13 +154,7 @@ pub(crate) fn reach_rows(
                     .any(|(_, provider)| provider.name == link.to && provider.edge.is_some())
             })
             .map(|link| link.to.as_str());
-        let live = incus
-            .get(&format!(
-                "/1.0/instances/{}?project={}",
-                record.instance, record.project
-            ))
-            .ok();
-        let running = live.as_ref().is_some_and(|row| row["status"] == "Running");
+        let running = running(record);
         let mut row = json!({"name":record.name, "kind":kind, "edge":edge, "state":if running {"running"} else {"stopped"}});
         if kind == "tailscale" {
             if running {

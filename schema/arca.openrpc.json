@@ -4438,7 +4438,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of route_add: Serve https://<hostname> from this node's edge (the arca-edge service) to an instance of this node, in any project, on one tcp port, with a certificate by the Cloudflare DNS challenge. reach private (default) answers only the local networks and the tailnet, others get 403; public has no filter. The instance's address is read from Incus now and the edge's firewall opens it; an Arca service needs a link from the edge (service_connect). A hostname that has a route is re-pointed. The route is kept in the edge's desired state, its config is written and Caddy reloaded; a refused reload keeps the old config and the answer says so. From an approved proposal or a doctor token. Example: {\"hostname\":\"app.example.com\",\"instance\":\"web\",\"port\":8080}",
+                "description": "The args of route_add: Serve an HTTPS hostname on the node's edge to a local instance. On the host listener, private (default) allows RFC1918 and tailnet addresses, lan allows only RFC1918, and public has no address filter. Reach tailnet uses only the listener enabled by edge_tailnet_configure. Tailnet routes under .ts.net use Tailscale certificates. Other names use Cloudflare DNS-01. The edge opens the target address and port. An Arca service needs a link from the edge (service_connect). Re-adding a hostname replaces its route. The edge records the route and reloads Caddy. A refused reload keeps the old config. From an approved proposal or a doctor token. Example: {\"hostname\":\"app.example.com\",\"instance\":\"web\",\"port\":8080}",
                 "examples": [
                   {
                     "hostname": "app.example.com",
@@ -4472,10 +4472,12 @@
                     "type": "string"
                   },
                   "reach": {
-                    "description": "private (default): only the local networks and the tailnet. public: no address filter.",
+                    "description": "private (default) permits RFC1918 and tailnet addresses on the host listener. lan permits only RFC1918. public has no address filter. tailnet serves only on the embedded Tailscale listener.",
                     "enum": [
                       "private",
-                      "public"
+                      "public",
+                      "tailnet",
+                      "lan"
                     ],
                     "type": "string"
                   }
@@ -17773,10 +17775,21 @@
                       "null"
                     ]
                   },
+                  "embedded": {
+                    "const": true,
+                    "type": "boolean"
+                  },
                   "kind": {
                     "type": "string"
                   },
                   "name": {
+                    "type": "string"
+                  },
+                  "nodeName": {
+                    "description": "One lowercase DNS label, without a leading or trailing hyphen.",
+                    "maxLength": 63,
+                    "minLength": 1,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
                     "type": "string"
                   },
                   "state": {
@@ -17813,12 +17826,99 @@
           "type": "object"
         }
       },
-      "summary": "The node's connectors and their edge and state. Tailscale reports stopped, waiting-sign-in, gave-up, unknown or running, with its tailnet name and address when available. Never returns a sign-in link.",
+      "summary": "List the node's connectors, their edge and state. Standalone Tailscale connectors include tailnet name and address when available. The embedded Tailscale row includes nodeName and reflects the edge's running state.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": true,
       "x-arca-scope": "doctor",
       "x-arca-writes": false
+    },
+    {
+      "name": "edge_tailnet_configure",
+      "params": [
+        {
+          "name": "clear",
+          "required": false,
+          "schema": {
+            "const": true,
+            "description": "Disable the embedded tailnet after removing its routes. Omit nodeName when clearing it.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "nodeName",
+          "required": false,
+          "schema": {
+            "description": "Set the node name using one lowercase DNS label. Omit clear when setting it.",
+            "maxLength": 63,
+            "minLength": 1,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "applied": {
+              "type": "boolean"
+            },
+            "edge": {
+              "properties": {
+                "address": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "address"
+              ],
+              "type": "object"
+            },
+            "note": {
+              "type": "string"
+            },
+            "reloaded": {
+              "type": "boolean"
+            },
+            "tailnet": {
+              "properties": {
+                "nodeName": {
+                  "description": "One lowercase DNS label, without a leading or trailing hyphen.",
+                  "maxLength": 63,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "nodeName"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "edge",
+            "tailnet",
+            "applied",
+            "reloaded"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Set the name of the edge's embedded Tailscale node or clear it after removing all tailnet routes. Writes the edge config and reloads Caddy when running. The answer gives the desired tailnet config and whether Caddy took it.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
     },
     {
       "name": "route_add",
@@ -17867,10 +17967,12 @@
           "name": "reach",
           "required": false,
           "schema": {
-            "description": "private (default): only the local networks and the tailnet. public: no address filter.",
+            "description": "private (default) permits RFC1918 and tailnet addresses on the host listener. lan permits only RFC1918. public has no address filter. tailnet serves only on the embedded Tailscale listener.",
             "enum": [
               "private",
-              "public"
+              "public",
+              "tailnet",
+              "lan"
             ],
             "type": "string"
           }
@@ -17921,7 +18023,9 @@
             "reach": {
               "enum": [
                 "private",
-                "public"
+                "public",
+                "tailnet",
+                "lan"
               ],
               "type": "string"
             },
@@ -17947,7 +18051,7 @@
           "type": "object"
         }
       },
-      "summary": "Serve https://<hostname> from this node's edge (the arca-edge service) to an instance of this node, in any project, on one tcp port, with a certificate by the Cloudflare DNS challenge. reach private (default) answers only the local networks and the tailnet, others get 403; public has no filter. The instance's address is read from Incus now and the edge's firewall opens it; an Arca service needs a link from the edge (service_connect). A hostname that has a route is re-pointed. The route is kept in the edge's desired state, its config is written and Caddy reloaded; a refused reload keeps the old config and the answer says so. From an approved proposal or a doctor token.",
+      "summary": "Serve an HTTPS hostname on the node's edge to a local instance. On the host listener, private (default) allows RFC1918 and tailnet addresses, lan allows only RFC1918, and public has no address filter. Reach tailnet uses only the listener enabled by edge_tailnet_configure. Tailnet routes under .ts.net use Tailscale certificates. Other names use Cloudflare DNS-01. The edge opens the target address and port. An Arca service needs a link from the edge (service_connect). Re-adding a hostname replaces its route. The edge records the route and reloads Caddy. A refused reload keeps the old config. From an approved proposal or a doctor token.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -18013,7 +18117,9 @@
             "reach": {
               "enum": [
                 "private",
-                "public"
+                "public",
+                "tailnet",
+                "lan"
               ],
               "type": "string"
             },
@@ -18109,7 +18215,9 @@
                   "reach": {
                     "enum": [
                       "private",
-                      "public"
+                      "public",
+                      "tailnet",
+                      "lan"
                     ],
                     "type": "string"
                   },

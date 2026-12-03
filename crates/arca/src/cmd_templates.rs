@@ -63,6 +63,15 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
 /// v<previous>:templates/<name> | sha256sum`). A test checks the list against the release tags where the checkout has
 /// them. A hash is of a file exactly as a release shipped it, so an owner's edit never matches one.
 pub const EARLIER: &[(&str, &str)] = &[
+    // Before the edge image shipped embedded Tailscale.
+    (
+        "arca-edge.json",
+        "8ef8905ac30500699bc459bf1c5c00edbb3cb2fb853563f0965cc75d43c48b2c",
+    ),
+    (
+        "arca-edge.sh",
+        "0ede6b7c01eae8797786cb34d0485bbd741b8022c15299cc348b8eac3710f744",
+    ),
     // 0.39.0: before the keeper bounded its server lane checks (#299).
     (
         "automagik-workspace.sh",

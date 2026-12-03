@@ -6410,9 +6410,8 @@ it: it holds no rights over the host firewall.
 
 A route gives an instance of this node a name a person types, for example `https://app.example.com`. Each node has one
 **edge**, a Caddy container made from the shipped `arca-edge` template, and every route of the node is a site on it. The
-edge gets each name its own certificate by the ACME DNS challenge through Cloudflare, so the name never has to be on the
-internet. Arca writes the edge's whole config from the routes: nothing in it is edited by hand, and the next route change
-replaces it.
+edge gets certificates by the Cloudflare ACME DNS challenge or, for embedded tailnet routes under `.ts.net`, from
+Tailscale. Arca generates the entire Caddyfile from the edge's desired state.
 
 A route is kept in the edge's own desired-state record, so it is signed node state like the rest of the service:
 
@@ -6421,7 +6420,7 @@ A route is kept in the edge's own desired-state record, so it is signed node sta
 | `hostname` | The name, lowercase, at least two labels, no wildcard. One route per name. |
 | `instance`, `project` | The Incus instance that answers, in any project of this node: an Arca service, or an instance Arca only knows (such as one in `default`). `project` defaults to the service project. |
 | `port` | The instance's tcp port. The edge speaks plain HTTP to it. |
-| `reach` | `private` (the default): only the local networks and the tailnet (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10) get through, every other address gets 403. `public`: no address filter. |
+| `reach` | `private` (the legacy default) allows RFC1918 and 100.64.0.0/10 on the host listener. `lan` allows only 10.0.0.0/8, 172.16.0.0/12, and 192.168.0.0/16. Both return 403 outside their allowed ranges. `public` accepts any client on the host listener. `tailnet` serves the route only on the embedded Tailscale listener. |
 | `address` | The instance's own IPv4 address, read from Incus when the route is added: the edge connects there. |
 
 ### The edge
@@ -6451,8 +6450,8 @@ every other address's header is ignored, as before.
 
 ### `route_add`, `route_remove`, `route_list`
 
-- **`route_add`** `{"hostname": "app.example.com", "instance": "web", "project": "default", "port": 8080}` (and
-  `"reach": "public"` for a name with no address filter). Arca reads the instance's address, records the route in the
+- **`route_add`** `{"hostname": "app.example.com", "instance": "web", "project": "default", "port": 8080, "reach": "lan"}`.
+  Configure the embedded listener first if the route uses `"reach": "tailnet"`. Arca reads the instance's address, records the route in the
   edge's record, opens that address and port in the edge's firewall rules, writes the edge's Caddyfile and reloads
   Caddy. A name that already has a route is pointed at the new instance and port: that is how a route is moved by hand.
   It runs from a proposal the owner approves (its card names the address, the instance, the port, the reach in words and
@@ -6564,6 +6563,31 @@ What to know:
   by itself. A later Arca release moves the pin.
 
 ## Reaching a service over your own tailnet (Tailscale)
+
+### Embedded Tailscale in `arca-edge`
+
+The shipped `arca-edge` image embeds Tailscale through `tsnet`. With that image running on the edge:
+
+1. For initial enrollment with an auth key, use `service_secret_set` on the edge with key `TS_AUTHKEY`, then restart
+   the edge so Caddy reads it from its environment. The secret is optional. The edge keeps its Tailscale state on
+   its data volume under `/data/tsnet` and can start without the key after enrollment.
+2. Call `edge_tailnet_configure` with `{"nodeName":"edge"}` using a doctor token. The name is a single lowercase
+   DNS label of 1 to 63 letters, digits or hyphens, with no leading or trailing hyphen. The answer gives the
+   desired `tailnet` config and the same `applied` and `reloaded` fields as a route write.
+3. Add routes with `"reach":"tailnet"`. Use the node's Tailscale HTTPS name under `.ts.net` for a native
+   certificate. Custom names use Cloudflare DNS-01 and should resolve to the embedded node's tailnet address.
+
+`reach_list` shows the configured node as `embedded: true` with its `nodeName`. Its `running` or `stopped` state
+reflects the edge instance. To disable it, remove its tailnet routes first, then call `edge_tailnet_configure`
+with `{"clear":true}`. Clearing keeps the persisted Tailscale state.
+
+### Legacy standalone connector
+
+Embedded Tailscale supersedes the standalone `tailscale` template. Existing connectors such as `edge-ts` and
+legacy `private` routes remain supported during migration. Keep the standalone connector serving its existing
+routes until the embedded listener is ready. Edges using the previous image repository can continue serving
+those routes. Changing the image repository requires creating an edge from the new template because
+`service_update` keeps the service's recorded repository.
 
 Propose `reach_connect` with `{"kind":"tailscale"}` through `action_propose`, then approve its card. It creates a
 connector, links it to this node's existing edge and starts it. The default service name is the node's name followed

@@ -137,6 +137,48 @@ fn assert_private(rig: &Rig, needle: &str) {
 }
 
 #[test]
+fn reach_list_reports_embedded_tailscale_alongside_the_standalone_connector() {
+    let (rig, key) = rig();
+    status(&rig, "Running");
+    connect(&rig, &key, Some("edge-ts")).unwrap();
+    edge_reload(&rig);
+    rig.call(
+        "edge_tailnet_configure",
+        json!({"nodeName":"embedded-edge"}),
+    )
+    .unwrap();
+    rig.fake
+        .set_instance_config(PROJECT, "edge", "environment.TS_AUTHKEY", KEY);
+    rig.fake
+        .set_console_log(PROJECT, "edge", &format!("sign in at {LOGIN}"));
+    for (status_name, state) in [("Running", "running"), ("Stopped", "stopped")] {
+        rig.fake.set_instance_status(PROJECT, "edge", status_name);
+        status(&rig, "Running");
+        let reply = rig.call("reach_list", json!({})).unwrap();
+        let rows = reply["connectors"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            json!({
+                "name":"edge", "kind":"tailscale", "edge":"edge", "embedded":true,
+                "nodeName":"embedded-edge", "state":state
+            })
+        );
+        assert_eq!(rows[1]["name"], "edge-ts");
+        assert_eq!(rows[1]["state"], "running");
+        assert!(rows[1].get("embedded").is_none());
+        assert!(!reply.to_string().contains(LOGIN));
+        assert!(!reply.to_string().contains(KEY));
+    }
+    assert!(
+        !rig.fake
+            .service_requests()
+            .iter()
+            .any(|request| { request.path.contains("/instances/edge/console") })
+    );
+}
+
+#[test]
 fn approved_connect_links_starts_and_lists_without_the_sign_in_link() {
     let (rig, key) = rig();
     status(&rig, "NeedsLogin");
