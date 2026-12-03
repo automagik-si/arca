@@ -90,6 +90,10 @@ mod tests {
                     calls.push("wait for exit, clean and unmap");
                     Ok(String::new())
                 }
+                Command::Workspace(WorkspaceCommand::Wait(_)) => {
+                    calls.push("wait for exit");
+                    Ok(String::new())
+                }
                 _ => panic!("unexpected helper command"),
             }
         }
@@ -166,33 +170,18 @@ mod tests {
             id: "test-id",
             kernel: "vmlinux",
         };
-        assert!(
+        assert_eq!(
             workspace
                 .stop_with(|_| {
                     assert_eq!(*fake.calls.lock().unwrap(), ["inspect"]);
                     Ok(())
                 })
-                .unwrap()
+                .unwrap(),
+            stop::StopOutcome::Guest
         );
         assert_eq!(
             *fake.calls.lock().unwrap(),
-            ["inspect", "wait for exit, clean and unmap"]
+            ["inspect", "wait for exit", "wait for exit, clean and unmap"]
         );
-    }
-
-    #[test]
-    fn a_failed_shutdown_leaves_the_running_workspace_mapped() {
-        let fake = Fake::default();
-        let workspace = Workspace {
-            helper: &fake,
-            id: "test-id",
-            kernel: "vmlinux",
-        };
-        assert!(
-            workspace
-                .stop_with(|_| Err(LaunchError("guest timed out".into())))
-                .is_err()
-        );
-        assert_eq!(*fake.calls.lock().unwrap(), ["inspect", "inspect"]);
     }
 }

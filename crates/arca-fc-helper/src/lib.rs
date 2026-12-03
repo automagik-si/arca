@@ -1409,8 +1409,12 @@ fn end_locked(
     } else {
         end_tap(&jail.join("arca-slot"), net, ip, pool)?;
     }
+    remove_jail(&jail)
+}
+
+fn remove_jail(jail: &Path) -> Result<(), String> {
     // Only "not found" is a folder removed already: a folder that cannot be examined is no answer.
-    match fs::remove_dir_all(&jail) {
+    match fs::remove_dir_all(jail) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             Err(format!("{}: {error}", jail.display()))
         }

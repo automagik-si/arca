@@ -10,7 +10,7 @@
 //! proposal the owner approved, and a direct call without one is refused. All three can be proposed with `action_propose`.
 //!
 //! The verbs are idempotent. A start of a running instance and a stop of a stopped one change nothing, succeed and say
-//! so; a restart of a stopped instance starts it. A stop and a restart are graceful and nothing is ever forced. A restart
+//! so; a restart of a stopped instance starts it. Incus stops and restarts are graceful. A restart
 //! that fails once it was sent is followed by a read of the instance: one that is stopped then is sent one plain start,
 //! apart from the restart, and the answer says so. A restart Incus has not finished by the writer's deadline is waited on
 //! for half a deadline more before anything is read, since a start sent while it runs would join it; one still running
@@ -197,9 +197,12 @@ impl InstanceLifecycle {
         record: &crate::service::ServiceConfig,
         finish: impl FnOnce(crate::workspace::Starting) -> Result<(), CallError>,
     ) -> Result<Done, CallError> {
-        let (changed, outcome) = match action {
+        use arca_microvm::stop::StopOutcome;
+
+        let (changed, outcome, shutdown) = match action {
             StateAction::Stop => {
-                let changed = crate::workspace::stop(node, record)?;
+                let shutdown = crate::workspace::stop(node, record)?;
+                let changed = shutdown != StopOutcome::AlreadyStopped;
                 (
                     changed,
                     if changed {
@@ -207,6 +210,7 @@ impl InstanceLifecycle {
                     } else {
                         "already_stopped"
                     },
+                    Some(shutdown),
                 )
             }
             StateAction::Start => {
@@ -224,21 +228,33 @@ impl InstanceLifecycle {
                     });
                 }
                 finish(crate::workspace::start(node, record, lock)?)?;
-                (true, "started")
+                (true, "started", None)
             }
             StateAction::Restart => {
-                crate::workspace::stop(node, record)?;
+                let shutdown = crate::workspace::stop(node, record)?;
                 let lock = crate::workspace::start_lock(node, record)?;
                 finish(crate::workspace::start(node, record, lock)?)?;
-                (true, "restarted")
+                (true, "restarted", Some(shutdown))
             }
         };
         let state = Self::workspace_state(node, record)?;
-        let message = format!(
+        if action == StateAction::Stop && state.status != "Stopped" {
+            return Err(crate::workspace::refused("the workspace is still running"));
+        }
+        let mut message = format!(
             "workspace {} is {}",
             record.name,
             state.status.to_ascii_lowercase()
         );
+        match shutdown {
+            Some(StopOutcome::Firecracker) => {
+                message.push_str(" after using the Firecracker shutdown fallback");
+            }
+            Some(StopOutcome::Killed) => {
+                message.push_str(" after a forced shutdown (Firecracker received SIGKILL)");
+            }
+            _ => {}
+        }
         Ok(Done {
             state,
             changed,

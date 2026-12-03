@@ -103,6 +103,25 @@ check() {
   stage_release
 }
 
+stop() {
+  local status=0
+  local -a units=(arca-workspace-relay.service arca-workspace-gate.service arca-workspace-dsh.service)
+  rm -f /run/arca/workspace-ready || status=$?
+  systemctl stop arca-workspace-follow.timer arca-workspace-follow.service arca-workspace-start.service ||
+    status=$?
+  # Without a listening address the socket unit cannot load, and Start cannot have opened it.
+  if [[ -f /run/systemd/system/arca-workspace-relay.socket.d/listen.conf ]]; then
+    units=(arca-workspace-relay.socket "${units[@]}")
+  fi
+  systemctl stop "${units[@]}" || status=$?
+  if mountpoint -q /run/arca/release; then umount /run/arca/release || status=$?; fi
+  if mountpoint -q /data; then
+    sync -f /data || status=$?
+    umount /data || status=$?
+  fi
+  return "$status"
+}
+
 case "${1:-}" in
   start) start ;;
   boot) boot ;;
@@ -112,16 +131,6 @@ case "${1:-}" in
     test -f /run/arca/workspace-ready || { echo 'the workspace is not ready' >&2; exit 1; }
     systemctl start --no-block arca-workspace-follow.service
     ;;
-  stop)
-    rm -f /run/arca/workspace-ready
-    systemctl stop arca-workspace-follow.timer arca-workspace-follow.service arca-workspace-start.service
-    systemctl stop arca-workspace-relay.socket arca-workspace-relay.service \
-      arca-workspace-gate.service arca-workspace-dsh.service
-    if mountpoint -q /run/arca/release; then umount /run/arca/release; fi
-    if mountpoint -q /data; then
-      sync -f /data
-      umount /data
-    fi
-    ;;
+  stop) stop ;;
   *) exit 2 ;;
 esac

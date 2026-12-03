@@ -29,6 +29,8 @@ pub enum WorkspaceCommand {
     },
     Inspect(String),
     Network(String, WorkspaceNetwork),
+    Wait(String),
+    Kill(String),
     Clean(String),
     Remove(String),
 }
@@ -106,6 +108,8 @@ impl WorkspaceCommand {
             },
             ["inspect", name] => Self::Inspect(id(name)?),
             ["network", name, net] => Self::Network(id(name)?, network(net)?),
+            ["wait", name] => Self::Wait(id(name)?),
+            ["kill", name] => Self::Kill(id(name)?),
             ["clean", name] => Self::Clean(id(name)?),
             ["remove", name] => Self::Remove(id(name)?),
             _ => return Err("invalid workspace helper command".into()),
@@ -139,6 +143,8 @@ impl WorkspaceCommand {
                 words.push(json!(network).to_string());
                 words
             }
+            Self::Wait(id) => args("wait", id),
+            Self::Kill(id) => args("kill", id),
             Self::Clean(id) => args("clean", id),
             Self::Remove(id) => args("remove", id),
         }
@@ -174,11 +180,16 @@ fn mapped(image: &str) -> Result<Option<PathBuf>, String> {
     let output = capture("rbd", &["device", "list", "--format", "json"])?;
     let rows: Vec<serde_json::Value> =
         serde_json::from_str(&output).map_err(|error| error.to_string())?;
-    Ok(rows.into_iter().find_map(|row| {
-        (row["pool"] == POOL && row["namespace"] == NAMESPACE && row["name"] == image)
-            .then(|| row["device"].as_str().map(PathBuf::from))
-            .flatten()
-    }))
+    rows.iter()
+        .find(|row| row["pool"] == POOL && row["namespace"] == NAMESPACE && row["name"] == image)
+        .map(|row| {
+            row["device"]
+                .as_str()
+                .filter(|device| !device.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("the RBD mapping for {image} has no device"))
+        })
+        .transpose()
 }
 
 fn install_disk(root: &Path, device: &Path, uid: u32, gid: u32) -> Result<(), String> {
@@ -336,11 +347,113 @@ pub(super) fn clean_tap(settings: &Settings, jail: &Path, jail_name: &str) -> Re
     fs::remove_file(network_path(jail)).map_err(|error| error.to_string())
 }
 
-fn running(group: &Path) -> Result<bool, String> {
-    if !group.exists() {
+fn processes(cgroups: &Path, group: &Path) -> Result<Vec<u32>, String> {
+    match fs::symlink_metadata(group) {
+        Ok(meta) if meta.is_dir() => procs(group),
+        Ok(_) => Err(format!("{}: not a cgroup folder", group.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let controllers = cgroups.join("cgroup.controllers");
+            fs::read(&controllers)
+                .map(|_| Vec::new())
+                .map_err(|error| format!("{}: {error}", controllers.display()))
+        }
+        Err(error) => Err(format!("{}: {error}", group.display())),
+    }
+}
+
+fn wait_for_exit(cgroups: &Path, group: &Path, id: &str) -> Result<(), String> {
+    let until = Instant::now() + Duration::from_secs(30);
+    while !processes(cgroups, group)?.is_empty() {
+        if Instant::now() >= until {
+            return Err(format!(
+                "workspace {id} did not shut down in 30 seconds; its disk is still mapped"
+            ));
+        }
+        std::thread::park_timeout(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+fn is_workspace_process(process: &Path, root: &fs::Metadata, executable: &fs::Metadata) -> bool {
+    let same_file = |entry: &str, expected: &fs::Metadata| {
+        fs::metadata(process.join(entry))
+            .is_ok_and(|actual| (actual.dev(), actual.ino()) == (expected.dev(), expected.ino()))
+    };
+    same_file("root", root)
+        && same_file("exe", executable)
+        && fs::read_to_string(process.join("status")).is_ok_and(|status| {
+            status.lines().any(|line| {
+                line.strip_prefix("NSpid:").is_some_and(|ids| {
+                    // The jailer execs Firecracker as PID 1 of a new PID namespace.
+                    let mut ids = ids.split_whitespace();
+                    ids.next();
+                    ids.next_back() == Some("1")
+                })
+            })
+        })
+}
+
+fn kill(settings: &Settings, cgroups: &Path, id: &str) -> Result<bool, String> {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+
+    let name = name(id);
+    let jail = settings.jail(&name);
+    let group = cgroup(cgroups, &name);
+    let lock = lock_jail(&jail)?;
+    let candidates = processes(cgroups, &group)?;
+    if candidates.is_empty() {
         return Ok(false);
     }
-    Ok(!procs(group)?.is_empty())
+    if lock.is_none() || fs::read_to_string(jail.join("arca-pool")).ok().as_deref() != Some(MARK) {
+        return Err(format!("the cgroup {name} has no marked workspace jail"));
+    }
+    let root = jail.join("root");
+    let metadata = |path: &Path| {
+        fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))
+    };
+    let root_meta = metadata(&root)?;
+    let executable = metadata(&root.join(settings.exec_name()))?;
+    if !root_meta.is_dir() || !executable.is_file() {
+        return Err(format!(
+            "the jail {name} has no workspace root or Firecracker executable"
+        ));
+    }
+    let mut target = None;
+    for raw in candidates {
+        let process = Path::new("/proc").join(raw.to_string());
+        if !is_workspace_process(&process, &root_meta, &executable) {
+            continue;
+        }
+        let pid = i32::try_from(raw)
+            .ok()
+            .and_then(Pid::from_raw)
+            .ok_or_else(|| format!("invalid pid in workspace cgroup {name}"))?;
+        // Verify again after opening the pidfd so PID reuse cannot redirect the signal.
+        let fd = match pidfd_open(pid, PidfdFlags::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::SRCH) => continue,
+            Err(error) => return Err(format!("opening a pidfd in workspace {id}: {error}")),
+        };
+        if is_workspace_process(&process, &root_meta, &executable)
+            && processes(cgroups, &group)?.contains(&raw)
+        {
+            if target.is_some() {
+                return Err(format!(
+                    "more than one Firecracker process matches workspace {id}"
+                ));
+            }
+            target = Some(fd);
+        }
+    }
+    let Some(target) = target else {
+        return Ok(false);
+    };
+    match pidfd_send_signal(&target, Signal::KILL) {
+        Ok(()) => Ok(true),
+        Err(Errno::SRCH) => Ok(false),
+        Err(error) => Err(format!("sending SIGKILL to workspace {id}: {error}")),
+    }
 }
 
 fn boot(
@@ -423,7 +536,7 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
             let name = name(id);
             Ok(json!({
                 "root": settings.jail(&name).join("root"),
-                "running": running(&cgroup(cgroups, &name))?
+                "running": !processes(cgroups, &cgroup(cgroups, &name))?.is_empty()
             })
             .to_string())
         }
@@ -431,31 +544,38 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
             let name = name(id);
             let jail = settings.jail(&name);
             if let Some(_lock) = lock_jail(&jail)?
-                && running(&cgroup(cgroups, &name))?
+                && !processes(cgroups, &cgroup(cgroups, &name))?.is_empty()
             {
                 apply_network(&workspace_tap(id), network)?;
             }
             Ok(String::new())
         }
+        WorkspaceCommand::Wait(id) => {
+            wait_for_exit(cgroups, &cgroup(cgroups, &name(id)), id)?;
+            Ok(String::new())
+        }
+        WorkspaceCommand::Kill(id) => Ok(kill(settings, cgroups, id)?.to_string()),
         WorkspaceCommand::Clean(id) | WorkspaceCommand::Remove(id) => {
             let name = name(id);
             let jail = settings.jail(&name);
             let lock = lock_jail(&jail)?;
-            let until = Instant::now() + Duration::from_secs(30);
-            while running(&cgroup(cgroups, &name))? {
-                if Instant::now() >= until {
-                    return Err(format!(
-                        "workspace {id} did not shut down in 30 seconds; its disk is still mapped"
-                    ));
-                }
-                std::thread::park_timeout(Duration::from_millis(50));
-            }
+            let group = cgroup(cgroups, &name);
+            wait_for_exit(cgroups, &group, id)?;
             if lock.is_some() {
-                end_locked(settings, cgroups, Path::new(NET_DEVICES), IP, MARK, &name)?;
+                // Removal of a populated cgroup fails. Cleanup must never signal the group.
+                match fs::remove_dir(&group) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    result => result.map_err(|error| format!("{}: {error}", group.display()))?,
+                }
+                clean_tap(settings, &jail, &name)?;
+                remove_jail(&jail)?;
             }
             let image = format!("ws-{id}");
             if let Some(device) = mapped(&image)? {
                 sh("rbd", &rbd_args("unmap", &device.to_string_lossy()))?;
+                if mapped(&image)?.is_some() {
+                    return Err(format!("the workspace disk {image} is still mapped"));
+                }
             }
             if matches!(command, WorkspaceCommand::Remove(_)) {
                 sh("rbd", &rbd_args("rm", &image))?;
@@ -468,6 +588,74 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kill_identity_requires_the_workspaces_root_and_executable() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ws-kill-test-{}", std::process::id()));
+        let root = dir.join("jail");
+        let other_root = dir.join("another-jail");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(&other_root).unwrap();
+        fs::write(root.join("firecracker"), "").unwrap();
+        fs::write(root.join("other"), "").unwrap();
+        fs::write(other_root.join("firecracker"), "").unwrap();
+        let root_meta = fs::metadata(&root).unwrap();
+        let executable_meta = fs::metadata(root.join("firecracker")).unwrap();
+        for (name, chroot, exe, pids, expected) in [
+            (
+                "workspace",
+                &root,
+                Some(root.join("firecracker")),
+                "42 1",
+                true,
+            ),
+            ("kvm-thread", &root, None, "43", false),
+            (
+                "other-executable",
+                &root,
+                Some(root.join("other")),
+                "44 1",
+                false,
+            ),
+            (
+                "other-jail",
+                &other_root,
+                Some(root.join("firecracker")),
+                "45 1",
+                false,
+            ),
+            (
+                "same-executable-name",
+                &root,
+                Some(other_root.join("firecracker")),
+                "46 1",
+                false,
+            ),
+            (
+                "not-namespace-init",
+                &root,
+                Some(root.join("firecracker")),
+                "47 2",
+                false,
+            ),
+        ] {
+            let process = dir.join(name);
+            fs::create_dir(&process).unwrap();
+            symlink(chroot, process.join("root")).unwrap();
+            if let Some(exe) = exe {
+                symlink(exe, process.join("exe")).unwrap();
+            }
+            fs::write(process.join("status"), format!("NSpid:\t{pids}\n")).unwrap();
+            assert_eq!(
+                is_workspace_process(&process, &root_meta, &executable_meta),
+                expected,
+                "{name}"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn workspaces_use_separate_jail_users_and_taps() {

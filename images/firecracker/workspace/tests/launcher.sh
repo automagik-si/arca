@@ -4,7 +4,7 @@ umask 077
 
 if [[ $# == 0 ]]; then
   for scenario in slow-seed slow-update rate-limit previous commit-error unreadable-state \
-    seed-copy-error failed-check failed-state-check killed-check low-space update-now; do
+    seed-copy-error failed-check failed-state-check killed-check low-space update-now early-start-stop; do
     "$BASH" "$0" "$scenario"
     printf 'ok - %s\n' "$scenario"
   done
@@ -28,7 +28,8 @@ new_package=$store/sha256-$new
 # Redirect only the guest filesystem paths. All launcher logic still runs in a separate process.
 for file in workspace workspace-release arca-workspace-follow.service; do
   sed -e "s|/data\b|$work/data|g" -e "s|/run/arca\b|$work/run/arca|g" \
-    -e "s|/usr/lib/arca/|$work/|g" "$files/$file" >"$work/$file"
+    -e "s|/usr/lib/arca/|$work/|g" -e "s|/run/systemd/|$work/run/systemd/|g" \
+    "$files/$file" >"$work/$file"
 done
 chmod +x "$launcher"
 mkdir -p "$work/run/arca" "$work/data/automagik/gate-view" "$work/data/gate"
@@ -60,6 +61,11 @@ sleep() {
 ENV
 
 systemctl() {
+  # systemd refuses the socket until the launcher supplies its listening address.
+  if [[ $1 == stop && " $* " == *" arca-workspace-relay.socket "* &&
+        ! -f $work/run/systemd/system/arca-workspace-relay.socket.d/listen.conf ]]; then
+    return 5
+  fi
   case "$*" in
     'start arca-workspace-follow.service')
       local rc=0
@@ -92,6 +98,8 @@ systemctl() {
       ;;
     'start arca-workspace-relay.socket arca-workspace-follow.timer') touch "$work/relay" ;;
     'start --no-block arca-workspace-follow.service') touch "$work/queued" ;;
+    'stop arca-workspace-follow.timer arca-workspace-follow.service arca-workspace-start.service') ;;
+    'stop arca-workspace-relay.service arca-workspace-gate.service arca-workspace-dsh.service') ;;
     *) return 90 ;;
   esac
 }
@@ -99,7 +107,7 @@ systemctl() {
 mountpoint() {
   [[ $1 == -q ]] || return 90
   case $2 in
-    "$work/data") return 0 ;;
+    "$work/data") test ! -f "$work/data-unmounted" ;;
     "$work/run/arca/release") test -f "$work/bound" ;;
     *) return 90 ;;
   esac
@@ -113,7 +121,22 @@ mount() {
   printf '%s\n' "$2" >>"$work/launches"
 }
 umount() {
-  test "$1" = "$work/run/arca/release" && rm "$1" "$work/bound"
+  case $1 in
+    "$work/run/arca/release") rm "$1" "$work/bound" ;;
+    "$work/data")
+      test -f "$work/data-synced" && touch "$work/data-unmounted"
+      ;;
+    *) return 90 ;;
+  esac
+}
+
+install() {
+  if [[ $* == '-d -m 0700 -o workspace -g workspace '* ]]; then
+    shift 7
+    mkdir -p -- "$@"
+  else
+    command install "$@"
+  fi
 }
 
 curl() {
@@ -159,7 +182,9 @@ df() {
 }
 cosign() { return 0; }
 skopeo() { touch "$work/fetched"; }
-sync() { return 0; }
+sync() {
+  if [[ $* == "-f $work/data" ]]; then touch "$work/data-synced"; fi
+}
 date() {
   test "$*" = +%s || return 90
   printf '%s\n' "$fixture_now"
@@ -176,7 +201,7 @@ umoci() {
 export work launcher store image BASH_ENV=$work/bash-env
 export lane_version=3.9.0 lane_digest=$old healthy_after=0 unhealthy='' gate_unfenced=no
 export seed_error=no check_outcome=success free_bytes=$((8 * 1024 * 1024 * 1024)) fixture_now=1800000000
-export -f systemctl mountpoint mount umount curl cp df cosign skopeo sync date umoci make_payload
+export -f systemctl mountpoint mount umount install curl cp df cosign skopeo sync date umoci make_payload
 printf 'launch URL\n' >"$work/data/automagik/gate-view/launch-url"
 
 next_lane() {
@@ -330,6 +355,21 @@ case $1 in
     gate_unfenced=no
     rm "$work/data/automagik/gate-view/launch-url"
     if "$launcher" ready; then exit 1; fi
+    ;;
+  early-start-stop)
+    jq -cn --arg override '{"AUTOMAGIK_GATE_CLOUD_ISSUER":"invalid value"}' \
+      '{settings: {publicUrl: "", AUTOMAGIK_GATE_CLOUD_ISSUER: "issuer"},
+        secrets: {AUTOMAGIK_GATE_CLOUD: $override}}' >"$work/run/arca/workspace.json"
+    status=0
+    "$launcher" start 2>"$work/log" || status=$?
+    test "$status" = 5
+    grep -q 'invalid workspace environment value' "$work/log"
+    test ! -e "$work/run/systemd/system/arca-workspace-relay.socket.d/listen.conf"
+    "$launcher" stop
+    test -f "$work/data-unmounted"
+    rm "$work/data-synced"
+    "$launcher" stop
+    test ! -e "$work/data-synced"
     ;;
   *) exit 92 ;;
 esac
