@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.73.0 (2026-12-03)
+
+- Merge pull request #423 from automagik-si/feat/stage5-real-onboard-doctor
+
 ## 0.72.0 (2026-12-03)
 
 - Merge pull request #425 from automagik-si/feat/ing-g7-cloud-front-dns-adopt
