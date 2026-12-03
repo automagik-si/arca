@@ -383,6 +383,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     });
     let metrics_handler = Arc::new(MetricsHandler {
         published: published.clone(),
+        node: node.clone(),
     });
     let mut server = Server::new(served_verbs(relayed, keeps_peer_keys), tokens.clone())
         .only_looks(!kernel_mode)

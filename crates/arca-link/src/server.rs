@@ -6,6 +6,7 @@ use crate::{
     pairing::{self, Request, Response, read_line, write_line},
     path::{self, Hints, Prefer},
     runtime,
+    state::RunningEndpoint,
 };
 use iroh::{
     Endpoint, EndpointAddr, RelayMode,
@@ -201,13 +202,25 @@ impl Drop for Cleanup {
     }
 }
 fn publish(state: &State, endpoint: &Endpoint, name: &str) -> Result<()> {
+    let mut addr = endpoint.addr();
+    // A local-only endpoint deliberately binds a loopback address. Discovery
+    // can omit it, but a pairing client on the same machine needs that address.
+    for socket in endpoint
+        .bound_sockets()
+        .into_iter()
+        .filter(|socket| socket.ip().is_loopback())
+    {
+        addr = addr.with_ip_addr(socket);
+    }
     state.write(
         "status.json",
-        &Status {
-            pid: std::process::id(),
-            id: endpoint.id().to_string(),
-            ticket: EndpointTicket::new(endpoint.addr()).to_string(),
-            name: name.to_string(),
+        &RunningEndpoint {
+            status: Status {
+                pid: std::process::id(),
+                id: endpoint.id().to_string(),
+                name: name.to_string(),
+            },
+            ticket: EndpointTicket::new(addr).to_string(),
         },
     )
 }
@@ -432,6 +445,7 @@ async fn proxy(
     mut send: iroh::endpoint::SendStream,
     mut recv: iroh::endpoint::RecvStream,
 ) {
+    let stopped = send.stopped();
     let (mut read, mut write) = socket.split();
     let upstream = async {
         let result = tokio::io::copy(&mut recv, &mut write).await;
@@ -443,7 +457,18 @@ async fn proxy(
         let _ = send.finish();
         result
     };
-    let _ = tokio::try_join!(upstream, downstream);
+    // A peer can stop receiving while the forwarded service is idle. Drop the
+    // Unix socket then, even when neither copy is doing a write that could fail.
+    // A normal FIN acknowledgement still allows the reverse direction to finish.
+    let cancelled = async {
+        if matches!(stopped.await, Ok(None)) {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = async { let _ = tokio::try_join!(upstream, downstream); } => {},
+        _ = cancelled => {},
+    }
 }
 
 // A same-user local request lets the CLI reuse the running endpoint and its key.

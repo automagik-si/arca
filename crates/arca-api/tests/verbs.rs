@@ -984,7 +984,8 @@ fn node_metrics_params_and_result_equal_its_table_row() {
                 "at": { "type": "integer" },
                 "minutes": { "type": "integer" },
                 "latest": nullable_object(host_sample()),
-                "mean": nullable_object(host_sample())
+                "mean": nullable_object(host_sample()),
+                "node": { "type": "string" }
             }),
             &["at", "minutes", "latest", "mean"]
         )

@@ -1985,6 +1985,7 @@ fn a_verified_move_is_finished_only_by_the_owners_explicit_card() {
     );
     assert!(shown.contains("web-data"), "{shown}");
     let finished = rig.approve(&proposal).expect("finished");
+    assert_eq!(finished["phase"], "finished");
     assert_eq!(
         finished["deleted"],
         json!(["shop/web", "volume default/web-data"])
@@ -2000,6 +2001,10 @@ fn a_verified_move_is_finished_only_by_the_owners_explicit_card() {
     let status = rig.status(&id);
     assert_eq!(status["phase"], "finished");
     assert_eq!(status["instances"][0]["result"], "finished");
+    let outcome = &status["finish"]["outcome"];
+    for field in ["phase", "at", "deleted", "kept", "snapshotsDeleted"] {
+        assert_eq!(outcome[field], finished[field], "{field}");
+    }
     assert!(rig.approve(&proposal).is_err(), "a finish runs once");
     assert_eq!(refusal_code(rig.propose_finish(&id)), "NotVerified");
 }
@@ -2390,6 +2395,11 @@ fn a_finish_keeps_the_source_when_its_copy_is_not_the_one_this_move_made() {
     let proposal = rig.propose_finish(&id).expect("proposed");
     let finished = rig.approve(&proposal).expect("finished");
     assert_eq!(finished["deleted"], json!([]), "{finished}");
+    assert_eq!(finished["phase"], "partly_finished");
+    assert_eq!(
+        rig.status(&id)["finish"]["outcome"]["kept"],
+        finished["kept"]
+    );
     assert!(
         finished["kept"][0]
             .as_str()

@@ -2334,6 +2334,7 @@ impl ToolHandler for MovePreflightHandler {
         Ok(json!({
             "target": { "name": target_name, "reachable": target_why.is_none(), "reason": target_why },
             "live": live,
+            "go": rows.iter().all(|row| row["go"] == true),
             "rows": rows,
         }))
     }

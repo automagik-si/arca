@@ -4640,6 +4640,13 @@ impl MoveRecord {
         live: &BTreeMap<(String, String, String), Progress>,
     ) -> Value {
         let (available, why, deletes) = self.finish_view();
+        let outcome = self.finished.as_ref().map(|record| json!({
+            "phase": finish_phase(record["kept"].as_array().is_some_and(|kept| !kept.is_empty())),
+            "at": record["at"],
+            "deleted": record["deleted"].as_array().map_or(&[][..], Vec::as_slice),
+            "kept": record["kept"].as_array().map_or(&[][..], Vec::as_slice),
+            "snapshotsDeleted": record["snapshotsDeleted"].as_array().map_or(&[][..], Vec::as_slice),
+        }));
         let results: Vec<Option<&str>> = self
             .instances
             .iter()
@@ -4730,7 +4737,7 @@ impl MoveRecord {
             "endedAt": self.ended_at,
             "interrupted": self.interrupted || (!running && self.ended_at.is_none()),
             "instances": instances,
-            "finish": { "available": available, "reason": why, "deletes": deletes },
+            "finish": { "available": available, "reason": why, "deletes": deletes, "outcome": outcome },
         })
     }
 }
@@ -4786,6 +4793,7 @@ impl ToolHandler for MovePlanHandler {
         };
         Ok(json!({
             "go": planned.go,
+            "phase": if planned.go { "planned" } else { "blocked" },
             "digest": digest,
             "expiresAt": expires,
             "target": planned.target,
@@ -5179,8 +5187,9 @@ impl ToolHandler for MoveFinishHandler {
                 }
             }
         }
+        let at = self.moves.now();
         self.moves.note(json!({
-            "event": "finish", "at": self.moves.now(), "move": id, "deleted": deleted, "kept": kept,
+            "event": "finish", "at": at, "move": id, "deleted": deleted, "kept": kept,
             "snapshotsDeleted": snapshots_deleted,
         }));
         let message = if kept.is_empty() {
@@ -5194,8 +5203,17 @@ impl ToolHandler for MoveFinishHandler {
         };
         Ok(json!({
             "move": id, "deleted": deleted, "kept": kept, "snapshotsDeleted": snapshots_deleted,
+            "phase": finish_phase(!kept.is_empty()), "at": at,
             "message": message,
         }))
+    }
+}
+
+fn finish_phase(has_kept: bool) -> &'static str {
+    if has_kept {
+        "partly_finished"
+    } else {
+        "finished"
     }
 }
 

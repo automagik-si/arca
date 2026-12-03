@@ -1700,3 +1700,208 @@ fn served_node_clears_a_hung_mark() {
     assert_eq!(read["lines"], json!(["journal line"]), "{read}");
     assert_eq!(serve.terminate().code(), Some(0));
 }
+
+#[test]
+fn a_pairing_link_onboards_a_peer_for_node_reads_and_live_service_logs() {
+    use tokio::io::AsyncBufReadExt;
+
+    let scratch = Scratch::new("fleet");
+    let rig = rig(&scratch);
+    let (hash_dir, secrets) = mint_tokens(&scratch);
+    let config = write_config(&scratch, rig.fake.socket(), &hash_dir);
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    cfg["kernel"]["projects"] = json!([arca_netproject::PROJECT]);
+    cfg["kernel"]["serviceCidr"] = json!("192.0.2.0/24");
+    cfg["link"] = json!({"name": "test-node", "localOnly": true});
+    fs::write(&config, cfg.to_string()).unwrap();
+    let templates = scratch.at("state/templates");
+    fs::create_dir(&templates).unwrap();
+    fs::write(
+        templates.join("app.json"),
+        json!({"name":"app","kind":"system","image":"images:debian/13","ports":[],"env":{}})
+            .to_string(),
+    )
+    .unwrap();
+    rig.fake.add_profile(
+        "default",
+        json!({
+            "name": "default", "config": {},
+            "devices": {"root": {"type": "disk", "pool": "default", "path": "/"}}
+        }),
+    );
+    let socket = scratch.at("arca.sock");
+    let mut serve = start_serve(&config);
+    wait_for_server(&mut serve, &socket);
+    let doctor = secret_of(&secrets, "doctor-1");
+    let (status, body) = post(
+        &socket,
+        &[bearer(doctor)],
+        &call(1, "service_create", json!({"name":"app", "template":"app"})),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(tool_result(&body)["state"], "running");
+
+    let mut link = Serve(Some(
+        arca()
+            .args(["link", "serve", "--config"])
+            .arg(&config)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    wait_for_server(&mut link, &scratch.at("state/.link-control.sock"));
+    let state = arca_link::State::open(scratch.at("state")).unwrap();
+    let deadline = Instant::now() + WAIT;
+    let public = loop {
+        if let Ok(status) = state.status() {
+            break serde_json::to_value(status).unwrap();
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    };
+    let pair = arca()
+        .args(["link", "pair", "--minutes", "3", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(pair.status.success());
+    let issued: Value = serde_json::from_slice(&pair.stdout).unwrap();
+    assert_eq!(issued["endpointId"], public["id"]);
+    assert_eq!(issued["name"], "test-node");
+    assert_eq!(public.as_object().unwrap().len(), 3);
+    let remaining = issued["expires"]
+        .as_u64()
+        .unwrap()
+        .saturating_sub(arca_link::now_ms());
+    assert!((170_000..=180_000).contains(&remaining));
+    let invitation = arca_link::PairLink::parse(issued["link"].as_str().unwrap()).unwrap();
+    assert_eq!(invitation.name, "test-node");
+    let stored = "test-credential-only-for-log-redaction";
+    fs::create_dir_all(scratch.at("state/secrets/app")).unwrap();
+    fs::write(scratch.at("state/secrets/app/key"), stored).unwrap();
+    let credential_line = format!(
+        "started {stored} {doctor} {}",
+        issued["link"].as_str().unwrap()
+    );
+    let console = (0..205)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let console = format!("{console}\n{credential_line}\n{}", "界".repeat(900));
+    rig.fake
+        .set_console_log(arca_netproject::PROJECT, "app", &console);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(45), async {
+            let peer = arca_link::Link::start(
+                arca_link::State::new(scratch.at("peer")).unwrap(),
+                arca_link::Config { name: Some("test-client".into()), ..Default::default() },
+                arca_link::Network::local(),
+            ).await.unwrap();
+            let joined = peer.join(&invitation).await.unwrap();
+            assert_eq!(joined.id, public["id"]);
+            assert!(peer.join(&invitation).await.is_err(), "the link is single-use");
+            let connection = peer.connect("test-node", b"arca/mcp/1").await.unwrap();
+            let call_node = |verb_name, arguments| {
+                let connection = connection.clone();
+                async move {
+                    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+                    let body = call(1, verb_name, arguments);
+                    let request = format!(
+                        "POST /mcp HTTP/1.1\r\nHost: arca\r\nAuthorization: Bearer {doctor}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    send.write_all(request.as_bytes()).await.unwrap();
+                    let bytes = recv.read_to_end(256 * 1024).await.unwrap();
+                    let raw = std::str::from_utf8(&bytes).unwrap();
+                    assert!(raw.starts_with("HTTP/1.1 200"));
+                    assert!(!raw.contains(doctor) && !raw.contains(stored));
+                    let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+                    body.to_owned()
+                }
+            };
+            let status = tool_result(&call_node("arca_status", json!({})).await);
+            for verb_name in ["node_metrics", "alerts_list"] {
+                let reading = tool_result(&call_node(verb_name, json!({})).await);
+                conforming(verb_name, &reading);
+                assert_eq!(reading["node"], status["node"]);
+            }
+            let args = json!({
+                "instances": [{"project": arca_netproject::PROJECT, "name": "app"}],
+                "target": "unknown-target"
+            });
+            let preflight = tool_result(&call_node("instance_move_preflight", args.clone()).await);
+            conforming("instance_move_preflight", &preflight);
+            assert_eq!(preflight["go"], false);
+            assert_eq!(preflight["target"]["reachable"], false);
+            let plan = tool_result(&call_node("instance_move_plan", args).await);
+            conforming("instance_move_plan", &plan);
+            assert_eq!(plan["phase"], "blocked");
+            assert_eq!(plan["digest"], Value::Null);
+            let moves = tool_result(&call_node("instance_move_status", json!({})).await);
+            conforming("instance_move_status", &moves);
+            assert_eq!(moves["moves"], json!([]));
+            let finish = call_node("instance_move_finish", json!({
+                "move": "mv-000000000000", "approval": "invalid", "confirm": true,
+            })).await;
+            assert_eq!(serde_json::from_str::<Value>(&finish).unwrap()["error"]["data"]["refusal"], "NoSuchMove");
+
+            let (mut send, recv) = connection.open_bi().await.unwrap();
+            let request = format!(
+                "GET /v1/services/app/logs?lines=2 HTTP/1.1\r\nHost: arca\r\nAuthorization: Bearer {doctor}\r\n\r\n"
+            );
+            send.write_all(request.as_bytes()).await.unwrap();
+            let mut recv = tokio::io::BufReader::new(recv);
+            let mut raw = String::new();
+            let mut lines = Vec::new();
+            while lines.len() < 2 {
+                let mut line = String::new();
+                assert_ne!(recv.read_line(&mut line).await.unwrap(), 0);
+                if let Some(data) = line.strip_prefix("data: ") {
+                    lines.push(serde_json::from_str::<Value>(data).unwrap());
+                }
+                raw.push_str(&line);
+            }
+            assert!(raw.starts_with("HTTP/1.1 200"));
+            assert!(raw.contains("cache-control: no-store"));
+            assert!(!raw.contains(stored) && !raw.contains(doctor));
+            assert!(!raw.contains(issued["link"].as_str().unwrap()));
+            assert_eq!(lines[0]["line"], "started [secret] [secret] [secret]");
+            assert_eq!(lines[0]["source"], "console");
+            assert_eq!(lines[1]["truncated"], true);
+            assert_eq!(lines[1]["line"].as_str().unwrap().len(), 1_998);
+            rig.fake.set_console_log(arca_netproject::PROJECT, "app", &format!("{console}\nnext line"));
+            loop {
+                let mut line = String::new();
+                assert_ne!(recv.read_line(&mut line).await.unwrap(), 0);
+                if let Some(data) = line.strip_prefix("data: ") {
+                    let data: Value = serde_json::from_str(data).unwrap();
+                    assert_eq!(data["line"], "next line");
+                    break;
+                }
+            }
+            // The response direction can be cancelled while the request is kept
+            // open. The proxy releases the upstream direction on cancellation.
+            recv.into_inner().stop(0_u32.into()).unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped())
+                .await.expect("the forwarding task closed").expect("request stream status");
+            peer.shutdown().await;
+        }).await.expect("node link test finished");
+    });
+    let peers = arca()
+        .args(["link", "peers", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(peers.status.success());
+    let peers: Value = serde_json::from_slice(&peers.stdout).unwrap();
+    assert_eq!(peers[0]["name"], "test-client");
+    assert!(peers[0].get("ticket").is_none());
+    assert!(link.terminate().success());
+    assert!(serve.terminate().success());
+}

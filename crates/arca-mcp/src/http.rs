@@ -69,6 +69,8 @@ use crate::jsonrpc;
 use crate::tools::{CallError, LinkedNodes, ToolHandler};
 use crate::version::{Mirrored, Mirrors};
 
+mod logs;
+
 /// The most body bytes one request may carry.
 const MAX_BODY_BYTES: usize = 64 * 1024;
 /// The most connections one listener serves at once. A connection past the cap waits in the kernel's backlog.
@@ -407,6 +409,15 @@ impl Server {
                         serve_post(state, handler, tool, uri, headers)
                     },
                 ),
+            );
+        }
+        if self.handlers.contains_key("service_logs") {
+            let slots = Arc::new(Semaphore::new(logs::STREAMS));
+            router = router.route(
+                logs::PATH,
+                get(move |state, headers, path, query| {
+                    logs::serve(state, slots, headers, path, query)
+                }),
             );
         }
         router

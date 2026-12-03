@@ -1150,11 +1150,21 @@ fn nvidia_reason(error: &gpu::NvidiaError) -> String {
 /// Without minutes the window is [`DEFAULT_MINUTES`].
 pub fn node_metrics(s: &Sampler<impl IncusRead>, minutes: Option<u32>, now_ms: u64) -> Value {
     let minutes = minutes.unwrap_or(DEFAULT_MINUTES);
+    metrics_row(s.latest(), &s.history(minutes), minutes, now_ms)
+}
+
+/// The JSON shape shared by a live sampler and a published sample window.
+pub fn metrics_row(
+    latest: Option<&HostSample>,
+    window: &[HostSample],
+    minutes: u32,
+    now_ms: u64,
+) -> Value {
     json!({
         "at": now_ms,
         "minutes": minutes,
-        "latest": s.latest(),
-        "mean": mean(&s.history(minutes)),
+        "latest": latest,
+        "mean": mean(window),
     })
 }
 

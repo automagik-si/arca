@@ -402,10 +402,8 @@ pub(crate) fn remove(node: &NodeConfig, config: &ServiceConfig) -> Result<(), Ca
     Ok(())
 }
 
-pub(crate) fn logs(node: &NodeConfig, config: &ServiceConfig, lines: usize) -> Value {
-    let text = fs::read_to_string(state_dir(node, config).join("progress")).unwrap_or_default();
-    let lines: Vec<&str> = text.lines().rev().take(lines).collect();
-    json!({ "lines": lines.into_iter().rev().collect::<Vec<_>>(), "source": "console" })
+pub(crate) fn log_text(node: &NodeConfig, config: &ServiceConfig) -> String {
+    fs::read_to_string(state_dir(node, config).join("progress")).unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -1998,6 +1998,9 @@
             },
             "minutes": {
               "type": "integer"
+            },
+            "node": {
+              "type": "string"
             }
           },
           "required": [
@@ -5530,6 +5533,9 @@
         "name": "result",
         "schema": {
           "properties": {
+            "at": {
+              "type": "integer"
+            },
             "commitMs": {
               "type": [
                 "integer",
@@ -5642,6 +5648,9 @@
               "type": "array"
             },
             "healthLine": {
+              "type": "string"
+            },
+            "node": {
               "type": "string"
             },
             "resolvedRecent": {
@@ -15163,6 +15172,9 @@
         "name": "result",
         "schema": {
           "properties": {
+            "go": {
+              "type": "boolean"
+            },
             "live": {
               "type": "boolean"
             },
@@ -15604,6 +15616,13 @@
             "message": {
               "type": "string"
             },
+            "phase": {
+              "enum": [
+                "planned",
+                "blocked"
+              ],
+              "type": "string"
+            },
             "plan": {
               "type": [
                 "object",
@@ -15819,6 +15838,52 @@
                           "type": "string"
                         },
                         "type": "array"
+                      },
+                      "outcome": {
+                        "properties": {
+                          "at": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "deleted": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "kept": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "phase": {
+                            "enum": [
+                              "finished",
+                              "partly_finished"
+                            ],
+                            "type": "string"
+                          },
+                          "snapshotsDeleted": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "phase",
+                          "at",
+                          "deleted",
+                          "kept",
+                          "snapshotsDeleted"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
                       },
                       "reason": {
                         "type": "string"
@@ -16085,6 +16150,9 @@
         "name": "result",
         "schema": {
           "properties": {
+            "at": {
+              "type": "integer"
+            },
             "deleted": {
               "items": {
                 "type": "string"
@@ -16101,6 +16169,13 @@
               "type": "string"
             },
             "move": {
+              "type": "string"
+            },
+            "phase": {
+              "enum": [
+                "finished",
+                "partly_finished"
+              ],
               "type": "string"
             },
             "snapshotsDeleted": {

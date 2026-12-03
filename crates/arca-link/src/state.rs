@@ -82,12 +82,19 @@ pub(crate) struct Snapshot {
     pub removed: Vec<Removed>,
 }
 
-#[derive(Serialize, Deserialize)]
+/// The running link's public identity. The address ticket is only used for pairing.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
     pub pid: u32,
     pub id: String,
-    pub ticket: String,
     pub name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RunningEndpoint {
+    #[serde(flatten)]
+    pub status: Status,
+    pub ticket: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -383,6 +390,10 @@ impl State {
     }
 
     pub fn status(&self) -> Result<Status> {
+        Ok(self.running_endpoint()?.status)
+    }
+
+    pub(crate) fn running_endpoint(&self) -> Result<RunningEndpoint> {
         let running = {
             let _gate = self.serve_gate()?;
             let lock = self.open_lock(".link-serve.lock")?;

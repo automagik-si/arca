@@ -27,7 +27,7 @@ use arca_kernel::plugin::EffectRefusal;
 use arca_mcp::{CallError, Caller, GetHandler, GetReply, TokenStore, ToolHandler};
 use arca_metrics::{
     DEFAULT_MINUTES, HostModeChoice, HostSample, MODE_PROBE_TIMEOUT, ModeRetry, OsUpdate, Sampler,
-    SamplerConfig, choose_host_mode, mean,
+    SamplerConfig, choose_host_mode, metrics_row,
 };
 use arca_providers::ReadOnlyIncusProvider;
 use arca_reconcile::{Outcome, PLAN_TTL_MS};
@@ -480,21 +480,6 @@ pub fn window_of(samples: &[HostSample], minutes: u32) -> Vec<HostSample> {
         .collect()
 }
 
-/// The `node_metrics` result: the newest sample, and the mean of `window`. Before any sample exists both are null.
-pub fn metrics_row(
-    latest: Option<&HostSample>,
-    window: &[HostSample],
-    minutes: u32,
-    now: u64,
-) -> Value {
-    json!({
-        "at": now,
-        "minutes": minutes,
-        "latest": latest,
-        "mean": mean(window),
-    })
-}
-
 /// The `metrics --json` result of a run: the newest sample, and the mean over every sample the run took, so the mean covers
 /// the whole run even when the run is a minute long. The window it prints is one minute.
 pub fn run_row<R: IncusRead>(sampler: &Sampler<R>, now: u64) -> Value {
@@ -879,6 +864,7 @@ impl ToolHandler for StatusHandler {
 /// published, so it never waits on Incus.
 pub struct MetricsHandler {
     pub published: Published,
+    pub node: String,
 }
 
 impl ToolHandler for MetricsHandler {
@@ -889,12 +875,14 @@ impl ToolHandler for MetricsHandler {
             .and_then(|m| u32::try_from(m).ok())
             .unwrap_or(DEFAULT_MINUTES);
         let samples = self.published.current();
-        Ok(metrics_row(
+        let mut row = metrics_row(
             samples.last(),
             &window_of(&samples, minutes),
             minutes,
             now_ms(),
-        ))
+        );
+        row["node"] = json!(self.node);
+        Ok(row)
     }
 }
 
@@ -1074,6 +1062,8 @@ impl ToolHandler for AlertsHandler {
             (None, None) => None,
         };
         Ok(json!({
+            "node": self.node,
+            "at": now,
             "firing": firing,
             "unknown": unknown,
             "disabled": snapshot.disabled,
@@ -3569,6 +3559,7 @@ mod tests {
             ])))),
             metrics: Arc::new(MetricsHandler {
                 published: Published::default(),
+                node: "example".into(),
             }),
             service_list: Arc::new(Reads(Mutex::new(VecDeque::from([json!({
                 "services": [{"name": "example-program", "state": "recorded", "ipv4": "192.0.2.10"}],
@@ -9387,7 +9378,10 @@ impl ServiceHandler {
                     return Err(service_not_found(format!("service {name}: not found")));
                 };
                 if config.backend.is_some() {
-                    return Ok(crate::workspace::logs(&self.cfg, &config, lines as usize));
+                    let text = crate::workspace::log_text(&self.cfg, &config);
+                    let secrets = service_secret_values(&self.cfg.state_dir.join("secrets"));
+                    let lines = crate::service::log_tail(&text, &secrets, false, lines as usize);
+                    return Ok(json!({ "lines": lines, "source": "console" }));
                 }
                 let row =
                     service_live_in(&rows, &config.project, &config.instance).ok_or_else(|| {
@@ -9464,42 +9458,11 @@ impl ServiceHandler {
                         secrets.push(value.to_string());
                     }
                 }
-                // A PEM block is hidden whole before the log is cut into lines: cut first, its lines are no longer
-                // one block. Each line is then cleaned and hidden again, a secret of several lines line by line.
                 // The edge console can still contain sign-in links after its tailnet is cleared.
                 let connector =
                     crate::reach::kind(&self.cfg, &config).is_some() || config.edge.is_some();
-                let identifiers = if connector {
-                    crate::reach::connector_log_identifiers(&text)
-                } else {
-                    Vec::new()
-                };
-                let (text, hidden) = if connector {
-                    crate::reach::connector_log(&text, &secrets)
-                } else {
-                    (
-                        crate::service::redact_blocks(&text),
-                        crate::service::values_to_hide(&secrets),
-                    )
-                };
-                let mut lines_out = Vec::new();
-                for line in text.split(['\n', '\r']) {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let clean = crate::service::clean_log(line);
-                    if !clean.is_empty() {
-                        let hidden = crate::service::redact_hidden(&clean, &hidden);
-                        lines_out.push(json!(if connector {
-                            let finished = crate::reach::finish_connector_log(&hidden);
-                            crate::reach::redact_connector_identifiers(&finished, &identifiers)
-                        } else {
-                            hidden
-                        }));
-                    }
-                }
-                let start = lines_out.len().saturating_sub(lines as usize);
-                let mut answer = json!({ "lines": &lines_out[start..], "source": source });
+                let lines = crate::service::log_tail(&text, &secrets, connector, lines as usize);
+                let mut answer = json!({ "lines": lines, "source": source });
                 if let Some(why) = not_read {
                     answer["journalNotRead"] = json!(why);
                 }
