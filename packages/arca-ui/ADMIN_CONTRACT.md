@@ -1,17 +1,17 @@
-# Stage 1 Admin Core API
+# Admin API
 
 Serve `dist/admin/index.html` at `/admin` and `/admin/`, the admin scripts and styles at `/admin/app.js` and `/admin/app.css`, and `dist/shared/*` at `/shared/*`. Serve all API routes below on the same HTTPS origin under `/admin/api`. The bundle is static. It uses the browser's cookie session and makes no background requests to the identity provider or a CDN.
 
 ## Session, errors, and writes
 
-The UI calls `GET /session` first. An authenticated owner receives `{"data":{"role":"owner"}}`. Every API endpoint, including the log stream, independently verifies the session and owner role. All API responses use `Cache-Control: no-store`.
+The UI calls `GET /session` first. An authenticated owner receives `{"data":{"role":"owner"}}`. Each operation independently verifies the session and owner role. Sign-out is available to any authenticated session. All API responses use `Cache-Control: no-store`.
 
 | HTTP | Meaning |
 | --- | --- |
 | 200 | Successful JSON read or write. JSON responses use `Content-Type: application/json` and the envelope `{"data":…}`. Lists expose `data.items` and return an empty array when there are no records. |
 | 202 | A write was accepted asynchronously. The response uses the same JSON envelope. For writes, return an acknowledgement such as `{"data":{"accepted":true}}`. |
 | 401 | Missing or expired session. Use `Unauthenticated` and optionally include `error.signInUrl` pointing to an HTTPS entry point on `id.automagik.si`. The user follows that link to start sign-in. The service handles session creation and the return to `/admin`. |
-| 403 | Authenticated non-owner. Use `Forbidden`. The UI clears the current view and shows the owner-only refusal. |
+| 403 | Authenticated non-owner. Use `Forbidden`. The UI clears the current view and shows the owner-only refusal with **Sair**. |
 | 404 | The requested resource does not exist. Use `NotFound`. |
 | 409 | The operation conflicts with current state. Examples include `Conflict`, `StaleRevision`, `StalePtax`, and `OverrideBelowCost`. A stale revision or quote requires refreshing the corresponding tab. |
 | 422 | Syntactically valid request with invalid input. Use `ValidationError`. |
@@ -20,6 +20,14 @@ The UI calls `GET /session` first. An authenticated owner receives `{"data":{"ro
 Errors use `{"error":{"code":"Conflict","message":"A operação conflita com o estado atual."}}`. The message is safe for operators and can be displayed as plain text. Keep cookies, credentials, sensitive request data, raw exceptions, and stack traces out of error envelopes. API routes return status codes with JSON error envelopes, including when authentication fails.
 
 POST requests accept JSON objects only, with `Content-Type: application/json`, an `Idempotency-Key` UUID, and same-origin session cookies. The service checks the `Origin` before mutating, authorizes each write, and deduplicates by owner, operation, and idempotency key. Replaying an accepted request with the same key and payload returns the same acknowledgement without applying the write again. The bundle reuses the key for an unchanged submission within the open form and refreshes the corresponding tab after acknowledgement. IDs identify resources and are opaque, nonempty strings usable as path segments. Timestamps use RFC 3339 and dates use `YYYY-MM-DD`. Money uses integer minor units, with `USD` or `BRL` specified wherever the currency can vary.
+
+`POST /signout` takes `{}` and ends the current cookie session. Return an acknowledgement and expire the session cookie for both owner and non-owner sessions. The handler must check the origin and session without requiring the owner role. The UI clears the workspace after acknowledgement or a 401 and uses the sign-in URL from the response or from a fresh 401 on `GET /session`.
+
+### Owner approvals
+
+For operations that require a passkey, the initial response includes `{approvalId, publicKey, statement, says}`. The browser presents a confirmation and requests a WebAuthn assertion using `publicKey`, the JSON form of `PublicKeyCredentialRequestOptions`. It sends `{assertion}` to `POST /approvals/{approvalId}` and refreshes only when the operation completes. For secret changes it uses fixed confirmation text and generic errors. The service keeps secret values out of approval data.
+
+A long-running call may return HTTP 202 with `{state: "working", poll}`. The UI reads the same-origin `GET /operations/{id}` or `GET /approvals/{id}` path named in `poll` until the terminal response. Return `{state: "done", …}` on completion, `{state: "failed", …}` on failure, or `{refused: "capacity"}` when a project cannot be placed. An operation that already completed may return `state: "done"` directly. An operation with no passkey step may return the standard acknowledgement.
 
 ## Visão Geral
 
@@ -78,9 +86,21 @@ data: {}
 
 | Method and path | Request and response |
 | --- | --- |
-| `GET /customers` | Returns `{items, ptax}`. Each account has `{id, name, status, currency, balanceMinor}`. Status is `active`, `low`, or `suspended`. `ptax` is `{id, date, brlPerUsd}` for the current BCB PTAX quote, or `null` if unavailable. |
+| `GET /customers` | Returns `{items, ptax}`. Each account has `{id, name, status, currency, balanceMinor}`. Status is `pending`, `active`, `low`, `suspended`, or `closed`. `ptax` is `{id, date, brlPerUsd}` for the current BCB PTAX quote, or `null` if unavailable. |
+| `GET /customers/{id}` | Returns account details including `projects: [{id, name, state, size}]` and optional `closeBlock` as a plain-text reason the account cannot be closed. A project can be `ready`, `waiting_room`, or `declined`. Older responses may include the project array on the customer list item. |
+| `GET /requests` | Returns `{requests}` (also accepts `{items}`). A signup has `{kind: "person", customerId, displayName, requestedAt}`. A size request has `{kind: "size", projectId, name, customerId, displayName, size}`. The size has `{name, title, vcpu, memoryGb, diskGb}`. The UI skips unfamiliar request kinds. |
+| `GET /removals` | Returns `{removals}` (also accepts `{items}`). Each item has `{id, customerId, displayName, project: {id, name}, service, parts, byOwner}`. A null `service` identifies a whole-project removal. Each part can include `name` and `title`. |
+| `POST /customers/{id}/approve` | `{}` approves a pending signup. |
+| `POST /projects/{id}/approve-size` | `{}` approves a pending size request. |
+| `POST /projects/{id}/decline-size` | `{}` declines a pending size request. Return an acknowledgement or `{state: "declined"}`. |
+| `POST /removals/{id}/approve` | `{}` approves the selected removal request. |
+| `POST /removals/{id}/decline` | `{}` declines the selected removal request. Return an acknowledgement or `{state: "declined"}`. |
+| `POST /projects/{id}/remove` | `{idempotencyKey}` requests direct removal of the project and its resources. The body key matches the header. The UI requires explicit confirmation before sending. |
+| `POST /customers/{id}/close` | `{}` closes the account if eligible. The UI requires explicit confirmation before sending. The service revalidates the account and any balance write-off when applying the action. |
 | `GET /customers/{id}/ledger` | Each item has `{id, description, amountMinor, balanceMinor, createdAt, ptaxDate}` in account currency. `amountMinor` is signed. `ptaxDate` is nullable. Return newest first. |
 | `POST /customers/{id}/credits` | `{amountBrlMinor, ptaxId}` grants a positive amount using that BCB quote. The UI shows an estimate. The service validates freshness, rounds the authoritative conversion to the account's minor units, and records the grant and quote in the ledger atomically. Return an acknowledgement. |
+
+The UI reads both queues when the owner opens **Solicitações pendentes** or a customer detail panel. For each queue, a 404 or empty response may stand for an unavailable or empty queue. The account panel filters requests by customer ID. Pending accounts in `GET /customers` can also populate the signup queue.
 
 ## Convites
 
@@ -88,8 +108,18 @@ data: {}
 
 `POST /invites` takes `{name, creditBrlMinor, createAutomagik}` and returns an acknowledgement. The service creates a single-use invite, applies its nonnegative BRL credit at most once on redemption, and applies the Automagik option when requested.
 
+`POST /invites/{id}/revoke` takes `{}`. Revocation disables redemption of a pending invite. The UI requires confirmation, then refreshes the invite list after acknowledgement.
+
 ## Configurações
 
 `GET /settings` returns `{projectLimit, secretPresence}`. `projectLimit` is an integer per account or `null`. `secretPresence` maps `identity`, `workspaceKeys` and `billing` to booleans. Omit unknown indicators. Return presence flags only.
+
+`POST /settings` takes `{projectLimit}`, a positive integer or `null` to remove the limit. The service validates the limit and returns an acknowledgement or an owner approval.
+
+`GET /secrets` returns `{secrets}` (also accepts `{items}`). Each slot has `{name, title, set, onNode, needed, pendingRestart}`. The last four fields are booleans. `set` and `onNode` indicate whether a value is configured, `needed` signals that configuration is required, and `pendingRestart` signals that the tunnel restart is available. The optional boolean `restartUnclear` indicates that a requested restart has not been confirmed. The UI reads this endpoint when the owner opens **Gerenciar segredos da nuvem**. A 404 leaves the `secretPresence` indicators available.
+
+`POST /secrets/{name}` takes `{value, idempotencyKey}` and sets or replaces a secret. The body key matches the header. Send the secret value only in this request body. Return an acknowledgement or an approval. Exclude secret values from responses, errors, statements, and logs.
+
+`POST /secrets/{name}/restart` takes `{}` and applies the saved secret by restarting the tunnel. The UI asks for confirmation and surfaces the refreshed status.
 
 `POST /workspace-keys/rotate` takes `{}` and returns an acknowledgement. The service activates the replacement keys and invalidates the prior keys. Neither response contains key contents, prefixes, or fingerprints.

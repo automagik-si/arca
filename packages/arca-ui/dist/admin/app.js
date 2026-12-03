@@ -960,6 +960,8 @@ const states = {
   info: ['Informativa', 'work'], open: ['Aberto', 'warn'], resolved: ['Resolvido', 'ready'],
   assumed: ['Assumido', 'warn'], confirmed: ['Confirmado', 'ready'],
   active: ['Ativo', 'ready'], low: ['Saldo baixo', 'warn'], suspended: ['Suspenso', 'bad'],
+  ready: ['Disponível', 'ready'], waiting_room: ['Aguardando aprovação', 'work'],
+  declined: ['Recusado', 'neutral'], closed: ['Encerrado', 'neutral'],
   pending: ['Pendente', 'work'], used: ['Utilizado', 'neutral'],
   expired: ['Expirado', 'neutral'], revoked: ['Revogado', 'neutral'],
   healthy: ['Saudável', 'ready'], degraded: ['Degradado', 'warn'], down: ['Indisponível', 'bad'],
@@ -1007,11 +1009,11 @@ export function identityUrl(value) {
   return url?.origin === ID_ORIGIN ? url.href : ID_ORIGIN + '/';
 }
 
-function resource(collection, id, action) {
+function resource(collection, id, action = '') {
   if (typeof id !== 'string' || !id || id === '.' || id === '..') {
     throw new Error('Identificador inválido.');
   }
-  return collection + '/' + encodeURIComponent(id) + '/' + action;
+  return collection + '/' + encodeURIComponent(id) + (action ? '/' + action : '');
 }
 
 class AdminApiError extends Error {
@@ -1054,7 +1056,7 @@ async function request(path, { body, signal, stream = false, idempotencyKey, met
   return payload.data;
 }
 
-function mutation(path, options) {
+function mutation(path, { bodyKey = false, ...options } = {}) {
   let previousBody;
   let idempotencyKey;
   return (body) => {
@@ -1063,13 +1065,55 @@ function mutation(path, options) {
       idempotencyKey = crypto.randomUUID();
       previousBody = serialized;
     }
-    return request(path, { ...options, body, idempotencyKey });
+    return request(path, { ...options, body: bodyKey ? { ...body, idempotencyKey } : body, idempotencyKey });
   };
 }
 
 function list(value) {
   if (!Array.isArray(value)) throw new Error('Lista inválida na resposta da API.');
   return value;
+}
+
+async function optionalRead(path, signal) {
+  try {
+    return await request(path, { signal });
+  } catch (error) {
+    if (error.status === 404) return null;
+    throw error;
+  }
+}
+
+async function ownerResult(result, signal) {
+  if (result?.state === 'working') {
+    const poll = /^\/admin\/api\/((?:operations|approvals)\/[A-Za-z0-9_-]+)$/.exec(result.poll);
+    if (!poll) throw new Error('Resposta inesperada da API.');
+    for (let attempt = 0; attempt < 120 && result?.state === 'working'; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      result = await request(poll[1], { signal });
+    }
+  }
+  if (result?.refused === 'capacity') throw new Error('Capacidade insuficiente para aprovar o tamanho.');
+  if (result?.refused || result?.state === 'failed' || result?.state === 'refused') {
+    throw new Error('A operação foi recusada. Atualize os dados e tente novamente.');
+  }
+  if (result?.approvalId || result?.accepted === true ||
+      ['done', 'declined', 'revoked', 'used', 'expired'].includes(result?.state)) return result;
+  throw new Error('Não foi possível confirmar o resultado. Atualize os dados antes de tentar novamente.');
+}
+
+async function ownerAssertion(publicKey, signal) {
+  const credential = globalThis.PublicKeyCredential;
+  if (!credential?.parseRequestOptionsFromJSON || !navigator.credentials) {
+    throw new Error('Este navegador não oferece suporte a chaves de acesso.');
+  }
+  try {
+    const assertion = await navigator.credentials.get({
+      publicKey: credential.parseRequestOptionsFromJSON(publicKey), signal,
+    });
+    return assertion.toJSON();
+  } catch {
+    throw new Error('Não foi possível confirmar com a chave de acesso.');
+  }
 }
 
 export async function* logEvents(body) {
@@ -1113,6 +1157,10 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
   const content = byId('content');
   const details = byId('details');
   const modal = byId('modal');
+  const signOutButton = byId('sign-out');
+  const sessionActions = signOutButton.parentElement;
+  const sessionError = byId('session-error');
+  const endSession = mutation('signout');
 
   let active = 'overview';
   let activeRead;
@@ -1121,6 +1169,7 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
   let fieldCount = 0;
   let currency = 'USD';
   let priceRevision;
+  const openSections = new Set();
   const priceEdits = new Map();
   const links = new Map();
 
@@ -1291,22 +1340,57 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
     modal.replaceChildren();
     navigation.hidden = true;
     byId('session-label').hidden = true;
+    signOutButton.hidden = error.status === 401;
+    sessionError.hidden = true;
+    sessionError.textContent = '';
     actions.replaceChildren();
     notice.textContent = '';
     priceEdits.clear();
     priceRevision = undefined;
+    openSections.clear();
     title.textContent = 'Administração';
     title.focus();
     content.setAttribute('aria-busy', 'false');
     if (error.status === 401) {
+      sessionActions.append(signOutButton);
       const signIn = node('a', 'arca-button arca-button-primary', 'Entrar com Automagik ID');
       signIn.href = identityUrl(error.signInUrl);
       content.replaceChildren(stateBlock('Sessão necessária', 'Entre com sua conta Automagik ID para continuar.', signIn));
     } else {
-      content.replaceChildren(stateBlock('Acesso restrito', 'Somente o proprietário pode acessar a administração.'));
+      content.replaceChildren(stateBlock('Acesso restrito', 'Somente o proprietário pode acessar a administração.', signOutButton));
     }
     return true;
   }
+
+  signOutButton.addEventListener('click', async () => {
+    signOutButton.disabled = true;
+    sessionError.hidden = true;
+    let signedOut;
+    try {
+      signedOut = await endSession({});
+      if (signedOut?.accepted !== true && signedOut?.state !== 'signed_out') {
+        throw new Error('Resposta inesperada da API.');
+      }
+    } catch (error) {
+      if (error.status === 401) {
+        authFailure(error);
+      } else {
+        sessionError.textContent = 'Não foi possível sair. Tente novamente.';
+        sessionError.hidden = false;
+      }
+      return;
+    } finally {
+      signOutButton.disabled = false;
+    }
+    authFailure(new AdminApiError(401, signedOut));
+    if (signedOut?.signInUrl) return;
+    const signIn = content.querySelector('a');
+    try {
+      await request('session');
+    } catch (error) {
+      if (error.status === 401 && signIn.isConnected) signIn.href = identityUrl(error.signInUrl);
+    }
+  });
 
   async function authenticate() {
     content.setAttribute('aria-busy', 'true');
@@ -1316,6 +1400,8 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
       if (session?.role !== 'owner') throw new AdminApiError(403);
       navigation.hidden = false;
       byId('session-label').hidden = false;
+      sessionActions.append(signOutButton);
+      signOutButton.hidden = false;
       chief.enable();
       await load('overview');
     } catch (error) {
@@ -1388,10 +1474,11 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
       controls.disabled = true;
       form.setAttribute('aria-busy', 'true');
       error.textContent = '';
+      let result;
       try {
-        await submit();
+        result = await submit();
       } catch (reason) {
-        if (!authFailure(reason)) {
+        if (form.isConnected && !authFailure(reason)) {
           error.textContent = privateView ? 'Não foi possível concluir a ação. Tente novamente.' : reason.message;
         }
         return;
@@ -1399,8 +1486,10 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
         controls.disabled = false;
         form.removeAttribute('aria-busy');
       }
-      modal.close();
-      onSuccess?.();
+      if (form.isConnected) {
+        modal.close();
+        onSuccess?.(result);
+      }
     });
     modal.replaceChildren(form);
     modal.showModal();
@@ -1415,6 +1504,77 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
     const submit = mutation(path);
     modalForm(label, node('p', 'arca-muted', explanation), [], 'Confirmar',
       () => submit({}), () => reloadAfter(success), privateView);
+  }
+
+  function ownerForm({ label, explanation, path, success, fields = [], read = () => ({}),
+    submitLabel = 'Confirmar', privateView = false, bodyKey = false, clear }) {
+    const { signal } = activeRead;
+    const submit = mutation(path, { signal, bodyKey });
+    function completed(result) {
+      const inviteStatus = result.invite?.state ?? result.state;
+      const message = inviteStatus === 'used' ? 'O convite já foi utilizado.'
+        : inviteStatus === 'expired' ? 'O convite já expirou.' : success;
+      reloadAfter(result.state === 'done' && typeof result.says === 'string' && !privateView ? result.says : message);
+    }
+    modalForm(label, node('p', 'arca-muted', explanation), fields, submitLabel,
+      async () => {
+        const result = await ownerResult(await submit(read()), signal);
+        if (result.approvalId) {
+          if (!result.publicKey || typeof result.statement !== 'string' || !/[^\s\p{C}]/u.test(result.statement)) {
+            throw new Error('A API não enviou uma solicitação válida para assinatura.');
+          }
+          resource('approvals', result.approvalId);
+        }
+        clear?.();
+        return result;
+      }, (result) => {
+        if (!result.approvalId) {
+          completed(result);
+          return;
+        }
+        const finish = mutation(resource('approvals', result.approvalId), { signal });
+        const statement = privateView ? explanation : result.statement.replace(/\p{C}/gu, (character) =>
+          '[U+' + character.codePointAt(0).toString(16).toUpperCase().padStart(4, '0') + ']');
+        const publicSummary = !privateView && typeof result.says === 'string' && result.says !== result.statement;
+        let assertion;
+        modalForm('Confirmar com chave de acesso', node('p', 'arca-muted', publicSummary ? result.says : null),
+          [node('p', 'arca-muted', statement)], 'Usar chave de acesso', async () => {
+            assertion ??= await ownerAssertion(result.publicKey, signal);
+            const completed = await ownerResult(await finish({ assertion }), signal);
+            if (completed.approvalId) throw new Error('A confirmação da operação ainda está pendente.');
+            return completed;
+          }, completed, privateView);
+      }, privateView);
+  }
+
+  function optionalSection(key, label, signal, render, privateView = false) {
+    const body = node('div', 'content');
+    const disclosure = wrap('details', 'panel', [node('summary', '', label), body]);
+    disclosure.open = openSections.has(key);
+    async function read() {
+      body.replaceChildren(loading());
+      try {
+        await render(body, signal);
+      } catch (error) {
+        if (!signal.aborted && !authFailure(error)) {
+          body.replaceChildren(failure(error, () => void read(), privateView));
+        }
+      }
+    }
+    let loaded = false;
+    disclosure.addEventListener('toggle', () => {
+      if (signal.aborted) return;
+      if (disclosure.open) {
+        openSections.add(key);
+        if (!loaded) {
+          loaded = true;
+          void read();
+        }
+      } else {
+        openSections.delete(key);
+      }
+    });
+    return disclosure;
   }
 
   function meter(label, value, maximum = 100) {
@@ -1775,22 +1935,162 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
       }, () => reloadAfter('Crédito concedido.'));
   }
 
-  function customers(data) {
+  async function readItems(path, key, signal) {
+    const data = await optionalRead(path, signal);
+    return list(data?.[key] ?? data?.items ?? []);
+  }
+
+  function queueLine(label, detail, controls) {
+    return wrap('li', 'health-line', [
+      wrap('div', '', [node('strong', '', label), node('span', 'subtle', detail)]),
+      wrap('div', 'actions', controls),
+    ]);
+  }
+
+  function queuePanel(label, rows) {
+    return panel(label, wrap('ul', 'health-list', rows));
+  }
+
+  function requestQueues(requests, removals, pendingCustomers = []) {
+    const signups = new Map(pendingCustomers.map(({ id, name }) => [id, { customerId: id, displayName: name }]));
+    const sizes = [];
+    for (const item of requests) {
+      if (item.kind === 'person') signups.set(item.customerId, item);
+      if (item.kind === 'size') sizes.push(item);
+    }
+    const approvals = [...signups.values()].map((item) => queueLine(
+      item.displayName, [item.customerId, date(item.requestedAt)].join(' · '), [
+        button('Aprovar cadastro', () => ownerForm({
+          label: 'Aprovar cadastro', explanation: 'Aprovar o cadastro de ' + item.displayName + '?',
+          path: resource('customers', item.customerId, 'approve'), success: 'Cadastro aprovado.',
+        })),
+      ]));
+    const sizeRows = sizes.map((item) => {
+      const size = item.size?.title ?? item.size?.name;
+      const subject = item.name + ' · ' + item.displayName;
+      const resources = [size, item.size?.vcpu != null ? item.size.vcpu + ' vCPU' : null,
+        item.size?.memoryGb != null ? item.size.memoryGb + ' GiB de RAM' : null,
+        item.size?.diskGb != null ? item.size.diskGb + ' GiB de disco' : null].filter(Boolean).join(' · ');
+      return queueLine(subject, resources, [
+        button('Aprovar tamanho', () => ownerForm({
+          label: 'Aprovar tamanho', explanation: subject + ' · ' + resources,
+          path: resource('projects', item.projectId, 'approve-size'), success: 'Tamanho aprovado.',
+        })),
+        button('Recusar tamanho', () => ownerForm({
+          label: 'Recusar tamanho', explanation: 'Recusar o tamanho solicitado para ' + subject + '?',
+          path: resource('projects', item.projectId, 'decline-size'), success: 'Pedido de tamanho recusado.',
+        })),
+      ]);
+    });
+    const removalRows = removals.map((item) => {
+      const project = item.project?.name;
+      const target = item.service ? item.service + ' · ' + project : project + ' (projeto inteiro)';
+      const parts = (item.parts ?? []).map(({ title, name }) => title ?? name);
+      const source = item.byOwner ? 'Solicitada pelo proprietário' : item.displayName;
+      return queueLine(target, [source, ...parts].join(' · '), [
+        button('Aprovar remoção', () => ownerForm({
+          label: 'Aprovar remoção', explanation: 'A remoção de ' + target + ' apaga os recursos selecionados. Continuar?',
+          path: resource('removals', item.id, 'approve'), success: 'Remoção aprovada.',
+        })),
+        button('Recusar remoção', () => ownerForm({
+          label: 'Recusar remoção', explanation: 'Recusar a remoção de ' + target + '?',
+          path: resource('removals', item.id, 'decline'), success: 'Pedido de remoção recusado.',
+        })),
+      ]);
+    });
+    return [
+      ['Cadastros pendentes', approvals], ['Pedidos de tamanho', sizeRows], ['Pedidos de remoção', removalRows],
+    ].filter(([, rows]) => rows.length).map(([label, rows]) => queuePanel(label, rows));
+  }
+
+  function pendingSignup(item) {
+    return ['pending', 'waiting'].includes(item.status);
+  }
+
+  function showCustomer(item, trigger) {
+    const { body, signal } = openDetails('Cliente · ' + item.name, trigger);
+    const overview = facts([['Conta', node('span', '', item.id)], ['Estado', badge(pendingSignup(item) ? 'pending' : item.status)],
+      ['Saldo', money(item.balanceMinor, item.currency)]]);
+    const projects = node('div', 'content');
+    const requests = node('div', 'content');
+    body.append(overview, projects, requests);
+    void readProjects();
+    void readPending();
+
+    async function readProjects() {
+      projects.replaceChildren(loading('Carregando projetos…'));
+      try {
+        const data = await optionalRead(resource('customers', item.id), signal);
+        if (signal.aborted) return;
+        const rows = list(data?.projects ?? item.projects ?? []).map((project) => {
+          const state = project.state ?? project.status;
+          const controls = ['waiting_room', 'declined', 'pending'].includes(state) ? [] : [
+            button('Remover projeto', () => ownerForm({
+              label: 'Remover projeto', explanation: 'Remover permanentemente ' + project.name + ' e todos os seus recursos?',
+              path: resource('projects', project.id, 'remove'), success: 'Projeto removido.', bodyKey: true,
+            })),
+          ];
+          return queueLine(project.name, [project.size?.title, states[state]?.[0]].filter(Boolean).join(' · '), controls);
+        });
+        projects.replaceChildren(rows.length ? queuePanel('Projetos', rows) :
+          panel('Projetos', empty('Nenhum projeto listado.')));
+        const closeBlock = data?.closeBlock ?? item.closeBlock;
+        if (typeof closeBlock === 'string' && closeBlock) {
+          projects.append(node('p', 'arca-muted', closeBlock));
+        } else if (item.status !== 'closed' && data?.state !== 'closed') {
+          projects.append(wrap('div', 'actions', [button('Encerrar conta', () => ownerForm({
+            label: 'Encerrar conta', explanation: 'Encerrar permanentemente a conta de ' + item.name +
+              '? O saldo restante poderá ser baixado.',
+            path: resource('customers', item.id, 'close'), success: 'Conta encerrada.',
+          }))]));
+        }
+      } catch (error) {
+        if (!signal.aborted && !authFailure(error)) projects.replaceChildren(failure(error, readProjects));
+      }
+    }
+
+    async function readPending() {
+      requests.replaceChildren(loading('Carregando solicitações…'));
+      try {
+        const [waiting, removals] = await Promise.all([
+          readItems('requests', 'requests', signal), readItems('removals', 'removals', signal),
+        ]);
+        if (signal.aborted) return;
+        const panels = requestQueues(waiting.filter((entry) => entry.customerId === item.id),
+          removals.filter((entry) => entry.customerId === item.id), pendingSignup(item) ? [item] : []);
+        requests.replaceChildren(...(panels.length ? panels : [empty('Nenhuma solicitação pendente para esta conta.')]));
+      } catch (error) {
+        if (!signal.aborted && !authFailure(error)) requests.replaceChildren(failure(error, readPending));
+      }
+    }
+  }
+
+  function customers(data, signal) {
     const quote = data.ptax;
     const rateAvailable = typeof quote?.id === 'string' && Number.isFinite(quote.brlPerUsd) && quote.brlPerUsd > 0;
-    const rows = list(data.items).map((item) => {
+    const items = list(data.items);
+    const rows = items.map((item) => {
       const ledger = button('Histórico', () => showLedger(item, ledger));
       const grant = button('Conceder crédito', () => grantCredit(item, quote));
-      grant.disabled = !rateAvailable;
+      const detail = button('Ver cliente', () => showCustomer(item, detail));
+      grant.disabled = !rateAvailable || pendingSignup(item) || item.status === 'closed';
       return [
-        node('strong', '', item.name), badge(item.status), money(item.balanceMinor, item.currency),
-        wrap('div', 'actions', [ledger, grant]),
+        node('strong', '', item.name), badge(pendingSignup(item) ? 'pending' : item.status), money(item.balanceMinor, item.currency),
+        wrap('div', 'actions', [detail, ledger, grant]),
       ];
     });
     return [
       node('p', 'arca-muted', rateAvailable
         ? 'PTAX BCB de ' + quote.date + ' · ' + decimal.format(quote.brlPerUsd) + ' BRL por USD'
         : 'Cotação PTAX indisponível. Aguarde uma cotação para conceder créditos.'),
+      optionalSection('requests', 'Solicitações pendentes', signal, async (body) => {
+        const [requests, removals] = await Promise.all([
+          readItems('requests', 'requests', signal), readItems('removals', 'removals', signal),
+        ]);
+        if (signal.aborted) return;
+        const panels = requestQueues(requests, removals, items.filter(pendingSignup));
+        body.replaceChildren(...(panels.length ? panels : [empty('Nenhuma solicitação pendente.')]));
+      }),
       table('Clientes', ['Cliente', 'Estado', 'Saldo', 'Ações'], rows, 'Nenhum cliente cadastrado.'),
     ];
   }
@@ -1853,28 +2153,81 @@ export function mountAdmin(document, { installTheme, renderCard, mountChiefOfSta
     const rows = items.map((item) => {
       const canCopy = item.status === 'pending' && httpsUrl(item.link);
       const copy = button('Copiar link', () => void copyInvite(item, copy));
+      const revoke = button('Revogar', () => ownerForm({
+        label: 'Revogar convite', explanation: 'Revogar o convite de ' + item.name + '? O link deixará de funcionar.',
+        path: resource('invites', item.id, 'revoke'), success: 'Convite revogado.',
+      }));
+      const controls = canCopy ? [copy, revoke] : [revoke];
       return [node('strong', '', item.name), money(item.creditBrlMinor), item.createAutomagik ? 'Sim' : 'Não',
-        badge(item.status), date(item.expiresAt), canCopy ? copy : '—'];
+        badge(item.status), date(item.expiresAt), item.status === 'pending' ? wrap('div', 'actions', controls) : '—'];
     });
     return [panel('Novo convite', form), table('Convites', ['Destinatário', 'Crédito', 'Automagik', 'Estado',
       'Expira em', 'Ações'], rows, 'Nenhum convite criado.')];
   }
 
-  function settings(data) {
+  function editProjectLimit(current) {
+    const limit = input('text', { inputMode: 'numeric', value: Number.isSafeInteger(current) ? String(current) : '' });
+    ownerForm({
+      label: 'Editar limite de projetos', explanation: 'Deixe o campo vazio para remover o limite.',
+      path: 'settings', success: 'Limite de projetos atualizado.',
+      fields: [field('Projetos por conta', limit)], submitLabel: 'Salvar',
+      read() {
+        const value = limit.value.trim();
+        if (!value) return { projectLimit: null };
+        const projectLimit = Number(value);
+        if (!/^\d+$/.test(value) || !Number.isSafeInteger(projectLimit) || projectLimit < 1) {
+          throw new Error('Informe um número inteiro positivo.');
+        }
+        return { projectLimit };
+      },
+    });
+  }
+
+  function setCloudSecret(item, title) {
+    const value = input('password', { required: true, autocomplete: 'off', spellcheck: false });
+    ownerForm({
+      label: 'Definir segredo', explanation: 'Definir um novo valor para ' + title + '?',
+      path: resource('secrets', item.name), success: 'Segredo atualizado.',
+      fields: [field('Novo valor', value)], submitLabel: 'Salvar segredo',
+      read: () => ({ value: value.value }), clear: () => { value.value = ''; }, privateView: true, bodyKey: true,
+    });
+  }
+
+  function settings(data, signal) {
     const knownSecrets = new Map([
       ['identity', 'Automagik ID'], ['workspaceKeys', 'Chaves de workspace'], ['billing', 'Faturamento'],
     ]);
     const secrets = [...knownSecrets].filter(([key]) => typeof data.secretPresence?.[key] === 'boolean')
       .map(([key, label]) => [label, badge(data.secretPresence[key] ? 'configured' : 'missing')]);
-    const limits = typeof data.projectLimit === 'number'
-      ? facts([['Projetos por conta', decimal.format(data.projectLimit)]])
+    const limits = Number.isSafeInteger(data.projectLimit) || data.projectLimit === null
+      ? facts([['Projetos por conta', data.projectLimit === null ? 'Sem limite' : decimal.format(data.projectLimit)]])
       : empty('Nenhum limite informado.');
     const rotate = button('Rotacionar chaves', () => confirmation('Rotacionar chaves de workspace',
       'A rotação invalida as chaves anteriores. Confirme para continuar.',
       'workspace-keys/rotate', 'Chaves de workspace rotacionadas.', true));
     return [
-      panel('Limites globais', limits),
+      panel('Limites globais', limits, wrap('div', 'actions', [
+        button('Editar limite', () => editProjectLimit(data.projectLimit)),
+      ])),
       panel('Segredos do sistema', table('Presença de segredos', ['Segredo', 'Estado'], secrets, 'Nenhum segredo informado.')),
+      optionalSection('secrets', 'Gerenciar segredos da nuvem', signal, async (body) => {
+        const items = await readItems('secrets', 'secrets', signal);
+        if (signal.aborted) return;
+        const rows = items.filter((item) => typeof item.name === 'string' && /^[A-Za-z0-9_-]+$/.test(item.name)).map((item) => {
+          const title = item.name === 'tunnel_token' ? 'Token do túnel' : item.title ?? item.name;
+          const configured = item.set === true || item.onNode === true;
+          const status = item.restartUnclear === true ? 'Reinício ainda sem confirmação'
+            : item.pendingRestart === true ? 'Reinício pendente'
+              : item.needed === true ? 'Configuração necessária' : configured ? 'Configurado' : 'Ausente';
+          const controls = [button(configured ? 'Substituir segredo' : 'Definir segredo', () => setCloudSecret(item, title))];
+          if (item.pendingRestart === true) controls.push(button('Reiniciar túnel', () => ownerForm({
+            label: 'Reiniciar túnel', explanation: 'Reiniciar o túnel para aplicar o novo segredo?',
+            path: resource('secrets', item.name, 'restart'), success: 'Reinício do túnel solicitado.', privateView: true,
+          })));
+          return queueLine(title, status, controls);
+        });
+        body.replaceChildren(rows.length ? wrap('ul', 'health-list', rows) : empty('Nenhum segredo da nuvem disponível.'));
+      }, true),
       panel('Chaves de workspace', wrap('div', 'actions', [rotate])),
     ];
   }
