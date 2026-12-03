@@ -31,7 +31,7 @@ impl Workspace<'_> {
 
     fn stop_with_guest_timeout(&self, timeout: Duration) -> Result<StopOutcome, LaunchError> {
         self.stop_with(|root| {
-            api::agent(&root.join(VSOCK_SOCKET), &Request::WorkspaceStop, timeout)?;
+            api::agent_with_deadline(&root.join(VSOCK_SOCKET), &Request::WorkspaceStop, timeout)?;
             Ok(())
         })
     }

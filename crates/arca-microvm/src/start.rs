@@ -104,7 +104,7 @@ fn guest(root: &Path, request: &Request) -> Result<(), LaunchError> {
 fn guest_with_wait(root: &Path, request: &Request, wait: Duration) -> Result<(), LaunchError> {
     let socket = root.join(VSOCK_SOCKET);
     if !matches!(request, Request::Hello | Request::WorkspaceReady) {
-        return api::agent(&socket, request, wait).map(|_| ());
+        return api::agent_with_deadline(&socket, request, wait).map(|_| ());
     }
 
     let until = Instant::now() + wait;
@@ -117,7 +117,7 @@ fn guest_with_wait(root: &Path, request: &Request, wait: Duration) -> Result<(),
                 "the workspace application did not become ready".into()
             }));
         }
-        match api::agent(&socket, request, Duration::from_secs(2).min(remaining)) {
+        match api::agent_with_deadline(&socket, request, Duration::from_secs(2).min(remaining)) {
             Ok((answer, _)) if answer.ready == Some(true) => return Ok(()),
             _ => std::thread::park_timeout(
                 Duration::from_millis(100).min(until.saturating_duration_since(Instant::now())),
