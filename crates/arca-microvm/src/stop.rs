@@ -26,12 +26,12 @@ pub enum StopOutcome {
 
 impl Workspace<'_> {
     pub fn stop(&self) -> Result<StopOutcome, LaunchError> {
+        self.stop_with_guest_timeout(GUEST_STOP_TIMEOUT)
+    }
+
+    fn stop_with_guest_timeout(&self, timeout: Duration) -> Result<StopOutcome, LaunchError> {
         self.stop_with(|root| {
-            api::agent(
-                &root.join(VSOCK_SOCKET),
-                &Request::WorkspaceStop,
-                GUEST_STOP_TIMEOUT,
-            )?;
+            api::agent(&root.join(VSOCK_SOCKET), &Request::WorkspaceStop, timeout)?;
             Ok(())
         })
     }
@@ -89,14 +89,17 @@ impl Workspace<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_socket::{
+        DEADLINE_MARGIN, TRICKLE_DEADLINE, accept, read_guest_request, socket_dir, trickle_reply,
+    };
     use arca_runners::firecracker::helper::Helper;
     use serde_json::Value;
     use std::fs;
-    use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     enum WaitResult {
         Exited,
@@ -150,41 +153,25 @@ mod tests {
         }
     }
 
-    fn accept(listener: UnixListener) -> Option<BufReader<UnixStream>> {
-        use rustix::net::sockopt::{Timeout, set_socket_timeout};
-
-        let timeout = Some(Duration::from_secs(5));
-        set_socket_timeout(&listener, Timeout::Recv, timeout).unwrap();
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_read_timeout(timeout).unwrap();
-                stream.set_write_timeout(timeout).unwrap();
-                Some(BufReader::new(stream))
-            }
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                None
-            }
-            Err(error) => panic!("accept fake Firecracker connection: {error}"),
-        }
+    #[derive(Clone, Copy)]
+    enum GuestReply {
+        Unreachable,
+        Refuses,
+        Trickles,
     }
 
     fn assert_fallback(
-        agent_reachable: bool,
+        guest_reply: GuestReply,
         wait_result: WaitResult,
         outcome: Result<StopOutcome, &str>,
         expected_calls: &[&str],
     ) {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "ws-stop-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
+        let root = socket_dir();
         let api_path = root.join(API_SOCKET);
         let guest_path = root.join(VSOCK_SOCKET);
         let api = UnixListener::bind(&api_path).unwrap();
-        let guest = agent_reachable.then(|| UnixListener::bind(&guest_path).unwrap());
+        let guest = (!matches!(guest_reply, GuestReply::Unreachable))
+            .then(|| UnixListener::bind(&guest_path).unwrap());
         let helper = StopHelper {
             root: root.clone(),
             wait_result,
@@ -195,30 +182,22 @@ mod tests {
             id: "test-id",
             kernel: "vmlinux",
         };
-        let result = std::thread::scope(|scope| {
+        let (result, elapsed) = std::thread::scope(|scope| {
             if let Some(guest) = guest {
                 let helper = &helper;
                 scope.spawn(move || {
-                    let Some(mut stream) = accept(guest) else {
-                        return;
-                    };
-                    let mut line = String::new();
-                    if stream.read_line(&mut line).unwrap() == 0 {
-                        return;
+                    let mut stream = accept(guest).expect("accept workspace stop");
+                    read_guest_request(&mut stream, &Request::WorkspaceStop);
+                    if matches!(guest_reply, GuestReply::Trickles) {
+                        helper.state.lock().unwrap().1.push("guest trickled");
+                        trickle_reply(stream.get_mut());
+                    } else {
+                        helper.state.lock().unwrap().1.push("guest refused");
+                        stream
+                            .get_mut()
+                            .write_all(b"{\"ok\":false,\"error\":\"launcher exited 5\"}\n")
+                            .unwrap();
                     }
-                    assert!(line.starts_with("CONNECT "));
-                    stream.get_mut().write_all(b"OK 1\n").unwrap();
-                    line.clear();
-                    stream.read_line(&mut line).unwrap();
-                    assert!(matches!(
-                        serde_json::from_str::<Request>(&line).unwrap(),
-                        Request::WorkspaceStop
-                    ));
-                    helper.state.lock().unwrap().1.push("guest refused");
-                    stream
-                        .get_mut()
-                        .write_all(b"{\"ok\":false,\"error\":\"launcher exited 5\"}\n")
-                        .unwrap();
                 });
             }
             let helper = &helper;
@@ -254,9 +233,21 @@ mod tests {
                     .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
                     .unwrap();
             });
-            workspace.stop()
+            let started = Instant::now();
+            let result = if matches!(guest_reply, GuestReply::Trickles) {
+                workspace.stop_with_guest_timeout(TRICKLE_DEADLINE)
+            } else {
+                workspace.stop()
+            };
+            (result, started.elapsed())
         });
         fs::remove_dir_all(root).unwrap();
+        if matches!(guest_reply, GuestReply::Trickles) {
+            assert!(
+                elapsed <= TRICKLE_DEADLINE + DEADLINE_MARGIN,
+                "workspace stop exceeded its guest deadline before completing fallback: {elapsed:?}"
+            );
+        }
         assert_eq!(
             result.as_ref().copied().map_err(|error| error.0.as_str()),
             outcome
@@ -265,9 +256,19 @@ mod tests {
     }
 
     #[test]
+    fn workspace_stop_falls_back_by_one_deadline_for_a_trickling_reply() {
+        assert_fallback(
+            GuestReply::Trickles,
+            WaitResult::Exited,
+            Ok(StopOutcome::Firecracker),
+            &["guest trickled", "graceful", "wait", "clean"],
+        );
+    }
+
+    #[test]
     fn guest_refusal_uses_graceful_shutdown_and_cleans() {
         assert_fallback(
-            true,
+            GuestReply::Refuses,
             WaitResult::Exited,
             Ok(StopOutcome::Firecracker),
             &["guest refused", "graceful", "wait", "clean"],
@@ -277,7 +278,7 @@ mod tests {
     #[test]
     fn graceful_timeout_kills_then_cleans() {
         assert_fallback(
-            true,
+            GuestReply::Refuses,
             WaitResult::TimedOut,
             Ok(StopOutcome::Killed),
             &["guest refused", "graceful", "wait", "kill", "clean"],
@@ -287,7 +288,7 @@ mod tests {
     #[test]
     fn graceful_wait_error_skips_kill_and_cleanup() {
         assert_fallback(
-            true,
+            GuestReply::Refuses,
             WaitResult::Failed,
             Err("could not read cgroup.procs"),
             &["guest refused", "graceful", "wait"],
@@ -297,7 +298,7 @@ mod tests {
     #[test]
     fn unreachable_agent_still_uses_graceful_shutdown_and_cleans() {
         assert_fallback(
-            false,
+            GuestReply::Unreachable,
             WaitResult::Exited,
             Ok(StopOutcome::Firecracker),
             &["graceful", "wait", "clean"],

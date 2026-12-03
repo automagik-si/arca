@@ -95,14 +95,18 @@ fn guest(root: &Path, request: &Request) -> Result<(), LaunchError> {
     // Allow the guest's 1200-second start unit to finish before giving up on readiness.
     let wait = Duration::from_secs(match request {
         Request::WorkspaceReady => 1210,
-        _ => 60,
+        Request::Hello => 60,
+        _ => 30,
     });
     guest_with_wait(root, request, wait)
 }
 
 fn guest_with_wait(root: &Path, request: &Request, wait: Duration) -> Result<(), LaunchError> {
     let socket = root.join(VSOCK_SOCKET);
-    let retry = matches!(request, Request::Hello | Request::WorkspaceReady);
+    if !matches!(request, Request::Hello | Request::WorkspaceReady) {
+        return api::agent(&socket, request, wait).map(|_| ());
+    }
+
     let until = Instant::now() + wait;
     loop {
         let remaining = until.saturating_duration_since(Instant::now());
@@ -113,20 +117,69 @@ fn guest_with_wait(root: &Path, request: &Request, wait: Duration) -> Result<(),
                 "the workspace application did not become ready".into()
             }));
         }
-        match api::agent(
-            &socket,
-            request,
-            if retry {
-                Duration::from_secs(2).min(remaining)
-            } else {
-                Duration::from_secs(30)
-            },
-        ) {
-            Ok((answer, _)) if !retry || answer.ready == Some(true) => return Ok(()),
-            Err(error) if !retry => return Err(error),
+        match api::agent(&socket, request, Duration::from_secs(2).min(remaining)) {
+            Ok((answer, _)) if answer.ready == Some(true) => return Ok(()),
             _ => std::thread::park_timeout(
                 Duration::from_millis(100).min(until.saturating_duration_since(Instant::now())),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_socket::{
+        DEADLINE_MARGIN, TRICKLE_DEADLINE, accept, read_guest_request, socket_dir, trickle_reply,
+    };
+    use serde_json::json;
+    use std::fs;
+    use std::io::Write as _;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    fn workspace_start_reply(
+        reply: impl FnOnce(&mut UnixStream) + Send,
+    ) -> (Result<(), LaunchError>, Duration) {
+        let root = socket_dir();
+        let socket = UnixListener::bind(root.join(VSOCK_SOCKET)).unwrap();
+        let request = Request::WorkspaceStart(WorkspaceStart {
+            settings: json!({}),
+            secrets: Default::default(),
+        });
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut stream = accept(socket).expect("accept workspace start");
+                read_guest_request(&mut stream, &request);
+                reply(stream.get_mut());
+            });
+            let started = Instant::now();
+            let result = guest_with_wait(&root, &request, TRICKLE_DEADLINE);
+            (result, started.elapsed())
+        });
+        fs::remove_dir_all(root).unwrap();
+        result
+    }
+
+    #[test]
+    fn workspace_start_has_one_deadline_for_a_trickling_reply() {
+        let (result, elapsed) = workspace_start_reply(trickle_reply);
+        assert!(
+            elapsed <= TRICKLE_DEADLINE + DEADLINE_MARGIN,
+            "workspace start exceeded its guest deadline: {elapsed:?}"
+        );
+        assert!(result.unwrap_err().0.starts_with("the guest agent: "));
+    }
+
+    #[test]
+    fn workspace_start_reports_guest_refusal() {
+        let (result, _) = workspace_start_reply(|stream| {
+            stream
+                .write_all(b"{\"ok\":false,\"error\":\"launcher exited 5\"}\n")
+                .unwrap();
+        });
+        assert_eq!(
+            result.unwrap_err().0,
+            "the guest agent refused: launcher exited 5"
+        );
     }
 }
