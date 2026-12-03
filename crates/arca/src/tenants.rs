@@ -413,6 +413,7 @@ pub(super) fn sync_front_held(
         return Ok(0);
     }
     let front = front_address(cfg, &entries);
+    let edge = crate::workspace::edge(&entries);
     let open = deploys(cfg)?;
     let mut changes = Vec::new();
     for (entry, mut record) in service_entries(&entries) {
@@ -443,7 +444,7 @@ pub(super) fn sync_front_held(
             ..tenant
         });
         if record.backend.is_some() {
-            crate::workspace::sync_network(cfg, &record)?;
+            crate::workspace::sync_network(cfg, &record, edge.as_ref())?;
         }
         // Only the ACL follows: no environment value is rendered again.
         record.environment_patch = Some(BTreeSet::new());

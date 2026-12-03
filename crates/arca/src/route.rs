@@ -88,10 +88,13 @@ impl Reach {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Route {
     pub hostname: String,
-    /// The Incus instance that serves the route, and its project on this node.
+    /// The backend instance and its project on this node.
     pub instance: String,
     pub project: String,
-    /// The instance's own IPv4 address, read from Incus when the route was added: what the edge connects to.
+    /// Stable service identity for a Firecracker workspace. Older routes default to Incus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// The backend IPv4 address the edge connects to.
     pub address: Ipv4Addr,
     pub port: u16,
     pub reach: Reach,
@@ -106,6 +109,14 @@ impl Route {
             && project_ok(&self.project)
     }
 
+    pub(crate) fn targets_workspace(&self, workspace: &crate::service::ServiceConfig) -> bool {
+        workspace.backend.is_some()
+            && self.workspace_id.is_some()
+            && self.workspace_id == workspace.id
+            && self.project == workspace.project
+            && self.instance == workspace.instance
+    }
+
     /// The route as `route_list` and the verbs answer it.
     pub fn view(&self) -> Value {
         json!({
@@ -117,6 +128,18 @@ impl Route {
             "port": self.port,
             "reach": self.reach.as_str(),
         })
+    }
+}
+
+/// DNS adoption is bound to a public route for one call.
+pub(crate) fn adopt_unmanaged_dns(args: &Value) -> Result<bool, String> {
+    match args.get("adopt_unmanaged_dns") {
+        None => Ok(false),
+        Some(value) if !value.is_boolean() => Err("adopt_unmanaged_dns: expected a boolean".into()),
+        Some(_) if args["reach"] != "public" => {
+            Err("adopt_unmanaged_dns: requires public reach".into())
+        }
+        Some(value) => Ok(value == true),
     }
 }
 
@@ -244,6 +267,25 @@ impl EdgeRecord {
             .iter()
             .position(|held| held.hostname == hostname)?;
         Some(self.routes.remove(at))
+    }
+
+    pub(crate) fn workspace_ports(
+        &self,
+        workspace: &crate::service::ServiceConfig,
+    ) -> BTreeSet<u16> {
+        let Ok(address) = workspace.ipv4.parse::<Ipv4Addr>() else {
+            return BTreeSet::new();
+        };
+        self.routes
+            .iter()
+            .filter(|route| {
+                route.targets_workspace(workspace)
+                    && address == route.address
+                    && Some(route.port) != workspace.droidd_port
+                    && route.ok()
+            })
+            .map(|route| route.port)
+            .collect()
     }
 
     pub fn find(&self, hostname: &str) -> Option<&Route> {
@@ -527,6 +569,7 @@ mod tests {
             hostname: hostname.into(),
             instance: "app".into(),
             project: "default".into(),
+            workspace_id: None,
             address: Ipv4Addr::new(192, 0, 2, 10),
             port: 8080,
             reach,
