@@ -1,5 +1,4 @@
-//! Firecracker's API over its Unix socket, and the guest agent through the vsock socket: plain blocking calls, one
-//! connection each.
+//! Firecracker's API over its Unix socket, and the guest agent through the vsock socket: one connection per call.
 
 use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -117,7 +116,21 @@ pub fn agent(
     timeout: Duration,
 ) -> Result<(Response, Option<Vec<u8>>), LaunchError> {
     let stream = connect(vsock, timeout).map_err(agent_io)?;
-    let (answer, body) = agent_exchange(stream, request)?;
+    require_agent_ok(agent_exchange(stream, request)?)
+}
+
+/// One agent exchange under a single deadline, with a refused request returned as an error.
+pub fn agent_with_deadline(
+    vsock: &Path,
+    request: &Request,
+    timeout: Duration,
+) -> Result<(Response, Option<Vec<u8>>), LaunchError> {
+    require_agent_ok(agent_reply(vsock, request, timeout)?)
+}
+
+fn require_agent_ok(
+    (answer, body): (Response, Option<Vec<u8>>),
+) -> Result<(Response, Option<Vec<u8>>), LaunchError> {
     if answer.ok {
         Ok((answer, body))
     } else {

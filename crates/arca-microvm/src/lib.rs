@@ -10,6 +10,9 @@ pub mod reconcile;
 pub mod start;
 pub mod stop;
 
+#[cfg(test)]
+mod test_socket;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
