@@ -71,6 +71,7 @@ systemctl() {
       return "$rc"
       ;;
     'stop arca-workspace-gate.service arca-workspace-dsh.service')
+      if [[ -f $work/elapsed ]]; then cp "$work/elapsed" "$work/waited"; fi
       rm -f "$work/active"
       touch "$work/stopped"
       ;;
@@ -85,6 +86,9 @@ systemctl() {
       ;;
     'is-active --quiet arca-workspace-dsh.service'|'is-active --quiet arca-workspace-gate.service')
       test -f "$work/active"
+      ;;
+    'is-failed --quiet arca-workspace-dsh.service arca-workspace-gate.service')
+      test -f "$work/start-limit"
       ;;
     'start arca-workspace-relay.socket arca-workspace-follow.timer') touch "$work/relay" ;;
     'start --no-block arca-workspace-follow.service') touch "$work/queued" ;;
@@ -124,6 +128,7 @@ curl() {
       read -r elapsed <"$work/elapsed"
       if [[ $active == "$unhealthy" ]]; then
         touch "$work/start-limit"
+        printf '%s\n' "$elapsed" >"$work/failed-at"
         printf '503'
       elif (( elapsed < healthy_after )) || [[ ${*: -1} == *:3082/ && $gate_unfenced == yes ]]; then
         printf '503'
@@ -155,6 +160,10 @@ df() {
 cosign() { return 0; }
 skopeo() { touch "$work/fetched"; }
 sync() { return 0; }
+date() {
+  test "$*" = +%s || return 90
+  printf '%s\n' "$fixture_now"
+}
 umoci() {
   touch "$work/unpacking"
   case $check_outcome in
@@ -166,8 +175,8 @@ umoci() {
 
 export work launcher store image BASH_ENV=$work/bash-env
 export lane_version=3.9.0 lane_digest=$old healthy_after=0 unhealthy='' gate_unfenced=no
-export seed_error=no check_outcome=success free_bytes=$((8 * 1024 * 1024 * 1024))
-export -f systemctl mountpoint mount umount curl cp df cosign skopeo sync umoci make_payload
+export seed_error=no check_outcome=success free_bytes=$((8 * 1024 * 1024 * 1024)) fixture_now=1800000000
+export -f systemctl mountpoint mount umount curl cp df cosign skopeo sync date umoci make_payload
 printf 'launch URL\n' >"$work/data/automagik/gate-view/launch-url"
 
 next_lane() {
@@ -205,17 +214,36 @@ case $1 in
     assert_serving "$old_package"
     test "$(cat "$work/launches")" = "$new_package"$'\n'"$old_package"
     test "$(jq -r .refused "$state")" = "$image@sha256:$new"
+    test "$(cat "$work/failed-at")" -lt 30
+    test "$(cat "$work/waited")" -lt 30
     ;;
   previous)
     "$launcher" boot
     next_lane
     "$launcher" boot
+    # A newer candidate has already failed when this formerly healthy release fails.
+    jq --arg ref "$image@sha256:$newer" --argjson retry "$((fixture_now + 3600))" \
+      '.refused = $ref | .retryAfter = $retry' "$state" >"$state.new"
+    mv "$state.new" "$state"
+    lane_version=3.11.0
+    lane_digest=$newer
     rm "$ready" "$work/relay"
     unhealthy=$new_package
     "$launcher" boot
     assert_serving "$old_package"
     test "$(jq -r .current.ref "$state")" = "$image@sha256:$old"
     test "$(jq -r .refused "$state")" = "$image@sha256:$new"
+    next_lane
+    unhealthy=''
+    fixture_now=$((fixture_now + 3599))
+    "$launcher" boot
+    assert_serving "$old_package"
+    test "$(jq -r .pending "$state")" = null
+    fixture_now=$((fixture_now + 1))
+    "$launcher" boot
+    assert_serving "$new_package"
+    test "$(jq -r .refused "$state")" = null
+    test "$(jq 'has("retryAfter")' "$state")" = false
     ;;
   commit-error)
     "$launcher" boot
@@ -239,9 +267,14 @@ case $1 in
     mkdir -p "$store"
     printf '{' >"$state"
     "$launcher" boot 2>"$work/log"
-    assert_serving /
-    grep -q 'could not read the workspace release state' "$work/log"
-    test "$(cat "$state")" = '{'
+    assert_serving "$old_package"
+    grep -q 'setting aside unreadable release state' "$work/log"
+    test "$(cat "$state.bad")" = '{'
+    test "$(jq -r .current.ref "$state")" = "$image@sha256:$old"
+    test -f "$work/data/gate/marker"
+    next_lane
+    "$launcher" boot
+    assert_serving "$new_package"
     ;;
   seed-copy-error)
     seed_error=yes

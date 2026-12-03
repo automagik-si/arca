@@ -4,3 +4,4 @@ Description=Relay to the Automagik Cloud gate
 [Service]
 User=workspace
 ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:3082
+TimeoutStopSec=5s

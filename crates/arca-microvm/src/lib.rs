@@ -106,7 +106,7 @@ mod tests {
         let steps = RefCell::new(Vec::new());
         let address = "192.0.2.10".parse().unwrap();
         let dns = "192.0.2.1".parse().unwrap();
-        workspace
+        let start = workspace
             .start_with(
                 "workspace.ext4",
                 WorkspaceNetwork {
@@ -138,7 +138,6 @@ mod tests {
                         Request::Hello => "agent",
                         Request::Identity(_) => "identity",
                         Request::WorkspaceStart(_) => "settings and start",
-                        Request::WorkspaceReady => "ready",
                         _ => panic!("unexpected agent request"),
                     });
                     Ok(())
@@ -146,9 +145,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            steps.into_inner(),
-            ["boot", "agent", "identity", "settings and start", "ready"]
+            *steps.borrow(),
+            ["boot", "agent", "identity", "settings and start"]
         );
+        let error = start
+            .wait_with(|root, request| {
+                assert_eq!(root, std::path::Path::new("/jail/root"));
+                assert!(matches!(request, Request::WorkspaceReady));
+                Err(LaunchError("guest failed to become ready".into()))
+            })
+            .unwrap_err();
+        assert_eq!(error.0, "guest failed to become ready");
     }
 
     #[test]

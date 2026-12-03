@@ -8068,6 +8068,39 @@ impl ServiceHandler {
         }
     }
 
+    fn settle_workspace_create<'a>(
+        &'a self,
+        changes: Vec<crate::desired_store::EntryChange>,
+        config: &crate::service::ServiceConfig,
+        now: u64,
+        mut write: std::sync::MutexGuard<'a, ()>,
+    ) -> Result<Value, CallError> {
+        crate::workspace::create(&self.cfg, config)?;
+        let saved = lock(&self.kernel)?.propose(changes, now);
+        if saved.is_err() {
+            let id = config.entry_id();
+            let recorded = lock(&self.kernel)?
+                .entries()
+                .iter()
+                .any(|entry| entry.id.0 == id);
+            if !recorded {
+                crate::workspace::remove(&self.cfg, config)?;
+            }
+            return Err(internal());
+        }
+        if config.start {
+            let start_lock = crate::workspace::start_lock(&self.cfg, config)?;
+            let starting = crate::workspace::start(&self.cfg, config, start_lock)?;
+            drop(write);
+            let ready = starting.wait();
+            write = self.writes.lock().map_err(|_| internal())?;
+            starting.finish(&self.kernel, config, ready)?;
+        }
+        let live = crate::workspace::live(&self.cfg, config)?;
+        drop(write);
+        Ok(crate::service::view(config, Some(&live)))
+    }
+
     /// Proposes a create's changes and answers the new service's view. A create that left no instance is undone.
     /// A fresh capped create whose initial start failed also rolls back its instance and other new service objects.
     #[allow(clippy::too_many_arguments)]
@@ -8082,25 +8115,6 @@ impl ServiceHandler {
         now: u64,
     ) -> Result<Value, CallError> {
         let id = config.entry_id();
-        if config.backend.is_some() {
-            crate::workspace::create(&self.cfg, config)?;
-            let saved = lock(&self.kernel)?.propose(changes, now);
-            if saved.is_err() {
-                let recorded = lock(&self.kernel)?
-                    .entries()
-                    .iter()
-                    .any(|entry| entry.id.0 == id);
-                if !recorded {
-                    crate::workspace::remove(&self.cfg, config)?;
-                }
-                return Err(internal());
-            }
-            if config.start {
-                crate::workspace::start(&self.cfg, &self.kernel, config)?;
-            }
-            let live = crate::workspace::live(&self.cfg, config)?;
-            return Ok(crate::service::view(config, Some(&live)));
-        }
         let (outcomes, attempt) = {
             let mut kernel = lock(&self.kernel)?;
             let attempt = if config.start
@@ -9709,15 +9723,24 @@ impl ServiceHandler {
                         "arca.service",
                         serde_json::to_value(&config).map_err(|_| internal())?,
                     )));
-                    let mut made = self.settle_create(
-                        &read,
-                        &name,
-                        template_name,
-                        changes,
-                        &config,
-                        None,
-                        now,
-                    )?;
+                    let mut made = if config.backend.is_some() {
+                        self.settle_workspace_create(
+                            changes,
+                            &config,
+                            now,
+                            _write.expect("service create holds the node write gate"),
+                        )?
+                    } else {
+                        self.settle_create(
+                            &read,
+                            &name,
+                            template_name,
+                            changes,
+                            &config,
+                            None,
+                            now,
+                        )?
+                    };
                     if !config.start {
                         made["stoppedBecause"] = json!(stopped_because(start, forced));
                     }

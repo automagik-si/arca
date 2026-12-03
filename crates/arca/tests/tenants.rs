@@ -744,9 +744,9 @@ fn a_machine_gone_before_its_state_is_read_is_no_problem() {
 #[path = "tenants/token_binding.rs"]
 mod token_binding;
 
-#[test]
-fn cloud_workspace_create_can_use_firecracker_in_both_tenants() {
-    let template_name = "cloud-automagik-workspace";
+const WORKSPACE_TEMPLATE: &str = "cloud-automagik-workspace";
+
+fn workspace_rig() -> Rig {
     let mut caps = policy();
     caps["defaultCaps"]["virtualMachines"] = json!(2);
     let mut rig = two_tenants(caps);
@@ -762,33 +762,42 @@ fn cloud_workspace_create_can_use_firecracker_in_both_tenants() {
         }
     }]});
     let mut template = vm_template();
-    template["name"] = json!(template_name);
+    template["name"] = json!(WORKSPACE_TEMPLATE);
     template["ports"] = json!([3082]);
     template["settings"] = json!({"reach": "cloud"});
-    rig.template(template_name, template);
-    let mut rig = rig.restart();
-    let create = |rig: &Rig, tenant: &str, name: &str| {
-        rig.call_as(
-            "service_create",
-            json!({"tenant": tenant, "name": name, "template": template_name, "start": false}),
-            Some(&["service_create"]),
-        )
-    };
-    let made = create(&rig, A, "workspace").unwrap();
+    rig.template(WORKSPACE_TEMPLATE, template);
+    rig.restart()
+}
+
+fn create_workspace(rig: &Rig, tenant: &str, name: &str) -> Result<Value, CallError> {
+    rig.call_as(
+        "service_create",
+        json!({"tenant": tenant, "name": name, "template": WORKSPACE_TEMPLATE, "start": false}),
+        Some(&["service_create"]),
+    )
+}
+
+#[test]
+fn cloud_workspace_create_can_use_firecracker_in_both_tenants() {
+    let mut rig = workspace_rig();
+    let made = create_workspace(&rig, A, "workspace").unwrap();
     assert_eq!(made["state"], "stopped");
     assert!(made["ipv4"].is_string());
-    assert_eq!(create(&rig, B, "workspace").unwrap()["state"], "stopped");
+    assert_eq!(
+        create_workspace(&rig, B, "workspace").unwrap()["state"],
+        "stopped"
+    );
 
     rig.kernel_config["workspaceMicrovm"] = json!({"rootfs": "workspace.ext4"});
     let mut rig = rig.restart();
-    let second_a = create(&rig, A, "second").unwrap();
-    let second_b = create(&rig, B, "second").unwrap();
+    let second_a = create_workspace(&rig, A, "second").unwrap();
+    let second_b = create_workspace(&rig, B, "second").unwrap();
     assert_eq!(second_a["state"], "stopped");
     assert_eq!(second_b["state"], "stopped");
     assert!(second_a["ipv4"].is_string() && second_b["ipv4"].is_string());
     assert_ne!(second_a["ipv4"], second_b["ipv4"]);
     assert_ne!(made["ipv4"], second_a["ipv4"]);
-    let (code, _, room) = listed(create(&rig, A, "third"));
+    let (code, _, room) = listed(create_workspace(&rig, A, "third"));
     assert_eq!(code, "capacity");
     assert_eq!(
         room,
@@ -832,4 +841,101 @@ fn cloud_workspace_create_can_use_firecracker_in_both_tenants() {
     assert_eq!(workspace["limitsCpu"], "2");
     assert_eq!(workspace["limitsMemory"], "4GiB");
     assert_eq!(workspace["rootDiskSize"], "20GiB");
+}
+
+#[test]
+fn update_now_checks_only_the_named_tenants_workspace() {
+    let rig = workspace_rig();
+    create_workspace(&rig, A, "workspace").unwrap();
+    create_workspace(&rig, B, "workspace").unwrap();
+    create_workspace(&rig, A, "other-workspace").unwrap();
+
+    let refusal = |tenant: &str, name: &str| match rig.call(
+        "service_update",
+        json!({"name": name, "tenant": tenant, "updateNow": true}),
+    ) {
+        Err(CallError::Refused { code, message }) => (code, message),
+        result => panic!("expected a refusal, got {result:?}"),
+    };
+    assert_eq!(refusal(B, "other-workspace").0, "not_found");
+    assert_eq!(
+        refusal(B, "workspace"),
+        (
+            "WorkspaceMicrovm".into(),
+            "updateNow needs a Firecracker workspace".into()
+        )
+    );
+    assert_eq!(
+        refusal(A, "workspace"),
+        (
+            "WorkspaceMicrovm".into(),
+            "start the workspace to check its server lane".into()
+        )
+    );
+
+    let entry = rig
+        .entries()
+        .into_iter()
+        .find(|entry| entry.id.0 == arca::service::entry_id(Some(A), "workspace"))
+        .unwrap();
+    fs::write(
+        rig.dir
+            .join(format!("workspace-import-{}.json", entry.id.0)),
+        serde_json::to_vec(&json!({
+            "id": entry.config["id"], "original": entry,
+            "ticket": "copy", "uuid": "source", "autostart": "", "phase": "RollingBack"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        refusal(A, "workspace"),
+        (
+            "WorkspaceMicrovm".into(),
+            "a workspace import is in progress".into()
+        )
+    );
+}
+
+#[test]
+fn update_now_rejects_other_options_and_incus_update_paths_refuse_firecracker() {
+    let rig = workspace_rig();
+    create_workspace(&rig, A, "workspace").unwrap();
+    let initial = rig.entries();
+    let writes = rig.fake().writes().len();
+    for (key, value) in [
+        ("digest", json!(DIGEST)),
+        ("settings", json!({})),
+        ("timeoutSeconds", json!(30)),
+        ("follow", json!(true)),
+        ("eraseData", json!(true)),
+        ("noNewPrivileges", json!(true)),
+        ("withTemplate", json!(true)),
+        ("changes", json!({})),
+        ("approval", json!("invalid")),
+    ] {
+        let mut args = json!({"name": "workspace", "tenant": A, "updateNow": true});
+        args[key] = value;
+        let result = rig.call("service_update", args);
+        assert!(
+            matches!(&result, Err(CallError::Invalid(message))
+            if message.contains("without other update options")),
+            "{key}: {result:?}"
+        );
+    }
+    let digest = rig.call(
+        "service_update",
+        json!({"name": "workspace", "tenant": A, "digest": DIGEST}),
+    );
+    assert!(matches!(digest, Err(CallError::Refused { code, .. }) if code == "WorkspaceMicrovm"));
+    let settings = rig.call(
+        "action_propose",
+        json!({
+            "action": "service_update",
+            "args": {"name": "workspace", "tenant": A, "settings": {}}
+        }),
+    );
+    assert!(matches!(settings, Err(CallError::Refused { code, .. }) if code == "WorkspaceMicrovm"));
+    assert_eq!(rig.entries(), initial);
+    assert_eq!(rig.fake().writes().len(), writes);
 }
