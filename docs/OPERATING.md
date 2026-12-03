@@ -6989,12 +6989,13 @@ with `WorkspaceMicrovm` and asks you to retry after Start finishes. This protect
 readiness wait.
 
 Stop asks the guest to stop workspace services, sync and unmount its data disk, and shut down. This also works
-after a partial start, including one that failed before configuring the relay. If the guest refuses, times out,
-or is unreachable, Arca requests a graceful shutdown through Firecracker's API and waits up to 30 seconds for
-exit. A confirmed timeout lets Arca send SIGKILL to the verified Firecracker process for that workspace. A helper
-failure while waiting during this fallback ends Stop with an error, with no SIGKILL. The response identifies the
-fallback and says when SIGKILL was used. Stop succeeds after the VM has exited, the jail is removed and the data
-disk is unmapped. Restart uses the same shutdown before starting the workspace again.
+after a partial start, including one that failed before configuring the relay. The guest agent call has a single
+75-second deadline. If the guest refuses, times out, or is unreachable, Arca requests a graceful shutdown
+through Firecracker's API and waits up to 30 seconds for exit. A confirmed timeout lets Arca send SIGKILL
+to the verified Firecracker process for that workspace. A helper failure while waiting during this fallback
+ends Stop with an error, with no SIGKILL. The response identifies the fallback and says when SIGKILL was used.
+Stop succeeds after the VM has exited, the jail is removed and the data disk is unmapped. Restart uses the
+same shutdown before starting the workspace again.
 
 `arca-fc-helper` is installed separately from Arca. The Arca self-updater leaves the helper in place, and the
 fallback recognizes the same timeout response from older helpers.
@@ -7011,6 +7012,7 @@ Arca logs and leaves the workspace alone when no unfinished action remains after
 The latest remaining Start or Restart requests a running workspace. A remaining Stop requests a stopped workspace.
 
 With the workspace's Start lock held, Arca gives a running VM about 30 seconds to report guest readiness.
+Each guest readiness attempt has a single deadline of up to two seconds, capped by the time left in that window.
 As soon as the guest reports ready, Arca leaves it serving and records `recovered_running`, even if the
 interrupted action was a Stop. If the VM is down or the window expires, Arca uses the regular Stop or Restart
 path to complete the interrupted action.

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const packageFile = (path) => new URL('../' + path, import.meta.url);
@@ -38,6 +38,12 @@ const files = new Map([
   ['shared/tokens.css', Buffer.from(tokens)],
   ['shared/arca-ds.css', Buffer.from(readSource('arca-ds.css'))],
   ['shared/logos/triskle-three-colours.svg', readFileSync(brandFile('logo/svg/triskle-three-colours.svg'))],
+  ['admin/index.html', Buffer.from(readSource('admin/index.html'))],
+  ['admin/app.css', Buffer.from(readSource('admin/app.css'))],
+  ['admin/app.js', Buffer.from([
+    ...['theme.js', 'json-render.js', 'admin/app.js'].map(readSource),
+    'mountAdmin(document, { installTheme, renderCard });\n',
+  ].join('\n'))],
   ['self-hosted/index.html', Buffer.from(readSource('self-hosted/index.html'))],
   ['self-hosted/app.css', Buffer.from(readSource('self-hosted/app.css'))],
   ['self-hosted/app.js', Buffer.from([
@@ -61,7 +67,7 @@ const manifest = [...files.keys()].sort().map((path) => {
 });
 files.set('manifest.sha256', Buffer.from(manifest.join('')));
 
-function checkDist() {
+function checkDist(repair = false) {
   const expected = new Set(files.keys());
   const folders = new Set([...expected].flatMap((path) => {
     const parts = path.split('/');
@@ -79,15 +85,26 @@ function checkDist() {
         visit(new URL(entry.name + '/', folder), path + '/');
       } else if (!entry.isFile() || !expected.delete(path)) {
         issues.push('Unexpected ' + path);
+        if (repair) rmSync(join(fileURLToPath(folder), entry.name), { recursive: true });
       } else if (!readFileSync(new URL(path, dist)).equals(files.get(path))) {
         issues.push('Changed ' + path);
+        if (repair) writeAsset(path);
       }
     }
   }
 
   visit(dist);
-  for (const path of expected) issues.push('Missing ' + path);
+  for (const path of expected) {
+    issues.push('Missing ' + path);
+    if (repair) writeAsset(path);
+  }
   return issues.sort();
+}
+
+function writeAsset(path) {
+  const target = fileURLToPath(new URL(path, dist));
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, files.get(path));
 }
 
 if (check) {
@@ -99,11 +116,12 @@ if (check) {
     console.log('Verified ' + manifest.length + ' assets and manifest.sha256');
   }
 } else {
-  rmSync(dist, { recursive: true, force: true });
-  for (const [path, contents] of files) {
-    const target = fileURLToPath(new URL(path, dist));
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, contents);
+  const root = lstatSync(dist, { throwIfNoEntry: false });
+  if (root?.isDirectory()) {
+    checkDist(true);
+  } else {
+    if (root) rmSync(dist);
+    for (const path of files.keys()) writeAsset(path);
   }
   console.log('Built ' + manifest.length + ' assets and manifest.sha256');
 }
