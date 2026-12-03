@@ -164,6 +164,9 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "route_remove",
             "route_list",
             "edge_cloudflare_configure",
+            "ingress_setup",
+            "ingress_status",
+            "ingress_sync",
             "instance_import",
             "instance_import_undo",
             "support_report",
@@ -387,6 +390,9 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
             true,
             false,
         ),
+        ("ingress_setup", VerbClass::L, Scope::Doctor, true, false),
+        ("ingress_sync", VerbClass::L, Scope::Doctor, true, false),
+        ("ingress_status", VerbClass::L, Scope::Viewer, false, false),
         ("instance_import", VerbClass::L, Scope::Doctor, true, false),
         (
             "instance_import_undo",
@@ -541,6 +547,7 @@ fn plan_verb_schemas_equal_their_table_rows() {
         "instance_move_finish",
         "route_add",
         "route_remove",
+        "ingress_setup",
         "instance_import",
         "instance_import_undo",
         "github_link",
@@ -2136,7 +2143,7 @@ fn action_propose_describes_the_args_of_every_action_with_an_example_it_takes() 
         .iter()
         .map(|action| action.as_str().expect("a name"))
         .collect();
-    assert_eq!(actions.len(), 36);
+    assert_eq!(actions.len(), 37);
     let args = &params["properties"]["args"];
     assert_eq!(args["type"], json!("object"));
     assert_eq!(args["x-arca-by"], json!("action"));
@@ -2723,4 +2730,45 @@ fn the_frozen_wiring_contract_covers_exactly_its_named_verbs() {
         missing.join(", "),
         extra.join(", ")
     );
+}
+
+#[test]
+fn ingress_setup_and_its_proposal_take_only_non_secret_settings() {
+    let setup = (verb("ingress_setup").unwrap().params)();
+    let proposal = (verb("action_propose").unwrap().params)();
+    let check = |args: Value, valid| {
+        assert_eq!(arca_api::conforms(&setup, &args).is_ok(), valid, "{args}");
+        let proposed = json!({"action":"ingress_setup", "args":args});
+        assert_eq!(
+            arca_api::conforms(&proposal, &proposed).is_ok(),
+            valid,
+            "{proposed}"
+        );
+    };
+    check(json!({}), true);
+    check(
+        json!({"edge_name":"front", "tailnet":{"hostname":"edge"}, "cloudflare":{
+            "account_id":"a".repeat(32), "tunnel_id":"01234567-89ab-cdef-0123-456789abcdef"
+        }}),
+        true,
+    );
+    check(
+        json!({"tailnet":{"hostname":"edge","token":"synthetic"}}),
+        false,
+    );
+    check(
+        json!({"cloudflare":{
+            "account_id":"a".repeat(32), "tunnel_id":"01234567-89ab-cdef-0123-456789abcdef",
+            "internal_port":443
+        }}),
+        false,
+    );
+    check(
+        json!({"cloudflare":{
+            "account_id":"a".repeat(32), "tunnel_id":"01234567-89ab-cdef-0123-456789abcdef",
+            "token":"synthetic"
+        }}),
+        false,
+    );
+    check(json!({"secrets":{}}), false);
 }

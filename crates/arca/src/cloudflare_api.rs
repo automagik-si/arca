@@ -100,7 +100,20 @@ pub(crate) fn token(
 }
 
 pub(crate) fn sync(record: &EdgeRecord, edge: Ipv4Addr, token: Secret) -> Result<(), Error> {
-    let client = Client::new(API, token, REQUEST_TIMEOUT)?;
+    #[cfg(test)]
+    if let Some(api) = TEST_API.with(|api| api.borrow().clone()) {
+        return sync_at(&api, record, edge, token);
+    }
+    sync_at(API, record, edge, token)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_API: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn sync_at(api: &str, record: &EdgeRecord, edge: Ipv4Addr, token: Secret) -> Result<(), Error> {
+    let client = Client::new(api, token, REQUEST_TIMEOUT)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -407,7 +420,7 @@ fn cf_id<'a>(record: &'a Value, operation: &'static str) -> Result<&'a str, Erro
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::Router;
     use axum::body::to_bytes;
@@ -424,7 +437,7 @@ mod tests {
     const TUNNEL: &str = "01234567-89ab-cdef-0123-456789abcdef";
     const ZONE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const DNS: &str = "cccccccccccccccccccccccccccccccc";
-    const TEST_SECRET: &str = "synthetic-credential";
+    pub(crate) const TEST_SECRET: &str = "synthetic-credential";
     const EDGE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
 
     fn record() -> EdgeRecord {
@@ -457,8 +470,8 @@ mod tests {
         })
     }
 
-    type Response = (StatusCode, Value, Duration);
-    type Received = (Method, String, Value);
+    pub(crate) type Response = (StatusCode, Value, Duration);
+    pub(crate) type Received = (Method, String, Value);
     type Exchanges = Arc<Mutex<(VecDeque<Response>, Vec<Received>)>>;
 
     struct Mock {
@@ -524,12 +537,35 @@ mod tests {
         }
     }
 
-    fn ok(result: Value) -> Response {
+    pub(crate) fn ok(result: Value) -> Response {
         (
             StatusCode::OK,
             json!({"success": true, "result": result}),
             Duration::ZERO,
         )
+    }
+
+    /// Run synchronous handlers against scripted Cloudflare responses on the loopback mock.
+    pub(crate) async fn run_against_mock(
+        responses: impl IntoIterator<Item = Response>,
+        run: impl FnOnce() + Send + 'static,
+    ) -> Vec<Received> {
+        let mock = Mock::start(responses).await;
+        let api = mock.origin.clone();
+        tokio::task::spawn_blocking(move || {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    TEST_API.replace(None);
+                }
+            }
+            let _reset = Reset;
+            TEST_API.replace(Some(api));
+            run();
+        })
+        .await
+        .unwrap();
+        mock.received()
     }
 
     fn dns_exchange(held: Value) -> [Response; 4] {

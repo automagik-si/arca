@@ -389,6 +389,16 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 "port": 8080, "reach": "private",
             }),
             ActionKind::RouteRemove => json!({ "hostname": "app.example.com" }),
+            ActionKind::IngressSetup => json!({
+                "edge_name":"front",
+                "tailnet":{"hostname":"edge"},
+                "cloudflare":{
+                    "account_id":"a".repeat(32),
+                    "tunnel_id":"01234567-89ab-cdef-0123-456789abcdef",
+                    "connector_name":"tunnel",
+                    "internal_port":8181
+                }
+            }),
             ActionKind::InstanceImport => json!({
                 "name": "web-1", "project": "people", "pool": "remote", "bridge": "br-lan",
                 "cpu": 2, "memoryMib": 8192, "userData": false, "start": true,
@@ -704,6 +714,26 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             let labels: Vec<&str> = details.iter().map(|row| row.label.as_str()).collect();
             assert_eq!(labels, ["Instance", "Project", "Effect"]);
             assert!(details[2].value.contains("import mark"));
+            continue;
+        }
+        if action == ActionKind::IngressSetup {
+            let shown: Vec<(&str, &str)> = details
+                .iter()
+                .map(|row| (row.label.as_str(), row.value.as_str()))
+                .collect();
+            assert_eq!(shown[0], ("Edge", "front"));
+            assert_eq!(shown[1], ("Embedded Tailscale hostname", "edge"));
+            assert_eq!(
+                shown[2],
+                ("Cloudflare account", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            );
+            assert_eq!(
+                shown[3],
+                ("Cloudflare tunnel", "01234567-89ab-cdef-0123-456789abcdef")
+            );
+            assert_eq!(shown[4], ("Cloudflare connector", "tunnel"));
+            assert_eq!(shown[5], ("Internal HTTP port", "8181"));
+            assert_eq!(shown[6].0, "Effect");
             continue;
         }
         if matches!(action, ActionKind::RouteAdd | ActionKind::RouteRemove) {
@@ -1791,6 +1821,48 @@ fn a_valid_owner_approval_runs_once_and_a_replay_does_not_run_again() {
 }
 
 #[test]
+fn ingress_setup_proposals_reject_credentials_and_sign_as_an_ingress_action() {
+    let key = SkKey::from_seed(1);
+    let rig = Rig::new("proposal-ingress", &key);
+    let marker = "synthetic-credential";
+    for args in [
+        json!({"tailnet":{"hostname":"edge","TS_AUTHKEY":marker}}),
+        json!({"cloudflare":{
+            "account_id":"a".repeat(32), "tunnel_id":"01234567-89ab-cdef-0123-456789abcdef",
+            "TUNNEL_TOKEN":marker
+        }}),
+        json!({"CLOUDFLARE_INGRESS_TOKEN":marker}),
+        json!({"tailnet_hostname":format!("tskey-auth-{marker}")}),
+        json!({"unexpected":marker}),
+        json!({"approval":marker}),
+        json!({"tailnet_hostname":"edge", "tailnet":{"hostname":"other"}}),
+    ] {
+        let error = rig.propose("ingress_setup", args).unwrap_err();
+        assert!(matches!(error, CallError::Invalid(_)));
+        assert!(!format!("{error:?}").contains(marker));
+    }
+    assert_eq!(rig.list()["plans"], json!([]));
+
+    let args = json!({"edge_name":"front","tailnet_hostname":"edge"});
+    let proposal = rig
+        .propose("ingress_setup", args.clone())
+        .expect("a proposal");
+    assert_eq!(proposal["args"], args);
+    let id = proposal["id"].as_str().unwrap();
+    let digest = proposal["argsDigest"].as_str().unwrap();
+    let statement = statement(HOST, id, "ingress_setup", digest, &"a".repeat(32));
+    let approval = approve_statement(&key, &statement);
+    let approved = rig
+        .approve(id, &approval, NOW)
+        .expect("the approval verifies");
+    assert_eq!(approved.action, ArcaAction::IngressSetup.as_str());
+    assert_eq!(approved.args, args);
+    assert_eq!(rig.list()["plans"], json!([]));
+    let journal = std::fs::read_to_string(rig._scratch.path(ACTION_PROPOSALS_FILE)).unwrap();
+    assert!(!journal.contains(marker));
+}
+
+#[test]
 fn an_expired_proposal_is_refused_before_its_approval_is_checked() {
     let key = SkKey::from_seed(1);
     let rig = Rig::new("proposal-expired", &key);
@@ -2533,7 +2605,7 @@ fn arguments_the_action_does_not_take_are_an_is_error_result_in_words_with_the_n
         .iter()
         .map(|action| action.as_str().expect("a name"))
         .collect();
-    assert_eq!(all.len(), 36);
+    assert_eq!(all.len(), 37);
     assert_eq!(
         failure(json!({ "action": "postgres_creat", "args": { "name": "orders" } })),
         format!(

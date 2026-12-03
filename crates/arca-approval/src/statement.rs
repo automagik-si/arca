@@ -62,6 +62,7 @@ pub enum ArcaAction {
     ReachSignIn,
     RouteAdd,
     RouteRemove,
+    IngressSetup,
     InstanceImport,
     InstanceImportUndo,
     /// Begins a GitHub App connection on this node, or disconnects one (`github_link`), from its approval host's page.
@@ -115,6 +116,7 @@ impl ArcaAction {
             Self::ReachSignIn => "reach_sign_in",
             Self::RouteAdd => "route_add",
             Self::RouteRemove => "route_remove",
+            Self::IngressSetup => "ingress_setup",
             Self::InstanceImport => "instance_import",
             Self::InstanceImportUndo => "instance_import_undo",
             Self::GithubLink => "github_link",
@@ -167,6 +169,7 @@ impl ArcaAction {
             "reach_sign_in" => Some(Self::ReachSignIn),
             "route_add" => Some(Self::RouteAdd),
             "route_remove" => Some(Self::RouteRemove),
+            "ingress_setup" => Some(Self::IngressSetup),
             "instance_import" => Some(Self::InstanceImport),
             "instance_import_undo" => Some(Self::InstanceImportUndo),
             "github_link" => Some(Self::GithubLink),

@@ -1,0 +1,810 @@
+//! The node's edge, its connectors and the routes they serve.
+use super::*;
+use crate::route::{
+    self, ACME_TOKEN, CloudflareIngress, EdgeRecord, INGRESS_TOKEN, Reach, TailnetEdge,
+};
+use crate::service::{self, ServiceConfig, TemplateContent};
+use arca_kernel::desired::Entry;
+use service_routes::{
+    Applied, apply_note, clear_dns_removals_on_tunnel_change, cloudflare_arg, edge_of, no_edge,
+    tailnet_arg, validate_cloudflare_port,
+};
+use service_wiring::{LinkChange, cloudflare_connector, secret_reference_in};
+use std::net::Ipv4Addr;
+
+const EDGE_TEMPLATE: &str = "arca-edge";
+const TUNNEL_TEMPLATE: &str = "cloudflare-tunnel";
+const TS_AUTHKEY: &str = "TS_AUTHKEY";
+const TUNNEL_TOKEN: &str = "TUNNEL_TOKEN";
+
+pub(crate) struct Setup<'a> {
+    edge_name: Option<&'a str>,
+    tailnet: Option<TailnetEdge>,
+    cloudflare: Option<&'a Value>,
+}
+
+impl<'a> Setup<'a> {
+    /// Called after the public schema has checked types and unknown fields, including nested ones.
+    pub(crate) fn from_validated(args: &'a Value) -> Result<Self, CallError> {
+        let hostname = match (args.get("tailnet_hostname"), args.get("tailnet")) {
+            (Some(_), Some(_)) => {
+                return Err(CallError::Invalid(
+                    "provide only one of tailnet_hostname and tailnet.hostname".into(),
+                ));
+            }
+            (Some(hostname), None) => Some(hostname),
+            (None, Some(tailnet)) => Some(&tailnet["hostname"]),
+            (None, None) => None,
+        };
+        let edge_name = args["edge_name"].as_str();
+        let tailnet = hostname
+            .map(|name| tailnet_arg(&json!({"nodeName":name})))
+            .transpose()?
+            .flatten();
+        let cloudflare = args.get("cloudflare");
+        if [
+            edge_name,
+            hostname.and_then(Value::as_str),
+            cloudflare.and_then(|cf| cf["connector_name"].as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|name| name.starts_with("tskey-"))
+        {
+            return Err(CallError::Invalid(
+                "set Tailscale credentials with service_secret_set".into(),
+            ));
+        }
+        if let Some(name) = edge_name
+            && cloudflare.is_some_and(|cf| cf["connector_name"] == name)
+        {
+            return Err(CallError::Invalid(
+                "cloudflare/connector_name must differ from edge_name".into(),
+            ));
+        }
+        Ok(Self {
+            edge_name,
+            tailnet,
+            cloudflare,
+        })
+    }
+
+    fn cloudflare_settings(
+        &self,
+        node: &NodeConfig,
+        edge_name: &str,
+        edge: Option<&ServiceConfig>,
+        records: &[(Entry, ServiceConfig)],
+        node_tag: String,
+    ) -> Result<Option<CloudflareIngress>, CallError> {
+        let Some(cf) = self.cloudflare else {
+            return Ok(None);
+        };
+        let mut connector = cf["connector_name"].as_str();
+        if connector.is_none() {
+            let mut linked = records
+                .iter()
+                .filter(|(_, candidate)| {
+                    cloudflare_connector(node, candidate)
+                        && candidate.links.iter().any(|link| link.to == edge_name)
+                })
+                .map(|(_, candidate)| candidate.name.as_str());
+            connector = linked.next();
+            if linked.next().is_some() {
+                let configured = edge
+                    .and_then(|edge| edge.edge.as_ref())
+                    .and_then(|record| record.cloudflare.as_ref());
+                connector = configured
+                    .map(|config| config.tunnel_service.as_str())
+                    .filter(|name| {
+                        records.iter().any(|(_, candidate)| {
+                            candidate.name == *name
+                                && cloudflare_connector(node, candidate)
+                                && candidate.links.iter().any(|link| link.to == edge_name)
+                        })
+                    });
+                if connector.is_none() {
+                    return Err(service_refused(
+                        "more than one Cloudflare connector is linked to the edge. Choose one with cloudflare.connector_name",
+                    ));
+                }
+            }
+        }
+        let mut legacy = json!({
+            "accountId":cf["account_id"],
+            "tunnelId":cf["tunnel_id"],
+            "tunnelService":connector.unwrap_or("tunnel"),
+        });
+        if let Some(port) = cf.get("internal_port") {
+            legacy["tunnelPort"] = port.clone();
+        }
+        cloudflare_arg(&legacy, edge_name, node_tag).map(Some)
+    }
+}
+
+pub(crate) fn argument_words(error: &CallError) -> String {
+    service_routes::words(error)
+}
+
+impl ServiceHandler {
+    pub(super) fn call_ingress(&self, args: &Value, caller: &Caller) -> Result<Value, CallError> {
+        let api = arca_api::verb(self.verb).expect("registered ingress verb");
+        if caller.scope < api.min_scope {
+            return Err(CallError::Forbidden {
+                verb: self.verb.into(),
+            });
+        }
+        arca_api::conforms(&(api.params)(), args).map_err(CallError::Invalid)?;
+        let read = UnixIncus::new(self.cfg.incus.socket.clone());
+        if self.verb == "ingress_status" {
+            let entries = self.ingress_entries()?;
+            return Ok(self.ingress_status(&read, &entries));
+        }
+        if node_only_looks(&self.cfg) {
+            return Err(only_looks());
+        }
+        service_project(&self.cfg)?;
+        let held = self.writes.lock().map_err(|_| internal())?;
+        let now = (self.clock)();
+        let entries = self.ingress_entries()?;
+        match self.verb {
+            "ingress_setup" => self.ingress_setup(
+                Setup::from_validated(args)?,
+                caller,
+                &held,
+                &read,
+                entries,
+                now,
+            ),
+            "ingress_sync" => self.ingress_sync(caller, &read, &entries, now),
+            _ => unreachable!("registered ingress verb"),
+        }
+    }
+
+    fn ingress_entries(&self) -> Result<Vec<Entry>, CallError> {
+        Ok(lock(&self.kernel)?.entries().to_vec())
+    }
+
+    fn ingress_template(&self, name: &str) -> Result<TemplateContent, CallError> {
+        let content = service::load_template_content(&self.cfg.state_dir.join("templates"), name)
+            .map_err(service_template_error)?;
+        let t = &content.template;
+        let suitable = if name == EDGE_TEMPLATE {
+            t.edge
+                && t.ports.first() == Some(&443)
+                && t.private_port.as_ref().is_none_or(|port| port.port == 443)
+        } else {
+            !t.edge && t.connector.as_deref() == Some("cloudflare") && t.private_port.is_none()
+        };
+        if !suitable
+            || t.kind != "oci"
+            || t.lan.is_some()
+            || t.publishable
+            || t.kernel_access.is_some()
+            || needs_low_level(t)
+        {
+            return Err(service_refused(format!(
+                "install the shipped {name} template before running ingress_setup"
+            )));
+        }
+        Ok(content)
+    }
+
+    fn create_ingress_service(
+        &self,
+        name: &str,
+        content: TemplateContent,
+        caller: &Caller,
+        held: &std::sync::MutexGuard<'_, ()>,
+    ) -> Result<(), CallError> {
+        let create = Self {
+            verb: "service_create",
+            ..self.clone()
+        };
+        let args = json!({"name":name, "template":content.template.name, "start":false});
+        if let Some(refusal) = service_external::recorded_refusal(&self.cfg, create.verb, &args) {
+            return Err(refusal);
+        }
+        create.call_service(
+            ServiceCall::IngressCreate {
+                args,
+                content: Box::new(content),
+                held,
+            },
+            caller,
+            create.verb,
+        )?;
+        Ok(())
+    }
+
+    fn ingress_setup(
+        &self,
+        setup: Setup<'_>,
+        caller: &Caller,
+        held: &std::sync::MutexGuard<'_, ()>,
+        read: &UnixIncus,
+        mut entries: Vec<Entry>,
+        now: u64,
+    ) -> Result<Value, CallError> {
+        let records = node_services(&entries);
+        let edge = node_edge(&records).map(|(_, edge)| edge);
+        let name = edge.map_or(setup.edge_name.unwrap_or("edge"), |edge| edge.name.as_str());
+        if let Some(requested) = setup.edge_name
+            && requested != name
+        {
+            return Err(service_refused(format!(
+                "this node already has edge {name}. Omit edge_name or name that edge"
+            )));
+        }
+        let edge_created = edge.is_none();
+        let edge_template = if edge_created {
+            if named(&records, name).is_some() {
+                return Err(service_refused(format!(
+                    "service {name} is not an arca-edge service. Choose a different edge_name"
+                )));
+            }
+            Some(self.ingress_template(EDGE_TEMPLATE)?)
+        } else {
+            None
+        };
+        let node_tag = lock(&self.kernel)?.node_id().to_hex();
+        let cf = setup.cloudflare_settings(&self.cfg, name, edge, &records, node_tag)?;
+        let mut connector_template = None;
+        if let Some(cf) = &cf {
+            if let Some(edge) = edge {
+                validate_cloudflare_port(edge, cf)?;
+            }
+            if let Some(connector) = named(&records, &cf.tunnel_service) {
+                if !cloudflare_connector(&self.cfg, connector) {
+                    return Err(service_refused(format!(
+                        "service {} is not a cloudflared connector on the service network. Choose a different cloudflare.connector_name",
+                        cf.tunnel_service
+                    )));
+                }
+                if connector.links.iter().any(|link| link.to != name) {
+                    return Err(service_refused(format!(
+                        "connector {} has links outside the edge. Disconnect those links or choose a dedicated cloudflare.connector_name",
+                        cf.tunnel_service
+                    )));
+                }
+            } else {
+                connector_template = Some(self.ingress_template(TUNNEL_TEMPLATE)?);
+            }
+        }
+        let connector_created = connector_template.is_some();
+        if let Some(content) = edge_template {
+            self.create_ingress_service(name, content, caller, held)?;
+            entries = self.ingress_entries()?;
+        }
+        let mut linked = false;
+        if let Some(cf) = &cf {
+            let (_, edge) = edge_of(&entries).ok_or_else(no_edge)?;
+            validate_cloudflare_port(&edge, cf)?;
+            if let Some(content) = connector_template {
+                self.create_ingress_service(&cf.tunnel_service, content, caller, held)?;
+                entries = self.ingress_entries()?;
+            }
+            let records = node_services(&entries);
+            let connector = named(&records, &cf.tunnel_service).ok_or_else(internal)?;
+            if !linked_to_edge(connector, &edge, cf.tunnel_port) {
+                self.link(
+                    &json!({"from":cf.tunnel_service, "to":name}),
+                    caller,
+                    &entries,
+                    now,
+                    LinkChange::Ingress(cf.tunnel_port),
+                )?;
+                entries = self.ingress_entries()?;
+                linked = true;
+            }
+        }
+        let (entry, mut edge) = edge_of(&entries).ok_or_else(no_edge)?;
+        let before = edge.edge.clone().unwrap_or_default();
+        let mut record = before.clone();
+        if let Some(tailnet) = setup.tailnet {
+            record.tailnet = Some(tailnet);
+        }
+        let cf_requested = cf.is_some();
+        if let Some(cf) = cf {
+            record.cloudflare = Some(cf);
+            clear_dns_removals_on_tunnel_change(&before, &mut record);
+        }
+        let applied = (edge_created || linked || record != before)
+            .then(|| self.apply_edge_record(&entry, &mut edge, &record, caller, now, false))
+            .transpose()?;
+        let cloudflare_note = applied
+            .as_ref()
+            .filter(|_| {
+                cf_requested
+                    && (record
+                        .routes
+                        .iter()
+                        .any(|route| route.reach == Reach::Public)
+                        || !record.cloudflare_removals.is_empty())
+            })
+            .and_then(|applied| {
+                self.reconcile_cloudflare(&entry, &edge, &mut record, applied, now)
+                    .err()
+            });
+        let records = node_services(&entries);
+        let state = service_state(read, &edge);
+        let cloudflare = cloudflare_view(&self.cfg, read, Some(&edge), &record, &records);
+        let mut answer = json!({
+            "edge":{"name":edge.name, "state":state, "created":edge_created},
+            "tailnet":tailnet_view(&record, state),
+            "cloudflare":cloudflare,
+            "caddy_reloaded":applied.as_ref().is_some_and(reloaded),
+            "missing_secrets":missing_secrets(&self.cfg, &edge, &record, &records),
+        });
+        answer["cloudflare"]["connector_created"] = json!(connector_created);
+        if let Some(note) = applied.as_ref().and_then(apply_note) {
+            answer["note"] = json!(note);
+        }
+        if let Some(note) = cloudflare_note {
+            answer["cloudflare_note"] = json!(note);
+        }
+        Ok(answer)
+    }
+
+    fn ingress_status(&self, read: &UnixIncus, entries: &[Entry]) -> Value {
+        let records = node_services(entries);
+        let edge = node_edge(&records).map(|(_, edge)| edge);
+        let record = edge
+            .and_then(|edge| edge.edge.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        let state = edge.map_or("unconfigured", |edge| service_state(read, edge));
+        let edge_view = edge.map(|edge| {
+            let lan_addresses = if let Some(private) = &edge.private_port {
+                vec![private.address.clone()]
+            } else if edge.lan.is_some() {
+                vec!["0.0.0.0".to_string()]
+            } else {
+                Vec::new()
+            };
+            let update = service_update(&self.cfg, &mut BTreeMap::new(), edge);
+            json!({
+                "name":edge.name, "state":state, "lan_addresses":lan_addresses,
+                "ports":edge.ports, "image":service::created_pin(edge, None).filter(|pin| service::image_by_digest(pin)).unwrap_or_else(|| "unknown".into()),
+                "version_differs":update.is_some_and(|update| update["state"] == "differs"),
+            })
+        });
+        let routes = [Reach::Public, Reach::Tailnet, Reach::Lan, Reach::Private]
+            .into_iter()
+            .map(|reach| {
+                let rows = record
+                    .routes
+                    .iter()
+                    .filter(|route| route.reach == reach)
+                    .map(route::Route::view)
+                    .collect::<Vec<_>>();
+                (
+                    reach.as_str().into(),
+                    json!({"count":rows.len(), "routes":rows}),
+                )
+            })
+            .collect::<serde_json::Map<String, Value>>();
+        json!({
+            "configured":edge.is_some(),
+            "edge":edge_view,
+            "tailnet":tailnet_view(&record, state),
+            "cloudflare":cloudflare_view(&self.cfg, read, edge, &record, &records),
+            "routes":routes,
+            "legacy_warnings":legacy_warnings(&self.cfg, &records),
+        })
+    }
+
+    fn ingress_sync(
+        &self,
+        caller: &Caller,
+        read: &UnixIncus,
+        entries: &[Entry],
+        now: u64,
+    ) -> Result<Value, CallError> {
+        let (entry, mut edge) = edge_of(entries).ok_or_else(no_edge)?;
+        let mut record = edge.edge.clone().unwrap_or_default();
+        let checked = record.routes.len();
+        let mut updated = 0;
+        let mut targets = BTreeMap::new();
+        for route in &mut record.routes {
+            let address = targets
+                .entry((route.project.clone(), route.instance.clone()))
+                .or_insert_with(|| live_address(read, route));
+            if let Ok(address) = address
+                && route.address != *address
+            {
+                route.address = *address;
+                updated += 1;
+            }
+        }
+        let skipped = targets
+            .into_iter()
+            .filter_map(|((project, instance), result)| {
+                result
+                    .err()
+                    .map(|reason| json!({"project":project, "instance":instance, "reason":reason}))
+            })
+            .collect::<Vec<_>>();
+
+        let applied = self.apply_edge_record(&entry, &mut edge, &record, caller, now, true)?;
+        let cf_result = record
+            .cloudflare
+            .is_some()
+            .then(|| self.reconcile_cloudflare(&entry, &edge, &mut record, &applied, now));
+        let mut answer = json!({
+            "edge": {"name":edge.name, "state":service_state(read, &edge)},
+            "routes_checked":checked,
+            "routes_updated":updated,
+            "routes_skipped":skipped,
+            "caddy_reloaded":reloaded(&applied),
+            "cloudflare_synced":cf_result.as_ref().is_some_and(Result::is_ok),
+            "pending_dns_removals":record.cloudflare_removals,
+        });
+        if let Some(note) = apply_note(&applied) {
+            answer["note"] = json!(note);
+        }
+        if let Some(Err(note)) = cf_result {
+            answer["cloudflare_note"] = json!(note);
+        }
+        Ok(answer)
+    }
+}
+
+fn node_services(entries: &[Entry]) -> Vec<(Entry, ServiceConfig)> {
+    service_entries(entries)
+        .into_iter()
+        .filter(|(_, cfg)| cfg.tenant.is_none())
+        .collect()
+}
+
+fn named<'a>(records: &'a [(Entry, ServiceConfig)], name: &str) -> Option<&'a ServiceConfig> {
+    records
+        .iter()
+        .find(|(_, cfg)| cfg.name == name)
+        .map(|(_, cfg)| cfg)
+}
+
+fn linked_to_edge(connector: &ServiceConfig, edge: &ServiceConfig, port: u16) -> bool {
+    connector.links.len() == 1
+        && connector
+            .links
+            .iter()
+            .any(|link| link.to == edge.name && link.port == port && link.env.is_empty())
+        && edge.incoming.iter().any(|grant| {
+            grant.consumer == connector.name
+                && grant.port == port
+                && grant.address == connector.ipv4
+        })
+}
+
+fn service_state(read: &UnixIncus, service: &ServiceConfig) -> &'static str {
+    let path = format!(
+        "/1.0/instances/{}?project={}",
+        service.instance, service.project
+    );
+    match read.get(&path) {
+        Ok(row) if row["status"] == "Running" => "running",
+        Ok(row) if row["status"] == "Stopped" => "stopped",
+        Ok(row) if row["status"] == "Frozen" => "frozen",
+        Err(arca_incus::IncusError::Status { code: 404, .. }) => "missing",
+        _ => "unknown",
+    }
+}
+
+fn live_address(read: &UnixIncus, route: &route::Route) -> Result<Ipv4Addr, &'static str> {
+    if !route.ok() {
+        return Err("unavailable");
+    }
+    let path = format!(
+        "/1.0/instances/{}?project={}&recursion=1",
+        route.instance, route.project
+    );
+    let row = read.get(&path).map_err(|_| "unavailable")?;
+    if row["status"] != "Running" {
+        return Err("stopped");
+    }
+    route::instance_address(&row).ok_or("no_ipv4")
+}
+
+fn tailnet_view(record: &EdgeRecord, state: &str) -> Value {
+    match record.tailnet() {
+        Some(tailnet) => json!({
+            "configured":true, "hostname":tailnet.node_name, "binding":tailnet.binding(), "state":state,
+        }),
+        None => json!({"configured":false, "state":"unconfigured"}),
+    }
+}
+
+fn cloudflare_view(
+    node: &NodeConfig,
+    read: &UnixIncus,
+    edge: Option<&ServiceConfig>,
+    record: &EdgeRecord,
+    records: &[(Entry, ServiceConfig)],
+) -> Value {
+    let cf = record.cloudflare.as_ref();
+    let connector = cf
+        .and_then(|cf| named(records, &cf.tunnel_service))
+        .filter(|connector| cloudflare_connector(node, connector));
+    let mut answer = json!({
+        "configured":cf.is_some(),
+        "linked":edge.zip(connector).zip(cf).is_some_and(|((edge, connector), cf)| {
+            linked_to_edge(connector, edge, cf.tunnel_port)
+                || (connector.links.iter().any(|link| link.to == edge.name)
+                    && cf.connector_address(&edge.incoming).is_some())
+        }),
+        "ingress_token_set":edge.is_some_and(|edge| secret_reference_in(node, edge, INGRESS_TOKEN).is_some()),
+        "api_token_set":edge.is_some_and(|edge| secret_reference_in(node, edge, ACME_TOKEN).is_some()),
+        "tunnel_token_set":connector.is_some_and(|connector| secret_reference_in(node, connector, TUNNEL_TOKEN).is_some()),
+        "pending_dns_removals":record.cloudflare_removals,
+    });
+    if let Some(cf) = cf {
+        answer["account_id"] = json!(cf.account_id);
+        answer["tunnel_id"] = json!(cf.tunnel_id);
+        answer["connector"] = json!(cf.tunnel_service);
+        answer["internal_port"] = json!(cf.tunnel_port);
+        answer["connector_state"] =
+            json!(connector.map_or("missing", |connector| service_state(read, connector)));
+    }
+    answer
+}
+
+fn missing_secrets(
+    node: &NodeConfig,
+    edge: &ServiceConfig,
+    record: &EdgeRecord,
+    records: &[(Entry, ServiceConfig)],
+) -> Vec<Value> {
+    let mut missing = Vec::new();
+    let mut need = |service: &ServiceConfig, env: &str| {
+        if secret_reference_in(node, service, env).is_none() {
+            missing.push(json!({"service":service.name, "env":env}));
+        }
+    };
+    need(edge, ACME_TOKEN);
+    if record.tailnet().is_some() {
+        need(edge, TS_AUTHKEY);
+    }
+    if let Some(cf) = &record.cloudflare {
+        if secret_reference_in(node, edge, ACME_TOKEN).is_none() {
+            need(edge, INGRESS_TOKEN);
+        }
+        if let Some(connector) = named(records, &cf.tunnel_service) {
+            need(connector, TUNNEL_TOKEN);
+        }
+    }
+    missing
+}
+
+fn legacy_warnings(node: &NodeConfig, records: &[(Entry, ServiceConfig)]) -> Vec<Value> {
+    let mut warnings = Vec::new();
+    for (_, service) in records {
+        match crate::reach::kind(node, service).as_deref() {
+            Some("tailscale") => {
+                warnings.push(json!({"code":"standalone_tailscale", "service":service.name}))
+            }
+            Some("cloudflare") => {
+                for link in &service.links {
+                    if named(records, &link.to).is_some_and(|target| target.edge.is_none()) {
+                        warnings.push(json!({"code":"direct_tunnel_link", "service":service.name, "target":link.to}));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    warnings
+}
+
+fn reloaded(applied: &Result<Applied, String>) -> bool {
+    applied.as_ref().is_ok_and(|applied| applied.reloaded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloudflare_api::tests::{TEST_SECRET, ok, run_against_mock};
+    use arca_approval::{ApprovalVerifier, FileNonces, OwnerKeys, PasskeyVerifier, SshSigVerifier};
+    use arca_incus::{FakeIncus, FakeState, exec::ExecCommand, fake::ExecScript};
+    use arca_kernel::identity::NodeKey;
+    use arca_netproject::PROJECT;
+    use arca_providers::incus::{Family, IncusProvider};
+    use arca_reconcile::PluginSet;
+    use reqwest::{Method, StatusCode};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TUNNEL: &str = "01234567-89ab-cdef-0123-456789abcdef";
+    const ZONE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const DNS: &str = "cccccccccccccccccccccccccccccccc";
+    const LISTEN: &str = "198.51.100.7";
+    const NOW: u64 = 1_793_361_600_000;
+
+    #[tokio::test]
+    async fn sync_retries_managed_dns_and_reconciles_only_public_routes() {
+        let dir = std::env::temp_dir().join(format!("arca-ingress-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _scratch = Scratch(dir.clone());
+        let state = FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![json!({
+                "name":"backend", "project":"other", "type":"container", "status":"Running", "config":{},
+                "devices":{"eth0":{"type":"nic", "network":"br1", "ipv4.address":"203.0.113.18"}},
+            })],
+            networks: vec![],
+            pools: vec![(
+                "pool1".into(),
+                json!({"name":"pool1", "driver":"dir", "config":{}}),
+            )],
+        };
+        let fake = FakeIncus::start(&dir, state).unwrap();
+        fake.add_profile("default", json!({
+            "name":"default", "config":{}, "devices":{"root":{"type":"disk","pool":"pool1","path":"/"}}
+        }));
+        fake.set_host_interfaces(vec![("eth0".into(), vec![LISTEN.parse().unwrap()])]);
+        let node = Arc::new(
+            serde_json::from_value::<NodeConfig>(json!({
+                "stateDir":dir,
+                "incus":{"socket":fake.socket()},
+                "listen":{"unix":dir.join("arca.sock")},
+                "tokens":{"hashDir":dir.join("tokens")},
+                "kernel":{
+                    "projects":[PROJECT], "droiddProjects":["other"], "serviceCidr":"192.0.2.0/24",
+                    "serviceListenAddresses":[LISTEN],
+                },
+            }))
+            .unwrap(),
+        );
+        let templates = dir.join("templates");
+        fs::create_dir(&templates).unwrap();
+        for (name, content) in [
+            (
+                "arca-edge.json",
+                include_str!("../../../templates/arca-edge.json"),
+            ),
+            (
+                "arca-edge.sh",
+                include_str!("../../../templates/arca-edge.sh"),
+            ),
+            (
+                "cloudflare-tunnel.json",
+                include_str!("../../../templates/cloudflare-tunnel.json"),
+            ),
+        ] {
+            fs::write(templates.join(name), content).unwrap();
+        }
+        let mut plugins = PluginSet::new();
+        plugins.add::<arca_netproject::NetProject>().unwrap();
+        plugins.add::<service::Service>().unwrap();
+        let verifier = ApprovalVerifier::new(
+            "node".into(),
+            OwnerKeys::new(
+                SshSigVerifier::new(vec![]),
+                PasskeyVerifier::refusing(arca_approval::ApprovalRefusal::NoVerifier),
+            ),
+            FileNonces::open(&dir.join("nonces")).unwrap(),
+        );
+        let socket = fake.socket().to_path_buf();
+        let secrets = dir.join("secrets");
+        let kernel = Kernel::open(
+            &dir,
+            NodeKey::load_or_create(&dir.join("key")).unwrap(),
+            plugins,
+            verifier,
+            "node".into(),
+            None,
+            move |retained| {
+                Ok(Box::new(
+                    IncusProvider::new(
+                        socket,
+                        Family {
+                            projects: vec![PROJECT.into()],
+                            scratch: false,
+                            droidd_projects: vec!["other".into()],
+                            reserved_cidrs: vec![],
+                        },
+                        secrets,
+                        retained,
+                    )
+                    .unwrap(),
+                ))
+            },
+            NOW,
+        )
+        .unwrap();
+        let tag = kernel.node_id().to_hex();
+        let handlers = service_handlers(Arc::new(Mutex::new(kernel)), Arc::new(|| NOW), node)
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+
+        let responses = [
+            (StatusCode::SERVICE_UNAVAILABLE, json!({}), Duration::ZERO),
+            ok(json!({})), // replace tunnel ingress on retry
+            ok(json!([])), // no zone called retired.example.com
+            ok(json!([{"name":"example.com","id":ZONE}])),
+            ok(
+                json!([{"id":DNS,"name":"retired.example.com","comment":format!("arca-managed:{tag}")}]),
+            ),
+            ok(json!({})), // delete retired DNS
+            ok(json!([])), // no zone called public.example.com
+            ok(json!([])), // no DNS record for public.example.com
+            ok(json!({})), // create public DNS
+        ];
+        let received = run_against_mock(responses, move || {
+            let caller = Caller {
+                token_id:"doctor".into(), scope:Scope::Doctor, tools:None, limits:Default::default(),
+            };
+            let call = |verb, args| handlers[verb].call(args, &caller).unwrap();
+            let setup = call("ingress_setup", json!({
+                "tailnet_hostname":"edge","cloudflare":{"account_id":ACCOUNT,"tunnel_id":TUNNEL}
+            }));
+            assert_eq!(setup["cloudflare"]["linked"], true);
+            for (hostname, reach) in [
+                ("public.example.com", "public"), ("retired.example.com", "public"),
+                ("tailnet.example.com", "tailnet"), ("lan.example.com", "lan"),
+                ("private.example.com", "private"),
+            ] {
+                call("route_add", json!({
+                    "hostname":hostname, "reach":reach, "instance":"backend", "project":"other", "port":8000
+                }));
+            }
+            let removed = call("route_remove", json!({"hostname":"retired.example.com"}));
+            assert_eq!(removed["cloudflareSynced"], false);
+            call("service_secret_set", json!({"name":"edge","key":INGRESS_TOKEN,"value":TEST_SECRET}));
+
+            fake.set_instance_status(PROJECT, "edge", "Running");
+            fake.set_instance_device("other", "backend", "eth0", json!({
+                "type":"nic","network":"br1","ipv4.address":"203.0.113.46",
+            }));
+            let sync = || {
+                fake.script_exec(ExecScript::new(ExecCommand::EdgeReload.argv(), 0, ""));
+                call("ingress_sync", json!({}))
+            };
+            let failed = sync();
+            assert_eq!(failed["routes_updated"], 4);
+            assert_eq!(failed["caddy_reloaded"], true);
+            assert_eq!(failed["cloudflare_synced"], false);
+            assert_eq!(failed["pending_dns_removals"], json!(["retired.example.com"]));
+            let retried = sync();
+            assert_eq!(retried["routes_updated"], 0);
+            assert_eq!(retried["caddy_reloaded"], true);
+            assert_eq!(retried["cloudflare_synced"], true);
+            assert_eq!(retried["pending_dns_removals"], json!([]));
+            let status = call("ingress_status", json!({}));
+            assert_eq!(status["cloudflare"]["pending_dns_removals"], json!([]));
+            assert_eq!(status["routes"]["public"]["routes"][0]["address"], "203.0.113.46");
+            let file = &fake.service_files()[&format!("{PROJECT}/edge:/data/Caddyfile")];
+            let caddy = std::str::from_utf8(file).unwrap();
+            assert_eq!(caddy.matches("reverse_proxy 203.0.113.46:8000").count(), 4);
+        }).await;
+
+        assert_eq!(received[0], received[1]);
+        assert_eq!(received[1].0, Method::PUT);
+        let ingress = received[1].2["config"]["ingress"].as_array().unwrap();
+        assert_eq!(ingress.len(), 2);
+        assert_eq!(ingress[0]["hostname"], "public.example.com");
+        assert!(ingress[0]["service"].as_str().unwrap().ends_with(":8080"));
+        assert_eq!(ingress[1]["service"], "http_status:404");
+        assert_eq!(received[5].0, Method::DELETE);
+        assert!(received[5].1.ends_with(DNS));
+        assert_eq!(received[8].0, Method::POST);
+        assert_eq!(received[8].2["name"], "public.example.com");
+        for (_, path, body) in received {
+            for ignored in [
+                "tailnet.example.com",
+                "lan.example.com",
+                "private.example.com",
+            ] {
+                assert!(!path.contains(ignored) && !body.to_string().contains(ignored));
+            }
+        }
+    }
+}

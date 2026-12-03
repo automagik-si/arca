@@ -199,7 +199,7 @@ impl TailnetEdge {
     }
 
     /// These global option names are reserved by caddy-tailscale's Caddyfile parser.
-    fn binding(&self) -> std::borrow::Cow<'_, str> {
+    pub(crate) fn binding(&self) -> std::borrow::Cow<'_, str> {
         match self.node_name.as_str() {
             name @ ("ephemeral" | "tags" | "webui") => format!("arca-{name}-").into(),
             name => name.into(),
@@ -337,11 +337,11 @@ pub fn instance_address(full: &Value) -> Option<Ipv4Addr> {
     })
 }
 
-/// The addresses of the services linked to an edge: each `incoming` grant's, the consumer's own address on the service
-/// network, which the kernel gave it at its create and fixed on its NIC (`ipv4.address`) for its life.
+/// The HTTPS links whose consumers can send the PROXY header. An internal tunnel HTTP link gives no such permission.
 pub fn linked(incoming: &[ServiceGrant]) -> Vec<Ipv4Addr> {
     incoming
         .iter()
+        .filter(|grant| grant.port == 443)
         .filter_map(|grant| grant.address.parse().ok())
         .collect()
 }

@@ -87,6 +87,7 @@ pub enum ActionKind {
     ReachDisconnect,
     RouteAdd,
     RouteRemove,
+    IngressSetup,
     InstanceImport,
     InstanceImportUndo,
     GithubLink,
@@ -149,7 +150,7 @@ fn setting_words(value: &Value) -> String {
 
 impl ActionKind {
     /// Every allowed action, in the order the table documents them.
-    pub const ALL: [ActionKind; 36] = [
+    pub const ALL: [ActionKind; 37] = [
         Self::ServiceCreate,
         Self::ServiceRemove,
         Self::ServiceUpdate,
@@ -183,6 +184,7 @@ impl ActionKind {
         Self::ReachDisconnect,
         Self::RouteAdd,
         Self::RouteRemove,
+        Self::IngressSetup,
         Self::InstanceImport,
         Self::InstanceImportUndo,
         Self::GithubLink,
@@ -257,6 +259,9 @@ impl ActionKind {
             }
             Self::RouteAdd => "Ask your assistant to stop serving the address.",
             Self::RouteRemove => "Ask your assistant to serve the address again.",
+            Self::IngressSetup => {
+                "Remove affected routes before clearing a listener. Remove any unused connector or edge separately."
+            }
             Self::InstanceImport => {
                 "Ask your assistant to undo the import: the VM is stopped and removed with its disks and rules. Then power the source on again in the outside hypervisor: it was never written."
             }
@@ -356,6 +361,7 @@ impl ActionKind {
             Self::ReachDisconnect => "reach_disconnect",
             Self::RouteAdd => "route_add",
             Self::RouteRemove => "route_remove",
+            Self::IngressSetup => "ingress_setup",
             Self::InstanceImport => "instance_import",
             Self::InstanceImportUndo => "instance_import_undo",
             Self::GithubLink => "github_link",
@@ -542,6 +548,9 @@ impl ActionKind {
                     }
                 }
             }
+            Self::IngressSetup => crate::ingress::Setup::from_validated(&args)
+                .map(|_| ())
+                .map_err(|error| format!("args: {}", crate::ingress::argument_words(&error)))?,
             Self::ServicePublish => {
                 if args["reach"].as_str() != Some("tailnet") {
                     return Err("args/reach: the only reach is the owner's tailnet".to_string());
@@ -1015,6 +1024,25 @@ impl ActionKind {
                     "Create the connector, link it to this node's edge and start it. Sign in as the owner after approving; the sign-in link is never shown to an assistant. The connector gives up after 10 minutes without sign-in; restart it to try again.",
                 ),
             ],
+            Self::IngressSetup => {
+                let mut rows = vec![row(
+                    "Edge",
+                    args["edge_name"].as_str().unwrap_or("Reuse the node edge or create edge"),
+                )];
+                if let Some(host) = args["tailnet_hostname"].as_str().or(args["tailnet"]["hostname"].as_str()) {
+                    rows.push(row("Embedded Tailscale hostname", host));
+                }
+                if let Some(account) = args["cloudflare"]["account_id"].as_str() {
+                    rows.extend([
+                        row("Cloudflare account", account),
+                        row("Cloudflare tunnel", args["cloudflare"]["tunnel_id"].as_str().unwrap_or_default()),
+                        row("Cloudflare connector", args["cloudflare"]["connector_name"].as_str().unwrap_or("Reuse the linked connector or create tunnel")),
+                        row("Internal HTTP port", &args["cloudflare"]["internal_port"].as_u64().unwrap_or(8080).to_string()),
+                    ]);
+                }
+                rows.push(row("Effect", "Create or reuse the edge and configure the requested listeners. When creating the edge, use the node's configured private HTTPS address. The Cloudflare connector reaches the edge only. Set credentials separately."));
+                rows
+            }
             Self::RouteAdd => {
                 let reach = args["reach"]
                     .as_str()
@@ -1308,6 +1336,7 @@ impl ActionKind {
                 "Disconnect and erase the connector {}. Remove the machine's remaining entry in Tailscale's admin page yourself",
                 text("name")
             ),
+            Self::IngressSetup => "Configure this node’s ingress".into(),
             Self::RouteAdd => format!(
                 "Serve https://{} from the instance {} on port {}",
                 text("hostname").to_ascii_lowercase(),

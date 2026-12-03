@@ -478,6 +478,7 @@ fn a_viewer_tools_list_omits_token_list_and_every_write_verb() {
             "github_audit",
             "os_update",
             "route_list",
+            "ingress_status",
             "support_report",
             "support_report_status"
         ]

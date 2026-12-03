@@ -48,6 +48,7 @@ pub mod github_signer;
 pub mod gpu;
 pub mod guest_secrets;
 pub mod handlers;
+pub(crate) use handlers::ingress;
 pub mod host_network;
 pub mod image_version;
 pub mod instance_move;

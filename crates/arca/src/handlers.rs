@@ -6330,6 +6330,8 @@ impl ToolHandler for PostgresHandler {
 
 #[path = "function_handlers.rs"]
 mod function_handlers;
+#[path = "ingress.rs"]
+pub(crate) mod ingress;
 #[path = "service_external.rs"]
 mod service_external;
 #[path = "service_follow.rs"]
@@ -6467,6 +6469,9 @@ pub fn service_handlers_with_reach(
         "route_list",
         "edge_tailnet_configure",
         "edge_cloudflare_configure",
+        "ingress_setup",
+        "ingress_status",
+        "ingress_sync",
         "reach_connect",
         "reach_disconnect",
         "reach_list",
@@ -6547,6 +6552,7 @@ pub fn omni_handlers(
         .collect()
 }
 
+#[derive(Clone)]
 struct ServiceHandler {
     verb: &'static str,
     kernel: Arc<Mutex<Kernel>>,
@@ -8327,9 +8333,14 @@ fn service_name(args: &Value) -> Result<String, CallError> {
 }
 
 /// The approved entry carries its own bound arguments: no internal call can pair the proof with other arguments.
-enum ServiceCall {
+enum ServiceCall<'a> {
     Direct(Value),
     ApprovedDatabase(ApprovedDatabase),
+    IngressCreate {
+        args: Value,
+        content: Box<crate::service::TemplateContent>,
+        held: &'a std::sync::MutexGuard<'a, ()>,
+    },
 }
 
 impl ToolHandler for ServiceHandler {
@@ -8366,6 +8377,9 @@ impl ToolHandler for ServiceHandler {
             return Ok(
                 json!({"connectors":crate::reach::reach_rows(&self.kernel, &self.cfg, &self.exec, caller)?}),
             );
+        }
+        if self.verb.starts_with("ingress_") {
+            return self.call_ingress(&args, caller);
         }
         let direction = match self.verb {
             "reach_connect" => "service_create",
@@ -8407,13 +8421,18 @@ impl ServiceHandler {
 
     fn call_service(
         &self,
-        call: ServiceCall,
+        call: ServiceCall<'_>,
         caller: &Caller,
         direction: &str,
     ) -> Result<Value, CallError> {
-        let (mut args, database_approval) = match call {
-            ServiceCall::Direct(args) => (args, None),
-            ServiceCall::ApprovedDatabase(proof) => (proof.args().clone(), Some(proof)),
+        let (mut args, database_approval, ingress_content, held) = match call {
+            ServiceCall::Direct(args) => (args, None, None, None),
+            ServiceCall::ApprovedDatabase(proof) => (proof.args().clone(), Some(proof), None, None),
+            ServiceCall::IngressCreate {
+                args,
+                content,
+                held,
+            } => (args, None, Some(*content), Some(held)),
         };
         let allowed: &[&str] = match self.verb {
             "reach_connect" => &["kind", "name", "approval", "image", "templateDigest"],
@@ -8632,24 +8651,25 @@ impl ServiceHandler {
             "service_publish" | "service_unpublish" | "service_remove" | "reach_disconnect"
         )
         .then(|| self.exec.publish_gate.blocking_lock());
-        let _write = if matches!(
-            self.verb,
-            "service_create"
-                | "service_connect"
-                | "service_disconnect"
-                | "service_secret_set"
-                | "service_labels_set"
-                | "service_import"
-                | "service_rebind"
-                | "reach_connect"
-                | "service_release"
-                | "function_create"
-                | "function_secret_set"
-                | "route_add"
-                | "route_remove"
-                | "edge_tailnet_configure"
-                | "edge_cloudflare_configure"
-        ) {
+        let _write = if held.is_none()
+            && matches!(
+                self.verb,
+                "service_create"
+                    | "service_connect"
+                    | "service_disconnect"
+                    | "service_secret_set"
+                    | "service_labels_set"
+                    | "service_import"
+                    | "service_rebind"
+                    | "reach_connect"
+                    | "service_release"
+                    | "function_create"
+                    | "function_secret_set"
+                    | "route_add"
+                    | "route_remove"
+                    | "edge_tailnet_configure"
+                    | "edge_cloudflare_configure"
+            ) {
             Some(self.writes.lock().map_err(|_| internal())?)
         } else {
             None
@@ -9447,6 +9467,17 @@ impl ServiceHandler {
                 Ok(result)
             }
             "service_create" => {
+                let ingress_create = ingress_content.is_some();
+                if ingress_content
+                    .as_ref()
+                    .is_some_and(|content| content.template.edge)
+                    && let Some((_, edge)) = node_edge(&service_entries(&entries))
+                {
+                    return Err(service_refused(format!(
+                        "this node already has edge {}. Omit edge_name or name that edge",
+                        edge.name
+                    )));
+                }
                 if self.verb == "reach_connect" {
                     service_reach::edge_name(&entries)?;
                 }
@@ -9487,7 +9518,7 @@ impl ServiceHandler {
                 let templates_dir = self.cfg.state_dir.join("templates");
                 // The template's file and the scripts it names are read once, here. What the call states of them
                 // is compared with this read, and the service is made from this read and no other.
-                let content = match database_content {
+                let content = match database_content.or(ingress_content) {
                     Some(content) => content,
                     None => crate::service::load_template_content(&templates_dir, template_name)
                         .map_err(service_template_error)?,
@@ -9539,7 +9570,9 @@ impl ServiceHandler {
                         tenant.is_some(),
                         args.get("privatePort"),
                         hosts.as_ref(),
-                        Some(PrivatePortCall {
+                        // Unified ingress can provision its fixed HTTPS listener on the address already
+                        // selected by node configuration. Other service creates still require a bound card.
+                        (!ingress_create).then(|| PrivatePortCall {
                             stated: args.get("privatePort"),
                             approved: preapproved,
                         }),

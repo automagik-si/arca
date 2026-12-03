@@ -182,6 +182,13 @@ pub(super) fn read_reference_in(node: &NodeConfig, reference: &str) -> Result<St
     std::fs::read_to_string(path).map_err(|_| service_refused("secret unavailable"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinkChange {
+    Connect,
+    Disconnect,
+    Ingress(u16),
+}
+
 impl ServiceHandler {
     pub(super) fn exec_target(
         &self,
@@ -349,7 +356,11 @@ impl ServiceHandler {
                 caller,
                 entries,
                 now,
-                self.verb == "service_disconnect",
+                if self.verb == "service_disconnect" {
+                    LinkChange::Disconnect
+                } else {
+                    LinkChange::Connect
+                },
             );
         }
         let name = service_name(args)?;
@@ -498,8 +509,9 @@ impl ServiceHandler {
         caller: &Caller,
         entries: &[Entry],
         now: u64,
-        disconnect: bool,
+        change: LinkChange,
     ) -> Result<Value, CallError> {
+        let disconnect = change == LinkChange::Disconnect;
         let from = arg_name(args, "from")?;
         let to = arg_name(args, "to")?;
         if from == to {
@@ -555,7 +567,10 @@ impl ServiceHandler {
         let edge_linked = provider.incoming.clone();
         let to_edge = provider.edge.is_some();
         let edge = |mut answer: Value| {
-            if to_edge && let Some(view) = self.edge_relinked(&pe.id, &edge_linked, caller) {
+            if to_edge
+                && !matches!(change, LinkChange::Ingress(_))
+                && let Some(view) = self.edge_relinked(&pe.id, &edge_linked, caller)
+            {
                 answer["edge"] = view;
             }
             answer
@@ -608,19 +623,37 @@ impl ServiceHandler {
             self.put(&[consumer], now)?;
             return Ok(edge(json!({"env":names})));
         }
-        let t = self.template(&provider)?;
-        let port = t
-            .ports
-            .first()
-            .copied()
-            .ok_or_else(|| service_refused("provider has no port"))?;
-        let env = self.provided(&provider, &t, &consumer.entry_id(), port)?;
+        let (port, env) = match change {
+            // Cloudflare takes its origin from the remotely managed tunnel configuration. The link
+            // grants only the internal listener, and provides no template environment to the connector.
+            LinkChange::Ingress(port) => (port, BTreeMap::new()),
+            _ => {
+                let t = self.template(&provider)?;
+                let port = t
+                    .ports
+                    .first()
+                    .copied()
+                    .ok_or_else(|| service_refused("provider has no port"))?;
+                let env = self.provided(&provider, &t, &consumer.entry_id(), port)?;
+                (port, env)
+            }
+        };
         let names = env.keys().cloned().collect::<Vec<_>>();
+        let replaced = if matches!(change, LinkChange::Ingress(_)) {
+            consumer
+                .links
+                .iter()
+                .filter(|link| link.to == to)
+                .flat_map(|link| link.env.iter().cloned())
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
         consumer.links.retain(|l| l.to != to);
         consumer.links.push(ServiceLink {
             to: to.clone(),
             port,
-            env: names.clone(),
+            env: names.iter().chain(replaced.iter()).cloned().collect(),
             uuid: provider_uuid.clone(),
         });
         // The live link marker is the restoration guard. Environment is updated only after its ACL succeeds.
@@ -639,7 +672,13 @@ impl ServiceHandler {
             let _ = self.put(&[original_provider, original_consumer], now);
             return Err(error);
         }
-        consumer.environment_patch = Some(env.keys().cloned().collect());
+        consumer.links.last_mut().expect("the link just added").env = names.clone();
+        consumer.environment_patch = Some(replaced.iter().chain(env.keys()).cloned().collect());
+        for key in replaced {
+            if !env.contains_key(&key) {
+                consumer.environment.remove(&key);
+            }
+        }
         consumer.environment.extend(env);
         self.put(&[consumer], now)?;
         Ok(edge(json!({"env":names})))
