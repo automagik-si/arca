@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.70.0 (2026-12-03)
+
+- Merge pull request #416 from automagik-si/feat/410-workspace-release-status-2
+
 ## 0.69.0 (2026-12-03)
 
 - Merge pull request #415 from automagik-si/test/411-fc-review-tests-2
