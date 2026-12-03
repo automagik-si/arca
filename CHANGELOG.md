@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.76.1 (2026-12-03)
+
+- Merge pull request #432 from automagik-si/feat/one-ui-stage4-ap-chief-ui
+
 ## 0.76.0 (2026-12-03)
 
 - Merge pull request #427 from automagik-si/feat/one-ui-stage2-invitee-ui
