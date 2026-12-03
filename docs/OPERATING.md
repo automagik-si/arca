@@ -3148,8 +3148,9 @@ Each node the run found keeps:
 |-------|---------|
 | `automatic`, `channel`, `window` | The node's `update` settings. |
 | `current` | The version this node runs. |
-| `available` | The newest release of the channel at the last look, or null before one. |
-| `lastCheckAt`, `lastResult`, `lastReason` | The last look: when (epoch milliseconds), what it ended with (`up-to-date`, `updated`, `deferred`, `waiting-for-window`, `check-failed`, `busy`, `unsigned`, `branch-build`, `os-managed`, `failed`, `rolled-back`, `held-back`) and why. |
+| `available` | The saved release if it is newer than `current`. An equal, older, or missing release appears as null. Saved version text that cannot be compared is returned as recorded. |
+| `lastCheckAt`, `lastResult` | When the last look ran (epoch milliseconds) and its outcome (`up-to-date`, `updated`, `deferred`, `waiting-for-window`, `check-failed`, `busy`, `unsigned`, `branch-build`, `os-managed`, `failed`, `rolled-back`, `held-back`). |
+| `lastReason` | The saved reason for that outcome, which can be null. |
 | `lastUpdateAt` | When the last update finished. |
 | `failed` | Whether the last settled run failed, was rolled back or held a rolled-back release back: the `kernel-update-failed` alert's reading. |
 
