@@ -1824,6 +1824,37 @@ fn a_valid_owner_approval_runs_once_and_a_replay_does_not_run_again() {
 fn ingress_setup_proposals_reject_credentials_and_sign_as_an_ingress_action() {
     let key = SkKey::from_seed(1);
     let rig = Rig::new("proposal-ingress", &key);
+    let passkey = webauthn::SoftPasskey::from_seed(7);
+    rig.kernel.lock().unwrap().replace_owner_passkeys(
+        arca_approval::parse_passkeys(passkey.line(NAMESPACE).as_bytes()).unwrap(),
+    );
+    let address = "198.51.100.7";
+    let mut node = node_with_page(None);
+    node.state_dir = rig._scratch.dir.clone();
+    node.incus.socket = rig._fake.socket().to_path_buf();
+    node.kernel.service_listen_addresses = vec![address.into()];
+    rig._fake
+        .set_host_interfaces(vec![("eth0".into(), vec![address.parse().unwrap()])]);
+    let templates = node.state_dir.join("templates");
+    std::fs::create_dir_all(&templates).unwrap();
+    std::fs::write(
+        templates.join("arca-edge.json"),
+        include_str!("../../../templates/arca-edge.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        templates.join("arca-edge.sh"),
+        include_str!("../../../templates/arca-edge.sh"),
+    )
+    .unwrap();
+    let handler = served_propose(&rig, node);
+    let viewer = Caller {
+        token_id: "viewer".into(),
+        scope: Scope::Viewer,
+        tools: None,
+        limits: Default::default(),
+    };
+    let propose = |args| handler.call(json!({"action":"ingress_setup", "args":args}), &viewer);
     let marker = "synthetic-credential";
     for args in [
         json!({"tailnet":{"hostname":"edge","TS_AUTHKEY":marker}}),
@@ -1835,23 +1866,70 @@ fn ingress_setup_proposals_reject_credentials_and_sign_as_an_ingress_action() {
         json!({"tailnet_hostname":format!("tskey-auth-{marker}")}),
         json!({"unexpected":marker}),
         json!({"approval":marker}),
+        json!({"edge_create":{"image":marker}}),
         json!({"tailnet_hostname":"edge", "tailnet":{"hostname":"other"}}),
+        json!({"edge_name":"tunnel", "cloudflare":{
+            "account_id":"a".repeat(32), "tunnel_id":"01234567-89ab-cdef-0123-456789abcdef"
+        }}),
+        json!({"cloudflare":{
+            "account_id":"a".repeat(32), "tunnel_id":"01234567-89ab-cdef-0123-456789abcdef",
+            "connector_name":"edge"
+        }}),
     ] {
-        let error = rig.propose("ingress_setup", args).unwrap_err();
+        let error = propose(args).unwrap_err();
         assert!(matches!(error, CallError::Invalid(_)));
         assert!(!format!("{error:?}").contains(marker));
     }
     assert_eq!(rig.list()["plans"], json!([]));
 
-    let args = json!({"edge_name":"front","tailnet_hostname":"edge"});
-    let proposal = rig
-        .propose("ingress_setup", args.clone())
-        .expect("a proposal");
+    let mut args = json!({"edge_name":"front","tailnet_hostname":"edge"});
+    let proposal = propose(args.clone()).expect("a proposal");
+    let template = arca::service::load_template_content(&templates, "arca-edge").unwrap();
+    let image = arca::service::template_image(&template.template);
+    let fingerprint = template.bound().unwrap();
+    args["edge_create"] = json!({
+        "privatePort":{"address":address, "port":443},
+        "image":image, "templateDigest":fingerprint
+    });
     assert_eq!(proposal["args"], args);
+    let card = |label| {
+        proposal["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["label"] == label)
+            .unwrap()["value"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(
+        card("Private port"),
+        arca::action_proposal::private_port_words(address, 443)
+    );
+    assert_eq!(card("Image"), arca::action_proposal::image_words(&image));
+    assert_eq!(
+        card("Template content"),
+        arca::action_proposal::template_content_words(fingerprint)
+    );
     let id = proposal["id"].as_str().unwrap();
     let digest = proposal["argsDigest"].as_str().unwrap();
+    let reopened = arca::action_proposal::ActionProposalStore::open(
+        &rig._scratch.dir,
+        NOW,
+        Some(TEST_PG_IMAGE),
+    );
+    let stored = reopened
+        .get(id)
+        .expect("the ingress card survives reopening");
+    assert_eq!(stored.args, args);
+    assert_eq!(stored.args_digest, digest);
+    assert_eq!(
+        serde_json::to_value(&stored.details).unwrap(),
+        proposal["details"]
+    );
     let statement = statement(HOST, id, "ingress_setup", digest, &"a".repeat(32));
-    let approval = approve_statement(&key, &statement);
+    let proof = passkey.assert(&webauthn::Assert::over(NAMESPACE, statement.as_bytes()));
+    let approval = webauthn::passkey_approval(&statement, &proof);
     let approved = rig
         .approve(id, &approval, NOW)
         .expect("the approval verifies");

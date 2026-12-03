@@ -1711,7 +1711,7 @@ static VERBS: [Verb; 111] = [
     },
     Verb {
         name: "ingress_setup",
-        summary: "Create or reuse the node edge, configure embedded Tailscale and link a Cloudflare connector to the internal edge listener. A new edge uses the node's configured private HTTPS address. Set credentials separately with service_secret_set.",
+        summary: "Configure embedded Tailscale and link a Cloudflare connector to the node edge's internal listener. Creating the edge on the node's private HTTPS address requires an owner-approved action_propose. A doctor can configure an existing edge directly. Set credentials separately with service_secret_set.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,

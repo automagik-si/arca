@@ -18,12 +18,15 @@ fn app(name: &str) -> Value {
     )
 }
 
-fn ingress_rig() -> Rig {
-    ingress_rig_with_owner(None)
-}
-
-fn ingress_rig_with_owner(key: Option<&common::SkKey>) -> Rig {
-    let mut rig = Rig::with_key(
+fn ingress_rig() -> (Rig, common::Scratch) {
+    let owner = common::Scratch::new("ingress-owner");
+    let verifier = common::verifier_with_passkeys(
+        &owner,
+        &[],
+        &webauthn::SoftPasskey::from_seed(7).line(common::NAMESPACE),
+        "ingress",
+    );
+    let mut rig = Rig::with_verifier(
         FakeState {
             server: json!({}),
             projects: vec![],
@@ -36,7 +39,8 @@ fn ingress_rig_with_owner(key: Option<&common::SkKey>) -> Rig {
         },
         vec![PROJECT.into()],
         Some("192.0.2.0/24"),
-        key,
+        Some(verifier),
+        None,
     );
     Arc::make_mut(&mut rig.cfg).kernel.service_listen_addresses = vec![LISTEN.into()];
     rig.fake
@@ -73,11 +77,73 @@ fn ingress_rig_with_owner(key: Option<&common::SkKey>) -> Rig {
     )
     .unwrap();
     rig.template("nats", nats_template());
-    rig
+    (rig, owner)
 }
 
 fn config() -> Value {
     json!({"account_id":ACCOUNT,"tunnel_id":TUNNEL,"internal_port":8181})
+}
+
+fn approve_setup(rig: &Rig, args: Value) -> arca::kernel::ApprovedAction {
+    use arca::handlers::{ActionSlot, action_statement, approve_action, plan_handlers_served};
+
+    let passkey = webauthn::SoftPasskey::from_seed(7);
+    let handlers = plan_handlers_served(
+        rig.kernel.clone(),
+        Arc::new(|| NOW),
+        None,
+        None,
+        None,
+        None,
+        ActionSlot::default(),
+        Some(rig.cfg.clone()),
+    )
+    .into_iter()
+    .collect::<HashMap<_, _>>();
+    let viewer = Caller {
+        token_id: "viewer".into(),
+        scope: Scope::Viewer,
+        tools: None,
+        limits: Default::default(),
+    };
+    let proposal = handlers["action_propose"]
+        .call(json!({"action":"ingress_setup", "args":args}), &viewer)
+        .unwrap();
+    let id = proposal["id"].as_str().unwrap();
+    let statement = action_statement(
+        "node1",
+        id,
+        "ingress_setup",
+        proposal["argsDigest"].as_str().unwrap(),
+        NOW,
+        &"a".repeat(32),
+    )
+    .unwrap();
+    let proof = passkey.assert(&webauthn::Assert::over(
+        common::NAMESPACE,
+        statement.as_bytes(),
+    ));
+    let approval = webauthn::passkey_approval(&statement, &proof);
+    approve_action(
+        &mut rig.kernel.lock().unwrap(),
+        &json!({"plan":id,"approval":approval}),
+        NOW,
+    )
+    .unwrap()
+}
+
+fn setup_executor(rig: &Rig) -> arca::handlers::ActionExecutor {
+    arca::handlers::ActionExecutor::new([("ingress_setup", rig.handlers["ingress_setup"].clone())])
+}
+
+fn approved_setup(rig: &Rig, args: Value) -> Value {
+    let approved = approve_setup(rig, args);
+    let result = setup_executor(rig)
+        .run(&approved.action, &approved.args, &approved.grant)
+        .unwrap();
+    let schema = (arca_api::verb("ingress_setup").unwrap().result)();
+    arca_api::conforms(&schema, &result).unwrap();
+    result
 }
 
 fn call(rig: &Rig, verb: &str, args: Value) -> Value {
@@ -110,10 +176,25 @@ fn files(rig: &Rig, path: &str) -> String {
 }
 
 #[test]
+fn setup_without_approval_creates_neither_edge_nor_connector() {
+    let (rig, _owner) = ingress_rig();
+    let writes = rig.fake.writes().len();
+    let error = rig
+        .call("ingress_setup", json!({"cloudflare":config()}))
+        .unwrap_err();
+    assert!(matches!(error, CallError::Refused { code, message }
+        if code == "NotApproved" && message.contains("action_propose") && message.contains("ingress_setup")));
+    assert_eq!(rig.fake.writes().len(), writes);
+    assert_eq!(rig.fake.instance_status(PROJECT, "edge"), None);
+    assert_eq!(rig.fake.instance_status(PROJECT, "tunnel"), None);
+    assert_eq!(call(&rig, "ingress_status", json!({}))["configured"], false);
+}
+
+#[test]
 fn setup_and_secret_set_prepare_all_four_reaches_and_viewer_status_is_safe() {
-    let rig = ingress_rig();
+    let (rig, _owner) = ingress_rig();
     let args = json!({"tailnet_hostname":"edge", "cloudflare":config()});
-    let initial = call(&rig, "ingress_setup", args.clone());
+    let initial = approved_setup(&rig, args.clone());
     assert_eq!(
         initial["edge"],
         json!({"name":"edge", "created":true, "state":"stopped"})
@@ -277,7 +358,7 @@ fn setup_and_secret_set_prepare_all_four_reaches_and_viewer_status_is_safe() {
 
 #[test]
 fn incremental_setup_preserves_configuration_and_refuses_collisions_before_writing() {
-    let rig = ingress_rig();
+    let (rig, _owner) = ingress_rig();
     assert_eq!(call(&rig, "ingress_status", json!({}))["configured"], false);
     call(
         &rig,
@@ -297,11 +378,7 @@ fn incremental_setup_preserves_configuration_and_refuses_collisions_before_writi
         assert!(rig.call("ingress_setup", args).is_err());
         assert_eq!(rig.fake.writes().len(), writes);
     }
-    let cf = call(
-        &rig,
-        "ingress_setup",
-        json!({"edge_name":"gateway","cloudflare":config()}),
-    );
+    let cf = approved_setup(&rig, json!({"edge_name":"gateway","cloudflare":config()}));
     assert_eq!(cf["tailnet"]["configured"], false);
     let both = call(
         &rig,
@@ -327,44 +404,17 @@ fn incremental_setup_preserves_configuration_and_refuses_collisions_before_writi
 
 #[test]
 fn approved_setup_reuses_the_node_handler_and_preserves_existing_routes() {
-    use arca::handlers::{ActionExecutor, action_statement, approve_action, plan_handlers};
-
-    let key = common::SkKey::from_seed(1);
-    let rig = ingress_rig_with_owner(Some(&key));
-    let handlers = plan_handlers(rig.kernel.clone(), Arc::new(|| NOW), None, None)
-        .into_iter()
-        .collect::<HashMap<_, _>>();
-    let viewer = Caller {
-        token_id: "viewer".into(),
-        scope: Scope::Viewer,
-        tools: None,
-        limits: Default::default(),
-    };
-    let proposal = handlers["action_propose"]
-        .call(
-            json!({"action":"ingress_setup", "args":{"tailnet_hostname":"edge"}}),
-            &viewer,
-        )
-        .unwrap();
+    let (rig, _owner) = ingress_rig();
+    let approved = approve_setup(&rig, json!({"tailnet_hostname":"edge"}));
     assert_eq!(call(&rig, "ingress_status", json!({}))["configured"], false);
-    let id = proposal["id"].as_str().unwrap();
-    let statement = action_statement(
-        "node1",
-        id,
-        "ingress_setup",
-        proposal["argsDigest"].as_str().unwrap(),
-        NOW,
-        &"a".repeat(32),
-    )
-    .unwrap();
-    let approval = common::approve_statement(&key, &statement);
-    let approved = approve_action(
-        &mut rig.kernel.lock().unwrap(),
-        &json!({"plan":id,"approval":approval}),
-        NOW,
-    )
-    .unwrap();
-    let actions = ActionExecutor::new([("ingress_setup", rig.handlers["ingress_setup"].clone())]);
+    let actions = setup_executor(&rig);
+    let mut tampered = approved.args.clone();
+    tampered["edge_create"]["privatePort"]["address"] = json!("198.51.100.8");
+    let error = actions
+        .run(&approved.action, &tampered, &approved.grant)
+        .unwrap_err();
+    assert!(matches!(error, CallError::Refused { code, .. } if code == "NotApproved"));
+    assert_eq!(rig.fake.instance_status(PROJECT, "edge"), None);
     let initial = actions
         .run(&approved.action, &approved.args, &approved.grant)
         .unwrap();
@@ -390,10 +440,9 @@ fn approved_setup_reuses_the_node_handler_and_preserves_existing_routes() {
 
 #[test]
 fn sync_refreshes_only_running_backends_and_keeps_failed_dns_removals_for_retry() {
-    let rig = ingress_rig();
-    call(
+    let (rig, _owner) = ingress_rig();
+    approved_setup(
         &rig,
-        "ingress_setup",
         json!({"tailnet_hostname":"edge","cloudflare":config()}),
     );
     rig.fake.set_instance_status(PROJECT, "edge", "Running");

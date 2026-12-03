@@ -6427,9 +6427,9 @@ A route is kept in the edge's own desired-state record, so it is signed node sta
 
 1. **The address it listens on.** The template listens on port 443 of one host address that the node's config names
    in `kernel.serviceListenAddresses`, as [A service port on one host address](#a-service-port-on-one-host-address)
-   explains, for example the node's own LAN address `198.51.100.7`. Its create therefore runs only from a proposal the
-   owner approves: `action_propose` with `{"action": "service_create", "args": {"name": "edge", "template":
-   "arca-edge"}}`.
+   explains, for example the node's own LAN address `198.51.100.7`. The owner approves creation through `action_propose`
+   with `{"action": "ingress_setup", "args": {}}` or `{"action": "service_create", "args": {"name": "edge",
+   "template": "arca-edge"}}`.
 2. **Its Cloudflare token.** `service_secret_set` with `{"name": "edge", "key": "CLOUDFLARE_API_TOKEN", "value":
    "<token>"}`. The token needs Zone, DNS, Edit on each zone whose names the edge serves. It is kept like every
    template secret (a private file, and the container's environment).
@@ -6450,9 +6450,11 @@ every other address's header is ignored, as before.
 
 ### Unified ingress
 
-1. Call `ingress_setup` with a doctor token or propose it through `action_propose` for owner approval.
-   Use `{}` for the edge alone. To configure embedded Tailscale and a dedicated, remotely managed
-   Cloudflare tunnel in the same call, supply their non-secret settings:
+1. On a node without an edge, propose `{"action": "ingress_setup", "args": {}}` with `action_propose`
+   and approve it with the owner's passkey. A direct call returns `NotApproved` before creating any services.
+   On a node with an edge, a doctor token can call `ingress_setup` directly to configure Tailscale or add,
+   link, or reconfigure a Cloudflare connector. To configure embedded Tailscale and a dedicated, remotely
+   managed Cloudflare tunnel in the same call, supply their non-secret settings in `args` or in the direct call.
 
    ```json
    {
@@ -6464,8 +6466,9 @@ every other address's header is ignored, as before.
    }
    ```
 
-   `edge_name` defaults to the existing edge or `edge`. A new shipped edge uses the sole address in
-   `kernel.serviceListenAddresses` for HTTPS. With several addresses, first create the edge with an
+   `edge_name` defaults to the existing edge or `edge`. The card for a new edge binds the sole address in
+   `kernel.serviceListenAddresses`, TCP port 443, the `arca-edge` image with its digest, and the template's
+   content fingerprint. With several addresses, first create the edge with an
    owner-approved `service_create` that names its private binding. The structured result shows which
    services were created, whether Caddy reloaded, and which credentials to set. The optional
    `tailnet: { "hostname": "edge" }` form replaces `tailnet_hostname`. Cloudflare's `connector_name`

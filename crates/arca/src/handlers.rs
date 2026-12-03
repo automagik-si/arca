@@ -1980,6 +1980,15 @@ impl ToolHandler for ActionPropose {
         let payload = action
             .prepare(&payload, self.postgres_image.as_deref())
             .map_err(CallError::Invalid)?;
+        let payload = if action == ActionKind::IngressSetup {
+            let node = self.node.as_deref().ok_or_else(|| CallError::Refused {
+                code: "NoNode".into(),
+                message: "this kernel has no node config for ingress_setup".into(),
+            })?;
+            ingress::enrich_setup_proposal(node, &self.kernel, payload)?
+        } else {
+            payload
+        };
         if let Some(storage) = storage {
             crate::storage::check_proposal(storage, action, &payload, now)?;
         }
@@ -3077,6 +3086,7 @@ impl ActionExecutor {
                 | "reach_connect"
                 | "reach_disconnect"
                 | "service_release"
+                | "ingress_setup"
                 | "gpu_attach"
                 | "gpu_detach"
                 | "storage_add"
@@ -8340,6 +8350,7 @@ enum ServiceCall<'a> {
         args: Value,
         content: Box<crate::service::TemplateContent>,
         held: &'a std::sync::MutexGuard<'a, ()>,
+        approved: bool,
     },
 }
 
@@ -8379,7 +8390,7 @@ impl ToolHandler for ServiceHandler {
             );
         }
         if self.verb.starts_with("ingress_") {
-            return self.call_ingress(&args, caller);
+            return self.call_ingress(args, caller);
         }
         let direction = match self.verb {
             "reach_connect" => "service_create",
@@ -8425,14 +8436,17 @@ impl ServiceHandler {
         caller: &Caller,
         direction: &str,
     ) -> Result<Value, CallError> {
-        let (mut args, database_approval, ingress_content, held) = match call {
-            ServiceCall::Direct(args) => (args, None, None, None),
-            ServiceCall::ApprovedDatabase(proof) => (proof.args().clone(), Some(proof), None, None),
+        let (mut args, database_approval, ingress_content, held, ingress_approved) = match call {
+            ServiceCall::Direct(args) => (args, None, None, None, false),
+            ServiceCall::ApprovedDatabase(proof) => {
+                (proof.args().clone(), Some(proof), None, None, false)
+            }
             ServiceCall::IngressCreate {
                 args,
                 content,
                 held,
-            } => (args, None, Some(*content), Some(held)),
+                approved,
+            } => (args, None, Some(*content), Some(held), approved),
         };
         let allowed: &[&str] = match self.verb {
             "reach_connect" => &["kind", "name", "approval", "image", "templateDigest"],
@@ -8600,7 +8614,8 @@ impl ServiceHandler {
         {
             return Err(only_looks());
         }
-        let preapproved = database_approval.is_some()
+        let preapproved = ingress_approved
+            || database_approval.is_some()
             || matches!(
                 self.verb,
                 "service_create"
@@ -8807,8 +8822,8 @@ impl ServiceHandler {
             kernel.entries().to_vec()
         };
         // Adopting writes a record into the desired state, which a node that only looks never does: an instance it holds
-        // no record of is shown as it is, and marked.
-        if managed && tenant.is_none() && !only_looks {
+        // no record of is shown as it is, and marked. Ingress already adopted its node-scoped rows under this gate.
+        if managed && tenant.is_none() && !only_looks && ingress_content.is_none() {
             adopt_services(&self.kernel, &self.cfg, &rows, &cidr, &gateway, now)?;
             entries = {
                 let kernel = lock(&self.kernel)?;
@@ -9467,7 +9482,6 @@ impl ServiceHandler {
                 Ok(result)
             }
             "service_create" => {
-                let ingress_create = ingress_content.is_some();
                 if ingress_content
                     .as_ref()
                     .is_some_and(|content| content.template.edge)
@@ -9570,9 +9584,7 @@ impl ServiceHandler {
                         tenant.is_some(),
                         args.get("privatePort"),
                         hosts.as_ref(),
-                        // Unified ingress can provision its fixed HTTPS listener on the address already
-                        // selected by node configuration. Other service creates still require a bound card.
-                        (!ingress_create).then(|| PrivatePortCall {
+                        Some(PrivatePortCall {
                             stated: args.get("privatePort"),
                             approved: preapproved,
                         }),

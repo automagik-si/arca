@@ -696,3 +696,95 @@ fn the_shipped_edge_carries_the_proxy_header_on_its_private_port_and_its_status_
         "{status}"
     );
 }
+
+#[test]
+fn ingress_setup_uses_the_node_edge_and_connector_with_colliding_tenant_names() {
+    let rig = node(json!([LINK]));
+    let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+    for file in ["arca-edge.json", "arca-edge.sh", "cloudflare-tunnel.json"] {
+        fs::copy(shipped.join(file), rig.dir.join("templates").join(file)).unwrap();
+    }
+    let names = ["tunnel", "edge"];
+    for name in names {
+        rig.call(
+            "service_create",
+            json!({"tenant":A, "name":name, "template":"app", "start":false}),
+        )
+        .unwrap();
+    }
+    let tenant_records = || {
+        let entries = rig.entries();
+        names.map(|name| {
+            let id = format!("t-{A}-service-{name}");
+            entries
+                .iter()
+                .find(|entry| entry.id.0 == id)
+                .unwrap()
+                .clone()
+        })
+    };
+    let before = tenant_records();
+    let before_bytes = serde_json::to_vec(&before).unwrap();
+    let args = json!({"cloudflare":{
+        "account_id":"a".repeat(32), "tunnel_id":"01234567-89ab-cdef-0123-456789abcdef"
+    }});
+    let setup = rig.approved("ingress_setup", args.clone()).unwrap();
+    assert!(
+        serde_json::to_vec(&tenant_records()).unwrap() == before_bytes,
+        "ingress_setup changed a tenant service record"
+    );
+    assert_eq!(setup["edge"]["created"], true);
+    assert_eq!(setup["cloudflare"]["connector_created"], true);
+    assert_eq!(setup["cloudflare"]["linked"], true);
+    let edge: arca::service::ServiceConfig =
+        serde_json::from_value(rig.entry("service-edge")).unwrap();
+    let tunnel: arca::service::ServiceConfig =
+        serde_json::from_value(rig.entry("service-tunnel")).unwrap();
+    assert_eq!(edge.incoming.len(), 1);
+    assert_eq!(edge.incoming[0].consumer, "tunnel");
+    assert_eq!(edge.incoming[0].address, tunnel.ipv4);
+    assert_eq!(edge.incoming[0].port, 8080);
+    assert_eq!(tunnel.links.len(), 1);
+    assert_eq!(tunnel.links[0].to, "edge");
+    assert_eq!(tunnel.links[0].port, 8080);
+
+    rig.fake().add_instance(json!({
+        "name":"site", "project":"other", "status":"Running", "type":"container", "config":{},
+        "devices":{"eth0":{"type":"nic", "network":"br1", "ipv4.address":"203.0.113.18"}}
+    }));
+    rig.call(
+        "route_add",
+        json!({
+            "hostname":"site.example.com", "instance":"site", "project":"other",
+            "port":8000, "reach":"public"
+        }),
+    )
+    .unwrap();
+    let files = rig.fake().service_files();
+    let path = arca_incus::exec::EDGE_CONFIG;
+    let caddy = std::str::from_utf8(&files[&format!("{PROJECT}/edge:{path}")]).unwrap();
+    let edge_acl = acl(&rig, "edge").unwrap();
+    let sources: Vec<_> = edge_acl["ingress"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|rule| rule["destination_port"] == "8080")
+        .map(|rule| rule["source"].as_str().unwrap())
+        .collect();
+    assert_eq!(sources, [format!("{}/32", tunnel.ipv4)]);
+    assert!(caddy.contains(&format!("@not_tunnel not remote_ip {}/32", tunnel.ipv4)));
+    for tenant in before {
+        let address = tenant.config["ipv4"].as_str().unwrap();
+        assert_ne!(address, tunnel.ipv4);
+        assert!(!caddy.contains(address));
+        assert!(!edge_acl.to_string().contains(address));
+    }
+    let repeated = rig.call("ingress_setup", args).unwrap();
+    assert_eq!(repeated["edge"]["created"], false);
+    assert_eq!(repeated["cloudflare"]["connector_created"], false);
+    assert_eq!(repeated["cloudflare"]["linked"], true);
+    assert!(
+        serde_json::to_vec(&tenant_records()).unwrap() == before_bytes,
+        "repeated ingress_setup changed a tenant service record"
+    );
+}

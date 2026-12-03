@@ -408,6 +408,29 @@ impl ActionKind {
         schema
     }
 
+    fn prepare_stored(
+        self,
+        mut args: Value,
+        postgres_image: Option<&str>,
+    ) -> Result<Value, String> {
+        use crate::handlers::ingress::{EDGE_CREATE, EdgeCreate};
+
+        // An ingress proposal binds these facts after validating the caller's settings.
+        let edge_create = if self == Self::IngressSetup {
+            args.as_object_mut()
+                .and_then(|args| args.remove(EDGE_CREATE))
+        } else {
+            None
+        };
+        let mut args = self.prepare(&args, postgres_image)?;
+        if let Some(edge_create) = edge_create {
+            EdgeCreate::deserialize(&edge_create)
+                .map_err(|error| format!("args/{EDGE_CREATE}: {error}"))?;
+            args[EDGE_CREATE] = edge_create;
+        }
+        Ok(args)
+    }
+
     /// The template of a create whose proposal names no fingerprint of the template's content: a `service_create`,
     /// or a `postgres_create` made from the node's template, recorded before the node bound it (or by a handler that
     /// was given no node). Such a proposal is never approved: what its card showed cannot be held to. `None` for
@@ -1025,10 +1048,12 @@ impl ActionKind {
                 ),
             ],
             Self::IngressSetup => {
+                let create = &args[crate::handlers::ingress::EDGE_CREATE];
                 let mut rows = vec![row(
                     "Edge",
-                    args["edge_name"].as_str().unwrap_or("Reuse the node edge or create edge"),
+                    args["edge_name"].as_str().unwrap_or("Existing node edge"),
                 )];
+                rows.extend(service_access_rows(create));
                 if let Some(host) = args["tailnet_hostname"].as_str().or(args["tailnet"]["hostname"].as_str()) {
                     rows.push(row("Embedded Tailscale hostname", host));
                 }
@@ -1040,7 +1065,12 @@ impl ActionKind {
                         row("Internal HTTP port", &args["cloudflare"]["internal_port"].as_u64().unwrap_or(8080).to_string()),
                     ]);
                 }
-                rows.push(row("Effect", "Create or reuse the edge and configure the requested listeners. When creating the edge, use the node's configured private HTTPS address. The Cloudflare connector reaches the edge only. Set credentials separately."));
+                let effect = if create.is_object() {
+                    "Create the edge stopped with its private HTTPS port and configure the requested listeners. The Cloudflare connector reaches the edge only. Set credentials separately."
+                } else {
+                    "Configure the requested listeners on the existing edge. The Cloudflare connector reaches the edge only. Set credentials separately."
+                };
+                rows.push(row("Effect", effect));
                 rows
             }
             Self::RouteAdd => {
@@ -1140,15 +1170,22 @@ impl ActionKind {
         // What the node read from the template when a create was proposed, and filled in. They close the card: the
         // image, the row a person reads (a database's card has it second already), and last the fingerprint of the
         // template's content, which the create is held to.
-        if matches!(self, Self::ServiceCreate | Self::ReachConnect)
-            && let Some(image) = args["image"].as_str()
+        let template_args = if self == Self::IngressSetup {
+            &args[crate::handlers::ingress::EDGE_CREATE]
+        } else {
+            args
+        };
+        if matches!(
+            self,
+            Self::ServiceCreate | Self::ReachConnect | Self::IngressSetup
+        ) && let Some(image) = template_args["image"].as_str()
         {
             rows.push(row("Image", &image_words(image)));
         }
         if matches!(
             self,
-            Self::ServiceCreate | Self::PostgresCreate | Self::ReachConnect
-        ) && let Some(digest) = args["templateDigest"].as_str()
+            Self::ServiceCreate | Self::PostgresCreate | Self::ReachConnect | Self::IngressSetup
+        ) && let Some(digest) = template_args["templateDigest"].as_str()
         {
             rows.push(row("Template content", &template_content_words(digest)));
         }
@@ -2514,7 +2551,7 @@ impl ActionProposalStore {
                         "a proposed event names an action this build lacks".to_string()
                     })?;
                     let args = action
-                        .prepare(&proposal.args, postgres_image)
+                        .prepare_stored(proposal.args, postgres_image)
                         .map_err(|why| format!("a proposed event fails its validation: {why}"))?;
                     let digest = action_args_digest(action.as_str(), &args).ok_or_else(|| {
                         "a proposed event's arguments do not canonicalize".to_string()

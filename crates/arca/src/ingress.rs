@@ -14,8 +14,17 @@ use std::net::Ipv4Addr;
 
 const EDGE_TEMPLATE: &str = "arca-edge";
 const TUNNEL_TEMPLATE: &str = "cloudflare-tunnel";
+pub(crate) const EDGE_CREATE: &str = "edge_create";
 const TS_AUTHKEY: &str = "TS_AUTHKEY";
 const TUNNEL_TOKEN: &str = "TUNNEL_TOKEN";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct EdgeCreate {
+    private_port: service::PrivateListen,
+    image: String,
+    template_digest: String,
+}
 
 pub(crate) struct Setup<'a> {
     edge_name: Option<&'a str>,
@@ -67,6 +76,27 @@ impl<'a> Setup<'a> {
             tailnet,
             cloudflare,
         })
+    }
+
+    fn selected_edge<'b>(
+        &'b self,
+        records: &'b [(Entry, ServiceConfig)],
+    ) -> Result<(&'b str, Option<&'b ServiceConfig>), CallError> {
+        let edge = node_edge(records).map(|(_, edge)| edge);
+        let name = edge.map_or(self.edge_name.unwrap_or("edge"), |edge| edge.name.as_str());
+        if let Some(requested) = self.edge_name
+            && requested != name
+        {
+            return Err(service_refused(format!(
+                "this node already has edge {name}. Omit edge_name or name that edge"
+            )));
+        }
+        if edge.is_none() && named(records, name).is_some() {
+            return Err(service_refused(format!(
+                "service {name} is not an arca-edge service. Choose a different edge_name"
+            )));
+        }
+        Ok((name, edge))
     }
 
     fn cloudflare_settings(
@@ -126,15 +156,71 @@ pub(crate) fn argument_words(error: &CallError) -> String {
     service_routes::words(error)
 }
 
+pub(super) fn enrich_setup_proposal(
+    cfg: &NodeConfig,
+    kernel: &Mutex<Kernel>,
+    mut args: Value,
+) -> Result<Value, CallError> {
+    let setup = Setup::from_validated(&args)?;
+    let (entries, node_tag) = {
+        let kernel = lock(kernel)?;
+        (
+            tenants::scoped_entries(kernel.entries(), None),
+            kernel.node_id().to_hex(),
+        )
+    };
+    let records = node_services(&entries);
+    let (name, edge) = setup.selected_edge(&records)?;
+    setup.cloudflare_settings(cfg, name, edge, &records, node_tag)?;
+    if edge.is_none() {
+        let content = ingress_template(cfg, EDGE_TEMPLATE)?;
+        let read = UnixIncus::new(cfg.incus.socket.clone());
+        let hosts = host_observation(&read).ok();
+        let private = private_port_for(cfg, &content.template, false, None, hosts.as_ref(), None)?
+            .ok_or_else(internal)?;
+        args["edge_name"] = json!(name);
+        args[EDGE_CREATE] = json!(EdgeCreate {
+            private_port: private,
+            image: service::template_image(&content.template),
+            template_digest: content.bound().map_err(service_template_error)?.to_string(),
+        });
+    }
+    Ok(args)
+}
+
+fn setup_not_approved() -> CallError {
+    CallError::Refused {
+        code: "NotApproved".into(),
+        message: "Creating the edge on this node's HTTPS port requires owner approval. Use action_propose with action \"ingress_setup\" and approve its card.".into(),
+    }
+}
+
 impl ServiceHandler {
-    pub(super) fn call_ingress(&self, args: &Value, caller: &Caller) -> Result<Value, CallError> {
+    pub(super) fn call_ingress(
+        &self,
+        mut args: Value,
+        caller: &Caller,
+    ) -> Result<Value, CallError> {
         let api = arca_api::verb(self.verb).expect("registered ingress verb");
         if caller.scope < api.min_scope {
             return Err(CallError::Forbidden {
                 verb: self.verb.into(),
             });
         }
-        arca_api::conforms(&(api.params)(), args).map_err(CallError::Invalid)?;
+        let grant = if self.verb == "ingress_setup" {
+            args.as_object_mut()
+                .and_then(|args| args.remove("approval"))
+        } else {
+            None
+        };
+        // The proposal supplies these facts. Validate the public settings separately and spend the grant on both.
+        let edge_create = if grant.is_some() {
+            args.as_object_mut()
+                .and_then(|args| args.remove(EDGE_CREATE))
+        } else {
+            None
+        };
+        arca_api::conforms(&(api.params)(), &args).map_err(CallError::Invalid)?;
         let read = UnixIncus::new(self.cfg.incus.socket.clone());
         if self.verb == "ingress_status" {
             let entries = self.ingress_entries()?;
@@ -143,57 +229,82 @@ impl ServiceHandler {
         if node_only_looks(&self.cfg) {
             return Err(only_looks());
         }
-        service_project(&self.cfg)?;
+        let (cidr, gateway) = service_project(&self.cfg)?;
         let held = self.writes.lock().map_err(|_| internal())?;
+        let approved = grant.is_some();
+        if let Some(grant) = grant {
+            let grant = grant.as_str().ok_or_else(setup_not_approved)?;
+            let mut bound = args.clone();
+            if let Some(edge_create) = &edge_create {
+                bound[EDGE_CREATE] = edge_create.clone();
+            }
+            if !lock(&self.kernel)?.consume_action_grant("ingress_setup", &bound, grant) {
+                return Err(setup_not_approved());
+            }
+        }
+        let edge_create = edge_create
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| internal())?;
         let now = (self.clock)();
-        let entries = self.ingress_entries()?;
+        let rows = service_listing(
+            &read,
+            None,
+            "the node's ingress",
+            nothing_changed(self.verb, approved),
+        )?;
+        let rows = tenants::scoped_rows(&rows, None);
+        adopt_services(&self.kernel, &self.cfg, &rows, &cidr, &gateway, now)?;
         match self.verb {
             "ingress_setup" => self.ingress_setup(
-                Setup::from_validated(args)?,
+                Setup::from_validated(&args)?,
                 caller,
                 &held,
                 &read,
-                entries,
+                edge_create,
                 now,
             ),
-            "ingress_sync" => self.ingress_sync(caller, &read, &entries, now),
+            "ingress_sync" => self.ingress_sync(caller, &read, &self.ingress_entries()?, now),
             _ => unreachable!("registered ingress verb"),
         }
     }
 
     fn ingress_entries(&self) -> Result<Vec<Entry>, CallError> {
-        Ok(lock(&self.kernel)?.entries().to_vec())
+        Ok(tenants::scoped_entries(lock(&self.kernel)?.entries(), None))
     }
+}
 
-    fn ingress_template(&self, name: &str) -> Result<TemplateContent, CallError> {
-        let content = service::load_template_content(&self.cfg.state_dir.join("templates"), name)
-            .map_err(service_template_error)?;
-        let t = &content.template;
-        let suitable = if name == EDGE_TEMPLATE {
-            t.edge
-                && t.ports.first() == Some(&443)
-                && t.private_port.as_ref().is_none_or(|port| port.port == 443)
-        } else {
-            !t.edge && t.connector.as_deref() == Some("cloudflare") && t.private_port.is_none()
-        };
-        if !suitable
-            || t.kind != "oci"
-            || t.lan.is_some()
-            || t.publishable
-            || t.kernel_access.is_some()
-            || needs_low_level(t)
-        {
-            return Err(service_refused(format!(
-                "install the shipped {name} template before running ingress_setup"
-            )));
-        }
-        Ok(content)
+fn ingress_template(cfg: &NodeConfig, name: &str) -> Result<TemplateContent, CallError> {
+    let content = service::load_template_content(&cfg.state_dir.join("templates"), name)
+        .map_err(service_template_error)?;
+    let t = &content.template;
+    let suitable = if name == EDGE_TEMPLATE {
+        t.edge
+            && t.ports.first() == Some(&443)
+            && t.private_port.as_ref().is_some_and(|port| port.port == 443)
+    } else {
+        !t.edge && t.connector.as_deref() == Some("cloudflare") && t.private_port.is_none()
+    };
+    if !suitable
+        || t.kind != "oci"
+        || t.lan.is_some()
+        || t.publishable
+        || t.kernel_access.is_some()
+        || needs_low_level(t)
+    {
+        return Err(service_refused(format!(
+            "install the shipped {name} template before running ingress_setup"
+        )));
     }
+    Ok(content)
+}
 
+impl ServiceHandler {
     fn create_ingress_service(
         &self,
         name: &str,
         content: TemplateContent,
+        edge_create: Option<EdgeCreate>,
         caller: &Caller,
         held: &std::sync::MutexGuard<'_, ()>,
     ) -> Result<(), CallError> {
@@ -201,7 +312,13 @@ impl ServiceHandler {
             verb: "service_create",
             ..self.clone()
         };
-        let args = json!({"name":name, "template":content.template.name, "start":false});
+        let approved = edge_create.is_some();
+        let mut args = json!({"name":name, "template":content.template.name, "start":false});
+        if let Some(edge_create) = edge_create {
+            args["privatePort"] = private_port_arg(&edge_create.private_port);
+            args["image"] = json!(edge_create.image);
+            args["templateDigest"] = json!(edge_create.template_digest);
+        }
         if let Some(refusal) = service_external::recorded_refusal(&self.cfg, create.verb, &args) {
             return Err(refusal);
         }
@@ -210,6 +327,7 @@ impl ServiceHandler {
                 args,
                 content: Box::new(content),
                 held,
+                approved,
             },
             caller,
             create.verb,
@@ -223,32 +341,23 @@ impl ServiceHandler {
         caller: &Caller,
         held: &std::sync::MutexGuard<'_, ()>,
         read: &UnixIncus,
-        mut entries: Vec<Entry>,
+        edge_create: Option<EdgeCreate>,
         now: u64,
     ) -> Result<Value, CallError> {
+        let mut entries = self.ingress_entries()?;
         let records = node_services(&entries);
-        let edge = node_edge(&records).map(|(_, edge)| edge);
-        let name = edge.map_or(setup.edge_name.unwrap_or("edge"), |edge| edge.name.as_str());
-        if let Some(requested) = setup.edge_name
-            && requested != name
-        {
-            return Err(service_refused(format!(
-                "this node already has edge {name}. Omit edge_name or name that edge"
-            )));
-        }
+        let (name, edge) = setup.selected_edge(&records)?;
+        let node_tag = lock(&self.kernel)?.node_id().to_hex();
+        let cf = setup.cloudflare_settings(&self.cfg, name, edge, &records, node_tag)?;
         let edge_created = edge.is_none();
         let edge_template = if edge_created {
-            if named(&records, name).is_some() {
-                return Err(service_refused(format!(
-                    "service {name} is not an arca-edge service. Choose a different edge_name"
-                )));
+            if edge_create.is_none() {
+                return Err(setup_not_approved());
             }
-            Some(self.ingress_template(EDGE_TEMPLATE)?)
+            Some(ingress_template(&self.cfg, EDGE_TEMPLATE)?)
         } else {
             None
         };
-        let node_tag = lock(&self.kernel)?.node_id().to_hex();
-        let cf = setup.cloudflare_settings(&self.cfg, name, edge, &records, node_tag)?;
         let mut connector_template = None;
         if let Some(cf) = &cf {
             if let Some(edge) = edge {
@@ -268,12 +377,12 @@ impl ServiceHandler {
                     )));
                 }
             } else {
-                connector_template = Some(self.ingress_template(TUNNEL_TEMPLATE)?);
+                connector_template = Some(ingress_template(&self.cfg, TUNNEL_TEMPLATE)?);
             }
         }
         let connector_created = connector_template.is_some();
         if let Some(content) = edge_template {
-            self.create_ingress_service(name, content, caller, held)?;
+            self.create_ingress_service(name, content, edge_create, caller, held)?;
             entries = self.ingress_entries()?;
         }
         let mut linked = false;
@@ -281,7 +390,7 @@ impl ServiceHandler {
             let (_, edge) = edge_of(&entries).ok_or_else(no_edge)?;
             validate_cloudflare_port(&edge, cf)?;
             if let Some(content) = connector_template {
-                self.create_ingress_service(&cf.tunnel_service, content, caller, held)?;
+                self.create_ingress_service(&cf.tunnel_service, content, None, caller, held)?;
                 entries = self.ingress_entries()?;
             }
             let records = node_services(&entries);
@@ -617,7 +726,6 @@ mod tests {
     const TUNNEL: &str = "01234567-89ab-cdef-0123-456789abcdef";
     const ZONE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const DNS: &str = "cccccccccccccccccccccccccccccccc";
-    const LISTEN: &str = "198.51.100.7";
     const NOW: u64 = 1_793_361_600_000;
 
     #[tokio::test]
@@ -649,7 +757,6 @@ mod tests {
         fake.add_profile("default", json!({
             "name":"default", "config":{}, "devices":{"root":{"type":"disk","pool":"pool1","path":"/"}}
         }));
-        fake.set_host_interfaces(vec![("eth0".into(), vec![LISTEN.parse().unwrap()])]);
         let node = Arc::new(
             serde_json::from_value::<NodeConfig>(json!({
                 "stateDir":dir,
@@ -658,7 +765,6 @@ mod tests {
                 "tokens":{"hashDir":dir.join("tokens")},
                 "kernel":{
                     "projects":[PROJECT], "droiddProjects":["other"], "serviceCidr":"192.0.2.0/24",
-                    "serviceListenAddresses":[LISTEN],
                 },
             }))
             .unwrap(),
@@ -666,10 +772,6 @@ mod tests {
         let templates = dir.join("templates");
         fs::create_dir(&templates).unwrap();
         for (name, content) in [
-            (
-                "arca-edge.json",
-                include_str!("../../../templates/arca-edge.json"),
-            ),
             (
                 "arca-edge.sh",
                 include_str!("../../../templates/arca-edge.sh"),
@@ -681,6 +783,11 @@ mod tests {
         ] {
             fs::write(templates.join(name), content).unwrap();
         }
+        // Seed an edge without a host binding. This test exercises the Cloudflare reconciliation of an existing edge.
+        let mut edge: Value =
+            serde_json::from_str(include_str!("../../../templates/arca-edge.json")).unwrap();
+        edge.as_object_mut().unwrap().remove("privatePort");
+        fs::write(templates.join("arca-edge.json"), edge.to_string()).unwrap();
         let mut plugins = PluginSet::new();
         plugins.add::<arca_netproject::NetProject>().unwrap();
         plugins.add::<service::Service>().unwrap();
@@ -743,6 +850,7 @@ mod tests {
                 token_id:"doctor".into(), scope:Scope::Doctor, tools:None, limits:Default::default(),
             };
             let call = |verb, args| handlers[verb].call(args, &caller).unwrap();
+            call("service_create", json!({"name":"edge","template":"arca-edge","start":false}));
             let setup = call("ingress_setup", json!({
                 "tailnet_hostname":"edge","cloudflare":{"account_id":ACCOUNT,"tunnel_id":TUNNEL}
             }));

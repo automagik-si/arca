@@ -4522,7 +4522,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of ingress_setup: Create or reuse the node edge, configure embedded Tailscale and link a Cloudflare connector to the internal edge listener. A new edge uses the node's configured private HTTPS address. Set credentials separately with service_secret_set. Example: {\"tailnet_hostname\":\"edge\"}",
+                "description": "The args of ingress_setup: Configure embedded Tailscale and link a Cloudflare connector to the node edge's internal listener. Creating the edge on the node's private HTTPS address requires an owner-approved action_propose. A doctor can configure an existing edge directly. Set credentials separately with service_secret_set. Example: {\"tailnet_hostname\":\"edge\"}",
                 "examples": [
                   {
                     "tailnet_hostname": "edge"
@@ -18906,7 +18906,7 @@
           "type": "object"
         }
       },
-      "summary": "Create or reuse the node edge, configure embedded Tailscale and link a Cloudflare connector to the internal edge listener. A new edge uses the node's configured private HTTPS address. Set credentials separately with service_secret_set.",
+      "summary": "Configure embedded Tailscale and link a Cloudflare connector to the node edge's internal listener. Creating the edge on the node's private HTTPS address requires an owner-approved action_propose. A doctor can configure an existing edge directly. Set credentials separately with service_secret_set.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
