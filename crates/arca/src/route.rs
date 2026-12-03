@@ -135,11 +135,11 @@ impl Route {
 pub(crate) fn adopt_unmanaged_dns(args: &Value) -> Result<bool, String> {
     match args.get("adopt_unmanaged_dns") {
         None => Ok(false),
-        Some(value) if !value.is_boolean() => Err("adopt_unmanaged_dns: expected a boolean".into()),
-        Some(_) if args["reach"] != "public" => {
+        Some(Value::Bool(true)) if args["reach"] != "public" => {
             Err("adopt_unmanaged_dns: requires public reach".into())
         }
-        Some(value) => Ok(value == true),
+        Some(Value::Bool(adopt)) => Ok(*adopt),
+        Some(_) => Err("adopt_unmanaged_dns: expected a boolean".into()),
     }
 }
 
