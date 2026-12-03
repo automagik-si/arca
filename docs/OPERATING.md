@@ -3207,7 +3207,7 @@ ask and the owner approves on the approval page; an approved `instance_start` ru
 requests (`owner_approval_request`) have no word for a stop or a restart, so those two run through a proposal only. An
 instance that is not Arca's cannot be proposed either, so the owner is never shown a card for it.
 
-A stop and a restart are graceful: Incus gives the instance 60 seconds to shut down. Arca forces nothing. The state
+Incus gives the instance 60 seconds to shut down on Stop or Restart. The state
 change of one call takes at most 280 seconds. A start or a restart of a virtual machine with secrets then waits for its
 agent, up to 120 seconds, and writes the secrets, which that bound leaves out. Every relayed approval on the approval
 page waits 310 seconds for a linked kernel's answer (30 for any other relayed write), so a slow stop on a linked host
@@ -6862,6 +6862,20 @@ names it.
 On a running workspace, call `service_update` with `{name, updateNow: true, tenant?}` to queue a check
 immediately. Restart the workspace to activate a staged release. The guest journal records staging, startup
 and fallback.
+
+### Stopping a Firecracker workspace
+
+Start keeps a workspace lock until it records readiness or failure. Stop and Restart can wait while Start sends
+the initial launch request. If Start still holds the workspace lock when the call reaches it, the call refuses
+with `WorkspaceMicrovm` and asks you to retry after Start finishes. This protects a running start through its
+readiness wait.
+
+Stop asks the guest to stop workspace services, sync and unmount its data disk, and shut down. This also works
+after a partial start, including one that failed before configuring the relay. If the guest refuses, times out,
+or is unreachable, Arca requests a graceful shutdown through Firecracker's API and waits up to 30 seconds for
+exit. If the VM remains, Arca sends SIGKILL to the verified Firecracker process for that workspace. The
+response identifies the fallback and says when SIGKILL was used. Stop succeeds after the VM has exited, the jail
+is removed and the data disk is unmapped. Restart uses the same shutdown before starting the workspace again.
 
 ### On a tailnet instead
 

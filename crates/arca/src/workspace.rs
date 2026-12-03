@@ -334,7 +334,10 @@ pub(crate) fn start(
     }
 }
 
-pub(crate) fn stop(node: &NodeConfig, config: &ServiceConfig) -> Result<bool, CallError> {
+pub(crate) fn stop(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+) -> Result<arca_microvm::stop::StopOutcome, CallError> {
     let _lock = start_lock(node, config)?;
     with(node, config, |workspace| workspace.stop())
 }

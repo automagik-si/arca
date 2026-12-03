@@ -493,6 +493,9 @@ anything else is refused before any action:
 | `prune <pool> <key>...` | deletes the pool's snapshots whose key is not listed |
 | `end <pool> <name>` | kills the jail's cgroup, then deletes its tap, its jail and the job's disk; fails naming what is left |
 | `list <pool>` | the pool's jails |
+| `workspace wait <id>` | waits up to 30 seconds for the workspace's cgroup to empty |
+| `workspace kill <id>` | sends SIGKILL through a pidfd to the workspace's Firecracker process after checking its cgroup, chroot, executable and PID namespace |
+| `workspace clean <id>` | waits for the workspace's cgroup to empty, removes the jail and tap, and verifies its data disk is unmapped |
 
 Each jail runs in a cgroup of its own, `/sys/fs/cgroup/arca-fc/<name>`, which the helper makes before it starts the
 jailer with `--parent-cgroup arca-fc/<name>`: jailer v1.18, with cgroup v2 and no `--cgroup` property, writes its own
@@ -520,6 +523,11 @@ a cgroup of its own may still hold a Firecracker directly in `arca-fc`, and the 
 A slot is the job machine's `/30` in the pool's subnet: its tap's name and both addresses follow from it. Its jail's
 user is `uidBase + uidRange × 16384 + slot`. The helper checks the pool's reservation before it creates a jail.
 Runner UIDs occupy `uidBase` through `uidBase + 4194303`. Workspace microVMs use separate UIDs above those ranges.
+
+Workspace Stop tries the guest first, then requests a graceful shutdown over the Firecracker API. If the VM
+stays up, the helper verifies the process against the workspace's own jail before signaling it. Cleanup
+removes an empty cgroup and verifies that the data disk is unmapped before Stop succeeds.
+See [Stopping a Firecracker workspace](OPERATING.md#stopping-a-firecracker-workspace).
 
 To retire a pool, let its jobs finish, remove it from the node configuration, and restart Arca. The helper ends any
 remaining jails and removes their taps, then removes the pool's network rules and releases its UID range. If cleanup
