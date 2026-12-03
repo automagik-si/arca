@@ -5173,6 +5173,20 @@ fn a_failed_daemon_reset_stops_the_persistent_runner_until_it_can_start_clean() 
     github.state().registration_token = Some(REGISTRATION_TOKEN.to_string());
     let mut pool = registration_pool(1, |_| {});
     pool.secret("GITHUB_REGISTRATION_TOKEN", REGISTRATION_TOKEN);
+    let removal = pool.dir.join("docker/failed-reset-removal");
+    let poll = pool.dir.join("docker/failed-reset-poll");
+    run_ok(Command::new("mkfifo").arg(&removal).arg(&poll));
+    // Keep the removal FIFO open so the fake runner can notify Docker even before its reader opens it.
+    let _removal = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(removal)
+        .expect("the runner removal gate");
+    let mut poll = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(poll)
+        .expect("the runner poll gate");
     pool.start(&github);
     github.queue(&["arca"], "fail daemon reset", 0.1);
     let refused = pool.dir.join("docker/refuse-hook-cleanup");
@@ -5182,6 +5196,10 @@ fn a_failed_daemon_reset_stops_the_persistent_runner_until_it_can_start_clean() 
         ) && !pool.dir.join("docker/containers/pool1-s0-run").exists()
     });
     github.queue(&["arca"], "read caches", 0.1);
+    writeln!(poll, "continue").expect("release the in-flight poll");
+    wait_for(&pool, "the removed fake runner to exit", || {
+        pool.dir.join("docker/failed-reset-runner-exited").exists()
+    });
     wait_for(
         &pool,
         "a dirty daemon still blocks the slot on retry",
