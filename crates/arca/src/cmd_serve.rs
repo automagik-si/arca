@@ -708,6 +708,13 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             exec.clear_hung_seen_stopped(instance, uuid);
         })))
     });
+    if let Some(lifecycle) = lifecycle.clone()
+        && let Err(error) = thread::Builder::new()
+            .name("arca-workspace-recover".into())
+            .spawn(move || lifecycle.recover_workspaces())
+    {
+        eprintln!("arca: workspace recovery could not start: {error}");
+    }
     // A database made from the node's template is created by the service handler itself.
     let service_create = crate::handlers::service_create_handler(&service_handlers);
     // The moves to linked hosts: their plans, their runs and their journal. A move a stopped kernel left unfinished is
