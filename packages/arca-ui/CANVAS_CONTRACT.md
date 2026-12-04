@@ -5,7 +5,7 @@ document loads `/canvas/app.js`, `/canvas/app.css`, and the existing `/shared/*`
 assets from the serving origin. These are integration routes for callers of
 the bundle. The build emits the assets and the sorted SHA-256 manifest with
 `node scripts/build.mjs` from this package. The current local Rust router
-serves onboarding. See the [focused approval contract](CHIEF_OF_STAFF_CONTRACT.md#focused-approval)
+serves onboarding. See the [focused approval contract](AP_CONTRACT.md#focused-approval)
 for the standalone `/ap/{id}` bundle.
 
 Use the same authenticated origin for JSON and SSE. JSON requests with bodies
