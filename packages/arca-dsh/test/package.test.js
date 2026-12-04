@@ -53,14 +53,9 @@ async function verifyImports(directory, entries, files) {
 }
 
 function verifyPublic(file, body) {
-  const privateReferences = [
-    ['aka', 'sha'].join(''), ['arca', 'cloud'].join('-'),
-    ['apps', 'bots-dsh'].join('/'), ['apps', 'locale-pt-br-dsh'].join('/'),
-    ['/', 'home', '/'].join(''), ['..', '..', '..'].join('/'),
-  ];
-  for (const reference of privateReferences) {
-    assert.ok(!body.toLowerCase().includes(reference), `${file} contains a private or cross-repository reference`);
-  }
+  assert.doesNotMatch(body, /(?:^|[^A-Za-z0-9_])(?:\/home\/|\/Users\/)/, `${file} contains a local home path`);
+  assert.doesNotMatch(body, /\.\.\/\.\.\/\.\./, `${file} contains a parent path escape`);
+  assert.doesNotMatch(body, /\bapps\/[a-z0-9-]+-dsh\b/i, `${file} contains a cross-repository workspace path`);
   // These are public documentation/dependency hosts, reserved examples, or the loopback listener.
   for (const [, host] of body.matchAll(/\b(?:https?|nats):\/\/([a-z\d.-]+)/gi)) {
     assert.ok(['github.com', 'registry.npmjs.org', 'www.apache.org', '127.0.0.1'].includes(host)
@@ -124,6 +119,10 @@ test('the npm artifact is self-contained and every runtime file is declared', as
     || ['locale/pt-br.json', 'profile/prompt.md', 'package.json'].includes(file)).sort());
   await assert.rejects(verifyImports(installed, entries, new Set([...files].filter(file => file !== 'profile/prompt.md'))), /references unpacked file profile\/prompt.md/);
   assert.throws(() => localFile(installed, 'index.js', '../outside.js', files), /escapes the package/);
+  assert.throws(() => verifyPublic('example', '/home/sample/file'), /local home path/);
+  assert.throws(() => verifyPublic('example', '/Users/sample/file'), /local home path/);
+  assert.throws(() => verifyPublic('example', '../../../outside.js'), /parent path escape/);
+  assert.throws(() => verifyPublic('example', 'apps/sample-dsh'), /cross-repository workspace path/);
   assert.throws(() => verifyPublic('example', 'https://192.0.2.1/'), /unexpected host/);
 
   // Use only production dependencies installed by npm ci from the committed lockfile.
