@@ -121,7 +121,6 @@ function plain(error) {
     if (LOCAL_PAGE && location.hostname !== "localhost") return "Passkeys do not work at an IP address. Open this page as http://localhost:" + location.port + "/auth/passkeys.";
     return "Passkeys can't be used at this page's address. Open Arca from its usual address.";
   }
-  if (error && error.name === "NotAllowedError" && LOCAL_PAGE && !allowCredentials.length) return "No passkey was saved. If you closed the prompt, try again. If the browser offered no way to save one, it has no passkey manager: see the note under step 3.";
   if (message === "A code is already on your screen") return "A code is already showing on the computer that runs Arca. Type that one below.";
   if (message === "No screen to show the code on") return "The computer that runs Arca has no screen to show the code on. In a terminal on that computer, run: " + SETUP_COMMAND + " Then type the 8 digits it prints below.";
   const answered = message.match(/answered (\d+)$/);
@@ -292,13 +291,12 @@ async function loadPasskeys() {
         status("Confirm removal with a trusted passkey…", "wait");
         await submitChange({ target: key.target, statement: pending.statement });
         status("Passkey removed.", "ok");
-        allowCredentials.splice(0);
         const freshPage = await fetch("/auth/passkeys");
         if (!freshPage.ok) throw new Error("the passkey list answered " + freshPage.status);
         const doc = new DOMParser().parseFromString(await freshPage.text(), "text/html");
-        for (const id of JSON.parse(doc.body.dataset.credentialIds || "[]")) {
-          allowCredentials.push({ type: "public-key", id: fromB64url(id) });
-        }
+        const refreshedCredentials = JSON.parse(doc.body.dataset.credentialIds)
+          .map((id) => ({ type: "public-key", id: fromB64url(id) }));
+        allowCredentials.splice(0, allowCredentials.length, ...refreshedCredentials);
         await loadPasskeys();
       } catch (error) { fail(error); remove.disabled = false; }
     });
