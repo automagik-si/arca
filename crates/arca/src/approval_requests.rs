@@ -224,16 +224,19 @@ pub struct ApprovalRequests {
     inner: Mutex<Inner>,
     changed: Condvar,
     state_dir: PathBuf,
-    dashboard: Option<String>,
+    approval_origin: Option<String>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
     hook: Mutex<Option<DecideHook>>,
 }
 
 impl ApprovalRequests {
     /// Opens the requests of `state_dir`. A requests file that is not a regular file, is too large or does not parse is set
-    /// aside as `<name>.bad-<ms>` and the kernel starts with no requests, so this file never stops a start. `dashboard` is
-    /// the passkey page's address, when the node serves one.
-    pub fn open(state_dir: &Path, dashboard: Option<String>, now_ms: u64) -> io::Result<Self> {
+    /// aside as `<name>.bad-<ms>` and the kernel starts with no requests. The approval origin supplies the request's link.
+    pub fn open(
+        state_dir: &Path,
+        approval_origin: Option<String>,
+        now_ms: u64,
+    ) -> io::Result<Self> {
         let path = state_dir.join(REQUESTS_FILE);
         let rows = match read_rows(&path) {
             Ok(rows) => rows,
@@ -251,8 +254,9 @@ impl ApprovalRequests {
         };
         // owner_approval_request's result holds a dashboard of at most 300 characters; a longer page address is left out
         // rather than failing every request.
-        let dashboard = dashboard.filter(|address| {
-            let fits = address.chars().count() <= DASHBOARD_MAX;
+        let approval_origin = approval_origin.filter(|origin| {
+            let link = crate::page_gate::approval_link(origin, "", 0);
+            let fits = link.chars().count() + REQUEST_ID_PREFIX.len() + REQUEST_ID_HEX_LEN <= DASHBOARD_MAX;
             if !fits {
                 eprintln!(
                     "arca: the passkey page address is longer than {DASHBOARD_MAX} characters; requests name no dashboard"
@@ -270,7 +274,7 @@ impl ApprovalRequests {
             inner: Mutex::new(Inner { rows, audit }),
             changed: Condvar::new(),
             state_dir: state_dir.to_path_buf(),
-            dashboard,
+            approval_origin,
             log: Arc::new(|line| eprintln!("{line}")),
             hook: Mutex::new(None),
         })
@@ -448,11 +452,15 @@ impl ApprovalRequests {
     }
 
     fn created(&self, row: &Row) -> Value {
+        let dashboard = self
+            .approval_origin
+            .as_ref()
+            .map(|origin| crate::page_gate::approval_link(origin, &row.id, 0));
         json!({
             "id": row.id,
             "state": "pending",
             "expiresAt": iso_utc(row.expires_at),
-            "dashboard": self.dashboard,
+            "dashboard": dashboard,
         })
     }
 
@@ -1530,10 +1538,13 @@ fn page_internal() -> PageRefusal {
     PageRefusal::new(500, "internal", "the request could not be read or saved")
 }
 
+const REQUEST_ID_PREFIX: &str = "ar_";
+const REQUEST_ID_HEX_LEN: usize = 16;
+
 /// Whether `id` is a request id: `ar_` and 16 lowercase hex digits.
 pub fn valid_id(id: &str) -> bool {
-    id.strip_prefix("ar_").is_some_and(|hex| {
-        hex.len() == 16
+    id.strip_prefix(REQUEST_ID_PREFIX).is_some_and(|hex| {
+        hex.len() == REQUEST_ID_HEX_LEN
             && hex
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -1541,10 +1552,10 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 fn request_id() -> Result<String, CallError> {
-    let mut bytes = [0u8; 8];
+    let mut bytes = [0u8; REQUEST_ID_HEX_LEN / 2];
     getrandom::fill(&mut bytes).map_err(|_| internal())?;
     Ok(format!(
-        "ar_{}",
+        "{REQUEST_ID_PREFIX}{}",
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     ))
 }

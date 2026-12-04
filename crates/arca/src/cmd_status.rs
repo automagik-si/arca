@@ -254,7 +254,7 @@ pub(crate) fn security(cfg: &NodeConfig, config: &Path, tokens: &DirectTokens) -
         lines.push(String::new());
         if let Some(port) = arca_approval::localhost_origin_port(origin) {
             lines.push(format!(
-                "The approval page, {origin}/approve, is the page of this machine alone."
+                "The approval page, {origin}/auth/passkeys, is the page of this machine alone."
             ));
             for caution in [
                 "It is for a machine where every account, and every agent that shares its network, is trusted: a program that holds the page's port while the node does not is the page, and what you type or sign there is that program's.",
@@ -265,11 +265,11 @@ pub(crate) fn security(cfg: &NodeConfig, config: &Path, tokens: &DirectTokens) -
                 lines.push(format!("  - {caution}"));
             }
             lines.push(format!(
-                "  - To open it from your own computer: ssh -o ExitOnForwardFailure=yes -L localhost:{port}:127.0.0.1:{port} THIS_MACHINE (this machine's name or address in place of THIS_MACHINE), then open {origin}/approve in its browser. If ssh warns that it could not bind the port, close it: another port will not work, since the page's address names this one."
+                "  - To open it from your own computer: ssh -o ExitOnForwardFailure=yes -L localhost:{port}:127.0.0.1:{port} THIS_MACHINE (this machine's name or address in place of THIS_MACHINE), then open {origin}/auth/passkeys in its browser. If ssh warns that it could not bind the port, close it: another port will not work, since the page's address names this one."
             ));
         } else {
             lines.push(format!(
-                "The approval page is {origin}/approve. Who can reach it is decided by what serves that name in front of the node."
+                "The approval page is {origin}/auth/passkeys. Who can reach it is decided by what serves that name in front of the node."
             ));
         }
     }
@@ -403,7 +403,7 @@ pub(crate) fn words(
         // The node says nothing of a page: it serves none, or it is from before this report.
         None => lines.push(match &cfg.approval_origin {
             Some(origin) => format!(
-                "Approval page: the config names {origin}/approve, and the node did not say whether it serves it (it is from before this report, or it started before the config named the page)"
+                "Approval page: the config names {origin}/auth/passkeys, and the node did not say whether it serves it (it is from before this report, or it started before the config named the page)"
             ),
             None => "Approval page: none".to_string(),
         }),
@@ -448,7 +448,8 @@ fn next_step(
     if page["passkeys"].as_u64() == Some(0) {
         return enrol_step(url, &config.to_string(), screen);
     }
-    format!("nothing is needed. Ask your assistant; what it proposes waits for you at {url}")
+    "nothing is needed. Ask your assistant and follow the approval link in your MCP client"
+        .to_string()
 }
 
 /// The one step that enrols the first passkey, for the person at this terminal. With a screen it is the page and its
@@ -465,7 +466,8 @@ pub(crate) fn enrol_step(url: &str, config: &str, screen: bool) -> String {
         "enrol your passkey: this terminal has no screen, so print the setup code with: arca setup-code --config {config}, and type it on the page, {url}. Until one is trusted, nothing can be approved."
     );
     if let Some(port) = url
-        .strip_suffix("/approve")
+        .strip_suffix(crate::page_gate::PASSKEYS_PATH)
+        .or_else(|| url.strip_suffix("/approve"))
         .and_then(arca_approval::localhost_origin_port)
     {
         step.push_str(&format!(
@@ -512,7 +514,7 @@ mod tests {
     use super::*;
 
     /// The last line of every status: the one pointer to the rest.
-    const MORE: &str = "\nMore: arca status --security --config /home/u/.config/arca/node.json";
+    const MORE: &str = "\nMore: arca status --security --config /etc/arca/node.json";
 
     /// A node none of whose tokens does more than look and propose.
     fn quiet() -> DirectTokens {
@@ -520,7 +522,7 @@ mod tests {
     }
 
     /// The config's path, as `status` was given it.
-    const CONFIG: &str = "/home/u/.config/arca/node.json";
+    const CONFIG: &str = "/etc/arca/node.json";
 
     fn config(extra_listen: Value) -> NodeConfig {
         let mut listen = json!({ "unix": "/run/user/1000/arca.sock" });
@@ -570,8 +572,8 @@ mod tests {
              MCP door: open, on the unix socket /run/user/1000/arca.sock\n\
              Changes: off. This node only looks\n\
              Approval page: none\n\
-             Next: this node only looks. To let it make changes, with what is proposed waiting for your approval: arca init --enable-changes --config /home/u/.config/arca/node.json\n\
-             More: arca status --security --config /home/u/.config/arca/node.json"
+             Next: this node only looks. To let it make changes, with what is proposed waiting for your approval: arca init --enable-changes --config /etc/arca/node.json\n\
+             More: arca status --security --config /etc/arca/node.json"
         );
     }
 
@@ -690,7 +692,7 @@ mod tests {
     fn approvals_are_said_from_the_nodes_own_answer_with_the_next_step_to_the_first_approved_change()
      {
         let cfg = config(json!({ "loopback": "127.0.0.1:7471" }));
-        let page = "http://localhost:7471/approve";
+        let page = "http://localhost:7471/auth/passkeys";
 
         // No passkey yet, at a terminal with a screen: the next step is ONE line, the page and its button. The way
         // from another computer and the sentence about a phone are not the next step here, so they are not printed:
@@ -705,9 +707,9 @@ mod tests {
         assert!(
             text.ends_with(&format!(
                 "{}{MORE}",
-                "Approval page: http://localhost:7471/approve (open)\n\
+                "Approval page: http://localhost:7471/auth/passkeys (open)\n\
                  Passkeys: none trusted yet, so nothing can be approved\n\
-                 Next: enrol your passkey: open http://localhost:7471/approve and press \"Get a setup code\". Until one is trusted, nothing can be approved."
+                 Next: enrol your passkey: open http://localhost:7471/auth/passkeys and press \"Get a setup code\". Until one is trusted, nothing can be approved."
             )),
             "{text}"
         );
@@ -729,7 +731,7 @@ mod tests {
             false,
         );
         assert!(
-            text.contains("Next: enrol your passkey: this terminal has no screen, so print the setup code with: arca setup-code --config /home/u/.config/arca/node.json, and type it on the page, http://localhost:7471/approve. Until one is trusted, nothing can be approved.\n      To open the page from your own computer: ssh -o ExitOnForwardFailure=yes -L localhost:7471:127.0.0.1:7471 THIS_MACHINE (this machine's name or address in place of THIS_MACHINE), then open http://localhost:7471/approve there.\n      A phone cannot open this page: that needs the node reachable under a name, on a tailnet or a domain."),
+            text.contains("Next: enrol your passkey: this terminal has no screen, so print the setup code with: arca setup-code --config /etc/arca/node.json, and type it on the page, http://localhost:7471/auth/passkeys. Until one is trusted, nothing can be approved.\n      To open the page from your own computer: ssh -o ExitOnForwardFailure=yes -L localhost:7471:127.0.0.1:7471 THIS_MACHINE (this machine's name or address in place of THIS_MACHINE), then open http://localhost:7471/auth/passkeys there.\n      A phone cannot open this page: that needs the node reachable under a name, on a tailnet or a domain."),
             "{text}"
         );
         assert!(text.ends_with(MORE), "{text}");
@@ -744,7 +746,7 @@ mod tests {
         );
         assert!(text.contains("Passkeys: 2 trusted\n"), "{text}");
         assert!(
-            text.ends_with(&format!("{}{MORE}", "Next: nothing is needed. Ask your assistant; what it proposes waits for you at http://localhost:7471/approve")),
+            text.ends_with(&format!("{}{MORE}", "Next: nothing is needed. Ask your assistant and follow the approval link in your MCP client")),
             "{text}"
         );
         assert!(!text.contains("ssh "), "{text}");
@@ -760,7 +762,7 @@ mod tests {
         );
         assert!(
             text.contains(&format!(
-                "Approval page: http://localhost:7471/approve is CLOSED. {why}\n"
+                "Approval page: http://localhost:7471/auth/passkeys is CLOSED. {why}\n"
             )),
             "{text}"
         );
@@ -772,14 +774,19 @@ mod tests {
 
         // A page under a name of the owner's own: no ssh line and nothing about a phone, which can open it.
         let text = words(
-            &with_page("https://arca.example.com/approve", true, None, Some(0)),
+            &with_page(
+                "https://arca.example.com/auth/passkeys",
+                true,
+                None,
+                Some(0),
+            ),
             &cfg,
             Path::new(CONFIG),
             &quiet(),
             true,
         );
         assert!(
-            text.contains("open https://arca.example.com/approve and press"),
+            text.contains("open https://arca.example.com/auth/passkeys and press"),
             "{text}"
         );
         assert!(!text.contains("ssh ") && !text.contains("phone"), "{text}");
@@ -808,7 +815,7 @@ mod tests {
             true,
         );
         assert!(
-            text.contains("Approval page: the config names http://localhost:7471/approve, and the node did not say whether it serves it"),
+            text.contains("Approval page: the config names http://localhost:7471/auth/passkeys, and the node did not say whether it serves it"),
             "{text}"
         );
         assert!(!text.contains("(open)"), "{text}");
@@ -833,7 +840,7 @@ mod tests {
             "ops (operator)".to_string(),
         ]));
         assert!(
-            text.contains("Changes: on. What an assistant proposes waits for the owner's approval with a passkey. NOT every change does: these tokens change things directly, with no card and no passkey: doctor-1 (doctor), ops (operator). To take one away: arca token revoke TOKEN_ID --config /home/u/.config/arca/node.json, with its id in place of TOKEN_ID\nApproval page: none\n"),
+            text.contains("Changes: on. What an assistant proposes waits for the owner's approval with a passkey. NOT every change does: these tokens change things directly, with no card and no passkey: doctor-1 (doctor), ops (operator). To take one away: arca token revoke TOKEN_ID --config /etc/arca/node.json, with its id in place of TOKEN_ID\nApproval page: none\n"),
             "{text}"
         );
         assert!(!text.contains("Each one waits"), "{text}");
@@ -874,7 +881,7 @@ mod tests {
             &quiet(),
         );
         for said in [
-            "What to know about the doors of the node that /home/u/.config/arca/node.json describes.",
+            "What to know about the doors of the node that /etc/arca/node.json describes.",
             "The HTTP door, http://127.0.0.1:7471/mcp, answers this machine only, and only with a token.",
             "keeps the token in its own config, in clear text",
             "puts the token in that command's arguments for a moment",
@@ -899,7 +906,7 @@ mod tests {
         local.approval_origin = Some("http://localhost:7471".to_string());
         let text = security(&local, Path::new(CONFIG), &quiet());
         for said in [
-            "The approval page, http://localhost:7471/approve, is the page of this machine alone.",
+            "The approval page, http://localhost:7471/auth/passkeys, is the page of this machine alone.",
             "every account, and every agent that shares its network, is trusted",
             "A phone cannot open this page.",
         ] {
@@ -943,7 +950,7 @@ mod tests {
             "    ops (doctor)".to_string(),
             "create a database".to_string(),
             format!("To take one away first: arca token revoke TOKEN_ID --config {}, with its id in place of TOKEN_ID", path.display()),
-            "To open it from your own computer: ssh -o ExitOnForwardFailure=yes -L localhost:7471:127.0.0.1:7471 THIS_MACHINE (this machine's name or address in place of THIS_MACHINE), then open http://localhost:7471/approve in its browser. If ssh warns that it could not bind the port, close it".to_string(),
+            "To open it from your own computer: ssh -o ExitOnForwardFailure=yes -L localhost:7471:127.0.0.1:7471 THIS_MACHINE (this machine's name or address in place of THIS_MACHINE), then open http://localhost:7471/auth/passkeys in its browser. If ssh warns that it could not bind the port, close it".to_string(),
             "A phone cannot open this page. Approving from a phone needs the node reachable under a name, on a tailnet or a domain".to_string(),
             "check that `arca status` says the page is open".to_string(),
         ] {

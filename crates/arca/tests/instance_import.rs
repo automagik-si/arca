@@ -552,7 +552,7 @@ fn page_get(rig: &Rig, path: &str) -> String {
     let short = std::env::temp_dir().join(format!("ii{}", std::process::id()));
     std::fs::create_dir_all(&short).expect("a socket directory");
     let socket = short.join("p");
-    let router = arca::approve_page::router(
+    let router = arca::page_gate::router(
         "http://localhost:7443".to_string(),
         Arc::clone(&rig.kernel),
         Arc::new(|| NOW),

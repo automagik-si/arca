@@ -59,7 +59,7 @@ use chrome_pipe::{Pipe, WAIT};
 
 const CHROME_ENV: &str = "ARCA_TEST_CHROME";
 const DEFAULT_CHROME: &str = "/usr/bin/google-chrome";
-const APPROVED_REQUEST: &str = "Approved. Your assistant can go ahead now.";
+const APPROVED: &str = "Approved. Return to your MCP client.";
 
 /// A fresh directory under the default temporary directory, removed when the test ends. The default keeps the unix socket
 /// path short.
@@ -420,6 +420,18 @@ impl Chrome {
         answer["result"]["value"].clone()
     }
 
+    fn open(&mut self, origin: &str, path: &str, selector: &str) {
+        self.page("Page.navigate", json!({ "url": format!("{origin}{path}") }));
+        let url = format!("{origin}{path}");
+        let deadline = Instant::now() + WAIT;
+        while self.eval(&format!(
+            "location.href === {url:?} && document.readyState === 'complete' && !!document.querySelector({selector:?})"
+        )) != json!(true) {
+            assert!(Instant::now() < deadline, "{path} loaded with {selector}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Clicks the button `selector` once it is on the page, enabled, and not held off: the page holds taps for a moment
     /// after its cards moved (`inert`), and a person's tap does nothing there.
     fn click(&mut self, selector: &str) {
@@ -704,14 +716,14 @@ fn g8_a_real_browser_registers_two_passkeys_and_approves_a_request_and_a_delete_
     let first = chrome.authenticator("internal");
     chrome.page(
         "Page.navigate",
-        json!({ "url": format!("{origin}/approve") }),
+        json!({ "url": format!("{origin}/auth/passkeys") }),
     );
     let deadline = Instant::now() + WAIT;
     while chrome.eval(
-        "document.readyState === 'complete' && document.getElementById('trusted').textContent === '0' && !!document.querySelector('#plans article.request')",
+        "document.readyState === 'complete' && document.getElementById('trusted').textContent === '0'",
     ) != json!(true)
     {
-        assert!(Instant::now() < deadline, "the page loads with no passkey and one request");
+        assert!(Instant::now() < deadline, "the passkey page loads with no trusted key");
         thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(
@@ -793,9 +805,10 @@ fn g8_a_real_browser_registers_two_passkeys_and_approves_a_request_and_a_delete_
     };
     let deletes_before = deletes(&fake);
     let laptop_before = kept_count(&state, &laptop).expect("a count");
-    chrome.click("#plans button.approve");
-    let said = chrome.status_ok("Approved.", &serve);
-    assert!(said.contains("deleted"), "{said}");
+    let digest = deleted["plan"]["plan"].as_str().expect("delete digest");
+    chrome.open(&origin, &format!("/ap/{digest}"), "#approve");
+    chrome.click("#approve");
+    chrome.status_ok(APPROVED, &serve);
     assert!(
         deletes(&fake) > deletes_before,
         "the plan's delete reached Incus"
@@ -818,8 +831,9 @@ fn g8_a_real_browser_registers_two_passkeys_and_approves_a_request_and_a_delete_
     // 4. The owner approval request, approved by the second device with one tap.
     chrome.presence(&first, false);
     chrome.presence(&second, true);
-    chrome.click("#plans article.request button.approve");
-    chrome.status_ok(APPROVED_REQUEST, &serve);
+    chrome.open(&origin, &format!("/ap/{request}"), "#approve");
+    chrome.click("#approve");
+    chrome.status_ok(APPROVED, &serve);
     let audit =
         fs::read_to_string(state.join(arca::approval_requests::AUDIT_FILE)).expect("the audit");
     let approved = audit
@@ -971,7 +985,7 @@ fn g10_from_the_installers_node_arca_init_then_the_first_passkey_and_the_first_a
 /// reload.
 #[test]
 #[ignore = "drives a real Chromium; run with: cargo test -p arca --test browser_passkey -- --ignored"]
-fn two_approvals_in_one_page_load_both_reach_the_server_and_a_later_card_shows_up_by_itself() {
+fn separate_approval_links_each_use_the_passkey_on_the_click_and_run_their_own_action() {
     let chrome_binary = std::env::var(CHROME_ENV).unwrap_or_else(|_| DEFAULT_CHROME.to_string());
     let scratch = Scratch::new("browser-two");
     let state = scratch.at("state");
@@ -1060,7 +1074,7 @@ fn two_approvals_in_one_page_load_both_reach_the_server_and_a_later_card_shows_u
     let mut serve = Serve::start(&config, &bin, scratch.at("serve.log"));
     serve.wait_for(&socket);
     let propose = |id: u64, name: &str| {
-        result(
+        let proposed = result(
             &mcp(
                 &socket,
                 &viewer,
@@ -1070,9 +1084,10 @@ fn two_approvals_in_one_page_load_both_reach_the_server_and_a_later_card_shows_u
             ),
             "action_propose",
         );
+        proposed["id"].as_str().expect("an id").to_string()
     };
-    propose(1, "nats");
-    propose(2, "natsb");
+    let first = propose(1, "nats");
+    let second = propose(2, "natsb");
 
     let mut chrome = Chrome::launch(
         &chrome_binary,
@@ -1086,27 +1101,7 @@ fn two_approvals_in_one_page_load_both_reach_the_server_and_a_later_card_shows_u
         json!({ "enabled": true }),
     );
     chrome.authenticator("internal");
-    chrome.page(
-        "Page.navigate",
-        json!({ "url": format!("{origin}/approve") }),
-    );
-    let wait_for = |chrome: &mut Chrome, js: &str, what: &str, within: Duration| {
-        let deadline = Instant::now() + within;
-        while chrome.eval(js) != json!(true) {
-            assert!(
-                Instant::now() < deadline,
-                "{what}; server log:\n{}",
-                serve.log_text()
-            );
-            thread::sleep(Duration::from_millis(100));
-        }
-    };
-    wait_for(
-        &mut chrome,
-        "document.readyState === 'complete' && document.querySelectorAll('#plans article.action').length === 2",
-        "the page loads with both cards",
-        WAIT,
-    );
+    chrome.open(&origin, "/auth/passkeys", "#register");
 
     // The first passkey, with the terminal's setup code.
     let out = arca()
@@ -1126,102 +1121,48 @@ fn two_approvals_in_one_page_load_both_reach_the_server_and_a_later_card_shows_u
     ));
     chrome.click("#register");
     chrome.status_ok("Passkey trusted.", &serve);
-    wait_for(
-        &mut chrome,
-        "[...document.querySelectorAll('#plans button.approve')].every((b) => b.textContent === 'Approve')",
-        "with a passkey trusted, the cards' buttons approve",
-        WAIT,
-    );
-
-    // From here the page is never loaded again: this mark would be gone. Every passkey request records whether it came
-    // inside the click, before the handler returned.
-    chrome.eval(
-        "(() => { window.__sameLoad = true; window.__inTap = false; window.__getsInTap = []; \
-         const get = navigator.credentials.get.bind(navigator.credentials); \
-         navigator.credentials.get = (options) => { window.__getsInTap.push(window.__inTap); return get(options); }; \
-         return true; })()",
-    );
-    let tap = |chrome: &mut Chrome, name: &str| {
+    for (name, id) in [
+        ("nats", first),
+        ("natsb", second),
+        ("natsc", propose(3, "natsc")),
+    ] {
+        chrome.open(&origin, &format!("/ap/{id}"), "#approve");
+        assert_eq!(
+            chrome.eval(&format!(
+                "document.getElementById('summary').textContent.includes('service {name} from')"
+            )),
+            json!(true)
+        );
+        chrome.eval(
+            "(() => { window.__inTap = false; window.__getsInTap = []; \
+             const get = navigator.credentials.get.bind(navigator.credentials); \
+             navigator.credentials.get = (options) => { window.__getsInTap.push(window.__inTap); return get(options); }; \
+             return true; })()",
+        );
         let deadline = Instant::now() + WAIT;
-        while chrome.eval(&format!(
-            "(() => {{ const card = [...document.querySelectorAll('#plans article.action')] \
-               .find((c) => c.querySelector('h3').textContent.includes('service {name} from')); \
-             const button = card && card.querySelector('button.approve'); \
-             if (!button || button.disabled || button.closest('[inert]')) return false; \
-             window.__inTap = true; button.click(); window.__inTap = false; return true; }})()"
-        )) != json!(true)
-        {
-            assert!(
-                Instant::now() < deadline,
-                "the card for {name} is on the page"
-            );
-            thread::sleep(Duration::from_millis(100));
+        while chrome.eval(
+            "(() => { const button = document.getElementById('approve'); if (button.disabled) return false; \
+             window.__inTap = true; button.click(); window.__inTap = false; return true; })()",
+        ) != json!(true) {
+            assert!(Instant::now() < deadline, "the passkey challenge was prepared");
+            thread::sleep(Duration::from_millis(50));
         }
-    };
-
-    tap(&mut chrome, "nats");
-    chrome.status_ok("Approved. Done: create the service nats ", &serve);
-    tap(&mut chrome, "natsb");
-    chrome.status_ok("Approved. Done: create the service natsb ", &serve);
-    assert!(instance_exists(&fake, "nats"), "the first approval ran");
-    assert!(
-        instance_exists(&fake, "natsb"),
-        "the second approval in the same load ran"
-    );
-    assert_eq!(
-        chrome.eval("[window.__sameLoad === true, JSON.stringify(window.__getsInTap)]"),
-        json!([true, "[true,true]"]),
-        "one page load, and each tap reached the passkey before its click handler returned"
-    );
-
-    // A card proposed after the page loaded shows up by itself within one refresh (60 s), with no reload. The list read
-    // "Nothing to approve" before it, and the card moved what is below the list: taps are held.
-    wait_for(
-        &mut chrome,
-        "!!document.querySelector('#plans .notice') && !document.getElementById('plans').inert",
-        "the list says nothing waits, and taps are let through",
-        WAIT,
-    );
-    chrome.eval(
-        "(() => { window.__held = []; for (const id of ['plans', 'passkeys']) { const list = document.getElementById(id); \
-         new MutationObserver(() => { if (list.inert && !window.__held.includes(id)) window.__held.push(id); }) \
-           .observe(list, { attributes: true, attributeFilter: ['inert'] }); } return true; })()",
-    );
-    propose(3, "natsc");
-    wait_for(
-        &mut chrome,
-        "window.__sameLoad === true && [...document.querySelectorAll('#plans article.action h3')].some((h) => h.textContent.includes('service natsc from'))",
-        "the later card shows up within one refresh",
-        Duration::from_secs(75),
-    );
-    assert_eq!(
-        chrome.eval("[...window.__held].sort()"),
-        json!(["passkeys", "plans"]),
-        "the first card after Nothing to approve held taps"
-    );
-
+        chrome.status_ok(APPROVED, &serve);
+        assert!(instance_exists(&fake, name));
+        assert_eq!(
+            chrome.eval("window.__getsInTap"),
+            json!([true]),
+            "the passkey call starts in the click handler"
+        );
+    }
     drop(chrome);
     assert_eq!(serve.terminate(), Some(0), "serve exits 0 on SIGTERM");
 }
 
-/// Review 1 of PR 205, in a real browser with two real kernels: node1's page, and node2 linked to it. node2 trusts node1's
-/// passkeys for node1's origin, and node1 holds a relay token for node2.
-/// - While a tap runs, the page's refresh reads nothing.
-/// - A refresh whose list puts a new card above a drawn one keeps the drawn one where it was. The new card goes after it,
-///   taps are held off for a moment, and a real tap at the old place approves the card that was read there.
-/// - A card refused `Expired` says so on the card, is renewed in place, and the next tap approves it.
-/// - Decline on a linked card declines it on its own machine.
-/// - A card that stops waiting while the page is open leaves a placeholder of its height, and nothing below it moves.
-/// - Review 2: a request an assistant made stands in the same list. A plan proposed after it goes after it, so a real tap
-///   at the request's old place after the hold approves the request, never the plan. The keyboard focus comes back after
-///   the hold, and the passkeys list below is held with the cards.
-/// - Review 3: a card refused `Expired` while the card above it stopped waiting. The reading after the refusal leaves a
-///   placeholder where the card above stood, so the card the page asks to tap again stays where it is, and a real tap at
-///   the same spot never approves the card below.
+/// A focused browser approval stays bound to its own proposal even as another node adds a card.
 #[test]
 #[ignore = "drives a real Chromium; run with: cargo test -p arca --test browser_passkey -- --ignored"]
-fn a_refresh_never_moves_a_card_under_the_tap_an_expired_card_asks_once_more_and_a_linked_decline_reaches_its_host()
- {
+fn the_linked_approval_uses_its_own_host_and_refuses_an_expired_statement_before_a_fresh_tap() {
     let chrome_binary = std::env::var(CHROME_ENV).unwrap_or_else(|_| DEFAULT_CHROME.to_string());
     let scratch = Scratch::new("browser-keep");
     let bin = scratch.at("bin");
@@ -1335,11 +1276,6 @@ fn a_refresh_never_moves_a_card_under_the_tap_an_expired_card_asks_once_more_and
             .arg(&relay_file),
         "token mint",
     );
-    let relay = fs::read_to_string(&relay_file)
-        .expect("the relay secret")
-        .trim_end()
-        .to_string();
-
     // node1's page is at https://localhost:<port>, the origin node2 trusts node1's passkeys for.
     let (cert, key, spki) = certificate(&scratch.at("tls"));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -1407,9 +1343,9 @@ fn a_refresh_never_moves_a_card_under_the_tap_an_expired_card_asks_once_more_and
         );
         proposed["id"].as_str().expect("an id").to_string()
     };
-    propose(&socket1, &viewer1, 1, "nats");
-    propose(&socket2, &viewer2, 1, "natsb");
-    let natsc = propose(&socket2, &viewer2, 2, "natsc");
+    let local = propose(&socket1, &viewer1, 1, "nats");
+    let linked = propose(&socket2, &viewer2, 1, "natsb");
+    let decline = propose(&socket2, &viewer2, 2, "natsc");
 
     let mut chrome = Chrome::launch(
         &chrome_binary,
@@ -1423,33 +1359,7 @@ fn a_refresh_never_moves_a_card_under_the_tap_an_expired_card_asks_once_more_and
         json!({ "enabled": true }),
     );
     chrome.authenticator("internal");
-    chrome.page(
-        "Page.navigate",
-        json!({ "url": format!("{origin}/approve") }),
-    );
-    let wait_for = |chrome: &mut Chrome, js: &str, what: &str| {
-        let deadline = Instant::now() + WAIT;
-        while chrome.eval(js) != json!(true) {
-            assert!(
-                Instant::now() < deadline,
-                "{what}; node1's log:\n{}\nnode2's log:\n{}",
-                serve.log_text(),
-                serve2.log_text()
-            );
-            thread::sleep(Duration::from_millis(100));
-        }
-    };
-    // The card for the service `name`, in page script.
-    let card = |name: &str| {
-        format!(
-            "[...document.querySelectorAll('#plans article.action')].find((c) => c.querySelector('h3').textContent.includes('service {name} from'))"
-        )
-    };
-    wait_for(
-        &mut chrome,
-        "document.readyState === 'complete' && document.querySelectorAll('#plans article.action').length === 3",
-        "the page loads with node1's card and node2's two",
-    );
+    chrome.open(&origin, "/auth/passkeys", "#register");
 
     // The first passkey, with the terminal's setup code.
     let out = arca()
@@ -1469,462 +1379,129 @@ fn a_refresh_never_moves_a_card_under_the_tap_an_expired_card_asks_once_more_and
     ));
     chrome.click("#register");
     chrome.status_ok("Passkey trusted.", &serve);
-    wait_for(
-        &mut chrome,
-        "[...document.querySelectorAll('#plans button.approve')].every((b) => b.textContent === 'Approve') && !document.getElementById('plans').inert",
-        "with a passkey trusted, the cards' buttons approve, and taps are let through",
+    // A card on a different node may appear while the owner is looking at this one.
+    let path = format!("/ap/{linked}?host=node2");
+    chrome.open(&origin, &path, "#approve");
+    let point = chrome.eval(
+        "(() => { const r = document.getElementById('approve').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()",
     );
+    let later = propose(&socket1, &viewer1, 2, "natsd");
+    let deadline = Instant::now() + WAIT;
+    while chrome.eval("!document.getElementById('approve').disabled") != json!(true) {
+        assert!(Instant::now() < deadline, "the passkey challenge is ready");
+        thread::sleep(Duration::from_millis(50));
+    }
+    chrome.tap_at(point[0].as_f64().unwrap(), point[1].as_f64().unwrap());
+    chrome.status_ok(APPROVED, &serve);
+    assert!(instance_exists(&fake2, "natsb"));
+    assert!(!instance_exists(&fake1, "nats"));
+    assert!(!instance_exists(&fake1, "natsd"));
 
-    // From here the page is never loaded again. Every list the page reads, and every passkey request, is counted; a
-    // passkey request can be held until the test lets it go.
-    chrome.eval(
-        "(() => { window.__sameLoad = true; window.__lists = 0; window.__gets = 0; window.__getHook = null; \
-         const fetched = window.fetch.bind(window); \
-         window.fetch = (url, options) => { if (String(url) === '/approve/plans') window.__lists++; return fetched(url, options); }; \
-         const get = navigator.credentials.get.bind(navigator.credentials); \
-         navigator.credentials.get = (options) => { window.__gets++; return window.__getHook ? window.__getHook(options) : get(options); }; \
-         return true; })()",
-    );
-    let click = |chrome: &mut Chrome, name: &str, button: &str| {
-        let deadline = Instant::now() + WAIT;
-        while chrome.eval(&format!(
-            "(() => {{ const card = {}; const b = card && card.querySelector({button:?}); \
-             if (!b || b.disabled || b.closest('[inert]')) return false; status(''); b.click(); return true; }})()",
-            card(name)
-        )) != json!(true)
-        {
-            assert!(Instant::now() < deadline, "{button} on the card for {name}");
-            thread::sleep(Duration::from_millis(100));
-        }
-    };
-
-    // 1. The page's refresh reads the list while nothing is being approved, and reads nothing while a tap runs.
-    assert_eq!(chrome.eval("document.visibilityState"), json!("visible"));
-    chrome.eval("window.__lists = 0; refreshPlans(); true");
-    wait_for(
-        &mut chrome,
-        "window.__lists === 1",
-        "the refresh reads the list",
-    );
-    chrome.eval(
-        "window.__getHook = () => new Promise((resolve, reject) => { window.__cancel = () => reject(new DOMException('cancelled', 'NotAllowedError')); }); true",
-    );
-    click(&mut chrome, "nats", "button.approve");
-    wait_for(
-        &mut chrome,
-        "typeof window.__cancel === 'function'",
-        "the tap asks for the passkey",
-    );
-    chrome.eval(
-        "window.__lists = 0; refreshPlans(); document.dispatchEvent(new Event('visibilitychange')); true",
-    );
-    thread::sleep(Duration::from_millis(500));
-    assert_eq!(
-        chrome.eval("window.__lists"),
-        json!(0),
-        "no list is read while a tap runs"
-    );
-    chrome.eval("window.__getHook = null; window.__cancel(); window.__cancel = undefined; true");
-    wait_for(
-        &mut chrome,
-        &format!("!{}.querySelector('button.approve').disabled", card("nats")),
-        "the cancelled tap gives the card its button back",
-    );
-
-    // 2. A card proposed on node1 lists above node2's: a refresh keeps node2's card where it was and puts the new card
-    //    after it, holds taps off for a moment, and a real tap at the old place approves the card that was read there.
-    let place = |chrome: &mut Chrome, name: &str| -> (f64, f64) {
-        let at = chrome.eval(&format!(
-            "(() => {{ const r = {}.querySelector('button.approve').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()",
-            card(name)
-        ));
-        (at[0].as_f64().expect("x"), at[1].as_f64().expect("y"))
-    };
-    chrome.eval(&format!(
-        "status(''); {}.scrollIntoView({{ block: 'center' }}); true",
-        card("natsb")
-    ));
-    let before = place(&mut chrome, "natsb");
-    chrome.eval(&format!("{}.dataset.read = 'yes'; true", card("natsb")));
-    propose(&socket1, &viewer1, 2, "natsd");
-    assert_eq!(
-        chrome.eval(
-            "fetch('/approve/plans').then((r) => r.json()).then((b) => { \
-               const at = (name) => b.plans.findIndex((p) => String(p.summary).includes('service ' + name + ' from')); \
-               return at('natsd') < at('natsb'); })"
-        ),
-        json!(true),
-        "the new card lists above the card being read"
-    );
-    chrome.eval(
-        "(() => { window.__held = false; const plans = document.getElementById('plans'); \
-         new MutationObserver(() => { if (plans.inert) window.__held = true; }).observe(plans, { attributes: true, attributeFilter: ['inert'] }); \
-         refreshPlans(); return true; })()",
-    );
-    wait_for(
-        &mut chrome,
-        &format!("!!{}", card("natsd")),
-        "the refresh draws the new card",
-    );
-    assert_eq!(
-        chrome.eval(&format!(
-            "[window.__held, {}.dataset.read, [...document.querySelectorAll('#plans article')].at(-1) === {}]",
-            card("natsb"),
-            card("natsd")
-        )),
-        json!([true, "yes", true]),
-        "taps were held off, the card being read is the same card, and the new card went after the others"
-    );
-    let after = place(&mut chrome, "natsb");
-    assert!(
-        (after.0 - before.0).abs() < 0.5 && (after.1 - before.1).abs() < 0.5,
-        "the card being read did not move: {before:?} then {after:?}"
-    );
-    wait_for(
-        &mut chrome,
-        "!document.getElementById('plans').inert",
-        "taps are let through again",
-    );
-    let gets = chrome.eval("window.__gets");
-    chrome.eval("status(''); true");
-    chrome.tap_at(before.0, before.1);
-    chrome.status_ok("Approved. Done: create the service natsb ", &serve);
-    assert_eq!(
-        chrome.eval("window.__gets"),
-        json!(gets.as_u64().expect("a count") + 1),
-        "one tap, one passkey request"
-    );
-    assert!(
-        instance_exists(&fake2, "natsb"),
-        "node2 ran the card that was read"
-    );
-    assert!(
-        !instance_exists(&fake1, "natsd"),
-        "the new card was not approved"
-    );
-
-    // 3. node1's card, signed over a statement past its ten minutes, is refused Expired; the page says so on the card,
-    //    renews it in place, and the next tap approves it.
-    chrome.eval(&format!(
-        "(() => {{ const listed = window.fetch; window.__age = true; \
-         window.fetch = async (url, options) => {{ \
-           const answer = await listed(url, options); \
-           if (String(url) !== '/approve/plans' || !window.__age) return answer; \
-           window.__age = false; \
-           const body = await answer.json(); \
-           for (const plan of body.plans) if (String(plan.summary).includes('service nats from')) {{ \
-             const statement = JSON.parse(plan.statement); \
-             const older = (stamp) => new Date(Date.parse(stamp) - 11 * 60000).toISOString(); \
-             statement.issuedAt = older(statement.issuedAt); statement.expiresAt = older(statement.expiresAt); \
-             plan.statement = JSON.stringify(statement); \
-           }} \
-           return new Response(JSON.stringify(body), {{ status: 200, headers: {{ 'Content-Type': 'application/json' }} }}); \
-         }}; \
-         {}.dataset.read = 'yes'; return loadPlans().then(() => true); }})()",
-        card("nats")
-    ));
-    click(&mut chrome, "nats", "button.approve");
-    wait_for(
-        &mut chrome,
-        &format!(
-            "(() => {{ const c = {}; const note = c && c.querySelector('.card-note'); return !!note && c.dataset.read === 'yes' && note.textContent.includes('Tap Approve again') && !c.querySelector('button.approve').disabled; }})()",
-            card("nats")
-        ),
-        "the Expired card says so on itself, in its own place",
-    );
-    assert!(
-        !instance_exists(&fake1, "nats"),
-        "nothing ran on the stale statement"
-    );
-    click(&mut chrome, "nats", "button.approve");
-    chrome.status_ok("Approved. Done: create the service nats ", &serve);
-    assert!(instance_exists(&fake1, "nats"), "the renewed card ran");
-
-    // 4. Decline on node2's card declines it on node2.
-    click(&mut chrome, "natsc", "button.btn-secondary");
-    chrome.status_ok("Declined. Nothing changed.", &serve);
-    let listed = result(
-        &mcp(&socket2, &relay, 3, "plan_list", json!({})),
+    chrome.open(&origin, &format!("/ap/{decline}?host=node2"), "#decline");
+    chrome.click("#decline");
+    chrome.status_ok("Declined.", &serve);
+    assert!(!instance_exists(&fake2, "natsc"));
+    let declined = result(
+        &mcp(&socket2, &viewer2, 3, "plan_list", json!({})),
         "plan_list",
     );
     assert!(
-        !listed.to_string().contains(&natsc),
-        "node2 no longer lists the declined card: {listed}"
-    );
-    assert!(!instance_exists(&fake2, "natsc"), "nothing ran");
-
-    // 5. A card declined on node2 while the page is open leaves a placeholder of its height, and nothing below it moves.
-    let natse = propose(&socket2, &viewer2, 4, "natse");
-    chrome.eval("refreshPlans(); true");
-    wait_for(
-        &mut chrome,
-        &format!("!!{}", card("natse")),
-        "node2's new card shows up",
-    );
-    wait_for(
-        &mut chrome,
-        "!document.getElementById('plans').inert",
-        "taps are let through again",
-    );
-    let measure = format!(
-        "(() => {{ const r = {}.getBoundingClientRect(); const d = document.querySelector('section.setup').getBoundingClientRect(); return [r.top, r.height, d.top]; }})()",
-        card("natse")
-    );
-    let measured = chrome.eval(&measure);
-    result(
-        &mcp(
-            &socket2,
-            &relay,
-            5,
-            "plan_decline",
-            json!({ "plan": natse }),
-        ),
-        "plan_decline",
-    );
-    chrome.eval("refreshPlans(); true");
-    wait_for(
-        &mut chrome,
-        &format!(
-            "!{} && !!document.querySelector('#plans .card.gone')",
-            card("natse")
-        ),
-        "the declined card leaves a placeholder",
-    );
-    let gone = chrome.eval(
-        "(() => { const g = document.querySelector('#plans .card.gone').getBoundingClientRect(); const d = document.querySelector('section.setup').getBoundingClientRect(); return [g.top, g.height, d.top]; })()",
-    );
-    let close = |a: &Value, b: &Value| {
-        (a.as_f64().expect("a number") - b.as_f64().expect("a number")).abs() < 0.5
-    };
-    assert!(
-        close(&gone[0], &measured[0])
-            && close(&gone[1], &measured[1])
-            && close(&gone[2], &measured[2]),
-        "the placeholder stands where the card stood, at its height, and what comes after it stays: {measured} then {gone}"
+        !declined["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == decline)
     );
 
-    // 6. A request an assistant made goes in the same list as the plans. A plan proposed after it, which the server lists
-    //    above every request, goes after it: the request does not move, and a real tap at its old place after the hold
-    //    approves the request, never the new plan. Its Approve had the keyboard focus, and gets it back after the hold;
-    //    the passkeys list below is held with the cards.
-    let asked = result(
+    let listed = result(
+        &mcp(&socket1, &viewer1, 3, "plan_list", json!({})),
+        "plan_list",
+    );
+    let row = listed["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == local)
+        .unwrap();
+    let stale = arca::handlers::action_statement(
+        "node1",
+        &local,
+        row["action"].as_str().unwrap(),
+        row["argsDigest"].as_str().unwrap(),
+        arca::handlers::now_ms() - 12 * 60 * 1000,
+        &"a".repeat(64),
+    )
+    .expect("an expired statement");
+    chrome.open(&origin, &format!("/ap/{local}"), "#approve");
+    assert_eq!(
+        chrome.eval(&format!(
+            "(async () => {{ card.statement = {stale:?}; challenge = await challengeOf(card.statement); return card.statement; }})()"
+        )),
+        json!(stale),
+        "the browser signs the expired statement"
+    );
+    chrome.click("#approve");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let result = chrome.eval(
+            "[document.getElementById('status').dataset.tone, document.getElementById('status').textContent]"
+        );
+        if result[0].is_string() {
+            assert_eq!(result[0], "bad", "{result}");
+            assert!(
+                result[1]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains("expired"),
+                "{result}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the expired proof is refused; server log:\n{}",
+            serve.log_text()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!instance_exists(&fake1, "nats"));
+    chrome.page("Page.reload", json!({}));
+    let deadline = Instant::now() + WAIT;
+    while chrome.eval(&format!(
+        "typeof card !== 'undefined' && card.statement !== {stale:?} && document.getElementById('status')?.textContent === ''"
+    )) != json!(true) {
+        assert!(Instant::now() < deadline, "the fresh card loads");
+        thread::sleep(Duration::from_millis(50));
+    }
+    chrome.click("#approve");
+    chrome.status_ok(APPROVED, &serve);
+    assert!(instance_exists(&fake1, "nats"));
+    assert!(!instance_exists(&fake1, "natsd"));
+    assert_eq!(
+        chrome.eval(&format!("fetch('/ap/{later}').then(r => r.status)")),
+        json!(200)
+    );
+
+    let request = result(
         &mcp(
             &socket1,
             &doctor1,
-            10,
+            4,
             "owner_approval_request",
-            json!({ "kind": "arca", "action": "delete", "target": "natsb", "args": { "name": "natsb" } }),
+            json!({ "kind": "arca", "action": "delete", "target": "nats", "args": { "name": "nats" } }),
         ),
         "owner_approval_request",
     );
-    let request = asked["id"].as_str().expect("a request id").to_string();
-    chrome.eval("refreshPlans(); true");
-    let request_button = "document.querySelector('#plans article.request button.approve')";
-    wait_for(
-        &mut chrome,
-        &format!("!!{request_button}"),
-        "the request shows up among the cards",
-    );
-    wait_for(
-        &mut chrome,
-        "!document.getElementById('plans').inert",
-        "taps are let through again",
-    );
-    let spot_of = format!(
-        "(() => {{ const r = {request_button}.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()"
-    );
-    chrome.eval(&format!(
-        "{request_button}.scrollIntoView({{ block: 'center' }}); {request_button}.focus(); true"
-    ));
-    let spot = chrome.eval(&spot_of);
-    propose(&socket1, &viewer1, 11, "natsf");
-    assert_eq!(
-        chrome.eval(
-            "fetch('/approve/plans').then((r) => r.json()).then((b) => b.plans.some((p) => String(p.summary).includes('service natsf from')) && b.approvalRequests.length > 0)"
-        ),
-        json!(true),
-        "the server lists the new plan with the plans, above every request"
-    );
-    chrome.eval(
-        "(() => { window.__heldLists = []; for (const id of ['plans', 'passkeys']) { const list = document.getElementById(id); \
-         new MutationObserver(() => { if (list.inert && !window.__heldLists.includes(id)) window.__heldLists.push(id); }) \
-           .observe(list, { attributes: true, attributeFilter: ['inert'] }); } \
-         refreshPlans(); return true; })()",
-    );
-    wait_for(
-        &mut chrome,
-        &format!("!!{}", card("natsf")),
-        "the new plan shows up",
-    );
-    assert_eq!(
-        chrome.eval(&format!(
-            "[[...window.__heldLists].sort(), [...document.querySelectorAll('#plans article')].at(-1) === {}]",
-            card("natsf")
-        )),
-        json!([["passkeys", "plans"], true]),
-        "the cards and the passkeys list were held, and the new plan went after the request"
-    );
-    let moved_to = chrome.eval(&spot_of);
-    assert!(
-        close(&moved_to[0], &spot[0]) && close(&moved_to[1], &spot[1]),
-        "the request did not move: {spot} then {moved_to}"
-    );
-    wait_for(
-        &mut chrome,
-        &format!(
-            "!document.getElementById('plans').inert && document.activeElement === {request_button}"
-        ),
-        "after the hold, the request's Approve has the keyboard focus again",
-    );
-    chrome.eval("status(''); true");
-    chrome.tap_at(spot[0].as_f64().expect("x"), spot[1].as_f64().expect("y"));
-    chrome.status_ok(APPROVED_REQUEST, &serve);
+    let request = request["id"].as_str().unwrap();
+    chrome.open(&origin, &format!("/ap/{request}"), "#approve");
+    chrome.click("#approve");
+    chrome.status_ok(APPROVED, &serve);
     let audit =
         fs::read_to_string(state1.join(arca::approval_requests::AUDIT_FILE)).expect("the audit");
-    assert!(
-        audit.contains(&format!("approved:{request}:")),
-        "the request was approved: {audit}"
-    );
-    assert!(
-        !instance_exists(&fake1, "natsf"),
-        "the new plan was not approved"
-    );
-    wait_for(
-        &mut chrome,
-        &format!("!!{}", card("natsf")),
-        "the new plan still waits",
-    );
+    assert!(audit.contains(&format!("approved:{request}:")));
+    assert!(!instance_exists(&fake1, "natsd"));
 
-    // 7. Three cards: natsh, natsi and natsj. natsi's next listing carries a statement past its ten minutes, and natsh is
-    //    declined on node1 while it is still drawn. A real tap on natsi is refused Expired; the reading after it leaves
-    //    a placeholder where natsh stood, so natsi stays where it was. The page has no scroll anchoring here, as in
-    //    Safari. A real tap at the same spot approves natsi or nothing, never natsj.
-    let natsh = propose(&socket1, &viewer1, 12, "natsh");
-    propose(&socket1, &viewer1, 13, "natsi");
-    propose(&socket1, &viewer1, 14, "natsj");
-    // natsf's Approve has the keyboard focus, and the owner moves it to the passkey name field during the hold: it stays
-    // there after the hold.
-    wait_for(
-        &mut chrome,
-        "!document.getElementById('plans').inert",
-        "taps are let through after the request's approval",
-    );
-    let focused = chrome.eval(&format!(
-        "(() => {{ const b = {}.querySelector('button.approve'); b.focus(); const plans = document.getElementById('plans'); \
-           const moved = new MutationObserver(() => {{ if (plans.inert) {{ document.getElementById('passkey-label').focus(); moved.disconnect(); }} }}); \
-           moved.observe(plans, {{ attributes: true, attributeFilter: ['inert'] }}); return document.activeElement === b; }})()",
-        card("natsf")
-    ));
-    assert_eq!(
-        focused,
-        json!(true),
-        "natsf's Approve has the keyboard focus"
-    );
-    chrome.eval(
-        "document.documentElement.style.overflowAnchor = 'none'; document.body.style.overflowAnchor = 'none'; refreshPlans(); true",
-    );
-    wait_for(
-        &mut chrome,
-        &format!(
-            "!!{} && !document.getElementById('plans').inert",
-            card("natsj")
-        ),
-        "the three cards show up, and taps are let through",
-    );
-    thread::sleep(Duration::from_millis(200));
-    assert_eq!(
-        chrome.eval("document.activeElement === document.getElementById('passkey-label')"),
-        json!(true),
-        "the focus the owner moved during the hold stays where they put it"
-    );
-    chrome.eval("document.activeElement.blur(); true");
-    chrome.eval(
-        "(() => { const listed = window.fetch; window.__ageName = 'natsi'; \
-         window.fetch = async (url, options) => { \
-           const answer = await listed(url, options); \
-           if (String(url) !== '/approve/plans' || !window.__ageName) return answer; \
-           const name = window.__ageName; window.__ageName = null; \
-           const body = await answer.json(); \
-           for (const plan of body.plans) if (String(plan.summary).includes('service ' + name + ' from')) { \
-             const statement = JSON.parse(plan.statement); \
-             const older = (stamp) => new Date(Date.parse(stamp) - 11 * 60000).toISOString(); \
-             statement.issuedAt = older(statement.issuedAt); statement.expiresAt = older(statement.expiresAt); \
-             plan.statement = JSON.stringify(statement); \
-           } \
-           return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } }); \
-         }; \
-         return loadPlans(true).then(() => true); })()",
-    );
-    assert_eq!(chrome.eval("window.__ageName === null"), json!(true));
-    result(
-        &mcp(
-            &socket1,
-            &doctor1,
-            15,
-            "plan_decline",
-            json!({ "plan": natsh }),
-        ),
-        "plan_decline",
-    );
-    let approve_of = |name: &str| {
-        format!(
-            "(() => {{ const r = {}.querySelector('button.approve').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()",
-            card(name)
-        )
-    };
-    // The status line is cleared first: a change of its height moves every card.
-    chrome.eval(&format!(
-        "status(''); {}.scrollIntoView({{ block: 'center' }}); true",
-        card("natsi")
-    ));
-    let height = chrome
-        .eval(&format!("{}.getBoundingClientRect().height", card("natsh")))
-        .as_f64()
-        .expect("natsh's height");
-    let first = chrome.eval(&approve_of("natsi"));
-    let (x, y) = (first[0].as_f64().expect("x"), first[1].as_f64().expect("y"));
-    chrome.tap_at(x, y);
-    wait_for(
-        &mut chrome,
-        &format!(
-            "(() => {{ const c = {}; const note = c && c.querySelector('.card-note'); \
-               return !!note && note.textContent.includes('Tap Approve again') && !c.querySelector('button.approve').disabled \
-                 && !!c.previousElementSibling && c.previousElementSibling.matches('.card.gone') \
-                 && !document.getElementById('plans').inert; }})()",
-            card("natsi")
-        ),
-        "the Expired card asks for one more tap, natsh's place is a placeholder, and taps are let through",
-    );
-    let again = chrome.eval(&approve_of("natsi"));
-    let moved = (again[1].as_f64().expect("y") - y).abs();
-    assert!(
-        moved < height / 2.0,
-        "natsi stayed where the owner tapped it ({moved} px against a card of {height} px)"
-    );
-    assert!(
-        !instance_exists(&fake1, "natsi"),
-        "nothing ran on the stale statement"
-    );
-    // The owner taps again where they tapped before, with the page as it is (its status line asks for the tap).
-    let gets = chrome.eval("window.__gets");
-    chrome.tap_at(x, y);
-    thread::sleep(Duration::from_millis(1500));
-    if chrome.eval("window.__gets") == gets {
-        // The same spot hit no button (the status line grew): the owner taps the button where it now is.
-        chrome.tap_at(again[0].as_f64().expect("x"), again[1].as_f64().expect("y"));
-    }
-    chrome.status_ok("Approved. Done: create the service natsi ", &serve);
-    assert!(instance_exists(&fake1, "natsi"), "the renewed card ran");
-    assert!(
-        !instance_exists(&fake1, "natsj"),
-        "the card below was never approved"
-    );
-
-    assert_eq!(
-        chrome.eval("window.__sameLoad === true"),
-        json!(true),
-        "one page load"
-    );
     let log = serve.log_text();
     for line in [
         "on node2: approved",
@@ -1932,7 +1509,7 @@ fn a_refresh_never_moves_a_card_under_the_tap_an_expired_card_asks_once_more_and
         "on node1: approved",
         "on node2: declined",
     ] {
-        assert!(log.contains(line), "node1's log has {line:?}:\n{log}");
+        assert!(log.contains(line), "{line}: {log}");
     }
     drop(chrome);
     assert_eq!(serve.terminate(), Some(0), "node1 exits 0 on SIGTERM");
@@ -2094,7 +1671,7 @@ fn first_passkey_and_first_approved_change(tag: &str, by_init: bool, rs256_only:
     serve.wait_for(&socket);
 
     // The assistant proposes a change. Nothing runs until the owner approves it.
-    result(
+    let proposal = result(
         &mcp(
             &socket,
             &viewer,
@@ -2104,6 +1681,8 @@ fn first_passkey_and_first_approved_change(tag: &str, by_init: bool, rs256_only:
         ),
         "action_propose",
     );
+    let id = proposal["id"].as_str().expect("an approval id");
+    let approval_path = format!("/ap/{id}");
     assert!(!instance_exists(&fake, "nats"), "a proposal runs nothing");
 
     // The browser, with a device that checks its user, opens the page by the name localhost, over plain http.
@@ -2119,102 +1698,18 @@ fn first_passkey_and_first_approved_change(tag: &str, by_init: bool, rs256_only:
         json!({ "enabled": true }),
     );
     chrome.authenticator("internal");
-    chrome.page(
-        "Page.navigate",
-        json!({ "url": format!("{origin}/approve") }),
-    );
-    let deadline = Instant::now() + WAIT;
-    while chrome.eval(
-        "document.readyState === 'complete' && document.getElementById('trusted').textContent === '0' && !!document.querySelector('#plans button.approve')",
-    ) != json!(true)
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the page loads with no passkey and one waiting card; server log:\n{}",
-            serve.log_text()
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(chrome.eval("location.origin"), json!(origin));
+    chrome.open(&origin, &approval_path, "#approve");
+    assert_eq!(chrome.eval("window.isSecureContext"), json!(true));
     assert_eq!(
-        chrome.eval("window.isSecureContext"),
-        json!(true),
-        "the browser treats http://localhost as a secure context"
+        chrome.eval("document.getElementById('approve').disabled"),
+        json!(true)
     );
     assert_eq!(
-        chrome.eval("!document.getElementById('local-help').hidden && document.getElementById('local-help').textContent.includes('ssh -o ExitOnForwardFailure=yes -L localhost:' + location.port + ':127.0.0.1:' + location.port)"),
-        json!(true),
-        "the page says what this browser needs, and the other way in"
-    );
-
-    // 0. No passkey is trusted yet, so no approval can work: the setup comes first on the page, and the waiting card's
-    //    button says what comes first and takes the owner to the setup instead of asking for a passkey there is none of.
-    assert_eq!(
-        chrome.eval(
-            "document.querySelector('section.setup').getBoundingClientRect().top < document.getElementById('plans').getBoundingClientRect().top"
-        ),
-        json!(true),
-        "the passkey setup is above the waiting card"
-    );
-    assert_eq!(
-        chrome.eval("document.querySelector('#plans button.approve').textContent"),
-        json!("Set up your passkey first"),
-        "the card's button says the passkey comes first"
-    );
-    chrome.click("#plans button.approve");
-    assert_eq!(
-        chrome.eval(
-            "[document.activeElement && document.activeElement.id, document.getElementById('status').dataset.tone || '']"
-        ),
-        json!(["get-code", ""]),
-        "the button takes the owner to the setup's first step, and nothing failed"
+        chrome.eval("document.getElementById('status').textContent"),
+        json!("Set up your passkey first.")
     );
     assert!(!instance_exists(&fake, "nats"), "nothing ran");
-
-    // 0b. Issue 117: the card speaks to the owner. It leads with one sentence of what the assistant wants, says what the
-    //     service takes of the node and how to undo it, and keeps the verb name, the image digest, the template's
-    //     content and the fingerprint in a Details disclosure that starts closed.
-    let card = chrome.eval(
-        "(() => { const card = document.querySelector('#plans article.action'); const more = card.querySelector('details'); \
-         const shown = card.cloneNode(true); shown.querySelector('details').remove(); \
-         return { lead: card.querySelector('h3').textContent, shown: shown.textContent, open: more.open, \
-                  folded: more.textContent, lede: document.querySelector('.lede').textContent }; })()",
-    );
-    assert_eq!(
-        card["lead"],
-        json!("Your assistant wants to create the service nats from template nats."),
-        "{card}"
-    );
-    let shown = card["shown"].as_str().expect("the card's text");
-    for word in ["service_create", "sha256", "Fingerprint", &"a".repeat(64)] {
-        assert!(
-            !shown.contains(word),
-            "the card shows {word} up front: {shown}"
-        );
-    }
-    assert!(
-        shown.contains("Uses")
-            && shown.contains("Up to 2 CPUs and 2GiB of memory (Arca's default for a service)")
-            && shown.contains("To undo")
-            && shown.contains("Ask your assistant to remove it."),
-        "{shown}"
-    );
-    assert_eq!(card["open"], json!(false), "Details starts closed");
-    let folded = card["folded"].as_str().expect("the details' text");
-    for word in [
-        "service_create",
-        "sha256:",
-        "Template content",
-        "Fingerprint",
-    ] {
-        assert!(folded.contains(word), "Details holds {word}: {folded}");
-    }
-    assert!(
-        card["lede"]
-            .as_str()
-            .is_some_and(|lede| lede.starts_with("Arca asks before it changes anything.")),
-        "{card}"
-    );
+    chrome.open(&origin, "/auth/passkeys", "#get-code");
 
     // 1. The machine has no screen: the page says so, and names the command for the terminal.
     chrome.click("#get-code");
@@ -2245,7 +1740,38 @@ fn first_passkey_and_first_approved_change(tag: &str, by_init: bool, rs256_only:
     );
     let printed: Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
     let code = printed["code"].as_str().expect("a code").to_string();
-    assert_eq!(printed["page"], json!(format!("{origin}/approve")));
+    assert_eq!(printed["page"], json!(format!("{origin}/auth/passkeys")));
+
+    chrome.eval(
+        "(() => { window.__created = 0; const create = navigator.credentials.create.bind(navigator.credentials); \
+         navigator.credentials.create = (options) => { window.__created++; return create(options); }; return true; })()",
+    );
+    for invalid in [
+        "",
+        if code == "00000000" {
+            "11111111"
+        } else {
+            "00000000"
+        },
+    ] {
+        chrome.eval(&format!(
+            "document.getElementById('setup-code').value = {invalid:?}; true"
+        ));
+        chrome.click("#register");
+        let deadline = Instant::now() + WAIT;
+        while chrome.eval("!document.getElementById('register').disabled") != json!(true) {
+            assert!(
+                Instant::now() < deadline,
+                "the registration attempt completes"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            chrome.eval("window.__created"),
+            json!(0),
+            "the browser never started credential creation"
+        );
+    }
 
     // 2. The first passkey, saved by the page's own script at http://localhost.
     if rs256_only {
@@ -2275,27 +1801,25 @@ fn first_passkey_and_first_approved_change(tag: &str, by_init: bool, rs256_only:
         assert_eq!(kept[0].alg(), arca_approval::PasskeyAlg::Es256);
     }
 
-    // The page draws the cards again once the passkey is trusted, and the button then approves.
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let said = chrome.eval("document.querySelector('#plans button.approve').textContent");
-        if said == json!("Approve") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "with a passkey trusted, the card's button approves; it says {said}"
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
-
-    // 3. The first approved change: the owner approves the assistant's proposal, and it runs once.
-    chrome.click("#plans button.approve");
-    let said = chrome.status_ok("Approved.", &serve);
+    chrome.open(&origin, &approval_path, "#approve");
     assert_eq!(
-        said, "Approved. Done: create the service nats from template nats.",
-        "the page says what was done in the card's words, not the verb's name"
+        chrome.eval("document.querySelector('details').open"),
+        json!(false)
     );
+    let card = chrome.eval("document.querySelector('details').textContent");
+    for word in [
+        "service_create",
+        "sha256:",
+        "Template content",
+        "Fingerprint",
+    ] {
+        assert!(
+            card.as_str().unwrap().contains(word),
+            "Details holds {word}: {card}"
+        );
+    }
+    chrome.click("#approve");
+    chrome.status_ok(APPROVED, &serve);
     assert!(instance_exists(&fake, "nats"), "the approved change ran");
 
     // 3b. An MCP client given only the URL: it registers, the owner approves it on the consent page with the same
@@ -2306,7 +1830,7 @@ fn first_passkey_and_first_approved_change(tag: &str, by_init: bool, rs256_only:
     //    passkey there, because an IP address is no relying party.
     chrome.page(
         "Page.navigate",
-        json!({ "url": format!("http://127.0.0.1:{port}/approve") }),
+        json!({ "url": format!("http://127.0.0.1:{port}/auth/passkeys") }),
     );
     let deadline = Instant::now() + WAIT;
     while chrome.eval("document.readyState === 'complete' && location.hostname === '127.0.0.1'")

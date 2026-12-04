@@ -18,9 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arca::approve_page::{self, SetupCodeDisplay};
 use arca::handlers::Clock;
 use arca::mcp_oauth::OAuth;
+use arca::page_gate::{self, SetupCodeDisplay};
 use arca_api::Scope;
 use arca_mcp::{IssuedTokens, Server, TokenStore, serve_unix};
 use base64::Engine as _;
@@ -153,7 +153,7 @@ impl Rig {
         let clock = Arc::new(AtomicU64::new(NOW));
         let ticks = Arc::clone(&clock);
         let clock_fn: Clock = Arc::new(move || ticks.load(Ordering::SeqCst));
-        let page = approve_page::Page::new(
+        let page = page_gate::Page::new(
             ORIGIN.to_string(),
             Arc::clone(&kernel),
             clock_fn.clone(),
@@ -1071,10 +1071,6 @@ fn the_owners_list_shows_the_most_an_app_may_do_and_its_latest_use_after_a_step_
     assert_eq!(app["scope"], json!("doctor"));
     assert_eq!(app["lastUsedAt"], app["grants"][1]["lastUsedAt"]);
     assert_ne!(app["lastUsedAt"], app["grants"][0]["lastUsedAt"]);
-    // The card reads the app's own fields, never the first grant's.
-    let page = include_str!("../src/approve_page.html");
-    assert!(page.contains("fact(\"Allowed\", String(app.scope))"));
-    assert!(!page.contains("app.grants[0]"));
 }
 
 #[test]
@@ -1381,7 +1377,7 @@ fn the_terminal_lists_and_revokes_with_its_proof_file_only() {
     let write_proof = || {
         let path = rig
             .state_dir
-            .join(format!("{}{proof}", approve_page::LOCAL_PROOF_PREFIX));
+            .join(format!("{}{proof}", page_gate::LOCAL_PROOF_PREFIX));
         fs::write(&path, b"").expect("the proof file");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("mode 0600");
     };
@@ -1488,7 +1484,7 @@ impl Rig {
                     .expect("the requests open"),
             ),
             oauth: Some(Arc::clone(&self.oauth)),
-            page: Some(format!("{ORIGIN}/approve")),
+            page: Some(format!("{ORIGIN}/ap")),
         }
     }
 
@@ -1732,7 +1728,7 @@ fn the_session_is_asked_only_about_plans_that_do_not_erase_and_others_list_only(
         .call(json!({}), &session)
         .expect("listed");
     assert_eq!(listing["session"], json!("asks"));
-    assert_eq!(listing["page"], json!(format!("{ORIGIN}/approve")));
+    assert_eq!(listing["page"], json!(format!("{ORIGIN}/ap")));
     let row = |listing: &Value, id: &str| {
         listing["plans"]
             .as_array()
@@ -1778,7 +1774,7 @@ fn the_session_is_asked_only_about_plans_that_do_not_erase_and_others_list_only(
         card.step_up_url
             .as_deref()
             .unwrap()
-            .starts_with(&format!("{ORIGIN}/approve?card="))
+            .starts_with(&format!("{ORIGIN}/ap/{remove}?createdAt="))
     );
     // A plan that erases is refused to the session even when reached directly, and nothing runs.
     let created = row(&listing, &remove)["createdAt"].as_u64().expect("made");

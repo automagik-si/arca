@@ -462,7 +462,7 @@ impl OAuth {
     }
 
     pub(crate) fn approval_url(&self) -> String {
-        format!("{}/approve", self.origin)
+        format!("{}{}", self.origin, crate::page_gate::APPROVAL_PATH)
     }
 
     /// The step-up page of grant `grant`.

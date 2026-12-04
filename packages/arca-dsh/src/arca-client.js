@@ -1,5 +1,6 @@
 import { request } from 'node:http';
 import { readToken } from './token.js';
+import manifest from '../package.json' with { type: 'json' };
 
 export const PROTOCOL_VERSION = '2025-11-25';
 const MAX_BODY = 4 * 1024 * 1024;
@@ -87,7 +88,7 @@ export function createArcaClient(config) {
       const { result: initialized, token: initializeToken } = await rpc(config, ++nextId, 'initialize', {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: {},
-        clientInfo: { name: 'arca-dsh', version: '0.77.0' },
+        clientInfo: { name: 'arca-dsh', version: manifest.version },
       }, signal);
       if (initialized.protocolVersion !== PROTOCOL_VERSION) throw new ArcaError('protocol');
       const { result, token } = await rpc(config, ++nextId, 'tools/call', { name, arguments: args }, signal);

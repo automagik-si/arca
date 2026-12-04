@@ -1313,7 +1313,7 @@ fn page_request(
 
 #[test]
 fn page_reads_real_connector_status_only_after_passkey_and_never_records_the_link() {
-    use arca::approve_page::{DesktopDisplay, Page};
+    use arca::page_gate::{DesktopDisplay, Page};
     use webauthn::{Assert, SoftPasskey};
     let ssh = common::SkKey::from_seed(71);
     let key = SoftPasskey::from_seed(5);

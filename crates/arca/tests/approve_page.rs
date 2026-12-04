@@ -7,23 +7,18 @@ mod webauthn;
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use arca::approval_requests::{self, ApprovalRequests};
-use arca::approve_page::{self, SetupCodeDisplay};
-use arca::canvas::{
-    CHAT_BODY_MAX, CHAT_CONCURRENCY, CHAT_HISTORY_PATH, CHAT_PATH, CHAT_STREAM_MAX, Canvas,
-};
 use arca::desired_store::EntryChange;
 use arca::handlers::{ActionExecutor, Clock, plan_handlers};
 use arca::kernel::Kernel;
+use arca::page_gate::{self, SetupCodeDisplay};
 use arca_api::Scope;
 use arca_approval::{
     ArcaAction, PASSKEY_COUNTS_FILE, STATE_PASSKEYS_FILE, load_state_passkeys, parse_passkeys,
@@ -57,308 +52,7 @@ impl SetupCodeDisplay for FakeDisplay {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UpstreamMode {
-    Ok,
-    Error,
-    Timeout,
-    ChatStream,
-    ChatStall,
-    ChatHold,
-    ChatSilent,
-    ChatDrip,
-    ChatFlood,
-    ChatTruncate,
-    ChatCorrupt,
-}
-
-struct UpstreamInner {
-    mode: Mutex<UpstreamMode>,
-    stop: AtomicBool,
-    connections: AtomicU64,
-    chat_requests: Mutex<Vec<(String, Vec<u8>)>>,
-    closed: AtomicBool,
-}
-
-/// A loopback fake DSH: one response per request, with upstream headers serve must drop. Each accepted connection runs on its
-/// own thread so the concurrency test can hold several chat streams at once. Chat modes stream a chunked SSE body so the proxy
-/// tests can observe arrival order, cut events, idle/total expiry and a client disconnect.
-struct TestUpstream {
-    addr: SocketAddr,
-    inner: Arc<UpstreamInner>,
-    listener: Option<JoinHandle<()>>,
-    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
-}
-
-impl TestUpstream {
-    fn start() -> Arc<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a fake DSH listener");
-        listener
-            .set_nonblocking(true)
-            .expect("a nonblocking fake DSH");
-        let addr = listener.local_addr().expect("the fake DSH address");
-        let inner = Arc::new(UpstreamInner {
-            mode: Mutex::new(UpstreamMode::Ok),
-            stop: AtomicBool::new(false),
-            connections: AtomicU64::new(0),
-            chat_requests: Mutex::new(Vec::new()),
-            closed: AtomicBool::new(false),
-        });
-        let worker = Arc::clone(&inner);
-        let workers = Arc::new(Mutex::new(Vec::new()));
-        let spawned = Arc::clone(&workers);
-        let thread = std::thread::spawn(move || {
-            while !worker.stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        worker.connections.fetch_add(1, Ordering::SeqCst);
-                        let connection_worker = Arc::clone(&worker);
-                        let handle = std::thread::spawn(move || {
-                            handle_connection(stream, &connection_worker)
-                        });
-                        spawned.lock().expect("workers").push(handle);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Arc::new(Self {
-            addr,
-            inner,
-            listener: Some(thread),
-            workers,
-        })
-    }
-
-    fn set_mode(&self, mode: UpstreamMode) {
-        *self.inner.mode.lock().expect("upstream mode") = mode;
-    }
-
-    fn connections(&self) -> u64 {
-        self.inner.connections.load(Ordering::SeqCst)
-    }
-
-    fn chat_requests(&self) -> Vec<(String, Vec<u8>)> {
-        self.inner
-            .chat_requests
-            .lock()
-            .expect("chat requests")
-            .clone()
-    }
-
-    fn closed(&self) -> bool {
-        self.inner.closed.load(Ordering::SeqCst)
-    }
-}
-
-fn handle_connection(mut stream: std::net::TcpStream, worker: &UpstreamInner) {
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let mode = *worker.mode.lock().expect("upstream mode");
-    if mode == UpstreamMode::Timeout {
-        std::thread::sleep(Duration::from_secs(4));
-        return;
-    }
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 1024];
-    while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => raw.extend_from_slice(&chunk[..read]),
-        }
-    }
-    let head_end = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|split| split + 4)
-        .unwrap_or(raw.len());
-    let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
-    let content_length = head
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok())
-                .flatten()
-        })
-        .unwrap_or(0);
-    while raw.len() < head_end + content_length {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => raw.extend_from_slice(&chunk[..read]),
-        }
-    }
-    let body = raw
-        .get(head_end..head_end + content_length)
-        .unwrap_or_default()
-        .to_vec();
-    let path = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/")
-        .to_string();
-    if path == "/arca-canvas/chat" {
-        worker
-            .chat_requests
-            .lock()
-            .expect("chat requests")
-            .push((head.clone(), body));
-    }
-    match mode {
-        UpstreamMode::ChatStream => {
-            let _ = stream.write_all(sse_head().as_bytes());
-            let _ = write_chunk(&mut stream, b"data: first\n\n");
-            std::thread::sleep(Duration::from_millis(400));
-            let _ = write_chunk(&mut stream, b"data: second\n\n");
-            let _ = write_chunk(&mut stream, b"");
-        }
-        UpstreamMode::ChatStall => {
-            let _ = stream.write_all(sse_head().as_bytes());
-            let _ = write_chunk(&mut stream, b"data: first\n\n");
-            for _ in 0..30 {
-                if worker.stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-        UpstreamMode::ChatHold => {
-            let _ = stream.write_all(sse_head().as_bytes());
-            let _ = write_chunk(&mut stream, b"data: first\n\n");
-            for _ in 0..600 {
-                if worker.stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-                if write_chunk(&mut stream, b"data: tick\n\n").is_err() {
-                    worker.closed.store(true, Ordering::SeqCst);
-                    break;
-                }
-            }
-        }
-        UpstreamMode::ChatSilent => {
-            let _ = stream.write_all(sse_head().as_bytes());
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-            let mut buffer = [0u8; 64];
-            loop {
-                if worker.stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                match stream.read(&mut buffer) {
-                    Ok(0) => {
-                        worker.closed.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            || error.kind() == std::io::ErrorKind::TimedOut => {}
-                    Err(_) => {
-                        worker.closed.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                }
-            }
-        }
-        UpstreamMode::ChatDrip => {
-            let head = sse_head().as_bytes();
-            let part = head.len().div_ceil(8);
-            for piece in head.chunks(part) {
-                if stream.write_all(piece).is_err() {
-                    return;
-                }
-                let _ = stream.flush();
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            for index in 0..30 {
-                if worker.stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let event = format!("data: drip{index}\n\n");
-                if write_chunk(&mut stream, event.as_bytes()).is_err() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-        UpstreamMode::ChatFlood => {
-            let _ = stream.write_all(sse_head().as_bytes());
-            let data = [b'a'; 1024];
-            for _ in 0..2300 {
-                if worker.stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                if write_chunk(&mut stream, &data).is_err() {
-                    break;
-                }
-            }
-        }
-        UpstreamMode::ChatTruncate => {
-            let _ = stream.write_all(sse_head().as_bytes());
-            let _ = write_chunk(&mut stream, b"data: first\n\n");
-        }
-        UpstreamMode::ChatCorrupt => {
-            let _ = stream.write_all(sse_head().as_bytes());
-            let _ = stream.write_all(b"zz\r\n");
-            let _ = stream.flush();
-        }
-        _ => {
-            let (status, body) = if mode == UpstreamMode::Error {
-                ("500 Internal Server Error", "no")
-            } else {
-                match path.as_str() {
-                    "/arca-canvas/page.css" => ("200 OK", "body { color: black; }"),
-                    "/arca-canvas/page.js" => ("200 OK", "/* canvas */"),
-                    "/arca-canvas/snapshot" => ("200 OK", "{\"instances\":[],\"devices\":\"ok\"}"),
-                    "/arca-canvas/chat/history" => ("200 OK", "{\"turns\":[]}"),
-                    _ => ("404 Not Found", "missing"),
-                }
-            };
-            let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nSet-Cookie: upstream=bad\r\nLocation: /elsewhere\r\nCache-Control: max-age=120\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
-        }
-    }
-}
-
-/// The SSE head every chat mode sends, with upstream-only headers the proxy must not relay.
-fn sse_head() -> &'static str {
-    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nSet-Cookie: upstream=bad\r\nLocation: /elsewhere\r\nCache-Control: max-age=120\r\nConnection: close\r\n\r\n"
-}
-
-/// One HTTP/1.1 chunk; an empty body writes the terminating zero chunk.
-fn write_chunk(stream: &mut std::net::TcpStream, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    write!(stream, "{:x}\r\n", data.len())?;
-    stream.write_all(data)?;
-    stream.write_all(b"\r\n")?;
-    stream.flush()
-}
-
-impl Drop for TestUpstream {
-    fn drop(&mut self) {
-        self.inner.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.listener.take() {
-            let _ = thread.join();
-        }
-        let workers = {
-            let mut spawned = self.workers.lock().expect("workers");
-            std::mem::take(&mut *spawned)
-        };
-        for worker in workers {
-            let _ = worker.join();
-        }
-    }
-}
-
-/// A node with a fake provider and the merged router served on a unix socket. The passkey may start enrolled (Group 1
-/// developer registration) or absent (the setup-code flow).
+/// A node with a fake provider and the merged router served on a unix socket. The passkey may start enrolled or absent.
 struct Rig {
     _scratch: Scratch,
     fake: arca_incus::FakeIncus,
@@ -369,8 +63,6 @@ struct Rig {
     state_dir: PathBuf,
     clock: Arc<AtomicU64>,
     display: Arc<FakeDisplay>,
-    canvas: Canvas,
-    upstream: Arc<TestUpstream>,
     action_runs: Arc<AtomicU64>,
     requests: Arc<ApprovalRequests>,
     /// Why the page is closed, while a test says it is: what `serve` reads from the loopback door of a localhost page.
@@ -416,9 +108,6 @@ const STUCK: &str = "start service stuck: the instance was created, and Incus di
 /// What the stand-in create answers for the service `full`: the words of a create over the node's cap.
 const FULL: &str = "creating full would exceed this node's cap on virtual machines (kernel.vmLimits.virtualMachines): 4 in use, 1 asked, 4 allowed";
 
-const TEST_CHAT_IDLE: Duration = Duration::from_millis(600);
-const TEST_CHAT_TOTAL: Duration = Duration::from_secs(3);
-
 impl Rig {
     fn new(tag: &str, with_page: bool) -> (Rig, SoftPasskey) {
         Self::build(tag, with_page, true)
@@ -429,14 +118,7 @@ impl Rig {
     }
 
     fn build(tag: &str, with_page: bool, enrolled: bool) -> (Rig, SoftPasskey) {
-        Self::build_full(
-            tag,
-            with_page,
-            enrolled,
-            false,
-            TEST_CHAT_IDLE,
-            TEST_CHAT_TOTAL,
-        )
+        Self::build_full(tag, with_page, enrolled, false)
     }
 
     fn build_with_refusal(
@@ -445,32 +127,13 @@ impl Rig {
         enrolled: bool,
         refusing: bool,
     ) -> (Rig, SoftPasskey) {
-        Self::build_full(
-            tag,
-            with_page,
-            enrolled,
-            refusing,
-            TEST_CHAT_IDLE,
-            TEST_CHAT_TOTAL,
-        )
-    }
-
-    fn with_chat_timeouts(tag: &str, idle: Duration, total: Duration) -> (Rig, SoftPasskey) {
-        Self::build_full(tag, true, true, false, idle, total)
+        Self::build_full(tag, with_page, enrolled, refusing)
     }
 
     /// The page of a node on its own machine, with no passkey yet: the origin is [`LOCAL_ORIGIN`] and the key that comes
     /// back is a browser's at that origin, for the rp `localhost`.
     fn new_local(tag: &str) -> (Rig, SoftPasskey) {
-        Self::build_at(
-            LOCAL_ORIGIN,
-            tag,
-            true,
-            false,
-            false,
-            TEST_CHAT_IDLE,
-            TEST_CHAT_TOTAL,
-        )
+        Self::build_at(LOCAL_ORIGIN, tag, true, false, false)
     }
 
     fn build_full(
@@ -478,12 +141,8 @@ impl Rig {
         with_page: bool,
         enrolled: bool,
         refusing: bool,
-        chat_idle: Duration,
-        chat_total: Duration,
     ) -> (Rig, SoftPasskey) {
-        Self::build_at(
-            ORIGIN, tag, with_page, enrolled, refusing, chat_idle, chat_total,
-        )
+        Self::build_at(ORIGIN, tag, with_page, enrolled, refusing)
     }
 
     fn build_at(
@@ -492,11 +151,8 @@ impl Rig {
         with_page: bool,
         enrolled: bool,
         refusing: bool,
-        chat_idle: Duration,
-        chat_total: Duration,
     ) -> (Rig, SoftPasskey) {
         let scratch = Scratch::new(tag);
-        let upstream = TestUpstream::start();
         let fake = start_fake(&scratch);
         let mut key = SoftPasskey::from_seed(1);
         if origin == LOCAL_ORIGIN {
@@ -536,7 +192,7 @@ impl Rig {
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).expect("mode 0700");
         let clock = Arc::new(AtomicU64::new(NOW));
         let requests = Arc::new(
-            ApprovalRequests::open(&state_dir, Some(format!("{origin}/approve")), NOW)
+            ApprovalRequests::open(&state_dir, Some(origin.to_string()), NOW)
                 .expect("the approval requests open"),
         );
         let display = Arc::new(FakeDisplay::default());
@@ -554,17 +210,20 @@ impl Rig {
         let reach_state = Arc::new(Mutex::new("waiting-sign-in".to_string()));
         let rows_state = reach_state.clone();
         let sign_state = reach_state.clone();
-        let page = approve_page::Page::new(
+        let page = page_gate::Page::new(
             origin.to_string(),
             Arc::clone(&kernel),
-            clock_fn,
+            clock_fn.clone(),
             state_dir.clone(),
             Arc::clone(&display) as Arc<dyn SetupCodeDisplay>,
         )
-        .with_canvas_origin(&format!("http://{}", upstream.addr))
-        .with_chat_timeouts(chat_idle, chat_total)
+        .with_github(arca::github_signer::Signer::open(
+            &state_dir,
+            arca::github_api::Endpoints::github(),
+            clock_fn,
+        ).expect("the GitHub signer opens"))
         .with_actions(actions)
-        .with_reach(approve_page::ReachReads {
+        .with_reach(page_gate::ReachReads {
             rows: Arc::new(move || Ok(vec![json!({"name":"node-ts","kind":"tailscale","edge":"edge","state":*rows_state.lock().unwrap()})])),
             sign_in: Arc::new(move |name| Ok((name == "node-ts" && *sign_state.lock().unwrap() == "waiting-sign-in").then(|| "https://login.tailscale.com/a/synthetic123".to_string()))),
         })
@@ -580,7 +239,6 @@ impl Rig {
         let page = page
             .with_gate(Arc::new(move || gate.lock().expect("gate lock").clone()))
             .with_setup_command("arca setup-code --config /the/node.json".to_string());
-        let canvas = page.canvas().clone();
         let proxy_router = if with_page {
             base.clone().merge(page.router(true))
         } else {
@@ -618,8 +276,6 @@ impl Rig {
             state_dir,
             clock,
             display,
-            canvas,
-            upstream,
             action_runs,
             requests,
             closed,
@@ -799,94 +455,12 @@ impl Rig {
         (status, head, raw[split + 4..].to_vec())
     }
 
-    /// Sends a request and returns before the streamed body ends, so a test can time each chunk and then drop the socket.
-    fn open_stream_on(
-        &self,
-        method: &str,
-        path: &str,
-        origin: Option<&str>,
-        body: &[u8],
-        cookie: Option<&str>,
-        extra: &[(&str, &str)],
-    ) -> (UnixStream, u16, String, Vec<u8>) {
-        let bytes = self.raw_request(method, path, None, origin, body, cookie, extra);
-        let mut stream = UnixStream::connect(&self.socket).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
-        stream.write_all(&bytes).expect("write");
-        let mut raw = Vec::new();
-        let mut buffer = [0u8; 1024];
-        loop {
-            if let Some(split) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(&raw[..split]).to_string();
-                let status = head
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .and_then(|status| status.parse().ok())
-                    .expect("a status");
-                return (stream, status, head, raw[split + 4..].to_vec());
-            }
-            let read = stream.read(&mut buffer).expect("read response head");
-            assert!(read > 0, "the response head");
-            raw.extend_from_slice(&buffer[..read]);
-        }
-    }
-
-    /// Sends already-built request bytes, tolerating a reset after the server has answered.
-    fn raw_request_response(&self, bytes: &[u8]) -> (u16, String, Vec<u8>) {
-        let mut stream = UnixStream::connect(&self.socket).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
-        let _ = stream.write_all(bytes);
-        let mut raw = Vec::new();
-        let _ = stream.read_to_end(&mut raw);
-        assert!(!raw.is_empty(), "a response head");
-        let split = raw
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .expect("a response head");
-        let head = String::from_utf8_lossy(&raw[..split]).to_string();
-        let status = head
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|status| status.parse().ok())
-            .expect("a status");
-        (status, head, raw[split + 4..].to_vec())
-    }
-
-    fn chunked_request(
-        &self,
-        path: &str,
-        cookie: &str,
-        chunks: &[&[u8]],
-    ) -> (u16, String, Vec<u8>) {
-        let mut bytes = format!(
-            "POST {path} HTTP/1.1\r\nHost: box1.example.com\r\nConnection: close\r\nOrigin: {ORIGIN}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
-        )
-        .into_bytes();
-        for chunk in chunks {
-            bytes.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
-            bytes.extend_from_slice(chunk);
-            bytes.extend_from_slice(b"\r\n");
-        }
-        bytes.extend_from_slice(b"0\r\n\r\n");
-        self.raw_request_response(&bytes)
-    }
-
     fn get_full(&self, path: &str, origin: Option<&str>) -> (u16, String, Vec<u8>) {
         self.request_full_on(false, None, "GET", path, origin, &[], None, &[])
     }
 
     fn get_with_cookie(&self, path: &str, cookie: &str) -> (u16, String, Vec<u8>) {
         self.request_full_on(false, None, "GET", path, None, &[], Some(cookie), &[])
-    }
-
-    fn head_with_cookie(&self, path: &str, cookie: &str) -> (u16, String, Vec<u8>) {
-        self.request_full_on(false, None, "HEAD", path, None, &[], Some(cookie), &[])
     }
 
     fn post_with_cookie(
@@ -956,7 +530,7 @@ impl Rig {
     /// The file a terminal's request makes in the state directory before it asks: its proof that it can write there.
     fn proof_file(&self, proof: &str) -> PathBuf {
         self.state_dir
-            .join(format!("{}{proof}", approve_page::LOCAL_PROOF_PREFIX))
+            .join(format!("{}{proof}", page_gate::LOCAL_PROOF_PREFIX))
     }
 
     /// `arca setup-code`'s request on the unix socket (or the other socket, which stands for every other listener): the
@@ -969,7 +543,7 @@ impl Rig {
             other_listener,
             None,
             "POST",
-            approve_page::LOCAL_SETUP_CODE_PATH,
+            page_gate::LOCAL_SETUP_CODE_PATH,
             None,
             &serde_json::to_vec(&json!({ "proof": proof })).expect("body"),
         );
@@ -986,11 +560,11 @@ const PROOF_C: &str = "2123456789abcdef0123456789abcdef";
 
 fn sign_in_statement(origin: &str, challenge: &str, now: u64) -> String {
     canonical_json(&json!({
-        "kind": arca::canvas::STATEMENT_KIND,
+        "kind": "arca.github.link.v1",
         "origin": origin,
         "challenge": challenge,
         "issuedMs": now,
-        "expiresMs": now + arca::canvas::CHALLENGE_TTL_MS,
+        "expiresMs": now + (2 * 60 * 1000),
     }))
     .expect("a canonical sign-in statement")
 }
@@ -1013,73 +587,21 @@ fn set_cookie(head: &str) -> String {
         .to_string()
 }
 
-fn canvas_cookie(rig: &Rig) -> String {
-    rig.canvas
-        .issue_session("passkey:test", NOW)
-        .expect("a session cookie")
-        .split(';')
-        .next()
-        .expect("a cookie pair")
-        .to_string()
+fn github_cookie(rig: &Rig, key: &SoftPasskey) -> String {
+    let (status, _, body) = rig.post_full(GITHUB, Some(ORIGIN), json!({}));
+    assert_eq!(status, 200);
+    let issued: Value = serde_json::from_slice(&body).expect("challenge JSON");
+    let statement = issued["statement"].as_str().expect("a statement");
+    let proof = key.proof_value(&Assert::over(NAMESPACE, statement.as_bytes()));
+    let (status, head, _) = rig.post_full(
+        GITHUB,
+        Some(ORIGIN),
+        json!({ "statement": statement, "proof": proof }),
+    );
+    assert_eq!(status, 200);
+    set_cookie(&head)
 }
-
-fn chat_json() -> Vec<u8> {
-    serde_json::to_vec(&json!({ "message": "hello" })).expect("chat JSON")
-}
-
-fn sse_events(body: &[u8]) -> Vec<(String, String)> {
-    let text = String::from_utf8_lossy(body);
-    let mut events = Vec::new();
-    for block in text.split("\n\n") {
-        let mut event = "message".to_string();
-        let mut data = Vec::new();
-        for line in block.lines() {
-            if let Some(value) = line.strip_prefix("event: ") {
-                event = value.to_string();
-            } else if let Some(value) = line.strip_prefix("data: ") {
-                data.push(value.to_string());
-            }
-        }
-        if !data.is_empty() {
-            events.push((event, data.join("\n")));
-        }
-    }
-    events
-}
-
-fn cut_reason(body: &[u8]) -> String {
-    let events = sse_events(body);
-    let (event, data) = events.last().expect("a final event");
-    assert_eq!(event, "arca-cut", "the final event is the cut");
-    serde_json::from_str::<Value>(data).expect("cut JSON")["reason"]
-        .as_str()
-        .expect("a cut reason")
-        .to_string()
-}
-
-fn assert_cut(body: &[u8], reason: &str) {
-    assert_eq!(cut_reason(body), reason, "the cut event names {reason}");
-}
-
-/// Reads until the stream body contains `needle`; a read timeout or an early end fails with the deadline and phrase.
-fn read_until(
-    stream: &mut UnixStream,
-    mut body: Vec<u8>,
-    needle: &str,
-    deadline: Instant,
-) -> Vec<u8> {
-    let mut buffer = [0u8; 1024];
-    while !String::from_utf8_lossy(&body).contains(needle) {
-        assert!(
-            Instant::now() < deadline,
-            "the stream did not contain {needle:?} before the deadline"
-        );
-        let read = stream.read(&mut buffer).expect("read stream");
-        assert!(read > 0, "the stream ended before {needle:?}");
-        body.extend_from_slice(&buffer[..read]);
-    }
-    body
-}
+const GITHUB: &str = arca::github_page::PAGE_PATH;
 
 fn approval(key: &SoftPasskey, statement: &str) -> String {
     let assert = Assert::over(NAMESPACE, statement.as_bytes());
@@ -1105,7 +627,7 @@ fn register_body(key: &SoftPasskey, setup_code: Option<&str>) -> Value {
 #[test]
 fn without_an_origin_the_page_routes_are_absent_and_mcp_refuses_an_origin() {
     let (rig, _) = Rig::new("page-absent", false);
-    assert_eq!(rig.get("/approve", None).0, 404);
+    assert_eq!(rig.get("/auth/passkeys", None).0, 404);
     assert_eq!(rig.get("/approve/plans", None).0, 404);
     assert_eq!(
         rig.request("POST", "/mcp", Some(ORIGIN), b"{}").0,
@@ -1115,8 +637,12 @@ fn without_an_origin_the_page_routes_are_absent_and_mcp_refuses_an_origin() {
 }
 
 /// Every route of the approval page, as its router names them.
-const PAGE_ROUTES: [(&str, &str); 21] = [
-    ("GET", "/approve"),
+const PAGE_ROUTES: [(&str, &str); 18] = [
+    ("GET", "/auth/passkeys"),
+    ("GET", "/ap"),
+    ("GET", GITHUB),
+    ("POST", GITHUB),
+    ("GET", arca::github_page::INSTALLED_PATH),
     ("GET", "/approve/plans"),
     ("POST", "/approve/approve"),
     ("POST", "/approve/decline"),
@@ -1130,13 +656,6 @@ const PAGE_ROUTES: [(&str, &str); 21] = [
     ("POST", "/approve/register"),
     ("GET", "/approve/passkeys"),
     ("POST", "/approve/passkeys/change"),
-    ("GET", "/approve/canvas"),
-    ("POST", "/approve/canvas"),
-    ("GET", "/approve/canvas/page.css"),
-    ("GET", "/approve/canvas/page.js"),
-    ("GET", "/approve/canvas/snapshot"),
-    ("POST", "/approve/canvas/chat"),
-    ("GET", "/approve/canvas/chat/history"),
 ];
 
 #[test]
@@ -1180,10 +699,10 @@ fn every_page_route_answers_the_same_with_and_without_a_trailing_slash_on_every_
         }
         // The pages themselves are served, not redirected.
         for page in [
-            "/approve/",
+            "/auth/passkeys/",
             "/approve/plans/",
             "/approve/passkeys/",
-            "/approve/canvas/",
+            "/approve/github/",
         ] {
             assert_eq!(rig.get(page, None).0, 200, "{page}");
         }
@@ -1196,7 +715,7 @@ fn every_page_route_answers_the_same_with_and_without_a_trailing_slash_on_every_
         // refused before its body is read.
         for path in [
             "/approve/register/",
-            "/approve/canvas/chat/",
+            "/approve/github/",
             "/approve/decline/",
         ] {
             assert_eq!(
@@ -1235,10 +754,11 @@ fn every_page_route_answers_the_same_with_and_without_a_trailing_slash_on_every_
 #[test]
 fn the_page_and_plan_list_are_open_and_mcp_still_refuses_every_origin() {
     let (rig, _) = Rig::new("page-open", true);
-    assert_eq!(rig.get("/approve", None).0, 200);
-    assert_eq!(rig.get("/approve", Some(ORIGIN)).0, 200);
+    assert_eq!(rig.get("/auth/passkeys", None).0, 200);
+    assert_eq!(rig.get("/auth/passkeys", Some(ORIGIN)).0, 200);
     assert_eq!(
-        rig.get("/approve", Some("https://elsewhere.example")).0,
+        rig.get("/auth/passkeys", Some("https://elsewhere.example"))
+            .0,
         403
     );
     assert_eq!(rig.get("/approve/plans", None).0, 200);
@@ -1529,16 +1049,6 @@ fn an_approved_action_that_fails_answers_its_message_and_journals_it() {
         assert_eq!(listed["plans"], json!([]), "the spent proposal is gone: {name}");
     }
     assert_eq!(rig.action_runs.load(Ordering::SeqCst), 3);
-
-    // The page shows a message that begins this way in full. Its script and the handler share the words.
-    let (status, page) = rig.get("/approve", None);
-    assert_eq!(status, 200);
-    let page = String::from_utf8(page).expect("the page is text");
-    assert!(page.contains(&format!(
-        "const APPROVED_BUT_FAILED = \"{}\";",
-        arca::handlers::APPROVED_BUT_FAILED
-    )));
-    assert!(page.contains("body.message.startsWith(APPROVED_BUT_FAILED)"));
 }
 
 #[test]
@@ -1885,7 +1395,7 @@ fn the_terminal_setup_code_answers_only_a_caller_that_wrote_the_state_directory(
     fs::write(rig.proof_file(PROOF_A), b"").expect("the proof file");
     let (status, _) = rig.request(
         "POST",
-        approve_page::LOCAL_SETUP_CODE_PATH,
+        page_gate::LOCAL_SETUP_CODE_PATH,
         Some(ORIGIN),
         &serde_json::to_vec(&json!({ "proof": PROOF_A })).expect("body"),
     );
@@ -1958,10 +1468,11 @@ fn a_closed_page_serves_nothing_takes_nothing_and_gives_no_setup_code() {
     };
     // Every route of the page, the page itself and its open list of cards among them.
     for path in [
-        "/approve",
+        "/auth/passkeys",
         "/approve/plans",
         "/approve/passkeys",
-        "/approve/canvas",
+        "/ap",
+        GITHUB,
     ] {
         let (status, body) = rig.get(path, None);
         closed(status, &body);
@@ -1997,7 +1508,7 @@ fn a_closed_page_serves_nothing_takes_nothing_and_gives_no_setup_code() {
 
     // The node holds both addresses again: the page is the page.
     *rig.closed.lock().expect("gate lock") = None;
-    assert_eq!(rig.get("/approve", None).0, 200);
+    assert_eq!(rig.get("/auth/passkeys", None).0, 200);
     let (status, body) = rig.terminal_code(false, PROOF_B, true);
     assert_eq!(status, 200, "{body}");
     let code = body["code"].as_str().expect("a code").to_string();
@@ -2049,7 +1560,7 @@ fn the_terminal_setup_code_works_where_no_screen_does_and_shares_the_hourly_boun
             "command": "arca setup-code --config /the/node.json"
         })
     );
-    let (status, page) = rig.get("/approve", None);
+    let (status, page) = rig.get("/auth/passkeys", None);
     assert_eq!(status, 200);
     let page = String::from_utf8(page).expect("the page is text");
     assert!(
@@ -2272,53 +1783,10 @@ fn wrong_code(code: &str) -> &str {
     }
 }
 
-/// Issue 116: with no passkey trusted, an Approve cannot work, so every card's button says the passkey comes first and
-/// takes the owner to the setup. Static source check; the browser ceremony at http://localhost clicks it at runtime.
-#[test]
-fn with_no_passkey_trusted_every_card_button_says_set_up_your_passkey_first() {
-    let html = include_str!("../src/approve_page.html");
-    let script = &html[html.find("<script>").expect("the script")..];
-    assert!(
-        script.contains(r#"document.body.dataset.trusted === "no""#)
-            && script.contains(r#""Set up your passkey first""#),
-        "the button reads the trusted count the page last saw"
-    );
-    let to_setup = script
-        .split("function toSetup()")
-        .nth(1)
-        .expect("the way to the setup");
-    assert!(
-        to_setup.contains("scrollIntoView") && to_setup.contains(r#"getElementById("get-code")"#),
-        "the button scrolls to the setup and puts the owner on its first step"
-    );
-    assert_eq!(
-        script.matches(r#"icon("key"), "Approve""#).count(),
-        1,
-        "one place draws an Approve button, and it is the one that checks for a passkey"
-    );
-    for card in [
-        "function planCard(",
-        "function actionCard(",
-        "function peerKeysCard(",
-        "function requestCard(",
-    ] {
-        let body = script
-            .split(card)
-            .nth(1)
-            .and_then(|rest| rest.split("\nfunction ").next())
-            .expect("the card");
-        assert!(body.contains("approveButton("), "{card} uses approveButton");
-    }
-    assert!(
-        html.contains(r#"body[data-trusted="no"] .setup { order: -1; }"#),
-        "the setup comes first while no passkey is trusted"
-    );
-}
-
 #[test]
 fn owner_page_hides_the_developer_line_and_requires_a_checked_code() {
     let (rig, _) = Rig::new_empty("page-owner-source");
-    let (status, body) = rig.get("/approve", None);
+    let (status, body) = rig.get("/auth/passkeys", None);
     assert_eq!(status, 200);
     let source = String::from_utf8(body).expect("page text");
     // Static source check: no DOM runner is available. The browser ceremony proves the guards at runtime.
@@ -2328,8 +1796,8 @@ fn owner_page_hides_the_developer_line_and_requires_a_checked_code() {
     assert!(!source.contains("Passkey registered"));
     assert!(source.contains("Enter the 8-digit setup code first."));
     assert!(source.contains("/approve/setup-code/verify"));
-    assert!(source.contains("showTrusted(body.passkeysTrusted || 0)"));
-    assert!(source.contains("await loadPlans();"));
+    assert!(source.contains("showTrusted(passkeysTrusted)"));
+    assert!(source.contains("await loadPasskeys();"));
 }
 
 #[test]
@@ -2681,44 +2149,9 @@ fn refusing_verifier_rolls_back_existing_bytes_and_removes_a_new_file() {
 }
 
 #[test]
-fn canvas_signed_out_gets_the_sign_in_page_and_no_snapshot_bytes() {
-    let (rig, _) = Rig::new("canvas-signed-out", true);
-    let (status, head, body) = rig.get_full("/approve/canvas", None);
-    assert_eq!(status, 200);
-    assert!(String::from_utf8_lossy(&body).contains("Sign in with passkey"));
-    assert_eq!(
-        header_value(&head, "content-type").as_deref(),
-        Some("text/html; charset=utf-8")
-    );
-    assert_eq!(
-        header_value(&head, "cache-control").as_deref(),
-        Some("no-store")
-    );
-    for path in [
-        "/approve/canvas/page.css",
-        "/approve/canvas/page.js",
-        "/approve/canvas/snapshot",
-    ] {
-        let (status, _, body) = rig.get_full(path, None);
-        assert_eq!(status, 401, "{path} without a session");
-        assert!(body.is_empty(), "{path} leaked bytes without a session");
-    }
-    let (status, head, _) = rig.get_full("/approve/canvas/extra", None);
-    assert_eq!(status, 404, "only the exact canvas URLs exist");
-    assert!(
-        header_value(&head, "content-security-policy").is_some(),
-        "a refused /approve path still carries the headers"
-    );
-    let (status, _, _) = rig.get_full("/approve/canvas/page.css/..", None);
-    assert_eq!(status, 404, "a traversal path is refused");
-    let (status, _, _) = rig.get_full("/approve/canvas/../plans", None);
-    assert_eq!(status, 404, "a parent traversal is refused");
-}
-
-#[test]
-fn canvas_sign_in_spends_the_challenge_and_sets_the_host_cookie() {
-    let (rig, key) = Rig::new("canvas-sign-in", true);
-    let (status, _, body) = rig.post_full("/approve/canvas", Some(ORIGIN), json!({}));
+fn github_sign_in_spends_the_challenge_and_sets_the_host_cookie() {
+    let (rig, key) = Rig::new("github-sign-in", true);
+    let (status, _, body) = rig.post_full(GITHUB, Some(ORIGIN), json!({}));
     assert_eq!(status, 200);
     let issued: Value = serde_json::from_slice(&body).expect("challenge JSON");
     let statement = issued["statement"]
@@ -2730,10 +2163,10 @@ fn canvas_sign_in_spends_the_challenge_and_sets_the_host_cookie() {
         "statement": statement,
         "proof": key.proof_value(&assertion),
     });
-    let (status, head, body) = rig.post_full("/approve/canvas", Some(ORIGIN), request.clone());
+    let (status, head, body) = rig.post_full(GITHUB, Some(ORIGIN), request.clone());
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let cookie = set_cookie(&head);
-    assert!(cookie.starts_with("__Host-arca-canvas="));
+    assert!(cookie.starts_with("__Host-arca-github="));
     let set = header_value(&head, "set-cookie").expect("a Set-Cookie");
     for attribute in [
         "Path=/",
@@ -2746,39 +2179,31 @@ fn canvas_sign_in_spends_the_challenge_and_sets_the_host_cookie() {
     }
     assert!(!set.contains("Domain="));
 
-    let (status, head, body) = rig.get_with_cookie("/approve/canvas", &cookie);
+    let (status, head, body) = rig.get_with_cookie(GITHUB, &cookie);
     assert_eq!(status, 200);
     let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("data-arca-base=\"/approve/canvas\""));
+    assert!(text.contains("GitHub runners"));
+    assert!(!text.contains("Sign in with passkey"));
     assert_eq!(
         header_value(&head, "content-type").as_deref(),
         Some("text/html; charset=utf-8")
     );
 
-    let (status, head, body) = rig.get_with_cookie("/approve/canvas/snapshot", &cookie);
-    assert_eq!(status, 200);
-    assert_eq!(body, b"{\"instances\":[],\"devices\":\"ok\"}");
-    assert_eq!(
-        header_value(&head, "content-type").as_deref(),
-        Some("application/json; charset=utf-8")
-    );
     assert_eq!(
         header_value(&head, "cache-control").as_deref(),
         Some("no-store")
     );
     assert!(header_value(&head, "set-cookie").is_none());
     assert!(header_value(&head, "location").is_none());
-    assert!(!head.contains("upstream=bad"));
-    assert!(!head.contains("max-age=120"));
 
     // The challenge is single use, so the same signed request is refused.
-    let (status, _, _) = rig.post_full("/approve/canvas", Some(ORIGIN), request);
+    let (status, _, _) = rig.post_full(GITHUB, Some(ORIGIN), request);
     assert_eq!(status, 403, "a spent challenge is refused");
 }
 
 #[test]
-fn canvas_rejects_a_request_without_a_live_challenge_before_verifying() {
-    let (rig, key) = Rig::new("canvas-no-live", true);
+fn github_rejects_a_request_without_a_live_challenge_before_verifying() {
+    let (rig, key) = Rig::new("github-no-live", true);
     let statement = sign_in_statement(ORIGIN, &"ab".repeat(32), NOW);
     let mut assertion = Assert::over(NAMESPACE, statement.as_bytes());
     assertion.sign_count = 1;
@@ -2786,7 +2211,7 @@ fn canvas_rejects_a_request_without_a_live_challenge_before_verifying() {
     let counts = rig.state_dir.join(PASSKEY_COUNTS_FILE);
     let before = fs::read(&counts).unwrap_or_default();
     let (status, _, _) = rig.post_full(
-        "/approve/canvas",
+        GITHUB,
         Some(ORIGIN),
         json!({ "statement": statement, "proof": proof }),
     );
@@ -2800,9 +2225,9 @@ fn canvas_rejects_a_request_without_a_live_challenge_before_verifying() {
 }
 
 #[test]
-fn canvas_spends_the_challenge_before_verifying() {
-    let (rig, key) = Rig::new("canvas-spend-first", true);
-    let (status, _, body) = rig.post_full("/approve/canvas", Some(ORIGIN), json!({}));
+fn github_spends_the_challenge_before_verifying() {
+    let (rig, key) = Rig::new("github-spend-first", true);
+    let (status, _, body) = rig.post_full(GITHUB, Some(ORIGIN), json!({}));
     assert_eq!(status, 200);
     let issued: Value = serde_json::from_slice(&body).expect("challenge JSON");
     let statement = issued["statement"]
@@ -2812,14 +2237,14 @@ fn canvas_spends_the_challenge_before_verifying() {
     let mut wrong = Assert::over(NAMESPACE, statement.as_bytes());
     wrong.origin = Some("https://elsewhere.example".to_string());
     let (status, _, _) = rig.post_full(
-        "/approve/canvas",
+        GITHUB,
         Some(ORIGIN),
         json!({ "statement": statement, "proof": key.proof_value(&wrong) }),
     );
     assert_eq!(status, 403, "the wrong-origin assertion is refused");
     let good = Assert::over(NAMESPACE, statement.as_bytes());
     let (status, _, _) = rig.post_full(
-        "/approve/canvas",
+        GITHUB,
         Some(ORIGIN),
         json!({ "statement": statement, "proof": key.proof_value(&good) }),
     );
@@ -2830,19 +2255,19 @@ fn canvas_spends_the_challenge_before_verifying() {
 }
 
 #[test]
-fn canvas_expired_and_plan_statements_are_refused() {
-    let (rig, key) = Rig::new("canvas-expired", true);
-    let (status, _, body) = rig.post_full("/approve/canvas", Some(ORIGIN), json!({}));
+fn github_expired_and_plan_statements_are_refused() {
+    let (rig, key) = Rig::new("github-expired", true);
+    let (status, _, body) = rig.post_full(GITHUB, Some(ORIGIN), json!({}));
     assert_eq!(status, 200);
     let issued: Value = serde_json::from_slice(&body).expect("challenge JSON");
     let statement = issued["statement"]
         .as_str()
         .expect("a statement")
         .to_string();
-    rig.advance(arca::canvas::CHALLENGE_TTL_MS + 1);
+    rig.advance((2 * 60 * 1000) + 1);
     let assertion = Assert::over(NAMESPACE, statement.as_bytes());
     let (status, _, _) = rig.post_full(
-        "/approve/canvas",
+        GITHUB,
         Some(ORIGIN),
         json!({ "statement": statement, "proof": key.proof_value(&assertion) }),
     );
@@ -2851,7 +2276,7 @@ fn canvas_expired_and_plan_statements_are_refused() {
     let (_plan, plan_statement) = rig.waiting_plan();
     let assertion = Assert::over(NAMESPACE, plan_statement.as_bytes());
     let (status, _, _) = rig.post_full(
-        "/approve/canvas",
+        GITHUB,
         Some(ORIGIN),
         json!({ "statement": plan_statement, "proof": key.proof_value(&assertion) }),
     );
@@ -2864,55 +2289,29 @@ fn canvas_expired_and_plan_statements_are_refused() {
 }
 
 #[test]
-fn canvas_forged_and_expired_sessions_fail_closed() {
-    let (rig, _) = Rig::new("canvas-session", true);
-    let cookie = rig
-        .canvas
-        .issue_session("passkey:test", NOW)
-        .expect("a session cookie");
-    assert!(cookie.contains("SameSite=Strict"));
-    let pair = cookie.split(';').next().expect("cookie pair").to_string();
-    assert_eq!(
-        rig.get_with_cookie("/approve/canvas/snapshot", &pair).0,
-        200
-    );
-    rig.advance(arca::canvas::SESSION_TTL_MS + 1);
-    assert_eq!(
-        rig.get_with_cookie("/approve/canvas/snapshot", &pair).0,
-        401
-    );
-    let forged = format!("__Host-arca-canvas={}", "00".repeat(32));
-    let (status, _, body) = rig.get_with_cookie("/approve/canvas", &forged);
-    assert_eq!(status, 200);
-    assert!(String::from_utf8_lossy(&body).contains("Sign in with passkey"));
-    assert_eq!(
-        rig.get_with_cookie("/approve/canvas/snapshot", &forged).0,
-        401
-    );
+fn github_forged_and_expired_sessions_fail_closed() {
+    let (rig, key) = Rig::new("github-session", true);
+    let cookie = github_cookie(&rig, &key);
+    let (_, _, signed_in) = rig.get_with_cookie(GITHUB, &cookie);
+    assert!(!String::from_utf8_lossy(&signed_in).contains("Sign in with passkey"));
+    rig.advance(12 * 60 * 60 * 1000 + 1);
+    for bad in [cookie, format!("__Host-arca-github={}", "00".repeat(32))] {
+        let (status, _, body) = rig.get_with_cookie(GITHUB, &bad);
+        assert_eq!(status, 200);
+        assert!(String::from_utf8_lossy(&body).contains("Sign in with passkey"));
+        assert_eq!(
+            rig.post_with_cookie(arca::github_page::PUSH_PATH, Some(ORIGIN), json!({}), &bad)
+                .0,
+            403
+        );
+    }
 }
 
 #[test]
-fn canvas_headers_and_csp_cover_approval_and_canvas_urls() {
-    let (rig, _) = Rig::new("canvas-headers", true);
-    let cookie = rig
-        .canvas
-        .issue_session("passkey:test", NOW)
-        .expect("a session cookie");
-    let pair = cookie.split(';').next().expect("cookie pair").to_string();
-    for (path, signed) in [
-        ("/approve", false),
-        ("/approve/plans", false),
-        ("/approve/canvas", false),
-        ("/approve/canvas/page.css", true),
-        ("/approve/canvas/page.js", true),
-        ("/approve/canvas/snapshot", true),
-        (CHAT_HISTORY_PATH, true),
-    ] {
-        let (status, head, _) = if signed {
-            rig.get_with_cookie(path, &pair)
-        } else {
-            rig.get_full(path, None)
-        };
+fn browser_headers_and_csp_cover_approval_and_github_urls() {
+    let (rig, _) = Rig::new("github-headers", true);
+    for path in ["/auth/passkeys", "/ap", "/approve/plans", GITHUB] {
+        let (status, head, _) = rig.get_full(path, None);
         assert_eq!(status, 200, "{path} rendered");
         let csp = header_value(&head, "content-security-policy").expect("a CSP");
         assert!(csp.contains("default-src 'none'"), "{path}");
@@ -2936,7 +2335,7 @@ fn canvas_headers_and_csp_cover_approval_and_canvas_urls() {
             "{path}: WebAuthn get() is allowed for this origin"
         );
     }
-    let (status, head, _) = rig.get_full("/approve/canvas", Some("https://elsewhere.example"));
+    let (status, head, _) = rig.get_full(GITHUB, Some("https://elsewhere.example"));
     assert_eq!(status, 403, "a foreign Origin is refused");
     assert!(
         header_value(&head, "content-security-policy").is_some(),
@@ -2945,700 +2344,13 @@ fn canvas_headers_and_csp_cover_approval_and_canvas_urls() {
 }
 
 #[test]
-fn canvas_dsh_error_and_timeout_show_the_arca_error_page() {
-    let (rig, _) = Rig::new("canvas-upstream", true);
-    let cookie = rig
-        .canvas
-        .issue_session("passkey:test", NOW)
-        .expect("a session cookie");
-    let pair = cookie.split(';').next().expect("cookie pair").to_string();
-    rig.upstream.set_mode(UpstreamMode::Error);
-    let (status, head, body) = rig.get_with_cookie("/approve/canvas/snapshot", &pair);
-    assert_eq!(status, 502);
-    assert!(String::from_utf8_lossy(&body).contains("The canvas is not running"));
-    assert_eq!(
-        header_value(&head, "content-type").as_deref(),
-        Some("text/html; charset=utf-8")
-    );
-    assert_eq!(
-        header_value(&head, "cache-control").as_deref(),
-        Some("no-store")
-    );
-    rig.upstream.set_mode(UpstreamMode::Timeout);
-    let (status, _, body) = rig.get_with_cookie("/approve/canvas/snapshot", &pair);
-    assert_eq!(status, 502);
-    assert!(String::from_utf8_lossy(&body).contains("The canvas is not running"));
-}
-
-#[test]
-fn canvas_chat_needs_a_session_before_any_upstream_connect() {
-    let (rig, _) = Rig::new("canvas-chat-401", true);
-    let body = chat_json();
-    let (status, head, response) = rig.request_full_on(
-        false,
-        None,
-        "POST",
-        CHAT_PATH,
-        Some(ORIGIN),
-        &body,
-        None,
-        &[],
-    );
-    assert_eq!(status, 401, "a chat turn needs the canvas session");
-    assert!(response.is_empty(), "an unsigned refusal returns no bytes");
-    assert_eq!(
-        header_value(&head, "cache-control").as_deref(),
-        Some("no-store")
-    );
-    assert!(header_value(&head, "content-security-policy").is_some());
-    let forged = format!("__Host-arca-canvas={}", "00".repeat(32));
-    let (status, _, response) = rig.request_full_on(
-        false,
-        None,
-        "POST",
-        CHAT_PATH,
-        Some(ORIGIN),
-        &body,
-        Some(&forged),
-        &[],
-    );
-    assert_eq!(status, 401, "an invalid session is the same refusal");
-    assert!(response.is_empty());
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(
-        rig.upstream.connections(),
-        0,
-        "a refused chat turn never connects upstream"
-    );
-    assert!(rig.upstream.chat_requests().is_empty());
-}
-
-/// The Origin rule's refusal, whole: what the person does next, and nothing of the rule (issue 325).
-const NOT_FROM_THIS_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Arca</title></head><body><p>This request did not come from this page. Open the page again and press the button there.</p></body></html>";
-
-/// The same refusal to a request with no Fetch Metadata header at all, as from a browser too old for the page.
-const TOO_OLD_FOR_THIS_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Arca</title></head><body><p>This browser is too old for this page. Open the page again in a current browser and press the button there.</p></body></html>";
-
-#[test]
-fn canvas_chat_refuses_a_foreign_origin_before_any_upstream_connect() {
-    let (rig, _) = Rig::new("canvas-chat-csrf", true);
-    let cookie = canvas_cookie(&rig);
-    let body = chat_json();
-    for (origin, label) in [
-        (None, "no Origin"),
-        (Some("https://elsewhere.example"), "a foreign Origin"),
-        (Some("http://box1.example.com"), "a different scheme"),
-    ] {
-        // A browser says where the request came from; one too old to say is told so.
-        let cross_site: &[(&str, &str)] = &[("Sec-Fetch-Site", "cross-site")];
-        for (fetch_metadata, page) in [
-            (cross_site, NOT_FROM_THIS_PAGE),
-            (&[][..], TOO_OLD_FOR_THIS_PAGE),
-        ] {
-            let (status, head, response) = rig.request_full_on(
-                false,
-                None,
-                "POST",
-                CHAT_PATH,
-                origin,
-                &body,
-                Some(&cookie),
-                fetch_metadata,
-            );
-            assert_eq!(status, 403, "{label} is refused");
-            assert_eq!(
-                String::from_utf8_lossy(&response),
-                page,
-                "{label} returns the Origin rule's plain page and no upstream bytes"
-            );
-            assert!(
-                header_value(&head, "content-security-policy").is_some(),
-                "{label} keeps the canvas headers"
-            );
-        }
-    }
-    let (status, _, _) = rig.request_full_on(
-        false,
-        None,
-        "POST",
-        CHAT_PATH,
-        None,
-        &body,
-        Some(&cookie),
-        &[("Sec-Fetch-Site", "cross-site")],
-    );
-    assert_eq!(status, 403, "a cross-site fetch is refused");
-    let (status, _, _) = rig.request_full_on(
-        false,
-        None,
-        "POST",
-        CHAT_PATH,
-        Some("https://elsewhere.example"),
-        &body,
-        Some(&cookie),
-        &[("Sec-Fetch-Site", "same-origin")],
-    );
-    assert_eq!(
-        status, 403,
-        "same-origin fetch metadata never overrides a foreign Origin"
-    );
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(
-        rig.upstream.connections(),
-        0,
-        "no refused chat turn connects upstream"
-    );
-}
-
-#[test]
-fn canvas_chat_refuses_non_json_and_oversize_before_any_upstream_connect() {
-    let (rig, _) = Rig::new("canvas-chat-body", true);
-    let cookie = canvas_cookie(&rig);
-
-    let (status, head, _) = rig.request_full_on(
-        false,
-        None,
-        "POST",
-        CHAT_PATH,
-        Some(ORIGIN),
-        &chat_json(),
-        Some(&cookie),
-        &[("Content-Type", "text/plain")],
-    );
-    assert_eq!(status, 415, "a non-JSON media type is refused");
-    assert_eq!(
-        header_value(&head, "cache-control").as_deref(),
-        Some("no-store")
-    );
-
-    let (status, _, _) = rig.request_full_on(
-        false,
-        None,
-        "POST",
-        CHAT_PATH,
-        Some(ORIGIN),
-        b"{not json",
-        Some(&cookie),
-        &[],
-    );
-    assert_eq!(status, 400, "a body that is not JSON is refused");
-
-    let (status, _, _) = rig.request_full_on(
-        false,
-        None,
-        "POST",
-        CHAT_PATH,
-        Some(ORIGIN),
-        &[],
-        Some(&cookie),
-        &[],
-    );
-    assert_eq!(status, 415, "a body with no JSON media type is refused");
-
-    let mut oversize = Vec::with_capacity(CHAT_BODY_MAX + 1);
-    oversize.extend_from_slice(b"{\"message\":\"");
-    oversize.resize(CHAT_BODY_MAX + 1, b'a');
-    let bytes = rig.raw_request("POST", CHAT_PATH, None, Some(ORIGIN), &oversize, None, &[]);
-    let (status, _, _) = rig.raw_request_response(&bytes);
-    assert_eq!(
-        status, 401,
-        "the session is checked before an oversize body is read"
-    );
-    let bytes = rig.raw_request(
-        "POST",
-        CHAT_PATH,
-        None,
-        Some(ORIGIN),
-        &oversize,
-        Some(&cookie),
-        &[],
-    );
-    let (status, head, _) = rig.raw_request_response(&bytes);
-    assert_eq!(status, 413, "an oversize turn is refused");
-    assert_eq!(
-        header_value(&head, "cache-control").as_deref(),
-        Some("no-store")
-    );
-    assert!(header_value(&head, "content-security-policy").is_some());
-
-    let first = [b'x'; 40 * 1024];
-    let second = [b'y'; 40 * 1024];
-    let (status, head, _) =
-        rig.chunked_request(CHAT_PATH, &cookie, &[first.as_slice(), second.as_slice()]);
-    assert_eq!(status, 413, "an oversize chunked turn is refused");
-    assert_eq!(
-        header_value(&head, "cache-control").as_deref(),
-        Some("no-store")
-    );
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(
-        rig.upstream.connections(),
-        0,
-        "no refused chat turn connects upstream"
-    );
-}
-
-#[test]
-fn canvas_chat_relays_the_stream_chunk_by_chunk() {
-    let (rig, _) = Rig::new("canvas-chat-stream", true);
-    let cookie = canvas_cookie(&rig);
-    rig.upstream.set_mode(UpstreamMode::ChatStream);
-    let body = chat_json();
-    let started = Instant::now();
-    // The browser alternative to an Origin: same-origin fetch metadata is enough for the chat POST.
-    let (mut stream, status, head, initial) = rig.open_stream_on(
-        "POST",
-        CHAT_PATH,
-        None,
-        &body,
-        Some(&cookie),
-        &[("Sec-Fetch-Site", "same-origin")],
-    );
-    assert_eq!(status, 200);
-    assert_eq!(
-        header_value(&head, "content-type").as_deref(),
-        Some("text/event-stream")
-    );
-    assert_eq!(
-        header_value(&head, "cache-control").as_deref(),
-        Some("no-store")
-    );
-    assert_eq!(
-        header_value(&head, "x-accel-buffering").as_deref(),
-        Some("no")
-    );
-    assert_eq!(
-        header_value(&head, "transfer-encoding").as_deref(),
-        Some("chunked")
-    );
-    for name in [
-        "content-security-policy",
-        "x-content-type-options",
-        "referrer-policy",
-    ] {
-        assert!(header_value(&head, name).is_some(), "the stream has {name}");
-    }
-    assert!(!head.contains("upstream=bad"));
-    assert!(!head.contains("max-age=120"));
-
-    let body_so_far = read_until(
-        &mut stream,
-        initial,
-        "data: first",
-        started + Duration::from_millis(300),
-    );
-    assert!(
-        started.elapsed() < Duration::from_millis(300),
-        "the first event arrived while the upstream still held the second"
-    );
-    let mut rest = body_so_far;
-    stream.read_to_end(&mut rest).expect("the streamed body");
-    let text = String::from_utf8_lossy(&rest);
-    let events = sse_events(&rest);
-    assert_eq!(
-        events,
-        vec![
-            ("message".to_string(), "first".to_string()),
-            ("message".to_string(), "second".to_string()),
-        ],
-        "{text}"
-    );
-    assert!(
-        events.iter().all(|(event, _)| event != "arca-cut"),
-        "a complete stream carries no cut event"
-    );
-    assert!(
-        started.elapsed() >= Duration::from_millis(400),
-        "the second event waited for the upstream"
-    );
-
-    let requests = rig.upstream.chat_requests();
-    assert_eq!(requests.len(), 1);
-    assert!(
-        requests[0]
-            .0
-            .starts_with("POST /arca-canvas/chat HTTP/1.1\r\n")
-    );
-    assert!(
-        requests[0]
-            .0
-            .lines()
-            .any(|line| line.eq_ignore_ascii_case("content-type: application/json"))
-    );
-    assert_eq!(requests[0].1, body);
-}
-
-#[test]
-fn canvas_chat_idle_timeout_ends_a_stalled_stream() {
-    let (rig, _) = Rig::new("canvas-chat-idle", true);
-    let cookie = canvas_cookie(&rig);
-    rig.upstream.set_mode(UpstreamMode::ChatStall);
-    let started = Instant::now();
-    let (mut stream, status, _, initial) = rig.open_stream_on(
-        "POST",
-        CHAT_PATH,
-        Some(ORIGIN),
-        &chat_json(),
-        Some(&cookie),
-        &[],
-    );
-    assert_eq!(status, 200);
-    let mut body = initial;
-    stream.read_to_end(&mut body).expect("the streamed body");
-    let elapsed = started.elapsed();
-    assert!(
-        String::from_utf8_lossy(&body).contains("data: first"),
-        "the first event was relayed before the stall"
-    );
-    assert!(
-        elapsed >= Duration::from_millis(550),
-        "the stream lasted for the idle cap, not less"
-    );
-    assert!(
-        elapsed < Duration::from_millis(1200),
-        "the idle cap ended the stalled stream before the upstream did"
-    );
-    assert_cut(&body, "idle");
-}
-
-#[test]
-fn canvas_chat_client_disconnect_closes_the_upstream() {
-    let (rig, _) = Rig::new("canvas-chat-disconnect", true);
-    let cookie = canvas_cookie(&rig);
-    rig.upstream.set_mode(UpstreamMode::ChatHold);
-    let (mut stream, status, _, initial) = rig.open_stream_on(
-        "POST",
-        CHAT_PATH,
-        Some(ORIGIN),
-        &chat_json(),
-        Some(&cookie),
-        &[],
-    );
-    assert_eq!(status, 200);
-    let _ = read_until(
-        &mut stream,
-        initial,
-        "data: first",
-        Instant::now() + Duration::from_secs(1),
-    );
-    drop(stream);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !rig.upstream.closed() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        rig.upstream.closed(),
-        "dropping the client socket closed the upstream connection"
-    );
-}
-
-#[test]
-fn canvas_chat_cancel_while_the_upstream_is_silent_closes_it() {
-    let (rig, _) = Rig::new("canvas-chat-silent-cancel", true);
-    let cookie = canvas_cookie(&rig);
-    rig.upstream.set_mode(UpstreamMode::ChatSilent);
-    let (stream, status, _, _) = rig.open_stream_on(
-        "POST",
-        CHAT_PATH,
-        Some(ORIGIN),
-        &chat_json(),
-        Some(&cookie),
-        &[],
-    );
-    assert_eq!(status, 200);
-    drop(stream);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !rig.upstream.closed() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        rig.upstream.closed(),
-        "a cancel while the upstream was silent closed it"
-    );
-}
-
-#[test]
-fn canvas_chat_rejects_other_methods() {
-    let (rig, _) = Rig::new("canvas-chat-methods", true);
-    let cookie = canvas_cookie(&rig);
-    for method in ["GET", "HEAD", "PUT", "PATCH", "DELETE"] {
-        let (status, head, body) = rig.request_full_on(
-            false,
-            None,
-            method,
-            CHAT_PATH,
-            Some(ORIGIN),
-            &[],
-            Some(&cookie),
-            &[],
-        );
-        assert_eq!(status, 405, "{method} on the chat path");
-        assert!(body.is_empty(), "{method} returns no bytes");
-        assert_eq!(
-            header_value(&head, "cache-control").as_deref(),
-            Some("no-store")
-        );
-    }
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(
-        rig.upstream.connections(),
-        0,
-        "a refused method never connects upstream"
-    );
-}
-
-#[test]
-fn canvas_chat_upstream_non_200_is_a_bad_gateway() {
-    let (rig, _) = Rig::new("canvas-chat-upstream-status", true);
-    let cookie = canvas_cookie(&rig);
-    rig.upstream.set_mode(UpstreamMode::Error);
-    let (status, head, body) = rig.request_full_on(
-        false,
-        None,
-        "POST",
-        CHAT_PATH,
-        Some(ORIGIN),
-        &chat_json(),
-        Some(&cookie),
-        &[],
-    );
-    assert_eq!(status, 502, "a non-200 upstream is a bad gateway");
-    assert!(body.is_empty(), "no upstream bytes cross the refusal");
-    assert_eq!(
-        header_value(&head, "cache-control").as_deref(),
-        Some("no-store")
-    );
-    assert!(header_value(&head, "content-security-policy").is_some());
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(rig.upstream.connections(), 1);
-}
-
-#[test]
-fn canvas_chat_upstream_end_and_decode_errors_are_cut() {
-    for (tag, mode) in [
-        ("canvas-chat-truncate", UpstreamMode::ChatTruncate),
-        ("canvas-chat-corrupt", UpstreamMode::ChatCorrupt),
-    ] {
-        let (rig, _) = Rig::new(tag, true);
-        let cookie = canvas_cookie(&rig);
-        rig.upstream.set_mode(mode);
-        let (mut stream, status, _, initial) = rig.open_stream_on(
-            "POST",
-            CHAT_PATH,
-            Some(ORIGIN),
-            &chat_json(),
-            Some(&cookie),
-            &[],
-        );
-        assert_eq!(status, 200);
-        let mut body = initial;
-        stream.read_to_end(&mut body).expect("the streamed body");
-        assert_cut(&body, "upstream");
-    }
-}
-
-#[test]
-fn canvas_chat_stream_cap_is_cut() {
-    let (rig, _) = Rig::new("canvas-chat-cap", true);
-    let cookie = canvas_cookie(&rig);
-    rig.upstream.set_mode(UpstreamMode::ChatFlood);
-    let (mut stream, status, _, initial) = rig.open_stream_on(
-        "POST",
-        CHAT_PATH,
-        Some(ORIGIN),
-        &chat_json(),
-        Some(&cookie),
-        &[],
-    );
-    assert_eq!(status, 200);
-    let mut body = initial;
-    stream.read_to_end(&mut body).expect("the streamed body");
-    let reason = cut_reason(&body);
-    assert!(
-        matches!(reason.as_str(), "cap" | "full"),
-        "a flood is cut by the byte cap or by the full relay queue, not {reason}"
-    );
-    assert!(
-        body.len() < CHAT_STREAM_MAX + 64 * 1024,
-        "the cut stopped the upstream stream before its cap"
-    );
-}
-
-#[test]
-fn canvas_chat_total_deadline_covers_head_and_body() {
-    let (rig, _) = Rig::with_chat_timeouts(
-        "canvas-chat-total",
-        Duration::from_secs(5),
-        Duration::from_millis(1200),
-    );
-    let cookie = canvas_cookie(&rig);
-    rig.upstream.set_mode(UpstreamMode::ChatDrip);
-    let started = Instant::now();
-    let (mut stream, status, _, initial) = rig.open_stream_on(
-        "POST",
-        CHAT_PATH,
-        Some(ORIGIN),
-        &chat_json(),
-        Some(&cookie),
-        &[],
-    );
-    assert_eq!(status, 200);
-    let mut body = initial;
-    stream.read_to_end(&mut body).expect("the streamed body");
-    let elapsed = started.elapsed();
-    assert_cut(&body, "total");
-    assert!(
-        elapsed >= Duration::from_millis(1100),
-        "the total deadline did not fire early"
-    );
-    assert!(
-        elapsed < Duration::from_millis(1600),
-        "the head and body shared one total deadline"
-    );
-}
-
-#[test]
-fn canvas_chat_concurrency_is_capped_and_other_pages_still_answer() {
-    let (rig, _) = Rig::new("canvas-chat-slots", true);
-    let cookie = canvas_cookie(&rig);
-    rig.upstream.set_mode(UpstreamMode::ChatHold);
-    let mut held = Vec::new();
-    for index in 0..CHAT_CONCURRENCY {
-        let (stream, status, _, _) = rig.open_stream_on(
-            "POST",
-            CHAT_PATH,
-            Some(ORIGIN),
-            &chat_json(),
-            Some(&cookie),
-            &[],
-        );
-        assert_eq!(status, 200, "held chat {index}");
-        held.push(stream);
-    }
-    let (status, head, body) = rig.request_full_on(
-        false,
-        None,
-        "POST",
-        CHAT_PATH,
-        Some(ORIGIN),
-        &chat_json(),
-        Some(&cookie),
-        &[],
-    );
-    assert_eq!(status, 429, "the extra chat is capped");
-    assert!(body.is_empty(), "the capped chat returns no bytes");
-    assert_eq!(
-        header_value(&head, "cache-control").as_deref(),
-        Some("no-store")
-    );
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(
-        rig.upstream.connections(),
-        CHAT_CONCURRENCY as u64,
-        "the capped chat never connected upstream"
-    );
-    let (status, _, _) = rig.request_full_on(false, None, "GET", "/approve", None, &[], None, &[]);
-    assert_eq!(status, 200, "/approve still answers while chats are held");
-
-    drop(held);
-    rig.upstream.set_mode(UpstreamMode::ChatStream);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let (mut stream, status, _, initial) = rig.open_stream_on(
-            "POST",
-            CHAT_PATH,
-            Some(ORIGIN),
-            &chat_json(),
-            Some(&cookie),
-            &[],
-        );
-        if status == 429 {
-            assert!(Instant::now() < deadline, "a chat slot was released");
-            std::thread::sleep(Duration::from_millis(20));
-            continue;
-        }
-        assert_eq!(status, 200, "a released slot admits the next chat");
-        let mut body = initial;
-        stream.read_to_end(&mut body).expect("the streamed body");
-        break;
-    }
-}
-
-#[test]
-fn canvas_chat_invalid_origin_is_never_treated_as_missing() {
-    let (rig, _) = Rig::new("canvas-chat-bad-origin", true);
-    let cookie = canvas_cookie(&rig);
-    let body = chat_json();
-    let mut request = format!(
-        "POST {CHAT_PATH} HTTP/1.1\r\nHost: box1.example.com\r\nConnection: close\r\nContent-Length: {}\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nOrigin: ",
-        body.len()
-    )
-    .into_bytes();
-    request.push(0xff);
-    request.extend_from_slice(b"\r\n\r\n");
-    request.extend_from_slice(&body);
-    let (status, head, response) = rig.raw_request_response(&request);
-    assert_eq!(status, 403, "a non-text Origin is not missing");
-    assert_eq!(String::from_utf8_lossy(&response), NOT_FROM_THIS_PAGE);
-    assert!(header_value(&head, "content-security-policy").is_some());
-
-    let mut get =
-        b"GET /approve/plans HTTP/1.1\r\nHost: box1.example.com\r\nConnection: close\r\nOrigin: "
-            .to_vec();
-    get.push(0xfe);
-    get.extend_from_slice(b"\r\n\r\n");
-    let (status, _, _) = rig.raw_request_response(&get);
-    assert_eq!(status, 403, "a non-text Origin is refused on a GET too");
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(
-        rig.upstream.connections(),
-        0,
-        "a bad Origin never connects upstream"
-    );
-}
-
-#[test]
-fn canvas_chat_history_is_gated_and_forwards_to_the_history_path() {
-    let (rig, _) = Rig::new("canvas-chat-history", true);
-    let (status, head, body) = rig.get_full(CHAT_HISTORY_PATH, None);
-    assert_eq!(status, 401, "history needs the canvas session");
-    assert!(
-        body.is_empty(),
-        "a signed-out history refusal returns no bytes"
-    );
-    assert!(header_value(&head, "content-security-policy").is_some());
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(
-        rig.upstream.connections(),
-        0,
-        "signed-out history never connects upstream"
-    );
-
-    let cookie = canvas_cookie(&rig);
-    let (status, head, body) = rig.get_with_cookie(CHAT_HISTORY_PATH, &cookie);
-    assert_eq!(status, 200);
-    assert_eq!(body, b"{\"turns\":[]}");
-    assert_eq!(
-        header_value(&head, "content-type").as_deref(),
-        Some("application/json; charset=utf-8")
-    );
-    assert_eq!(
-        header_value(&head, "cache-control").as_deref(),
-        Some("no-store")
-    );
-    assert!(!head.contains("upstream=bad"));
-    assert!(!head.contains("max-age=120"));
-    assert_eq!(rig.upstream.connections(), 1);
-}
-
-#[test]
-fn canvas_challenge_cap_is_global_and_resets_after_a_minute() {
-    let (rig, _) = Rig::new("canvas-cap", true);
+fn github_challenge_cap_is_global_and_resets_after_a_minute() {
+    let (rig, _) = Rig::new("github-cap", true);
     for index in 0..60 {
-        let (status, _, _) = rig.post_full("/approve/canvas", Some(ORIGIN), json!({}));
+        let (status, _, _) = rig.post_full(GITHUB, Some(ORIGIN), json!({}));
         assert_eq!(status, 200, "challenge {index}");
     }
-    let (status, _, body) = rig.post_full("/approve/canvas", Some(ORIGIN), json!({}));
+    let (status, _, body) = rig.post_full(GITHUB, Some(ORIGIN), json!({}));
     assert_eq!(
         status, 429,
         "the sixty-first challenge in a minute is capped"
@@ -3649,14 +2361,14 @@ fn canvas_challenge_cap_is_global_and_resets_after_a_minute() {
         ("Too many sign-in challenges".to_string(), None)
     );
     rig.advance(60_000);
-    let (status, _, _) = rig.post_full("/approve/canvas", Some(ORIGIN), json!({}));
+    let (status, _, _) = rig.post_full(GITHUB, Some(ORIGIN), json!({}));
     assert_eq!(status, 200, "the cap clears after the minute");
 }
 
 #[test]
-fn canvas_failure_logs_name_only_the_class_and_do_not_lock_the_next_sign_in() {
-    let (rig, key) = Rig::new("canvas-log", true);
-    let (status, _, body) = rig.post_full("/approve/canvas", Some(ORIGIN), json!({}));
+fn github_failure_logs_name_only_the_class_and_do_not_lock_the_next_sign_in() {
+    let (rig, key) = Rig::new("github-log", true);
+    let (status, _, body) = rig.post_full(GITHUB, Some(ORIGIN), json!({}));
     assert_eq!(status, 200);
     let issued: Value = serde_json::from_slice(&body).expect("challenge JSON");
     let statement = issued["statement"]
@@ -3667,7 +2379,7 @@ fn canvas_failure_logs_name_only_the_class_and_do_not_lock_the_next_sign_in() {
     wrong.origin = Some("https://elsewhere.example".to_string());
     let proof = key.proof_value(&wrong);
     let (status, _, _) = rig.post_full(
-        "/approve/canvas",
+        GITHUB,
         Some(ORIGIN),
         json!({ "statement": &statement, "proof": &proof }),
     );
@@ -3675,7 +2387,7 @@ fn canvas_failure_logs_name_only_the_class_and_do_not_lock_the_next_sign_in() {
     let logs = rig.logs.lock().expect("logs").clone();
     assert_eq!(
         logs.last().map(String::as_str),
-        Some("arca: canvas sign-in failed: WrongOrigin (credential known)")
+        Some("arca: GitHub sign-in failed: WrongOrigin (credential known)")
     );
     let lines = logs.join("\n");
     assert!(!lines.contains(&statement));
@@ -3683,7 +2395,7 @@ fn canvas_failure_logs_name_only_the_class_and_do_not_lock_the_next_sign_in() {
     assert!(!lines.contains(&key.cred_text()));
     assert!(!lines.contains(&key.key_text()));
 
-    let (status, _, body) = rig.post_full("/approve/canvas", Some(ORIGIN), json!({}));
+    let (status, _, body) = rig.post_full(GITHUB, Some(ORIGIN), json!({}));
     assert_eq!(status, 200);
     let issued: Value = serde_json::from_slice(&body).expect("challenge JSON");
     let statement = issued["statement"]
@@ -3694,7 +2406,7 @@ fn canvas_failure_logs_name_only_the_class_and_do_not_lock_the_next_sign_in() {
     unknown.credential_id = Some(vec![0x99; 20]);
     let proof = key.proof_value(&unknown);
     let (status, _, _) = rig.post_full(
-        "/approve/canvas",
+        GITHUB,
         Some(ORIGIN),
         json!({ "statement": &statement, "proof": &proof }),
     );
@@ -3702,7 +2414,7 @@ fn canvas_failure_logs_name_only_the_class_and_do_not_lock_the_next_sign_in() {
     let logs = rig.logs.lock().expect("logs").clone();
     assert_eq!(
         logs.last().map(String::as_str),
-        Some("arca: canvas sign-in failed: BadSignature (credential unknown)")
+        Some("arca: GitHub sign-in failed: BadSignature (credential unknown)")
     );
     let lines = logs.join("\n");
     assert!(!lines.contains(&statement));
@@ -3710,7 +2422,7 @@ fn canvas_failure_logs_name_only_the_class_and_do_not_lock_the_next_sign_in() {
     assert!(!lines.contains(&key.cred_text()));
     assert!(!lines.contains(&key.key_text()));
 
-    let (status, _, body) = rig.post_full("/approve/canvas", Some(ORIGIN), json!({}));
+    let (status, _, body) = rig.post_full(GITHUB, Some(ORIGIN), json!({}));
     assert_eq!(status, 200, "no failure lock");
     let issued: Value = serde_json::from_slice(&body).expect("challenge JSON");
     let statement = issued["statement"]
@@ -3719,7 +2431,7 @@ fn canvas_failure_logs_name_only_the_class_and_do_not_lock_the_next_sign_in() {
         .to_string();
     let good = Assert::over(NAMESPACE, statement.as_bytes());
     let (status, _, _) = rig.post_full(
-        "/approve/canvas",
+        GITHUB,
         Some(ORIGIN),
         json!({ "statement": statement, "proof": key.proof_value(&good) }),
     );
@@ -3727,139 +2439,9 @@ fn canvas_failure_logs_name_only_the_class_and_do_not_lock_the_next_sign_in() {
 }
 
 #[test]
-fn the_canvas_page_names_assets_that_load_whichever_way_the_page_was_asked_for() {
-    let (rig, _) = Rig::new("canvas-assets", true);
-    let cookie = rig
-        .canvas
-        .issue_session("passkey:test", NOW)
-        .expect("a session cookie");
-    let pair = cookie.split(';').next().expect("cookie pair").to_string();
-    // What a browser asks for when a page at `page` names `reference`: an absolute path as it is, and a relative one
-    // under the page's own directory, which is where the two spellings of the page differ.
-    let resolve = |page: &str, reference: &str| -> String {
-        if reference.starts_with('/') {
-            return reference.to_string();
-        }
-        let directory = &page[..=page.rfind('/').expect("a path")];
-        format!("{directory}{reference}")
-    };
-    for page in ["/approve/canvas", "/approve/canvas/"] {
-        let (status, _, body) = rig.get_with_cookie(page, &pair);
-        assert_eq!(status, 200, "{page}");
-        let html = String::from_utf8(body).expect("the page is text");
-        let named = |attribute: &str| -> Vec<String> {
-            html.split(&format!("{attribute}=\""))
-                .skip(1)
-                .map(|rest| rest.split('"').next().expect("a closing quote").to_string())
-                .collect()
-        };
-        let assets: Vec<String> = named("href").into_iter().chain(named("src")).collect();
-        assert_eq!(
-            assets.len(),
-            2,
-            "{page} names its stylesheet and its script: {assets:?}"
-        );
-        for (asset, want) in assets
-            .iter()
-            .zip(["body { color: black; }", "/* canvas */"])
-        {
-            let (status, _, body) = rig.get_with_cookie(&resolve(page, asset), &pair);
-            assert_eq!(status, 200, "{page} names {asset}, which must load");
-            assert_eq!(String::from_utf8_lossy(&body), want, "{page} names {asset}");
-        }
-        // The script reads its other addresses from this attribute, and it is not relative to the page either.
-        assert!(
-            html.contains("data-arca-base=\"/approve/canvas\""),
-            "{page}"
-        );
-    }
-}
-
-#[test]
-fn canvas_url_vectors_never_return_bytes_and_head_matches_get() {
-    let (rig, _) = Rig::new("canvas-vectors", true);
-    let cookie = rig
-        .canvas
-        .issue_session("passkey:test", NOW)
-        .expect("a session cookie");
-    let pair = cookie.split(';').next().expect("cookie pair").to_string();
-    for path in [
-        "/approve/canvas//",
-        "/approve/canvas%2F",
-        "/approve%2Fcanvas",
-        "/approve/canvas/%2E%2E/plans",
-        "/approve/canvas%2E%2E/plans",
-        "/approve/canvas/page%2Ecss",
-        "/approve/canvas/page.css%2F..",
-    ] {
-        let (status, _, body) = rig.get_with_cookie(path, &pair);
-        assert!(
-            status != 200 || body.is_empty(),
-            "{path} answered 200 with bytes"
-        );
-    }
-    // One trailing slash is the same route, and nothing more is: the page with the slash is the page, and a second
-    // slash, or an encoded one, is no route.
-    assert_eq!(
-        rig.get_with_cookie("/approve/canvas/", &pair).0,
-        rig.get_with_cookie("/approve/canvas", &pair).0,
-        "a trailing slash is the same page"
-    );
-    for path in ["/approve/canvas//", "/approve/canvas%2F"] {
-        assert_eq!(rig.get_with_cookie(path, &pair).0, 404, "{path}");
-    }
-
-    for signed in [false, true] {
-        for path in [
-            "/approve/canvas",
-            "/approve/canvas/page.css",
-            "/approve/canvas/page.js",
-            "/approve/canvas/snapshot",
-        ] {
-            let (get_status, get_head, get_body) = if signed {
-                rig.get_with_cookie(path, &pair)
-            } else {
-                rig.get_full(path, None)
-            };
-            let (head_status, head_head, head_body) = if signed {
-                rig.head_with_cookie(path, &pair)
-            } else {
-                rig.request_full_on(false, None, "HEAD", path, None, &[], None, &[])
-            };
-            assert_eq!(
-                head_status, get_status,
-                "{path} HEAD status (signed={signed})"
-            );
-            assert!(
-                head_body.is_empty(),
-                "{path} HEAD body must be empty (signed={signed})"
-            );
-            for name in [
-                "content-security-policy",
-                "x-content-type-options",
-                "referrer-policy",
-            ] {
-                assert_eq!(
-                    header_value(&head_head, name),
-                    header_value(&get_head, name),
-                    "{path} {name} (signed={signed})"
-                );
-            }
-            if !signed && path != "/approve/canvas" {
-                assert!(get_body.is_empty(), "{path} signed-out GET body");
-            }
-        }
-    }
-}
-
-#[test]
-fn canvas_cookie_cannot_approve_or_reach_mcp() {
-    let (rig, key) = Rig::new("canvas-cookie-scope", true);
-    let cookie = rig
-        .canvas
-        .issue_session("passkey:test", NOW)
-        .expect("a session cookie");
-    let pair = cookie.split(';').next().expect("cookie pair").to_string();
+fn github_cookie_cannot_approve_or_reach_mcp() {
+    let (rig, key) = Rig::new("github-cookie-scope", true);
+    let pair = github_cookie(&rig, &key);
     let (plan, _) = rig.waiting_plan();
     let (status, _, body) = rig.post_with_cookie(
         "/approve/approve",
@@ -3867,7 +2449,7 @@ fn canvas_cookie_cannot_approve_or_reach_mcp() {
         json!({ "plan": plan }),
         &pair,
     );
-    assert_eq!(status, 400, "a canvas cookie cannot approve");
+    assert_eq!(status, 400, "a GitHub cookie cannot approve");
     assert!(!String::from_utf8_lossy(&body).contains("approved"));
     assert_eq!(deletes_for(&rig.fake, "toy-box-t1"), 0);
     let clock: Clock = Arc::new(|| NOW);
@@ -3912,26 +2494,26 @@ fn canvas_cookie_cannot_approve_or_reach_mcp() {
     );
     assert_eq!(deletes_for(&rig.fake, "toy-box-t1"), 0);
     let (status, _, _) = rig.post_with_cookie("/mcp", None, json!({}), &pair);
-    assert_eq!(status, 401, "a canvas cookie is not an MCP bearer");
+    assert_eq!(status, 401, "a GitHub cookie is not an MCP bearer");
 }
 
 #[test]
-fn canvas_failure_classes_name_statement_and_challenge_without_payloads() {
-    let (rig, key) = Rig::new("canvas-classes", true);
+fn github_failure_classes_name_statement_and_challenge_without_payloads() {
+    let (rig, key) = Rig::new("github-classes", true);
     let bad = json!({ "statement": "{}", "proof": {} });
-    let (status, _, _) = rig.post_full("/approve/canvas", Some(ORIGIN), bad);
+    let (status, _, _) = rig.post_full(GITHUB, Some(ORIGIN), bad);
     assert_eq!(status, 403);
     let logs = rig.logs.lock().expect("logs").clone();
     assert_eq!(
         logs.last().map(String::as_str),
-        Some("arca: canvas sign-in failed: statement")
+        Some("arca: GitHub sign-in failed: statement")
     );
 
     let statement = sign_in_statement(ORIGIN, &"ab".repeat(32), NOW);
     let assertion = Assert::over(NAMESPACE, statement.as_bytes());
     let proof = key.proof_value(&assertion);
     let (status, _, _) = rig.post_full(
-        "/approve/canvas",
+        GITHUB,
         Some(ORIGIN),
         json!({ "statement": &statement, "proof": &proof }),
     );
@@ -3939,7 +2521,7 @@ fn canvas_failure_classes_name_statement_and_challenge_without_payloads() {
     let logs = rig.logs.lock().expect("logs").clone();
     assert_eq!(
         logs.last().map(String::as_str),
-        Some("arca: canvas sign-in failed: challenge")
+        Some("arca: GitHub sign-in failed: challenge")
     );
     let lines = logs.join("\n");
     assert!(!lines.contains(&statement));
@@ -3951,8 +2533,8 @@ fn canvas_failure_classes_name_statement_and_challenge_without_payloads() {
 #[test]
 fn pages_serve_trusted_credentials_and_check_trust_before_create_source_order() {
     // Source-order only. The runtime proof that no create happens is the browser ceremony step 5.
-    let (rig, key) = Rig::new("canvas-credentials", true);
-    let (status, body) = rig.get("/approve", None);
+    let (rig, key) = Rig::new("github-credentials", true);
+    let (status, body) = rig.get("/auth/passkeys", None);
     assert_eq!(status, 200);
     let source = String::from_utf8(body).expect("page text");
     assert!(source.contains("data-credential-ids=\""));
@@ -3986,7 +2568,7 @@ fn pages_serve_trusted_credentials_and_check_trust_before_create_source_order() 
     assert!(source.contains("allowCredentials,"));
     assert!(source.contains("No Arca passkey was used. If you closed the prompt, try again. If this keeps happening, this device has no passkey Arca knows."));
 
-    let (status, body) = rig.get("/approve/canvas", None);
+    let (status, body) = rig.get(GITHUB, None);
     assert_eq!(status, 200);
     let signin = String::from_utf8(body).expect("sign-in text");
     assert!(signin.contains("data-credential-ids=\""));
@@ -3998,91 +2580,14 @@ fn pages_serve_trusted_credentials_and_check_trust_before_create_source_order() 
 
 #[test]
 fn zero_keys_pages_serve_empty_ids_and_skip_webauthn() {
-    let (rig, _) = Rig::new_empty("canvas-zero-keys");
-    for path in ["/approve", "/approve/canvas"] {
+    let (rig, _) = Rig::new_empty("github-zero-keys");
+    for path in ["/auth/passkeys", GITHUB] {
         let (status, body) = rig.get(path, None);
         assert_eq!(status, 200);
         let source = String::from_utf8(body).expect("page text");
         assert!(source.contains("data-credential-ids=\"[]\""), "{path}");
         assert!(!source.contains("__ARCA_CREDENTIAL_IDS__"), "{path}");
         assert!(source.contains("if (!allowCredentials.length)"), "{path}");
-    }
-}
-
-#[test]
-fn action_cards_render_every_kernel_detail_row_as_text() {
-    let html = include_str!("../src/approve_page.html");
-    assert!(
-        html.contains("const details = Array.isArray(plan.details) ? plan.details : [];")
-            && html.contains(
-                "for (const detail of details) (folded(detail) ? audit : fact)(detail.label, detail.value);"
-            ),
-        "the action card renders every details row, up front or in its Details"
-    );
-    assert!(
-        !html.contains("innerHTML"),
-        "the page builds rows with textContent, never innerHTML"
-    );
-}
-
-/// Issue 117: the page speaks to the owner. It says Arca asks before every change, leads each card with what the
-/// assistant wants, says what it uses and how to undo it, and folds the audit rows into a Details disclosure.
-#[test]
-fn the_cards_lead_with_plain_words_and_fold_the_audit_rows_into_details() {
-    let html = include_str!("../src/approve_page.html");
-    assert!(html.contains("Arca asks before it changes anything."));
-    assert!(!html.contains("asks before it deletes anything"));
-    assert!(!html.contains("Nothing is deleted without your passkey"));
-    assert!(html.contains(r#"const AUDIT_ROWS = new Set(["Image", "Template content"]);"#));
-    // An image with no digest is not held to the approval: its row says so, and stays up front.
-    let folded = html
-        .split("function folded(detail) {")
-        .nth(1)
-        .and_then(|rest| rest.split("\n}").next())
-        .expect("the folding rule");
-    assert!(
-        folded.contains(r#"!detail.value.includes("(no digest:")"#),
-        "{folded}"
-    );
-    // Each card's Details names its card, so a screen reader's list of disclosures tells them apart.
-    assert!(html.contains(r#"summary.setAttribute("aria-label", "Details: " + name);"#));
-    for call in [
-        "moreDetails(title)",
-        "moreDetails(plan.summary)",
-        "moreDetails(title)",
-    ] {
-        assert!(html.contains(call), "{call}");
-    }
-    let action = html
-        .split("function actionCard(")
-        .nth(1)
-        .and_then(|rest| rest.split("\nfunction ").next())
-        .expect("the action card");
-    assert!(action.contains(r#""Your assistant wants to " + "#));
-    assert!(action.contains(r#"fact("Uses", plan.uses)"#));
-    assert!(action.contains(r#"fact("To undo", plan.undo)"#));
-    for row in [
-        r#"audit("Action", plan.action, true)"#,
-        r#"audit("Target", plan.id, true)"#,
-        r#"audit("Fingerprint", digest, true)"#,
-    ] {
-        assert!(action.contains(row), "{row} is in Details");
-    }
-    assert!(!action.contains(r#"fact("Action""#) && !action.contains(r#"fact("Fingerprint""#));
-    assert!(
-        !html.contains(r#""Approved. " + plan.action"#),
-        "the status after an approval says what was done, not the verb's name"
-    );
-    for card in ["function planCard(", "function requestCard("] {
-        let body = html
-            .split(card)
-            .nth(1)
-            .and_then(|rest| rest.split("\nfunction ").next())
-            .expect("the card");
-        assert!(
-            body.contains("moreDetails("),
-            "{card} folds its fingerprint into Details"
-        );
     }
 }
 
@@ -4108,6 +2613,13 @@ fn the_page_is_served_an_enroll_request_with_its_code_and_service_and_approves_i
         )
         .expect("the request is made");
     let id = created["id"].as_str().expect("an id").to_string();
+
+    let (status, body) = rig.get(&format!("/ap/{id}"), None);
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).expect("the focused approval page");
+    assert!(html.contains("Make the person showing this code an owner of cloud"));
+    assert!(html.contains("&quot;enrollCode&quot;:&quot;K7QX2M&quot;"));
+    assert!(html.contains("id=\"enroll-code\""));
 
     // What the page's request card is drawn from: the action that picks the enroll card, the code it shows large, and
     // the service its sentence names.
@@ -4155,149 +2667,12 @@ fn the_page_is_served_an_enroll_request_with_its_code_and_service_and_approves_i
     );
 }
 
-/// The enroll branch of the request card: the sentence the owner reads and the code as its own large element. The route
-/// test above covers the data the card is drawn from; this fails when the card's own markup is taken out of the page.
-#[test]
-fn the_request_card_keeps_its_enroll_sentence_and_its_large_code_element() {
-    let html = include_str!("../src/approve_page.html");
-    assert!(
-        html.contains(r#"const enroll = fields.action === "enroll";"#)
-            && html.contains(
-                r#""Approve " + String(args.service) + " to make the person showing code " + String(fields.target) + " an owner""#
-            ),
-        "the card says what the owner approves, with the service and the code"
-    );
-    assert!(
-        html.contains(r#"el("p", "enroll-code", String(fields.target))"#)
-            && html.contains(
-                "card.append(meta, heading, ...(code ? [code] : []), facts, more.box, buttons);"
-            ),
-        "the code is its own element, set as text, on the card"
-    );
-    let rule = html
-        .split(".enroll-code {")
-        .nth(1)
-        .and_then(|rest| rest.split('}').next())
-        .expect("the code's style");
-    assert!(
-        rule.contains("font-size: 2.25rem"),
-        "the code is large: {rule}"
-    );
-}
-
-#[test]
-fn the_request_card_displays_its_linked_host_and_sends_it_on_every_step() {
-    let html = include_str!("../src/approve_page.html");
-    for wiring in [
-        r#"if (request.linkedHost) fact("Machine", String(request.linkedHost), false);"#,
-        r#"return request.linkedHost ? { id: request.id, host: request.linkedHost } : { id: request.id };"#,
-        r#"const target = requestTarget(request);"#,
-        r#"fact("Approval host", String(request.host), false);"#,
-        r#"approveRequest(request, button)"#,
-        r#"const begin = request.linkedHost ? { ...target, card: request } : target;"#,
-        r#"requestPost("/approve/requests/begin", begin)"#,
-        r#"requestPost("/approve/requests/approve", { ...target, statement: begun.statement, proof })"#,
-        r#"requestPost("/approve/requests/deny", requestTarget(request))"#,
-        r#"if (item[REQUEST]) return "request\n" + cardKey(item);"#,
-    ] {
-        assert!(html.contains(wiring), "{wiring}");
-    }
-}
-
-#[test]
-fn every_inline_page_carries_the_open_intelligence_tag_once_as_a_picture_and_never_a_link() {
-    // The footer cut exactly as `assets/open-intelligence/render.mjs` draws it from the we unfold Badge component.
-    let tag =
-        include_str!("../../../assets/open-intelligence/open-intelligence-tag.svg").trim_end();
-    assert!(
-        tag.starts_with(
-            r#"<svg viewBox="0 0 340 64" width="170" height="32" role="img" aria-label="Open Intelligence badge">"#
-        ),
-        "the footer cut is 170 px wide and names itself"
-    );
-    assert!(
-        tag.ends_with(">OPEN INTELLIGENCE</text></svg>"),
-        "the words are OPEN INTELLIGENCE"
-    );
-    assert!(
-        tag.contains(r##"fill="#0e1017" stroke="#ebe6da""##) && !tag.contains("var("),
-        "the tag carries plain colours as attributes: no browser has to read var() in an attribute"
-    );
-    assert_eq!(
-        tag.matches("stroke=\"").count(),
-        tag.matches("stroke=\"#ebe6da\"").count(),
-        "the tag is the one-colour cut: the pill's outline and every stroke of the mark share one colour"
-    );
-    assert!(
-        tag.matches("<path ").count() > 100,
-        "the mark is in the tag"
-    );
-    for (label, html) in [
-        ("approval", include_str!("../src/approve_page.html")),
-        ("sign-in", include_str!("../src/canvas_signin.html")),
-        ("error", include_str!("../src/canvas_error.html")),
-    ] {
-        assert_eq!(
-            html.matches(tag).count(),
-            1,
-            "{label}: the vendored tag, byte for byte"
-        );
-        assert_eq!(html.matches("OPEN INTELLIGENCE").count(), 1, "{label}");
-        let at = html.find(tag).expect("the tag");
-        let before = &html[..at];
-        assert!(
-            before.ends_with("<footer>")
-                || before.ends_with(r#"<footer class="open-intelligence">"#),
-            "{label}: the tag opens the footer"
-        );
-        let mut rest = html[at + tag.len()..].to_string();
-        assert!(
-            rest.starts_with("</footer>"),
-            "{label}: the footer holds the tag and nothing else"
-        );
-        if let (Some(start), Some(end)) = (rest.find("<script>"), rest.find("</script>")) {
-            rest.replace_range(start..end + "</script>".len(), "");
-        }
-        for closing in ["</footer>", "</main>", "</body>", "</html>"] {
-            rest = rest.replace(closing, "");
-        }
-        assert!(
-            rest.trim().is_empty(),
-            "{label}: the footer is the last thing the page shows"
-        );
-        assert!(
-            !html.contains("<a ") && !html.contains("<a>"),
-            "{label}: the page has no link, so the tag is not one"
-        );
-        assert!(!html.contains("style=\""), "{label}: no style attribute");
-        // The colours come from the page's own stylesheet, which the CSP hash covers: the pill takes the page's ground
-        // and ink, the words its ink, in light and dark.
-        let style = &html[html.find("<style>").expect("a style block")
-            ..html.find("</style>").expect("a closed style block")];
-        let scope = if label == "approval" {
-            ".open-intelligence"
-        } else {
-            "footer"
-        };
-        assert!(
-            style.contains(&format!(
-                "{scope} rect {{ fill: var(--arca-bg); stroke: var(--arca-ink); }}"
-            )) && style.contains(&format!("{scope} path {{ stroke: var(--arca-ink); }}"))
-                && style.contains(&format!("{scope} text {{ fill: var(--arca-ink); }}")),
-            "{label}: the stylesheet colours the pill, the mark and the words from the page's tokens"
-        );
-        assert!(
-            style.contains("--arca-bg:") && style.contains("--arca-ink:"),
-            "{label}: the page defines the two tokens the tag takes"
-        );
-    }
-}
-
 #[test]
 fn credential_placeholder_is_only_in_the_body_attribute() {
     for (label, html) in [
-        ("approval", include_str!("../src/approve_page.html")),
-        ("sign-in", include_str!("../src/canvas_signin.html")),
+        ("passkey setup", include_str!("../src/passkeys.html")),
+        ("approval", include_str!("../src/focused_approval.html")),
+        ("sign-in", include_str!("../src/github_signin.html")),
     ] {
         let marker = "__ARCA_CREDENTIAL_IDS__";
         assert_eq!(html.matches(marker).count(), 1, "{label}");
@@ -4924,16 +3299,9 @@ fn g7_a_kind_arca_request_is_approved_by_one_tap_on_the_page_and_kind_upgrade_is
         json!({ "state": "denied" })
     );
 
-    let (status, page) = rig.get("/approve", None);
-    assert_eq!(status, 200);
-    let page = String::from_utf8_lossy(&page);
-    assert!(
-        page.contains("if (item[REQUEST]) return requestCard(item, current);"),
-        "the requests are drawn among the cards"
-    );
-    for unsafe_sink in ["innerHTML", "outerHTML", "insertAdjacentHTML"] {
-        assert!(!page.contains(unsafe_sink), "text only: {unsafe_sink}");
-    }
+    let (status, body) = rig.get(&format!("/ap/{id}"), None);
+    assert_eq!(status, 404, "a settled request has no approval page");
+    assert!(body.is_empty());
 }
 
 #[test]
@@ -5156,12 +3524,9 @@ fn reach_sign_in_spends_a_separate_passkey_proof_once_and_keeps_cards_unchanged(
 #[test]
 fn reach_ui_is_separate_from_the_waiting_card_list() {
     let (rig, _) = Rig::new("reach-ui", true);
-    let (_, bytes) = rig.get("/approve", None);
-    let html = String::from_utf8(bytes).unwrap();
-    assert!(html.contains("Sign in to Tailscale"));
-    assert!(html.contains("nothing ties it to you"));
-    assert!(html.contains("180 days"));
-    assert!(html.contains("loadReach()"));
+    let (_, bytes) = rig.get("/approve/plans", None);
+    let plans: Value = serde_json::from_slice(&bytes).expect("plans JSON");
+    assert!(plans.get("connectors").is_none());
     assert_eq!(
         rig.post("/approve/reach/sign-in", None, json!({"name":"node-ts"}))
             .0,
@@ -5181,4 +3546,94 @@ fn reach_ui_is_separate_from_the_waiting_card_list() {
         403
     );
     assert!(arca::action_proposal::ActionKind::from_name("reach_sign_in").is_none());
+}
+
+#[test]
+fn retired_browser_routes_never_return_a_page_or_relay_data() {
+    let (rig, key) = Rig::new("retired-browser", true);
+    let cookie = github_cookie(&rig, &key);
+    let legacy = "/approve";
+    let canvas = format!("{legacy}/canvas");
+    let routes = [
+        legacy.to_string(),
+        format!("{legacy}/"),
+        canvas.clone(),
+        format!("{canvas}/"),
+        format!("{canvas}//"),
+        format!("{canvas}%2F"),
+        format!("{legacy}%2Fcanvas"),
+        format!("{canvas}/page.css"),
+        format!("{canvas}/page.js"),
+        format!("{canvas}/snapshot"),
+        format!("{canvas}/chat"),
+        format!("{canvas}/chat/history"),
+        format!("{canvas}/%2E%2E/plans"),
+        format!("{canvas}/page.css/.."),
+        format!("{canvas}/../plans"),
+        format!("{canvas}/page%2Ecss"),
+        format!("{canvas}/page.css%2F.."),
+        format!("{canvas}%2E%2E/plans"),
+    ];
+    for proxy in [false, true] {
+        for path in &routes {
+            for cookie in [None, Some(cookie.as_str())] {
+                for method in ["GET", "HEAD", "POST"] {
+                    let (status, head, body) = rig.request_full_on(
+                        proxy,
+                        None,
+                        method,
+                        path,
+                        (method == "POST" && path.starts_with("/approve/") && path != "/approve/")
+                            .then_some(ORIGIN),
+                        b"",
+                        cookie,
+                        &[],
+                    );
+                    assert_eq!(status, 404, "{method} {path}");
+                    assert!(body.is_empty(), "{method} {path}");
+                    assert!(header_value(&head, "set-cookie").is_none());
+                    assert!(header_value(&head, "location").is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_focused_approval_link_binds_the_proposal_and_its_creation_time() {
+    let (rig, key) = Rig::new("focused-approval", true);
+    let _ = rig.waiting_action();
+    let plan = rig.action_from_page();
+    let id = plan["id"].as_str().expect("id");
+    let created = plan["createdAt"].as_u64().expect("creation time");
+    let path = format!("/ap/{id}?createdAt={created}");
+    let (status, _, body) = rig.get_full(&path, None);
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).expect("approval page");
+    assert!(html.contains(id));
+    assert!(html.contains(&key.cred_text()));
+    assert!(html.contains("textContent"));
+    for sink in ["innerHTML", "outerHTML", "insertAdjacentHTML"] {
+        assert!(!html.contains(sink), "{sink}");
+    }
+    assert_eq!(
+        rig.get(&format!("/ap/{id}?createdAt={}", created + 1), None)
+            .0,
+        404
+    );
+    assert_eq!(rig.get(&path, Some("https://elsewhere.example")).0, 403);
+    assert_eq!(rig.action_runs.load(Ordering::SeqCst), 0);
+    let statement = plan["statement"].as_str().expect("statement");
+    let signed = approval(&key, statement);
+    assert_eq!(
+        rig.post(
+            "/approve/approve",
+            Some(ORIGIN),
+            json!({"id": id, "approval": signed})
+        )
+        .0,
+        200
+    );
+    assert_eq!(rig.action_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.get(&path, None).0, 404);
 }

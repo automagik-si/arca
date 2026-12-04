@@ -61,8 +61,10 @@ impl Scratch {
             .expect("the clock is after the epoch")
             .as_nanos();
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        // Leave room for nested and staged Unix sockets under the configured temporary directory.
+        let tag = &tag[..tag.floor_char_boundary(tag.len().min(20))];
         let dir = std::env::temp_dir().join(format!(
-            "arca-plans-{tag}-{}-{nanos}-{seq}",
+            "arca-{tag}-{:x}-{nanos:x}-{seq:x}",
             std::process::id()
         ));
         fs::create_dir(&dir).expect("the scratch directory is created");

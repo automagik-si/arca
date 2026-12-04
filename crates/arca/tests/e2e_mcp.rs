@@ -1237,10 +1237,10 @@ fn unix(path: &Path) -> UnixStream {
 
 /// The paths of the approval page, each with the method the page uses.
 const PAGE_GETS: [&str; 4] = [
-    "/approve",
+    "/auth/passkeys",
     "/approve/plans",
     "/approve/passkeys",
-    "/approve/canvas",
+    "/ap/example",
 ];
 const PAGE_POSTS: [&str; 3] = [
     "/approve/decline",
@@ -1275,7 +1275,7 @@ fn the_services_socket_of_a_node_that_serves_its_approval_page_serves_mcp_alone(
     wait_for_server(&mut serve, &socket);
 
     // This node does serve its approval page: the unix socket answers it, with no token.
-    let (status, page) = raw(unix(&socket), &get("/approve"));
+    let (status, page) = raw(unix(&socket), &get("/auth/passkeys"));
     assert_eq!(status, 200);
     assert!(page.contains("<html"), "the approval page is served there");
 

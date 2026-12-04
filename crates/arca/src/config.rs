@@ -50,8 +50,8 @@ pub struct NodeConfig {
     /// domain and no certificate. It is the WebAuthn rp id and origin; it is not the host an approval statement names.
     #[serde(default)]
     pub approval_origin: Option<String>,
-    /// The loopback DSH origin the remote canvas proxies: `http://127.0.0.1:3081` by default. A literal loopback IP and port
-    /// are required; a host name, a non-loopback address, a path or https is refused before anything listens.
+    /// Accepted and validated for compatibility with existing node configurations.
+    /// Browser routes use the node's Canvas aggregate instead.
     #[serde(default = "default_canvas_origin")]
     pub canvas_origin: String,
     /// This process's serve DNS name and the owner's tailnet label, used by service publication.

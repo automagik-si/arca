@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Automagik Arca's one version. The whole repository carries it: the workspace's crates (Cargo.toml and Cargo.lock),
-# the canvas package (package.json and package-lock.json) and the installer (the ARCA_VERSION line of
+# the arca-ui and arca-dsh packages (package.json and package-lock.json) and the installer (the ARCA_VERSION line of
 # scripts/install.sh, the release it installs). Nobody writes it by hand: the release workflow
 # (.github/workflows/release.yml) works out the next one from the release tags and writes it with this script.
 #
@@ -84,7 +84,7 @@ releases() {
 # The lines that carry the version, as "<file>:<line number>", one per field. A field that cannot be found is printed
 # as "<file>:0 <what is missing>".
 fields() {
-    local file line name
+    local file line name package
     file="Cargo.toml"
     line="$(awk '/^\[/ { inside = ($0 == "[workspace.package]") } inside && /^version = "[^"]*"$/ { print NR; exit }' "$root/$file")"
     echo "$file:${line:-0} [workspace.package] version"
@@ -101,17 +101,19 @@ fields() {
         ' "$root/$file")"
         echo "$file:${line:-0} [[package]] $name version"
     done
-    for file in packages/arca-canvas-dsh/package.json packages/arca-canvas-dsh/package-lock.json; do
-        line="$(awk '/^  "version": "[^"]*",?$/ { print NR; exit }' "$root/$file")"
-        echo "$file:${line:-0} version"
+    for package in packages/arca-dsh packages/arca-ui; do
+        for file in "$package/package.json" "$package/package-lock.json"; do
+            line="$(awk '/^  "version": "[^"]*",?$/ { print NR; exit }' "$root/$file")"
+            echo "$file:${line:-0} version"
+        done
+        file="$package/package-lock.json"
+        line="$(awk '
+            /^    "": \{$/ { inside = 1; next }
+            inside && /^    \}/ { exit }
+            inside && /^      "version": "[^"]*",?$/ { print NR; exit }
+        ' "$root/$file")"
+        echo "$file:${line:-0} packages[\"\"].version"
     done
-    file="packages/arca-canvas-dsh/package-lock.json"
-    line="$(awk '
-        /^    "": \{$/ { inside = 1; next }
-        inside && /^    \}/ { exit }
-        inside && /^      "version": "[^"]*",?$/ { print NR; exit }
-    ' "$root/$file")"
-    echo "$file:${line:-0} packages[\"\"].version"
     # The installer: the one line that names the release it installs, unquoted and alone on its line. Two such lines
     # are no field: nobody could say which one the installer reads.
     file="scripts/install.sh"

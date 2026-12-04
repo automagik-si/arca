@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arca::approval_requests::{self, ApprovalRequests};
-use arca::approve_page::{Page, SetupCodeDisplay};
 use arca::config::LinkedHost;
 use arca::desired_store::EntryChange;
 use arca::handlers::{
@@ -26,6 +25,7 @@ use arca::handlers::{
 };
 use arca::kernel::{AppliedSeq, Kernel};
 use arca::linked::{self, RelayError};
+use arca::page_gate::{Page, SetupCodeDisplay};
 use arca_api::Scope;
 use arca_approval::{
     ApprovalRefusal, ApprovalVerifier, FileNonces, FileSignCounts, ForeignPasskeys, OwnerKeys,

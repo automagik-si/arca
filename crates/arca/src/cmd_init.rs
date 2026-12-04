@@ -252,7 +252,7 @@ impl Node<'_> {
         }
         if !page_is_new {
             say(&format!(
-                "  page      {origin}/approve, the page this config already names: it is kept as it is"
+                "  page      {origin}/auth/passkeys, the page this config already names: it is kept as it is"
             ));
         }
         say("");
@@ -639,7 +639,7 @@ fn enabled_report(
     passkey: bool,
     screen: bool,
 ) -> Vec<String> {
-    let url = format!("{origin}/approve");
+    let url = format!("{origin}/auth/passkeys");
     let path = config.display();
     let headline = match restarted {
         Restart::Answered(_) => {
@@ -685,9 +685,7 @@ fn enabled_report(
             "ask the node whether its approval page is open, before you type a setup code or approve anything there: arca status --config {path} --token-file TOKEN_FILE, with the path of one of this node's token files in place of TOKEN_FILE. It then says what comes next."
         )
     } else if passkey {
-        format!(
-            "ask your assistant for something. A passkey is already trusted on this node; what is proposed waits for you at {url}"
-        )
+        "ask your assistant for something. A passkey is already trusted on this node; follow the approval link in your MCP client".to_string()
     } else {
         crate::cmd_status::enrol_step(&url, &path.to_string(), screen)
     };
@@ -1317,7 +1315,7 @@ mod tests {
         assert!(asked[0].ends_with("[y/N] "));
     }
 
-    const CONFIG: &str = "/home/u/.config/arca/node.json";
+    const CONFIG: &str = "/etc/arca/node.json";
     const LOCAL: &str = "http://localhost:7471";
 
     fn nobody() -> DirectTokens {
@@ -1337,9 +1335,9 @@ mod tests {
             [
                 "Arca may now make changes on this machine: the node was restarted and says so.",
                 "No token of this node may do more than look and propose, so every change waits for your passkey.",
-                "Next: enrol your passkey: open http://localhost:7471/approve and press \"Get a setup code\". Until one is trusted, nothing can be approved.",
+                "Next: enrol your passkey: open http://localhost:7471/auth/passkeys and press \"Get a setup code\". Until one is trusted, nothing can be approved.",
                 "A database: ask your assistant for the postgres-autopg service.",
-                "More: `arca status --config /home/u/.config/arca/node.json` says what is open and what comes next; with --security, what Arca may touch and who can reach it. To go back to a node that only looks: arca init --watch-only --config /home/u/.config/arca/node.json",
+                "More: `arca status --config /etc/arca/node.json` says what is open and what comes next; with --security, what Arca may touch and who can reach it. To go back to a node that only looks: arca init --watch-only --config /etc/arca/node.json",
             ]
         );
         let text = lines.join("\n");
@@ -1363,7 +1361,7 @@ mod tests {
         let text =
             enabled_report(&answered, &nobody(), LOCAL, Path::new(CONFIG), false, false).join("\n");
         assert!(
-            text.contains("Next: enrol your passkey: this terminal has no screen, so print the setup code with: arca setup-code --config /home/u/.config/arca/node.json, and type it on the page, http://localhost:7471/approve. Until one is trusted, nothing can be approved.\n      To open the page from your own computer: ssh -o ExitOnForwardFailure=yes -L localhost:7471:127.0.0.1:7471 THIS_MACHINE (this machine's name or address in place of THIS_MACHINE), then open http://localhost:7471/approve there.\n      A phone cannot open this page:"),
+            text.contains("Next: enrol your passkey: this terminal has no screen, so print the setup code with: arca setup-code --config /etc/arca/node.json, and type it on the page, http://localhost:7471/auth/passkeys. Until one is trusted, nothing can be approved.\n      To open the page from your own computer: ssh -o ExitOnForwardFailure=yes -L localhost:7471:127.0.0.1:7471 THIS_MACHINE (this machine's name or address in place of THIS_MACHINE), then open http://localhost:7471/auth/passkeys there.\n      A phone cannot open this page:"),
             "{text}"
         );
         // A page under a name of the owner's own: no ssh line and no word about a phone, screen or not.
@@ -1387,7 +1385,7 @@ mod tests {
         let text =
             enabled_report(&answered, &nobody(), LOCAL, Path::new(CONFIG), true, true).join("\n");
         assert!(
-            text.contains("Next: ask your assistant for something. A passkey is already trusted on this node; what is proposed waits for you at http://localhost:7471/approve"),
+            text.contains("Next: ask your assistant for something. A passkey is already trusted on this node; follow the approval link in your MCP client"),
             "{text}"
         );
         assert!(!text.contains("setup code"), "{text}");
@@ -1405,7 +1403,7 @@ mod tests {
         let lines = enabled_report(&answered, &direct, LOCAL, Path::new(CONFIG), false, true);
         assert_eq!(
             lines[1],
-            "NOT every change waits for you: these tokens change things directly, with no card and no passkey: ops (doctor), boss (operator). To take one away: arca token revoke TOKEN_ID --config /home/u/.config/arca/node.json, with its id in place of TOKEN_ID"
+            "NOT every change waits for you: these tokens change things directly, with no card and no passkey: ops (doctor), boss (operator). To take one away: arca token revoke TOKEN_ID --config /etc/arca/node.json, with its id in place of TOKEN_ID"
         );
         assert!(
             !lines
@@ -1427,7 +1425,7 @@ mod tests {
         let lines = enabled_report(&closed, &nobody(), LOCAL, Path::new(CONFIG), false, true);
         assert_eq!(
             lines[2],
-            "Next: the approval page is CLOSED: address already in use. Type no setup code and approve nothing there until `arca status --config /home/u/.config/arca/node.json` says it is open."
+            "Next: the approval page is CLOSED: address already in use. Type no setup code and approve nothing there until `arca status --config /etc/arca/node.json` says it is open."
         );
 
         // A node init did not restart, or did not hear from: that is the headline, and the restart is the one step.
@@ -1435,17 +1433,17 @@ mod tests {
             (
                 Restart::NotOurs,
                 "The config now lets Arca make changes on this machine. The node takes that up when it next starts.",
-                "Next: restart the node. This is not the installer's service, so init did not: stop the node and start it again with: arca serve --config /home/u/.config/arca/node.json. Then `arca status --config /home/u/.config/arca/node.json` says what comes next.",
+                "Next: restart the node. This is not the installer's service, so init did not: stop the node and start it again with: arca serve --config /etc/arca/node.json. Then `arca status --config /etc/arca/node.json` says what comes next.",
             ),
             (
                 Restart::Failed,
                 "The config now lets Arca make changes on this machine. The node still runs on the config as it was.",
-                "Next: restart the node yourself, since `systemctl --user restart arca.service` failed when init ran it. Then `arca status --config /home/u/.config/arca/node.json` says what comes next.",
+                "Next: restart the node yourself, since `systemctl --user restart arca.service` failed when init ran it. Then `arca status --config /etc/arca/node.json` says what comes next.",
             ),
             (
                 Restart::Silent,
                 "The config now lets Arca make changes on this machine. The node was restarted and has not answered with its new mode yet.",
-                "Next: see why the node has not answered since its restart: systemctl --user status arca.service. Then `arca status --config /home/u/.config/arca/node.json` says what comes next.",
+                "Next: see why the node has not answered since its restart: systemctl --user status arca.service. Then `arca status --config /etc/arca/node.json` says what comes next.",
             ),
         ] {
             let lines =
@@ -1473,7 +1471,7 @@ mod tests {
             ));
             assert_eq!(
                 lines[2],
-                "Next: ask the node whether its approval page is open, before you type a setup code or approve anything there: arca status --config /home/u/.config/arca/node.json --token-file TOKEN_FILE, with the path of one of this node's token files in place of TOKEN_FILE. It then says what comes next."
+                "Next: ask the node whether its approval page is open, before you type a setup code or approve anything there: arca status --config /etc/arca/node.json --token-file TOKEN_FILE, with the path of one of this node's token files in place of TOKEN_FILE. It then says what comes next."
             );
             let text = lines.join("\n");
             assert!(
@@ -1497,7 +1495,7 @@ mod tests {
             [
                 "Arca now only looks on this machine: it changes nothing. The node was restarted and says so.",
                 "Nothing was removed: the Incus project arcak-svc, its bridge, the services in it and your passkeys are as they were.",
-                "More: `arca status --config /home/u/.config/arca/node.json`; with --security, what was kept and where. To let it make changes again: arca init --enable-changes --config /home/u/.config/arca/node.json",
+                "More: `arca status --config /etc/arca/node.json`; with --security, what was kept and where. To let it make changes again: arca init --enable-changes --config /etc/arca/node.json",
             ]
         );
         for restarted in [
@@ -1519,7 +1517,7 @@ mod tests {
             "The config now says watch-only. The node that is running STILL MAKES CHANGES until it is restarted: it reads its config only when it starts."
         );
         assert!(
-            lines[1].contains("arca serve --config /home/u/.config/arca/node.json"),
+            lines[1].contains("arca serve --config /etc/arca/node.json"),
             "{lines:?}"
         );
     }

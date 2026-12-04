@@ -128,52 +128,6 @@ pub(crate) fn take_local_proof(state_dir: &Path, proof: &str) -> bool {
     meta.is_file() && meta.uid() == uid && fresh && fs::remove_file(&path).is_ok()
 }
 
-/// The CSP for every `/approve` response. The inline approval script/style, sign-in script/style and error style are hashed;
-/// no inline source is allowed without its hash.
-static CSP: LazyLock<String> = LazyLock::new(|| {
-    let mut scripts = vec!["'self'".to_string()];
-    for (html, tag) in [
-        (include_str!("approve_page.html"), "script"),
-        (include_str!("canvas_signin.html"), "script"),
-        (include_str!("github_page.html"), "script"),
-    ] {
-        if let Some(hash) = inline_hash(html, tag) {
-            scripts.push(hash);
-        }
-    }
-    let mut styles = vec!["'self'".to_string()];
-    for (html, tag) in [
-        (include_str!("approve_page.html"), "style"),
-        (include_str!("canvas_signin.html"), "style"),
-        (include_str!("canvas_error.html"), "style"),
-        (include_str!("github_page.html"), "style"),
-    ] {
-        if let Some(hash) = inline_hash(html, tag) {
-            styles.push(hash);
-        }
-    }
-    format!(
-        "default-src 'none'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; \
-         base-uri 'none'; object-src 'none'; form-action 'self'; script-src {}; style-src {}",
-        scripts.join(" "),
-        styles.join(" ")
-    )
-});
-
-/// Content security policy for the approval and connection pages.
-pub fn csp() -> &'static str {
-    CSP.as_str()
-}
-
-fn inline_hash(html: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = html.find(&open)? + open.len();
-    let end = start + html[start..].find(&close)?;
-    let digest = Sha256::digest(&html.as_bytes()[start..end]);
-    Some(format!("'sha256-{}'", STANDARD.encode(digest)))
-}
-
 /// The browser routes served alongside authorization, plus the routes limited to the local socket.
 pub(crate) struct PageRoutes {
     pub direct: axum::Router,
@@ -191,26 +145,76 @@ pub(crate) struct PageAttachments {
     pub gate: Option<PageGate>,
 }
 
+const PASSKEYS: &str = include_str!("passkeys.html");
+const FOCUSED_APPROVAL: &str = include_str!("focused_approval.html");
+const GITHUB_SIGN_IN: &str = include_str!("github_signin.html");
+
+/// Browser policy for the node's passkey and GitHub flows.
+pub fn csp() -> &'static str {
+    static CSP: LazyLock<String> = LazyLock::new(|| {
+        let sources = |tag| {
+            [
+                include_str!("github_page.html"),
+                GITHUB_SIGN_IN,
+                PASSKEYS,
+                FOCUSED_APPROVAL,
+            ]
+            .into_iter()
+            .filter_map(|html| inline_hash(html, tag))
+            .collect::<Vec<_>>()
+            .join(" ")
+        };
+        format!(
+            "default-src 'none'; connect-src 'self'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; \
+             base-uri 'none'; object-src 'none'; form-action 'self'; script-src 'self' {}; style-src 'self' {}",
+            sources("script"),
+            sources("style"),
+        )
+    });
+    CSP.as_str()
+}
+
+fn inline_hash(html: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = html.find(&open)? + open.len();
+    let end = start + html[start..].find(&close)?;
+    let digest = Sha256::digest(&html.as_bytes()[start..end]);
+    Some(format!("'sha256-{}'", STANDARD.encode(digest)))
+}
+
+mod browser;
+
+pub use browser::{APPROVAL_PATH, PASSKEYS_PATH, Page, router, router_with};
+
+/// Builds the browser link for an approval. Action ids can recur, so their creation time identifies the proposal.
+pub(crate) fn approval_link(origin: &str, id: &str, created_at: u64) -> String {
+    let mut link = format!("{origin}{APPROVAL_PATH}/{id}");
+    if created_at != 0 {
+        link.push_str(&format!("?createdAt={created_at}"));
+    }
+    link
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn csp_hashes_every_inline_source_and_forbids_unsafe_inline() {
+    fn the_browser_policy_hashes_every_inline_source() {
         let policy = csp();
         assert!(!policy.contains("unsafe-inline"));
-        for (html, tag) in [
-            (include_str!("approve_page.html"), "script"),
-            (include_str!("approve_page.html"), "style"),
-            (include_str!("canvas_signin.html"), "script"),
-            (include_str!("canvas_signin.html"), "style"),
-            (include_str!("canvas_error.html"), "style"),
-            (include_str!("github_page.html"), "script"),
-            (include_str!("github_page.html"), "style"),
+        for html in [
+            include_str!("github_page.html"),
+            GITHUB_SIGN_IN,
+            PASSKEYS,
+            FOCUSED_APPROVAL,
         ] {
-            let hash = inline_hash(html, tag).expect("an inline source");
-            assert!(policy.contains(&hash), "{tag} hash is in the CSP");
+            for tag in ["style", "script"] {
+                let hash = inline_hash(html, tag).expect("an inline source");
+                assert!(policy.contains(&hash), "{tag} is allowed by its exact hash");
+            }
+            assert!(!html.contains("style=\""));
         }
-        assert!(!include_str!("approve_page.html").contains("style=\""));
     }
 }

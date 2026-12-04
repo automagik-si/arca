@@ -78,7 +78,7 @@ pub fn setup_code(flags: &Flags) -> Result<Option<Value>, Failure> {
         .get("expiresInSeconds")
         .and_then(Value::as_u64)
         .unwrap_or_default();
-    let page = format!("{origin}/approve");
+    let page = format!("{origin}/auth/passkeys");
     eprintln!(
         "arca: type this code on the approval page ({page}) within {} minute(s). It works once, for the first passkey only.",
         seconds.div_ceil(60).max(1)

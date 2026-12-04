@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review approval · Arca</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<style>
+body { max-width: 40rem; margin: 3rem auto; padding: 0 1rem; background: var(--bg); color: var(--text); font: 1rem var(--font-body), system-ui; }
+h1, h2, button { font-family: var(--font-head), system-ui; }
+label { display: block; margin-top: 1rem; }
+input, button { padding: .5rem; font-size: 1rem; }
+dd { margin: 0 0 .75rem; overflow-wrap: anywhere; }
+#enroll-code { font-size: 2rem; }
+</style>
+</head>
+<body data-credential-ids="__ARCA_CREDENTIAL_IDS__" data-approval="__ARCA_FOCUSED_APPROVAL__">
+<main>
+<h1>Review approval</h1>
+<h2 id="summary"></h2>
+<p><code id="enroll-code" hidden></code></p>
+<p id="uses" hidden></p>
+<p id="undo" hidden></p>
+<p id="machine" hidden></p>
+<details><summary>Details</summary><dl id="changes"></dl></details>
+<button id="approve" type="button" disabled>Confirm with your passkey</button>
+<button id="decline" type="button" hidden>Decline</button>
+<p><a href="/auth/passkeys">Manage passkeys</a></p>
+<p id="status" role="status" aria-live="polite"></p>
+</main>
+<script>
+const enc = new TextEncoder();
+const APPROVAL_PREFIX = "arca-kernel-approval/v1\narca-kernel-approve\n";
+const NO_PASSKEY = "No Arca passkey was used. If you closed the prompt, try again. If this keeps happening, this device has no passkey Arca knows.";
+const trustedIds = JSON.parse(document.body.dataset.credentialIds || "[]");
+const allowCredentials = trustedIds.map((id) => ({ type: "public-key", id: fromB64url(id) }));
+function fromB64url(value) {
+  const text = atob(value.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(text, (c) => c.charCodeAt(0));
+}
+function b64(bytes) {
+  let text = "";
+  for (const byte of bytes) text += String.fromCharCode(byte);
+  return btoa(text);
+}
+
+// The alg a passkey proof names, from its signature: an ES256 signature is a DER SEQUENCE of at most 72 bytes, and an
+// RS256 one is as long as its RSA modulus, 256 bytes or more.
+function passkeyProofAlg(signature) {
+  return signature.byteLength > 72 ? "RS256" : "ES256";
+}
+
+function b64url(bytes) {
+  return b64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function status(text, tone) {
+  const target = document.getElementById("status");
+  target.textContent = text;
+  target.dataset.tone = tone || "";
+}
+
+function challengeOf(statement) {
+  return crypto.subtle.digest("SHA-256", enc.encode(APPROVAL_PREFIX + statement));
+}
+
+// The passkey's proof over `statement`. With the card's `challenge` computed when the list loaded, nothing is awaited
+// before credentials.get: Safari carries the tap into the passkey prompt only then, and a later tap otherwise brings no
+// prompt at all.
+async function trustedProof(statement, challenge) {
+  if (!allowCredentials.length) {
+    throw new Error(NO_PASSKEY);
+  }
+  const credential = await navigator.credentials.get({
+    publicKey: {
+      challenge: challenge || await challengeOf(statement),
+      rpId: location.hostname,
+      userVerification: "required",
+      timeout: 60000,
+      allowCredentials,
+    },
+  });
+  if (!credential) throw new Error("no passkey was selected");
+  const response = credential.response;
+  const proof = {
+    alg: passkeyProofAlg(response.signature),
+    authenticatorData: b64url(new Uint8Array(response.authenticatorData)),
+    clientDataJSON: b64url(new Uint8Array(response.clientDataJSON)),
+    credentialId: b64url(new Uint8Array(credential.rawId)),
+    kind: "webauthn",
+    signature: b64url(new Uint8Array(response.signature)),
+    v: 1,
+  };
+  return proof;
+}
+
+
+const card = JSON.parse(document.body.dataset.approval);
+document.getElementById("summary").textContent = card.summary;
+if (card.enrollCode) {
+  const code = document.getElementById("enroll-code");
+  code.textContent = card.enrollCode;
+  code.hidden = false;
+}
+for (const detail of card.details) {
+  const term = document.createElement("dt");
+  const description = document.createElement("dd");
+  term.textContent = detail.label;
+  description.textContent = detail.value;
+  document.getElementById("changes").append(term, description);
+}
+for (const [field, label] of [["uses", "Uses"], ["undo", "To undo"], ["host", "Machine"]]) {
+  if (typeof card[field] !== "string" || !card[field]) continue;
+  const node = document.getElementById(field === "host" ? "machine" : field);
+  node.textContent = label + " " + card[field];
+  node.hidden = false;
+}
+const button = document.getElementById("approve");
+const decline = document.getElementById("decline");
+decline.hidden = !card.canDecline;
+let challenge;
+if (!allowCredentials.length) {
+  status("Set up your passkey first.", "warn");
+} else if (card.statement) {
+  challengeOf(card.statement).then((bytes) => {
+    challenge = bytes;
+    button.disabled = false;
+  }).catch(() => status("Could not prepare the passkey challenge.", "bad"));
+} else {
+  button.disabled = false;
+}
+
+async function post(path, body) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    if (result.refusal === "Expired") throw new Error("This approval expired. Open the approval link again for a fresh challenge.");
+    throw new Error(result.message || result.refusal || "Approval refused.");
+  }
+  return result;
+}
+
+const target = { id: card.id };
+if (card.host) target.host = card.host;
+
+async function decide(approve) {
+  button.disabled = decline.disabled = true;
+  try {
+    if (!approve) {
+      await post(card.request ? "/approve/requests/deny" : "/approve/decline", target);
+      status("Declined.", "ok");
+      return;
+    }
+    if (card.statement) {
+      const proof = await trustedProof(card.statement, challenge);
+      const approval = b64(enc.encode(card.statement)) + "." + b64(enc.encode(JSON.stringify(proof)));
+      await post("/approve/approve", { ...target, approval });
+    } else {
+      const begin = card.host ? { ...target, card: card.request } : target;
+      const { statement } = await post("/approve/requests/begin", begin);
+      const proof = await trustedProof(statement);
+      await post("/approve/requests/approve", { ...target, statement, proof });
+    }
+    status("Approved. Return to your MCP client.", "ok");
+  } catch (error) {
+    status(error.name === "NotAllowedError" ? NO_PASSKEY : error.message, "bad");
+    button.disabled = !allowCredentials.length;
+    decline.disabled = false;
+  }
+}
+
+button.addEventListener("click", () => void decide(true));
+decline.addEventListener("click", () => void decide(false));
+</script>
+</body>
+</html>

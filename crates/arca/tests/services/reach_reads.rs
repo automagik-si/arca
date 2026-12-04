@@ -66,12 +66,12 @@ impl PageRig {
         status(&rig, "NeedsLogin");
         connect(&rig, &ssh, Some("node-ts")).unwrap();
         let before_execs = status_execs(&rig);
-        let page = arca::approve_page::Page::new(
+        let page = arca::page_gate::Page::new(
             webauthn::ORIGIN.into(),
             rig.kernel.clone(),
             clock_fn,
             rig.dir.clone(),
-            Arc::new(arca::approve_page::DesktopDisplay),
+            Arc::new(arca::page_gate::DesktopDisplay),
         )
         .with_reach(reads);
         let runtime = tokio::runtime::Runtime::new().unwrap();

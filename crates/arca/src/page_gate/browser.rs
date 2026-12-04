@@ -1,76 +1,36 @@
-//! The owner approval page: an open view of the waiting plans, one passkey approval POST, one registration POST, and the
-//! setup-code path that trusts the first passkey from the page and the machine's own screen.
-//!
-//! The page routes are mounted only when `approvalOrigin` is configured. They sit outside the MCP bearer check and outside
-//! the MCP `Origin` refusal: GETs admit no `Origin` or the exact configured one, and POSTs admit only the exact configured
-//! one, before any body is read. The canvas chat POST is the one exception: with no `Origin`, it accepts a browser's
-//! `Sec-Fetch-Site: same-origin`. `/mcp` and every other MCP route keep refusing every `Origin`; `crates/arca-mcp/src/http.rs`
-//! is unchanged, and this router is merged into its result in `cmd_serve`.
-//!
-//! `approvalOrigin` is the page origin and the WebAuthn rp id. It is not the host an approval statement names: the statement
-//! host stays `approval_host(&cfg)`. The origin is `https://` and a host name, or `http://localhost:<port>`, the page of a
-//! node on its own machine's loopback listener, whose rp id is `localhost`.
-//!
-//! The setup code reaches the owner on the machine's own screen, or on a terminal of the node's own user: the unix
-//! socket, and no other listener, carries `POST /local/setup-code` (see [`Page::local_router`]), which `arca setup-code`
-//! calls. It answers only a caller who has just made a file in the node's state directory, which nobody but the node's
-//! user can, and a peer on a forwarded socket cannot.
-//!
-//! With an owner approval request store (`Page::with_approval_requests`), the page lists the requests agents made with
-//! `owner_approval_request` in their own section, as data, and approves one with one tap: `POST /approve/requests/begin`
-//! mints the statement, the passkey signs it, and `POST /approve/requests/approve` takes the request id, that statement and
-//! the proof (see `crate::approval_requests`). `POST /approve/requests/deny` declines one without a passkey.
-//!
-//! With `approval.linkedHosts`, the page also lists waiting proposals, delete plans and owner requests of other kernels on this
-//! machine and relays the owner's signed approval (or an action's decline) for one of them to that kernel over its own
-//! socket (see `crate::linked`). The page never checks or spends another kernel's approval, and never asks its own kernel
-//! about another kernel's id.
-//!
-//! Every approval and decline from the page writes one log line on this host with its outcome code alone (`approved`,
-//! `refused <code>`, `unreachable`, `declined`), never the statement or the proof.
+//! Browser approval APIs, passkey management and GitHub callbacks.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::Mutex;
 
+use super::*;
 use arca_approval::passkey::{STATE_PASSKEYS_FILE, format_passkey_line};
 use arca_approval::{
     ARCA_NAMESPACE, ArcaAction, PasskeyAlg, PasskeyLine, load_state_passkeys, parse_passkeys,
 };
 use arca_kernel::canon::canonical_json;
-use arca_mcp::CallError;
-use axum::body::{Body, Bytes, to_bytes};
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path as RoutePath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, any, get, post};
 use axum::{Json, Router};
-use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use serde_json::{Value, json};
-use tokio::sync::Semaphore;
-use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::ReceiverStream;
+use serde_json::json;
 
 use crate::approval_requests::{
     ApprovalRequests, PageRefusal, linked_card_statement, passkey_summary,
 };
-use crate::canvas::{self, Canvas};
 use crate::config::LinkedHost;
+use crate::github_session::GitHubSessions;
 use crate::handlers::{
     ActionExecutor, Clock, action_statement, approve_plan, decline_plan, fresh_nonce, iso_utc,
     list_plans, plan_statement, run_approved_action,
 };
 use crate::kernel::Kernel;
 use crate::linked::{self, RelayError};
-use crate::page_gate::take_local_proof;
-pub use crate::page_gate::{
-    DesktopDisplay, LOCAL_PROOF_LEN, LOCAL_PROOF_PREFIX, LOCAL_SETUP_CODE_PATH, PAGE_CLOSED,
-    PageGate, ReachReads, ReachSignInRead, SetupCodeDisplay, rp_id_of,
-};
 use crate::passkey_change::{self, write_state_bytes};
 use crate::peer_sync::PeerSyncer;
 
@@ -108,8 +68,7 @@ struct PageState {
     display: Arc<dyn SetupCodeDisplay>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
     trust_forwarded_for: bool,
-    canvas: Arc<Canvas>,
-    chat_slots: Arc<Semaphore>,
+    github_sessions: Arc<GitHubSessions>,
     actions: ActionExecutor,
     linked: Arc<Vec<LinkedHost>>,
     /// How long the relay waits for each linked action card's approval, by `host\nid`, as the last listing read its action
@@ -266,7 +225,7 @@ impl Page {
             .lock()
             .map(|kernel| kernel.owner_passkey_lines())
             .unwrap_or_default();
-        let origin_for_canvas = origin.clone();
+        let github_sessions = Arc::new(GitHubSessions::new(origin.clone()));
         Self {
             state: PageState {
                 origin,
@@ -279,14 +238,7 @@ impl Page {
                 display,
                 log: Arc::new(|line| eprintln!("{line}")),
                 trust_forwarded_for: false,
-                canvas: Arc::new(
-                    Canvas::new(
-                        origin_for_canvas.clone(),
-                        &crate::config::default_canvas_origin(),
-                    )
-                    .expect("the default canvas origin is loopback"),
-                ),
-                chat_slots: Arc::new(Semaphore::new(canvas::CHAT_CONCURRENCY)),
+                github_sessions,
                 actions: ActionExecutor::default(),
                 linked: Arc::new(Vec::new()),
                 linked_waits: Arc::new(Mutex::new(HashMap::new())),
@@ -302,8 +254,6 @@ impl Page {
         }
     }
 
-    /// Supplies the handlers an approved action runs through. `cmd_serve` passes the same handler set the MCP door holds;
-    /// tests may pass a fake. Without them an action proposal can still be listed and declined, but not approved.
     /// Closes the page while `gate` says why: every page route, and the terminal's setup code, answer 503 with the
     /// gate's words and do nothing else. Without a gate the page is always open.
     pub fn with_gate(mut self, gate: PageGate) -> Self {
@@ -318,7 +268,7 @@ impl Page {
         self
     }
 
-    /// Serves the owner's GitHub page (`/approve/github`) for `signer`, behind the canvas passkey session.
+    /// Enables GitHub linking behind a passkey session.
     pub fn with_github(mut self, signer: crate::github_signer::Signer) -> Self {
         self.state.github = Some(signer);
         self
@@ -330,6 +280,7 @@ impl Page {
         self
     }
 
+    /// Supplies the same action handlers the MCP door uses.
     pub fn with_actions(mut self, actions: ActionExecutor) -> Self {
         self.state.actions = actions;
         self
@@ -365,32 +316,6 @@ impl Page {
         self
     }
 
-    /// Replaces the loopback DSH origin. `cmd_serve` passes the validated `canvasOrigin`; tests pass a fresh loopback fake.
-    pub fn with_canvas_origin(mut self, origin: &str) -> Self {
-        self.state.canvas = Arc::new(
-            Canvas::new(self.state.origin.clone(), origin).expect("canvasOrigin is validated"),
-        );
-        self
-    }
-
-    /// Replaces the chat stream idle and total caps. Tests use short values; `serve` keeps the sixty-second and ten-minute
-    /// caps. Call it after [`Page::with_canvas_origin`], which builds a fresh canvas state.
-    pub fn with_chat_timeouts(mut self, idle: Duration, total: Duration) -> Self {
-        self.state.canvas = Arc::new(
-            self.state
-                .canvas
-                .as_ref()
-                .clone()
-                .with_chat_timeouts(idle, total),
-        );
-        self
-    }
-
-    /// The canvas state, for a sign-in test to issue a session directly.
-    pub fn canvas(&self) -> &Canvas {
-        &self.state.canvas
-    }
-
     /// The router of the unix socket alone: `POST /local/setup-code`, the setup code for a terminal of the node's own
     /// user. It shares this binding's setup state, so the code it answers with is the one the page then takes. No TCP
     /// listener and no services socket may carry it: it has no bearer check and no `Origin` rule of the page's, only
@@ -418,7 +343,9 @@ impl Page {
             };
         let mut router = Router::new();
         for (path, route) in [
-            ("/approve", get(page)),
+            (PASSKEYS_PATH, get(passkey_setup)),
+            (APPROVAL_PATH, get(approval_entry)),
+            ("/ap/{id}", get(focused_approval)),
             ("/approve/plans", get(plans)),
             ("/approve/reach", get(reach)),
             ("/approve/reach/sign-in", post(reach_sign_in)),
@@ -434,19 +361,13 @@ impl Page {
             ("/approve/register", post(register)),
             ("/approve/passkeys", get(passkeys)),
             ("/approve/passkeys/change", post(passkey_change)),
-            (canvas::PAGE_PATH, get(canvas_page).post(canvas_sign_in)),
-            (canvas::CSS_PATH, get(canvas_css)),
-            (canvas::JS_PATH, get(canvas_js)),
-            (canvas::SNAPSHOT_PATH, get(canvas_snapshot)),
-            (canvas::CHAT_PATH, post(canvas_chat)),
-            (canvas::CHAT_HISTORY_PATH, get(canvas_history)),
         ] {
             router = both(router, path, route);
         }
         if state.github.is_some() {
             use crate::github_page as gh;
             for (path, route) in [
-                (gh::PAGE_PATH, get(github_view).post(canvas_sign_in)),
+                (gh::PAGE_PATH, get(github_view).post(github_session_sign_in)),
                 (gh::DEVICE_PATH, post(github_device)),
                 (gh::APP_PATH, post(github_app)),
                 (gh::PUSH_PATH, post(github_push)),
@@ -456,7 +377,7 @@ impl Page {
                 (gh::CREATED_PATH, get(github_created)),
                 (
                     gh::INSTALLED_PATH,
-                    get(github_installed).post(canvas_sign_in),
+                    get(github_installed).post(github_session_sign_in),
                 ),
             ] {
                 router = both(router, path, route);
@@ -478,13 +399,13 @@ impl Page {
     }
 }
 
-impl crate::page_gate::PageRoutes {
-    pub(crate) fn legacy(
+impl PageRoutes {
+    pub(crate) fn new(
         cfg: &crate::config::NodeConfig,
         config_path: &Path,
         kernel: Arc<Mutex<Kernel>>,
         clock: Clock,
-        attachments: crate::page_gate::PageAttachments,
+        attachments: PageAttachments,
     ) -> Option<Self> {
         let origin = cfg.approval_origin.clone()?;
         let mut page = Page::new(
@@ -494,7 +415,6 @@ impl crate::page_gate::PageRoutes {
             cfg.state_dir.clone(),
             Arc::new(DesktopDisplay),
         )
-        .with_canvas_origin(&cfg.canvas_origin)
         .with_actions(attachments.actions)
         .with_reach(attachments.reach)
         .with_approval_requests(attachments.requests)
@@ -570,8 +490,7 @@ const NAVIGATION_FORMS: [&str; 5] = [
 ];
 
 /// The page's Origin rule, before any body is read: a POST needs the exact configured Origin; a GET needs none or the exact
-/// one. The canvas chat POST also accepts a browser's `Sec-Fetch-Site: same-origin` when no Origin is sent. A present but
-/// non-text Origin is never treated as missing, and a foreign Origin is always 403.
+/// one. A present but non-text Origin is never treated as missing, and a foreign Origin is always 403.
 ///
 /// One more POST passes, on the GitHub page's own forms ([`NAVIGATION_FORMS`]) only: `Origin: null` together with
 /// `Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document` (issue 325). Every page here
@@ -600,7 +519,6 @@ async fn origin_rule(
     let same_origin_fetch = fetch("sec-fetch-site") == Some("same-origin");
     let path = request.uri().path();
     let path = path.strip_suffix('/').unwrap_or(path);
-    let chat = path == canvas::CHAT_PATH;
     let page_form = state.github.is_some()
         && NAVIGATION_FORMS.contains(&path)
         && origin == Some(Some("null"))
@@ -608,7 +526,7 @@ async fn origin_rule(
         && fetch("sec-fetch-mode") == Some("navigate")
         && fetch("sec-fetch-dest") == Some("document");
     let allowed = if request.method() == Method::POST {
-        origin_valid || (chat && !origin_present && same_origin_fetch) || page_form
+        origin_valid || page_form
     } else {
         origin_valid || !origin_present
     };
@@ -646,8 +564,7 @@ fn not_from_this_page(fetch_metadata: bool) -> Response {
     response
 }
 
-/// Headers on every `/approve` response, including the existing approval page, refusals and the proxied canvas. No response,
-/// including a 403 or 404, is cacheable.
+/// Every approval response, including a refusal, is served without caching.
 async fn security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -674,18 +591,146 @@ async fn security_headers(request: Request, next: Next) -> Response {
     response
 }
 
-async fn page(State(state): State<Arc<PageState>>) -> Response {
-    let ids = trusted_credential_ids(&state);
-    let body = render_credentials(include_str!("approve_page.html"), &ids).replace(
-        "__ARCA_SETUP_COMMAND__",
-        &escape_attribute(&state.setup_command),
+/// Browser entry point for setup and changes to the node's trusted passkeys.
+pub const PASSKEYS_PATH: &str = "/auth/passkeys";
+/// Prefix of an individual approval link returned by the node.
+pub const APPROVAL_PATH: &str = "/ap";
+
+async fn passkey_setup(State(state): State<Arc<PageState>>) -> Response {
+    html_response(
+        render_credentials(PASSKEYS, &trusted_credential_ids(&state)).replace(
+            "__ARCA_SETUP_COMMAND__",
+            &escape_attribute(&state.setup_command),
+        ),
+    )
+}
+
+async fn approval_entry() -> Response {
+    html_response(
+        r#"<!doctype html><html lang="en"><meta charset="utf-8"><title>Arca approvals</title>
+         <h1>Arca approvals</h1><p>Open the approval link from your MCP client.</p>
+         <p><a href="/auth/passkeys">Manage passkeys</a></p></html>"#,
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApprovalLink {
+    created_at: Option<u64>,
+    host: Option<String>,
+}
+
+async fn focused_approval(
+    State(state): State<Arc<PageState>>,
+    RoutePath(id): RoutePath<String>,
+    Query(link): Query<ApprovalLink>,
+) -> Response {
+    let now = (state.clock)();
+    let card = if let Some(host) = &link.host {
+        let Some(linked) = state.linked.iter().find(|node| &node.name == host).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let Ok(cards) = tokio::task::spawn_blocking(move || linked_cards(&[linked], now)).await
+        else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        if let Ok(mut waits) = state.linked_waits.lock() {
+            keep_waits(&mut waits, &cards.plans, &cards.hosts);
+        }
+        if crate::approval_requests::valid_id(&id) {
+            cards
+                .requests
+                .iter()
+                .find(|request| request["id"] == id && request["state"] == "pending")
+                .map(|request| focused_request(&id, request))
+        } else {
+            focused_plan(&id, &link, &cards.plans)
+        }
+    } else {
+        let Ok(kernel) = state.kernel.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        if crate::approval_requests::valid_id(&id) {
+            state
+                .requests
+                .as_ref()
+                .and_then(|requests| requests.view(&kernel, &id, now))
+                .filter(|request| request["state"] == "pending")
+                .map(|request| focused_request(&id, &request))
+        } else {
+            let Ok(listing) = list_plans(&kernel, now, true) else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            focused_plan(
+                &id,
+                &link,
+                listing["plans"].as_array().map_or(&[], Vec::as_slice),
+            )
+        }
+    };
+    let Some(card) = card else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let html = render_credentials(FOCUSED_APPROVAL, &trusted_credential_ids(&state)).replace(
+        "__ARCA_FOCUSED_APPROVAL__",
+        &escape_attribute(&card.to_string()),
     );
-    let mut response = body.into_response();
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    response
+    html_response(html)
+}
+
+fn focused_plan(id: &str, link: &ApprovalLink, plans: &[Value]) -> Option<Value> {
+    let plan = plans.iter().find(|plan| {
+        plan_id(plan) == Some(id)
+            && link
+                .created_at
+                .is_none_or(|at| plan["createdAt"].as_u64() == Some(at))
+    })?;
+    let action = plan["kind"] == "action";
+    let (summary, details) = if action {
+        let mut details = plan["details"].as_array().cloned().unwrap_or_default();
+        details.extend([
+            json!({ "label": "Action", "value": plan["action"] }),
+            json!({ "label": "Target", "value": id }),
+            json!({ "label": "Fingerprint", "value": plan["argsDigest"] }),
+        ]);
+        (plan["summary"].clone(), json!(details))
+    } else {
+        (
+            json!("Delete the objects in this plan"),
+            json!([
+                { "label": "Entry", "value": plan["entry"] },
+                { "label": "Objects", "value": plan["objects"].to_string() },
+            ]),
+        )
+    };
+    Some(json!({
+        "id": id, "summary": summary, "details": details, "statement": plan["statement"],
+        "host": link.host, "canDecline": action, "uses": plan["uses"], "undo": plan["undo"],
+    }))
+}
+
+fn focused_request(id: &str, request: &Value) -> Value {
+    let fields = &request["fields"];
+    let action = fields["action"].as_str().unwrap_or("Review");
+    let target = fields["target"].as_str().unwrap_or_default();
+    let (summary, enroll_code) = if action == "enroll" {
+        let service = request["args"]["service"].as_str().unwrap_or_default();
+        (
+            format!("Make the person showing this code an owner of {service}"),
+            Some(target),
+        )
+    } else {
+        (format!("Approve the request to {action} {target}"), None)
+    };
+    let details = [
+        json!({ "label": "Target", "value": fields["target"] }),
+        json!({ "label": "Arguments", "value": request["args"].to_string() }),
+        json!({ "label": "Requested by", "value": request["requester"]["name"] }),
+    ];
+    json!({
+        "id": id, "summary": summary, "details": details, "enrollCode": enroll_code,
+        "host": request["linkedHost"], "request": request, "canDecline": true,
+    })
 }
 
 async fn not_found() -> StatusCode {
@@ -736,7 +781,7 @@ async fn github_view(
         return StatusCode::NOT_FOUND.into_response();
     };
     let now = (state.clock)();
-    let Some(credential) = state.canvas.session(&headers, now) else {
+    let Some(credential) = state.github_sessions.session(&headers, now) else {
         return github_sign_in(&state);
     };
     let caller = github_caller(&credential);
@@ -749,16 +794,10 @@ async fn github_view(
 /// The GitHub page's passkey sign-in. Its script signs in at the address it is on and loads it again, so a return from
 /// GitHub that needs the session goes on after it.
 fn github_sign_in(state: &PageState) -> Response {
-    let ids = trusted_credential_ids(state);
-    canvas_html(
-        render_credentials(canvas::SIGN_IN_PAGE, &ids)
-            .replace("<title>Automagik Arca canvas</title>", "<title>Arca: GitHub runners</title>")
-            .replace("<h1>Arca canvas</h1>", "<h1>GitHub runners</h1>")
-            .replace(
-                "<p>Sign in with the passkey you use for Arca. It views the canvas; it approves nothing.</p>",
-                "<p>Sign in with the passkey you use for Arca to connect GitHub runners and see their connections.</p>",
-            ),
-    )
+    html_response(render_credentials(
+        GITHUB_SIGN_IN,
+        &trusted_credential_ids(state),
+    ))
 }
 
 /// The signed-in caller and the form of a GitHub page POST; `None` when no passkey session came with it.
@@ -767,7 +806,7 @@ fn github_form(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Option<(String, HashMap<String, String>)> {
-    let credential = state.canvas.session(headers, (state.clock)())?;
+    let credential = state.github_sessions.session(headers, (state.clock)())?;
     let text = String::from_utf8_lossy(body);
     Some((
         github_caller(&credential),
@@ -924,7 +963,7 @@ async fn github_installed(
     let query = crate::github_page::parse_form(uri.query().unwrap_or(""));
     let here = github_here(&state);
     let ids = trusted_credential_ids(&state);
-    let credential = state.canvas.session(&headers, (state.clock)());
+    let credential = state.github_sessions.session(&headers, (state.clock)());
     let caller = credential
         .as_deref()
         .map_or_else(|| "github".to_string(), github_caller);
@@ -935,60 +974,54 @@ async fn github_installed(
     crate::github_page::installed(&ctx, &query, credential.is_some()).await
 }
 
-async fn canvas_page(State(state): State<Arc<PageState>>, headers: HeaderMap) -> Response {
-    let now = (state.clock)();
-    if state.canvas.session(&headers, now).is_some() {
-        return canvas_html(canvas::CANVAS_PAGE);
-    }
-    let ids = trusted_credential_ids(&state);
-    canvas_html(render_credentials(canvas::SIGN_IN_PAGE, &ids))
-}
-
-async fn canvas_sign_in(State(state): State<Arc<PageState>>, body: Bytes) -> Response {
+async fn github_session_sign_in(State(state): State<Arc<PageState>>, body: Bytes) -> Response {
     let now = (state.clock)();
     let value: Value = if body.is_empty() {
         json!({})
     } else {
         match serde_json::from_slice(&body) {
             Ok(value) => value,
-            Err(_) => return canvas_failure(&state, StatusCode::BAD_REQUEST, "request"),
+            Err(_) => return sign_in_failure(&state, StatusCode::BAD_REQUEST, "request"),
         }
     };
     let Some(object) = value.as_object() else {
-        return canvas_failure(&state, StatusCode::BAD_REQUEST, "request");
+        return sign_in_failure(&state, StatusCode::BAD_REQUEST, "request");
     };
     if object.is_empty() {
-        let Some(statement) = state.canvas.issue_challenge(now) else {
-            return canvas_json(
+        let Some(statement) = state.github_sessions.issue_challenge(now) else {
+            return json_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 rate_body("Too many sign-in challenges", None),
             );
         };
-        return canvas_json(StatusCode::OK, json!({ "statement": statement }));
+        return json_response(StatusCode::OK, json!({ "statement": statement }));
     }
     let Some(statement) = object.get("statement").and_then(Value::as_str) else {
-        return canvas_failure(&state, StatusCode::BAD_REQUEST, "request");
+        return sign_in_failure(&state, StatusCode::BAD_REQUEST, "request");
     };
     let Some(proof) = object.get("proof") else {
-        return canvas_failure(&state, StatusCode::BAD_REQUEST, "request");
+        return sign_in_failure(&state, StatusCode::BAD_REQUEST, "request");
     };
-    let Some(parsed) = state.canvas.parse_statement(statement, now) else {
-        return canvas_failure(&state, StatusCode::FORBIDDEN, "statement");
+    let Some(parsed) = state.github_sessions.parse_statement(statement, now) else {
+        return sign_in_failure(&state, StatusCode::FORBIDDEN, "statement");
     };
     // Required order: spend the exact live challenge before any signature work. A missing challenge costs this map lookup and
     // no verify at all.
-    if !state.canvas.spend_challenge(&parsed, statement, now) {
-        return canvas_failure(&state, StatusCode::FORBIDDEN, "challenge");
+    if !state
+        .github_sessions
+        .spend_challenge(&parsed, statement, now)
+    {
+        return sign_in_failure(&state, StatusCode::FORBIDDEN, "challenge");
     }
     let Some(proof_bytes) = canonical_json(proof).ok() else {
-        return canvas_failure(&state, StatusCode::FORBIDDEN, "proof");
+        return sign_in_failure(&state, StatusCode::FORBIDDEN, "proof");
     };
     let (verified, known) = match state.kernel.lock() {
         Ok(kernel) => (
             kernel.verify_passkey(ARCA_NAMESPACE, statement.as_bytes(), proof_bytes.as_bytes()),
             credential_known(&kernel, proof),
         ),
-        Err(_) => return canvas_failure(&state, StatusCode::INTERNAL_SERVER_ERROR, "verify"),
+        Err(_) => return sign_in_failure(&state, StatusCode::INTERNAL_SERVER_ERROR, "verify"),
     };
     let credential = match verified {
         Ok(credential) => credential,
@@ -998,112 +1031,20 @@ async fn canvas_sign_in(State(state): State<Arc<PageState>>, body: Bytes) -> Res
                 crate::handlers::refusal_code(&refusal),
                 if known { "known" } else { "unknown" }
             );
-            return canvas_failure(&state, StatusCode::FORBIDDEN, &class);
+            return sign_in_failure(&state, StatusCode::FORBIDDEN, &class);
         }
     };
-    let Some(cookie) = state.canvas.issue_session(&credential, now) else {
-        return canvas_failure(&state, StatusCode::INTERNAL_SERVER_ERROR, "session");
+    let Some(cookie) = state.github_sessions.issue_session(&credential, now) else {
+        return sign_in_failure(&state, StatusCode::INTERNAL_SERVER_ERROR, "session");
     };
-    let mut response = canvas_json(StatusCode::OK, json!({ "signedIn": true }));
+    let mut response = json_response(StatusCode::OK, json!({ "signedIn": true }));
     response.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_str(&cookie).expect("the canvas cookie is a header value"),
+        HeaderValue::from_str(&cookie).expect("the GitHub cookie is a header value"),
     );
     response
 }
 
-async fn canvas_css(State(state): State<Arc<PageState>>, headers: HeaderMap) -> Response {
-    canvas_asset(
-        &state,
-        &headers,
-        canvas::DSH_CSS_PATH,
-        "text/css; charset=utf-8",
-    )
-    .await
-}
-
-async fn canvas_js(State(state): State<Arc<PageState>>, headers: HeaderMap) -> Response {
-    canvas_asset(
-        &state,
-        &headers,
-        canvas::DSH_JS_PATH,
-        "text/javascript; charset=utf-8",
-    )
-    .await
-}
-
-async fn canvas_snapshot(State(state): State<Arc<PageState>>, headers: HeaderMap) -> Response {
-    canvas_asset(
-        &state,
-        &headers,
-        canvas::DSH_SNAPSHOT_PATH,
-        "application/json; charset=utf-8",
-    )
-    .await
-}
-
-async fn canvas_history(State(state): State<Arc<PageState>>, headers: HeaderMap) -> Response {
-    canvas_asset(
-        &state,
-        &headers,
-        canvas::DSH_CHAT_HISTORY_PATH,
-        "application/json; charset=utf-8",
-    )
-    .await
-}
-
-/// One chat turn. The session is checked before the body is read, and the Origin, media type, size, JSON and concurrency
-/// checks all run before the upstream connect, so a refused turn is never billed to the canvas model. The answer is relayed
-/// as a stream; the kernel keeps no write.
-async fn canvas_chat(
-    State(state): State<Arc<PageState>>,
-    headers: HeaderMap,
-    request: Request,
-) -> Response {
-    let now = (state.clock)();
-    if state.canvas.session(&headers, now).is_none() {
-        return chat_refusal(StatusCode::UNAUTHORIZED);
-    }
-    if !is_json_content_type(&headers) {
-        return chat_refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    }
-    let body = match to_bytes(request.into_body(), canvas::CHAT_BODY_MAX).await {
-        Ok(body) => body,
-        Err(_) => return chat_refusal(StatusCode::PAYLOAD_TOO_LARGE),
-    };
-    if serde_json::from_slice::<Value>(&body).is_err() {
-        return chat_refusal(StatusCode::BAD_REQUEST);
-    }
-    let Ok(slot) = state.chat_slots.clone().try_acquire_owned() else {
-        return chat_refusal(StatusCode::TOO_MANY_REQUESTS);
-    };
-    let Some(chat) = state.canvas.chat(&body).await else {
-        return chat_refusal(StatusCode::BAD_GATEWAY);
-    };
-    let content_type = HeaderValue::from_str(&chat.content_type)
-        .unwrap_or_else(|_| HeaderValue::from_static("text/event-stream"));
-    // The permit lives inside the body stream, so a stalled stream keeps its chat slot until the client is gone.
-    let body = ReceiverStream::new(chat.body).map(move |chunk| {
-        let _held = &slot;
-        chunk
-    });
-    let mut response = Response::new(Body::from_stream(body));
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, content_type);
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    // Ask a buffering reverse proxy to pass each event through instead of holding the stream.
-    response.headers_mut().insert(
-        HeaderName::from_static("x-accel-buffering"),
-        HeaderValue::from_static("no"),
-    );
-    response
-}
-
-/// A JSON media type with optional parameters, and nothing else. The body is parsed separately, so `text/plain` JSON is
-/// refused rather than forwarded.
 fn is_json_content_type(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
@@ -1112,41 +1053,7 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
 }
 
-/// A chat refusal carries no upstream bytes and is never cached.
-fn chat_refusal(status: StatusCode) -> Response {
-    let mut response = status.into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
-async fn canvas_asset(
-    state: &PageState,
-    headers: &HeaderMap,
-    path: &str,
-    content_type: &'static str,
-) -> Response {
-    let now = (state.clock)();
-    if state.canvas.session(headers, now).is_none() {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    match state.canvas.proxy(path).await {
-        Some(body) => {
-            let mut response = (StatusCode::OK, body).into_response();
-            response
-                .headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            response
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            response
-        }
-        None => canvas_error(),
-    }
-}
-
-fn canvas_html(body: impl Into<String>) -> Response {
+fn html_response(body: impl Into<String>) -> Response {
     let mut response = body.into().into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -1158,7 +1065,7 @@ fn canvas_html(body: impl Into<String>) -> Response {
     response
 }
 
-fn canvas_json(status: StatusCode, body: Value) -> Response {
+fn json_response(status: StatusCode, body: Value) -> Response {
     let mut response = (status, Json(body)).into_response();
     response
         .headers_mut()
@@ -1166,10 +1073,10 @@ fn canvas_json(status: StatusCode, body: Value) -> Response {
     response
 }
 
-fn canvas_failure(state: &PageState, status: StatusCode, class: &str) -> Response {
+fn sign_in_failure(state: &PageState, status: StatusCode, class: &str) -> Response {
     // Only the class: never the statement, proof, challenge, credential id, key material or verifier's message.
-    (state.log)(&format!("arca: canvas sign-in failed: {class}"));
-    canvas_json(status, json!({ "message": "Sign-in failed" }))
+    (state.log)(&format!("arca: GitHub sign-in failed: {class}"));
+    json_response(status, json!({ "message": "Sign-in failed" }))
 }
 
 fn trusted_credential_ids(state: &PageState) -> Vec<String> {
@@ -1212,18 +1119,6 @@ fn credential_known(kernel: &Kernel, proof: &Value) -> bool {
         .owner_passkey_lines()
         .iter()
         .any(|line| line.credential_id == credential)
-}
-
-fn canvas_error() -> Response {
-    let mut response = (StatusCode::BAD_GATEWAY, canvas::ERROR_PAGE).into_response();
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
 }
 
 async fn plans(State(state): State<Arc<PageState>>) -> Response {
@@ -1344,7 +1239,7 @@ fn peer_cards(syncer: &PeerSyncer) -> Value {
 /// Connector state is a separate read: the waiting cards and their challenges are untouched.
 async fn reach(State(state): State<Arc<PageState>>) -> Response {
     let Some(reads) = state.reach.clone() else {
-        return canvas_json(StatusCode::OK, json!({"connectors":[]}));
+        return json_response(StatusCode::OK, json!({"connectors":[]}));
     };
     match tokio::task::spawn_blocking(move || {
         // Keep the lock through the read: concurrent GETs share its result, as peer-key sync does.
@@ -1380,7 +1275,7 @@ async fn reach(State(state): State<Arc<PageState>>) -> Response {
     })
     .await
     {
-        Ok(Ok(rows)) => canvas_json(StatusCode::OK, json!({"connectors":rows})),
+        Ok(Ok(rows)) => json_response(StatusCode::OK, json!({"connectors":rows})),
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
@@ -1428,12 +1323,12 @@ async fn reach_sign_in(State(state): State<Arc<PageState>>, body: Bytes) -> Resp
                 *state.reach_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 Ok(json!({"signInUrl":url}))
             },
-            Ok(None) => Err(Box::new(canvas_json(StatusCode::CONFLICT, json!({"refusal":"not_waiting", "message":"This connector is not waiting for sign-in."})))),
-            Err(_) => Err(Box::new(canvas_json(StatusCode::NOT_FOUND, json!({"refusal":"not_found", "message":"Tailscale connector not found."})))),
+            Ok(None) => Err(Box::new(json_response(StatusCode::CONFLICT, json!({"refusal":"not_waiting", "message":"This connector is not waiting for sign-in."})))),
+            Err(_) => Err(Box::new(json_response(StatusCode::NOT_FOUND, json!({"refusal":"not_found", "message":"Tailscale connector not found."})))),
         }
     }).await;
     match result {
-        Ok(Ok(body)) => canvas_json(StatusCode::OK, body),
+        Ok(Ok(body)) => json_response(StatusCode::OK, body),
         Ok(Err(response)) => *response,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -2031,7 +1926,7 @@ async fn request_step(
                 .expect("request object with an id")
                 .remove("host");
             return match relay(host, verb, args, linked::timeout_for(verb)).await {
-                Ok(value) => canvas_json(StatusCode::OK, value),
+                Ok(value) => json_response(StatusCode::OK, value),
                 Err(error) => relay_error_response(&name, verb, error),
             };
         }
@@ -2071,7 +1966,7 @@ async fn request_step(
     })
     .await;
     match outcome {
-        Ok(Ok(value)) => canvas_json(StatusCode::OK, value),
+        Ok(Ok(value)) => json_response(StatusCode::OK, value),
         Ok(Err(refusal)) => page_refusal(refusal),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -2091,7 +1986,7 @@ async fn relay_request_begin(
     let Some(expected) =
         linked_card_statement(card, id, &entropy, now).filter(|_| card["linkedHost"] == name)
     else {
-        return canvas_json(
+        return json_response(
             StatusCode::BAD_REQUEST,
             json!({ "refusal": "invalid", "message": "the request card could not be checked; reload the page" }),
         );
@@ -2099,11 +1994,11 @@ async fn relay_request_begin(
     let verb = RequestStep::Begin.relay_verb();
     let args = json!({ "id": id, "nonce": entropy, "issuedAt": iso_utc(now) });
     match relay(host, verb, args, linked::timeout_for(verb)).await {
-        Ok(value) if value["statement"] == expected => canvas_json(
+        Ok(value) if value["statement"] == expected => json_response(
             StatusCode::OK,
             json!({ "statement": expected, "host": name }),
         ),
-        Ok(_) => canvas_json(
+        Ok(_) => json_response(
             StatusCode::BAD_GATEWAY,
             json!({ "refusal": "InvalidStatement", "message": "the linked machine returned a statement that does not match this request card" }),
         ),
@@ -2118,7 +2013,7 @@ fn page_refusal(refusal: PageRefusal) -> Response {
     body.insert("message".to_string(), json!(refusal.message));
     body.extend(refusal.extra);
     let status = StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    canvas_json(status, Value::Object(body))
+    json_response(status, Value::Object(body))
 }
 
 fn call_error_response(error: CallError) -> Response {
@@ -2150,7 +2045,7 @@ async fn passkeys(State(state): State<Arc<PageState>>) -> Response {
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     match passkey_change::listing(&kernel.owner_passkey_lines(), &state.state_dir) {
-        Ok(keys) => canvas_json(StatusCode::OK, json!({ "passkeys": keys })),
+        Ok(keys) => json_response(StatusCode::OK, json!({ "passkeys": keys })),
         Err(error) => change_refused(error),
     }
 }
@@ -2202,20 +2097,20 @@ async fn passkey_change(State(state): State<Arc<PageState>>, body: Bytes) -> Res
             Ok(()) => {
                 let count = kernel.owner_passkey_count();
                 (state.log)(&format!("arca: passkeys changed, {count} passkey(s) kept"));
-                canvas_json(StatusCode::OK, json!({ "trusted": true }))
+                json_response(StatusCode::OK, json!({ "trusted": true }))
             }
             Err(error) => change_refused(error),
         }
     } else {
         match passkey_change::statement(kernel.host(), ArcaAction::PasskeyRemove, &line, now) {
-            Ok(statement) => canvas_json(StatusCode::OK, json!({ "statement": statement })),
+            Ok(statement) => json_response(StatusCode::OK, json!({ "statement": statement })),
             Err(error) => change_refused(error),
         }
     }
 }
 
 fn change_refused(error: arca_approval::ApprovalRefusal) -> Response {
-    canvas_json(
+    json_response(
         StatusCode::FORBIDDEN,
         json!({ "refusal": crate::handlers::refusal_code(&error), "message": error.to_string() }),
     )
@@ -2499,7 +2394,7 @@ async fn register(
                 &line,
                 now,
             ) {
-                Ok(statement) => canvas_json(
+                Ok(statement) => json_response(
                     StatusCode::OK,
                     json!({ "line": line, "statement": statement }),
                 ),
@@ -2696,7 +2591,7 @@ fn restore_state(dir: &Path, previous: Option<&[u8]>) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../../arca-approval/tests/common/webauthn.rs"]
+#[path = "../../../arca-approval/tests/common/webauthn.rs"]
 mod test_passkey;
 
 #[cfg(test)]

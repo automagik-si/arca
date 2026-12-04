@@ -11,7 +11,7 @@ name: Release
 # the design:
 #
 #   cut      reads, and may write nothing. It runs everything that is the repository's or a dependency's code: the
-#            gates (cargo fmt, clippy, the tests, the canvas package's tests), scripts/version.sh, which writes the
+#            gates (cargo fmt, clippy, the Rust and Node tests), scripts/version.sh, which writes the
 #            version and its CHANGELOG.md section, and scripts/release.sh, which builds the release files. It commits
 #            the version as `chore(release): v<version>`, tags it, and hands over a git bundle (that one commit and
 #            its tag) and the files. Its token is read-only and no step but the one that lists the releases sees it.
@@ -39,9 +39,9 @@ name: Release
 # it pushes, and that is exactly this:
 #   - the commit has one parent, the dev commit used to cut, which must still be in dev's history. Its whole message
 #     is `chore(release): v<version>`. The annotated tag of that name points to it and says `Automagik Arca <version>`;
-#   - it changes six files and no other, and no file's kind or mode: Cargo.toml, Cargo.lock, CHANGELOG.md, the
-#     canvas package's package.json and package-lock.json, and scripts/install.sh;
-#   - in the four manifests and lock files, each changed line is a version line of the workspace (found in dev's
+#   - it changes eight files and no other, and no file's kind or mode: Cargo.toml, Cargo.lock, CHANGELOG.md,
+#     package.json and package-lock.json for both arca-dsh and arca-ui, and scripts/install.sh;
+#   - in the six manifests and lock files, each changed line is a version line of the workspace (found in dev's
 #     own copy), going from dev's version to the new one, and nothing else changes;
 #   - in scripts/install.sh one line changes: the one ARCA_VERSION line of dev's own copy, from `ARCA_VERSION=` and
 #     dev's version to `ARCA_VERSION=` and the new one. So the installer that is published installs the release it
@@ -197,15 +197,27 @@ jobs:
       # open: without --test-force-exit Node names the test and still waits for what it left, until the step's limit.
       # The cost of that flag: a file whose tests all pass but which leaves something open no longer holds the run
       # up, so that kind of leak is not seen here.
-      - name: The canvas package's tests
+      - name: Verify and test the UI bundle
         if: steps.plan.outputs.mode == 'cut'
         timeout-minutes: 5
-        working-directory: packages/arca-canvas-dsh
+        working-directory: packages/arca-ui
+        run: |
+          set -euo pipefail
+          node scripts/build.mjs --check
+          npm run build
+          node scripts/build.mjs --check
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+          node --test --test-timeout=90000 --test-force-exit test/*.test.mjs
+
+      - name: Test arca-dsh
+        if: steps.plan.outputs.mode == 'cut'
+        timeout-minutes: 5
+        working-directory: packages/arca-dsh
         run: |
           set -euo pipefail
           npm ci --no-audit --no-fund
-          npx playwright install --with-deps chromium
-          node --test --test-timeout=90000 --test-force-exit
+          npm test
 
       - name: Version, commit and tag
         id: cut
@@ -441,12 +453,12 @@ jobs:
           [[ "$(git cat-file tag "refs/tags/${tag}" | sed '1,/^$/d')" == "Automagik Arca ${VERSION}" ]] ||
             stop "the tag's message is not exactly Automagik Arca ${VERSION}"
           # A release commit states the version and the changelog section, and nothing else. It changes exactly the
-          # six files that state them, and in each file exactly the expected lines, checked one by one below. What a
+          # eight files that state them, and in each file exactly the expected lines, checked one by one below. What a
           # file said before is read from the cut base. A manifest or a lock file can carry code (a [patch] entry,
           # a script, a dependency pointed somewhere else), and the installer is code.
-          files=$'CHANGELOG.md\nCargo.lock\nCargo.toml\npackages/arca-canvas-dsh/package-lock.json\npackages/arca-canvas-dsh/package.json\n'"${INSTALLER}"
+          files=$'CHANGELOG.md\nCargo.lock\nCargo.toml\npackages/arca-dsh/package-lock.json\npackages/arca-dsh/package.json\npackages/arca-ui/package-lock.json\npackages/arca-ui/package.json\n'"${INSTALLER}"
           [[ "$(git diff --name-only --no-renames "${base}" "${commit}" | LC_ALL=C sort)" == "${files}" ]] ||
-            stop "the release commit does not change exactly the six files that state the version"
+            stop "the release commit does not change exactly the eight files that state the version"
           [[ -z "$(git diff --raw --no-renames "${base}" "${commit}" | awk 'substr($1, 2) != $2 || $5 != "M"')" ]] ||
             stop "the release commit changes a file's kind or mode"
           old=$(git show "${base}:Cargo.toml" |
@@ -499,17 +511,21 @@ jobs:
             inside && /^source = / { fetched = 1 }
             END { if (line && !fetched) print line }')
           [[ "$(changes Cargo.lock)"$'\n' == "${want}" ]] || stop "Cargo.lock changes something other than the version lines of the workspace's crates"
-          # The canvas package: its version line, and in its lock the lock's own version line and the root package's.
-          want=""
-          # shellcheck disable=SC2046
-          wanted packages/arca-canvas-dsh/package.json '  "version": ' $(where packages/arca-canvas-dsh/package.json '/^  "version": / { print NR; exit }')
-          [[ "$(changes packages/arca-canvas-dsh/package.json)"$'\n' == "${want}" ]] || stop "package.json changes something other than its version line"
-          want=""
-          # shellcheck disable=SC2046
-          wanted packages/arca-canvas-dsh/package-lock.json '  "version": ' $(where packages/arca-canvas-dsh/package-lock.json '/^  "version": / { print NR; exit }')
-          # shellcheck disable=SC2046
-          wanted packages/arca-canvas-dsh/package-lock.json '      "version": ' $(where packages/arca-canvas-dsh/package-lock.json '/^    "": \{$/ { inside = 1; next } inside && /^    \}/ { exit } inside && /^      "version": / { print NR; exit }')
-          [[ "$(changes packages/arca-canvas-dsh/package-lock.json)"$'\n' == "${want}" ]] || stop "package-lock.json changes something other than its two version lines"
+          # Each Node package has one version in its manifest and two in its lockfile, including the root package's.
+          for package in packages/arca-dsh packages/arca-ui; do
+            manifest="${package}/package.json"
+            lock="${package}/package-lock.json"
+            want=""
+            # shellcheck disable=SC2046
+            wanted "${manifest}" '  "version": ' $(where "${manifest}" '/^  "version": / { print NR; exit }')
+            [[ "$(changes "${manifest}")"$'\n' == "${want}" ]] || stop "${manifest} changes something other than its version line"
+            want=""
+            # shellcheck disable=SC2046
+            wanted "${lock}" '  "version": ' $(where "${lock}" '/^  "version": / { print NR; exit }')
+            # shellcheck disable=SC2046
+            wanted "${lock}" '      "version": ' $(where "${lock}" '/^    "": \{$/ { inside = 1; next } inside && /^    \}/ { exit } inside && /^      "version": / { print NR; exit }')
+            [[ "$(changes "${lock}")"$'\n' == "${want}" ]] || stop "${lock} changes something other than its two version lines"
+          done
           # The installer: dev's own copy has one ARCA_VERSION line, which names dev's version, and that line alone
           # changes, to name the new one. Every other byte of the installer is dev's own. Then what was handed over
           # as install.sh is checked to be this commit's installer.

@@ -376,7 +376,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             .approval_origin
             .as_ref()
             .map(|origin| crate::handlers::PageStatus {
-                url: format!("{origin}/approve"),
+                url: format!("{origin}{}", crate::page_gate::PASSKEYS_PATH),
                 door: door.clone().filter(|door| door.twin().is_some()),
                 kernel: Arc::clone(&kernel),
             }),
@@ -786,16 +786,17 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         }))
         .collect();
     // The owner approval requests: the three verbs and the approval page share one store in the state directory.
-    let dashboard = cfg
+    let approval_page = cfg
         .approval_origin
         .as_ref()
-        .map(|origin| format!("{origin}/approve"));
-    let approval_page = dashboard.clone();
+        .map(|origin| format!("{origin}{}", crate::page_gate::APPROVAL_PATH));
     let approval_requests = Arc::new(
-        crate::approval_requests::ApprovalRequests::open(&cfg.state_dir, dashboard, now_ms())
-            .map_err(|e| {
-                Failure::Runtime(format!("the approval requests cannot be opened: {e}"))
-            })?,
+        crate::approval_requests::ApprovalRequests::open(
+            &cfg.state_dir,
+            cfg.approval_origin.clone(),
+            now_ms(),
+        )
+        .map_err(|e| Failure::Runtime(format!("the approval requests cannot be opened: {e}")))?,
     );
     // The kernel updater's schedule: it counts the cards that wait for the owner each minute (no update restarts this node
     // while one waits) and starts `arca update run` when a look is due.
@@ -919,7 +920,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     }
     // The one line that prints the first passkey's setup code on a terminal of this machine, with this node's own
     // config by its whole path: the page shows it where it says the machine has no screen.
-    let page = crate::page_gate::PageRoutes::legacy(
+    let page = crate::page_gate::PageRoutes::new(
         &cfg,
         &config_path,
         Arc::clone(&kernel),
@@ -964,7 +965,16 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     let (loopback_router, tailnet_router, proxy_router) = if local_page {
         (with_page(false), router.clone(), router.clone())
     } else {
-        (router.clone(), with_page(false), with_page(true))
+        let shared = crate::ui_embed::shared_router();
+        if page.is_some() {
+            (
+                router.clone(),
+                with_page(false).merge(shared.clone()),
+                with_page(true).merge(shared),
+            )
+        } else {
+            (router.clone(), router.clone(), router.clone())
+        }
     };
     let local = Arc::new(crate::local_onboard::LocalOnboard::new(
         &cfg,

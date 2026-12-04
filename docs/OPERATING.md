@@ -47,10 +47,8 @@ version is on the [releases page](https://github.com/automagik-si/arca/releases)
   own and back, keeping its MAC and IPv4. `service_import` takes over, in place, a service another manager created.
 - **The link.** `arca link` pairs two nodes with a one-time code and carries MCP calls between them
   (`arca call --peer <name>`).
-- **The canvas.** [`packages/arca-canvas-dsh`](../packages/arca-canvas-dsh) is a DSH plugin that draws the node's machines,
-  projects and services, with a chat and in-canvas approvals.
-- **As a service.** `deploy/systemd/` holds two user units that run `arca serve` read-only, reaching Incus only through
-  the GET-only shim, with restart and memory limits.
+- **Canvas.** [`packages/arca-ui`](../packages/arca-ui) builds the shared Canvas UI. The node serves its read-only
+  [Canvas aggregate](#canvas-overview) through the MCP door.
 
 `docs/OPERATING.md` is the reference for all of it, and [`docs/OWNERSHIP.md`](OWNERSHIP.md)
 states what the kernel may touch.
@@ -187,7 +185,7 @@ refused without the value being echoed back.
 | `console.tokenFile` | no | Absolute path of the file `serve` writes the machine's own console's token to: one viewer token limited to `node_metrics`, `arca_status`, `alerts_list` and `service_list`, made at each start and held in memory only. Absent, no such token is made. See "The console's token". |
 | `approvalHost` | no | The host name every owner approval statement names. When it is not set, the system's host name is used. |
 | `approvalOrigin` | no | The page origin the owner approval page is served at: `https://` plus a lowercase host name and at most a non-443 port, with no path (for example `https://arca.example.com`); or `http://localhost:<port>` with the port of `listen.loopback`, the page of a node on its own machine with no domain and no certificate. Its host is the WebAuthn rp id; it is not the host an approval statement names. |
-| `canvasOrigin` | no | The loopback DSH origin the remote canvas proxies: an `http://` literal loopback IP and port, with no path. Default `http://127.0.0.1:3081`; any other origin refuses the config before `serve` listens. |
+| `canvasOrigin` | no | Accepted for compatibility with existing node configuration. It must be an HTTP literal loopback address with a port and no path. |
 | `approval.trustOwnerKeysFrom` | no | Absolute paths of other kernels' owner passkeys files on this machine, which this kernel also trusts, read-only, for action approvals only (never to change its own passkeys). See "Approving on another kernel of this machine". |
 | `approval.origins` | with `trustOwnerKeysFrom` | The page origins (`approvalOrigin` form) a passkey from those files may answer from. A line for any other origin is not trusted. |
 | `approval.linkedHosts` | no | `[{ "name": "<host>", "socket": "<path>", "tokenFile": "<path>", "incusSocket": "<path>" }]`: the kernels on this machine whose proposals this kernel's approval page lists and relays approvals to. The optional `incusSocket` is that host's Incus socket on this machine (local, or forwarded to a path here); `instance_move_preflight` reads the host through it, with GETs only, and an approved `instance_move` writes through it (the copy it receives, its start, and its removal on a rollback). The optional `ceph` (`{ "cluster": "<name>", "client": "<name>", "readClient": "<name>" }`) names that host's Ceph cluster as this machine reaches it; a stopped virtual machine on Ceph then moves there by `rbd` from this machine (see [Stopped virtual machines](#moving-containers-and-stopped-virtual-machines-to-a-linked-host-instance_move)). |
@@ -249,9 +247,8 @@ key takes a loopback address and nothing else. No value of it reaches another ma
 What the listener serves and refuses:
 
 - **The MCP routes, and the page of this machine alone.** `POST /mcp` and the read-only GET routes, each behind a
-  bearer token: 401 without one. An approval page with an `https://` origin is never on this listener: `/approve`
-  and everything under it is 404. The one page it carries is the page whose origin is `http://localhost:<port>`
-  with this listener's port; see "The page on this machine alone".
+  bearer token: 401 without one. The approval and passkey routes are available on this listener when the configured
+  origin is `http://localhost:<port>` with this listener's port. See "The page on this machine alone".
 - **Loopback peers only.** A peer that is not a loopback address is closed at accept with no bytes sent.
 - **Only a request that names it.** The `Host` must be the listener's own address and port (`127.0.0.1:7471`) or
   `localhost` and that port (`localhost:7471`), compared without regard to case. Every `Host` header a request carries
@@ -321,8 +318,7 @@ token is still required. Serving on a proxy address is a separate step, approved
 `listen.services` is the path of a second unix socket, for example `/run/arca/services.sock` beside `listen.unix`. It
 is bound as the first one is (mode 0600, renamed into place) and serves the server's own user and root, and nobody else.
 It serves the MCP routes and nothing else: `POST /mcp` and the read-only GET routes, each behind a bearer token. The
-approval page is never on it, on any node and whatever the config becomes: a request for `/approve` or anything under it
-is 404, and a request that carries an `Origin` is 403. A node may serve its approval page and have this socket too; the
+approval and passkey routes return 404 on the services socket. A request that carries an `Origin` returns 403. A node may serve its approval page and have this socket too; the
 two sockets are separate, and one path cannot be both.
 
 Incus connects to this socket for a service with kernel access (see "A service that may talk to the kernel"), and
@@ -2512,7 +2508,7 @@ leaves the proposal waiting for the owner.
 
 Both versions include an `ApprovalCard` in the elicitation's `_meta["arca/approvalCard"]`. It carries `kind`, `summary`,
 `changes`, `destructive`, `stepUpRequired`, `stepUpUrl` and `expiresAt`. A card link of the form
-`/approve?card=<id>&createdAt=<unix-ms>` focuses the approval page on that record. The link omits `createdAt` when the
+`/ap/<id>?createdAt=<unix-ms>` focuses the approval page on that record. The link omits `createdAt` when the
 card has no creation time. A URL answer opens or acknowledges the browser flow. The owner approves an erasing
 proposal on its card with a passkey.
 
@@ -2767,7 +2763,7 @@ them would change nothing a user sees. They move to `2026-07-28` before `2025-11
 - `action_propose` takes `{action, args}` and records an inert action proposal, returning `kind`, `summary`, `details` and
   the record. It is a viewer verb: it changes no desired state and applies nothing, so MCP does not advertise it as
   read-only. The owner approves it on the approval page with a passkey. The answer also says what happens next:
-  `approvalUrl` is this node's approval page (`approvalOrigin` plus `/approve`, absent when the node serves none),
+  `approvalUrl` is this node's approval page (`approvalOrigin` plus `/ap/<id>`, absent when the node serves none),
   `passkeysTrusted` is how many owner passkeys the node itself trusts (a node set to trust another page host's
   passkeys through `approval.trustOwnerKeysFrom` or `approval.peerKeys` also approves with those: its card is approved
   on that host's page and no passkey is needed on the node), and `nextStep` says it in words, which is also the text
@@ -4400,7 +4396,8 @@ A plan that waits under no digest is `NoSuchPlan`. A valid approval for such a p
 
 With `approvalOrigin` set, `serve` serves an approval page and mounts its routes outside the MCP bearer check:
 
-- `GET /approve` returns the page.
+- `GET /ap/<id>` opens the individual approval linked by the MCP client.
+- `GET /auth/passkeys` opens passkey enrolment and management.
 - `GET /approve/plans` returns the waiting delete plans and action proposals. A delete plan has the same fields as
   `plan_list`; an action proposal adds `statement`, the exact passkey statement for that proposal.
 - `POST /approve/setup-code` issues a one-time 8-digit setup code to the machine's own screen while no passkey is trusted.
@@ -4419,33 +4416,11 @@ With `approvalOrigin` set, `serve` serves an approval page and mounts its routes
   plus `"setupCode"` while no passkey is trusted, and returns `{ "trusted": true, "line": "<line>" }`; without `setupCode`
   it returns `{ "line": "<line>" }` as the developer answer.
 
-The page reads what is waiting again every minute while it is in view, and as soon as it comes back into view, but
-never while a card is being approved or declined: every card's statement lasts ten minutes, so a card left open longer
-would be refused `Expired`, and a card proposed after the page loaded shows up within that minute. An approval refused
-`Expired` anyway reads the list again and asks for one more tap on the renewed card. A relayed approval that ends
-`Unreachable` reads the list again too, since the other machine may still have run it. The page computes every card's
-passkey challenge when it reads the list, so a tap goes straight to the passkey prompt (Safari keeps a tap's gesture only
-when nothing is awaited before the prompt). What went wrong with one card is said on that card, as well as in the status
-line at the top.
+Use the approval card in your MCP client. A decision that requires a passkey opens the focused approval link on the
+node's configured origin. Within that origin, the owner can also enrol or change passkeys at `/auth/passkeys`.
 
-The page's own readings (every minute, and on coming back into view) never move a card the owner may be reading or about
-to tap. Every card waits in one list: the delete plans, the actions, a linked machine's passkey list and the requests an
-assistant made (each with its own badge). A card still waiting keeps its place and its open Details, and its next tap
-signs the statement just read for it. A new card of any kind goes after every card already drawn, wherever the server
-lists it. A card that stopped waiting while the page was open (it lapsed, or was approved or declined somewhere else)
-leaves a placeholder of its height. The reading after a refused tap (`Expired`, which asks for one more tap, or
-`Unreachable`) takes nothing away either, so the card the owner is asked to tap again stays where it is. The owner's own
-approval or decline, and registering or removing a passkey, do move cards: they take the placeholders (and the approved
-or declined card) away, and the cards below close up. For a second after any reading that changed what is drawn (from "Nothing to
-approve" too), the cards, the connected apps and the passkey list take no tap, so a tap aimed at what stood there before
-does nothing. A button that had the keyboard focus gets it back when that second ends.
-
-Every route of the page, the canvas routes below among them, answers the same with one trailing slash as without it
-(`/approve/` is `/approve`, `/approve/plans/` is `/approve/plans`): the same handler under the same rules, not a
-redirect, so a POST stays a POST and a query string stays with it. Two slashes, or an encoded one, are no route.
-
-The GETs need no token and admit no `Origin` or the configured one. Apart from the canvas chat POST described below and the
-GitHub page's own forms, the POSTs admit only the exact configured `Origin` and refuse any other before reading the body.
+The approval APIs accept one trailing slash and preserve the original HTTP method and query string. GET requests
+admit an absent or matching Origin. POST requests require the exact configured Origin before the server reads the body.
 Because every page sends `Referrer-Policy: no-referrer`, a browser posts a form with `Origin: null` even to its own origin;
 the GitHub page's forms that the browser posts itself (`/approve/github/app`, `/push`, `/device`, `/disconnect` and
 `/connections`) also admit `Origin: null`, but only with the browser's `Sec-Fetch-Site: same-origin`,
@@ -4456,37 +4431,8 @@ the page again and press the button there." A refused request with no Fetch Meta
 old for the page, reads instead: "This browser is too old for this page. Open the page again in a current browser and
 press the button there." `/mcp` and every other MCP route keep refusing every `Origin`.
 
-With `approvalOrigin` set, the same page origin also serves the remote canvas at exactly these URLs, each with or
-without one trailing slash: `GET /approve/canvas`
-(the canvas, or a passkey sign-in page), `GET /approve/canvas/page.css`, `GET /approve/canvas/page.js`,
-`GET /approve/canvas/snapshot`, `POST /approve/canvas/chat` and `GET /approve/canvas/chat/history`. The CSS, script,
-snapshot and history are fetched from `canvasOrigin` over literal loopback; no cookie or authorization header is forwarded,
-only an HTTP 200 body passes, and upstream redirects, cache headers and cookies are dropped. A down, slow or non-200 DSH
-returns an Arca-styled "the canvas is not running" page. The snapshot, history and chat need a valid `__Host-arca-canvas`
-session cookie (Secure, Path=/, HttpOnly, SameSite=Strict, twelve hours); only the canvas URLs read it.
-`POST /approve/canvas` issues a canonical sign-in statement, and a second POST with `{ "statement", "proof" }` spends the
-challenge before verifying the passkey and sets the cookie. The challenge store is in memory, holds 256 entries, lives two
-minutes, is single use, and has one global cap of 60 a minute; it never uses the caller address. Failures are logged without
-detail. This view is tailnet-only behind the existing `/approve/*` proxy route.
-
-Every page `serve` returns here (the approval page, the canvas, its sign-in page and its error page) closes with the
-Open Intelligence tag of the we unfold movement: an inline picture 170 px wide, in one colour (the page's ink on the
-page's ground, light and dark), loaded from nowhere and never a link (`assets/open-intelligence/`).
-
-`POST /approve/canvas/chat` is one Doctor chat turn and costs model tokens only for the signed-in owner. The session is
-checked before the request body is read, so an unsigned or invalid chat gets 401 with no connection and before any body
-limit applies. The POST needs the exact `Origin`, or a browser's `Sec-Fetch-Site: same-origin` when no `Origin` is sent;
-anything else, including an `Origin` that is not valid text, is 403 before the upstream. The body must be `application/json`
-and at most 64 KiB (415 or 413 otherwise, also before the upstream). At most two chats stream at once; a third gets 429 before
-any upstream connect. The kernel forwards the JSON to `POST /arca-canvas/chat` on the same loopback upstream and adds no
-write capability. The answer is relayed as a stream with the upstream's `Content-Type` (`text/event-stream`,
-`application/x-ndjson` or `application/json`) as each chunk arrives: nothing is buffered whole, one ten-minute total covers
-the connect, request write, response head and relay, and an idle gap of 60 seconds or a 2 MiB relay cap also ends the stream.
-A cut answer ends with a final `event: arca-cut` whose data names `idle`, `total`, `full`, `cap` or `upstream`
-(`{"arcaCut":{"reason":"..."}}` line for the NDJSON/JSON media types); a client disconnect closes the upstream connection
-without a cut event. `GET /approve/canvas/chat/history` is the same bounded three-second forward to
-`/arca-canvas/chat/history`. Every canvas route carries the CSP with `frame-ancestors 'none'`, `nosniff`, `no-referrer`, and
-`Cache-Control: no-store` on every canvas body, including refusals.
+GitHub linking uses its own passkey sign-in at `/approve/github`. Its single-use challenges expire after two minutes
+and are capped at 60 per minute. Its twelve-hour browser session is scoped to GitHub linking.
 
 #### The page on this machine alone, with no domain and no certificate
 
@@ -4498,9 +4444,9 @@ and no reverse proxy. Two keys do it:
 "approvalOrigin": "http://localhost:7471"
 ```
 
-The page is then `http://localhost:7471/approve`. Open it by that name, never by the IP address: a browser runs
+The page is then `http://localhost:7471/auth/passkeys`. Open it by that name, never by the IP address: a browser runs
 passkeys at `http://localhost` because it treats that name as a secure context without a certificate, and it refuses
-an IP address as a passkey's relying party, so the same page at `http://127.0.0.1:7471/approve` loads and cannot save
+an IP address as a passkey's relying party, so the same page at `http://127.0.0.1:7471/auth/passkeys` loads and cannot save
 or use a passkey.
 
 **This is for a machine where every account, and every agent or sandbox that shares its network, is trusted.** A
@@ -4556,7 +4502,7 @@ the waiting cards. The page's own rule still holds on top of it: a POST needs th
 
 The first passkey:
 
-1. Open `http://localhost:7471/approve` and press **Get a setup code**. On a desktop the code appears in a
+1. Open `http://localhost:7471/auth/passkeys` and press **Get a setup code**. On a desktop the code appears in a
    notification. On a machine with no screen the page says so; run this in a terminal on that machine, as the node's
    user, and type the 8 digits it prints:
 
@@ -4582,7 +4528,7 @@ The first passkey:
    `ExitOnForwardFailure=yes` makes `ssh` stop when port 7471 is already taken on that computer. Without it `ssh`
    only warns, and the browser would open whatever program holds the port there.
 
-   and open `http://localhost:7471/approve` in its browser. Its origin is the same `http://localhost:7471`, so the
+   and open `http://localhost:7471/auth/passkeys` in its browser. Its origin is the same `http://localhost:7471`, so the
    passkey it saves is the node's. The setup code still comes from the node's own screen or terminal.
 
 What this does not do:
@@ -4824,7 +4770,7 @@ on it when the page host lists it in `approval.linkedHosts`, and its cards appro
 To use it:
 
 1. Set `approvalOrigin` to the page's HTTPS origin, for example `https://arca.example.com`, and restart `serve`.
-2. Publish the `/approve` routes through the reverse proxy to the same `listen.proxy` upstream as `/mcp`. The page is also
+2. Publish `/ap/*`, `/auth/passkeys`, `/shared/*`, and the `/approve/*` APIs through the reverse proxy to the same `listen.proxy` upstream as `/mcp`. The page is also
    reachable on the tailnet listener, but WebAuthn needs the HTTPS proxy origin; plain HTTP is not a secure context.
 3. Open the page at that origin and press **Get a setup code**. The code appears in a desktop notification on the machine
    running `serve`; it is never shown in the page or a log, and no HTTP answer carries it but the unix socket's
@@ -9112,10 +9058,10 @@ is approved through its own card on the passkey page. Everything a request keeps
 `owner_approval_list` as that verb's result allows, so a request the list could not show is refused when it is made.
 Kind `upgrade` is an identity phone's step: it is refused with `upgrade_not_here` and approved through droidd's MCP.
 A token keeps at most 5 pending requests and Arca at most 20 (past either, the refusal is `rate`); an identical pending request from the same token is the same
-request. The request names the passkey page in `dashboard`. Requests and statuses are a doctor's or an operator's, and
+request. The request supplies its individual approval link in `dashboard`. Requests and statuses are a doctor's or an operator's, and
 `owner_approval_list` is a viewer's too. The list's arguments and fields are untrusted, because the assistant wrote them.
 
-The request waits on the passkey page among the other cards, with its own `Request` badge, drawn as text. One tap on Approve asks Arca for the
+The focused approval link opens the pending request. The confirmation button asks Arca for the
 statement (this host, the request's action, target and argument digest, a fresh nonce, valid 15 minutes), the passkey signs
 it, and Arca checks the proof as the call will, spending nothing. The owner has 120 seconds from the tap. Only passkeys made
 for the page's address are offered; a passkey made for an earlier address is refused with `passkey_rp_changed`, and the
@@ -9123,8 +9069,8 @@ owner adds it again on the page. Approval is the owner's built-in passkey only. 
 whoever can open the passkey page at its address can decline a request there, as they can decline an action proposal,
 because declining only takes away. The page's request posts need the page's exact `Origin` and an `application/json` body.
 
-A kernel without a page of its own can show its pending requests on a page that links it through `approval.linkedHosts`.
-The page lists them with `owner_approval_list` and relays `/approve/requests/begin`, `/approve/requests/approve` and
+A node linked through `approval.linkedHosts` can return its pending requests through the approval API.
+The page host lists them with `owner_approval_list` and relays `/approve/requests/begin`, `/approve/requests/approve` and
 `/approve/requests/deny` to `owner_approval_begin`, `owner_approval_approve` and `owner_approval_deny`, respectively.
 The linked kernel mints the statement from its stored request using fresh nonce entropy and an issue time supplied by
 the page host. The nonce also binds the request id. Before opening the passkey prompt, the page host checks that the
@@ -9204,13 +9150,12 @@ from a fork.
 | `fmt` | `cargo fmt --all --check` | `standard` |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` | `large` |
 | `test` | `cargo test --workspace` | `large` |
-| `canvas` | in `packages/arca-canvas-dsh`: `npm ci`, `npx playwright install --with-deps chromium`, `node --test` (on the pool with `--test-concurrency`, see below) | `standard` |
+| `ui` | in `packages/arca-ui`: verify the committed bundle, rebuild it, install Playwright Chromium, and run the package tests | `standard` |
 
 A fifth, `runners`, comes first and only decides where those four run (below).
 
 The Rust toolchain is the one `rust-toolchain.toml` names (1.97.1, with clippy and rustfmt), installed by rustup
-1.29.3, which `scripts/ci-setup.sh` fetches and checks by SHA-256. Node is 24.11.0, the version the canvas package's
-README develops with. The two actions, `actions/checkout` (v7.0.1) and `actions/setup-node` (v7.1.0), are named by
+1.29.3, which `scripts/ci-setup.sh` fetches and checks by SHA-256. Node is pinned to 24.11.0. The two actions, `actions/checkout` (v7.0.1) and `actions/setup-node` (v7.1.0), are named by
 commit, with the version in a comment beside it; to move one, change both together. The workflow's token can read the
 repository's contents and nothing else, and a job that passes its time limit is stopped. A newer push to a pull
 request replaces that pull request's run that is still going. Nothing else is replaced: every commit that reaches

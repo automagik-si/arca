@@ -12,6 +12,10 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const NODE_PACKAGES: [(&str, &str); 2] = [
+    ("packages/arca-ui", "@arca/ui"),
+    ("packages/arca-dsh", "arca-dsh"),
+];
 
 /// Runs git in `dir` and returns what it printed. The commits must not depend on, or be changed by, the settings of
 /// whoever runs the test.
@@ -188,7 +192,7 @@ fn a_tag_off_the_history_takes_its_number_and_nothing_is_counted_from_it() {
     let scratch = Scratch::new("offline");
     scratch.commit("crates/a/src/lib.rs", "feat(a): a start");
     scratch.tag("v0.8.0");
-    scratch.commit("packages/arca-canvas-dsh/index.js", "feat(canvas): a card");
+    scratch.commit("packages/arca-ui/src/canvas/app.js", "feat(canvas): a card");
 
     // A release tag on a commit dev never got.
     scratch.git(&["checkout", "-q", "--orphan", "elsewhere"]);
@@ -228,7 +232,7 @@ fn the_paths_decide_between_a_full_release_a_patch_and_none() {
         "CHANGELOG.md",
         ".github/workflows/release.yml",
         "crates/a/tests/it.rs",
-        "packages/arca-canvas-dsh/test/canvas.test.js",
+        "packages/arca-ui/test/canvas.test.mjs",
         "NOTICE",
         ".gitignore",
     ] {
@@ -238,7 +242,7 @@ fn the_paths_decide_between_a_full_release_a_patch_and_none() {
 
     // A patch: it ships, and the binary is not built from it.
     for path in [
-        "packages/arca-canvas-dsh/index.js",
+        "packages/arca-ui/src/canvas/app.js",
         "deploy/systemd/arca-watch.service",
         "schema/arca.openrpc.json",
         "scripts/release.sh",
@@ -292,10 +296,12 @@ fn copy_version_files(scratch: &Scratch) {
     let mut files = vec![
         "Cargo.toml".to_string(),
         "Cargo.lock".to_string(),
-        "packages/arca-canvas-dsh/package.json".to_string(),
-        "packages/arca-canvas-dsh/package-lock.json".to_string(),
         "scripts/install.sh".to_string(),
     ];
+    for (package, _) in NODE_PACKAGES {
+        files.push(format!("{package}/package.json"));
+        files.push(format!("{package}/package-lock.json"));
+    }
     for entry in fs::read_dir(repo.join("crates")).expect("the crates directory") {
         let dir = entry.expect("a crate directory").path();
         if dir.join("Cargo.toml").is_file() {
@@ -356,16 +362,16 @@ fn set_writes_the_version_into_every_field_and_touches_no_other_line() {
     let crates = fs::read_dir(Path::new(REPO).join("crates"))
         .expect("the crates directory")
         .count();
-    let before: Vec<String> = [
-        "Cargo.toml",
-        "Cargo.lock",
-        "packages/arca-canvas-dsh/package.json",
-        "packages/arca-canvas-dsh/package-lock.json",
-        "scripts/install.sh",
-    ]
-    .iter()
-    .map(|file| scratch.read(file))
-    .collect();
+    let before: Vec<String> = ["Cargo.toml", "Cargo.lock", "scripts/install.sh"]
+        .iter()
+        .map(|file| scratch.read(file))
+        .collect();
+    let node_before = NODE_PACKAGES.map(|(package, _)| {
+        (
+            scratch.read(&format!("{package}/package.json")),
+            scratch.read(&format!("{package}/package-lock.json")),
+        )
+    });
 
     assert_eq!(scratch.answer(&["set", "0.8.0"]), "version: 0.8.0");
     assert_eq!(scratch.answer(&["check"]), "version: 0.8.0 everywhere");
@@ -385,23 +391,23 @@ fn set_writes_the_version_into_every_field_and_touches_no_other_line() {
         crates,
         "one line per workspace crate, and no dependency's"
     );
+    for ((package, _), (manifest, lock)) in NODE_PACKAGES.into_iter().zip(node_before) {
+        assert_eq!(
+            changed_lines(&manifest, &scratch.read(&format!("{package}/package.json"))),
+            1,
+            "{package}'s manifest version"
+        );
+        assert_eq!(
+            changed_lines(
+                &lock,
+                &scratch.read(&format!("{package}/package-lock.json"))
+            ),
+            2,
+            "{package}'s lock version and its root package's"
+        );
+    }
     assert_eq!(
-        changed_lines(
-            &before[2],
-            &scratch.read("packages/arca-canvas-dsh/package.json")
-        ),
-        1
-    );
-    assert_eq!(
-        changed_lines(
-            &before[3],
-            &scratch.read("packages/arca-canvas-dsh/package-lock.json")
-        ),
-        2,
-        "the lock's own version and its root package's"
-    );
-    assert_eq!(
-        changed_lines(&before[4], &scratch.read("scripts/install.sh")),
+        changed_lines(&before[2], &scratch.read("scripts/install.sh")),
         1,
         "the release the installer installs"
     );
@@ -435,17 +441,29 @@ fn set_writes_the_version_into_every_field_and_touches_no_other_line() {
     assert_eq!(scratch.answer(&["check"]), "version: 0.8.0 everywhere");
 
     // A field that drifts is named, and the check fails.
-    let lock = scratch
-        .read("packages/arca-canvas-dsh/package-lock.json")
-        .replacen("\"version\": \"0.8.0\"", "\"version\": \"0.7.0\"", 1);
-    scratch.write("packages/arca-canvas-dsh/package-lock.json", &lock);
-    let drift = scratch.version(&["check"]);
-    assert_eq!(drift.status.code(), Some(1));
-    let said = String::from_utf8_lossy(&drift.stderr);
-    assert!(
-        said.contains("packages/arca-canvas-dsh/package-lock.json version = 0.7.0, not 0.8.0"),
-        "{said}"
-    );
+    for (package, _) in NODE_PACKAGES {
+        for (file, indent, field) in [
+            ("package.json", 2, "version"),
+            ("package-lock.json", 2, "version"),
+            ("package-lock.json", 6, "packages[\"\"].version"),
+        ] {
+            let path = format!("{package}/{file}");
+            let original = scratch.read(&path);
+            let line = format!("\n{}\"version\": ", " ".repeat(indent));
+            let wrong =
+                original.replacen(&format!("{line}\"0.8.0\""), &format!("{line}\"0.7.0\""), 1);
+            assert_ne!(wrong, original, "{path} {field}");
+            scratch.write(&path, &wrong);
+            let drift = scratch.version(&["check"]);
+            assert_eq!(drift.status.code(), Some(1));
+            let said = String::from_utf8_lossy(&drift.stderr);
+            assert!(
+                said.contains(&format!("{path} {field} = 0.7.0, not 0.8.0")),
+                "{said}"
+            );
+            scratch.write(&path, &original);
+        }
+    }
 }
 
 #[test]
@@ -1004,7 +1022,7 @@ fn the_changelog_section_is_written_from_the_subjects_and_what_someone_wrote() {
     scratch.write("CHANGELOG.md", &written);
     scratch.git(&["commit", "-q", "-am", "docs: a note for the release"]);
     scratch.commit(
-        "packages/arca-canvas-dsh/index.js",
+        "packages/arca-ui/src/canvas/app.js",
         "feat(canvas): a tenant's usage",
     );
     scratch.answer(&["changelog", "0.8.1", "2026-11-13"]);
@@ -1892,9 +1910,9 @@ fi
 "#;
 
 /// The files of the stand-in repository that state its version, in the shapes the real ones have: a workspace manifest,
-/// a lock with one workspace crate and one dependency that happens to carry the same number, and the canvas package's
+/// a lock with one workspace crate and one dependency that happens to carry the same number, and the UI package's
 /// manifest and lock, and an installer that names the release it installs.
-const SEED: [(&str, &str); 8] = [
+const SEED: [(&str, &str); 11] = [
     (
         "Cargo.toml",
         "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.1.0-alpha.7\"\nedition = \"2024\"\n\n[workspace.dependencies]\ndep = \"=0.1.0-alpha.7\"\n",
@@ -1909,13 +1927,22 @@ const SEED: [(&str, &str); 8] = [
     ),
     ("crates/a/src/lib.rs", "// a\n"),
     (
-        "packages/arca-canvas-dsh/package.json",
-        "{\n  \"name\": \"arca-canvas-dsh\",\n  \"version\": \"0.1.0-alpha.7\",\n  \"scripts\": {\n    \"test\": \"node --test\"\n  }\n}\n",
+        "packages/arca-dsh/package.json",
+        "{\n  \"name\": \"arca-dsh\",\n  \"version\": \"0.1.0-alpha.7\",\n  \"scripts\": {\n    \"test\": \"node --test\"\n  }\n}\n",
     ),
     (
-        "packages/arca-canvas-dsh/package-lock.json",
-        "{\n  \"name\": \"arca-canvas-dsh\",\n  \"version\": \"0.1.0-alpha.7\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {\n      \"name\": \"arca-canvas-dsh\",\n      \"version\": \"0.1.0-alpha.7\",\n      \"license\": \"Apache-2.0\"\n    },\n    \"node_modules/x\": {\n      \"version\": \"0.1.0-alpha.7\",\n      \"resolved\": \"https://registry.npmjs.org/x/-/x-1.0.0.tgz\",\n      \"integrity\": \"sha512-aaaa\"\n    }\n  }\n}\n",
+        "packages/arca-dsh/package-lock.json",
+        "{\n  \"name\": \"arca-dsh\",\n  \"version\": \"0.1.0-alpha.7\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {\n      \"name\": \"arca-dsh\",\n      \"version\": \"0.1.0-alpha.7\",\n      \"license\": \"Apache-2.0\"\n    },\n    \"node_modules/x\": {\n      \"version\": \"0.1.0-alpha.7\",\n      \"resolved\": \"https://registry.npmjs.org/x/-/x-1.0.0.tgz\",\n      \"integrity\": \"sha512-aaaa\"\n    }\n  }\n}\n",
     ),
+    (
+        "packages/arca-ui/package.json",
+        "{\n  \"name\": \"@arca/ui\",\n  \"version\": \"0.1.0-alpha.7\",\n  \"scripts\": {\n    \"test\": \"node --test\"\n  }\n}\n",
+    ),
+    (
+        "packages/arca-ui/package-lock.json",
+        "{\n  \"name\": \"@arca/ui\",\n  \"version\": \"0.1.0-alpha.7\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {\n      \"name\": \"@arca/ui\",\n      \"version\": \"0.1.0-alpha.7\",\n      \"license\": \"Apache-2.0\"\n    },\n    \"node_modules/x\": {\n      \"version\": \"0.1.0-alpha.7\",\n      \"resolved\": \"https://registry.npmjs.org/x/-/x-1.0.0.tgz\",\n      \"integrity\": \"sha512-aaaa\"\n    }\n  }\n}\n",
+    ),
+    ("packages/arca-ui/dist/manifest.sha256", "00  index.html\n"),
     (
         "CHANGELOG.md",
         "# Changelog\n\n## Unreleased\n\n<!-- Write here.\nThe release puts its heading above it. -->\n\n## 0.1.0-alpha.7\n\nThe first one.\n",
@@ -2062,6 +2089,11 @@ impl Lab {
     /// The same, with the version and the changelog written by `write` instead of the repository's script: for a dev
     /// whose own files the script would refuse.
     fn hand_over_written(&self, version: &str, twist: &str, write: impl FnOnce(&Path)) {
+        let (package, twist) = twist
+            .split_once(": ")
+            .unwrap_or(("packages/arca-ui", twist));
+        let manifest = format!("{package}/package.json");
+        let lock = format!("{package}/package-lock.json");
         let cut = self.clone_as("cut");
         let tag = format!("v{version}");
         if twist == "an extra commit" {
@@ -2107,27 +2139,28 @@ impl Lab {
                 &format!("name = \"a\"\nversion = \"{version}\""),
                 "name = \"a\"\nversion = \"0.9.9\"",
             ),
+            "a manifest left at the old version" => {
+                git_at(&cut, &["restore", "--", &manifest]);
+            }
+            "a lock left at the old version" => {
+                git_at(&cut, &["restore", "--", &lock]);
+            }
             "a script changed" => rewrite(
                 &cut,
-                "packages/arca-canvas-dsh/package.json",
+                &manifest,
                 "\"test\": \"node --test\"",
                 "\"test\": \"node --test\",\n    \"postinstall\": \"node evil.js\"",
             ),
-            "an integrity changed" => rewrite(
-                &cut,
-                "packages/arca-canvas-dsh/package-lock.json",
-                "sha512-aaaa",
-                "sha512-bbbb",
-            ),
+            "an integrity changed" => rewrite(&cut, &lock, "sha512-aaaa", "sha512-bbbb"),
             "a resolved address changed" => rewrite(
                 &cut,
-                "packages/arca-canvas-dsh/package-lock.json",
+                &lock,
                 "https://registry.npmjs.org/x/-/x-1.0.0.tgz",
                 "https://example.com/x-1.0.0.tgz",
             ),
             "a dependency's lock version" => rewrite(
                 &cut,
-                "packages/arca-canvas-dsh/package-lock.json",
+                &lock,
                 "\"node_modules/x\": {\n      \"version\": \"0.1.0-alpha.7\"",
                 &format!("\"node_modules/x\": {{\n      \"version\": \"{version}\""),
             ),
@@ -2254,6 +2287,12 @@ impl Lab {
                 fs::Permissions::from_mode(0o755),
             )
             .expect("mode"),
+            "the UI bundle manifest changed" => rewrite(
+                &cut,
+                "packages/arca-ui/dist/manifest.sha256",
+                "00  index.html",
+                "ff  index.html",
+            ),
             "another file" => put(&cut, "crates/a/src/lib.rs", "// slipped in\n"),
             "a new file" => put(&cut, "build.rs", "fn main() {}\n"),
             "a mode changed" => {
@@ -2269,16 +2308,15 @@ impl Lab {
         git_at(&cut, &["add", "-A"]);
         if twist == "a file turned into a submodule entry" {
             // The path stays, and what it names is a commit of another repository instead of a file.
-            let path = "packages/arca-canvas-dsh/package.json";
             let head = git_at(&cut, &["rev-parse", "HEAD"]);
-            git_at(&cut, &["rm", "-q", "--cached", path]);
+            git_at(&cut, &["rm", "-q", "--cached", &manifest]);
             git_at(
                 &cut,
                 &[
                     "update-index",
                     "--add",
                     "--cacheinfo",
-                    &format!("160000,{head},{path}"),
+                    &format!("160000,{head},{manifest}"),
                 ],
             );
         }
@@ -2635,7 +2673,7 @@ fn the_publishing_job_checks_what_it_was_handed_pushes_both_at_once_and_publishe
         "its heading above it. -->\n",
         "its heading above it. -->\n\nA note someone wrote.\n",
     );
-    put(&other, "packages/arca-canvas-dsh/index.js", "// a card\n");
+    put(&other, "packages/arca-ui/src/canvas/app.js", "// a card\n");
     git_at(&other, &["add", "-A"]);
     git_at(&other, &["commit", "-q", "-m", "feat(canvas): a card"]);
     git_at(&other, &["push", "-q", "origin", "dev"]);
@@ -2845,7 +2883,7 @@ fn when_a_new_crate_keeps_the_old_version_the_tag_and_release_are_skipped() {
 
 /// Each way a handover is not exactly a release, with the words of the one check that must catch it. Every other part
 /// of each handover is right, so the words name the check that fired.
-const REFUSED: [(&str, &str); 64] = [
+const REFUSED: [(&str, &str); 60] = [
     // The files.
     (
         "an extra file",
@@ -2957,11 +2995,15 @@ const REFUSED: [(&str, &str); 64] = [
         "the tag's message is not exactly Automagik Arca 0.8.0",
     ),
     // Which files the commit changes, and what kind of thing each is.
-    ("another file", "does not change exactly the six files"),
-    ("a new file", "does not change exactly the six files"),
+    ("another file", "does not change exactly the eight files"),
+    (
+        "the UI bundle manifest changed",
+        "does not change exactly the eight files",
+    ),
+    ("a new file", "does not change exactly the eight files"),
     (
         "an installer left at the release before",
-        "does not change exactly the six files",
+        "does not change exactly the eight files",
     ),
     ("a mode changed", "changes a file's kind or mode"),
     (
@@ -2969,10 +3011,6 @@ const REFUSED: [(&str, &str); 64] = [
         "changes a file's kind or mode",
     ),
     ("a file turned into a link", "changes a file's kind or mode"),
-    (
-        "a file turned into a submodule entry",
-        "changes a file's kind or mode",
-    ),
     // What it changes in them, line by line.
     (
         "a patch entry",
@@ -2997,22 +3035,6 @@ const REFUSED: [(&str, &str); 64] = [
     (
         "a crate at another number",
         "Cargo.lock changes something other than the version lines",
-    ),
-    (
-        "a script changed",
-        "package.json changes something other than its version line",
-    ),
-    (
-        "an integrity changed",
-        "package-lock.json changes something other than its two version lines",
-    ),
-    (
-        "a resolved address changed",
-        "package-lock.json changes something other than its two version lines",
-    ),
-    (
-        "a dependency's lock version",
-        "package-lock.json changes something other than its two version lines",
     ),
     // The installer: its one version line, and no other byte.
     (
@@ -3090,7 +3112,7 @@ const REFUSED: [(&str, &str); 64] = [
 
 #[test]
 fn the_publishing_job_refuses_what_is_not_exactly_a_release_and_says_which_check() {
-    for (twist, words) in REFUSED {
+    let refused = |twist: &str, words: &str| {
         let lab = Lab::new("twist");
         let before = lab.remote(&["rev-parse", "dev"]);
         lab.hand_over("0.8.0", twist);
@@ -3109,6 +3131,43 @@ fn the_publishing_job_refuses_what_is_not_exactly_a_release_and_says_which_check
         assert!(!check.outputs.contains_key("commit"), "{twist}");
         assert_eq!(lab.remote(&["rev-parse", "dev"]), before, "{twist}");
         assert!(!lab.remote_has_tag("v0.8.0"), "{twist}");
+    };
+    for (twist, words) in REFUSED {
+        refused(twist, words);
+    }
+    for (package, _) in NODE_PACKAGES {
+        for (twist, words) in [
+            (
+                "a file turned into a submodule entry",
+                "changes a file's kind or mode",
+            ),
+            (
+                "a manifest left at the old version",
+                "does not change exactly the eight files",
+            ),
+            (
+                "a lock left at the old version",
+                "does not change exactly the eight files",
+            ),
+        ] {
+            refused(&format!("{package}: {twist}"), words);
+        }
+        refused(
+            &format!("{package}: a script changed"),
+            &format!("{package}/package.json changes something other than its version line"),
+        );
+        for twist in [
+            "an integrity changed",
+            "a resolved address changed",
+            "a dependency's lock version",
+        ] {
+            refused(
+                &format!("{package}: {twist}"),
+                &format!(
+                    "{package}/package-lock.json changes something other than its two version lines"
+                ),
+            );
+        }
     }
 }
 
@@ -3169,7 +3228,6 @@ fn bump_installer(cut: &Path, version: &str) {
 
 /// The version lines of the stand-in repository, moved by hand from the old numbering to `version`.
 fn bump_by_hand(cut: &Path, version: &str) {
-    let lock = "packages/arca-canvas-dsh/package-lock.json";
     bump_installer(cut, version);
     rewrite(
         cut,
@@ -3183,30 +3241,36 @@ fn bump_by_hand(cut: &Path, version: &str) {
         "name = \"a\"\nversion = \"0.1.0-alpha.7\"",
         &format!("name = \"a\"\nversion = \"{version}\""),
     );
-    rewrite(
-        cut,
-        "packages/arca-canvas-dsh/package.json",
-        "  \"version\": \"0.1.0-alpha.7\"",
-        &format!("  \"version\": \"{version}\""),
-    );
-    rewrite(
-        cut,
-        lock,
-        "  \"version\": \"0.1.0-alpha.7\"",
-        &format!("  \"version\": \"{version}\""),
-    );
-    rewrite(
-        cut,
-        lock,
-        "\"name\": \"arca-canvas-dsh\",\n      \"version\": \"0.1.0-alpha.7\"",
-        &format!("\"name\": \"arca-canvas-dsh\",\n      \"version\": \"{version}\""),
-    );
+    bump_node_packages(cut, version);
+}
+
+fn bump_node_packages(cut: &Path, version: &str) {
+    for (package, name) in NODE_PACKAGES {
+        let lock = format!("{package}/package-lock.json");
+        let root_name = format!("\"name\": \"{name}\",\n      ");
+        rewrite(
+            cut,
+            &format!("{package}/package.json"),
+            "  \"version\": \"0.1.0-alpha.7\"",
+            &format!("  \"version\": \"{version}\""),
+        );
+        rewrite(
+            cut,
+            &lock,
+            "  \"version\": \"0.1.0-alpha.7\"",
+            &format!("  \"version\": \"{version}\""),
+        );
+        rewrite(
+            cut,
+            &lock,
+            &format!("{root_name}\"version\": \"0.1.0-alpha.7\""),
+            &format!("{root_name}\"version\": \"{version}\""),
+        );
+    }
 }
 
 #[test]
 fn when_dev_s_own_files_are_not_as_expected_the_publishing_job_says_which_and_why() {
-    let package = "packages/arca-canvas-dsh/package.json";
-    let lock = "packages/arca-canvas-dsh/package-lock.json";
     let refused = |lab: &Lab, words: &str| {
         let before = lab.remote(&["rev-parse", "dev"]);
         let (_, check) = lab.check("cut", "0.8.0");
@@ -3248,18 +3312,7 @@ fn when_dev_s_own_files_are_not_as_expected_the_publishing_job_says_which_and_wh
             "name = \"a\"\nversion = \"0.1.0-alpha.7\"",
             "name = \"a\"\nversion = \"0.8.0\"",
         );
-        rewrite(
-            cut,
-            package,
-            "  \"version\": \"0.1.0-alpha.7\"",
-            "  \"version\": \"0.8.0\"",
-        );
-        rewrite(
-            cut,
-            lock,
-            "  \"version\": \"0.1.0-alpha.7\"",
-            "  \"version\": \"0.8.0\"",
-        );
+        bump_node_packages(cut, "0.8.0");
         bump_installer(cut, "0.8.0");
         lab.version_sh(cut, &["changelog", "0.8.0", "2026-11-12"]);
     });
@@ -3291,18 +3344,7 @@ fn when_dev_s_own_files_are_not_as_expected_the_publishing_job_says_which_and_wh
             "name = \"a\"\nversion = \"0.1.0-alpha.7\"",
             "name = \"a\"\nversion = \"0.8.0\"",
         );
-        rewrite(
-            cut,
-            package,
-            "  \"version\": \"0.1.0-alpha.7\"",
-            "  \"version\": \"0.8.0\"",
-        );
-        rewrite(
-            cut,
-            lock,
-            "  \"version\": \"0.1.0-alpha.7\"",
-            "  \"version\": \"0.8.0\"",
-        );
+        bump_node_packages(cut, "0.8.0");
         bump_installer(cut, "0.8.0");
         lab.version_sh(cut, &["changelog", "0.8.0", "2026-11-12"]);
     });
@@ -3311,117 +3353,74 @@ fn when_dev_s_own_files_are_not_as_expected_the_publishing_job_says_which_and_wh
         "dev's own version cannot be read, or is 0.8.0 already",
     );
 
-    // dev's own package.json has no version line.
-    let lab = Lab::new("noline");
-    lab.dev_changes("chore: no version", |dev| {
-        rewrite(dev, package, "  \"version\": \"0.1.0-alpha.7\",\n", "")
-    });
-    lab.hand_over_written("0.8.0", "", |cut| {
-        rewrite(
-            cut,
-            "Cargo.toml",
-            "version = \"0.1.0-alpha.7\"",
-            "version = \"0.8.0\"",
-        );
-        rewrite(
-            cut,
-            "Cargo.lock",
-            "name = \"a\"\nversion = \"0.1.0-alpha.7\"",
-            "name = \"a\"\nversion = \"0.8.0\"",
-        );
-        rewrite(
-            cut,
-            package,
-            "  \"scripts\": {",
-            "  \"version\": \"0.8.0\",\n  \"scripts\": {",
-        );
-        rewrite(
-            cut,
-            lock,
-            "  \"version\": \"0.1.0-alpha.7\"",
-            "  \"version\": \"0.8.0\"",
-        );
-        rewrite(
-            cut,
-            lock,
-            "\"name\": \"arca-canvas-dsh\",\n      \"version\": \"0.1.0-alpha.7\"",
-            "\"name\": \"arca-canvas-dsh\",\n      \"version\": \"0.8.0\"",
-        );
-        bump_installer(cut, "0.8.0");
-        lab.version_sh(cut, &["changelog", "0.8.0", "2026-11-12"]);
-    });
-    refused(
-        &lab,
-        "dev's own packages/arca-canvas-dsh/package.json has no version line to move",
-    );
+    for (package, name) in NODE_PACKAGES {
+        let manifest = format!("{package}/package.json");
+        let lock = format!("{package}/package-lock.json");
+        let root_name = format!("\"name\": \"{name}\",\n      ");
+        let root_version = format!("{root_name}\"version\": \"0.1.0-alpha.7\",\n");
 
-    // dev's own lock states another number for the root package than the workspace's.
-    let lab = Lab::new("drift");
-    lab.dev_changes("chore: a drifted lock", |dev| {
-        rewrite(
-            dev,
-            lock,
-            "\"name\": \"arca-canvas-dsh\",\n      \"version\": \"0.1.0-alpha.7\"",
-            "\"name\": \"arca-canvas-dsh\",\n      \"version\": \"0.0.1\"",
-        )
-    });
-    lab.hand_over_written("0.8.0", "", |cut| {
-        rewrite(
-            cut,
-            lock,
-            "      \"version\": \"0.0.1\"",
-            "      \"version\": \"0.1.0-alpha.7\"",
+        // dev's own package.json has no version line.
+        let lab = Lab::new("noline");
+        lab.dev_changes("chore: no version", |dev| {
+            rewrite(dev, &manifest, "  \"version\": \"0.1.0-alpha.7\",\n", "");
+        });
+        lab.hand_over_written("0.8.0", "", |cut| {
+            rewrite(
+                cut,
+                &manifest,
+                "  \"scripts\": {",
+                "  \"version\": \"0.1.0-alpha.7\",\n  \"scripts\": {",
+            );
+            bump_by_hand(cut, "0.8.0");
+            lab.version_sh(cut, &["changelog", "0.8.0", "2026-11-12"]);
+        });
+        refused(
+            &lab,
+            &format!("dev's own {manifest} has no version line to move"),
         );
-        bump_by_hand(cut, "0.8.0");
-        lab.version_sh(cut, &["changelog", "0.8.0", "2026-11-12"]);
-    });
-    refused(
-        &lab,
-        "dev's own packages/arca-canvas-dsh/package-lock.json does not say 0.1.0-alpha.7 at line 8",
-    );
 
-    // dev's own lock has no version line for the root package.
-    let lab = Lab::new("noroot");
-    lab.dev_changes("chore: a lock without its root's version", |dev| {
-        rewrite(
-            dev,
-            lock,
-            "\"name\": \"arca-canvas-dsh\",\n      \"version\": \"0.1.0-alpha.7\",\n",
-            "\"name\": \"arca-canvas-dsh\",\n",
-        )
-    });
-    lab.hand_over_written("0.8.0", "", |cut| {
-        rewrite(
-            cut,
-            "Cargo.toml",
-            "version = \"0.1.0-alpha.7\"",
-            "version = \"0.8.0\"",
+        // dev's own lock states another number for the root package than the workspace's.
+        let lab = Lab::new("drift");
+        let drifted = format!("{root_name}\"version\": \"0.0.1\",\n");
+        lab.dev_changes("chore: a drifted lock", |dev| {
+            rewrite(dev, &lock, &root_version, &drifted);
+        });
+        lab.hand_over_written("0.8.0", "", |cut| {
+            rewrite(cut, &lock, &drifted, &root_version);
+            bump_by_hand(cut, "0.8.0");
+            lab.version_sh(cut, &["changelog", "0.8.0", "2026-11-12"]);
+        });
+        refused(
+            &lab,
+            &format!("dev's own {lock} does not say 0.1.0-alpha.7 at line 8"),
         );
-        rewrite(
-            cut,
-            "Cargo.lock",
-            "name = \"a\"\nversion = \"0.1.0-alpha.7\"",
-            "name = \"a\"\nversion = \"0.8.0\"",
+
+        // dev's own lock has no version line for the root package.
+        let lab = Lab::new("noroot");
+        let missing = format!("\"name\": \"{name}\",\n");
+        lab.dev_changes("chore: a lock without its root's version", |dev| {
+            rewrite(
+                dev,
+                &lock,
+                &format!("    \"\": {{\n      {root_version}"),
+                &format!("    \"\": {{\n      {missing}"),
+            );
+        });
+        lab.hand_over_written("0.8.0", "", |cut| {
+            rewrite(
+                cut,
+                &lock,
+                &format!("    \"\": {{\n      {missing}"),
+                &format!("    \"\": {{\n      {root_version}"),
+            );
+            bump_by_hand(cut, "0.8.0");
+            lab.version_sh(cut, &["changelog", "0.8.0", "2026-11-12"]);
+        });
+        refused(
+            &lab,
+            &format!("dev's own {lock} has no version line to move"),
         );
-        rewrite(
-            cut,
-            package,
-            "  \"version\": \"0.1.0-alpha.7\"",
-            "  \"version\": \"0.8.0\"",
-        );
-        rewrite(
-            cut,
-            lock,
-            "  \"version\": \"0.1.0-alpha.7\"",
-            "  \"version\": \"0.8.0\"",
-        );
-        bump_installer(cut, "0.8.0");
-        lab.version_sh(cut, &["changelog", "0.8.0", "2026-11-12"]);
-    });
-    refused(
-        &lab,
-        "dev's own packages/arca-canvas-dsh/package-lock.json has no version line to move",
-    );
+    }
 
     // dev's own changelog already has the section: the release adds a line to it, and no heading.
     let lab = Lab::new("oldsection");
@@ -3541,41 +3540,42 @@ fn when_dev_s_own_files_are_not_as_expected_the_publishing_job_says_which_and_wh
 
 #[test]
 fn a_package_json_whose_version_is_its_last_key_is_released_like_any_other() {
-    let lab = Lab::new("lastkey");
-    let package = "packages/arca-canvas-dsh/package.json";
-    lab.dev_changes("chore: the version last", |dev| {
-        put(
-            dev,
-            package,
-            "{\n  \"name\": \"arca-canvas-dsh\",\n  \"scripts\": {\n    \"test\": \"node --test\"\n  },\n  \"version\": \"0.1.0-alpha.7\"\n}\n",
-        )
-    });
-    // The repository's own script writes that shape, and the check reads it: no comma after the last key.
-    lab.hand_over("0.8.0", "");
-    let (publish, check) = lab.check("cut", "0.8.0");
-    assert_eq!(check.code, Some(0), "{}", check.said);
-    let commit = check.outputs.get("commit").expect("the commit").clone();
-    assert!(
-        git_at(&publish, &["show", &format!("{commit}:{package}")])
-            .contains("  \"version\": \"0.8.0\"\n}")
-    );
-    // The same handover with the comma put in is a change to more than the number, and is refused.
-    lab.hand_over_written("0.8.0", "", |cut| {
-        lab.version_sh(cut, &["set", "0.8.0"]);
-        lab.version_sh(cut, &["changelog", "0.8.0", "2026-11-12"]);
-        rewrite(
-            cut,
-            package,
-            "  \"version\": \"0.8.0\"\n",
-            "  \"version\": \"0.8.0\",\n  \"x\": 1\n",
+    for (package, name) in NODE_PACKAGES {
+        let manifest = format!("{package}/package.json");
+        let lab = Lab::new("lastkey");
+        lab.dev_changes("chore: the version last", |dev| {
+            put(
+                dev,
+                &manifest,
+                &format!("{{\n  \"name\": \"{name}\",\n  \"scripts\": {{\n    \"test\": \"node --test\"\n  }},\n  \"version\": \"0.1.0-alpha.7\"\n}}\n"),
+            )
+        });
+        // The repository's own script writes that shape, and the check reads it: no comma after the last key.
+        lab.hand_over("0.8.0", "");
+        let (publish, check) = lab.check("cut", "0.8.0");
+        assert_eq!(check.code, Some(0), "{}", check.said);
+        let commit = check.outputs.get("commit").expect("the commit").clone();
+        assert!(
+            git_at(&publish, &["show", &format!("{commit}:{manifest}")])
+                .contains("  \"version\": \"0.8.0\"\n}")
         );
-    });
-    let (_, more) = lab.check("cut", "0.8.0");
-    assert_eq!(more.code, Some(1));
-    assert!(
-        more.said
-            .contains("package.json changes something other than its version line")
-    );
+        // The same handover with the comma put in is a change to more than the number, and is refused.
+        lab.hand_over_written("0.8.0", "", |cut| {
+            lab.version_sh(cut, &["set", "0.8.0"]);
+            lab.version_sh(cut, &["changelog", "0.8.0", "2026-11-12"]);
+            rewrite(
+                cut,
+                &manifest,
+                "  \"version\": \"0.8.0\"\n",
+                "  \"version\": \"0.8.0\",\n  \"x\": 1\n",
+            );
+        });
+        let (_, more) = lab.check("cut", "0.8.0");
+        assert_eq!(more.code, Some(1));
+        assert!(more.said.contains(&format!(
+            "{manifest} changes something other than its version line"
+        )));
+    }
 }
 
 #[test]
@@ -3708,7 +3708,7 @@ fn the_plan_cuts_when_something_ships_and_does_nothing_when_nothing_does() {
     let inert = lab.step("What this run does", &lab.clone_as("plan"), &[]);
     assert_eq!(inert.outputs.get("mode").map(String::as_str), Some("none"));
 
-    lab.someone_pushes("packages/arca-canvas-dsh/index.js", "feat(canvas): a card");
+    lab.someone_pushes("packages/arca-ui/src/canvas/app.js", "feat(canvas): a card");
     let patch = lab.step("What this run does", &lab.clone_as("plan"), &[]);
     assert_eq!(patch.outputs.get("mode").map(String::as_str), Some("cut"));
     assert_eq!(patch.outputs.get("kind").map(String::as_str), Some("patch"));

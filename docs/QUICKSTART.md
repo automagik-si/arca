@@ -241,7 +241,7 @@ It asks before it writes: whether Arca may make changes on this machine, and whe
 free may be used. What an assistant proposes then runs only after you approve it with your passkey. A `doctor` or
 `operator` token, if you have minted one, does not wait for that: the step names every such token before it asks,
 and the installer mints none. Then it names the Incus project Arca's services live in, that
-network, and the approval page on this machine's own door, `http://localhost:7471/approve`, installs the shipped
+network, and the passkey setup page on this machine's own door, `http://localhost:7471/auth/passkeys`, installs the shipped
 templates and restarts the installer's service. `sh install.sh --enable-changes` does the same at install time,
 with the flag as your yes.
 
@@ -252,11 +252,11 @@ always ends with the next step.
 
 What comes after is yours:
 
-1. **Enrol your passkey.** Open `http://localhost:7471/approve` in a browser on the machine and press **Get a setup
+1. **Enrol your passkey.** Open `http://localhost:7471/auth/passkeys` in a browser on the machine and press **Get a setup
    code**. On a machine with no screen, `arca setup-code --config ~/.config/arca/node.json` prints the code in a
    terminal. Until a passkey is trusted, nothing can be approved.
 2. **Ask your assistant for something**, such as a NATS service. It proposes; nothing runs.
-3. **Approve it on the page** with your passkey. Arca runs it and writes it in its journal.
+3. **Open the proposal's approval link** and confirm with your passkey. Arca runs it and writes it in its journal.
 
 **A database:** ask your assistant for the `postgres-autopg` service. It is one of the shipped templates, it fetches
 its own pinned image, it makes its own password, and it waits for your approval like any change: once you approve,
