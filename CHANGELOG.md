@@ -4,6 +4,12 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.78.0 (2026-12-04)
+
+- Merge pull request #443 from automagik-si/refactor/442-arca-ui-public-scope
+- Merge pull request #436 from automagik-si/feat/one-ui-stage3-retire-legacy-ui
+- feat(arca-dsh): add standalone external Automagik DSH plugin (#441)
+
 ## 0.77.1 (2026-12-04)
 
 - Merge pull request #439 from automagik-si/test/360-runner-residue-flake

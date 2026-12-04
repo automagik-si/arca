@@ -1,6 +1,6 @@
 {
   "name": "arca-dsh",
-  "version": "0.77.1",
+  "version": "0.78.0",
   "description": "Arca Doctor tools and Cloud Doctor replicas for DeepSeek Harness",
   "type": "module",
   "license": "Apache-2.0",
