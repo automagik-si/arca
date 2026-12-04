@@ -326,8 +326,8 @@ async function advanceInstall(state, turn, identity, cloud, progressFromCloud) {
 const finished = turn => turn.events.at(-1)?.event === 'done'
 const headers = { 'cache-control': 'private, no-store' }
 
-export function doctorErrorResponse(status, error, message) {
-  return Response.json({ error, message }, { status, headers })
+export function doctorErrorResponse(status, error, message, responseHeaders = headers) {
+  return Response.json({ error, message }, { status, headers: responseHeaders })
 }
 
 export function createCloudDoctor({

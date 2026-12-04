@@ -4,12 +4,15 @@ import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { createChiefChat } from './doctor-chief.js'
 import { createCloudDoctor, doctorCloudApi, doctorErrorResponse } from './doctor-cloud.js'
 import { doctorCheckpoints } from './doctor-failover.js'
 import { doctorCopy as copy } from './doctor-tools.js'
 
 const prompt = readFileSync(new URL('../profile/prompt.md', import.meta.url), 'utf8')
 const MAX_BODY = 24 * 1024
+const MAX_CHIEF_BODY = 64 * 1024
+const CHIEF_PATH = '/v1/chief/chat'
 const headers = { 'cache-control': 'no-store' }
 const unavailable = () => doctorErrorResponse(503, 'replica_unavailable', copy.replicaUnavailable)
 
@@ -20,25 +23,31 @@ function authorized(value, secret) {
   return sent.length === expected.length && timingSafeEqual(sent, expected)
 }
 
-async function requestBody(req) {
+async function requestBody(req, limit) {
   const chunks = []
   let size = 0
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length
-    if (size > MAX_BODY) return null
+    if (size > limit) return null
     chunks.push(chunk)
   }
   return Buffer.concat(chunks)
 }
 
-export function replicaHandler(doctor, { check, secret }) {
+export function replicaHandler(doctor, { check, secret, chief }) {
   return async request => {
     if (!authorized(request.headers.get('authorization'), secret)) {
       return doctorErrorResponse(401, 'fleet_unauthorized', copy.fleetUnauthorized)
     }
-    if (request.method === 'GET' && new URL(request.url).pathname === '/health') {
+    const { pathname } = new URL(request.url)
+    if (request.method === 'GET' && pathname === '/health') {
       const ok = await check()
       return ok ? new Response(null, { status: 204, headers }) : unavailable()
+    }
+    if (pathname === CHIEF_PATH || pathname === '/v1/doctor/voice') {
+      if (request.method !== 'POST') return doctorErrorResponse(405, 'method_not_allowed', copy.methodNotAllowed)
+      if (pathname === CHIEF_PATH) return chief ? chief(request) : unavailable()
+      return doctorErrorResponse(501, 'voice_unsupported', copy.voiceUnsupported, headers)
     }
     return doctor(request)
   }
@@ -59,11 +68,13 @@ function serve(handler, host, port) {
       if (!req.url?.startsWith('/') || req.url.startsWith('//')) {
         return await writeReply(res, doctorErrorResponse(400, 'invalid_request', copy.invalidRequest))
       }
-      const body = req.method === 'POST' ? await requestBody(req) : undefined
+      const url = new URL('http://doctor.example.test' + req.url)
+      const limit = url.pathname === CHIEF_PATH ? MAX_CHIEF_BODY : MAX_BODY
+      const body = req.method === 'POST' ? await requestBody(req, limit) : undefined
       if (body === null) {
         return await writeReply(res, doctorErrorResponse(413, 'request_too_large', copy.requestTooLarge), { connection: 'close' })
       }
-      const request = new Request('http://doctor.example.test' + req.url, {
+      const request = new Request(url, {
         method: req.method, headers: req.headers, body, signal: abort.signal,
       })
       await writeReply(res, await handler(request))
@@ -105,6 +116,10 @@ function config(env) {
   for (const key of required) if (!env[key]) throw new Error('Cloud Doctor requires ' + key)
   const port = Number(env.DOCTOR_PORT ?? 8788)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid DOCTOR_PORT')
+  const chiefTimeoutMs = Number(env.DOCTOR_CHIEF_TIMEOUT_MS ?? 30_000)
+  if (!Number.isInteger(chiefTimeoutMs) || chiefTimeoutMs < 1000 || chiefTimeoutMs > 120_000) {
+    throw new Error('Invalid DOCTOR_CHIEF_TIMEOUT_MS')
+  }
   return {
     port, host: env.DOCTOR_HOST ?? '127.0.0.1',
     servers: env.DOCTOR_NATS_SERVERS.split(','),
@@ -115,6 +130,7 @@ function config(env) {
     arca: httpsOrigin(env.DOCTOR_ARCA_ORIGIN, 'DOCTOR_ARCA_ORIGIN'),
     issuer: env.DOCTOR_ISSUER,
     provider: env.DOCTOR_PROVIDER, model: env.DOCTOR_MODEL,
+    chiefTimeoutMs,
     deployIdleMs: env.DOCTOR_DEPLOY_IDLE_MS === undefined ? undefined : Number(env.DOCTOR_DEPLOY_IDLE_MS),
   }
 }
@@ -168,7 +184,26 @@ export async function startDoctorReplica(ctx, { Kvm, connect, credsAuthenticator
       store: doctorCheckpoints(kv), cloudApi: doctorCloudApi(settings.arca), issuer: settings.issuer, classify,
       deployIdleMs: settings.deployIdleMs,
     })
-    server = await serve(replicaHandler(doctor, { check, secret: settings.secret }), settings.host, settings.port)
+    const complete = async ({ sessionId, system, messages, maxTokens, signal }) => {
+      const streamSignal = AbortSignal.any([signal, stop.signal, AbortSignal.timeout(settings.chiefTimeoutMs)])
+      let text = ''
+      let finishReason
+      try {
+        for await (const unit of ctx.llm.stream({
+          provider, model, sessionId, system, tools: [], maxTokens, messages, signal: streamSignal,
+        })) {
+          if (unit.type === 'block-end' && unit.block.type === 'text') text += unit.block.text
+          if (unit.type === 'finish') finishReason = unit.reason?.kind
+        }
+        streamSignal.throwIfAborted()
+        return { text, finishReason }
+      } catch {
+        signal.throwIfAborted()
+        return null
+      }
+    }
+    const chief = createChiefChat({ complete })
+    server = await serve(replicaHandler(doctor, { check, secret: settings.secret, chief }), settings.host, settings.port)
     if (stop.signal.aborted) {
       await dispose()
       return

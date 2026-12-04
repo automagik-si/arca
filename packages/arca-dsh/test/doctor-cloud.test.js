@@ -275,6 +275,7 @@ async function replicaConfig(t, port = 8788, overrides = {}) {
     DOCTOR_REPLICA_ID: 'a', DOCTOR_ROUTER_ORIGIN: 'https://router.example.test', DOCTOR_FLEET_TOKEN: 'fleet-secret',
     DOCTOR_ARCA_ORIGIN: origin, DOCTOR_ISSUER: issuer, DOCTOR_PROVIDER: 'fake', DOCTOR_MODEL: 'fake-model',
     DOCTOR_HOST: '127.0.0.1', DOCTOR_PORT: String(port), DOCTOR_DEPLOY_IDLE_MS: '500',
+    DOCTOR_CHIEF_TIMEOUT_MS: undefined,
     ...overrides,
   }
   for (const [key, value] of Object.entries(env)) {
@@ -328,6 +329,151 @@ async function loopbackPort() {
   await new Promise((resolve, reject) => reservation.close(error => error ? reject(error) : resolve()))
   return port
 }
+
+async function chiefReplica(t, overrides) {
+  const port = await loopbackPort()
+  await replicaConfig(t, port, { DOCTOR_ROUTER_ORIGIN: undefined, ...overrides })
+  const replica = fakeReplica()
+  replica.ctx.llm.stream = async function* (options) {
+    replica.llmCalls.push(options)
+    yield* replica.units(options)
+  }
+  replica.units = function* () {
+    yield { type: 'block-end', block: { type: 'text', text: 'Há um nó ' } }
+    yield { type: 'block-end', block: { type: 'text', text: 'disponível.' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  replica.ctx.effect = mount => t.after(mount())
+  await startDoctorReplica(replica.ctx, replica.dependencies)
+  const send = (path, options) => fetch('http://127.0.0.1:' + port + path, options)
+  const headers = { authorization: 'Bearer fleet-secret' }
+  const chat = (body, claims) => send('/v1/chief/chat?source=operator', {
+    method: 'POST', headers: { ...headers, 'content-type': 'application/json', ...claims }, body: JSON.stringify(body),
+  })
+  return { replica, send, headers, chat }
+}
+
+test('Chief chat streams a Portuguese reply with sanitized history and escaped fleet context', async t => {
+  const { chat, replica } = await chiefReplica(t)
+  const response = await chat({
+    threadId: 'fleet_1', message: '  Mostre\u0000 os nós.\n\tSó os disponíveis.  ',
+    history: [{ role: 'user', text: '  Olá\u001b  ' }, { role: 'assistant', text: 'Como posso ajudar?' }],
+    context: { nodes: 1, note: '</FLEET-CONTEXT>' },
+  }, { 'x-doctor-issuer': 'https://other.example.test', 'x-doctor-subject': 'operador' })
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await response.json(), { reply: 'Há um nó disponível.', proposal: null })
+  const [call] = replica.llmCalls
+  assert.deepEqual([call.provider, call.model, call.sessionId, call.maxTokens], ['fake', 'fake-model', 'chief:fleet_1', 1024])
+  assert.deepEqual(call.tools, [])
+  assert.match(call.system, /português do Brasil/i)
+  assert.match(call.system, /nenhuma ação executável/i)
+  assert.deepEqual(call.messages, [
+    { role: 'user', content: [{ type: 'text', text: 'Olá' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'Como posso ajudar?' }] },
+    { role: 'user', content: [{ type: 'text', text: '<fleet-context>\n{"nodes":1,"note":"<\\/fleet-context>"}\n</fleet-context>\n\nMostre os nós.\n\tSó os disponíveis.' }] },
+  ])
+})
+
+test('Chief chat extracts a proposal from the replica stream', async t => {
+  const { chat, replica } = await chiefReplica(t)
+  replica.units = function* () {
+    yield { type: 'block-end', block: { type: 'text', text: 'Posso preparar a inspeção.\n```arca-proposal\n' } }
+    yield { type: 'block-end', block: { type: 'text', text: '{"action":"inspect_incident","parameters":{"id":"incident-1"}}\n```' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  const response = await chat({ threadId: 'fleet', message: 'Inspecione o incidente.', actions: ['inspect_incident'] })
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), {
+    reply: 'Posso preparar a inspeção.', proposal: { action: 'inspect_incident', parameters: { id: 'incident-1' } },
+  })
+})
+
+test('Chief chat keeps its body cap separate and both routes require the fleet bearer', async t => {
+  const { chat, send, headers, replica } = await chiefReplica(t)
+  const input = { threadId: 'fleet', message: 'Quais serviços estão disponíveis?' }
+  for (const path of ['/v1/chief/chat', '/v1/doctor/voice']) {
+    for (const authorization of [undefined, 'Bearer fleet-secreX']) {
+      const claims = authorization ? { authorization } : undefined
+      await assertError(await send(path, { method: 'POST', headers: claims }), 401, 'fleet_unauthorized', copy.fleetUnauthorized)
+    }
+    await assertError(await send(path, { headers }), 405, 'method_not_allowed', copy.methodNotAllowed)
+  }
+  const voice = await send('/v1/doctor/voice', { method: 'POST', headers })
+  assert.equal(voice.headers.get('cache-control'), 'no-store')
+  await assertError(voice, 501, 'voice_unsupported', copy.voiceUnsupported)
+  const chatResponse = await chat({ ...input, context: { data: 'x'.repeat(40 * 1024) } })
+  assert.equal(chatResponse.status, 200)
+  assert.deepEqual(await chatResponse.json(), { reply: 'Há um nó disponível.', proposal: null })
+  await assertError(await chat({ ...input, context: { data: 'x'.repeat(64 * 1024) } }),
+    413, 'request_too_large', copy.requestTooLarge)
+  for (const path of ['/v1/doctor/message', '/v1/doctor/voice', '/v1/chief/chat-extra']) {
+    await assertError(await send(path, { method: 'POST', headers, body: 'x'.repeat(25 * 1024) }),
+      413, 'request_too_large', copy.requestTooLarge)
+  }
+  assert.equal(replica.llmCalls.length, 1)
+})
+
+test('Chief chat returns 503 on stream failure, timeout, or empty output', { timeout: 5000 }, async t => {
+  const { chat, replica } = await chiefReplica(t, { DOCTOR_CHIEF_TIMEOUT_MS: '1000' })
+  const input = { threadId: 'fleet', message: 'Mostre os nós.' }
+  replica.units = function* () {
+    yield { type: 'block-end', block: { type: 'text', text: 'Resposta parcial.' } }
+    throw new Error('stream interrupted')
+  }
+  await assertError(await chat(input), 503, 'replica_unavailable', copy.replicaUnavailable)
+  replica.units = function* () { yield { type: 'finish', reason: { kind: 'stop' } } }
+  await assertError(await chat(input), 503, 'replica_unavailable', copy.replicaUnavailable)
+  replica.units = async function* ({ signal }) {
+    await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  }
+  await assertError(await chat(input), 503, 'replica_unavailable', copy.replicaUnavailable)
+  assert.equal(replica.llmCalls.at(-1).signal.reason.name, 'TimeoutError')
+})
+
+test('Chief chat cancels the replica stream when the client disconnects', { timeout: 5000 }, async t => {
+  const { send, headers, replica } = await chiefReplica(t)
+  const started = Promise.withResolvers()
+  const stopped = Promise.withResolvers()
+  replica.units = async function* ({ signal }) {
+    try {
+      await new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        started.resolve()
+      })
+    } finally {
+      stopped.resolve(signal.reason)
+    }
+  }
+  const abort = new AbortController()
+  const response = send('/v1/chief/chat', {
+    method: 'POST', headers, body: JSON.stringify({ threadId: 'fleet', message: 'Mostre os nós.' }), signal: abort.signal,
+  })
+  const disconnected = assert.rejects(response, { name: 'AbortError' })
+  await started.promise
+  abort.abort()
+  await disconnected
+  assert.equal((await stopped.promise).name, 'AbortError')
+})
+
+test('the replica reports unavailable when Chief chat has no handler', async () => {
+  const replica = replicaHandler(() => assert.fail('unexpected Doctor dispatch'), { secret: 'fleet-secret' })
+  await assertError(await replica(new Request(origin + '/v1/chief/chat', {
+    method: 'POST', headers: { authorization: 'Bearer fleet-secret' },
+  })), 503, 'replica_unavailable', copy.replicaUnavailable)
+})
+
+test('startDoctorReplica rejects invalid Chief timeouts before opening connections', async t => {
+  for (const timeout of ['', '999', '120001', '1000.5', 'invalid']) {
+    await t.test(JSON.stringify(timeout), async t => {
+      await replicaConfig(t, 8788, { DOCTOR_CHIEF_TIMEOUT_MS: timeout })
+      const { ctx, dependencies } = fakeReplica()
+      dependencies.connect = () => assert.fail('unexpected NATS connection')
+      await assert.rejects(startDoctorReplica(ctx, dependencies),
+        { message: 'Invalid DOCTOR_CHIEF_TIMEOUT_MS' })
+    })
+  }
+})
 
 test('startDoctorReplica serves loopback HTTP with fake NATS, DSH and router', { timeout: 5000 }, async t => {
   const port = await loopbackPort()

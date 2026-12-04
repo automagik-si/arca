@@ -39,6 +39,8 @@
   "methodNotAllowed": "Essa operação não está disponível neste endereço.",
   "fleetUnauthorized": "Não foi possível autorizar o acesso ao Doctor.",
   "replicaUnavailable": "O Doctor está indisponível agora. Tente novamente em instantes.",
+  "chiefProposalReady": "Preparei a proposta de ação solicitada para sua confirmação.",
+  "voiceUnsupported": "O Doctor ainda não oferece atendimento por voz.",
   "invalidRequest": "Não consegui ler sua solicitação.",
   "requestTooLarge": "A solicitação é grande demais. Reduza o tamanho e tente de novo.",
   "installUnavailable": "O Automagik não está disponível para instalação agora. Tente novamente mais tarde.",

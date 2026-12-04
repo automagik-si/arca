@@ -116,8 +116,15 @@ test('the npm artifact is self-contained and every runtime file is declared', as
   for (const entry of entries) assert.ok(files.has(entry), `missing export ${entry}`);
   const visited = await verifyImports(installed, entries, files);
   assert.deepEqual([...visited].sort(), [...files].filter(file => /\.[cm]?js$/.test(file)
-    || ['locale/pt-br.json', 'profile/prompt.md', 'package.json'].includes(file)).sort());
-  await assert.rejects(verifyImports(installed, entries, new Set([...files].filter(file => file !== 'profile/prompt.md'))), /references unpacked file profile\/prompt.md/);
+    || ['locale/pt-br.json', 'profile/chief-prompt.md', 'profile/prompt.md', 'package.json'].includes(file)).sort());
+  for (const [source, prompt] of [['doctor-replica', 'prompt'], ['doctor-chief', 'chief-prompt']]) {
+    const path = `profile/${prompt}.md`;
+    const withoutPrompt = new Set(files);
+    withoutPrompt.delete(path);
+    await assert.rejects(verifyImports(installed, entries, withoutPrompt), {
+      message: `src/${source}.js references unpacked file ${path}`,
+    });
+  }
   assert.throws(() => localFile(installed, 'index.js', '../outside.js', files), /escapes the package/);
   assert.throws(() => verifyPublic('example', '/home/sample/file'), /local home path/);
   assert.throws(() => verifyPublic('example', '/Users/sample/file'), /local home path/);
