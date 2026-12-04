@@ -1,0 +1,76 @@
+{
+  "name": "arca-dsh",
+  "version": "0.77.0",
+  "description": "Arca Doctor tools and Cloud Doctor replicas for DeepSeek Harness",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/automagik-si/arca.git",
+    "directory": "packages/arca-dsh"
+  },
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cloud-doctor": "./src/doctor-cloud.js",
+    "./replica": "./replica.js",
+    "./arca-client": "./src/arca-client.js",
+    "./arca-tools": "./src/arca-tools.js",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "replica.js",
+    "src/arca-client.js",
+    "src/arca-tools.js",
+    "src/token.js",
+    "src/doctor-cloud.js",
+    "src/doctor-failover.js",
+    "src/doctor-replica.js",
+    "src/doctor-tools.js",
+    "locale/pt-br.json",
+    "profile/package.json",
+    "profile/prompt.md",
+    "cordis.patch.yml",
+    "cloud-doctor.patch.yml",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "engines": {
+    "node": ">=24.9.0",
+    "dsh": ">=0.2.2-rc.1 <0.3.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "automagik": {
+    "market": {
+      "title": {
+        "en": "Arca Doctor",
+        "pt-BR": "Doctor da Arca"
+      },
+      "description": {
+        "en": "Inspect an Arca node, propose changes for approval, or run an invite onboarding replica.",
+        "pt-BR": "Inspecione um nó Arca, proponha alterações para aprovação ou execute uma réplica de boas-vindas por convite."
+      },
+      "category": "automagik",
+      "keywords": ["arca", "doctor", "mcp", "onboarding"]
+    }
+  },
+  "scripts": {
+    "test": "node --test --test-timeout=30000 test/*.test.js"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0",
+    "@nats-io/kv": "3.5.0",
+    "@nats-io/transport-node": "3.5.0"
+  },
+  "devDependencies": {
+    "es-module-lexer": "2.0.0",
+    "js-yaml": "4.3.2"
+  }
+}
