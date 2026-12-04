@@ -266,7 +266,7 @@ test('the packaged cards load in isolation and match the PT-BR source bytes', as
   assert.equal(packaged.openProductCard().elements.card.props.label, copy.openLabel)
 })
 
-async function replicaConfig(t, port = 8788) {
+async function replicaConfig(t, port = 8788, overrides = {}) {
   const dir = await scratch(t)
   const creds = join(dir, 'creds')
   await writeFile(creds, 'fake NATS credentials')
@@ -275,10 +275,12 @@ async function replicaConfig(t, port = 8788) {
     DOCTOR_REPLICA_ID: 'a', DOCTOR_ROUTER_ORIGIN: 'https://router.example.test', DOCTOR_FLEET_TOKEN: 'fleet-secret',
     DOCTOR_ARCA_ORIGIN: origin, DOCTOR_ISSUER: issuer, DOCTOR_PROVIDER: 'fake', DOCTOR_MODEL: 'fake-model',
     DOCTOR_HOST: '127.0.0.1', DOCTOR_PORT: String(port), DOCTOR_DEPLOY_IDLE_MS: '500',
+    ...overrides,
   }
   for (const [key, value] of Object.entries(env)) {
     const previous = process.env[key]
-    process.env[key] = value
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
     t.after(() => {
       if (previous === undefined) delete process.env[key]
       else process.env[key] = previous
@@ -364,6 +366,42 @@ test('startDoctorReplica serves loopback HTTP with fake NATS, DSH and router', {
   assert.deepEqual(replica.llmCalls[0].tools, [])
   assert.match(replica.llmCalls[0].system, /português/i)
 })
+
+for (const [name, router] of [['omitted', undefined], ['empty', '']]) {
+  test(`startDoctorReplica serves direct requests with ${name} DOCTOR_ROUTER_ORIGIN`, { timeout: 5000 }, async t => {
+    const port = await loopbackPort()
+    await replicaConfig(t, port, { DOCTOR_ROUTER_ORIGIN: router })
+    const realFetch = globalThis.fetch
+    const outbound = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected outbound fetch'))
+    const replica = fakeReplica()
+    let dispose
+    replica.ctx.effect = mount => { dispose = mount() }
+    await startDoctorReplica(replica.ctx, replica.dependencies)
+    t.after(async () => {
+      await dispose()
+      assert.equal(replica.closed(), 1)
+      assert.equal(outbound.mock.callCount(), 0)
+    })
+
+    const base = 'http://127.0.0.1:' + port
+    const headers = { authorization: 'Bearer fleet-secret' }
+    await assertError(await realFetch(base + '/health'), 401, 'fleet_unauthorized', copy.fleetUnauthorized)
+    assert.equal((await realFetch(base + '/health', { headers })).status, 204)
+    const history = await realFetch(base + '/v1/doctor/history', { headers: {
+      ...headers, 'x-doctor-issuer': issuer, 'x-doctor-subject': 'convidada', 'x-doctor-invite': 'invite-one',
+    } })
+    assert.equal(history.status, 200)
+    assert.deepEqual(await history.json(), { turns: [] })
+  })
+}
+
+for (const router of ['http://router.example.test', 'https://router.example.test/path', '   ']) {
+  test(`startDoctorReplica rejects invalid DOCTOR_ROUTER_ORIGIN ${JSON.stringify(router)}`, async t => {
+    await replicaConfig(t, 8788, { DOCTOR_ROUTER_ORIGIN: router })
+    const { ctx, dependencies } = fakeReplica()
+    await assert.rejects(startDoctorReplica(ctx, dependencies), { message: 'Invalid DOCTOR_ROUTER_ORIGIN' })
+  })
+}
 
 test('startDoctorReplica closes NATS when the DSH effect scope has unloaded', async t => {
   await replicaConfig(t)

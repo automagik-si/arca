@@ -87,9 +87,19 @@ function httpsOrigin(value, name) {
   return url.origin
 }
 
+function routerOrigin(value) {
+  if (value === undefined || value === '') return null
+  try {
+    return httpsOrigin(value, 'DOCTOR_ROUTER_ORIGIN')
+  } catch (error) {
+    if (error.code !== 'ERR_INVALID_URL') throw error
+    throw new Error('Invalid DOCTOR_ROUTER_ORIGIN')
+  }
+}
+
 function config(env) {
   const required = [
-    'DOCTOR_NATS_SERVERS', 'DOCTOR_NATS_CREDS', 'DOCTOR_REPLICA_ID', 'DOCTOR_ROUTER_ORIGIN',
+    'DOCTOR_NATS_SERVERS', 'DOCTOR_NATS_CREDS', 'DOCTOR_REPLICA_ID',
     'DOCTOR_FLEET_TOKEN', 'DOCTOR_ARCA_ORIGIN', 'DOCTOR_ISSUER', 'DOCTOR_PROVIDER', 'DOCTOR_MODEL',
   ]
   for (const key of required) if (!env[key]) throw new Error('Cloud Doctor requires ' + key)
@@ -101,7 +111,7 @@ function config(env) {
     credentials: readFileSync(env.DOCTOR_NATS_CREDS),
     bucket: env.DOCTOR_NATS_BUCKET ?? 'CLOUD_DOCTOR',
     replica: env.DOCTOR_REPLICA_ID, secret: env.DOCTOR_FLEET_TOKEN,
-    router: httpsOrigin(env.DOCTOR_ROUTER_ORIGIN, 'DOCTOR_ROUTER_ORIGIN'),
+    router: routerOrigin(env.DOCTOR_ROUTER_ORIGIN),
     arca: httpsOrigin(env.DOCTOR_ARCA_ORIGIN, 'DOCTOR_ARCA_ORIGIN'),
     issuer: env.DOCTOR_ISSUER,
     provider: env.DOCTOR_PROVIDER, model: env.DOCTOR_MODEL,
@@ -179,7 +189,7 @@ export async function startDoctorReplica(ctx, { Kvm, connect, credsAuthenticator
         if (!stop.signal.aborted) timer = setTimeout(beat, 1000)
       }
     }
-    void beat()
+    if (settings.router) void beat()
   } catch (error) {
     await dispose()
     throw error
