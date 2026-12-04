@@ -384,6 +384,7 @@ impl Page {
             }
         }
         router
+            .route("/ap/page.css", get(approval_stylesheet))
             .route("/approve/{*rest}", any(not_found))
             .layer(DefaultBodyLimit::max(PAGE_BODY_BYTES))
             .layer(middleware::from_fn_with_state(
@@ -606,10 +607,13 @@ async fn passkey_setup(State(state): State<Arc<PageState>>) -> Response {
 }
 
 async fn approval_entry() -> Response {
-    html_response(
-        r#"<!doctype html><html lang="en"><meta charset="utf-8"><title>Arca approvals</title>
-         <h1>Arca approvals</h1><p>Open the approval link from your MCP client.</p>
-         <p><a href="/auth/passkeys">Manage passkeys</a></p></html>"#,
+    html_response(APPROVAL_ENTRY)
+}
+
+async fn approval_stylesheet() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../approval_page.css"),
     )
 }
 
@@ -706,6 +710,7 @@ fn focused_plan(id: &str, link: &ApprovalLink, plans: &[Value]) -> Option<Value>
     Some(json!({
         "id": id, "summary": summary, "details": details, "statement": plan["statement"],
         "host": link.host, "canDecline": action, "uses": plan["uses"], "undo": plan["undo"],
+        "action": if action { plan["action"].as_str() } else { Some("delete") },
     }))
 }
 
@@ -730,6 +735,7 @@ fn focused_request(id: &str, request: &Value) -> Value {
     json!({
         "id": id, "summary": summary, "details": details, "enrollCode": enroll_code,
         "host": request["linkedHost"], "request": request, "canDecline": true,
+        "action": fields["action"],
     })
 }
 

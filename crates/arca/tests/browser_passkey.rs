@@ -432,6 +432,126 @@ impl Chrome {
         }
     }
 
+    fn open_approval_ui(&mut self, origin: &str, path: &str, expected_badge: &str) {
+        self.page("Network.enable", json!({}));
+        self.page("Log.enable", json!({}));
+        self.page("Runtime.enable", json!({}));
+        self.page("Audits.enable", json!({}));
+        self.open(origin, path, ".approval-card");
+        assert_eq!(
+            self.eval("document.querySelector('.arca-pill').textContent"),
+            json!(expected_badge),
+            "{path} shows its context"
+        );
+
+        let assets = self.eval(
+            r#"Promise.all([
+              ...Array.from(document.querySelectorAll('link[href^="/shared/"]'), link => link.href),
+              '/shared/arca-ark/arca-ark-horizontal.svg',
+              '/shared/fonts/fredoka-latin.woff2',
+              '/shared/fonts/dm-sans-latin.woff2',
+            ].map(async url => [new URL(url, location.href).pathname, (await fetch(url)).status]))"#,
+        );
+        assert_eq!(
+            assets,
+            json!([
+                ["/shared/arca-ark/favicon.svg", 200],
+                ["/shared/arca-ark/apple-touch-icon-180.png", 200],
+                ["/shared/tokens.css", 200],
+                ["/shared/arca-ds.css", 200],
+                ["/shared/arca-ark/arca-ark-horizontal.svg", 200],
+                ["/shared/fonts/fredoka-latin.woff2", 200],
+                ["/shared/fonts/dm-sans-latin.woff2", 200],
+            ]),
+            "{path} can fetch every shared asset from the node"
+        );
+
+        let read_styles = r#"document.fonts.ready.then(async () => {
+                  const shell = document.querySelector('.arca-card');
+                  const card = getComputedStyle(shell);
+                  const primary = document.querySelector('.arca-button-primary');
+                  const logo = document.querySelector('.ark-logo');
+                  const box = logo.getBoundingClientRect();
+                  const bounds = shell.getBoundingClientRect();
+                  const gutter = parseFloat(getComputedStyle(shell.parentElement).paddingLeft);
+                  const maxWidth = (shell.classList.contains('passkey-card') ? 34 : 29) * 16;
+                  // Wait for the shared button's background transition after changing the theme.
+                  await Promise.all(primary.getAnimations().map(animation => animation.finished));
+                  const button = getComputedStyle(primary);
+                  const luminance = color => color.match(/\d+/g).slice(0, 3).map(value => {
+                    const channel = Number(value) / 255;
+                    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+                  }).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+                  const contrast = (text, paper) => {
+                    const values = [luminance(text), luminance(paper)];
+                    return (Math.max(...values) + 0.05) / (Math.min(...values) + 0.05);
+                  };
+                  return {
+                    scheme: getComputedStyle(document.documentElement).colorScheme,
+                    radius: card.borderTopLeftRadius,
+                    padded: parseFloat(card.paddingTop) >= 16,
+                    fits: document.documentElement.scrollWidth === innerWidth &&
+                      Math.abs(bounds.width - Math.min(maxWidth, innerWidth - 2 * gutter)) < 1 &&
+                      Math.abs(bounds.left + bounds.right - innerWidth) < 1,
+                    logo: box.width > 0 && box.height > 0 && getComputedStyle(logo).maskImage.includes('/shared/arca-ark/arca-ark-horizontal.svg'),
+                    fonts: Array.from(document.fonts).filter(font => font.status === 'loaded').map(font => font.family).sort(),
+                    background: card.backgroundColor,
+                    contrast: Math.min(contrast(card.color, card.backgroundColor), contrast(button.color, button.backgroundColor)),
+                  };
+                })"#;
+        for (width, height, mobile) in [(390, 844, true), (1100, 900, false)] {
+            self.page(
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile }),
+            );
+            let mut backgrounds = Vec::new();
+            for scheme in ["light", "dark"] {
+                self.page(
+                    "Emulation.setEmulatedMedia",
+                    json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] }),
+                );
+                let styles = self.eval(read_styles);
+                assert_eq!(styles["scheme"], json!(scheme), "{path}");
+                assert_eq!(styles["radius"], json!("24px"), "{path}");
+                assert_eq!(styles["padded"], json!(true), "{path}");
+                assert_eq!(styles["fits"], json!(true), "{path} at {width}px");
+                assert_eq!(styles["logo"], json!(true), "{path}");
+                assert_eq!(styles["fonts"], json!(["DM Sans", "Fredoka"]), "{path}");
+                assert!(
+                    styles["contrast"].as_f64().unwrap() >= 4.5,
+                    "{path}: {styles}"
+                );
+                backgrounds.push(styles["background"].clone());
+            }
+            assert_ne!(backgrounds[0], backgrounds[1], "{path} changes theme");
+        }
+        self.page("Emulation.clearDeviceMetricsOverride", json!({}));
+        self.page("Emulation.setEmulatedMedia", json!({ "features": [] }));
+
+        for domain in ["Audits", "Runtime", "Log", "Network"] {
+            self.page(&format!("{domain}.disable"), json!({}));
+        }
+        for event in self.events.drain(..) {
+            let params = &event["params"];
+            let error = match event["method"].as_str() {
+                Some("Audits.issueAdded") => {
+                    params["issue"]["code"] == "ContentSecurityPolicyIssue"
+                }
+                Some("Runtime.exceptionThrown" | "Network.loadingFailed") => true,
+                Some("Runtime.consoleAPICalled") => params["type"] == "error",
+                Some("Log.entryAdded") => params["entry"]["level"] == "error",
+                Some("Network.responseReceived") => params["response"]["status"]
+                    .as_f64()
+                    .is_some_and(|status| status >= 400.0),
+                _ => false,
+            };
+            assert!(
+                !error,
+                "{path} reported a console, CSP or network error: {event}"
+            );
+        }
+    }
+
     /// Clicks the button `selector` once it is on the page, enabled, and not held off: the page holds taps for a moment
     /// after its cards moved (`inert`), and a person's tap does nothing there.
     fn click(&mut self, selector: &str) {
@@ -1698,7 +1818,8 @@ fn first_passkey_and_first_approved_change(tag: &str, by_init: bool, rs256_only:
         json!({ "enabled": true }),
     );
     chrome.authenticator("internal");
-    chrome.open(&origin, &approval_path, "#approve");
+    chrome.open_approval_ui(&origin, "/ap", "Self-hosted node");
+    chrome.open_approval_ui(&origin, &approval_path, "service create");
     assert_eq!(chrome.eval("window.isSecureContext"), json!(true));
     assert_eq!(
         chrome.eval("document.getElementById('approve').disabled"),
@@ -1709,7 +1830,7 @@ fn first_passkey_and_first_approved_change(tag: &str, by_init: bool, rs256_only:
         json!("Set up your passkey first.")
     );
     assert!(!instance_exists(&fake, "nats"), "nothing ran");
-    chrome.open(&origin, "/auth/passkeys", "#get-code");
+    chrome.open_approval_ui(&origin, "/auth/passkeys", "Trusted passkeys 0");
 
     // 1. The machine has no screen: the page says so, and names the command for the terminal.
     chrome.click("#get-code");

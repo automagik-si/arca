@@ -147,6 +147,7 @@ pub(crate) struct PageAttachments {
 
 const PASSKEYS: &str = include_str!("passkeys.html");
 const FOCUSED_APPROVAL: &str = include_str!("focused_approval.html");
+const APPROVAL_ENTRY: &str = include_str!("approval_entry.html");
 const GITHUB_SIGN_IN: &str = include_str!("github_signin.html");
 
 /// Browser policy for the node's passkey and GitHub flows.
@@ -158,6 +159,7 @@ pub fn csp() -> &'static str {
                 GITHUB_SIGN_IN,
                 PASSKEYS,
                 FOCUSED_APPROVAL,
+                APPROVAL_ENTRY,
             ]
             .into_iter()
             .filter_map(|html| inline_hash(html, tag))
@@ -204,15 +206,25 @@ mod tests {
     fn the_browser_policy_hashes_every_inline_source() {
         let policy = csp();
         assert!(!policy.contains("unsafe-inline"));
-        for html in [
-            include_str!("github_page.html"),
-            GITHUB_SIGN_IN,
-            PASSKEYS,
-            FOCUSED_APPROVAL,
+        for (html, scripts, styles) in [
+            (include_str!("github_page.html"), 1, 1),
+            (GITHUB_SIGN_IN, 1, 1),
+            (PASSKEYS, 1, 0),
+            (FOCUSED_APPROVAL, 1, 0),
+            (APPROVAL_ENTRY, 0, 0),
         ] {
-            for tag in ["style", "script"] {
-                let hash = inline_hash(html, tag).expect("an inline source");
-                assert!(policy.contains(&hash), "{tag} is allowed by its exact hash");
+            for (tag, count) in [("script", scripts), ("style", styles)] {
+                assert_eq!(html.matches(&format!("<{tag}")).count(), count);
+                if count == 1 {
+                    let hash = inline_hash(html, tag).expect("an inline source");
+                    let directive = policy
+                        .split(';')
+                        .find(|directive| {
+                            directive.trim_start().starts_with(&format!("{tag}-src "))
+                        })
+                        .expect("a source directive");
+                    assert!(directive.split_whitespace().any(|source| source == hash));
+                }
             }
             assert!(!html.contains("style=\""));
         }

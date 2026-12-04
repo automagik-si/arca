@@ -2344,6 +2344,43 @@ fn browser_headers_and_csp_cover_approval_and_github_urls() {
 }
 
 #[test]
+fn self_hosted_approval_pages_use_the_shared_design_system_under_strict_csp() {
+    let (rig, _) = Rig::new("approval-design", true);
+    let _ = rig.waiting_action();
+    let plan = rig.action_from_page();
+    let focused = format!("/ap/{}", plan["id"].as_str().expect("approval id"));
+    let inline_attribute = regex::Regex::new(r"(?i)\s(?:style|on[a-z]+)\s*=").unwrap();
+    for path in ["/ap", focused.as_str(), "/auth/passkeys"] {
+        let (status, head, body) = rig.get_full(path, None);
+        assert_eq!(status, 200, "{path}");
+        let csp = header_value(&head, "content-security-policy").expect("a CSP");
+        assert!(!csp.contains("unsafe-inline"), "{path}");
+        let html = String::from_utf8(body).expect("page text");
+        for required in [
+            r#"<meta name="referrer" content="no-referrer">"#,
+            r#"<link rel="icon" href="/shared/arca-ark/favicon.svg" type="image/svg+xml">"#,
+            r#"<link rel="apple-touch-icon" href="/shared/arca-ark/apple-touch-icon-180.png">"#,
+            r#"<link rel="stylesheet" href="/shared/tokens.css">"#,
+            r#"<link rel="stylesheet" href="/shared/arca-ds.css">"#,
+            r#"<link rel="stylesheet" href="/ap/page.css">"#,
+            r#"<article class="arca-card approval-card"#,
+            r#"<span class="ark-logo" role="img" aria-label="Arca"></span>"#,
+            r#"class="arca-button arca-button-primary""#,
+        ] {
+            assert!(html.contains(required), "{path} is missing {required}");
+        }
+        assert!(!inline_attribute.is_match(&html), "{path}");
+        assert!(!html.contains("innerHTML"), "{path}");
+    }
+    let (status, head, _) = rig.get_full("/ap/page.css", None);
+    assert_eq!(status, 200);
+    assert_eq!(
+        header_value(&head, "content-type").as_deref(),
+        Some("text/css; charset=utf-8")
+    );
+}
+
+#[test]
 fn github_challenge_cap_is_global_and_resets_after_a_minute() {
     let (rig, _) = Rig::new("github-cap", true);
     for index in 0..60 {

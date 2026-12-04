@@ -1,0 +1,81 @@
+.approval-view {
+  display: grid;
+  min-height: 100dvh;
+  padding: clamp(1rem, 4vw, 3rem);
+  place-items: center;
+}
+
+.approval-card {
+  display: grid;
+  gap: 1rem;
+  width: min(100%, 29rem);
+  min-width: 0;
+  padding: clamp(1rem, 4vw, 2rem);
+  border-radius: var(--st-r-dialog);
+  box-shadow: var(--st-lift);
+}
+
+.approval-card > * { margin: 0; min-width: 0; }
+.approval-card .ark-logo { width: 5.75rem; }
+.approval-card .arca-pill { justify-self: start; }
+.approval-card .arca-title { font-size: clamp(1.65rem, 5vw, 2.25rem); }
+.approval-card.passkey-card { width: min(100%, 34rem); }
+
+.approval-context { color: var(--muted); font-size: 0.9rem; }
+.approval-context > p:not([hidden]) ~ p:not([hidden]) { margin-top: 0.25rem; }
+.approval-context:not(:has(> :not([hidden]))), #passkeys:empty { display: none; }
+
+.approval-diff {
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r-menu);
+  background: var(--st-raised);
+}
+
+.approval-diff summary { cursor: pointer; font: var(--weight-strong) 1rem var(--font-head); }
+.approval-diff dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 3fr);
+  gap: 0.4rem 0.8rem;
+  margin-top: 0.6rem;
+  align-items: baseline;
+}
+.approval-diff dt { color: var(--muted); font-size: 0.78rem; }
+.approval-diff dd { font-size: 0.9rem; white-space: pre-wrap; }
+
+.approval-actions, #passkeys { display: grid; gap: 0.5rem; }
+.approval-actions label { font: var(--weight-strong) 0.98rem var(--font-head); }
+.approval-link {
+  justify-self: start;
+  color: var(--bt-accent);
+  font: var(--weight-strong) 0.92rem var(--font-head);
+  text-underline-offset: 0.18em;
+}
+
+#enroll-code, .setup-command {
+  padding: 0.65rem 0.85rem;
+  border: 1px solid var(--st-line-2);
+  border-radius: var(--st-r-menu);
+  background: var(--st-raised);
+  font-family: var(--font-mono);
+}
+#enroll-code { width: fit-content; max-width: 100%; font-size: 1.4rem; }
+.setup-command { font-size: 0.88rem; }
+
+.passkey-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.8rem;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r-menu);
+  background: var(--st-raised);
+}
+.passkey-info { flex: 1 1 8rem; min-width: 0; }
+.passkey-info .arca-muted { font-size: 0.82rem; }
+
+#status { color: var(--muted); font-size: 0.9rem; }
+#status:empty { position: absolute; }
+#status[data-tone="ok"] { color: var(--st-ok); }
+#status[data-tone="bad"], #status[data-tone="warn"] { color: var(--st-bad); }

@@ -3,30 +3,37 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>Review approval · Arca</title>
+<link rel="icon" href="/shared/arca-ark/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/shared/arca-ark/apple-touch-icon-180.png">
 <link rel="stylesheet" href="/shared/tokens.css">
-<style>
-body { max-width: 40rem; margin: 3rem auto; padding: 0 1rem; background: var(--bg); color: var(--text); font: 1rem var(--font-body), system-ui; }
-h1, h2, button { font-family: var(--font-head), system-ui; }
-label { display: block; margin-top: 1rem; }
-input, button { padding: .5rem; font-size: 1rem; }
-dd { margin: 0 0 .75rem; overflow-wrap: anywhere; }
-#enroll-code { font-size: 2rem; }
-</style>
+<link rel="stylesheet" href="/shared/arca-ds.css">
+<link rel="stylesheet" href="/ap/page.css">
 </head>
 <body data-credential-ids="__ARCA_CREDENTIAL_IDS__" data-approval="__ARCA_FOCUSED_APPROVAL__">
-<main>
-<h1>Review approval</h1>
-<h2 id="summary"></h2>
-<p><code id="enroll-code" hidden></code></p>
-<p id="uses" hidden></p>
-<p id="undo" hidden></p>
-<p id="machine" hidden></p>
-<details><summary>Details</summary><dl id="changes"></dl></details>
-<button id="approve" type="button" disabled>Confirm with your passkey</button>
-<button id="decline" type="button" hidden>Decline</button>
-<p><a href="/auth/passkeys">Manage passkeys</a></p>
-<p id="status" role="status" aria-live="polite"></p>
+<main class="approval-view">
+  <article class="arca-card approval-card" aria-labelledby="approval-title">
+    <span class="ark-logo" role="img" aria-label="Arca"></span>
+    <p id="approval-badge" class="arca-pill" hidden></p>
+    <h1 id="approval-title" class="arca-title">Review approval</h1>
+    <p id="summary" class="arca-muted"></p>
+    <code id="enroll-code" hidden></code>
+    <div class="approval-context">
+      <p id="uses" hidden></p>
+      <p id="undo" hidden></p>
+      <p id="machine" hidden></p>
+    </div>
+    <div class="approval-diff">
+      <details><summary>Details</summary><dl id="changes"></dl></details>
+    </div>
+    <div class="approval-actions">
+      <button id="approve" class="arca-button arca-button-primary" type="button" disabled>Confirm with your passkey</button>
+      <button id="decline" class="arca-button" type="button" hidden>Decline</button>
+    </div>
+    <p id="status" role="status" aria-live="polite"></p>
+    <a class="approval-link" href="/auth/passkeys">Manage passkeys</a>
+  </article>
 </main>
 <script>
 const enc = new TextEncoder();
@@ -97,6 +104,9 @@ async function trustedProof(statement, challenge) {
 
 const card = JSON.parse(document.body.dataset.approval);
 document.getElementById("summary").textContent = card.summary;
+const badge = document.getElementById("approval-badge");
+badge.textContent = [card.host, card.action?.replaceAll("_", " ")].filter(Boolean).join(" · ");
+badge.hidden = !badge.textContent;
 if (card.enrollCode) {
   const code = document.getElementById("enroll-code");
   code.textContent = card.enrollCode;
