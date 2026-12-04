@@ -234,6 +234,12 @@ play_runner() {
     echo "Listening for Jobs" >>"$dir/log"
   fi
   while [ -d "$dir" ]; do
+    # Let the failed-reset test hold a poll that has already passed the container's existence check.
+    if [ -e "$root/refuse-hook-cleanup" ] && [ -p "$root/failed-reset-poll" ]; then
+      trap ': >"$root/failed-reset-runner-exited"' EXIT
+      printf 'polling\n' 1<>"$root/failed-reset-removal"
+      read -rt 60 _ <>"$root/failed-reset-poll" || return
+    fi
     answer=$(printf '%s' "$jit" | "$FAKE_REAL_CURL" -sS -m 5 -X POST --data-binary @- "$FAKE_GITHUB/_fake/poll" 2>/dev/null) || answer=''
     if [ -n "$persistent" ] && [ -z "$listening" ] && [ -n "$answer" ] &&
       [ "$(printf '%s' "$answer" | jq -r '.gone // empty' 2>/dev/null)" != true ]; then
@@ -463,6 +469,10 @@ case $command in
     for argument in "$@"; do
       case $argument in -*) continue ;; esac
       name=${argument#id-}
+      if [[ $name == *-run && -d $root/containers/$name && -e $root/refuse-hook-cleanup &&
+        -p $root/failed-reset-removal ]]; then
+        read -rt 60 _ <>"$root/failed-reset-removal" || exit 1
+      fi
       case $name in
         *-dind)
           if [ "$(cat "$root/containers/${name%-dind}-run/network" 2>/dev/null)" = "container:$name" ]; then
