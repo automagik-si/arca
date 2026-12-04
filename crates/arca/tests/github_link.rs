@@ -11,6 +11,8 @@
 
 #[path = "github/browser.rs"]
 mod browser;
+#[path = "common/chrome_pipe.rs"]
+mod chrome_pipe;
 mod common;
 #[path = "github/fake.rs"]
 mod fake;
@@ -2649,7 +2651,7 @@ async fn a_waiting_github_link_card_is_listed_as_the_listing_schemas_say() {
 ///
 /// Without Chrome (no `ARCA_TEST_CHROME` and nothing at `/usr/bin/google-chrome`) it says so where a passing test's
 /// output is seen, and passes: the forms are then not driven in a real browser. `ARCA_TEST_CHROME` naming a missing file
-/// fails. Every browser step is bounded by thirty seconds, the whole test by [`BROWSER_BOUND`].
+/// fails. Chrome has sixty seconds to start, each browser step has thirty, and the whole test has [`BROWSER_BOUND`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_real_browser_presses_each_button_of_the_github_page_for_this_node_and_a_linked_one() {
     let Some(binary) = browser::binary() else {

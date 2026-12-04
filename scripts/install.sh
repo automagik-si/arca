@@ -83,7 +83,7 @@ unset _ARCA_INSTALL_SOURCE
 
 # The release this script installs. `--version` names another. The script never asks GitHub which release is the
 # newest: each release carries its own copy of this script, with this line set to that release.
-ARCA_VERSION=0.76.2
+ARCA_VERSION=0.77.1
 
 RELEASES=https://github.com/automagik-si/arca/releases
 GUIDE=https://github.com/automagik-si/arca/blob/dev/docs/OPERATING.md

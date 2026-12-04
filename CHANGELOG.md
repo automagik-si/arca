@@ -4,6 +4,16 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.77.1 (2026-12-04)
+
+- Merge pull request #439 from automagik-si/test/360-runner-residue-flake
+- Merge pull request #438 from automagik-si/test/437-flaky-browser-start
+- Merge pull request #435 from automagik-si/feat/one-ui-admin-owner-ops
+
+## 0.77.0 (2026-12-03)
+
+- Merge pull request #433 from automagik-si/feat/one-ui-stage1-node-telemetry
+
 ## 0.76.2 (2026-12-03)
 
 - Merge pull request #434 from automagik-si/feat/one-ui-stage6-open-ir-ui

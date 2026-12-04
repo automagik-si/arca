@@ -33,15 +33,18 @@
 //! the service and postgres verbs this test drives work only in the `arcak-svc` project, so serve would refuse the config.
 //! The state directory, the token directory, the fake Incus and the trust are all the test's own.
 
+#[path = "common/chrome_pipe.rs"]
+mod chrome_pipe;
+
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,7 +55,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const WAIT: Duration = Duration::from_secs(30);
+use chrome_pipe::{Pipe, WAIT};
+
 const CHROME_ENV: &str = "ARCA_TEST_CHROME";
 const DEFAULT_CHROME: &str = "/usr/bin/google-chrome";
 const APPROVED: &str = "Approved. Return to your MCP client.";
@@ -348,70 +352,18 @@ fn result(reply: &Value, what: &str) -> Value {
 /// A Chromium driven over `--remote-debugging-pipe`: CDP messages are JSON, each ended by a NUL byte, read from fd 3 and
 /// written to fd 4. `sh` puts the child's stdin and stdout there, so no WebSocket client and no unsafe code is needed.
 struct Chrome {
-    child: Child,
-    input: ChildStdin,
-    messages: Receiver<Value>,
+    pipe: Pipe,
     events: VecDeque<Value>,
-    next: u64,
     session: String,
 }
 
 impl Chrome {
     /// Launches `binary` with its profile and `HOME` in the scratch directory, and with no background traffic of its own.
     fn launch(binary: &str, home: &Path, spki: &str, log: &Path) -> Chrome {
-        private_dir(home);
-        let profile = home.join("profile");
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#)
-            .arg(binary)
-            .args([
-                "--headless=new",
-                "--remote-debugging-pipe",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-sync",
-                "--password-store=basic",
-            ])
-            .env("HOME", home)
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .arg(format!("--ignore-certificate-errors-spki-list={spki}"))
-            .arg("about:blank")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(File::create(log).expect("the browser log"))
-            .spawn()
-            .unwrap_or_else(|e| panic!("start {binary}: {e}"));
-        let input = child.stdin.take().expect("the CDP input");
-        let output = child.stdout.take().expect("the CDP output");
-        let (sender, messages) = mpsc::channel();
-        thread::spawn(move || {
-            let mut reader = BufReader::new(output);
-            let mut buffer = Vec::new();
-            loop {
-                buffer.clear();
-                match reader.read_until(0, &mut buffer) {
-                    Ok(0) | Err(_) => return,
-                    Ok(_) => {}
-                }
-                if buffer.last() == Some(&0) {
-                    buffer.pop();
-                }
-                if let Ok(message) = serde_json::from_slice::<Value>(&buffer)
-                    && sender.send(message).is_err()
-                {
-                    return;
-                }
-            }
-        });
+        let certificate = format!("--ignore-certificate-errors-spki-list={spki}");
         let mut chrome = Chrome {
-            child,
-            input,
-            messages,
+            pipe: Pipe::launch(Path::new(binary), home, log, &[&certificate]),
             events: VecDeque::new(),
-            next: 0,
             session: String::new(),
         };
         let target = chrome.send(None, "Target.createTarget", json!({ "url": "about:blank" }));
@@ -429,28 +381,11 @@ impl Chrome {
 
     /// Sends one command, to the page's session or the browser, and waits for its answer. Events read meanwhile are kept.
     fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Value {
-        self.next += 1;
-        let mut message = json!({ "id": self.next, "method": method, "params": params });
-        if let Some(session) = session {
-            message["sessionId"] = json!(session);
-        }
-        let mut bytes = message.to_string().into_bytes();
-        bytes.push(0);
-        self.input.write_all(&bytes).expect("write to the browser");
-        self.input.flush().expect("flush");
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.messages.recv_timeout(left) {
-                Ok(reply) if reply["id"] == json!(self.next) => {
-                    assert!(reply.get("error").is_none(), "{method}: {reply}");
-                    return reply["result"].clone();
-                }
-                Ok(event) => self.events.push_back(event),
-                Err(RecvTimeoutError::Timeout) => panic!("{method} got no answer in time"),
-                Err(RecvTimeoutError::Disconnected) => panic!("the browser exited during {method}"),
-            }
-        }
+        self.pipe
+            .send(session, method, params, |event| {
+                self.events.push_back(event)
+            })
+            .unwrap_or_else(|error| panic!("{method}: {error}"))
     }
 
     fn page(&mut self, method: &str, params: Value) -> Value {
@@ -465,8 +400,7 @@ impl Chrome {
         }
         let deadline = Instant::now() + WAIT;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.messages.recv_timeout(left) {
+            match self.pipe.receive(deadline) {
                 Ok(event) if event["method"] == method => return event["params"].clone(),
                 Ok(other) => self.events.push_back(other),
                 Err(_) => panic!("no {method} event in time"),
@@ -579,27 +513,6 @@ impl Chrome {
             "WebAuthn.setAutomaticPresenceSimulation",
             json!({ "authenticatorId": authenticator, "enabled": on }),
         );
-    }
-}
-
-impl Drop for Chrome {
-    /// Closes the browser and waits for it, so its profile is no longer written when the scratch directory goes.
-    fn drop(&mut self) {
-        let mut bytes = json!({ "id": 0, "method": "Browser.close" })
-            .to_string()
-            .into_bytes();
-        bytes.push(0);
-        let _ = self.input.write_all(&bytes);
-        let _ = self.input.flush();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

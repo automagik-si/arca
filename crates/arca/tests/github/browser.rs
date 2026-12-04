@@ -1,16 +1,10 @@
-//! A headless Chrome for the GitHub page's browser test, driven over `--remote-debugging-pipe`: CDP messages are JSON, each
-//! ended by a NUL byte, read from fd 3 and written to fd 4 (`sh` puts the child's stdin and stdout there), as the
-//! approval page's browser passkey test drives it. Every wait is bounded by [`WAIT`].
+//! A headless Chrome for the GitHub page's browser test, driven over `--remote-debugging-pipe`.
 //!
 //! The browser runs with `HOME` and its profile in the test's scratch directory, and with its background networking,
 //! component updates and sync off: it asks nothing of the internet.
 
-use std::fs::{self, File};
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,8 +12,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-/// The longest any one browser step may take.
-pub const WAIT: Duration = Duration::from_secs(30);
+use crate::chrome_pipe::Pipe;
+pub use crate::chrome_pipe::WAIT;
+
 /// Names another Chrome binary.
 pub const CHROME_ENV: &str = "ARCA_TEST_CHROME";
 /// The Chrome binary when `ARCA_TEST_CHROME` names none.
@@ -59,70 +54,15 @@ pub fn skipped(test: &str, why: &str) {
 }
 
 pub struct Chrome {
-    child: Child,
-    input: ChildStdin,
-    messages: Receiver<Value>,
-    next: u64,
+    pipe: Pipe,
     session: String,
 }
 
 impl Chrome {
     /// Launches `binary` with its profile and `HOME` under `home`, on one blank page.
     pub fn launch(binary: &Path, home: &Path, log: &Path) -> Chrome {
-        fs::create_dir_all(home).expect("the browser's home");
-        fs::set_permissions(home, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#)
-            .arg(binary)
-            .args([
-                "--headless=new",
-                "--remote-debugging-pipe",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-sync",
-                "--password-store=basic",
-            ])
-            .arg(format!(
-                "--user-data-dir={}",
-                home.join("profile").display()
-            ))
-            .arg("about:blank")
-            .env("HOME", home)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(File::create(log).expect("the browser log"))
-            .spawn()
-            .unwrap_or_else(|e| panic!("start {}: {e}", binary.display()));
-        let input = child.stdin.take().expect("the CDP input");
-        let output = child.stdout.take().expect("the CDP output");
-        let (sender, messages) = mpsc::channel();
-        thread::spawn(move || {
-            let mut reader = BufReader::new(output);
-            let mut buffer = Vec::new();
-            loop {
-                buffer.clear();
-                match reader.read_until(0, &mut buffer) {
-                    Ok(0) | Err(_) => return,
-                    Ok(_) => {}
-                }
-                if buffer.last() == Some(&0) {
-                    buffer.pop();
-                }
-                if let Ok(message) = serde_json::from_slice::<Value>(&buffer)
-                    && sender.send(message).is_err()
-                {
-                    return;
-                }
-            }
-        });
         let mut chrome = Chrome {
-            child,
-            input,
-            messages,
-            next: 0,
+            pipe: Pipe::launch(binary, home, log, &[]),
             session: String::new(),
         };
         let target = chrome
@@ -144,31 +84,7 @@ impl Chrome {
 
     /// Sends one command, to the page's session or the browser, and waits for its answer; `Err` is the browser's error.
     fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value, Value> {
-        self.next += 1;
-        let mut message = json!({ "id": self.next, "method": method, "params": params });
-        if let Some(session) = session {
-            message["sessionId"] = json!(session);
-        }
-        let mut bytes = message.to_string().into_bytes();
-        bytes.push(0);
-        self.input.write_all(&bytes).expect("write to the browser");
-        self.input.flush().expect("flush");
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.messages.recv_timeout(left) {
-                Ok(reply) if reply["id"] == json!(self.next) => {
-                    return match reply.get("error") {
-                        Some(error) => Err(error.clone()),
-                        None => Ok(reply["result"].clone()),
-                    };
-                }
-                // An event: nothing here waits for one.
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) => panic!("{method} got no answer in time"),
-                Err(RecvTimeoutError::Disconnected) => panic!("the browser exited during {method}"),
-            }
-        }
+        self.pipe.send(session, method, params, drop)
     }
 
     /// One command to the page, which must succeed.
@@ -271,27 +187,6 @@ impl Chrome {
                 },
             }),
         );
-    }
-}
-
-impl Drop for Chrome {
-    /// Closes the browser and waits for it, so its profile is no longer written when the scratch directory goes.
-    fn drop(&mut self) {
-        let mut bytes = json!({ "id": 0, "method": "Browser.close" })
-            .to_string()
-            .into_bytes();
-        bytes.push(0);
-        let _ = self.input.write_all(&bytes);
-        let _ = self.input.flush();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

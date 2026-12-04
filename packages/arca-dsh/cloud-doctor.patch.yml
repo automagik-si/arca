@@ -1,0 +1,4 @@
+# Use as cordis.patch.yml in a dedicated DSH profile with arca-dsh installed.
+- insert:
+    - id: cloud-doctor-replica
+      name: arca-dsh/replica
