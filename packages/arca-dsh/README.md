@@ -47,11 +47,12 @@ use `profile/package.json` as the profile manifest template and copy
 | Environment variable | Purpose |
 | --- | --- |
 | `DOCTOR_PROVIDER`, `DOCTOR_MODEL`, `DOCTOR_ISSUER` | DSH inference route and verified identity issuer. |
-| `DOCTOR_ARCA_ORIGIN`, `DOCTOR_ROUTER_ORIGIN` | Canonical HTTPS origins without a trailing slash. |
-| `DOCTOR_REPLICA_ID`, `DOCTOR_FLEET_TOKEN` | Replica identifier and shared router bearer. Keep the bearer separate from the proxy’s credentials. |
+| `DOCTOR_ARCA_ORIGIN` | Canonical Arca HTTPS origin without a trailing slash. |
+| `DOCTOR_ROUTER_ORIGIN` | Optional. Omit it or leave it empty for direct single-node mode. For multi-node failover, set it to the router’s canonical `https://` origin without a trailing slash. |
+| `DOCTOR_REPLICA_ID`, `DOCTOR_FLEET_TOKEN` | Replica identifier and bearer for authenticating requests to the replica. Keep the bearer separate from the proxy’s other credentials. |
 | `DOCTOR_NATS_SERVERS`, `DOCTOR_NATS_CREDS` | Comma-separated NATS URLs and a scoped credentials file. |
 | `DOCTOR_NATS_BUCKET` | Shared, pre-provisioned JetStream KV bucket. Defaults to `CLOUD_DOCTOR`. Use a file-backed bucket with three replicas and a lifetime covering the invite journey. Grant access to the bucket keys and stream info. |
-| `DOCTOR_HOST`, `DOCTOR_PORT` | Listener bind address and port. Defaults to loopback on port 8788. Put TLS ingress in front of it and restrict access to the fleet router. |
+| `DOCTOR_HOST`, `DOCTOR_PORT` | Listener bind address and port. Defaults to loopback on port 8788. Put TLS ingress in front of it and restrict access to the trusted proxy or fleet router. |
 | `DOCTOR_DEPLOY_IDLE_MS` | Timeout between deploy stream reads in milliseconds. Defaults to 30000. |
 
 The trusted proxy must verify the caller’s identity and invitation on every
@@ -59,8 +60,10 @@ request, strip client-supplied `x-doctor-*` headers, and forward the verified
 `x-doctor-issuer`, `x-doctor-subject` and `x-doctor-invite`. It may also send a
 percent-encoded `x-doctor-name` and the bound `x-doctor-session` cookie value.
 Guest sessions can chat. Arca authorizes writes against the signed-in session.
-The replica uses the fleet bearer for `GET /health` and posts its health to
-`/internal/heartbeat` on the router once per second.
+The replica requires the fleet bearer for `GET /health` and `/v1/doctor/*` in
+both modes. In direct mode it sends no heartbeat. With a router configured, it
+uses the same bearer to post its health to the router’s `/internal/heartbeat`
+once per second.
 
 `POST /v1/doctor/message` takes `{turnId, message?}`. Explicit user actions use
 `{turnId, action}` with `install`, `retry` or `notify`. Notifications also take a
