@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.79.1 (2026-12-04)
+
+- Merge pull request #447 from automagik-si/feat/446-arca-dsh-optional-router-origin
+
 ## 0.79.0 (2026-12-04)
 
 - Merge pull request #445 from automagik-si/fix/444-kernel-pages-arca-ui
