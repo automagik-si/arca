@@ -5,7 +5,7 @@ umask 077
 if [[ $# == 0 ]]; then
   for scenario in slow-seed slow-update rate-limit previous commit-error unreadable-state \
     seed-copy-error failed-check failed-state-check killed-check low-space update-now early-start-stop \
-    default-env gateway-env deepseek-env invalid-llm-env normal-stop failed-systemctl-stop; do
+    default-env empty-default-env gateway-env deepseek-env invalid-llm-env normal-stop failed-systemctl-stop; do
     "$BASH" "$0" "$scenario"
     printf 'ok - %s\n' "$scenario"
   done
@@ -415,6 +415,24 @@ case $1 in
     test "$(stat -c %a "$secrets_dir/GITHUB_TOKEN")" = 400
     cmp <(printf 'github-test-token') "$secrets_dir/GITHUB_TOKEN"
     assert_no_llm_keys
+    ;;
+  empty-default-env)
+    write_workspace '{"settings": {
+      "AUTOMAGIK_LLM_GATEWAY_URL": "",
+      "AUTOMAGIK_LLM_GATEWAY_NAME": "",
+      "AUTOMAGIK_LLM_GATEWAY_MODELS": "",
+      "AUTOMAGIK_LLM_DEFAULT_MODEL": "",
+      "AUTOMAGIK_PRELOAD": ""
+    }}'
+    "$launcher" start
+    diff -u <(printf '%s\n' 'AUTOMAGIK_GATE_CLOUD_WORKSPACE="demo"') "$dsh_env"
+
+    jq '.secrets.AUTOMAGIK_LLM_DEFAULT_MODEL = "gateway/smart"' "$workspace_json" >"$work/override.json"
+    mv "$work/override.json" "$workspace_json"
+    chmod u+w "$secrets_dir/GITHUB_TOKEN"
+    "$launcher" start
+    diff -u <(printf '%s\n' 'AUTOMAGIK_GATE_CLOUD_WORKSPACE="demo"' \
+      'AUTOMAGIK_LLM_DEFAULT_MODEL="gateway/smart"') "$dsh_env"
     ;;
   gateway-env)
     write_workspace '{

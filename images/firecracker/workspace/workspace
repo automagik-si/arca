@@ -57,7 +57,7 @@ start() {
     ("AUTOMAGIK_LLM_GATEWAY_URL", "AUTOMAGIK_LLM_GATEWAY_NAME", "AUTOMAGIK_LLM_GATEWAY_MODELS",
       "AUTOMAGIK_LLM_DEFAULT_MODEL", "AUTOMAGIK_PRELOAD") as $key |
     (if $key == "AUTOMAGIK_LLM_GATEWAY_NAME" then "^[ -~]*$" else "^[!-~]*$" end) as $pattern |
-    $config[$key] | select(. != null) |
+    $config[$key] | select(. != null and . != "") |
     # jq allows $ to match before a trailing newline.
     if type == "string" and test($pattern) and (endswith("\n") | not)
     then "\($key)=\(. | @json)" else invalid end
