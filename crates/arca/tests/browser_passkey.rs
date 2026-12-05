@@ -467,6 +467,8 @@ impl Chrome {
         );
 
         let read_styles = r#"document.fonts.ready.then(async () => {
+                  // The page's theme follows a system change in its media listener, which runs before the next frame.
+                  await new Promise(resolve => requestAnimationFrame(() => resolve()));
                   const shell = document.querySelector('.arca-card');
                   const card = getComputedStyle(shell);
                   const primary = document.querySelector('.arca-button-primary');
@@ -1819,6 +1821,28 @@ fn first_passkey_and_first_approved_change(tag: &str, by_init: bool, rs256_only:
     );
     chrome.authenticator("internal");
     chrome.open_approval_ui(&origin, "/ap", "Self-hosted node");
+    // The entry page lists the waiting proposal and links to its focused page.
+    let deadline = Instant::now() + WAIT;
+    while chrome.eval(&format!(
+        "Array.from(document.querySelectorAll('#queue a'), a => new URL(a.href).pathname).includes({approval_path:?})"
+    )) != json!(true)
+    {
+        assert!(Instant::now() < deadline, "/ap lists {approval_path}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // The theme toggle overrides the system theme and saves the choice; the choice is removed again for the checks below.
+    let toggled = chrome.eval(
+        "(() => { const t = document.getElementById('theme-toggle'); const before = document.documentElement.dataset.theme; t.click(); \
+         const after = document.documentElement.dataset.theme; const saved = localStorage.getItem('arca-theme'); \
+         localStorage.removeItem('arca-theme'); return [before, after, t.getAttribute('aria-pressed'), saved]; })()",
+    );
+    assert_ne!(toggled[0], toggled[1], "{toggled}");
+    assert_eq!(toggled[1], toggled[3], "{toggled}");
+    assert_eq!(
+        toggled[2],
+        json!((toggled[1] == json!("dark")).to_string()),
+        "{toggled}"
+    );
     chrome.open_approval_ui(&origin, &approval_path, "service create");
     assert_eq!(chrome.eval("window.isSecureContext"), json!(true));
     assert_eq!(

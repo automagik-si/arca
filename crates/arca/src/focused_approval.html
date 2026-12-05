@@ -14,7 +14,10 @@
 <body data-credential-ids="__ARCA_CREDENTIAL_IDS__" data-approval="__ARCA_FOCUSED_APPROVAL__">
 <main class="approval-view">
   <article class="arca-card approval-card" aria-labelledby="approval-title">
-    <span class="ark-logo" role="img" aria-label="Arca"></span>
+    <div class="approval-head">
+      <span class="ark-logo" role="img" aria-label="Arca"></span>
+      <button id="theme-toggle" class="arca-button arca-button-quiet arca-button-small" type="button" aria-pressed="false">Dark theme</button>
+    </div>
     <p id="approval-badge" class="arca-pill" hidden></p>
     <h1 id="approval-title" class="arca-title">Review approval</h1>
     <p id="summary" class="arca-muted"></p>
@@ -27,7 +30,7 @@
     <div class="approval-diff">
       <details><summary>Details</summary><dl id="changes"></dl></details>
     </div>
-    <div class="approval-actions">
+    <div id="approval-actions" class="approval-actions">
       <button id="approve" class="arca-button arca-button-primary" type="button" disabled>Confirm with your passkey</button>
       <button id="decline" class="arca-button" type="button" hidden>Decline</button>
     </div>
@@ -36,6 +39,36 @@
   </article>
 </main>
 <script>
+const THEME_KEY = "arca-theme";
+// The theme contract of @arca/ui's theme.js: a saved choice wins, else the system's, which applies live while nothing is saved.
+(function installTheme() {
+  const root = document.documentElement;
+  const toggle = document.getElementById("theme-toggle");
+  const system = matchMedia("(prefers-color-scheme: dark)");
+  let preference;
+  try {
+    preference = localStorage.getItem(THEME_KEY);
+  } catch {
+    // Theme switching also works when storage is unavailable.
+  }
+  function apply() {
+    const theme = preference === "light" || preference === "dark" ? preference : system.matches ? "dark" : "light";
+    root.dataset.theme = theme;
+    toggle.setAttribute("aria-pressed", String(theme === "dark"));
+  }
+  toggle.addEventListener("click", () => {
+    preference = root.dataset.theme === "dark" ? "light" : "dark";
+    apply();
+    try {
+      localStorage.setItem(THEME_KEY, preference);
+    } catch {
+      // Keep this selection for the current page.
+    }
+  });
+  system.addEventListener("change", apply);
+  apply();
+})();
+
 const enc = new TextEncoder();
 const APPROVAL_PREFIX = "arca-kernel-approval/v1\narca-kernel-approve\n";
 const NO_PASSKEY = "No Arca passkey was used. If you closed the prompt, try again. If this keeps happening, this device has no passkey Arca knows.";
@@ -61,10 +94,12 @@ function b64url(bytes) {
   return b64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+// A tone marks an outcome; a status without one is work in progress.
 function status(text, tone) {
   const target = document.getElementById("status");
   target.textContent = text;
-  target.dataset.tone = tone || "";
+  if (tone) target.dataset.tone = tone;
+  else delete target.dataset.tone;
 }
 
 function challengeOf(statement) {
@@ -125,8 +160,11 @@ for (const [field, label] of [["uses", "Uses"], ["undo", "To undo"], ["host", "M
   node.textContent = label + " " + card[field];
   node.hidden = false;
 }
+const article = document.querySelector(".approval-card");
+const actions = document.getElementById("approval-actions");
 const button = document.getElementById("approve");
 const decline = document.getElementById("decline");
+const labels = new Map([[button, button.textContent], [decline, decline.textContent]]);
 decline.hidden = !card.canDecline;
 let challenge;
 if (!allowCredentials.length) {
@@ -157,26 +195,56 @@ async function post(path, body) {
 const target = { id: card.id };
 if (card.host) target.host = card.host;
 
+// Shows what the page waits for, on the button that started it and in the status line. Synchronous on purpose: it runs
+// between the tap and credentials.get.
+function working(control, text) {
+  control.textContent = text;
+  control.setAttribute("aria-busy", "true");
+  article.setAttribute("aria-busy", "true");
+  status(text);
+}
+
+function idle() {
+  for (const [control, label] of labels) {
+    control.textContent = label;
+    control.removeAttribute("aria-busy");
+  }
+  article.removeAttribute("aria-busy");
+}
+
+// The receipt: the decision is final, so the buttons go and the status line says what happened.
+function finish(outcome, text) {
+  idle();
+  actions.hidden = true;
+  article.dataset.done = outcome;
+  status(text, "ok");
+}
+
 async function decide(approve) {
   button.disabled = decline.disabled = true;
   try {
     if (!approve) {
+      working(decline, "Declining…");
       await post(card.request ? "/approve/requests/deny" : "/approve/decline", target);
-      status("Declined.", "ok");
+      finish("declined", "Declined.");
       return;
     }
+    working(button, "Waiting for passkey…");
     if (card.statement) {
       const proof = await trustedProof(card.statement, challenge);
+      working(button, "Applying…");
       const approval = b64(enc.encode(card.statement)) + "." + b64(enc.encode(JSON.stringify(proof)));
       await post("/approve/approve", { ...target, approval });
     } else {
       const begin = card.host ? { ...target, card: card.request } : target;
       const { statement } = await post("/approve/requests/begin", begin);
       const proof = await trustedProof(statement);
+      working(button, "Applying…");
       await post("/approve/requests/approve", { ...target, statement, proof });
     }
-    status("Approved. Return to your MCP client.", "ok");
+    finish("approved", "Approved. Return to your MCP client.");
   } catch (error) {
+    idle();
     status(error.name === "NotAllowedError" ? NO_PASSKEY : error.message, "bad");
     button.disabled = !allowCredentials.length;
     decline.disabled = false;

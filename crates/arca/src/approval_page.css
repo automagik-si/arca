@@ -17,6 +17,13 @@
 
 .approval-card > * { margin: 0; min-width: 0; }
 .approval-card .ark-logo { width: 5.75rem; }
+.approval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+.approval-head .arca-button-small { min-height: 36px; font-size: 0.85rem; }
 .approval-card .arca-pill { justify-self: start; }
 .approval-card .arca-title { font-size: clamp(1.65rem, 5vw, 2.25rem); }
 .approval-card.passkey-card { width: min(100%, 34rem); }
@@ -79,3 +86,58 @@
 #status:empty { position: absolute; }
 #status[data-tone="ok"] { color: var(--st-ok); }
 #status[data-tone="bad"], #status[data-tone="warn"] { color: var(--st-bad); }
+.approval-card[aria-busy="true"] #status::before {
+  content: "";
+  display: inline-block;
+  width: 0.7em;
+  height: 0.7em;
+  margin-right: 0.5em;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  vertical-align: -0.05em;
+  animation: approval-spin 0.8s linear infinite;
+}
+@keyframes approval-spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) {
+  .approval-card[aria-busy="true"] #status::before { animation: none; }
+}
+
+/* The receipt of a decision: the buttons are gone, the status line says what happened. */
+.approval-card[data-done] #status {
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--st-line);
+  border-left: 4px solid var(--st-ok);
+  border-radius: var(--st-r-menu);
+  background: var(--st-raised);
+  color: var(--bt-ink);
+  font: var(--weight-strong) 1.05rem var(--font-head);
+}
+.approval-card[data-done] #status::before {
+  content: "\2713";
+  margin-right: 0.5em;
+  color: var(--st-ok);
+}
+
+.approval-queue {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0;
+  list-style: none;
+}
+.approval-item {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r-menu);
+  background: var(--st-raised);
+  color: var(--bt-ink);
+  text-decoration: none;
+  transition: border-color 140ms ease;
+}
+.approval-item:hover { border-color: var(--st-line-2); }
+.approval-item:focus-visible { outline: 2px solid var(--st-ring); outline-offset: 2px; }
+.approval-item .arca-pill { justify-self: start; max-width: 100%; overflow-wrap: anywhere; }
+.approval-item-summary { font: var(--weight-strong) 0.98rem var(--font-head); overflow-wrap: anywhere; }
+.approval-item-expiry { color: var(--muted); font-size: 0.8rem; }
