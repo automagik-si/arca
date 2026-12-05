@@ -211,7 +211,7 @@ mod tests {
             (GITHUB_SIGN_IN, 1, 1),
             (PASSKEYS, 1, 0),
             (FOCUSED_APPROVAL, 1, 0),
-            (APPROVAL_ENTRY, 0, 0),
+            (APPROVAL_ENTRY, 1, 0),
         ] {
             for (tag, count) in [("script", scripts), ("style", styles)] {
                 assert_eq!(html.matches(&format!("<{tag}")).count(), count);

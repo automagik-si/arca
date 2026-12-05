@@ -14,12 +14,156 @@
 <body>
 <main class="approval-view">
   <article class="arca-card approval-card" aria-labelledby="approval-title">
-    <span class="ark-logo" role="img" aria-label="Arca"></span>
+    <div class="approval-head">
+      <span class="ark-logo" role="img" aria-label="Arca"></span>
+      <button id="theme-toggle" class="arca-button arca-button-quiet arca-button-small" type="button" aria-pressed="false">Dark theme</button>
+    </div>
     <p class="arca-pill">Self-hosted node</p>
     <h1 id="approval-title" class="arca-title">Arca approvals</h1>
-    <p class="arca-muted">Open the approval link from your MCP client.</p>
+    <p id="queue-note" class="arca-muted" aria-live="polite">Open the approval link from your MCP client.</p>
+    <ul id="queue" class="approval-queue" aria-label="Pending approvals" hidden></ul>
     <a class="arca-button arca-button-primary" href="/auth/passkeys">Manage passkeys</a>
   </article>
 </main>
+<script>
+const THEME_KEY = "arca-theme";
+// The theme contract of @arca/ui's theme.js: a saved choice wins, else the system's, which applies live while nothing is saved.
+(function installTheme() {
+  const root = document.documentElement;
+  const toggle = document.getElementById("theme-toggle");
+  const system = matchMedia("(prefers-color-scheme: dark)");
+  let preference;
+  try {
+    preference = localStorage.getItem(THEME_KEY);
+  } catch {
+    // Theme switching also works when storage is unavailable.
+  }
+  function apply() {
+    const theme = preference === "light" || preference === "dark" ? preference : system.matches ? "dark" : "light";
+    root.dataset.theme = theme;
+    toggle.setAttribute("aria-pressed", String(theme === "dark"));
+  }
+  toggle.addEventListener("click", () => {
+    preference = root.dataset.theme === "dark" ? "light" : "dark";
+    apply();
+    try {
+      localStorage.setItem(THEME_KEY, preference);
+    } catch {
+      // Keep this selection for the current page.
+    }
+  });
+  system.addEventListener("change", apply);
+  apply();
+})();
+
+const text = (value) => typeof value === "string" && value.length > 0 ? value : "";
+
+// One card of `/approve/plans` as a queue row: an action proposal (`kind: "action"`, its `id`), a delete plan (its digest
+// in `plan`) or a pending approval request. A linked host's rows name it in `linkedHost`; a request's times are ISO text,
+// a plan's are milliseconds. A delete plan names its `entry`, so two plans of one pass read apart, and a local one is
+// badged as this node's.
+function deleteSummary(plan) {
+  const entry = text(plan.entry);
+  if (!entry) return "Delete the objects in this plan";
+  const count = Array.isArray(plan.objects) ? plan.objects.length : 0;
+  return "Delete " + entry + (count ? " (" + count + (count === 1 ? " object)" : " objects)") : "");
+}
+
+function plannedRow(plan) {
+  const action = plan.kind === "action";
+  const id = text(action ? plan.id : plan.plan);
+  if (!id) return null;
+  return {
+    id,
+    summary: action ? text(plan.summary) || "Review this change" : deleteSummary(plan),
+    action: action ? text(plan.action) : "delete",
+    machine: text(plan.linkedHost) || text(plan.host) || (action ? "" : "This node"),
+    linkedHost: text(plan.linkedHost),
+    createdAt: Number.isSafeInteger(plan.createdAt) && plan.createdAt > 0 ? plan.createdAt : 0,
+    expiresAt: plan.expiresAt,
+  };
+}
+
+function requestRow(request) {
+  if (request.state !== "pending" || !text(request.id)) return null;
+  const fields = request.fields || {};
+  const action = text(fields.action);
+  const summary = action === "enroll"
+    ? "Make the person showing this code an owner of " + text(request.args?.service)
+    : "Approve the request to " + [action, text(fields.target)].filter(Boolean).join(" ");
+  return {
+    id: request.id,
+    summary,
+    action,
+    machine: text(request.linkedHost) || text(request.host),
+    linkedHost: text(request.linkedHost),
+    createdAt: 0,
+    expiresAt: request.expiresAt,
+  };
+}
+
+// The same link page_gate::approval_link builds, with `host` for a linked host's card.
+function linkOf(row) {
+  const query = new URLSearchParams();
+  if (row.createdAt) query.set("createdAt", String(row.createdAt));
+  if (row.linkedHost) query.set("host", row.linkedHost);
+  const search = query.toString();
+  return "/ap/" + encodeURIComponent(row.id) + (search ? "?" + search : "");
+}
+
+function expiryOf(value) {
+  const at = typeof value === "number" || typeof value === "string" ? new Date(value) : null;
+  if (!at || Number.isNaN(at.getTime())) return null;
+  const time = document.createElement("time");
+  time.className = "approval-item-expiry";
+  time.dateTime = at.toISOString();
+  time.textContent = "Expires " + at.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+  return time;
+}
+
+function render(rows) {
+  const queue = document.getElementById("queue");
+  const note = document.getElementById("queue-note");
+  queue.replaceChildren(...rows.map((row) => {
+    const item = document.createElement("li");
+    const link = document.createElement("a");
+    link.className = "approval-item";
+    link.href = linkOf(row);
+    const label = [row.machine, row.action.replaceAll("_", " ")].filter(Boolean).join(" · ");
+    if (label) {
+      const badge = document.createElement("span");
+      badge.className = "arca-pill";
+      badge.textContent = label;
+      link.append(badge);
+    }
+    const summary = document.createElement("span");
+    summary.className = "approval-item-summary";
+    summary.textContent = row.summary;
+    link.append(summary);
+    const expiry = expiryOf(row.expiresAt);
+    if (expiry) link.append(expiry);
+    item.append(link);
+    return item;
+  }));
+  queue.hidden = !rows.length;
+  if (rows.length) {
+    note.textContent = rows.length === 1
+      ? "1 approval waits for your passkey."
+      : rows.length + " approvals wait for your passkey.";
+  }
+}
+
+fetch("/approve/plans", { headers: { Accept: "application/json" }, cache: "no-store" })
+  .then((response) => response.ok ? response.json() : null)
+  .then((body) => {
+    if (!body) return;
+    const plans = Array.isArray(body.plans) ? body.plans.map(plannedRow) : [];
+    const requests = Array.isArray(body.approvalRequests) ? body.approvalRequests.map(requestRow) : [];
+    render([...plans, ...requests].filter(Boolean));
+  })
+  .catch(() => {
+    // The empty state stays: the approval link from the MCP client still works.
+  });
+</script>
 </body>
 </html>

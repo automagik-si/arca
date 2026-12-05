@@ -2381,6 +2381,143 @@ fn self_hosted_approval_pages_use_the_shared_design_system_under_strict_csp() {
 }
 
 #[test]
+fn the_approval_entry_lists_pending_approvals_from_the_plans_route() {
+    let (rig, _) = Rig::new("approval-queue", true);
+    let _ = rig.waiting_action();
+    // The fields the queue script reads from a card of /approve/plans.
+    let plan = rig.action_from_page();
+    let id = plan["id"].as_str().expect("an id");
+    let created = plan["createdAt"]
+        .as_u64()
+        .expect("createdAt in milliseconds");
+    assert!(
+        plan["summary"].is_string() && plan["action"].is_string(),
+        "{plan}"
+    );
+    assert!(plan["expiresAt"].is_u64(), "{plan}");
+    // The link the script builds opens the card it was built from, as page_gate::approval_link does.
+    let (status, _) = rig.get(&format!("/ap/{id}?createdAt={created}"), None);
+    assert_eq!(status, 200);
+    let (status, _) = rig.get(&format!("/ap/{id}?createdAt={}", created + 1), None);
+    assert_eq!(status, 404, "createdAt names one proposal");
+
+    let (status, body) = rig.get("/ap", None);
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).expect("page text");
+    assert_eq!(html.matches("<script").count(), 1, "one inline script");
+    assert_eq!(html.matches("<style").count(), 0);
+    for marker in [
+        r#"fetch("/approve/plans", { headers: { Accept: "application/json" }"#,
+        r#"Array.isArray(body.plans)"#,
+        r#"Array.isArray(body.approvalRequests)"#,
+        r#"request.state !== "pending""#,
+        r#"text(plan.linkedHost)"#,
+        // A delete plan's card names its entry, and a local one carries this node's badge.
+        r#"const entry = text(plan.entry);"#,
+        r#""Delete " + entry"#,
+        r#": deleteSummary(plan),"#,
+        r#"|| (action ? "" : "This node"),"#,
+        r#"query.set("createdAt", String(row.createdAt))"#,
+        r#"query.set("host", row.linkedHost)"#,
+        r#""/ap/" + encodeURIComponent(row.id)"#,
+        r#"<ul id="queue" class="approval-queue" aria-label="Pending approvals" hidden></ul>"#,
+        "Open the approval link from your MCP client.",
+        r#"href="/auth/passkeys">Manage passkeys</a>"#,
+        r#"id="theme-toggle""#,
+        r#"const THEME_KEY = "arca-theme";"#,
+        r#"system.addEventListener("change", apply);"#,
+    ] {
+        assert!(html.contains(marker), "/ap is missing {marker}");
+    }
+
+    // A delete plan's card carries the entry and objects the queue names it by.
+    let (rig, _) = Rig::new("approval-queue-delete", true);
+    let (digest, _) = rig.waiting_plan();
+    let (status, body) = rig.get("/approve/plans", None);
+    assert_eq!(status, 200);
+    let body: Value = serde_json::from_slice(&body).expect("plans JSON");
+    let card = body["plans"]
+        .as_array()
+        .expect("plans")
+        .iter()
+        .find(|card| card["plan"] == digest.as_str())
+        .expect("the delete plan");
+    assert_eq!(card["entry"], "toy-scratch", "{card}");
+    assert!(card["objects"].is_array(), "{card}");
+}
+
+#[test]
+fn the_focused_approval_shows_progress_a_receipt_and_the_shared_theme() {
+    let (rig, _) = Rig::new("approval-progress", true);
+    let _ = rig.waiting_action();
+    let plan = rig.action_from_page();
+    let (status, body) = rig.get(
+        &format!("/ap/{}", plan["id"].as_str().expect("an id")),
+        None,
+    );
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).expect("page text");
+    for marker in [
+        r#"working(button, "Waiting for passkey…");"#,
+        r#"working(button, "Applying…");"#,
+        r#"working(decline, "Declining…");"#,
+        r#"control.setAttribute("aria-busy", "true");"#,
+        r#"finish("approved", "Approved. Return to your MCP client.");"#,
+        r#"finish("declined", "Declined.");"#,
+        "actions.hidden = true;",
+        "article.dataset.done = outcome;",
+        r#"<div id="approval-actions" class="approval-actions">"#,
+        r#"id="theme-toggle""#,
+        r#"aria-pressed="false""#,
+        r#"const THEME_KEY = "arca-theme";"#,
+        r#"matchMedia("(prefers-color-scheme: dark)")"#,
+        r#"system.addEventListener("change", apply);"#,
+        r#"toggle.setAttribute("aria-pressed", String(theme === "dark"));"#,
+    ] {
+        assert!(
+            html.contains(marker),
+            "the focused page is missing {marker}"
+        );
+    }
+    // Safari carries the tap into the passkey prompt only when nothing is awaited before credentials.get.
+    let start = html
+        .find(r#"working(button, "Waiting for passkey…");"#)
+        .expect("the passkey wait");
+    let proof = start
+        + html[start..]
+            .find("await trustedProof(card.statement, challenge)")
+            .expect("the precomputed challenge");
+    assert!(
+        !html[start..proof].contains("await"),
+        "nothing is awaited between the tap and the passkey"
+    );
+    let get = html
+        .find("await navigator.credentials.get(")
+        .expect("credentials.get");
+    let body = html
+        .find("async function trustedProof(")
+        .expect("trustedProof");
+    assert!(
+        !html[body..get].contains("await"),
+        "trustedProof awaits nothing before credentials.get"
+    );
+
+    let (status, css) = rig.get("/ap/page.css", None);
+    assert_eq!(status, 200);
+    let css = String::from_utf8(css).expect("stylesheet text");
+    for marker in [
+        ".approval-card[data-done] #status",
+        "var(--st-ok)",
+        "var(--st-raised)",
+        "var(--st-line)",
+        ".approval-queue",
+        ".approval-head",
+    ] {
+        assert!(css.contains(marker), "the stylesheet is missing {marker}");
+    }
+}
+
+#[test]
 fn github_challenge_cap_is_global_and_resets_after_a_minute() {
     let (rig, _) = Rig::new("github-cap", true);
     for index in 0..60 {
