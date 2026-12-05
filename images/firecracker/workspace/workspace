@@ -17,6 +17,22 @@ mount_data() {
   mount -t ext4 /dev/vdb /data
 }
 
+write_model_key() (
+  local secret
+  # Stage the key on /run outside the workspace-owned directory before replacing it.
+  secret=$(mktemp /run/arca/workspace-secret.XXXXXX)
+  trap 'rm -f -- "$secret"' EXIT
+  jq -rj --arg key "$1" '.secrets[$key] // empty' /run/arca/workspace.json >"$secret"
+  if [[ ! -s $secret ]]; then
+    rm -f -- "/run/workspace-secrets/$1"
+    return
+  fi
+  chmod 0400 "$secret"
+  chown workspace:workspace "$secret"
+  mv -fT -- "$secret" "/run/workspace-secrets/$1"
+  printf '%s="/run/arca-secrets/%s"\n' "$2" "$1" >>/run/arca/dsh.env
+)
+
 start() {
   mount_data
   install -d -m 0700 -o workspace -g workspace \
@@ -31,13 +47,30 @@ start() {
     line("AUTOMAGIK_GATE_ORIGIN"; $gate.publicUrl),
     ($settings | keys[] | select(startswith("AUTOMAGIK_GATE_CLOUD_")) | . as $key | line($key; $gate[$key]))
   ' /run/arca/workspace.json >/run/arca/gate.env
+  local dsh_config address
+  dsh_config=$(jq -r '
+    def invalid: error("invalid workspace environment value");
+    ((.secrets.AUTOMAGIK_LLM_GATEWAY // "") |
+      if . == "" then {} else (try fromjson catch invalid) end |
+      if type == "object" then . else invalid end) as $gateway |
+    (.settings + $gateway + .secrets) as $config |
+    ("AUTOMAGIK_LLM_GATEWAY_URL", "AUTOMAGIK_LLM_GATEWAY_NAME", "AUTOMAGIK_LLM_GATEWAY_MODELS",
+      "AUTOMAGIK_LLM_DEFAULT_MODEL", "AUTOMAGIK_PRELOAD") as $key |
+    (if $key == "AUTOMAGIK_LLM_GATEWAY_NAME" then "^[ -~]*$" else "^[!-~]*$" end) as $pattern |
+    $config[$key] | select(. != null and . != "") |
+    # jq allows $ to match before a trailing newline.
+    if type == "string" and test($pattern) and (endswith("\n") | not)
+    then "\($key)=\(. | @json)" else invalid end
+  ' /run/arca/workspace.json)
   grep '^AUTOMAGIK_GATE_CLOUD_WORKSPACE=' /run/arca/gate.env >/run/arca/dsh.env
+  if [[ -n $dsh_config ]]; then printf '%s\n' "$dsh_config" >>/run/arca/dsh.env; fi
   # Keep the launcher's credentials in memory. The app's regular data lives on the disk.
   install -d -m 0700 -o workspace -g workspace /run/workspace-secrets
   jq -rj '.secrets.GITHUB_TOKEN // empty' /run/arca/workspace.json >/run/workspace-secrets/GITHUB_TOKEN
   chown workspace:workspace /run/workspace-secrets/GITHUB_TOKEN
   chmod 0400 /run/workspace-secrets/GITHUB_TOKEN
-  local address
+  write_model_key AUTOMAGIK_LLM_GATEWAY_KEY AUTOMAGIK_LLM_GATEWAY_KEY_FILE
+  write_model_key DEEPSEEK_API_KEY AUTOMAGIK_MODEL_KEY_FILE
   address=$(ip -4 -o addr show scope global | awk 'NR==1 {split($4, ip, "/"); print ip[1]}')
   [[ -n $address ]]
   install -d /run/systemd/system/arca-workspace-relay.socket.d
@@ -114,6 +147,7 @@ stop() {
     units=(arca-workspace-relay.socket "${units[@]}")
   fi
   systemctl stop "${units[@]}" || status=$?
+  rm -f /run/workspace-secrets/AUTOMAGIK_LLM_GATEWAY_KEY /run/workspace-secrets/DEEPSEEK_API_KEY || status=$?
   if mountpoint -q /run/arca/release; then umount /run/arca/release || status=$?; fi
   if mountpoint -q /data; then
     sync -f /data || status=$?
