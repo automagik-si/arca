@@ -60,16 +60,24 @@ const text = (value) => typeof value === "string" && value.length > 0 ? value : 
 
 // One card of `/approve/plans` as a queue row: an action proposal (`kind: "action"`, its `id`), a delete plan (its digest
 // in `plan`) or a pending approval request. A linked host's rows name it in `linkedHost`; a request's times are ISO text,
-// a plan's are milliseconds.
+// a plan's are milliseconds. A delete plan names its `entry`, so two plans of one pass read apart, and a local one is
+// badged as this node's.
+function deleteSummary(plan) {
+  const entry = text(plan.entry);
+  if (!entry) return "Delete the objects in this plan";
+  const count = Array.isArray(plan.objects) ? plan.objects.length : 0;
+  return "Delete " + entry + (count ? " (" + count + (count === 1 ? " object)" : " objects)") : "");
+}
+
 function plannedRow(plan) {
   const action = plan.kind === "action";
   const id = text(action ? plan.id : plan.plan);
   if (!id) return null;
   return {
     id,
-    summary: action ? text(plan.summary) || "Review this change" : "Delete the objects in this plan",
+    summary: action ? text(plan.summary) || "Review this change" : deleteSummary(plan),
     action: action ? text(plan.action) : "delete",
-    machine: text(plan.linkedHost) || text(plan.host),
+    machine: text(plan.linkedHost) || text(plan.host) || (action ? "" : "This node"),
     linkedHost: text(plan.linkedHost),
     createdAt: Number.isSafeInteger(plan.createdAt) && plan.createdAt > 0 ? plan.createdAt : 0,
     expiresAt: plan.expiresAt,

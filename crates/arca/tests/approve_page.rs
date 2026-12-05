@@ -2412,6 +2412,11 @@ fn the_approval_entry_lists_pending_approvals_from_the_plans_route() {
         r#"Array.isArray(body.approvalRequests)"#,
         r#"request.state !== "pending""#,
         r#"text(plan.linkedHost)"#,
+        // A delete plan's card names its entry, and a local one carries this node's badge.
+        r#"const entry = text(plan.entry);"#,
+        r#""Delete " + entry"#,
+        r#": deleteSummary(plan),"#,
+        r#"|| (action ? "" : "This node"),"#,
         r#"query.set("createdAt", String(row.createdAt))"#,
         r#"query.set("host", row.linkedHost)"#,
         r#""/ap/" + encodeURIComponent(row.id)"#,
@@ -2424,6 +2429,21 @@ fn the_approval_entry_lists_pending_approvals_from_the_plans_route() {
     ] {
         assert!(html.contains(marker), "/ap is missing {marker}");
     }
+
+    // A delete plan's card carries the entry and objects the queue names it by.
+    let (rig, _) = Rig::new("approval-queue-delete", true);
+    let (digest, _) = rig.waiting_plan();
+    let (status, body) = rig.get("/approve/plans", None);
+    assert_eq!(status, 200);
+    let body: Value = serde_json::from_slice(&body).expect("plans JSON");
+    let card = body["plans"]
+        .as_array()
+        .expect("plans")
+        .iter()
+        .find(|card| card["plan"] == digest.as_str())
+        .expect("the delete plan");
+    assert_eq!(card["entry"], "toy-scratch", "{card}");
+    assert!(card["objects"].is_array(), "{card}");
 }
 
 #[test]
