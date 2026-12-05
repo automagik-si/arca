@@ -70,6 +70,8 @@ const SECRETS_DIR: &str = "secrets";
 const TEST_SIGNERS_ENV: &str = "ARCA_TEST_OWNER_SIGNERS";
 /// The system's host name, which an approval statement names when the config names no approval host.
 const SYSTEM_HOSTNAME: &str = "/proc/sys/kernel/hostname";
+// Keep high-core hosts from multiplying worker stacks and allocator arenas in the serve cgroup.
+const MAX_SERVE_WORKER_THREADS: usize = 8;
 
 /// The `watch_report` handler of `cfg`. Each sweep reads the adoption record in the state directory again and counts its
 /// adopted instances as live entries, so an adopted instance shows kernel-owned. A record that cannot be read counts none, and
@@ -169,6 +171,17 @@ pub fn check_bridged_start(cfg: &NodeConfig, sys: &Path) -> Result<(), Failure> 
     }
 }
 
+fn serve_worker_threads(parallelism: usize) -> usize {
+    parallelism.clamp(1, MAX_SERVE_WORKER_THREADS)
+}
+
+fn serve_runtime(parallelism: usize) -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(serve_worker_threads(parallelism))
+        .enable_all()
+        .build()
+}
+
 pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     let (config, cfg) = crate::load_config_to(flags, crate::Does::Acts)?;
     // The config's own path, as the one rule for finding it chose it: the page of this machine names it.
@@ -185,10 +198,8 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     // end it, and systemd counts that as a clean stop. A hangup that arrives during the start waits, and is answered
     // with one reload as soon as the node is up. `arca token reload` and `revoke` read this handler as the sign that a
     // node can be signalled at all.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| Failure::Runtime(e.to_string()))?;
+    let parallelism = thread::available_parallelism().map_or(1, |cpus| cpus.get());
+    let runtime = serve_runtime(parallelism).map_err(|e| Failure::Runtime(e.to_string()))?;
     let mut hangup = {
         let _within = runtime.enter();
         signal(SignalKind::hangup()).map_err(|e| Failure::Runtime(e.to_string()))?
@@ -1709,6 +1720,26 @@ fn remove_own_socket(path: &Path) {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn serve_worker_threads_respects_parallelism_and_caps_at_eight() {
+        for (parallelism, expected) in [(1, 1), (2, 2), (4, 4), (8, 8), (64, 8), (96, 8), (128, 8)]
+        {
+            assert_eq!(
+                serve_worker_threads(parallelism),
+                expected,
+                "{parallelism} CPUs"
+            );
+        }
+    }
+
+    #[test]
+    fn serve_runtime_builds_with_bounded_workers() {
+        for (parallelism, expected) in [(96, 8), (1, 1)] {
+            let runtime = serve_runtime(parallelism).expect("the serve runtime builds");
+            assert_eq!(runtime.metrics().num_workers(), expected);
+        }
+    }
 
     /// A directory under the default temporary directory, mode 0700, removed on drop.
     struct StateDir(PathBuf);
