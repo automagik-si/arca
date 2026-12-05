@@ -5,7 +5,7 @@ umask 077
 if [[ $# == 0 ]]; then
   for scenario in slow-seed slow-update rate-limit previous commit-error unreadable-state \
     seed-copy-error failed-check failed-state-check killed-check low-space update-now early-start-stop \
-    normal-stop failed-systemctl-stop; do
+    default-env gateway-env deepseek-env invalid-llm-env normal-stop failed-systemctl-stop; do
     "$BASH" "$0" "$scenario"
     printf 'ok - %s\n' "$scenario"
   done
@@ -19,6 +19,9 @@ launcher=$work/workspace
 store=$work/data/arca-automagik
 ready=$work/run/arca/workspace-ready
 state=$store/follow.json
+workspace_json=$work/run/arca/workspace.json
+dsh_env=$work/run/arca/dsh.env
+secrets_dir=$work/run/workspace-secrets
 printf -v old '%064d' 1
 printf -v new '%064d' 2
 printf -v newer '%064d' 3
@@ -28,7 +31,8 @@ new_package=$store/sha256-$new
 
 # Redirect only the guest filesystem paths. All launcher logic still runs in a separate process.
 for file in workspace workspace-release arca-workspace-follow.service; do
-  sed -e "s|/data\b|$work/data|g" -e "s|/run/arca\b|$work/run/arca|g" \
+  sed -e "s|/data\b|$work/data|g" -e "s#/run/arca\(/\|[[:space:]]\)#$work/run/arca\1#g" \
+    -e "s|/run/workspace-secrets\b|$secrets_dir|g" \
     -e "s|/usr/lib/arca/|$work/|g" -e "s|/run/systemd/|$work/run/systemd/|g" \
     "$files/$file" >"$work/$file"
 done
@@ -99,6 +103,7 @@ systemctl() {
       ;;
     'start arca-workspace-relay.socket arca-workspace-follow.timer') touch "$work/relay" ;;
     'start --no-block arca-workspace-follow.service') touch "$work/queued" ;;
+    'daemon-reload'|'start --no-block arca-workspace-start.service') ;;
     'stop arca-workspace-follow.timer arca-workspace-follow.service arca-workspace-start.service') ;;
     'stop arca-workspace-relay.socket arca-workspace-relay.service arca-workspace-gate.service arca-workspace-dsh.service')
       printf 'stop relay socket\n' >>"$work/shutdown"
@@ -143,6 +148,12 @@ install() {
   else
     command install "$@"
   fi
+}
+
+chown() { test "$1" = workspace:workspace && test -f "$2"; }
+ip() {
+  test "$*" = '-4 -o addr show scope global' || return 90
+  printf '2: eth0 inet 192.0.2.1/24\n'
 }
 
 curl() {
@@ -212,6 +223,7 @@ export lane_version=3.9.0 lane_digest=$old healthy_after=0 unhealthy='' gate_unf
 export seed_error=no check_outcome=success free_bytes=$((8 * 1024 * 1024 * 1024)) fixture_now=1800000000
 export stop_status=0
 export -f systemctl mountpoint mount umount install curl cp df cosign skopeo sync date umoci make_payload
+export -f chown ip
 printf 'launch URL\n' >"$work/data/automagik/gate-view/launch-url"
 
 next_lane() {
@@ -222,6 +234,18 @@ assert_serving() {
   test "$(cat "$work/active")" = "$1"
   test -f "$work/relay"
   "$launcher" ready
+}
+
+write_workspace() {
+  jq -cn --argjson config "$1" '
+    {settings: {publicUrl: "https://workspace.example", AUTOMAGIK_GATE_CLOUD_WORKSPACE: "demo"},
+      secrets: {}} * $config
+  ' >"$workspace_json"
+}
+
+assert_no_llm_keys() {
+  test ! -e "$secrets_dir/AUTOMAGIK_LLM_GATEWAY_KEY"
+  test ! -e "$secrets_dir/DEEPSEEK_API_KEY"
 }
 
 case $1 in
@@ -380,6 +404,76 @@ case $1 in
     rm "$work/data-synced"
     "$launcher" stop
     test ! -e "$work/data-synced"
+    ;;
+  default-env)
+    write_workspace '{"secrets":{"GITHUB_TOKEN":"github-test-token"}}'
+    "$launcher" start
+    diff -u <(printf '%s\n' 'AUTOMAGIK_GATE_CLOUD_WORKSPACE="demo"') "$dsh_env"
+    diff -u <(printf '%s\n' 'AUTOMAGIK_GATE_ORIGIN="https://workspace.example"' \
+      'AUTOMAGIK_GATE_CLOUD_WORKSPACE="demo"') "$work/run/arca/gate.env"
+    test "$(stat -c %a "$dsh_env")" = 600
+    test "$(stat -c %a "$secrets_dir/GITHUB_TOKEN")" = 400
+    cmp <(printf 'github-test-token') "$secrets_dir/GITHUB_TOKEN"
+    assert_no_llm_keys
+    ;;
+  gateway-env)
+    write_workspace '{
+      "settings": {
+        "AUTOMAGIK_LLM_GATEWAY_URL": "https://settings.example/v1",
+        "AUTOMAGIK_LLM_GATEWAY_NAME": "AI Gateway",
+        "AUTOMAGIK_LLM_GATEWAY_MODELS": "gateway/fast,gateway/smart",
+        "AUTOMAGIK_LLM_DEFAULT_MODEL": "gateway/base"
+      },
+      "secrets": {
+        "AUTOMAGIK_LLM_GATEWAY": "{\"AUTOMAGIK_LLM_GATEWAY_URL\":\"https://bundle.example/v1\",\"AUTOMAGIK_LLM_DEFAULT_MODEL\":\"gateway/smart\"}",
+        "AUTOMAGIK_LLM_GATEWAY_URL": "https://gateway.example/v1",
+        "AUTOMAGIK_PRELOAD": "omni,genie",
+        "AUTOMAGIK_LLM_GATEWAY_KEY": "gateway-test-key\n\n"
+      }
+    }'
+    "$launcher" start
+    diff -u <(printf '%s\n' 'AUTOMAGIK_GATE_CLOUD_WORKSPACE="demo"' \
+      'AUTOMAGIK_LLM_GATEWAY_URL="https://gateway.example/v1"' \
+      'AUTOMAGIK_LLM_GATEWAY_NAME="AI Gateway"' \
+      'AUTOMAGIK_LLM_GATEWAY_MODELS="gateway/fast,gateway/smart"' \
+      'AUTOMAGIK_LLM_DEFAULT_MODEL="gateway/smart"' 'AUTOMAGIK_PRELOAD="omni,genie"' \
+      'AUTOMAGIK_LLM_GATEWAY_KEY_FILE="/run/arca-secrets/AUTOMAGIK_LLM_GATEWAY_KEY"') "$dsh_env"
+    test "$(stat -c %a "$dsh_env")" = 600
+    test "$(stat -c %a "$secrets_dir/AUTOMAGIK_LLM_GATEWAY_KEY")" = 400
+    cmp <(printf 'gateway-test-key\n\n') "$secrets_dir/AUTOMAGIK_LLM_GATEWAY_KEY"
+
+    write_workspace '{"secrets":{"DEEPSEEK_API_KEY":""}}'
+    # The test process lacks the guest root user's permission to overwrite this file.
+    chmod u+w "$secrets_dir/GITHUB_TOKEN"
+    "$launcher" start
+    assert_no_llm_keys
+    diff -u <(printf '%s\n' 'AUTOMAGIK_GATE_CLOUD_WORKSPACE="demo"') "$dsh_env"
+    ;;
+  deepseek-env)
+    write_workspace '{"secrets":{"DEEPSEEK_API_KEY":"deepseek-test-key"}}'
+    "$launcher" start
+    diff -u <(printf '%s\n' 'AUTOMAGIK_GATE_CLOUD_WORKSPACE="demo"' \
+      'AUTOMAGIK_MODEL_KEY_FILE="/run/arca-secrets/DEEPSEEK_API_KEY"') "$dsh_env"
+    test "$(stat -c %a "$secrets_dir/DEEPSEEK_API_KEY")" = 400
+    cmp <(printf 'deepseek-test-key') "$secrets_dir/DEEPSEEK_API_KEY"
+    "$launcher" stop
+    assert_no_llm_keys
+    ;;
+  invalid-llm-env)
+    for config in \
+      '{"settings":{"AUTOMAGIK_LLM_GATEWAY_URL":"https://invalid host"}}' \
+      '{"secrets":{"AUTOMAGIK_LLM_GATEWAY_URL":"https://gateway.example\t/v1"}}' \
+      '{"settings":{"AUTOMAGIK_LLM_GATEWAY_NAME":"AI Gateway\n"}}' \
+      '{"secrets":{"AUTOMAGIK_LLM_GATEWAY_NAME":"AI\u0001Gateway"}}'; do
+      write_workspace "$config"
+      status=0
+      "$launcher" start 2>"$work/log" || status=$?
+      test "$status" = 5
+      grep -q 'invalid workspace environment value' "$work/log"
+      test ! -e "$work/run/systemd/system/arca-workspace-relay.socket.d/listen.conf"
+    done
+    "$launcher" stop
+    test -f "$work/data-unmounted"
     ;;
   normal-stop|failed-systemctl-stop)
     "$launcher" boot
