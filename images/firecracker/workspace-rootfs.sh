@@ -7,9 +7,9 @@ out=$1 agent=$2 node=$3
 files=$(dirname -- "$(realpath -- "$0")")/workspace
 # shellcheck source=workspace/workspace-release
 source "$files/workspace-release"
-version=3.182.4
-revision=edcd4216e853e80258f8fe2455272e4f9321073e
-image=ghcr.io/automagik-si/automagik-server@sha256:d9c76ed3683341bcf067c6e607cfb884f66eebb6444744a619e8dcba90c0ceb6
+version=3.188.6
+revision=1765b52716db6bb34d979801e8d4545042fcdf2e
+image=ghcr.io/automagik-si/automagik-server@sha256:d0aac4017006722b5ce4744ed2d37742ff08a095fa52c9c5558c7165f6727375
 umask 022
 work=$(mktemp -d)
 root=$work/root

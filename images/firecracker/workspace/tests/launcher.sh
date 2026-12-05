@@ -246,6 +246,7 @@ write_workspace() {
 assert_no_llm_keys() {
   test ! -e "$secrets_dir/AUTOMAGIK_LLM_GATEWAY_KEY"
   test ! -e "$secrets_dir/DEEPSEEK_API_KEY"
+  test ! -e "$secrets_dir/deepseek_api_key"
 }
 
 case $1 in
@@ -468,14 +469,31 @@ case $1 in
     diff -u <(printf '%s\n' 'AUTOMAGIK_GATE_CLOUD_WORKSPACE="demo"') "$dsh_env"
     ;;
   deepseek-env)
-    write_workspace '{"secrets":{"DEEPSEEK_API_KEY":"deepseek-test-key"}}'
-    "$launcher" start
-    diff -u <(printf '%s\n' 'AUTOMAGIK_GATE_CLOUD_WORKSPACE="demo"' \
-      'AUTOMAGIK_MODEL_KEY_FILE="/run/arca-secrets/DEEPSEEK_API_KEY"') "$dsh_env"
-    test "$(stat -c %a "$secrets_dir/DEEPSEEK_API_KEY")" = 400
-    cmp <(printf 'deepseek-test-key') "$secrets_dir/DEEPSEEK_API_KEY"
-    "$launcher" stop
-    assert_no_llm_keys
+    for config in '{"secrets":{"DEEPSEEK_API_KEY":""}}' '{}' stop; do
+      write_workspace '{"secrets":{"DEEPSEEK_API_KEY":"deepseek-test-key"}}'
+      "$launcher" start
+      diff -u <(printf '%s\n' 'AUTOMAGIK_GATE_CLOUD_WORKSPACE="demo"' \
+        'AUTOMAGIK_MODEL_KEY_FILE="/run/arca-secrets/deepseek_api_key"' \
+        'DEEPSEEK_API_KEY_FILE="/run/arca-secrets/deepseek_api_key"') "$dsh_env"
+      test "$(stat -c %a "$secrets_dir/deepseek_api_key")" = 400
+      cmp <(printf 'deepseek-test-key') "$secrets_dir/deepseek_api_key"
+      if grep -Fqf "$secrets_dir/deepseek_api_key" "$dsh_env"; then
+        echo 'dsh.env contains the raw DeepSeek key' >&2
+        exit 1
+      fi
+
+      if [[ $config == stop ]]; then
+        "$launcher" stop
+        test ! -e "$dsh_env"
+      else
+        write_workspace "$config"
+        chmod u+w "$secrets_dir/GITHUB_TOKEN"
+        "$launcher" start
+        diff -u <(printf '%s\n' 'AUTOMAGIK_GATE_CLOUD_WORKSPACE="demo"') "$dsh_env"
+        chmod u+w "$secrets_dir/GITHUB_TOKEN"
+      fi
+      assert_no_llm_keys
+    done
     ;;
   invalid-llm-env)
     for config in \
