@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.80.0 (2026-12-05)
+
+- fix(arca): cap serve Tokio worker threads (#454)
+
 ## 0.79.1 (2026-12-04)
 
 - Merge pull request #447 from automagik-si/feat/446-arca-dsh-optional-router-origin
