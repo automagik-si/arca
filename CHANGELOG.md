@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.82.0 (2026-12-05)
+
+- feat(workspace): pass Firecracker workspace LLM gateway config and RAM-only keys (#453)
+
 ## 0.81.0 (2026-12-05)
 
 - feat(approval): progress, receipt, pending queue and theme on /ap pages (#455)
