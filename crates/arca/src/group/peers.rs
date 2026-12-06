@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -15,14 +15,37 @@ use super::Member;
 /// The linked-host label is local configuration. Only the node id the kernel reports identifies a member.
 pub(super) struct Peers {
     hosts: Vec<LinkedHost>,
-    resolved: Mutex<BTreeMap<NodeId, usize>>,
+    links: Mutex<Links>,
+}
+
+#[derive(Clone, Default)]
+struct Links {
+    // These indices refer to the fixed linked-host list for this kernel process.
+    by_node: BTreeMap<NodeId, usize>,
+    last_host: BTreeMap<NodeId, usize>,
+    token_failed_hosts: BTreeSet<usize>,
+    any_unreachable: bool,
+}
+
+impl Links {
+    fn unresolved(&self, node: NodeId) -> RelayError {
+        let token_failed = self.last_host.get(&node).map_or_else(
+            || !self.token_failed_hosts.is_empty() && !self.any_unreachable,
+            |index| self.token_failed_hosts.contains(index),
+        );
+        if token_failed {
+            RelayError::Token
+        } else {
+            RelayError::Unreachable
+        }
+    }
 }
 
 impl Peers {
     pub(super) fn new(hosts: Vec<LinkedHost>) -> Self {
         Self {
             hosts,
-            resolved: Mutex::default(),
+            links: Mutex::default(),
         }
     }
 
@@ -32,23 +55,18 @@ impl Peers {
         verb: &str,
         args: impl Fn(&Member) -> Value + Sync,
     ) -> Vec<Result<Value, RelayError>> {
-        let cached = self.resolved.lock().expect("linked group cache").clone();
+        let cached = self.links.lock().expect("linked group cache").clone();
         // Service status carries no node id of its own, so a passkey-gated create confirms where each link goes first.
         let fresh = verb == "service_status"
             || members
                 .iter()
-                .any(|member| !cached.contains_key(&member.node));
-        let (resolved, token_failed) = if fresh {
-            self.discover()
-        } else {
-            (cached, false)
-        };
-        let call = |member: &Member, hosts: &BTreeMap<NodeId, usize>| {
-            let index = hosts.get(&member.node).ok_or(if token_failed {
-                RelayError::Token
-            } else {
-                RelayError::Unreachable
-            })?;
+                .any(|member| !cached.by_node.contains_key(&member.node));
+        let links = if fresh { self.discover() } else { cached };
+        let call = |member: &Member, links: &Links| {
+            let index = links
+                .by_node
+                .get(&member.node)
+                .ok_or_else(|| links.unresolved(member.node))?;
             let answer = linked::call_within(
                 &self.hosts[*index],
                 verb,
@@ -61,21 +79,15 @@ impl Peers {
             Ok(answer)
         };
 
-        let mut answers = parallel(members, |member| call(member, &resolved));
+        let mut answers = parallel(members, |member| call(member, &links));
         let retry: Vec<_> = answers.iter().enumerate().filter_map(|(i, answer)| {
             // A missing group is an answer from a reachable node. Rediscover after a failed call to a known link.
             let missing = matches!(answer, Err(RelayError::Refused { code, .. }) if code == GROUP_NOT_FORMED);
-            (answer.is_err() && !missing && resolved.contains_key(&members[i].node)).then_some(i)
+            (answer.is_err() && !missing && links.by_node.contains_key(&members[i].node)).then_some(i)
         }).collect();
         if !retry.is_empty() {
-            let (refreshed, _) = self.discover();
-            let retried = parallel(&retry, |&i| {
-                if refreshed.contains_key(&members[i].node) {
-                    call(members[i], &refreshed)
-                } else {
-                    answers[i].clone()
-                }
-            });
+            let refreshed = self.discover();
+            let retried = parallel(&retry, |&i| call(members[i], &refreshed));
             for (i, answer) in retry.into_iter().zip(retried) {
                 answers[i] = answer;
             }
@@ -83,25 +95,33 @@ impl Peers {
         answers
     }
 
-    fn discover(&self) -> (BTreeMap<NodeId, usize>, bool) {
+    fn discover(&self) -> Links {
         let answers = parallel(&self.hosts, |host| {
             linked::call(host, "arca_status", json!({}))
         });
-        let mut resolved = BTreeMap::new();
-        let mut token_failed = false;
+        let mut links = Links::default();
         for (index, answer) in answers.into_iter().enumerate() {
-            match answer {
-                Ok(value) => {
-                    if let Ok(node) = serde_json::from_value::<NodeId>(value["node"].clone()) {
-                        resolved.entry(node).or_insert(index);
-                    }
+            let node = answer.and_then(|value| {
+                serde_json::from_value::<NodeId>(value["node"].clone())
+                    .map_err(|_| RelayError::Unreachable)
+            });
+            match node {
+                Ok(node) => {
+                    links.by_node.entry(node).or_insert(index);
                 }
-                Err(RelayError::Token) => token_failed = true,
-                Err(_) => {}
+                Err(RelayError::Token) => {
+                    links.token_failed_hosts.insert(index);
+                }
+                Err(_) => links.any_unreachable = true,
             }
         }
-        *self.resolved.lock().expect("linked group cache") = resolved.clone();
-        (resolved, token_failed)
+        let mut cached = self.links.lock().expect("linked group cache");
+        links.last_host.clone_from(&cached.last_host);
+        links
+            .last_host
+            .extend(links.by_node.iter().map(|(&node, &index)| (node, index)));
+        *cached = links.clone();
+        links
     }
 }
 

@@ -163,6 +163,16 @@ impl Node {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    fn add_link(&self, host: &LinkedHost) {
+        let mut cfg: Value =
+            serde_json::from_slice(&fs::read(self.scratch.path("node.json")).unwrap()).unwrap();
+        cfg["approval"]["linkedHosts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": host.name, "socket": host.socket, "tokenFile": host.token_file}));
+        self.write_private("node.json", &cfg.to_string());
+    }
+
     fn start(&mut self) {
         let stderr = fs::File::create(self.scratch.path("stderr")).unwrap();
         let child = arca()
@@ -497,4 +507,113 @@ fn two_kernels_form_only_with_matching_records_and_keep_membership_local() {
         "no group record",
     );
     assert_eq!(b.read("group_status", status_args_b)["formed"], false);
+}
+
+#[test]
+fn approvals_only_link_does_not_hide_an_offline_group_peer() {
+    let ssh = SkKey::from_seed(1);
+    let passkey = SoftPasskey::from_seed(2);
+    let mut a = Node::new("node-a");
+    let mut b = Node::new("node-b");
+    a.configure(&b, &ssh, &passkey);
+    b.configure(&a, &ssh, &passkey);
+    let approvals_only = LinkedHost {
+        name: "approvals-only".into(),
+        token_file: a.scratch.path("approvals-only.secret"),
+        ..a.viewer.clone()
+    };
+    a.mint(
+        "approvals-only",
+        "viewer",
+        &approvals_only.token_file,
+        Some("owner_approval_list"),
+    );
+    a.add_link(&approvals_only);
+    a.template("app", true);
+    b.template("app", true);
+    a.start();
+    b.start();
+    assert_eq!(
+        linked::admits(&approvals_only, "owner_approval_list"),
+        Some(true)
+    );
+    assert_eq!(
+        linked::call(&approvals_only, "arca_status", json!({})),
+        Err(RelayError::Token)
+    );
+
+    let node_a = a.read("arca_status", json!({}))["node"].clone();
+    let node_b = b.read("arca_status", json!({}))["node"].clone();
+    let create_tenant = |node: &Node| {
+        node.approve(&node.propose("tenant_create", json!({})), &passkey)
+            .unwrap()["result"]["id"]
+            .clone()
+    };
+    let tenant_a = create_tenant(&a);
+    let tenant_b = create_tenant(&b);
+    a.create_service("web", "app", &tenant_a);
+    b.create_service("web", "app", &tenant_b);
+    let mut args = json!({
+        "name": "web", "mode": "active", "coordinator": node_a, "tenant": tenant_a,
+        "members": [
+            {"node": node_a, "service": "web", "tenant": tenant_a},
+            {"node": node_b, "service": "web", "tenant": tenant_b},
+        ],
+    });
+    let card = a.propose("group_create", args.clone());
+    a.approve(&card, &passkey).unwrap();
+    args["id"] = card["args"]["id"].clone();
+    args["tenant"] = tenant_b;
+    b.approve(&b.propose("group_create", args), &passkey)
+        .unwrap();
+    let status_args = json!({"name": "web", "tenant": tenant_a});
+    assert_eq!(a.read("group_status", status_args.clone())["formed"], true);
+
+    let assert_peer_offline = |node: &Node| {
+        let offline = node.read("group_status", status_args.clone());
+        assert_eq!(offline["formed"], false);
+        let peer = offline["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|member| member["node"] == node_b)
+            .unwrap();
+        assert_eq!(peer["reachable"], false);
+        assert_eq!(peer.get("healthy"), Some(&Value::Null));
+    };
+    b.stop();
+    for _ in 0..3 {
+        assert_peer_offline(&a);
+    }
+    a.stop();
+    a.start();
+    assert_peer_offline(&a);
+
+    let valid_token = fs::read_to_string(b.relay_token()).unwrap();
+    let rejected_token = fs::read_to_string(&a.viewer.token_file).unwrap();
+    fs::set_permissions(b.relay_token(), fs::Permissions::from_mode(0o600)).unwrap();
+    let assert_peer_token_rejected = |node: &Node| {
+        refused(
+            linked::call(&node.viewer, "group_status", status_args.clone()),
+            "LinkToken",
+            "does not accept",
+        );
+    };
+    b.start();
+    b.write_private("relay.secret", &rejected_token);
+    assert_peer_token_rejected(&a);
+    b.write_private("relay.secret", &valid_token);
+
+    a.stop();
+    a.add_link(&LinkedHost {
+        name: "offline".into(),
+        socket: a.scratch.path("offline.sock"),
+        ..approvals_only
+    });
+    a.start();
+    assert_eq!(a.read("group_status", status_args.clone())["formed"], true);
+    b.write_private("relay.secret", &rejected_token);
+    for _ in 0..2 {
+        assert_peer_token_rejected(&a);
+    }
 }
