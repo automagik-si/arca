@@ -297,6 +297,20 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 "rawLxc": ["lxc.no_new_privs=1", "lxc.mount.entry=/srv srv none bind 0 0"],
             }),
             ActionKind::ServiceRemove => json!({ "name": "nats", "tenant": "abcdefgh" }),
+            ActionKind::GroupCreate => json!({
+                "name": "web", "mode": "active", "template": "app", "tenant": "abcdefgh",
+                "id": format!("grp_{}", "a".repeat(32)), "coordinator": "a".repeat(64),
+                "members": [
+                    { "node": "a".repeat(64), "service": "web", "tenant": "abcdefgh" },
+                    { "node": "b".repeat(64), "service": "web", "tenant": "ijklmnop" }
+                ],
+                "rollout": { "order": ["b".repeat(64), "a".repeat(64)], "settleSeconds": 30 },
+                "previous": "c".repeat(64),
+            }),
+            ActionKind::GroupRemove => json!({
+                "name": "web", "id": format!("grp_{}", "a".repeat(32)), "tenant": "abcdefgh",
+                "digest": "c".repeat(64),
+            }),
             ActionKind::ServiceUpdate => json!({
                 "name": "nats", "tenant": "abcdefgh", "timeoutSeconds": 120, "eraseData": true,
                 "digest": format!("sha256:{}", "2".repeat(64)),
@@ -449,6 +463,41 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             prepared
         };
         let details = action.details(&prepared);
+        if matches!(action, ActionKind::GroupCreate | ActionKind::GroupRemove) {
+            let labels: Vec<_> = details.iter().map(|row| row.label.as_str()).collect();
+            if action == ActionKind::GroupCreate {
+                assert_eq!(
+                    labels,
+                    [
+                        "Group",
+                        "Group id",
+                        "Mode",
+                        "Template",
+                        "Coordinator",
+                        "Member",
+                        "Member",
+                        "Rollout order",
+                        "Settle time",
+                        "Tenant"
+                    ]
+                );
+                assert_eq!(
+                    details[5].value,
+                    format!("abcdefgh/web on {}", "a".repeat(64))
+                );
+                assert_eq!(
+                    details[6].value,
+                    format!("ijklmnop/web on {}", "b".repeat(64))
+                );
+                assert_eq!(details[8].value, "30 seconds");
+            } else {
+                assert_eq!(labels, ["Group", "Group id", "Effect", "Tenant"]);
+                assert!(details[2].value.contains("Its service stays"));
+            }
+            assert_eq!(details[0].value, "web");
+            assert_eq!(details[1].value, prepared["id"].as_str().unwrap());
+            continue;
+        }
         if action == ActionKind::ReachConnect {
             let labels: Vec<&str> = details.iter().map(|row| row.label.as_str()).collect();
             assert_eq!(
@@ -2743,7 +2792,7 @@ fn arguments_the_action_does_not_take_are_an_is_error_result_in_words_with_the_n
         .iter()
         .map(|action| action.as_str().expect("a name"))
         .collect();
-    assert_eq!(all.len(), 38);
+    assert_eq!(all.len(), ActionKind::ALL.len());
     assert_eq!(
         failure(json!({ "action": "postgres_creat", "args": { "name": "orders" } })),
         format!(

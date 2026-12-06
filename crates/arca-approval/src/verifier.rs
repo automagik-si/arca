@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use arca_kernel::canon::params_digest;
 use serde_json::Value;
 
-use crate::statement::{ArcaAction, iso_ms, parse_statement, split_approval, valid_target};
+use crate::statement::{
+    ArcaAction, PASSKEY_PROOF_OPEN, iso_ms, parse_statement, split_approval, valid_target,
+};
 use crate::{ARCA_NAMESPACE, ApprovalRefusal, ISSUE_SKEW_MS, TTL_MAX_MS};
 
 /// Checks a signature over a statement's bytes in a namespace, and names the signing key on a pass.
@@ -172,6 +174,11 @@ impl<V: SignatureVerifier, N: NonceStore> ApprovalVerifier<V, N> {
         })?;
         let (statement, signature) = split_approval(approval)?;
         let parsed = parse_statement(&statement)?;
+        if action.passkey_only() && signature.first() != Some(&PASSKEY_PROOF_OPEN) {
+            return Err(ApprovalRefusal::Malformed(
+                "this action requires the owner's passkey proof".into(),
+            ));
+        }
         let key = if peek {
             self.verifier.peek(ARCA_NAMESPACE, &statement, &signature)?
         } else {

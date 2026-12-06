@@ -245,6 +245,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     let verifier = ApprovalVerifier::new(host.clone(), trusted, nonces);
     let mut plugins = PluginSet::new();
     plugins
+        .add::<crate::group::Group>()
+        .map_err(kernel_failure)?;
+    plugins
         .add::<arca_netproject::NetProject>()
         .map_err(kernel_failure)?;
     plugins
@@ -776,6 +779,11 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             service_create,
         ))
         .chain(service_handlers)
+        .chain(crate::group::handlers(
+            kernel.clone(),
+            clock.clone(),
+            Arc::new(cfg.clone()),
+        ))
         .chain(crate::registry::registry_handlers(Arc::new(cfg.clone())))
         .chain(crate::handlers::tenant_handlers(
             kernel.clone(),

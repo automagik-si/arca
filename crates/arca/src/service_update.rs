@@ -116,6 +116,21 @@ fn probe_port(
     }
 }
 
+/// Check a service's declared port once, using the same local endpoint as an image update.
+pub(crate) fn declared_health_answers(config: &ServiceConfig, timeout: Duration) -> Option<bool> {
+    let declared = config.health.as_ref()?;
+    let Reach::Port {
+        address,
+        port,
+        forwarded,
+        http_path,
+    } = Reach::of(config, Some(declared))
+    else {
+        return None;
+    };
+    Some(probe_port(address, port, forwarded, http_path, timeout))
+}
+
 /// Read only the HTTP status. A successful response is 2xx, and redirects are never followed.
 fn http_answers(
     stream: &mut TcpStream,
@@ -448,7 +463,7 @@ impl Journal {
 }
 
 /// The writer of the power state and of the root of the instance `config` names.
-pub(super) fn state_changer_for(
+pub(crate) fn state_changer_for(
     cfg: &NodeConfig,
     config: &ServiceConfig,
 ) -> Result<StateChanger, CallError> {

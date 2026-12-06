@@ -22,6 +22,17 @@ pub const RATE_LIMITED: &str = "RateLimited";
 /// Eight action proposals already wait. An older name, kept; it carries no field.
 pub const TOO_MANY_PROPOSALS: &str = "TooManyProposals";
 
+/// A group cannot be used because a member is unavailable or unhealthy.
+pub const GROUP_DEGRADED: &str = "GroupDegraded";
+/// A conflicting operation is already in progress for the group.
+pub const GROUP_BUSY: &str = "GroupBusy";
+/// The operation belongs on the group's coordinator node.
+pub const NOT_COORDINATOR: &str = "NotCoordinator";
+/// A member lacks the group's desired-state record or has a different shared digest.
+pub const GROUP_NOT_FORMED: &str = "GroupNotFormed";
+/// A group update halted before completing.
+pub const GROUP_UPDATE_HALTED: &str = "GroupUpdateHalted";
+
 /// The two families of listed refusals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
