@@ -30,6 +30,7 @@ pub mod cmd_store;
 pub mod cmd_templates;
 pub mod cmd_token;
 pub mod cmd_watch;
+mod cmd_witness;
 pub mod config;
 pub mod console;
 pub mod desired_store;
@@ -98,6 +99,10 @@ const USAGE: &str = "usage: arca <command>
   link join [--] <link> [--config <file>]
   link peers [--config <file>]
   link remove [--] <name> [--config <file>]
+  witness serve [--state-dir <dir>] [--name <name>] [--port <udp>] [--local-only] [--config <file>]
+  witness pair [--state-dir <dir>] [--minutes <n>] [--config <file>]
+  witness status [--state-dir <dir>] [--config <file>]
+  witness verify --lease-file <path> --witness-id <id>
   probe consumer add --name <n> --image <fingerprint> [--config <file>]
   probe consumer remove --name <n> [--config <file>]
   serve [--config <file>]
@@ -133,11 +138,12 @@ defaults, the files the installer writes:
   The order is: the flag, then the variable (ARCA_CONFIG, ARCA_TOKEN_FILE), then the default.
   status alone takes one step more: with no token file named and none at the default, it uses a viewer token of this
   node from the default's directory (the viewer.secret of a node installed before that default existed).
-  Every command finds its config this way. One that writes to a node or acts on it, without --config, first says on
-  stderr which config it uses; one that removes or cuts something off also names the node's state directory.
+  Witness commands can use --state-dir directly, and witness verify reads only the lease file.
+  A command that writes to a node or acts on it using an implicit config first names the file on stderr.
+  A command that removes or cuts something off also names the node's state directory.
   A call with --peer sends its token to another node, so its --token-file is always named: it has no default.
-  token mint, token revoke, token reload, call --peer, link pair, link join, link remove, probe consumer remove,
-  adopt apply, adopt release and init hand out, remove or rewrite something on one node, so the variable alone never
+  token mint, token revoke, token reload, call --peer, link pair, link join, link remove, witness pair,
+  probe consumer remove, adopt apply, adopt release and init change one node, so the variable alone never
   picks it: when ARCA_CONFIG names another file than the default, they refuse and say the --config to run them with.";
 
 /// The variable that names the config when `--config` is not given.
@@ -584,6 +590,7 @@ const COMMANDS: &[&str] = &[
     "watch",
     "metrics",
     "link",
+    "witness",
     "probe",
     "serve",
     "init",
@@ -615,7 +622,8 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
     // A long-running program whose own file this user may not replace runs the newer release the kernel updater staged
     // for it: the process becomes that program before it does anything else.
     let long_running = matches!(command, "serve" | "shim")
-        || (command == "link" && rest.first().is_some_and(|action| action == "serve"));
+        || (matches!(command, "link" | "witness")
+            && rest.first().is_some_and(|action| action == "serve"));
     if long_running {
         self_update::hand_over();
     }
@@ -637,6 +645,7 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
         "call" => cmd_call::call(rest),
         "host-network" => cmd_host_network::host_network(rest),
         "link" => cmd_link::link(rest),
+        "witness" => cmd_witness::witness(rest),
         "probe" => cmd_probe::probe(rest),
         "adopt" => cmd_adopt::adopt(rest),
         "service" => service_import::command(rest),

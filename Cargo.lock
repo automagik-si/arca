@@ -114,6 +114,7 @@ dependencies = [
  "arca-store",
  "arca-vmimport",
  "arca-watch",
+ "arca-witness",
  "axum",
  "base64 0.23.1",
  "ed25519-dalek 2.2.0",
@@ -399,6 +400,19 @@ dependencies = [
  "wasmtime",
  "wit-component",
  "wit-parser",
+]
+
+[[package]]
+name = "arca-witness"
+version = "0.84.0"
+dependencies = [
+ "arca-link",
+ "base64 0.23.1",
+ "ed25519-dalek 2.2.0",
+ "iroh",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

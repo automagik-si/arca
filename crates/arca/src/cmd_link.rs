@@ -4,7 +4,7 @@ use arca_link::{Link, Network, PairLink, State};
 use serde_json::{Value, json};
 use tokio::signal::unix::{SignalKind, signal};
 
-fn failure(error: arca_link::Error) -> Failure {
+pub(crate) fn failure(error: arca_link::Error) -> Failure {
     match error {
         arca_link::Error::InvalidLink => Failure::Usage(error.to_string()),
         arca_link::Error::Config(_) => Failure::Config(error.to_string()),
