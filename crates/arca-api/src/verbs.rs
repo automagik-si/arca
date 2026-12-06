@@ -6754,19 +6754,34 @@ fn group_update_params() -> Value {
     with_tenant(params(vec![
         ("name", true, group_name()),
         ("digest", true, group_image_digest()),
-        ("timeoutSeconds", false, json!({
-            "type": "integer", "minimum": 1, "maximum": 900, "default": 120,
-            "description": "Health timeout for each service update, in seconds."
-        })),
+        (
+            "timeoutSeconds",
+            false,
+            json!({
+                "type": "integer", "minimum": 1, "maximum": 900, "default": 120,
+                "description": "Health timeout for each service update, in seconds."
+            }),
+        ),
     ]))
 }
 
 fn group_update_members() -> Value {
     let mut member = group_member_fields();
     member.extend([
-        ("outcome", true, one_of(&[
-            "untouched", "alreadyCurrent", "updated", "rolledBack", "refused", "unknown", "reverted", "revertFailed",
-        ])),
+        (
+            "outcome",
+            true,
+            one_of(&[
+                "untouched",
+                "alreadyCurrent",
+                "updated",
+                "rolledBack",
+                "refused",
+                "unknown",
+                "reverted",
+                "revertFailed",
+            ]),
+        ),
         ("code", false, string()),
     ]);
     array(object_of(member, true))
@@ -6824,20 +6839,41 @@ fn group_status_result() -> Value {
         ("digest", true, hex64()),
         ("formed", false, boolean()),
         ("members", true, array(object_of(member, true))),
-        ("rollout", false, object_of(vec![
-            ("id", true, string()),
-            ("state", true, one_of(&["begin", "end", "halt", "interrupted"])),
-            ("digest", true, group_image_digest()),
-            ("at", true, json!({"type": "integer", "minimum": 0})),
-            ("alert", false, one_of(&[crate::refusals::GROUP_UPDATE_HALTED, "GroupUpdateInterrupted"])),
-            ("reason", false, string()),
-            ("members", false, group_update_members()),
-        ], true)),
+        (
+            "rollout",
+            false,
+            object_of(
+                vec![
+                    ("id", true, string()),
+                    (
+                        "state",
+                        true,
+                        one_of(&["begin", "end", "halt", "interrupted"]),
+                    ),
+                    ("digest", true, group_image_digest()),
+                    ("at", true, json!({"type": "integer", "minimum": 0})),
+                    (
+                        "alert",
+                        false,
+                        one_of(&[
+                            crate::refusals::GROUP_UPDATE_HALTED,
+                            "GroupUpdateInterrupted",
+                        ]),
+                    ),
+                    ("reason", false, string()),
+                    ("members", false, group_update_members()),
+                ],
+                true,
+            ),
+        ),
     ])
 }
 
 fn summary_group_update(value: &Value) -> String {
-    format!("Redundancy group {} updated.", value["name"].as_str().unwrap_or_default())
+    format!(
+        "Redundancy group {} updated.",
+        value["name"].as_str().unwrap_or_default()
+    )
 }
 
 fn summary_group_status(value: &Value) -> String {

@@ -24,8 +24,8 @@ use crate::handlers::service_update::{
     UpdateOptions, declared_health_answers, digest_ok, is_updating, state_changer_for,
 };
 use crate::handlers::{
-    Clock, ServiceHandlers, fresh_nonce, import_not_approved, internal, lock, node_only_looks, only_looks,
-    service_entry,
+    Clock, ServiceHandlers, fresh_nonce, import_not_approved, internal, lock, node_only_looks,
+    only_looks, service_entry,
 };
 use crate::kernel::Kernel;
 use crate::linked::RelayError;
@@ -362,26 +362,51 @@ impl Groups {
         services: &ServiceHandlers,
     ) -> Self {
         let peers = Peers::new(
-            cfg.approval.as_ref().map(|a| a.linked_hosts.clone()).unwrap_or_default(),
+            cfg.approval
+                .as_ref()
+                .map(|a| a.linked_hosts.clone())
+                .unwrap_or_default(),
         );
         let writes = kernel.lock().expect("kernel at startup").write_gate();
-        let service_update = services.iter()
+        let service_update = services
+            .iter()
             .find(|(verb, _)| *verb == "service_update")
-            .expect("group rollouts use the node's service_update handler").1.clone();
+            .expect("group rollouts use the node's service_update handler")
+            .1
+            .clone();
         Self {
             rollouts: rollout::Journal::new(&cfg.state_dir),
             claims: rollout::Claims::default(),
-            cfg, kernel, clock, writes, peers, update, service_update,
+            cfg,
+            kernel,
+            clock,
+            writes,
+            peers,
+            update,
+            service_update,
         }
     }
 
-    pub(crate) fn handlers(self: &Arc<Self>) -> impl Iterator<Item = (&'static str, Arc<dyn ToolHandler>)> + use<> {
+    pub(crate) fn handlers(
+        self: &Arc<Self>,
+    ) -> impl Iterator<Item = (&'static str, Arc<dyn ToolHandler>)> + use<> {
         let groups = self.clone();
-        ["group_create", "group_remove", "group_status", "group_update"]
-            .into_iter()
-            .map(move |verb| {
-                (verb, Arc::new(GroupHandler { groups: groups.clone(), verb }) as Arc<dyn ToolHandler>)
-            })
+        [
+            "group_create",
+            "group_remove",
+            "group_status",
+            "group_update",
+        ]
+        .into_iter()
+        .map(move |verb| {
+            (
+                verb,
+                Arc::new(GroupHandler {
+                    groups: groups.clone(),
+                    verb,
+                }) as Arc<dyn ToolHandler>,
+            )
+        })
     }
 
     pub(crate) fn recover(&self) -> std::io::Result<()> {
@@ -579,7 +604,9 @@ impl Groups {
     }
 
     fn read_peers(&self, record: &Record, members: &[&Member]) -> Vec<Result<Value, RelayError>> {
-        self.peers.read(members, "group_status", |member| member.status_args(&record.name))
+        self.peers.read(members, "group_status", |member| {
+            member.status_args(&record.name)
+        })
     }
 
     fn observe(
@@ -619,26 +646,48 @@ impl Groups {
             view("unknown", Some(false))
         };
         row["imageDigest"] = json!(image_digest(&config));
-        row["hasSnapshots"] = json!(changer.instance_snapshots(&seen).ok().map(|snapshots| !snapshots.is_empty()));
+        row["hasSnapshots"] = json!(
+            changer
+                .instance_snapshots(&seen)
+                .ok()
+                .map(|snapshots| !snapshots.is_empty())
+        );
         row["updating"] = if is_updating(&self.cfg, &id) {
             json!(true)
         } else {
-            json!(arca_incus::read::writing_on(
-                &arca_incus::UnixIncus::new(self.cfg.incus.socket.clone()),
-                arca_kernel::ownership::IncusKind::Instance,
-                &config.project, None, &config.instance,
-            ).ok().map(|operations| !operations.is_empty()))
+            json!(
+                arca_incus::read::writing_on(
+                    &arca_incus::UnixIncus::new(self.cfg.incus.socket.clone()),
+                    arca_kernel::ownership::IncusKind::Instance,
+                    &config.project,
+                    None,
+                    &config.instance,
+                )
+                .ok()
+                .map(|operations| !operations.is_empty())
+            )
         };
         row
     }
 }
 
 fn image_digest(config: &ServiceConfig) -> Option<String> {
-    if config.adopted || config.vm.is_some() || config.function.is_some() || config.backend.is_some() {
+    if config.adopted
+        || config.vm.is_some()
+        || config.function.is_some()
+        || config.backend.is_some()
+    {
         return None;
     }
-    config.source["fingerprint"].as_str().map(|digest| format!("sha256:{digest}"))
-        .or_else(|| config.source["alias"].as_str()?.rsplit_once('@').map(|(_, digest)| digest.into()))
+    config.source["fingerprint"]
+        .as_str()
+        .map(|digest| format!("sha256:{digest}"))
+        .or_else(|| {
+            config.source["alias"]
+                .as_str()?
+                .rsplit_once('@')
+                .map(|(_, digest)| digest.into())
+        })
         .filter(|digest| digest_ok(digest))
 }
 
@@ -687,7 +736,11 @@ fn peer_view(member: &Member, value: &Value) -> Value {
         .filter(|state| matches!(*state, "running" | "stopped" | "missing"))
         .unwrap_or("unknown");
     let mut view = member_view(member, true, digest, state, row["healthy"].as_bool());
-    view["imageDigest"] = json!(row["imageDigest"].as_str().filter(|digest| digest_ok(digest)));
+    view["imageDigest"] = json!(
+        row["imageDigest"]
+            .as_str()
+            .filter(|digest| digest_ok(digest))
+    );
     view["updating"] = json!(row["updating"].as_bool());
     view["hasSnapshots"] = json!(row["hasSnapshots"].as_bool());
     view

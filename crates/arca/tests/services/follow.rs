@@ -219,12 +219,16 @@ fn record_group_for_following(rig: &Rig, coordinator_is_local: bool) {
     let node = kernel.node_id();
     let peer = NodeId([2; 32]);
     let coordinator = if coordinator_is_local { node } else { peer };
-    let group = arca::handlers::service_entry("group-web", "arca.group", json!({
-        "id": "grp_0123456789abcdef0123456789abcdef", "name": "web", "mode": "active",
-        "coordinator": coordinator, "generation": 1,
-        "members": [{"node": node, "service": "automagik"}, {"node": peer, "service": "web"}],
-        "rollout": {"order": [node, peer], "settleSeconds": 0},
-    }));
+    let group = arca::handlers::service_entry(
+        "group-web",
+        "arca.group",
+        json!({
+            "id": "grp_0123456789abcdef0123456789abcdef", "name": "web", "mode": "active",
+            "coordinator": coordinator, "generation": 1,
+            "members": [{"node": node, "service": "automagik"}, {"node": peer, "service": "web"}],
+            "rollout": {"order": [node, peer], "settleSeconds": 0},
+        }),
+    );
     kernel.propose(vec![EntryChange::Put(group)], NOW).unwrap();
 }
 
@@ -243,7 +247,10 @@ fn a_group_follower_on_a_non_coordinator_holds_once_per_digest() {
     assert!(rig.fake.rebuilds(PROJECT, "automagik").is_empty());
     assert!(!rig.dir.join("group-rollouts.jsonl").exists());
     let rows = journal(&rig);
-    let held: Vec<_> = rows.iter().filter(|row| row["step"] == "follow held: group web").collect();
+    let held: Vec<_> = rows
+        .iter()
+        .filter(|row| row["step"] == "follow held: group web")
+        .collect();
     assert_eq!(held.len(), 2);
     assert_eq!(held[0]["detail"]["to"], D_NEW);
     assert_eq!(held[1]["detail"]["to"], D_NEWER);
@@ -265,7 +272,10 @@ fn a_coordinator_follower_refuses_a_degraded_group_and_does_not_retry() {
     let rows = journal(&rig);
     let start = rows.iter().find(|row| row["step"] == "follow").unwrap();
     assert_eq!(start["detail"]["attestation"]["result"], "verified");
-    let ends: Vec<_> = rows.iter().filter(|row| row["step"] == "follow end").collect();
+    let ends: Vec<_> = rows
+        .iter()
+        .filter(|row| row["step"] == "follow end")
+        .collect();
     assert_eq!(ends.len(), 1);
     assert_eq!(ends[0]["detail"]["code"], "GroupDegraded");
 }

@@ -371,7 +371,11 @@ impl Follower {
         // hung mark `service_logs` obeys (Rule 82).
         let exec = crate::handlers::service_exec(handlers);
         let groups = Arc::new(crate::group::Groups::new(
-            kernel.clone(), clock.clone(), cfg.clone(), update.clone(), handlers,
+            kernel.clone(),
+            clock.clone(),
+            cfg.clone(),
+            update.clone(),
+            handlers,
         ));
         Follower {
             handler: ServiceHandler {
@@ -691,7 +695,12 @@ impl Follower {
             .clone();
         let group = match self.groups.followed_group(config) {
             Ok(Some((name, true))) => {
-                if self.groups.follower_has_failed(&name, config.tenant.as_ref().map(|tenant| tenant.id.as_str()), &newest.digest) != Ok(false) {
+                if self.groups.follower_has_failed(
+                    &name,
+                    config.tenant.as_ref().map(|tenant| tenant.id.as_str()),
+                    &newest.digest,
+                ) != Ok(false)
+                {
                     return None;
                 }
                 Some(name)
@@ -717,7 +726,8 @@ impl Follower {
                 "attestation": provenance.json(),
             }),
         );
-        let mut args = json!({"name": group.as_deref().unwrap_or(&config.name), "digest": newest.digest});
+        let mut args =
+            json!({"name": group.as_deref().unwrap_or(&config.name), "digest": newest.digest});
         if let Some(seconds) = self.health_seconds {
             args["timeoutSeconds"] = json!(seconds);
         }
@@ -727,18 +737,19 @@ impl Follower {
             }
             self.groups.update(&args)
         } else {
-            self.handler.call_update(&args, std::slice::from_ref(entry), false)
+            self.handler
+                .call_update(&args, std::slice::from_ref(entry), false)
         }
-            .map(|_| ())
-            .map_err(|error| {
-                if let Some((code, message)) = error.refusal() {
-                    return (code.to_owned(), message.to_owned());
-                }
-                match error {
-                    CallError::Invalid(message) => ("invalid".to_string(), message),
-                    _ => ("failed".to_string(), "the update was not made".to_string()),
-                }
-            });
+        .map(|_| ())
+        .map_err(|error| {
+            if let Some((code, message)) = error.refusal() {
+                return (code.to_owned(), message.to_owned());
+            }
+            match error {
+                CallError::Invalid(message) => ("invalid".to_string(), message),
+                _ => ("failed".to_string(), "the update was not made".to_string()),
+            }
+        });
         match &outcome {
             Ok(()) => {
                 journal.step("follow end", true, json!({ "digest": newest.digest }));

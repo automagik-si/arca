@@ -1235,10 +1235,9 @@ impl ServiceHandler {
     ) -> Result<Value, CallError> {
         let name = &config.name;
         let said = |why: &str| refused(format!("update service {name}: {why}"));
-        let _claim = Claim::take(&claim_key(&self.cfg, &entry.id))
-            .ok_or_else(|| {
-                said("another update of this service is running. Nothing was changed")
-            })?;
+        let _claim = Claim::take(&claim_key(&self.cfg, &entry.id)).ok_or_else(|| {
+            said("another update of this service is running. Nothing was changed")
+        })?;
         let changer = self.state_changer(config)?;
         let seen = changer
             .read(&config.project, &config.instance)

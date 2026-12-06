@@ -405,9 +405,13 @@ fn two_kernels_form_only_with_matching_records_and_keep_membership_local() {
     assert_group_entry(&b, &tenant_b, false);
     let before = a.desired();
     refused(
-        linked::call(&a.admin, "action_propose", json!({
-            "action": "tenant_remove", "args": {"id": tenant_a},
-        })),
+        linked::call(
+            &a.admin,
+            "action_propose",
+            json!({
+                "action": "tenant_remove", "args": {"id": tenant_a},
+            }),
+        ),
         "refused",
         "group_remove first",
     );
@@ -489,7 +493,11 @@ fn two_kernels_form_only_with_matching_records_and_keep_membership_local() {
     );
 
     for (id, token_args, code) in [
-        ("tenant", vec!["--tenant", tenant_a.as_str().unwrap()], "OutsideTokenTenant"),
+        (
+            "tenant",
+            vec!["--tenant", tenant_a.as_str().unwrap()],
+            "OutsideTokenTenant",
+        ),
         ("limited", vec!["--services", "web"], "OutsideTokenServices"),
     ] {
         let token = b.scratch.path(&format!("{id}.secret"));
@@ -497,13 +505,31 @@ fn two_kernels_form_only_with_matching_records_and_keep_membership_local() {
         b.stop();
         b.start();
         b.write_private("relay.secret", &fs::read_to_string(token).unwrap());
-        let relay = LinkedHost { token_file: b.relay_token(), ..b.admin.clone() };
-        refused(linked::call(&relay, "group_status", json!({
-            "name": "web", "tenant": tenant_b, "local": true,
-        })), code, "");
-        refused(linked::call(&a.viewer, "group_status", status_args_a.clone()), "LinkToken", "does not accept");
+        let relay = LinkedHost {
+            token_file: b.relay_token(),
+            ..b.admin.clone()
+        };
+        refused(
+            linked::call(
+                &relay,
+                "group_status",
+                json!({
+                    "name": "web", "tenant": tenant_b, "local": true,
+                }),
+            ),
+            code,
+            "",
+        );
+        refused(
+            linked::call(&a.viewer, "group_status", status_args_a.clone()),
+            "LinkToken",
+            "does not accept",
+        );
         b.write_private("relay.secret", &secret);
-        assert_eq!(a.read("group_status", status_args_a.clone())["formed"], true);
+        assert_eq!(
+            a.read("group_status", status_args_a.clone())["formed"],
+            true
+        );
     }
 
     b.stop();
@@ -627,7 +653,10 @@ fn approvals_only_link_does_not_hide_an_offline_group_peer() {
     a.stop();
     let raw_config = fs::read_to_string(a.scratch.path("node.json")).unwrap();
     let mut config: Value = serde_json::from_str(&raw_config).unwrap();
-    config["approval"]["linkedHosts"].as_array_mut().unwrap().retain(|link| link["name"] == "approvals-only");
+    config["approval"]["linkedHosts"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|link| link["name"] == "approvals-only");
     a.write_private("node.json", &config.to_string());
     a.start();
     assert_peer_offline(&a);
@@ -692,19 +721,30 @@ impl Health {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
                     let mut header = BufReader::new(&mut socket);
                     let mut line = String::new();
                     while header.read_line(&mut line).is_ok_and(|n| n > 2) {
                         line.clear();
                     }
                     let rebuilds = fake.rebuilds(arca_netproject::PROJECT, "web").len();
-                    let status = if hook.lock().unwrap()(rebuilds) { "200 OK" } else { "503 Unavailable" };
+                    let status = if hook.lock().unwrap()(rebuilds) {
+                        "200 OK"
+                    } else {
+                        "503 Unavailable"
+                    };
                     let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
                 }
             }
         });
-        Self { port, hook, stop, worker: Some(worker) }
+        Self {
+            port,
+            hook,
+            stop,
+            worker: Some(worker),
+        }
     }
 
     fn react(&self, hook: impl FnMut(usize) -> bool + Send + 'static) {
@@ -716,7 +756,9 @@ impl Health {
         let (release, resume) = mpsc::channel();
         let mut entered = Some(entered);
         self.react(move |rebuilds| {
-            if rebuilds == 1 && let Some(entered) = entered.take() {
+            if rebuilds == 1
+                && let Some(entered) = entered.take()
+            {
                 let _ = entered.send(());
                 let _ = resume.recv_timeout(Duration::from_secs(20));
             }
@@ -754,14 +796,24 @@ impl RolloutRig {
         a.configure(&b, &ssh, &passkey);
         b.configure(&a, &ssh, &passkey);
         for (node, health) in [(&mut a, &health_a), (&mut b, &health_b)] {
-            fs::write(node.scratch.path("templates/app.json"), json!({
-                "name": "app", "kind": "oci", "image": "registry.example.com/app",
-                "digest": OLD, "ports": [health.port], "autostart": true,
-                "lan": {"port": health.port},
-                "health": {"port": health.port, "httpPath": "/health"},
-            }).to_string()).unwrap();
+            fs::write(
+                node.scratch.path("templates/app.json"),
+                json!({
+                    "name": "app", "kind": "oci", "image": "registry.example.com/app",
+                    "digest": OLD, "ports": [health.port], "autostart": true,
+                    "lan": {"port": health.port},
+                    "health": {"port": health.port, "httpPath": "/health"},
+                })
+                .to_string(),
+            )
+            .unwrap();
             node.start();
-            linked::call(&node.admin, "service_create", json!({"name": "web", "template": "app"})).unwrap();
+            linked::call(
+                &node.admin,
+                "service_create",
+                json!({"name": "web", "template": "app"}),
+            )
+            .unwrap();
         }
         let node_a = a.read("arca_status", json!({}))["node"].clone();
         let node_b = b.read("arca_status", json!({}))["node"].clone();
@@ -775,10 +827,23 @@ impl RolloutRig {
         let card = a.propose("group_create", args.clone());
         a.approve(&card, &passkey).unwrap();
         args["id"] = card["args"]["id"].clone();
-        b.approve(&b.propose("group_create", args), &passkey).unwrap();
-        assert!(a.read("group_status", json!({"name": "web"}))["members"]
-            .as_array().unwrap().iter().all(|row| row["healthy"] == true));
-        Self { a, b, node_a, node_b, health_a, health_b }
+        b.approve(&b.propose("group_create", args), &passkey)
+            .unwrap();
+        assert!(
+            a.read("group_status", json!({"name": "web"}))["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["healthy"] == true)
+        );
+        Self {
+            a,
+            b,
+            node_a,
+            node_b,
+            health_a,
+            health_b,
+        }
     }
 
     fn update(&self) -> Result<Value, RelayError> {
@@ -786,7 +851,9 @@ impl RolloutRig {
     }
 
     fn outcomes(&self, state: &str, first: &str, second: &str) {
-        let status = self.a.read("group_status", json!({"name": "web", "local": true}));
+        let status = self
+            .a
+            .read("group_status", json!({"name": "web", "local": true}));
         let rollout = &status["rollout"];
         assert_eq!(rollout["state"], state, "{rollout}");
         assert_eq!(rollout["members"][0]["node"], self.node_a);
@@ -800,19 +867,33 @@ impl RolloutRig {
 
     fn journal(&self) -> Vec<Value> {
         fs::read_to_string(self.a.scratch.path("group-rollouts.jsonl"))
-            .unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 
     fn assert_builds(&self, a: usize, b: usize) {
-        assert_eq!(self.a.fake.rebuilds(arca_netproject::PROJECT, "web").len(), a);
-        assert_eq!(self.b.fake.rebuilds(arca_netproject::PROJECT, "web").len(), b);
+        assert_eq!(
+            self.a.fake.rebuilds(arca_netproject::PROJECT, "web").len(),
+            a
+        );
+        assert_eq!(
+            self.b.fake.rebuilds(arca_netproject::PROJECT, "web").len(),
+            b
+        );
     }
 }
 
 fn update_group(host: &LinkedHost, timeout: u64) -> Result<Value, RelayError> {
-    linked::call_within(host, "group_update", json!({
-        "name": "web", "digest": NEW, "timeoutSeconds": timeout,
-    }), Duration::from_secs(30))
+    linked::call_within(
+        host,
+        "group_update",
+        json!({
+            "name": "web", "digest": NEW, "timeoutSeconds": timeout,
+        }),
+        Duration::from_secs(30),
+    )
 }
 
 #[test]
@@ -822,21 +903,35 @@ fn first_member_health_failure_rolls_it_back_and_halts() {
     refused(rig.update(), "GroupUpdateHalted", "failed");
     rig.assert_builds(2, 0);
     rig.outcomes("halt", "rolledBack", "untouched");
-    assert_eq!(rig.journal().iter().map(|row| row["state"].as_str().unwrap()).collect::<Vec<_>>(), ["begin", "halt"]);
+    assert_eq!(
+        rig.journal()
+            .iter()
+            .map(|row| row["state"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["begin", "halt"]
+    );
 }
 
 #[test]
 fn second_member_health_failure_rolls_it_back_and_reverts_the_first() {
     let rig = RolloutRig::start();
     rig.health_b.react(|rebuilds| rebuilds != 1);
-    let reply = linked::reply(&rig.a.admin, "group_update", json!({
-        "name": "web", "digest": NEW, "timeoutSeconds": 1,
-    })).unwrap();
+    let reply = linked::reply(
+        &rig.a.admin,
+        "group_update",
+        json!({
+            "name": "web", "digest": NEW, "timeoutSeconds": 1,
+        }),
+    )
+    .unwrap();
     assert_eq!(reply["error"]["data"]["refusal"], "GroupUpdateHalted");
     assert_eq!(reply["error"]["data"]["members"][0]["outcome"], "reverted");
     rig.assert_builds(2, 2);
     rig.outcomes("halt", "reverted", "rolledBack");
-    assert_eq!(rig.a.read("group_status", json!({"name": "web"}))["members"][0]["imageDigest"], OLD);
+    assert_eq!(
+        rig.a.read("group_status", json!({"name": "web"}))["members"][0]["imageDigest"],
+        OLD
+    );
 }
 
 #[test]
@@ -846,7 +941,11 @@ fn a_peer_offline_at_preflight_leaves_no_journal_or_writes() {
     let writes = rig.a.fake.requests().len();
     refused(rig.update(), "GroupDegraded", "could not be verified");
     assert!(!rig.a.scratch.path("group-rollouts.jsonl").exists());
-    assert!(rig.a.fake.requests()[writes..].iter().all(|request| request.method == "GET"));
+    assert!(
+        rig.a.fake.requests()[writes..]
+            .iter()
+            .all(|request| request.method == "GET")
+    );
     rig.assert_builds(0, 0);
 }
 
@@ -857,7 +956,9 @@ fn a_peer_lost_after_the_first_rebuild_vetoes_revert() {
     let away = rig.b.scratch.path("away.sock");
     let mut hide = Some((socket, away));
     rig.health_a.react(move |rebuilds| {
-        if rebuilds == 1 && let Some((socket, away)) = hide.take() {
+        if rebuilds == 1
+            && let Some((socket, away)) = hide.take()
+        {
             fs::rename(socket, away).unwrap();
         }
         true
@@ -865,7 +966,11 @@ fn a_peer_lost_after_the_first_rebuild_vetoes_revert() {
     refused(rig.update(), "GroupUpdateHalted", "left untouched");
     rig.assert_builds(1, 0);
     rig.outcomes("halt", "updated", "untouched");
-    assert_eq!(rig.a.read("group_status", json!({"name": "web", "local": true}))["members"][0]["imageDigest"], NEW);
+    assert_eq!(
+        rig.a
+            .read("group_status", json!({"name": "web", "local": true}))["members"][0]["imageDigest"],
+        NEW
+    );
 }
 
 #[test]
@@ -876,7 +981,11 @@ fn a_concurrent_call_is_busy_and_a_non_coordinator_names_the_coordinator() {
     let first = thread::spawn(move || update_group(&host, 15));
     paused.recv_timeout(Duration::from_secs(10)).unwrap();
     refused(rig.update(), "GroupBusy", "holds");
-    refused(update_group(&rig.b.admin, 1), "NotCoordinator", rig.node_a.as_str().unwrap());
+    refused(
+        update_group(&rig.b.admin, 1),
+        "NotCoordinator",
+        rig.node_a.as_str().unwrap(),
+    );
     resume.send(()).unwrap();
     first.join().unwrap().unwrap();
     rig.outcomes("end", "updated", "updated");
@@ -896,7 +1005,9 @@ fn restart_records_interrupted_once_and_does_not_continue_members() {
     assert!(first.join().unwrap().is_err());
     for _ in 0..2 {
         rig.a.start();
-        let group = rig.a.read("group_status", json!({"name": "web", "local": true}));
+        let group = rig
+            .a
+            .read("group_status", json!({"name": "web", "local": true}));
         assert_eq!(group["rollout"]["state"], "interrupted");
         assert_eq!(group["rollout"]["alert"], "GroupUpdateInterrupted");
         assert_eq!(rig.journal().len(), 2);

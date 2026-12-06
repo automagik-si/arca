@@ -30,7 +30,11 @@ struct Links {
 
 impl Links {
     fn unresolved(&self, node: NodeId) -> RelayError {
-        if self.last_host.get(&node).is_some_and(|index| self.scope_refused_hosts.contains(index)) {
+        if self
+            .last_host
+            .get(&node)
+            .is_some_and(|index| self.scope_refused_hosts.contains(index))
+        {
             return RelayError::Scope;
         }
         let token_failed = self.last_host.get(&node).map_or_else(
@@ -46,8 +50,10 @@ impl Links {
 
     fn remember(&mut self, old: &Self, identified: &BTreeMap<usize, NodeId>) {
         self.last_host.clone_from(&old.last_host);
-        self.last_host.retain(|node, index| identified.get(index).is_none_or(|owner| node == owner));
-        self.last_host.extend(self.by_node.iter().map(|(&node, &index)| (node, index)));
+        self.last_host
+            .retain(|node, index| identified.get(index).is_none_or(|owner| node == owner));
+        self.last_host
+            .extend(self.by_node.iter().map(|(&node, &index)| (node, index)));
     }
 }
 
@@ -176,12 +182,22 @@ mod tests {
     fn rediscovery_forgets_a_prior_node_when_its_slot_answers_as_another() {
         let stale = NodeId([1; 32]);
         let current = NodeId([2; 32]);
-        let old = Links { last_host: BTreeMap::from([(stale, 1)]), ..Links::default() };
-        let mut discovered = Links { by_node: BTreeMap::from([(current, 0)]), ..Links::default() };
+        let old = Links {
+            last_host: BTreeMap::from([(stale, 1)]),
+            ..Links::default()
+        };
+        let mut discovered = Links {
+            by_node: BTreeMap::from([(current, 0)]),
+            ..Links::default()
+        };
         // Both slots now go to the same node. Even the duplicate, unused slot cannot belong to the old node.
         discovered.remember(&old, &BTreeMap::from([(0, current), (1, current)]));
         assert_eq!(discovered.last_host, BTreeMap::from([(current, 0)]));
-        let mut later = Links { token_failed_hosts: BTreeSet::from([1]), any_unreachable: true, ..Links::default() };
+        let mut later = Links {
+            token_failed_hosts: BTreeSet::from([1]),
+            any_unreachable: true,
+            ..Links::default()
+        };
         later.remember(&discovered, &BTreeMap::new());
         assert_eq!(later.unresolved(stale), RelayError::Unreachable);
     }

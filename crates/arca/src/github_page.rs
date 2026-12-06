@@ -537,7 +537,10 @@ fn relay_status(error: &RelayError) -> StatusCode {
 
 /// Whether the call may not have reached the node, or its answer may not have reached this page: the outcome is unknown.
 fn not_reached(error: &RelayError) -> bool {
-    matches!(error, RelayError::Unreachable | RelayError::Token | RelayError::Scope)
+    matches!(
+        error,
+        RelayError::Unreachable | RelayError::Token | RelayError::Scope
+    )
 }
 
 /// Whether `url` is an address on GitHub's own web host, as this node's signer names it: the only place the page sends the

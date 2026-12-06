@@ -717,17 +717,21 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     // The services that follow Automagik's releases are looked at on a timer of their own, as the sweep above is. It
     // asks the network for nothing while no service follows. A timer that cannot start is said on the log.
     let follower = Arc::new(crate::handlers::Follower::new(
-            kernel.clone(),
-            clock.clone(),
-            Arc::new(cfg.clone()),
-            crate::handlers::UpdateOptions::default(),
-            crate::handlers::FollowEdges::default(),
-            // The marks the service verbs obey: an update that stops a service clears its mark there (Rule 82).
-            &service_handlers,
+        kernel.clone(),
+        clock.clone(),
+        Arc::new(cfg.clone()),
+        crate::handlers::UpdateOptions::default(),
+        crate::handlers::FollowEdges::default(),
+        // The marks the service verbs obey: an update that stops a service clears its mark there (Rule 82).
+        &service_handlers,
     ));
     let groups = follower.groups().clone();
     if kernel_mode {
-        groups.recover().map_err(|error| Failure::Runtime(format!("the group rollout journal could not be recovered: {error}")))?;
+        groups.recover().map_err(|error| {
+            Failure::Runtime(format!(
+                "the group rollout journal could not be recovered: {error}"
+            ))
+        })?;
     }
     if kernel_mode && cfg.kernel.service_cidr.is_some() {
         if let Err(error) = crate::handlers::spawn_follower(

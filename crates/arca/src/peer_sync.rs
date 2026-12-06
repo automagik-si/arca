@@ -254,7 +254,9 @@ impl PeerSyncer {
     fn failed(&self, host: &LinkedHost, error: &RelayError) -> SyncOutcome {
         let why = match error {
             RelayError::Unreachable => "it could not be reached".to_string(),
-            RelayError::Token | RelayError::Scope => "it does not accept this page's token".to_string(),
+            RelayError::Token | RelayError::Scope => {
+                "it does not accept this page's token".to_string()
+            }
             RelayError::Refused { code, .. } => format!("it refused ({code})"),
             RelayError::Failed(_) => "it could not complete the call".to_string(),
         };
