@@ -1153,6 +1153,10 @@ impl FakeLauncher {
 }
 
 impl Launcher for FakeLauncher {
+    fn kind(&self) -> Option<&'static str> {
+        Some("fake")
+    }
+
     fn class_ready(&self, cpu: u32, memory_mib: u64) -> bool {
         !self.lock().unready.contains(&(cpu, memory_mib))
     }

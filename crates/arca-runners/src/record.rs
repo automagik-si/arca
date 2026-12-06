@@ -19,6 +19,9 @@ const JOBS_MAX: u64 = 16 * 1024 * 1024;
 pub struct JobRecord {
     pub runner: String,
     pub class: String,
+    /// The launcher that made the machine, when it identifies itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<String>,
     pub repository: String,
     pub workflow_ref: String,
     pub run_id: i64,
@@ -34,6 +37,10 @@ pub struct JobRecord {
     pub queue_seconds: Option<f64>,
     /// From the machine's create to its runner's start, in seconds.
     pub boot_seconds: Option<f64>,
+    /// From `runner_start_ms` (the launcher's successful start) to GitHub's job assignment, in seconds.
+    /// Absent if either timestamp is missing or the assignment predates the machine or the runner start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_seconds: Option<f64>,
     /// From the machine's create to its delete, in seconds.
     pub machine_seconds: f64,
     pub runner_exit: Option<i64>,
@@ -126,6 +133,23 @@ impl Recorder {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn launcher_and_connect_seconds_are_optional_json_fields() {
+        let record = JobRecord::default();
+        let json = serde_json::to_value(&record).expect("serialize job record");
+        assert!(json.get("launcher").is_none());
+        assert!(json.get("connectSeconds").is_none());
+
+        let json = serde_json::to_value(JobRecord {
+            launcher: Some("firecracker".to_string()),
+            connect_seconds: Some(0.25),
+            ..record
+        })
+        .expect("serialize job record");
+        assert_eq!(json["launcher"], "firecracker");
+        assert_eq!(json["connectSeconds"], 0.25);
+    }
 
     #[test]
     fn logs_and_jobs_are_private_to_root() {

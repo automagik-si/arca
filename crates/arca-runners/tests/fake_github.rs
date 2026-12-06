@@ -239,6 +239,7 @@ async fn each_job_gets_a_fresh_machine_of_its_class_that_is_destroyed_after_it()
     let lines = rig.jobs_file();
     for line in &lines {
         assert_eq!(line["result"], "succeeded");
+        assert_eq!(line["launcher"], "fake");
         assert_eq!(line["repository"], "acme/omni");
         assert!(line["queueSeconds"].as_f64().is_some());
         assert!(

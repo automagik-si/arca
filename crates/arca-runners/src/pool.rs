@@ -615,6 +615,7 @@ impl<A: Access, L: Launcher> Pool<A, L> {
         let record = JobRecord {
             runner: name.clone(),
             class: self.config.classes[class].scale_set_name().to_string(),
+            launcher: self.launcher.kind().map(str::to_owned),
             repository: if job.owner_name.is_empty() {
                 job.repository_name.clone()
             } else {
@@ -631,6 +632,7 @@ impl<A: Access, L: Launcher> Pool<A, L> {
             finished_at: job.finish_time.clone(),
             queue_seconds: queue_seconds(&job),
             boot_seconds: runner_start_ms.map(|start| seconds(start.saturating_sub(created_ms))),
+            connect_seconds: connect_seconds(&job.runner_assign_time, created_ms, runner_start_ms),
             machine_seconds: seconds(now_ms().saturating_sub(created_ms)),
             runner_exit: exit,
             logs,
@@ -943,6 +945,15 @@ pub fn queue_seconds(job: &JobMessage) -> Option<f64> {
     Some(seconds(assigned.checked_sub(queued)?))
 }
 
+fn connect_seconds(
+    assigned_at: &str,
+    created_ms: u64,
+    runner_start_ms: Option<u64>,
+) -> Option<f64> {
+    let assigned = parse_rfc3339(assigned_at).filter(|&assigned| assigned >= created_ms)?;
+    Some(seconds(assigned.checked_sub(runner_start_ms?)?))
+}
+
 fn seconds(ms: u64) -> f64 {
     // Milliseconds of a job fit an f64 exactly.
     #[allow(clippy::cast_precision_loss)]
@@ -957,4 +968,47 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(call)
         .await
         .unwrap_or_else(|_| Err(LaunchError("the launcher call panicked".to_string())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connect_seconds;
+    use crate::time::parse_rfc3339;
+
+    #[test]
+    fn connect_seconds_measures_from_runner_start_to_assignment() {
+        let assigned_at = "2026-01-01T00:00:00.500Z";
+        let assigned_ms = parse_rfc3339(assigned_at).expect("assignment time");
+        let created_ms = assigned_ms - 1_000;
+        assert_eq!(
+            connect_seconds(assigned_at, created_ms, Some(assigned_ms - 250)),
+            Some(0.25)
+        );
+        assert_eq!(
+            connect_seconds(assigned_at, created_ms, Some(assigned_ms)),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn connect_seconds_omits_missing_invalid_and_skewed_times() {
+        let assigned_at = "2026-01-01T00:00:00.500Z";
+        let assigned_ms = parse_rfc3339(assigned_at).expect("assignment time");
+        let created_ms = assigned_ms - 1_000;
+        assert_eq!(connect_seconds(assigned_at, created_ms, None), None);
+        for unavailable in ["", "0001-01-01T00:00:00Z", "invalid"] {
+            assert_eq!(
+                connect_seconds(unavailable, created_ms, Some(assigned_ms)),
+                None
+            );
+        }
+        assert_eq!(
+            connect_seconds(assigned_at, created_ms, Some(assigned_ms + 1)),
+            None
+        );
+        assert_eq!(
+            connect_seconds(assigned_at, assigned_ms + 1, Some(assigned_ms)),
+            None
+        );
+    }
 }
