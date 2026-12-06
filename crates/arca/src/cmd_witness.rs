@@ -44,6 +44,11 @@ pub fn witness(args: &[String]) -> Result<Option<Value>, Failure> {
         "pair" => parse_flags(args, &["state-dir", "config", "minutes"], &[])?,
         _ => parse_flags(args, &["state-dir", "config"], &[])?,
     };
+    if flags.value("state-dir").is_some() && flags.value("config").is_some() {
+        return Err(Failure::Usage(
+            "--state-dir and --config are mutually exclusive".into(),
+        ));
+    }
     let port = number::<u16>(&flags, "port", 1, 65535)?;
     let minutes = number::<u64>(&flags, "minutes", 1, 60)?;
     let (dir, mut config) = if let Some(dir) = flags.value("state-dir") {

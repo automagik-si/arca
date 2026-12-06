@@ -3246,6 +3246,29 @@ fn the_variable_alone_never_picks_the_node_for_a_command_that_hands_out_or_remov
 }
 
 #[test]
+fn witness_rejects_state_dir_with_config() {
+    let scratch = Scratch::new("witness-flags");
+    let state_file = scratch.at("state-file");
+    fs::write(&state_file, b"").unwrap();
+    let config = scratch.at("missing.toml");
+    for action in ["serve", "pair", "status"] {
+        let out = arca()
+            .args(["witness", action, "--state-dir"])
+            .arg(&state_file)
+            .arg("--config")
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+        assert!(
+            stderr_text(&out).contains("--state-dir and --config are mutually exclusive"),
+            "{}",
+            stderr_text(&out)
+        );
+    }
+}
+
+#[test]
 fn witness_is_standalone_and_status_and_verify_are_read_only() {
     use arca_witness::{LeaseStore, Request, Response};
     let scratch = Scratch::new("witness");

@@ -192,6 +192,34 @@ mod tests {
     }
 
     #[test]
+    fn canonical_framing_distinguishes_field_boundaries_and_fence_presence() {
+        let (key, mut lease) = signed();
+        lease.cluster_id = "ab".into();
+        lease.resource_id = "c".into();
+        lease.fence_target_node_id = None;
+        lease.sign(&key);
+        verify_lease(&lease.witness_node_id, &lease).unwrap();
+
+        for changed in [
+            SignedLease {
+                cluster_id: "a".into(),
+                resource_id: "bc".into(),
+                ..lease.clone()
+            },
+            SignedLease {
+                fence_target_node_id: Some(id(3)),
+                ..lease.clone()
+            },
+        ] {
+            assert_ne!(lease.canonical(), changed.canonical());
+            assert_eq!(
+                verify_lease(&lease.witness_node_id, &changed),
+                Err(VerifyError::InvalidSignature)
+            );
+        }
+    }
+
+    #[test]
     fn a_valid_signature_cannot_override_protocol_constraints() {
         let (key, lease) = signed();
         for invalid in [

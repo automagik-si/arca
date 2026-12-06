@@ -18,7 +18,7 @@ fn refused(reason: Refusal) -> Response {
 }
 
 #[tokio::test(start_paused = true)]
-async fn restart_preserves_cas_and_holds_for_remaining_ttl_despite_wall_jumps() {
+async fn restart_preserves_cas_and_holds_full_ttl_despite_backward_wall_jump() {
     let tmp = Temp::new();
     let state = tmp.state();
     let a = node(21);
@@ -63,7 +63,7 @@ async fn restart_preserves_cas_and_holds_for_remaining_ttl_despite_wall_jumps() 
         restarted.handle(b, takeover.clone()),
         Response::LeaseHeld {
             lease: first.clone(),
-            retry_after_ms: 6_000
+            retry_after_ms: 10_000
         },
     );
 
@@ -120,6 +120,38 @@ async fn restart_preserves_cas_and_holds_for_remaining_ttl_despite_wall_jumps() 
         granted(reopened.handle(a, claim(2, Some(b.to_string()), 10_000))).epoch,
         3
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn forward_wall_clock_step_across_restart_keeps_live_lease() {
+    let tmp = Temp::new();
+    let state = tmp.state();
+    let a = node(21);
+    let b = node(22);
+    let store = LeaseStore::open_with_clock(state.clone(), clock(100_000)).unwrap();
+    let first = granted(store.handle_with_clock(a, claim(0, None, 10_000), clock(100_000)));
+    assert_eq!(first.epoch, 1);
+    drop(store);
+
+    let restarted = LeaseStore::open_with_clock(state, clock(3_700_000)).unwrap();
+    let takeover = claim(1, Some(a.to_string()), 10_000);
+    assert_eq!(
+        restarted.handle(b, takeover.clone()),
+        Response::LeaseHeld {
+            lease: first.clone(),
+            retry_after_ms: 10_000,
+        }
+    );
+    tokio::time::advance(Duration::from_millis(9_999)).await;
+    assert_eq!(
+        restarted.handle(b, takeover.clone()),
+        Response::LeaseHeld {
+            lease: first,
+            retry_after_ms: 1,
+        }
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(granted(restarted.handle(b, takeover)).epoch, 2);
 }
 
 #[test]
@@ -275,7 +307,7 @@ fn refuses_a_full_ledger_and_epoch_overflow() {
             };
             ledger
                 .entries
-                .insert(record.resource(), record.at_boot(Clock::now()));
+                .insert(record.resource(), record.at_boot(Instant::now()));
         }
     }
     assert_eq!(
@@ -301,7 +333,7 @@ fn refuses_a_full_ledger_and_epoch_overflow() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_shorter_renewal_cannot_expose_a_prior_live_lease_to_takeover() {
+async fn forward_wall_clock_step_across_restart_keeps_longer_hold_over() {
     let tmp = Temp::new();
     let state = tmp.state();
     let a = node(36);
@@ -315,7 +347,24 @@ async fn a_shorter_renewal_cannot_expose_a_prior_live_lease_to_takeover() {
     let renewed = granted(store.handle_with_clock(a, claim(1, None, 1_000), clock(102_000)));
     assert_eq!(renewed.epoch, 2);
     drop(store);
-    let reopened = LeaseStore::open_with_clock(state, clock(105_000)).unwrap();
+    let reopened = LeaseStore::open_with_clock(state, clock(3_702_000)).unwrap();
+    let takeover = claim(2, Some(a.to_string()), 10_000);
+    assert_eq!(
+        reopened.handle(b, takeover.clone()),
+        Response::LeaseHeld {
+            lease: renewed.clone(),
+            retry_after_ms: 10_000
+        },
+    );
+    assert_eq!(
+        reopened.handle(b, inspect()),
+        Response::Inspected {
+            epoch: 2,
+            lease: Some(renewed.clone()),
+            active: true
+        },
+    );
+    tokio::time::advance(Duration::from_millis(9_999)).await;
     assert_eq!(
         reopened.handle(b, inspect()),
         Response::Inspected {
@@ -324,14 +373,13 @@ async fn a_shorter_renewal_cannot_expose_a_prior_live_lease_to_takeover() {
             active: false
         },
     );
-    let takeover = claim(2, Some(a.to_string()), 10_000);
     assert_eq!(
         reopened.handle(b, takeover.clone()),
         Response::LeaseHeld {
             lease: renewed,
-            retry_after_ms: 5_000
+            retry_after_ms: 1
         },
     );
-    tokio::time::advance(Duration::from_millis(5_000)).await;
+    tokio::time::advance(Duration::from_millis(1)).await;
     assert_eq!(granted(reopened.handle(b, takeover)).epoch, 3);
 }

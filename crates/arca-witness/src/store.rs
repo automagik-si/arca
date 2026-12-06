@@ -41,13 +41,6 @@ struct LeaseWindow {
     ttl_ms: u64,
 }
 
-impl LeaseWindow {
-    fn boot_grace(self, wall_ms: u64) -> Duration {
-        let elapsed = wall_ms.saturating_sub(self.issued_at_ms);
-        Duration::from_millis(self.ttl_ms.saturating_sub(elapsed))
-    }
-}
-
 impl Record {
     fn resource(&self) -> Resource {
         (
@@ -63,18 +56,20 @@ impl Record {
         }
     }
 
-    fn at_boot(mut self, now: Clock) -> Entry {
-        let grace = self.window().boot_grace(now.wall_ms);
+    fn at_boot(mut self, now: Instant) -> Entry {
+        // A restart loses the original monotonic deadlines, so recover each
+        // window conservatively with its full TTL from boot.
+        let grace = Duration::from_millis(self.lease.ttl_ms);
         let prior_grace = self
             .hold_over
-            .map_or(Duration::ZERO, |old| old.boot_grace(now.wall_ms));
+            .map_or(Duration::ZERO, |old| Duration::from_millis(old.ttl_ms));
         if prior_grace <= grace {
             self.hold_over = None;
         }
         Entry {
             record: self,
-            lease_deadline: now.monotonic + grace,
-            exclusion_deadline: now.monotonic + grace.max(prior_grace),
+            lease_deadline: now + grace,
+            exclusion_deadline: now + grace.max(prior_grace),
         }
     }
 }
@@ -158,7 +153,7 @@ impl LeaseStore {
         remove_temp(dir)?;
         directory.sync_all()?;
         let records = load(dir, Some(&witness_id))?;
-        let now = clock();
+        let now = clock().monotonic;
         let entries = records
             .into_iter()
             .map(|(resource, record)| (resource, record.at_boot(now)))
