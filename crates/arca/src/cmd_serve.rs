@@ -733,13 +733,14 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             ))
         })?;
     }
-    if kernel_mode && cfg.kernel.service_cidr.is_some() {
-        if let Err(error) = crate::handlers::spawn_follower(
+    if kernel_mode
+        && cfg.kernel.service_cidr.is_some()
+        && let Err(error) = crate::handlers::spawn_follower(
             follower,
             std::time::Duration::from_secs(cfg.follow.interval_seconds),
-        ) {
-            eprintln!("arca: the Automagik follower did not start: {error}");
-        }
+        )
+    {
+        eprintln!("arca: the Automagik follower did not start: {error}");
     }
     // An instance the lifecycle sees stopped loses the hung mark the service verbs obey (Rule 82).
     let lifecycle = lifecycle.map(|lifecycle| {
