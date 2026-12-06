@@ -24,11 +24,19 @@ struct Links {
     by_node: BTreeMap<NodeId, usize>,
     last_host: BTreeMap<NodeId, usize>,
     token_failed_hosts: BTreeSet<usize>,
+    scope_refused_hosts: BTreeSet<usize>,
     any_unreachable: bool,
 }
 
 impl Links {
     fn unresolved(&self, node: NodeId) -> RelayError {
+        if self
+            .last_host
+            .get(&node)
+            .is_some_and(|index| self.scope_refused_hosts.contains(index))
+        {
+            return RelayError::Scope;
+        }
         let token_failed = self.last_host.get(&node).map_or_else(
             || !self.token_failed_hosts.is_empty() && !self.any_unreachable,
             |index| self.token_failed_hosts.contains(index),
@@ -38,6 +46,14 @@ impl Links {
         } else {
             RelayError::Unreachable
         }
+    }
+
+    fn remember(&mut self, old: &Self, identified: &BTreeMap<usize, NodeId>) {
+        self.last_host.clone_from(&old.last_host);
+        self.last_host
+            .retain(|node, index| identified.get(index).is_none_or(|owner| node == owner));
+        self.last_host
+            .extend(self.by_node.iter().map(|(&node, &index)| (node, index)));
     }
 }
 
@@ -100,6 +116,7 @@ impl Peers {
             linked::call(host, "arca_status", json!({}))
         });
         let mut links = Links::default();
+        let mut identified = BTreeMap::new();
         for (index, answer) in answers.into_iter().enumerate() {
             let node = answer.and_then(|value| {
                 serde_json::from_value::<NodeId>(value["node"].clone())
@@ -107,21 +124,31 @@ impl Peers {
             });
             match node {
                 Ok(node) => {
+                    identified.insert(index, node);
                     links.by_node.entry(node).or_insert(index);
                 }
                 Err(RelayError::Token) => {
                     links.token_failed_hosts.insert(index);
                 }
+                Err(RelayError::Scope) => {
+                    links.scope_refused_hosts.insert(index);
+                }
+                Err(error) if error.token_refused() => {
+                    links.scope_refused_hosts.insert(index);
+                }
                 Err(_) => links.any_unreachable = true,
             }
         }
         let mut cached = self.links.lock().expect("linked group cache");
-        links.last_host.clone_from(&cached.last_host);
-        links
-            .last_host
-            .extend(links.by_node.iter().map(|(&node, &index)| (node, index)));
+        links.remember(&cached, &identified);
         *cached = links.clone();
         links
+    }
+
+    /// Freeze the link used for the read immediately before a write. Never rediscover and retry a write.
+    pub(super) fn host(&self, node: NodeId) -> Option<&LinkedHost> {
+        let links = self.links.lock().expect("linked group cache");
+        links.by_node.get(&node).map(|&index| &self.hosts[index])
     }
 }
 
@@ -145,4 +172,33 @@ fn parallel<T: Sync, U: Send>(
             })
             .collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rediscovery_forgets_a_prior_node_when_its_slot_answers_as_another() {
+        let stale = NodeId([1; 32]);
+        let current = NodeId([2; 32]);
+        let old = Links {
+            last_host: BTreeMap::from([(stale, 1)]),
+            ..Links::default()
+        };
+        let mut discovered = Links {
+            by_node: BTreeMap::from([(current, 0)]),
+            ..Links::default()
+        };
+        // Both slots now go to the same node. Even the duplicate, unused slot cannot belong to the old node.
+        discovered.remember(&old, &BTreeMap::from([(0, current), (1, current)]));
+        assert_eq!(discovered.last_host, BTreeMap::from([(current, 0)]));
+        let mut later = Links {
+            token_failed_hosts: BTreeSet::from([1]),
+            any_unreachable: true,
+            ..Links::default()
+        };
+        later.remember(&discovered, &BTreeMap::new());
+        assert_eq!(later.unresolved(stale), RelayError::Unreachable);
+    }
 }

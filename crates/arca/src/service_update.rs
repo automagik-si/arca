@@ -117,7 +117,11 @@ fn probe_port(
 }
 
 /// Check a service's declared port once, using the same local endpoint as an image update.
-pub(crate) fn declared_health_answers(config: &ServiceConfig, timeout: Duration) -> Option<bool> {
+pub(crate) fn declared_health_answers(
+    config: &ServiceConfig,
+    probe: &Probe,
+    timeout: Duration,
+) -> Option<bool> {
     let declared = config.health.as_ref()?;
     let Reach::Port {
         address,
@@ -128,7 +132,7 @@ pub(crate) fn declared_health_answers(config: &ServiceConfig, timeout: Duration)
     else {
         return None;
     };
-    Some(probe_port(address, port, forwarded, http_path, timeout))
+    Some(probe(address, port, forwarded, http_path, timeout))
 }
 
 /// Read only the HTTP status. A successful response is 2xx, and redirects are never followed.
@@ -179,6 +183,17 @@ fn updating() -> &'static Mutex<BTreeSet<String>> {
     SET.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
+fn claim_key(cfg: &NodeConfig, id: &EntryId) -> String {
+    format!("{}\n{}", cfg.state_dir.display(), id.0)
+}
+
+pub(crate) fn is_updating(cfg: &NodeConfig, id: &EntryId) -> bool {
+    updating()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&claim_key(cfg, id))
+}
+
 pub(super) struct Claim(String);
 
 impl Claim {
@@ -207,7 +222,7 @@ pub fn digest_ok(text: &str) -> bool {
     })
 }
 
-pub(super) fn health_seconds(args: &Value) -> Result<u64, CallError> {
+pub(crate) fn health_seconds(args: &Value) -> Result<u64, CallError> {
     match args.get("timeoutSeconds") {
         None => Ok(DEFAULT_HEALTH_SECONDS),
         Some(value) => value
@@ -1045,7 +1060,7 @@ impl ServiceHandler {
                 "message": "the service already runs this digest; nothing was changed",
             }));
         }
-        let claim = Claim::take(&format!("{}\n{}", self.cfg.state_dir.display(), entry.id.0))
+        let claim = Claim::take(&claim_key(&self.cfg, &entry.id))
             .ok_or_else(|| said("another update of this service is running"))?;
         let changer = self.state_changer(&config)?;
         // A local image is copied or built into the service project by hand: require its fingerprint in the store
@@ -1220,10 +1235,9 @@ impl ServiceHandler {
     ) -> Result<Value, CallError> {
         let name = &config.name;
         let said = |why: &str| refused(format!("update service {name}: {why}"));
-        let _claim = Claim::take(&format!("{}\n{}", self.cfg.state_dir.display(), entry.id.0))
-            .ok_or_else(|| {
-                said("another update of this service is running. Nothing was changed")
-            })?;
+        let _claim = Claim::take(&claim_key(&self.cfg, &entry.id)).ok_or_else(|| {
+            said("another update of this service is running. Nothing was changed")
+        })?;
         let changer = self.state_changer(config)?;
         let seen = changer
             .read(&config.project, &config.instance)

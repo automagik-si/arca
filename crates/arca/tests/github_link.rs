@@ -606,6 +606,7 @@ fn refusal_code(error: &RelayError) -> &str {
     match error {
         RelayError::Refused { code, .. } => code,
         RelayError::Token => "Token",
+        RelayError::Scope => "Scope",
         RelayError::Unreachable => "Unreachable",
         RelayError::Failed(_) => "Failed",
     }
@@ -948,7 +949,7 @@ async fn the_linked_node_takes_no_step_for_any_token_without_the_owners_approval
         .await
         .unwrap();
         assert_eq!(offered, (Some(false), Some(true)));
-        refused(rig.direct("agent", LINK_VERB, begin.clone()).await, "Token", "an agent's token");
+        refused(rig.direct("agent", LINK_VERB, begin.clone()).await, "Scope", "an agent's token");
         refused(rig.direct("operator", LINK_VERB, begin).await, "NotApproved", "an operator token, no approval");
         refused(rig.direct("operator", LINK_VERB, disconnect).await, "NotApproved", "an operator disconnect");
         assert_eq!(rig.beta.bindings()[0].status, Status::Active);

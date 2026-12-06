@@ -1595,7 +1595,7 @@ fn relay_answer(name: &str, verb: &str, answer: Result<Value, RelayError>) -> (O
             let outcome = match &error {
                 RelayError::Refused { code, message } => refusal_outcome(code, message),
                 RelayError::Failed(message) => refusal_outcome("Failed", message),
-                RelayError::Token => Outcome::Refused("LinkToken".to_string()),
+                RelayError::Token | RelayError::Scope => Outcome::Refused("LinkToken".to_string()),
                 RelayError::Unreachable => Outcome::Unreachable,
             };
             (outcome, relay_error_response(name, verb, error))
@@ -1613,7 +1613,7 @@ fn relay_error_response(name: &str, verb: &str, error: RelayError) -> Response {
             Json(json!({ "refusal": "Failed", "message": message })),
         )
             .into_response(),
-        RelayError::Token => (
+        RelayError::Token | RelayError::Scope => (
             StatusCode::BAD_GATEWAY,
             Json(json!({
                 "refusal": "LinkToken",

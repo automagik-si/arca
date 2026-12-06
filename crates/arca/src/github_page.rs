@@ -506,7 +506,7 @@ const LINK_TOOLS: &str = "github_link, action_propose, plan_list and action_appr
 fn relay_words(node: &str, error: &RelayError) -> String {
     match error {
         RelayError::Unreachable => format!("The linked node {node} could not be reached just now."),
-        RelayError::Token => format!(
+        RelayError::Token | RelayError::Scope => format!(
             "The linked node {node} does not take this node's token for GitHub connections: the relay token's tools \
              must name {LINK_TOOLS}."
         ),
@@ -537,7 +537,10 @@ fn relay_status(error: &RelayError) -> StatusCode {
 
 /// Whether the call may not have reached the node, or its answer may not have reached this page: the outcome is unknown.
 fn not_reached(error: &RelayError) -> bool {
-    matches!(error, RelayError::Unreachable | RelayError::Token)
+    matches!(
+        error,
+        RelayError::Unreachable | RelayError::Token | RelayError::Scope
+    )
 }
 
 /// Whether `url` is an address on GitHub's own web host, as this node's signer names it: the only place the page sends the

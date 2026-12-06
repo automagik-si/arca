@@ -2236,6 +2236,11 @@ to go by. The move is the whole of `service_update`
 above: snapshot, rebuild, start, port check, and a rollback on failure. A move that failed is not tried again for the
 same digest; the next newer record is tried.
 
+For a service in an active redundancy group, only the coordinator's follower starts an update. It calls
+`group_update` with the new digest after the usual provenance check. Each other member logs `follow held: group <name>`
+once per new digest it sees and leaves its own service to the coordinator. When a rollout halts or is interrupted, the
+coordinator's follower holds that digest even after restart.
+
 The follower does not start a service its owner stopped: it skips a service that is not running, says so once in the
 journal (`follow skipped`), and moves it the next time it runs and a newer release is out. It starts no move while Incus
 shows an operation that may write on the service's instance (an earlier rebuild that did not settle, for one): the
@@ -2827,7 +2832,8 @@ digest changes.
 
 The links are configured in `approval.linkedHosts`. Arca resolves a node id by reading `arca_status` through those
 links, caches the mapping and reads it again after a linked call fails. The peer token needs `arca_status`,
-`service_status` and `group_status`. Add `action_propose` for relayed proposals and the usual approval-page
+`service_status` and `group_status`. Use doctor scope and add `service_update` to let a coordinator roll the group.
+Add `action_propose` for relayed proposals and the usual approval-page
 verbs when the same token serves the approval page.
 
 A node-wide viewer can call `group_status {name, tenant?}` on any node that holds the group. It shows each member's
@@ -2835,11 +2841,32 @@ reachability, record digest, service state and live health. Each member checks h
 `formed` when every member reports the same digest of the id, mode, members and coordinator. An unreachable member
 has `reachable: false` and unknown health. A reachable member with no record has a null digest. A refused peer token
 returns `LinkToken`. Use `local: true` to read only the local member, with no `formed` field and no calls to peers.
-If this node has no matching record it returns `GroupNotFormed`.
+If this node has no matching record it returns `GroupNotFormed`. Member rows also show the service's image digest,
+whether an update or Incus write is in progress, and whether the instance has snapshots. A null value means that
+check could not be confirmed.
+
+Call `group_update {name, digest, timeoutSeconds?, tenant?}` on the coordinator with a node-wide doctor token.
+`digest` is `sha256:` followed by 64 lowercase hexadecimal digits. `timeoutSeconds` sets the health timeout for each
+member's `service_update` and defaults to 120. A non-coordinator returns `NotCoordinator` with the coordinator's
+node id. A concurrent rollout returns `GroupBusy`. The coordinator verifies that every member agrees on the group
+record and is reachable, healthy, idle, and free of instance snapshots before writing the journal or moving a member.
+It returns `GroupNotFormed` for disagreement or missing membership and `GroupDegraded` for failed health and
+availability checks.
+
+Arca moves members in `rollout.order` and checks the updated member throughout `rollout.settleSeconds` before
+starting the next one. It rechecks every other member immediately before moving a member. If an update fails,
+the member's own `service_update` handles its rollback. The coordinator reverts earlier moves in reverse order only
+while it can verify all members' state and every other member is healthy. An unknown state vetoes reverts.
+`GroupUpdateHalted` includes each member's outcome so the caller can see which images may have changed.
+
+The coordinator records `begin`, `end` and `halt` in `group-rollouts.jsonl` in the state directory. The `begin`
+record holds the member list, the old image digest of each member, and the requested digest. On startup Arca records
+`interrupted` for every unfinished rollout. It makes no further moves for that run. `group_status` on the coordinator
+shows the latest journal state and an alert on a halt or interruption. Arca also logs both events locally.
 
 To remove membership, propose `group_remove {name, tenant?}` on each affected node and approve each card. The
 card binds the current group's id and shared digest. The action removes that node's group entry. Its member service,
-instance and data stay in place. Membership by itself schedules no updates or failover.
+instance and data stay in place. Remove a tenant's group memberships before proposing `tenant_remove` on that node.
 
 ## Host metrics
 

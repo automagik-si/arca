@@ -2088,6 +2088,11 @@ fn erasing_plans_require_a_passkey_even_on_the_admin_tokens_own_calls() {
         terminal.approve(&remove, created(&rig, &remove), &admin),
         Err(CallError::Refused { code, .. }) if code == "PasskeyOnly"
     ));
+    let group = rig.propose(ActionKind::GroupCreate, json!({ "name": "demo" }));
+    assert!(matches!(
+        terminal.approve(&group, created(&rig, &group), &admin),
+        Err(CallError::Refused { code, .. }) if code == "PasskeyOnly"
+    ));
     let listing = rig
         .pending_handler()
         .call(json!({}), &admin)

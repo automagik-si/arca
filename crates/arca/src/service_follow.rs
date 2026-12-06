@@ -337,9 +337,10 @@ pub struct Followed {
 /// The follower: [`Follower::tick`] is one look.
 pub struct Follower {
     handler: ServiceHandler,
+    groups: Arc<crate::group::Groups>,
     edges: FollowEdges,
     /// The digest a service's update failed on, by the service's entry: not tried again for it.
-    failed: Mutex<BTreeMap<String, String>>,
+    failed: Mutex<BTreeSet<(String, String)>>,
     /// What a look has already journalled, so a look that finds the same thing again says nothing.
     noted: Mutex<BTreeSet<String>>,
     /// The last thing said on the log about a look that could not be made, so it is said once.
@@ -369,6 +370,13 @@ impl Follower {
         // The exec handle of the node's own service handlers, and no other: an update that stops a service clears the
         // hung mark `service_logs` obeys (Rule 82).
         let exec = crate::handlers::service_exec(handlers);
+        let groups = Arc::new(crate::group::Groups::new(
+            kernel.clone(),
+            clock.clone(),
+            cfg.clone(),
+            update.clone(),
+            handlers,
+        ));
         Follower {
             handler: ServiceHandler {
                 verb: "service_update",
@@ -380,8 +388,9 @@ impl Follower {
                 functions: None,
                 update,
             },
+            groups,
             edges,
-            failed: Mutex::new(BTreeMap::new()),
+            failed: Mutex::new(BTreeSet::new()),
             noted: Mutex::new(BTreeSet::new()),
             said: Mutex::new(None),
             paused: AtomicBool::new(false),
@@ -391,6 +400,10 @@ impl Follower {
                 .map(|(digest, version)| (digest.to_string(), version.to_string()))
                 .collect(),
         }
+    }
+
+    pub(crate) fn groups(&self) -> &Arc<crate::group::Groups> {
+        &self.groups
     }
 
     /// Replaces the digests whose version is known without asking anyone (a test's template pins its own).
@@ -594,12 +607,12 @@ impl Follower {
             }
             return None;
         }
+        let attempt = (entry.id.0.clone(), newest.digest.clone());
         if self
             .failed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&entry.id.0)
-            == Some(&newest.digest)
+            .contains(&attempt)
         {
             return None;
         }
@@ -619,6 +632,9 @@ impl Follower {
             return None;
         };
         if newest.version <= running_version {
+            return None;
+        }
+        if self.held_by_group(config, newest, &journal) {
             return None;
         }
         let changer = self.handler.state_changer(config).ok()?;
@@ -677,6 +693,24 @@ impl Follower {
         let provenance = attested
             .get_or_insert_with(|| self.attest(&newest.digest))
             .clone();
+        let group = match self.groups.followed_group(config) {
+            Ok(Some((name, true))) => {
+                if self.groups.follower_has_failed(
+                    &name,
+                    config.tenant.as_ref().map(|tenant| tenant.id.as_str()),
+                    &newest.digest,
+                ) != Ok(false)
+                {
+                    return None;
+                }
+                Some(name)
+            }
+            Ok(None) => None,
+            _ => {
+                self.held_by_group(config, newest, &journal);
+                return None;
+            }
+        };
         let old_image = seen.own_config.get("volatile.base_image").cloned();
         journal.step(
             "follow",
@@ -692,26 +726,30 @@ impl Follower {
                 "attestation": provenance.json(),
             }),
         );
-        let outcome = self
-            .handler
-            .call_update(
-                &match self.health_seconds {
-                    Some(seconds) => json!({
-                        "name": config.name,
-                        "digest": newest.digest,
-                        "timeoutSeconds": seconds,
-                    }),
-                    None => json!({ "name": config.name, "digest": newest.digest }),
-                },
-                std::slice::from_ref(entry),
-                false,
-            )
-            .map(|_| ())
-            .map_err(|error| match error {
-                CallError::Refused { code, message } => (code, message),
+        let mut args =
+            json!({"name": group.as_deref().unwrap_or(&config.name), "digest": newest.digest});
+        if let Some(seconds) = self.health_seconds {
+            args["timeoutSeconds"] = json!(seconds);
+        }
+        let outcome = if group.is_some() {
+            if let Some(tenant) = &config.tenant {
+                args["tenant"] = json!(tenant.id);
+            }
+            self.groups.update(&args)
+        } else {
+            self.handler
+                .call_update(&args, std::slice::from_ref(entry), false)
+        }
+        .map(|_| ())
+        .map_err(|error| {
+            if let Some((code, message)) = error.refusal() {
+                return (code.to_owned(), message.to_owned());
+            }
+            match error {
                 CallError::Invalid(message) => ("invalid".to_string(), message),
                 _ => ("failed".to_string(), "the update was not made".to_string()),
-            });
+            }
+        });
         match &outcome {
             Ok(()) => {
                 journal.step("follow end", true, json!({ "digest": newest.digest }));
@@ -743,7 +781,7 @@ impl Follower {
                 self.failed
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(entry.id.0.clone(), newest.digest.clone());
+                    .insert(attempt);
                 eprintln!(
                     "arca: the Automagik follower did not move service {}: {why}",
                     config.name
@@ -756,6 +794,25 @@ impl Follower {
             version: newest.version_text.clone(),
             outcome: outcome.map_err(|(_, why)| why),
         })
+    }
+
+    fn held_by_group(&self, config: &ServiceConfig, newest: &Record, journal: &Journal) -> bool {
+        match self.groups.followed_group(config) {
+            Ok(Some((group, false))) => {
+                self.note_once(
+                    journal,
+                    format!("group|{}|{group}|{}", config.instance, newest.digest),
+                    &format!("follow held: group {group}"),
+                    json!({"group": group, "to": newest.digest, "version": newest.version_text}),
+                );
+                true
+            }
+            Err(error) => {
+                self.say(error.refusal().map(|(_, message)| message.to_owned()));
+                true
+            }
+            _ => false,
+        }
     }
 }
 

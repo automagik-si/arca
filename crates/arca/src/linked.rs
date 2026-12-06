@@ -48,12 +48,21 @@ const REFUSED: i64 = -32000;
 pub enum RelayError {
     /// The linked kernel's socket does not answer, or its reply is not one the door writes.
     Unreachable,
-    /// The token file cannot be read, or the linked kernel refuses the token or its scope.
+    /// The token file cannot be read, or the linked kernel does not recognize the token.
     Token,
+    /// The linked kernel recognized the token but does not allow this verb.
+    Scope,
     /// The linked kernel refused the call: its refusal code and message, as it sent them.
     Refused { code: String, message: String },
     /// The linked kernel found the call's arguments invalid, or failed inside the tool.
     Failed(String),
+}
+
+impl RelayError {
+    pub(crate) fn token_refused(&self) -> bool {
+        matches!(self, Self::Token | Self::Scope)
+            || matches!(self, Self::Refused { code, .. } if code == arca_api::limits::OUTSIDE_SERVICES || code == arca_api::tenant::OUTSIDE_TENANT)
+    }
 }
 
 /// Calls `verb` with `arguments` on the linked kernel `host`, and returns its structured result.
@@ -131,7 +140,8 @@ fn rpc(
     let (status, body) = post(host, &token, &request, timeout)?;
     match status {
         200 => {}
-        401 | 403 => return Err(RelayError::Token),
+        401 => return Err(RelayError::Token),
+        403 => return Err(RelayError::Scope),
         _ => return Err(RelayError::Unreachable),
     }
     let reply: Value = serde_json::from_slice(&body).map_err(|_| RelayError::Unreachable)?;
@@ -161,7 +171,7 @@ impl arca_mcp::LinkedNodes for LinkedNodes {
             )));
         };
         reply(host, verb, arguments).map_err(|error| match error {
-            RelayError::Token => CallError::Refused {
+            RelayError::Token | RelayError::Scope => CallError::Refused {
                 code: "LinkToken".to_string(),
                 message: format!(
                     "the linked node {node} does not accept this kernel's token for {verb}"

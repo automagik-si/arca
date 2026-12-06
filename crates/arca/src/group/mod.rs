@@ -1,6 +1,7 @@
 //! Redundancy membership is a local desired-state record. Linked kernels supply observations only.
 
 mod peers;
+mod rollout;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -19,10 +20,12 @@ use serde_json::{Value, json};
 use crate::action_proposal::ActionKind;
 use crate::config::NodeConfig;
 use crate::desired_store::EntryChange;
-use crate::handlers::service_update::{declared_health_answers, state_changer_for};
+use crate::handlers::service_update::{
+    UpdateOptions, declared_health_answers, digest_ok, is_updating, state_changer_for,
+};
 use crate::handlers::{
-    Clock, fresh_nonce, import_not_approved, internal, lock, node_only_looks, only_looks,
-    service_entry,
+    Clock, ServiceHandlers, fresh_nonce, import_not_approved, internal, lock, node_only_looks,
+    only_looks, service_entry,
 };
 use crate::kernel::Kernel;
 use crate::linked::RelayError;
@@ -73,6 +76,12 @@ impl Member {
         if let Some(tenant) = &self.tenant {
             args["tenant"] = json!(tenant);
         }
+        args
+    }
+
+    fn status_args(&self, group: &str) -> Value {
+        let mut args = self.args(group);
+        args["local"] = json!(true);
         args
     }
 }
@@ -332,34 +341,62 @@ pub(crate) fn prepare_proposal(
     Ok(args)
 }
 
-struct Groups {
+pub(crate) struct Groups {
     cfg: Arc<NodeConfig>,
     kernel: Arc<Mutex<Kernel>>,
     clock: Clock,
     writes: Arc<Mutex<()>>,
     peers: Peers,
+    update: UpdateOptions,
+    service_update: Arc<dyn ToolHandler>,
+    rollouts: rollout::Journal,
+    claims: rollout::Claims,
 }
 
-pub(crate) fn handlers(
-    kernel: Arc<Mutex<Kernel>>,
-    clock: Clock,
-    cfg: Arc<NodeConfig>,
-) -> impl Iterator<Item = (&'static str, Arc<dyn ToolHandler>)> {
-    let peers = Peers::new(
-        cfg.approval
-            .as_ref()
-            .map(|a| a.linked_hosts.clone())
-            .unwrap_or_default(),
-    );
-    let writes = kernel.lock().expect("kernel at startup").write_gate();
-    let groups = Arc::new(Groups {
-        cfg,
-        kernel,
-        clock,
-        writes,
-        peers,
-    });
-    ["group_create", "group_remove", "group_status"]
+impl Groups {
+    pub(crate) fn new(
+        kernel: Arc<Mutex<Kernel>>,
+        clock: Clock,
+        cfg: Arc<NodeConfig>,
+        update: UpdateOptions,
+        services: &ServiceHandlers,
+    ) -> Self {
+        let peers = Peers::new(
+            cfg.approval
+                .as_ref()
+                .map(|a| a.linked_hosts.clone())
+                .unwrap_or_default(),
+        );
+        let writes = kernel.lock().expect("kernel at startup").write_gate();
+        let service_update = services
+            .iter()
+            .find(|(verb, _)| *verb == "service_update")
+            .expect("group rollouts use the node's service_update handler")
+            .1
+            .clone();
+        Self {
+            rollouts: rollout::Journal::new(&cfg.state_dir),
+            claims: rollout::Claims::default(),
+            cfg,
+            kernel,
+            clock,
+            writes,
+            peers,
+            update,
+            service_update,
+        }
+    }
+
+    pub(crate) fn handlers(
+        self: &Arc<Self>,
+    ) -> impl Iterator<Item = (&'static str, Arc<dyn ToolHandler>)> + use<> {
+        let groups = self.clone();
+        [
+            "group_create",
+            "group_remove",
+            "group_status",
+            "group_update",
+        ]
         .into_iter()
         .map(move |verb| {
             (
@@ -370,6 +407,11 @@ pub(crate) fn handlers(
                 }) as Arc<dyn ToolHandler>,
             )
         })
+    }
+
+    pub(crate) fn recover(&self) -> std::io::Result<()> {
+        self.rollouts.interrupt((self.clock)())
+    }
 }
 
 struct GroupHandler {
@@ -389,6 +431,10 @@ impl ToolHandler for GroupHandler {
         if node_only_looks(&groups.cfg) {
             return Err(only_looks());
         }
+        if self.verb == "group_update" {
+            return groups.update(&args);
+        }
+        let _claim = groups.claims.take(&id)?;
         let mut kernel = lock(&groups.kernel)?;
         let grant = args["approval"].as_str().ok_or_else(import_not_approved)?;
         if !kernel.consume_action_grant(self.verb, &args, grant) {
@@ -429,7 +475,7 @@ impl Groups {
                         ),
                     ));
                 }
-                Err(RelayError::Token) => return Err(link_token(member.node)),
+                Err(error) if error.token_refused() => return Err(link_token(member.node)),
                 Err(_) => {
                     return Err(refusal(
                         GROUP_DEGRADED,
@@ -520,12 +566,14 @@ impl Groups {
         };
         let local = record.member(node, tenant)?;
         let digest = record.digest();
-        let (state, healthy) = self.observe(service);
-        let own = member_view(local, true, Some(digest.clone()), state, healthy);
+        let own = self.observe(local, &digest, service);
         let mut answer = json!({
             "id": record.id, "name": record.name, "mode": record.mode, "coordinator": record.coordinator,
             "digest": digest, "members": [own],
         });
+        if let Some(rollout) = self.rollouts.latest(&record.id).map_err(|_| internal())? {
+            answer["rollout"] = rollout.status();
+        }
         if local_only {
             return Ok(answer);
         }
@@ -535,11 +583,7 @@ impl Groups {
             .iter()
             .filter(|member| member.node != node)
             .collect();
-        let replies = self.peers.read(&remote, "group_status", |member| {
-            let mut args = member.args(&record.name);
-            args["local"] = json!(true);
-            args
-        });
+        let replies = self.read_peers(&record, &remote);
         let mut formed = true;
         let digest = json!(digest);
         let rows = answer["members"]
@@ -548,7 +592,7 @@ impl Groups {
         for (member, reply) in remote.into_iter().zip(replies) {
             let view = match reply {
                 Ok(value) => peer_view(member, &value),
-                Err(RelayError::Token) => return Err(link_token(member.node)),
+                Err(error) if error.token_refused() => return Err(link_token(member.node)),
                 Err(RelayError::Refused { .. }) => member_view(member, true, None, "unknown", None),
                 Err(_) => member_view(member, false, None, "unknown", None),
             };
@@ -559,40 +603,92 @@ impl Groups {
         Ok(answer)
     }
 
+    fn read_peers(&self, record: &Record, members: &[&Member]) -> Vec<Result<Value, RelayError>> {
+        self.peers.read(members, "group_status", |member| {
+            member.status_args(&record.name)
+        })
+    }
+
     fn observe(
         &self,
+        member: &Member,
+        digest: &Digest,
         service: Option<(EntryId, ServiceConfig, Option<String>)>,
-    ) -> (&'static str, Option<bool>) {
+    ) -> Value {
+        let view = |state, healthy| member_view(member, true, Some(digest.clone()), state, healthy);
         let Some((id, config, uuid)) = service else {
-            return ("missing", Some(false));
+            return view("missing", Some(false));
         };
         let Ok(changer) = state_changer_for(&self.cfg, &config) else {
-            return ("unknown", None);
+            return view("unknown", None);
         };
         let seen = match changer.read(&config.project, &config.instance) {
             Ok(seen) => seen,
             Err(arca_incus::IncusError::Status { code: 404, .. }) => {
-                return ("missing", Some(false));
+                return view("missing", Some(false));
             }
-            Err(_) => return ("unknown", None),
+            Err(_) => return view("unknown", None),
         };
         if uuid.is_none()
             || uuid != seen.uuid
             || seen.own_config.get(KERNEL_ENTRY_KEY) != Some(&id.0)
         {
-            return ("unknown", None);
+            return view("unknown", None);
         }
-        if seen.is_running() {
-            (
+        let mut row = if seen.is_running() {
+            view(
                 "running",
-                declared_health_answers(&config, Duration::from_secs(2)),
+                declared_health_answers(&config, &self.update.probe, Duration::from_secs(2)),
             )
         } else if seen.is_stopped() {
-            ("stopped", Some(false))
+            view("stopped", Some(false))
         } else {
-            ("unknown", Some(false))
-        }
+            view("unknown", Some(false))
+        };
+        row["imageDigest"] = json!(image_digest(&config));
+        row["hasSnapshots"] = json!(
+            changer
+                .instance_snapshots(&seen)
+                .ok()
+                .map(|snapshots| !snapshots.is_empty())
+        );
+        row["updating"] = if is_updating(&self.cfg, &id) {
+            json!(true)
+        } else {
+            json!(
+                arca_incus::read::writing_on(
+                    &arca_incus::UnixIncus::new(self.cfg.incus.socket.clone()),
+                    arca_kernel::ownership::IncusKind::Instance,
+                    &config.project,
+                    None,
+                    &config.instance,
+                )
+                .ok()
+                .map(|operations| !operations.is_empty())
+            )
+        };
+        row
     }
+}
+
+fn image_digest(config: &ServiceConfig) -> Option<String> {
+    if config.adopted
+        || config.vm.is_some()
+        || config.function.is_some()
+        || config.backend.is_some()
+    {
+        return None;
+    }
+    config.source["fingerprint"]
+        .as_str()
+        .map(|digest| format!("sha256:{digest}"))
+        .or_else(|| {
+            config.source["alias"]
+                .as_str()?
+                .rsplit_once('@')
+                .map(|(_, digest)| digest.into())
+        })
+        .filter(|digest| digest_ok(digest))
 }
 
 fn link_token(node: NodeId) -> CallError {
@@ -618,6 +714,9 @@ fn member_view(
     view["digest"] = json!(digest);
     view["state"] = json!(state);
     view["healthy"] = json!(healthy);
+    view["imageDigest"] = Value::Null;
+    view["updating"] = Value::Null;
+    view["hasSnapshots"] = Value::Null;
     view
 }
 
@@ -636,7 +735,15 @@ fn peer_view(member: &Member, value: &Value) -> Value {
         .as_str()
         .filter(|state| matches!(*state, "running" | "stopped" | "missing"))
         .unwrap_or("unknown");
-    member_view(member, true, digest, state, row["healthy"].as_bool())
+    let mut view = member_view(member, true, digest, state, row["healthy"].as_bool());
+    view["imageDigest"] = json!(
+        row["imageDigest"]
+            .as_str()
+            .filter(|digest| digest_ok(digest))
+    );
+    view["updating"] = json!(row["updating"].as_bool());
+    view["hasSnapshots"] = json!(row["hasSnapshots"].as_bool());
+    view
 }
 
 #[cfg(test)]
