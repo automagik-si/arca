@@ -2764,6 +2764,7 @@
                           "instance_stop",
                           "instance_restart",
                           "tenant_create",
+                          "tenant_caps_set",
                           "tenant_remove",
                           "tenant_image_import",
                           "deploy_remove",
@@ -2910,6 +2911,7 @@
               "instance_stop",
               "instance_restart",
               "tenant_create",
+              "tenant_caps_set",
               "tenant_remove",
               "tenant_image_import",
               "deploy_remove",
@@ -3176,7 +3178,7 @@
                 ],
                 "properties": {
                   "changes": {
-                    "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). With withTemplate or VM settings, action_propose supplies the changes for owner approval. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                    "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {from, to} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). With withTemplate or VM settings, action_propose supplies the changes for owner approval. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
                   },
                   "confirm": {
                     "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
@@ -3220,7 +3222,7 @@
                     "type": "integer"
                   },
                   "withTemplate": {
-                    "description": "Say true to make the service, in the same rebuild, also what its CURRENT template says, as service_reconfigure would (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory): one owner card, one restart. Only an approved proposal runs it (propose it with action_propose): the card shows the new digest and every setting that changes, secrets by name only, and the approval binds both. The settings are written while the service is stopped after the rebuild, then it is started once; if anything fails, the old image and the old settings are put back. Give it with a digest the service does not run yet; not with follow or noNewPrivileges. Absent or false: the update keeps the service's settings, as without it.",
+                    "description": "Say true to apply these settings from the CURRENT template during the rebuild (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory): one owner card, one restart. Only an approved proposal runs it (propose it with action_propose): the card shows the new digest and every setting that changes, secrets by name only, and the approval binds both. The settings are written while the service is stopped after the rebuild, then it is started once; if anything fails, the old image and the old settings are put back. Give it with a digest the service does not run yet; not with follow or noNewPrivileges. Absent or false: the update keeps the service's settings, as without it.",
                     "type": "boolean"
                   }
                 },
@@ -3232,7 +3234,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of service_reconfigure: Make a container service what its CURRENT template says (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory), behind one owner card. Propose it with action_propose: the card shows the exact difference key by key, secrets by name only, never a value. The approved call applies exactly that difference, or changes nothing if the service or template changed since; then it restarts the service once if it runs and reads its config back. Image and data volume are untouched. Example: {\"name\":\"web\"}",
+                "description": "The args of service_reconfigure: Make a container service what its CURRENT template says (environment, links' values, declared secrets, ports, CPU and memory limits, rawLxc, no-new-privileges, entrypoint, whether /run is memory), behind one owner card. Propose it with action_propose: the card shows the exact difference key by key, secrets by name only, never a value. The approved call applies exactly that difference, or changes nothing if the service or template changed since; then it restarts the service once if it runs and reads its config back. Image and data volume are untouched. Example: {\"name\":\"web\"}",
                 "examples": [
                   {
                     "name": "web"
@@ -3240,7 +3242,7 @@
                 ],
                 "properties": {
                   "changes": {
-                    "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). A proposal made with action_propose fills it in; the approved call applies it only while it is still the difference. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                    "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {from, to} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). A proposal made with action_propose fills it in; the approved call applies it only while it is still the difference. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
                   },
                   "confirm": {
                     "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
@@ -4007,6 +4009,68 @@
                   }
                 },
                 "title": "tenant_create",
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The args of tenant_caps_set: Change the caps of an existing tenant, only from a proposal the owner approved. Give its id and the caps to change. The owner sees each before and after value. Caps must cover held services and fit the node's capacity and the tenant's address block. Example: {\"caps\":{\"cpu\":12},\"id\":\"abcdefgh\"}",
+                "examples": [
+                  {
+                    "caps": {
+                      "cpu": 12
+                    },
+                    "id": "abcdefgh"
+                  }
+                ],
+                "properties": {
+                  "caps": {
+                    "additionalProperties": false,
+                    "description": "Supply at least one cap whose value differs from the tenant record.",
+                    "properties": {
+                      "containers": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "cpu": {
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "disk": {
+                        "maxLength": 32,
+                        "type": "string"
+                      },
+                      "instances": {
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "memory": {
+                        "maxLength": 32,
+                        "type": "string"
+                      },
+                      "virtualMachines": {
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "changes": {
+                    "description": "The before and after values on the owner's card. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                  },
+                  "id": {
+                    "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+                    "pattern": "^[a-z2-7]{8}$",
+                    "type": "string"
+                  },
+                  "previous": {
+                    "description": "The digest of the tenant record when the proposal was made. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                  }
+                },
+                "required": [
+                  "id",
+                  "caps"
+                ],
+                "title": "tenant_caps_set",
                 "type": "object"
               },
               {
@@ -4878,6 +4942,7 @@
                 "instance_stop",
                 "instance_restart",
                 "tenant_create",
+                "tenant_caps_set",
                 "tenant_remove",
                 "tenant_image_import",
                 "deploy_remove",
@@ -5389,6 +5454,7 @@
                 "instance_stop",
                 "instance_restart",
                 "tenant_create",
+                "tenant_caps_set",
                 "tenant_remove",
                 "tenant_image_import",
                 "deploy_remove",
@@ -8285,7 +8351,7 @@
           "required": false,
           "schema": {
             "additionalProperties": false,
-            "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). With withTemplate or VM settings, action_propose supplies the changes for owner approval.",
+            "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {from, to} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). With withTemplate or VM settings, action_propose supplies the changes for owner approval.",
             "properties": {
               "entrypoint": {
                 "type": "object"
@@ -8295,6 +8361,54 @@
                   "type": "object"
                 },
                 "type": "array"
+              },
+              "limits": {
+                "additionalProperties": false,
+                "properties": {
+                  "cpu": {
+                    "properties": {
+                      "from": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "to": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "from",
+                      "to"
+                    ],
+                    "type": "object"
+                  },
+                  "memory": {
+                    "properties": {
+                      "from": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "to": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "from",
+                      "to"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               },
               "noNewPrivileges": {
                 "type": "object"
@@ -8403,7 +8517,7 @@
           "name": "withTemplate",
           "required": false,
           "schema": {
-            "description": "Say true to make the service, in the same rebuild, also what its CURRENT template says, as service_reconfigure would (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory): one owner card, one restart. Only an approved proposal runs it (propose it with action_propose): the card shows the new digest and every setting that changes, secrets by name only, and the approval binds both. The settings are written while the service is stopped after the rebuild, then it is started once; if anything fails, the old image and the old settings are put back. Give it with a digest the service does not run yet; not with follow or noNewPrivileges. Absent or false: the update keeps the service's settings, as without it.",
+            "description": "Say true to apply these settings from the CURRENT template during the rebuild (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory): one owner card, one restart. Only an approved proposal runs it (propose it with action_propose): the card shows the new digest and every setting that changes, secrets by name only, and the approval binds both. The settings are written while the service is stopped after the rebuild, then it is started once; if anything fails, the old image and the old settings are put back. Give it with a digest the service does not run yet; not with follow or noNewPrivileges. Absent or false: the update keeps the service's settings, as without it.",
             "type": "boolean"
           }
         }
@@ -8434,7 +8548,7 @@
             },
             "readBack": {
               "additionalProperties": false,
-              "description": "The instance's config read back after the restart, against what was applied: matches, and the names of the environment keys (or raw.lxc, or oci.entrypoint) that differ. Never a value.",
+              "description": "The instance's config read back after the restart, against what was applied: matches, and the names of the environment or Incus config keys that differ. Never a value.",
               "properties": {
                 "differs": {
                   "items": {
@@ -8531,7 +8645,7 @@
           "required": false,
           "schema": {
             "additionalProperties": false,
-            "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). A proposal made with action_propose fills it in; the approved call applies it only while it is still the difference.",
+            "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {from, to} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). A proposal made with action_propose fills it in; the approved call applies it only while it is still the difference.",
             "properties": {
               "entrypoint": {
                 "type": "object"
@@ -8541,6 +8655,54 @@
                   "type": "object"
                 },
                 "type": "array"
+              },
+              "limits": {
+                "additionalProperties": false,
+                "properties": {
+                  "cpu": {
+                    "properties": {
+                      "from": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "to": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "from",
+                      "to"
+                    ],
+                    "type": "object"
+                  },
+                  "memory": {
+                    "properties": {
+                      "from": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "to": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "from",
+                      "to"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               },
               "noNewPrivileges": {
                 "type": "object"
@@ -8596,7 +8758,7 @@
             },
             "readBack": {
               "additionalProperties": false,
-              "description": "The instance's config read back after the restart, against what was applied: matches, and the names of the environment keys (or raw.lxc, or oci.entrypoint) that differ. Never a value.",
+              "description": "The instance's config read back after the restart, against what was applied: matches, and the names of the environment or Incus config keys that differ. Never a value.",
               "properties": {
                 "differs": {
                   "items": {
@@ -8654,7 +8816,7 @@
           "type": "object"
         }
       },
-      "summary": "Make a container service what its CURRENT template says (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory), behind one owner card. Propose it with action_propose: the card shows the exact difference key by key, secrets by name only, never a value. The approved call applies exactly that difference, or changes nothing if the service or template changed since; then it restarts the service once if it runs and reads its config back. Image and data volume are untouched.",
+      "summary": "Make a container service what its CURRENT template says (environment, links' values, declared secrets, ports, CPU and memory limits, rawLxc, no-new-privileges, entrypoint, whether /run is memory), behind one owner card. Propose it with action_propose: the card shows the exact difference key by key, secrets by name only, never a value. The approved call applies exactly that difference, or changes nothing if the service or template changed since; then it restarts the service once if it runs and reads its config back. Image and data volume are untouched.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -12818,6 +12980,190 @@
         }
       },
       "summary": "Create a tenant with an optional display label and a restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
+    },
+    {
+      "name": "tenant_caps_set",
+      "params": [
+        {
+          "name": "caps",
+          "required": true,
+          "schema": {
+            "additionalProperties": false,
+            "description": "Supply at least one cap whose value differs from the tenant record.",
+            "properties": {
+              "containers": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cpu": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "disk": {
+                "maxLength": 32,
+                "type": "string"
+              },
+              "instances": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "memory": {
+                "maxLength": 32,
+                "type": "string"
+              },
+              "virtualMachines": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        },
+        {
+          "name": "id",
+          "required": true,
+          "schema": {
+            "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "approval",
+          "required": false,
+          "schema": {
+            "description": "The one-shot execution grant an approved action proposal arms. A direct call carries none that works.",
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        {
+          "name": "changes",
+          "required": false,
+          "schema": {
+            "description": "The before and after values on the owner's card.",
+            "type": "object"
+          }
+        },
+        {
+          "name": "previous",
+          "required": false,
+          "schema": {
+            "description": "The digest of the tenant record when the proposal was made.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "block": {
+              "type": "string"
+            },
+            "caps": {
+              "additionalProperties": false,
+              "properties": {
+                "containers": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "cpu": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "disk": {
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "instances": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "memory": {
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "virtualMachines": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "instances",
+                "containers",
+                "virtualMachines",
+                "cpu",
+                "memory",
+                "disk"
+              ],
+              "type": "object"
+            },
+            "id": {
+              "type": "string"
+            },
+            "instances": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "label": {
+              "type": "string"
+            },
+            "use": {
+              "properties": {
+                "containers": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "cpu": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "diskBytes": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "instances": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "memoryBytes": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "virtualMachines": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "instances",
+                "containers",
+                "virtualMachines",
+                "cpu",
+                "memoryBytes",
+                "diskBytes"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "id",
+            "block",
+            "caps",
+            "use"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Change the caps of an existing tenant, only from a proposal the owner approved. Give its id and the caps to change. The owner sees each before and after value. Caps must cover held services and fit the node's capacity and the tenant's address block.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,

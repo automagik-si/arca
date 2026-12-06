@@ -1676,6 +1676,15 @@ impl Plugin for Service {
                     changes.insert(format!("environment.{key}"), None);
                 }
             }
+            // Container CPU and memory limits follow the record. An absent key inherits Incus's defaults or profile.
+            if cfg.vm.is_none() {
+                for key in ["limits.cpu", "limits.memory"] {
+                    let wanted = desired["config"][key].as_str();
+                    if current.get(key).and_then(Value::as_str) != wanted {
+                        changes.insert(key.into(), wanted.map(str::to_owned));
+                    }
+                }
+            }
             // `raw.lxc` follows the record's `noNewPrivileges` and `rawLxc`. While the record names either, `raw.lxc` is
             // Arca's: it is written as `lxc.no_new_privs=1` then each declared line ([`raw_lxc_value`]), replacing any
             // other value, so a declared line survives every reconcile and an undeclared one does not. A record with

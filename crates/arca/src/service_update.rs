@@ -805,6 +805,15 @@ impl ServiceHandler {
         change: impl FnOnce(&mut ServiceConfig),
     ) -> Result<(ServiceConfig, ServiceConfig), CallError> {
         let _write = self.writes.lock().map_err(|_| internal())?;
+        self.amend_under_gate(entry_id, name, change)
+    }
+
+    pub(super) fn amend_under_gate(
+        &self,
+        entry_id: &str,
+        name: &str,
+        change: impl FnOnce(&mut ServiceConfig),
+    ) -> Result<(ServiceConfig, ServiceConfig), CallError> {
         let mut kernel = lock(&self.kernel)?;
         let before = service_entries(kernel.entries())
             .into_iter()
@@ -1942,6 +1951,9 @@ impl Run<'_> {
             return Ok(());
         };
         let step = self.template.expect("a template step");
+        let _write = self.handler.writes.lock().map_err(|_| {
+            Failure::said("apply", "the node's write gate was unavailable".to_string())
+        })?;
         match self
             .handler
             .write_plan(&self.entry.id.0, self.config, &ready.next)
@@ -2012,9 +2024,10 @@ impl Run<'_> {
     /// it worked.
     fn put_template_back(&self) -> Option<bool> {
         let step = self.template.filter(|step| step.written.get())?;
-        let restored = self
-            .handler
-            .put_plan_back(&self.entry.id.0, &step.old, true);
+        let restored = self.handler.writes.lock().is_ok_and(|_write| {
+            self.handler
+                .put_plan_back(&self.entry.id.0, &step.old, true)
+        });
         self.journal.step("put back", restored, json!({}));
         Some(restored)
     }
