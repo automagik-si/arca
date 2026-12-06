@@ -2,7 +2,8 @@
 //!
 //! The service's record is rendered again from its CURRENT template: its environment (every value the template gives,
 //! then what each of its links provides, as `service_connect` gave it), the secrets the template declares, its ports,
-//! its `rawLxc` lines, its no-new-privileges, its entrypoint and whether its `/run` is memory (`runTmpfs`). The difference from the record is the `changes` of the proposal: the
+//! its CPU and memory limits, its `rawLxc` lines, its no-new-privileges, its entrypoint and whether its `/run` is memory
+//! (`runTmpfs`). The difference from the record is the `changes` of the proposal: the
 //! node works it out when the proposal is made, the card shows it row by row, and the approval binds it. When the
 //! approved call runs it works the difference out again and refuses, changing nothing, unless it is the one the owner
 //! approved; so what is applied is exactly what the card showed.
@@ -385,6 +386,38 @@ pub(super) fn plan(
         }
         changes.insert("entrypoint".into(), change);
     }
+    let mut next = config.clone();
+    if matches!(doing, Doing::Reconfigure) {
+        let mut limits = config.limits.clone().unwrap_or_default();
+        let mut limit_changes = Map::new();
+        let template_limits = template.limits.as_ref();
+        for (key, held, wanted) in [
+            (
+                "cpu",
+                &mut limits.cpu,
+                template_limits.and_then(|limits| limits.cpu.as_ref()),
+            ),
+            (
+                "memory",
+                &mut limits.memory,
+                template_limits.and_then(|limits| limits.memory.as_ref()),
+            ),
+        ] {
+            if held.as_ref() != wanted {
+                limit_changes.insert(key.into(), json!({ "from": held, "to": wanted }));
+                *held = wanted.cloned();
+            }
+        }
+        if !limit_changes.is_empty() {
+            next.limits = (limits.cpu.is_some()
+                || limits.memory.is_some()
+                || limits.has_io_limits()
+                || limits.memory_hotplug.is_some())
+            .then_some(limits);
+            tenants::reconfigure_caps_refusal(node, entries, config, &next)?;
+            changes.insert("limits".into(), Value::Object(limit_changes));
+        }
+    }
     let writes = changes.keys().any(|section| section != "secrets")
         || secret_refs.len() != config.secret_refs.len()
         || !generate.is_empty();
@@ -408,7 +441,6 @@ pub(super) fn plan(
                 .map(|reference| (key.clone(), reference))
         })
         .collect();
-    let mut next = config.clone();
     next.environment = next_env
         .into_iter()
         .map(|(key, (value, _))| (key, value))
@@ -470,6 +502,7 @@ pub(super) fn names_of(changes: &Value) -> Value {
         "environment": rows("environment", "key"),
         "secrets": rows("secrets", "name"),
         "ports": changes.get("ports").is_some(),
+        "limits": changes.get("limits").is_some(),
         "rawLxc": changes.get("rawLxc").is_some(),
         "noNewPrivileges": changes.get("noNewPrivileges").is_some(),
         "runTmpfs": changes.get("runTmpfs").is_some(),
@@ -536,6 +569,7 @@ fn fields(record: &mut ServiceConfig, from: &ServiceConfig) {
     record.environment_patch = from.environment_patch.clone();
     record.secret_refs = from.secret_refs.clone();
     record.ports = from.ports.clone();
+    record.limits = from.limits.clone();
     record.links = from.links.clone();
     record.raw_lxc = from.raw_lxc.clone();
     record.no_new_privileges = from.no_new_privileges;
@@ -554,6 +588,7 @@ fn planned(record: &ServiceConfig) -> Option<Value> {
         &record.links,
         &record.secret_refs,
         &record.ports,
+        &record.limits,
         &record.raw_lxc,
         record.no_new_privileges,
         record.run_tmpfs,
@@ -590,6 +625,22 @@ pub(super) fn read_back_differs(
         && state.own_config.get("oci.entrypoint") != next.entrypoint.as_ref()
     {
         differs.push("oci.entrypoint".to_string());
+    }
+    let limits = |cfg: &ServiceConfig| {
+        cfg.limits
+            .as_ref()
+            .map(|limits| (limits.cpu.clone(), limits.memory.clone()))
+            .unwrap_or_default()
+    };
+    let (old_cpu, old_memory) = limits(old);
+    let (next_cpu, next_memory) = limits(next);
+    for (key, before, after) in [
+        ("limits.cpu", old_cpu, next_cpu),
+        ("limits.memory", old_memory, next_memory),
+    ] {
+        if before != after && state.own_config.get(key) != after.as_ref() {
+            differs.push(key.to_string());
+        }
     }
     differs
 }
@@ -669,7 +720,7 @@ impl ServiceHandler {
         next: &ServiceConfig,
     ) -> Written {
         let mut stale = false;
-        let written = self.amend(entry_id, &config.name, |record| {
+        let written = self.amend_under_gate(entry_id, &config.name, |record| {
             if planned(record) == planned(config) {
                 fields(record, next);
             } else {
@@ -696,7 +747,7 @@ impl ServiceHandler {
     pub(super) fn put_plan_back(&self, entry_id: &str, old: &ServiceConfig, exactly: bool) -> bool {
         let mut old = old.clone();
         old.environment_patch = None;
-        self.amend(entry_id, &old.name.clone(), |record| {
+        self.amend_under_gate(entry_id, &old.name, |record| {
             fields(record, &old);
             if exactly {
                 record.entrypoint = old.entrypoint.clone();
@@ -706,11 +757,10 @@ impl ServiceHandler {
     }
 
     /// `service_reconfigure`: makes the service `name` what its template says now, exactly as the approved card
-    /// showed. `entries` are the ones the call may see, a tenant's when it names one. Only an approved proposal runs it.
+    /// showed. Only an approved proposal runs it.
     pub(super) fn call_reconfigure(
         &self,
         args: &Value,
-        entries: &[Entry],
         approved: bool,
     ) -> Result<Value, CallError> {
         let name = service_name(args)?;
@@ -724,7 +774,12 @@ impl ServiceHandler {
                 "it runs only from a card the owner approved: propose it with action_propose, and the card shows every change it makes",
             ));
         }
-        let Some((entry, config)) = service_entries(entries)
+        // A failed restart can restore higher limits, so keep the write gate through the entire change.
+        let _write = self.writes.lock().map_err(|_| internal())?;
+        let entries = lock(&self.kernel)?.entries().to_vec();
+        let scope = tenants::tenant_arg(&self.cfg, args, &entries)?;
+        let entries = tenants::scoped_entries(&entries, scope.as_ref());
+        let Some((entry, config)) = service_entries(&entries)
             .into_iter()
             .find(|(_, config)| config.name == name)
         else {
@@ -743,7 +798,7 @@ impl ServiceHandler {
         let first = plan(
             Doing::Reconfigure,
             &self.cfg,
-            entries,
+            &entries,
             &config,
             &BTreeSet::new(),
         )?;
@@ -752,17 +807,16 @@ impl ServiceHandler {
                 "the service or its template changed since the owner's card was made, so the card no longer says what would be applied: propose it again",
             ));
         }
+        if first.changes.as_object().is_some_and(Map::is_empty) {
+            return Err(said("the service already is what its template says"));
+        }
         if !first.writes {
             return Ok(json!({
                 "reconfigured": false,
                 "service": name,
                 "changes": first.changes,
                 "restarted": false,
-                "message": if first.changes.as_object().is_some_and(Map::is_empty) {
-                    "the service already is what its template says; nothing was changed".to_string()
-                } else {
-                    "the only difference is a secret whose value is set separately (service_secret_set); nothing was changed and the service was not restarted".to_string()
-                },
+                "message": "the only difference is a secret whose value is set separately (service_secret_set); nothing was changed and the service was not restarted",
             }));
         }
         let changer = state_changer_for(&self.cfg, &config)?;
@@ -786,7 +840,7 @@ impl ServiceHandler {
             next,
             applied,
             kept,
-        } = self.ready_plan(Doing::Reconfigure, entries, &config, &first, &journal)?;
+        } = self.ready_plan(Doing::Reconfigure, &entries, &config, &first, &journal)?;
         // The node saves the record before it writes the instance, so a refused write leaves the new record saved:
         // it is put back, and the answer says whether that worked. The old record's environment applies whole.
         let put_back = || self.put_plan_back(&entry.id.0, &config, false);

@@ -173,7 +173,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 111] = [
+static VERBS: [Verb; 112] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -551,7 +551,7 @@ static VERBS: [Verb; 111] = [
     },
     Verb {
         name: "service_reconfigure",
-        summary: "Make a container service what its CURRENT template says (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory), behind one owner card. Propose it with action_propose: the card shows the exact difference key by key, secrets by name only, never a value. The approved call applies exactly that difference, or changes nothing if the service or template changed since; then it restarts the service once if it runs and reads its config back. Image and data volume are untouched.",
+        summary: "Make a container service what its CURRENT template says (environment, links' values, declared secrets, ports, CPU and memory limits, rawLxc, no-new-privileges, entrypoint, whether /run is memory), behind one owner card. Propose it with action_propose: the card shows the exact difference key by key, secrets by name only, never a value. The approved call applies exactly that difference, or changes nothing if the service or template changed since; then it restarts the service once if it runs and reads its config back. Image and data volume are untouched.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1077,6 +1077,21 @@ static VERBS: [Verb; 111] = [
         cut: no_cut,
         params: tenant_create_params,
         result: tenant_create_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "tenant_caps_set",
+        summary: "Change the caps of an existing tenant, only from a proposal the owner approved. Give its id and the caps to change. The owner sees each before and after value. Caps must cover held services and fit the node's capacity and the tenant's address block.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_tenant,
+        cut: no_cut,
+        params: tenant_caps_set_params,
+        result: tenant_status_result,
         target: Target::Node,
     },
     Verb {
@@ -4092,18 +4107,22 @@ fn with_tenant(mut schema: Value) -> Value {
     schema
 }
 
-fn tenant_caps_schema() -> Value {
+fn tenant_caps_fields(required: bool) -> Value {
     object_of(
         vec![
-            ("instances", true, at_least(1)),
-            ("containers", true, at_least(0)),
-            ("virtualMachines", true, at_least(0)),
-            ("cpu", true, at_least(1)),
-            ("memory", true, string_max(32)),
-            ("disk", true, string_max(32)),
+            ("instances", required, at_least(1)),
+            ("containers", required, at_least(0)),
+            ("virtualMachines", required, at_least(0)),
+            ("cpu", required, at_least(1)),
+            ("memory", required, string_max(32)),
+            ("disk", required, string_max(32)),
         ],
         true,
     )
+}
+
+fn tenant_caps_schema() -> Value {
+    tenant_caps_fields(true)
 }
 
 fn tenant_id_schema() -> Value {
@@ -4119,6 +4138,34 @@ fn tenant_create_params() -> Value {
         ("id", false, tenant_id_schema()),
         ("label", false, tenant_label_schema()),
         ("caps", false, tenant_caps_schema()),
+        ("approval", false, approval_schema()),
+    ])
+}
+
+fn tenant_caps_set_params() -> Value {
+    let mut caps = tenant_caps_fields(false);
+    caps["description"] =
+        json!("Supply at least one cap whose value differs from the tenant record.");
+    params(vec![
+        ("id", true, tenant_id_schema()),
+        ("caps", true, caps),
+        (
+            "previous",
+            false,
+            json!({
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "The digest of the tenant record when the proposal was made."
+            }),
+        ),
+        (
+            "changes",
+            false,
+            json!({
+                "type": "object",
+                "description": "The before and after values on the owner's card."
+            }),
+        ),
         ("approval", false, approval_schema()),
     ])
 }
@@ -5204,7 +5251,7 @@ fn plan_list_result() -> Value {
 }
 
 /// The verbs an action proposal may name. The list is closed here and checked by the handler again.
-pub(crate) const ACTION_NAMES: [&str; 37] = [
+pub(crate) const ACTION_NAMES: [&str; 38] = [
     "reach_connect",
     "reach_disconnect",
     "service_create",
@@ -5228,6 +5275,7 @@ pub(crate) const ACTION_NAMES: [&str; 37] = [
     "instance_stop",
     "instance_restart",
     "tenant_create",
+    "tenant_caps_set",
     "tenant_remove",
     "tenant_image_import",
     "deploy_remove",
@@ -5265,12 +5313,13 @@ fn action_propose_params() -> Value {
 /// removed or overwritten before the action's own check runs (the GPU verbs from the instance, storage_add from the
 /// disk survey, the snapshot verbs from the source or the snapshot). A branch takes any value for them, as the door did
 /// before it held `args` to a branch, and says so.
-pub const KERNEL_FILLED: [(&str, &[&str]); 8] = [
+pub const KERNEL_FILLED: [(&str, &[&str]); 9] = [
     (
         "tenant_image_import",
         &["project", "tenantIncarnation", "properties", "destination"],
     ),
     ("service_reconfigure", &["changes"]),
+    ("tenant_caps_set", &["previous", "changes"]),
     ("service_update", &["changes"]),
     ("gpu_attach", &["project", "kind", "uuid"]),
     ("gpu_detach", &["project", "kind", "uuid"]),
@@ -5320,7 +5369,7 @@ pub fn kernel_filled(action: &str) -> &'static [&'static str] {
 }
 
 /// One `args` of each action, as an assistant proposes it: the fields it must name, and no field in [`KERNEL_FILLED`].
-const ACTION_EXAMPLES: [(&str, &str); 37] = [
+const ACTION_EXAMPLES: [(&str, &str); 38] = [
     ("reach_connect", r#"{"kind":"tailscale"}"#),
     ("reach_disconnect", r#"{"name":"node-ts"}"#),
     ("service_create", r#"{"name":"nats","template":"nats"}"#),
@@ -5359,6 +5408,7 @@ const ACTION_EXAMPLES: [(&str, &str); 37] = [
         r#"{"project":"arcak-svc","instance":"web"}"#,
     ),
     ("tenant_create", r#"{}"#),
+    ("tenant_caps_set", r#"{"id":"abcdefgh","caps":{"cpu":12}}"#),
     ("tenant_remove", r#"{"id":"abcdefgh"}"#),
     (
         "tenant_image_import",
@@ -7019,6 +7069,14 @@ fn template_changes_schema(who: &str) -> Value {
         "additionalProperties": false,
         "properties": {
             "entrypoint": { "type": "object" },
+            "limits": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "cpu": limit_change_schema(),
+                    "memory": limit_change_schema()
+                }
+            },
             "environment": { "items": { "type": "object" }, "type": "array" },
             "noNewPrivileges": { "type": "object" },
             "ports": { "type": "object" },
@@ -7026,16 +7084,23 @@ fn template_changes_schema(who: &str) -> Value {
             "runTmpfs": { "type": "object" },
             "secrets": { "items": { "type": "object" }, "type": "array" }
         },
-        "description": format!("The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({{from, to}} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). {who}"),
+        "description": format!("The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {{from, to}} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({{from, to}} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). {who}"),
         "type": "object"
     })
+}
+
+fn limit_change_schema() -> Value {
+    result(vec![
+        ("from", true, nullable(string())),
+        ("to", true, nullable(string())),
+    ])
 }
 
 /// The config read back after the start, against what a template's difference applied.
 fn read_back_schema() -> Value {
     json!({
         "additionalProperties": false,
-        "description": "The instance's config read back after the restart, against what was applied: matches, and the names of the environment keys (or raw.lxc, or oci.entrypoint) that differ. Never a value.",
+        "description": "The instance's config read back after the restart, against what was applied: matches, and the names of the environment or Incus config keys that differ. Never a value.",
         "properties": {
             "differs": { "items": { "type": "string" }, "type": "array" },
             "matches": { "type": "boolean" }
@@ -7132,7 +7197,7 @@ fn service_update_params_base() -> Value {
                 "const": true
             },
             "withTemplate": {
-                "description": "Say true to make the service, in the same rebuild, also what its CURRENT template says, as service_reconfigure would (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory): one owner card, one restart. Only an approved proposal runs it (propose it with action_propose): the card shows the new digest and every setting that changes, secrets by name only, and the approval binds both. The settings are written while the service is stopped after the rebuild, then it is started once; if anything fails, the old image and the old settings are put back. Give it with a digest the service does not run yet; not with follow or noNewPrivileges. Absent or false: the update keeps the service's settings, as without it.",
+                "description": "Say true to apply these settings from the CURRENT template during the rebuild (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory): one owner card, one restart. Only an approved proposal runs it (propose it with action_propose): the card shows the new digest and every setting that changes, secrets by name only, and the approval binds both. The settings are written while the service is stopped after the rebuild, then it is started once; if anything fails, the old image and the old settings are put back. Give it with a digest the service does not run yet; not with follow or noNewPrivileges. Absent or false: the update keeps the service's settings, as without it.",
                 "type": "boolean"
             }
         },

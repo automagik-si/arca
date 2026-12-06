@@ -9,6 +9,9 @@ mod image_import;
 #[path = "tenants/container_options.rs"]
 mod container_options;
 
+#[path = "tenants/caps_and_limits.rs"]
+mod caps_and_limits;
+
 use arca::{
     config::NodeConfig,
     handlers::{
@@ -366,6 +369,10 @@ impl Rig {
     /// page does.
     fn approved(&self, action: &str, args: Value) -> Result<Value, CallError> {
         let proposed = self.call("action_propose", json!({ "action": action, "args": args }))?;
+        self.approve_proposed(action, &proposed)
+    }
+
+    fn approve_proposed(&self, action: &str, proposed: &Value) -> Result<Value, CallError> {
         let id = proposed["id"].as_str().expect("the proposal's id");
         let digest = proposed["argsDigest"].as_str().expect("its digest");
         let nonce = format!("{:064x}", self.nonce.fetch_add(1, Ordering::SeqCst) + 1);
