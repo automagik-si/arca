@@ -58,7 +58,7 @@ impl LocalOnboard {
         has_managed_services: impl Fn() -> bool + Send + Sync + 'static,
         service_facts: impl Fn() -> Option<ServiceFacts> + Send + Sync + 'static,
     ) -> Self {
-        let mut link_config = cfg.link.clone().unwrap_or_default();
+        let mut link_config = cfg.link_config();
         link_config
             .forward
             .entry("arca/mcp/1".to_owned())
@@ -593,6 +593,67 @@ async fn doctor(
         }
     };
     Ok(Json(json!(reply)))
+}
+
+#[test]
+fn managed_link_merges_fabric_mesh_hints_and_defaults() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let mut cfg: crate::config::NodeConfig = serde_json::from_value(json!({
+        "stateDir": "/nonexistent/state",
+        "incus": { "socket": "/nonexistent/incus.sock" },
+        "listen": { "unix": "/nonexistent/arca.sock" },
+        "tokens": { "hashDir": "/nonexistent/tokens" },
+        "kernel": { "droiddProjects": ["droid"] },
+        "link": { "peers": { "node-b": ["192.0.2.2:7100"] } },
+    }))
+    .unwrap();
+    let build = |cfg: &crate::config::NodeConfig| {
+        LocalOnboard::new(cfg, "node-a".into(), || false, || None).link_config
+    };
+    let without_fabric = build(&cfg);
+    let mut expected = cfg.link.clone().unwrap();
+    expected.name = Some("node-a".into());
+    expected
+        .forward
+        .insert("arca/mcp/1".into(), cfg.listen.unix.clone());
+    assert_eq!(without_fabric, expected);
+
+    cfg.fabric = Some(
+        serde_json::from_value(json!({
+            "storage": {
+                "address": "192.0.2.5/30",
+                "privateKeyFile": "/etc/arca/storage.key",
+            },
+            "mesh": {
+                "address": "192.0.2.9/30",
+                "privateKeyFile": "/etc/arca/mesh.key",
+                "peers": [{
+                    "name": "node-b",
+                    "publicKey": STANDARD.encode([7; 32]),
+                    "endpoint": "198.51.100.2:51821",
+                    "allowedIps": ["192.0.2.10/32"],
+                }],
+            },
+        }))
+        .unwrap(),
+    );
+    let with_fabric = build(&cfg);
+    assert_eq!(with_fabric.port, Some(7000));
+    assert_eq!(
+        with_fabric.peers["node-b"],
+        [
+            "192.0.2.2:7100".parse().unwrap(),
+            "192.0.2.10:7000".parse().unwrap()
+        ]
+    );
+    assert_eq!(with_fabric.forward, expected.forward);
+    assert_eq!(with_fabric.name, expected.name);
+
+    cfg.link.as_mut().unwrap().local_only = true;
+    let local_only = build(&cfg);
+    assert_eq!(local_only.port, None);
+    assert_eq!(local_only.peers, with_fabric.peers);
 }
 
 #[cfg(test)]

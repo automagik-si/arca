@@ -17,6 +17,35 @@ fn refused(reason: Refusal) -> Response {
     Response::Refused { reason }
 }
 
+#[test]
+fn status_releases_its_shared_lock_before_startup_can_try_the_exclusive_lock() {
+    let tmp = Temp::new();
+    let state = tmp.state();
+    drop(LeaseStore::open(state.clone()).unwrap());
+
+    std::thread::scope(|scope| {
+        let (idle_locked, wait_for_idle) = std::sync::mpsc::channel();
+        let (start_open, wait_for_open) = std::sync::mpsc::channel();
+        let status_state = state.clone();
+        let status = scope.spawn(move || {
+            LeaseStatus::running_with(&status_state, || {
+                let gate = File::open(status_state.dir()).unwrap();
+                idle_locked.send(gate.try_lock()).unwrap();
+                wait_for_open.recv().unwrap();
+            })
+        });
+        let gate = wait_for_idle.recv().unwrap();
+        let start_state = state.clone();
+        let startup = scope.spawn(move || {
+            start_open.send(()).unwrap();
+            LeaseStore::open(start_state)
+        });
+        assert!(matches!(gate, Err(std::fs::TryLockError::WouldBlock)));
+        assert!(!status.join().unwrap().unwrap());
+        assert!(startup.join().unwrap().is_ok());
+    });
+}
+
 #[tokio::test(start_paused = true)]
 async fn restart_preserves_cas_and_holds_full_ttl_despite_backward_wall_jump() {
     let tmp = Temp::new();
@@ -56,7 +85,8 @@ async fn restart_preserves_cas_and_holds_full_ttl_despite_backward_wall_jump() {
         Response::Conflict {
             current_epoch: 1,
             current_lease: Some(first.clone()),
-            active: true
+            active: true,
+            request_id: None,
         },
     );
     assert_eq!(
@@ -304,6 +334,7 @@ fn refuses_a_full_ledger_and_epoch_overflow() {
                 lease,
                 released: true,
                 hold_over: None,
+                request_id: None,
             };
             ledger
                 .entries
@@ -321,6 +352,7 @@ fn refuses_a_full_ledger_and_epoch_overflow() {
         holder_node_id: None,
         fence_target_node_id: None,
         ttl_ms: 10_000,
+        request_id: None,
     };
     assert_eq!(store.handle(a, new), refused(Refusal::Capacity));
     assert!(matches!(

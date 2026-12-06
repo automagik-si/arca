@@ -62,6 +62,9 @@ pub struct NodeConfig {
     /// The node link endpoint and opaque ALPN routes.
     #[serde(default)]
     pub link: Option<arca_link::Config>,
+    /// The kernel WireGuard storage and mesh planes.
+    #[serde(default)]
+    pub fabric: Option<crate::fabric::FabricConfig>,
     /// Multi-host approvals on one machine: the other kernels' passkeys files this kernel also trusts, and the linked hosts
     /// whose proposals this kernel's approval page lists and relays. Absent, a kernel trusts only its own owner keys and its
     /// page serves only its own proposals.
@@ -430,6 +433,17 @@ pub struct ProxyListen {
 }
 
 impl NodeConfig {
+    pub(crate) fn link_config(&self) -> arca_link::Config {
+        let mut link = self.link.clone().unwrap_or_default();
+        if let Some(fabric) = &self.fabric {
+            if !link.local_only {
+                link.port.get_or_insert(crate::fabric::DEFAULT_LINK_PORT);
+            }
+            link = link.with_merged_hints(fabric.mesh_link_hints());
+        }
+        link
+    }
+
     /// The socket a service with kernel access connects to: `listen.services`, which serves the MCP routes alone, each
     /// behind a bearer token, and never the approval page. `None` on a node that names none: such a node gives no
     /// service kernel access, whatever its other listeners are.
@@ -715,6 +729,7 @@ pub enum ConfigError {
     DroiddProjectsEmpty,
     /// The link config contains an invalid name or route.
     Link(String),
+    Fabric(String),
     ServiceCidr,
     /// The configured postgres image is not digest-pinned.
     PostgresImage,
@@ -764,6 +779,7 @@ impl fmt::Display for ConfigError {
                 "kernel.droiddProjects must list droidd's projects when kernel.projects is not empty"
             ),
             Self::Link(why) => f.write_str(why),
+            Self::Fabric(why) => f.write_str(why),
             Self::ServiceCidr => write!(
                 f,
                 "kernel.serviceCidr must be an IPv4 /24 outside kernel.reservedCidrs"
@@ -888,6 +904,13 @@ fn check_update(update: &UpdateConfig) -> Result<(), ConfigError> {
 pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
     if let Some(link) = &config.link {
         link.check().map_err(|e| ConfigError::Link(e.to_string()))?;
+    }
+    if let Some(fabric) = &config.fabric {
+        fabric.validate().map_err(ConfigError::Fabric)?;
+        config
+            .link_config()
+            .check()
+            .map_err(|e| ConfigError::Link(e.to_string()))?;
     }
     if let Some(addr) = config.listen.loopback {
         loopback_addr_ok(&addr).map_err(ConfigError::LoopbackAddr)?;

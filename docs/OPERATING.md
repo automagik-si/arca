@@ -109,6 +109,8 @@ node takes a new token after `arca token reload` or a restart.
 | `arca link join [--] <link> [--config <file>]` | pairs with the endpoint in the link | `{ "id", "name" }` as JSON |
 | `arca link peers [--config <file>]` | the paired peers file and, while serving, the path each is reached on | the peers array, as JSON |
 | `arca link remove [--] <name> [--config <file>]` | removes every peer with that name through the running link, or from disk when stopped | `{ "removed": <count> }` as JSON |
+| `arca fabric check [--config <file>] [--json] [--render]` | validates the two WireGuard planes and checks the mode of key files present on disk | plane summary or rendered systemd-networkd fragments |
+| `arca fabric status [--config <file>] [--json]` | reads both WireGuard interfaces and their latest peer handshakes | plane observations and a failover recommendation per peer |
 | `arca call <verb> [--config <file>] [--token-file <file>]`, with `--args <json>` or `--args-file <file>`; `arca call` alone lists the verbs | one tool call against the local node | the verb's result, as JSON |
 | `arca call --peer <name> <verb> [--config <file>] --token-file <file>`, with `--args <json>` or `--args-file <file>` | one tool call through a paired peer. The token is sent to the peer, so it is one the peer minted and `--token-file` is always named: this node's own token is never sent by default | the verb's result, as JSON |
 | `arca token mint --scope <s> --id <id> --out <file> [--tools <comma list>] [--tenant <id>] [--services <comma list>] [--expires <span or time>]` with `--config <file>`, `--hash-dir <dir>` or neither (the config every command finds) | nothing | the id and scope, and the tenant, services and expiry when given |
@@ -541,9 +543,38 @@ camelCase keys and refuses unknown keys:
   `[2001:db8::2]:7000`). An address needs a port and must be a unicast address; a bad one stops the config at load.
   See "Preferring a private network".
 
+### Dual WireGuard fabric
+
+Set `fabric.storage` and `fabric.mesh` in the node JSON to describe two kernel WireGuard interfaces on separate underlays.
+The defaults are `wg-arca-stor` on UDP 51820 and `wg-arca-mesh` on UDP 51821, with MTU 8920 on both.
+Each plane takes an `address` CIDR, an absolute `privateKeyFile` path, and a list of `peers`. The local CIDRs must
+use non-overlapping ranges, such as `10.251.10.1/30` and `10.251.11.1/30`. Optional `interface`, `listenPort`,
+`mtu`, and `underlayMtu` override or constrain the defaults. A 9000-byte underlay leaves 80 bytes of headroom at MTU 8920.
+Each peer needs a `name`, its base64 WireGuard `publicKey`, an underlay `endpoint` such as `198.51.100.2:51821`,
+and `allowedIps` CIDRs. Different peers on the same plane must have disjoint `allowedIps` ranges.
+Set `persistentKeepalive` in seconds on peers that need periodic traffic on an idle link.
+
+`arca fabric check` validates the profile and accepts regular private key files without special permission bits,
+group-write permission, or any world permissions. Accepted modes include `0600` and `0640`.
+For systemd-networkd, the file must be readable by `systemd-network`. Its documentation gives
+`root:systemd-network` ownership with mode `0640` as an example.
+`--render` prints the `.netdev` and `.network` fragments, with the private key referenced by file path.
+Provision the VLANs, underlay routes, interfaces, and key ownership through the host's network manager.
+See [systemd-networkd WireGuard settings](https://www.freedesktop.org/software/systemd/man/latest/systemd.netdev.html).
+`arca fabric status` reads the interface UP state, MTU, and latest WireGuard handshakes. It reports per-peer reachability
+using handshakes less than 180 seconds old. One healthy plane is enough for `LocalSteadyState`. Losing both yields
+`ConsultWitness`. Missing probe data is shown with its error. An idle peer can have a stale handshake.
+Both commands are read-only, and the status recommendation is diagnostic.
+
+A mesh peer whose name matches `arca link peers` contributes a preferred LAN address for each `/32` or `/128` in
+`allowedIps`. The peer's `linkPort` specifies its Arca Link UDP port and defaults to 7000. A node with a fabric uses
+7000 as its default Link bind port when `link.localOnly` is false. When using a different port, set `link.port` locally
+and the corresponding `linkPort` on the other nodes. Explicit `link.peers` addresses are kept and identical addresses
+count once toward the eight-address limit. Mesh peers still use other direct routes or relays when the preferred paths go down.
+
 ### Preferring a private network
 
-Without `peers`, iroh chooses between the relay, a VPN address and a LAN address by itself. With it, the named addresses
+Without preferred addresses, iroh chooses between the relay, a VPN address and a LAN address by itself. With them, the named addresses
 are used in two ways, and both only add: nothing is excluded, so a peer stays reachable when the named link is down.
 
 - Every connection this node opens to that peer (membership sync, `call --peer`) also tries the named addresses, next

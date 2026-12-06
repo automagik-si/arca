@@ -353,6 +353,104 @@ fn write_config(scratch: &Scratch, name: &str, value: &Value) -> PathBuf {
     path
 }
 
+#[test]
+fn fabric_check_and_status_are_read_only_and_report_key_modes_and_probe_errors() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let scratch = Scratch::new("fabric");
+    let storage_key = scratch.at("storage.key");
+    let mesh_key = scratch.at("mesh.key");
+    fs::write(&storage_key, "private key contents").unwrap();
+    let mut node = config(&scratch, &scratch.at("incus.sock"));
+    node["fabric"] = json!({
+        "storage": {
+            "interface": "arca-test-stor",
+            "address": "10.251.10.1/30",
+            "privateKeyFile": storage_key,
+        },
+        "mesh": {
+            "interface": "arca-test-mesh",
+            "address": "10.251.11.1/30",
+            "privateKeyFile": mesh_key,
+            "peers": [{
+                "name": "node-b",
+                "endpoint": "198.51.100.2:51821",
+                "publicKey": STANDARD.encode([7; 32]),
+                "allowedIps": ["10.251.11.2/32"],
+            }],
+        },
+    });
+    let file = write_config(&scratch, "fabric.json", &node);
+    let run = |arguments: &[&str]| {
+        arca()
+            .env("PATH", scratch.at("empty-path"))
+            .arg("fabric")
+            .args(arguments)
+            .arg("--config")
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    for mode in [0o644, 0o660, 0o620, 0o604, 0o4600, 0o2600, 0o1600] {
+        fs::set_permissions(&storage_key, fs::Permissions::from_mode(mode)).unwrap();
+        let bad = run(&["check"]);
+        assert_eq!(bad.status.code(), Some(2), "mode {mode:04o}");
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("storage.privateKeyFile"));
+    }
+    for mode in [0o600, 0o640, 0o400, 0o440] {
+        fs::set_permissions(&storage_key, fs::Permissions::from_mode(mode)).unwrap();
+        let output = run(&["check"]);
+        assert_eq!(output.status.code(), Some(0), "mode {mode:04o}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(&format!("key file mode {mode:04o}")));
+        assert!(stdout.contains("key file absent"));
+        if mode == 0o640 {
+            assert!(!stdout.contains("key file mode 0600"));
+        }
+    }
+    fs::set_permissions(&storage_key, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let text = run(&["check", "--render"]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("PrivateKeyFile="));
+    assert!(!text.contains("private key contents"));
+
+    let output = run(&["check", "--json", "--render"]);
+    assert!(output.status.success());
+    let checked: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(checked["valid"], true);
+    assert_eq!(checked["storage"]["keyFilePresent"], true);
+    assert_eq!(checked["mesh"]["keyFilePresent"], false);
+    assert_eq!(checked["mesh"]["listenPort"], 51821);
+    assert!(
+        checked["mesh"]["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("Address=10.251.11.1/30")
+    );
+
+    let output = run(&["status", "--json"]);
+    assert!(output.status.success());
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    for plane in ["storage", "mesh"] {
+        let errors = status[plane]["errors"].as_array().unwrap();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error["check"] == "latestHandshakes")
+        );
+    }
+    assert_eq!(status["peers"]["node-b"]["state"], "BothPlanesLost");
+    assert_eq!(status["peers"]["node-b"]["peerReachable"], false);
+    assert_eq!(
+        status["peers"]["node-b"]["recommendation"],
+        "ConsultWitness"
+    );
+    assert!(!scratch.at("state").exists());
+    assert!(!mesh_key.exists());
+}
+
 /// The shim's log, one parsed line per request.
 fn log_lines(log: &Path) -> Vec<Value> {
     fs::read_to_string(log)
@@ -3304,6 +3402,7 @@ fn witness_is_standalone_and_status_and_verify_are_read_only() {
             holder_node_id: None,
             fence_target_node_id: None,
             ttl_ms: 10_000,
+            request_id: None,
         },
     ) else {
         panic!("fixture grant failed");

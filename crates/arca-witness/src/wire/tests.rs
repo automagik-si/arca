@@ -38,7 +38,7 @@ impl Wan<'_> {
     async fn exchange(
         &self,
         caller: EndpointId,
-        request: &Request,
+        request: &[u8],
     ) -> Result<(EndpointId, Response), Error> {
         self.calls.set(self.calls.get() + 1);
         sleep(Duration::from_millis(100)).await;
@@ -46,7 +46,9 @@ impl Wan<'_> {
             return pending().await;
         }
         let commit = Instant::now();
-        let response = self.store.handle(caller, request.clone());
+        let response = self
+            .store
+            .handle(caller, serde_json::from_slice(request).unwrap());
         if let Response::Granted { lease } = &response {
             self.grants.borrow_mut().push((commit, lease.clone()));
         }
@@ -90,8 +92,8 @@ async fn twenty_partitions_at_200ms_rtt_and_thirty_percent_loss() {
             match FailoverPolicy::decide(true) {
                 FailoverPolicy::ContinueInDatacenter => *count += 1,
                 FailoverPolicy::RequestWitness => {
-                    retry(caller, &Request::Ping, || {
-                        wan.exchange(caller, &Request::Ping)
+                    request_with(caller, Request::Ping, async |bytes| {
+                        wan.exchange(caller, bytes).await
                     })
                     .await
                     .unwrap();
@@ -121,8 +123,8 @@ async fn twenty_partitions_at_200ms_rtt_and_thirty_percent_loss() {
         };
         let (ra, rb) = (request(a), request(b));
         let (first, second) = tokio::join!(
-            retry(a, &ra, || wan.exchange(a, &ra)),
-            retry(b, &rb, || wan.exchange(b, &rb)),
+            request_with(a, ra, async |bytes| wan.exchange(a, bytes).await),
+            request_with(b, rb, async |bytes| wan.exchange(b, bytes).await),
         );
         let completed = |result: Result<Response, Error>| {
             result.unwrap_or_else(|error| {
@@ -203,7 +205,7 @@ async fn recovery_requires_the_same_active_committed_claim() {
     let store = LeaseStore::open(state.clone()).unwrap();
     let remote = state.existing_id().unwrap().unwrap();
     let caller = SecretKey::from_bytes(&[50; 32]).public();
-    let request = claim(0, None, 10_000);
+    let request = prepare_request(claim(0, None, 10_000));
     let lease = granted(store.handle(caller, request.clone()));
     let expired = claim(0, None, 11_000);
     let different = store.handle(caller, expired.clone());
@@ -225,4 +227,77 @@ async fn recovery_requires_the_same_active_committed_claim() {
         accept_reply(caller, remote, &request, conflict, true).unwrap(),
         Response::Conflict { active: false, .. }
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_call_cannot_recover_the_dropped_grant_from_two_minutes_earlier() {
+    let tmp = Temp::new();
+    let state = tmp.state();
+    let store = LeaseStore::open(state.clone()).unwrap();
+    let remote = state.existing_id().unwrap().unwrap();
+    let caller = SecretKey::from_bytes(&[51; 32]).public();
+    let claim = claim(0, None, 300_000);
+    let start = Instant::now();
+    let mut original_lease = None;
+    let result = request_with(caller, claim.clone(), async |bytes| {
+        let response = store.handle(caller, serde_json::from_slice(bytes).unwrap());
+        if let Response::Granted { lease } = response {
+            assert!(original_lease.replace(lease).is_none());
+        }
+        Err(Error::Unreachable)
+    })
+    .await;
+    assert!(matches!(result, Err(Error::Unreachable)));
+    let original_lease = original_lease.unwrap();
+    assert_eq!(original_lease.epoch, 1);
+    advance(Duration::from_millis(120_000) - start.elapsed()).await;
+
+    let mut attempts = 0;
+    let result = request_with(caller, claim, async |bytes| {
+        attempts += 1;
+        let response = store.handle(caller, serde_json::from_slice(bytes).unwrap());
+        if attempts == 1 {
+            return Err(Error::Unreachable);
+        }
+        Ok((remote, response))
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(
+        result,
+        Response::Conflict {
+            current_epoch: 1,
+            current_lease: Some(original_lease),
+            active: true,
+            request_id: None,
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_of_the_same_call_recovers_a_grant_across_witness_restart() {
+    let tmp = Temp::new();
+    let state = tmp.state();
+    let store = LeaseStore::open(state.clone()).unwrap();
+    let remote = state.existing_id().unwrap().unwrap();
+    let caller = SecretKey::from_bytes(&[52; 32]).public();
+    let mut first_grant = None;
+    let mut store = Some(store);
+    let result = request_with(caller, claim(0, None, 300_000), async |bytes| {
+        let response = store
+            .as_ref()
+            .unwrap()
+            .handle(caller, serde_json::from_slice(bytes).unwrap());
+        if let Response::Granted { lease } = response {
+            assert!(first_grant.replace(lease).is_none());
+            drop(store.take());
+            store = Some(LeaseStore::open(state.clone()).unwrap());
+            return Err(Error::Unreachable);
+        }
+        Ok((remote, response))
+    })
+    .await
+    .unwrap();
+    assert_eq!(granted(result), first_grant.unwrap());
 }

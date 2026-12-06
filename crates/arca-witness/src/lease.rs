@@ -197,19 +197,24 @@ mod tests {
         lease.cluster_id = "ab".into();
         lease.resource_id = "c".into();
         lease.fence_target_node_id = None;
+        lease.issued_at_ms = 0x7f00_0000_0000_0000;
         lease.sign(&key);
         verify_lease(&lease.witness_node_id, &lease).unwrap();
 
+        let fence_tag = b"arca-witness-lease-v1\0".len() + (8 + 2) + (8 + 1) + 8 + (8 + 64);
+        assert_eq!(lease.canonical()[fence_tag], 0u8);
+        let with_fence = SignedLease {
+            fence_target_node_id: Some(id(3)),
+            ..lease.clone()
+        };
+        assert_eq!(with_fence.canonical()[fence_tag], 1u8);
         for changed in [
             SignedLease {
                 cluster_id: "a".into(),
                 resource_id: "bc".into(),
                 ..lease.clone()
             },
-            SignedLease {
-                fence_target_node_id: Some(id(3)),
-                ..lease.clone()
-            },
+            with_fence,
         ] {
             assert_ne!(lease.canonical(), changed.canonical());
             assert_eq!(

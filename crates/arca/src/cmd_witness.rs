@@ -59,7 +59,8 @@ pub fn witness(args: &[String]) -> Result<Option<Value>, Failure> {
             "serve" => crate::load_config_to(&flags, Does::Acts),
             _ => crate::load_config_to(&flags, Does::Reads),
         }?;
-        (config.state_dir, config.link.unwrap_or_default())
+        let link = config.link_config();
+        (config.state_dir, link)
     };
     match action {
         "status" => status(&dir).map(Some),

@@ -18,6 +18,7 @@ pub mod approval_requests;
 mod cloudflare_api;
 pub mod cmd_adopt;
 pub mod cmd_call;
+mod cmd_fabric;
 pub mod cmd_host_network;
 pub mod cmd_init;
 pub mod cmd_link;
@@ -35,6 +36,7 @@ pub mod config;
 pub mod console;
 pub mod desired_store;
 pub mod external;
+pub mod fabric;
 pub mod function;
 pub mod function_run;
 pub mod github_api;
@@ -99,6 +101,8 @@ const USAGE: &str = "usage: arca <command>
   link join [--] <link> [--config <file>]
   link peers [--config <file>]
   link remove [--] <name> [--config <file>]
+  fabric check [--config <file>] [--json] [--render]
+  fabric status [--config <file>] [--json]
   witness serve [--state-dir <dir>] [--name <name>] [--port <udp>] [--local-only] [--config <file>]
   witness pair [--state-dir <dir>] [--minutes <n>] [--config <file>]
   witness status [--state-dir <dir>] [--config <file>]
@@ -590,6 +594,7 @@ const COMMANDS: &[&str] = &[
     "watch",
     "metrics",
     "link",
+    "fabric",
     "witness",
     "probe",
     "serve",
@@ -645,6 +650,7 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
         "call" => cmd_call::call(rest),
         "host-network" => cmd_host_network::host_network(rest),
         "link" => cmd_link::link(rest),
+        "fabric" => cmd_fabric::fabric(rest),
         "witness" => cmd_witness::witness(rest),
         "probe" => cmd_probe::probe(rest),
         "adopt" => cmd_adopt::adopt(rest),

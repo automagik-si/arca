@@ -73,7 +73,7 @@ pub fn link(args: &[String]) -> Result<Option<Value>, Failure> {
     } else {
         crate::load_config_to(&flags, does)?
     };
-    let mut link_config = config.link.clone().unwrap_or_default();
+    let mut link_config = config.link_config();
     if command == "serve" {
         link_config
             .forward
