@@ -421,9 +421,11 @@ The router enforces `phases[1].invariants` at the replica boundary:
 A refused stream is refused **before** it is accepted, with a retryable status. It is never accepted and then
 starved. Arca supplies the two watermark signals from the host. It sets the replica's lifecycle record to draining,
 the router reads it and gives the replica weight 0, and a workload that implements the drain endpoint answers
-`HTTP 503` on its HTTP health path. Arca stops the replica only when its open streams reach zero or
-`drain_timeout_s = 120` has passed. A scale-in victim must also outlive its step's 60 s watch: it stays, drained or
-not, at weight 0 and with its capacity still reserved, until the watch confirms the step (§7.3.5).
+`HTTP 503` on its HTTP health path. A drain ends when its open streams reach zero, or 120 s (`drain_timeout_s`)
+after the journaled start its lifecycle record carries, when the router closes any stream still open. That cut ends
+the drain; it never stops the replica. Arca stops a replica once its drain has ended, and a scale-in victim only once
+its step's 60 s watch has also confirmed: until then the victim stays, drained or not, at weight 0 and with its
+capacity still reserved (§7.3.5).
 
 Today a draining member reads `healthy: false` in `group_status` when its template declares an HTTP path, and still
 reads healthy when the check is TCP-only (§3). Neither expresses a drain, so Phase 1 adds the explicit lifecycle
@@ -449,7 +451,7 @@ stateDiagram-v2
     Admitting --> Draining: chosen as victim and scale-in watch opened, or watch reverts the scale-out
     Saturated --> Draining: chosen as victim and scale-in watch opened, or watch reverts the scale-out
     Draining --> Admitting: watch reverts the scale-in, undrained
-    Draining --> Drained: open streams reach zero, or drain_timeout_s 120 passes
+    Draining --> Drained: open streams reach zero, or the router cuts the rest at drain_timeout_s 120
     Drained --> DrainedWaitingWatch: scale-in victim whose watch is still open, weight 0, still reserved
     DrainedWaitingWatch --> Admitting: watch reverts the scale-in, undrained with no cold boot
     DrainedWaitingWatch --> Removed: watch confirms healthy
@@ -564,13 +566,19 @@ sessions stay where their prefix is cached. A draining replica leaves the ring f
 
 Tier 0 records proposals in the supervisor's trace store and changes nothing; the supervisor publishes them with
 `Nats-Msg-Id` deduplication. Tier 1 acts only inside the pre-approved envelope, under its per-hour budget ceiling and
-with the protected anchor untouched. Outside the surge gear it moves at most one replica per step: the contract
-fixes `max_step` at `±1` there, so the card refuses any `maxStep` other than 1 and the kernel refuses any normal step
-larger than one replica, whatever a record says. This RFC reads the surge gear as scale-out only: a scale-in moves
-one victim in every gear. If the replica set
-degrades within `rollbackWatchSeconds = 60` (the contract's `T+60s`), the kernel reverts the step and journals the
-revert. The supervisor reads that outcome by `opId`, publishes the contract's rollback event and records a negative
-outcome. Every change to the envelope's bounds goes through a passkey card that fails closed
+with the protected anchor untouched. The contract fixes `max_step` at `±1` in the normal gear, so the card refuses
+any `maxStep` other than 1, and this RFC reads the surge gear as scale-out only. This table is the one definition of a
+legal signed `step`; the admission check of §8.2 and the E6 gate apply it whatever a record holds:
+
+| `gear` | Legal `step` | Refused |
+|---|---|---|
+| `normal` | `-1` or `+1` | `0`, and any `step` below `-1` or above `+1` |
+| `surge` | `+1` to `surgeMaxStep` | every `step ≤ 0`, scale-in included, and any `step` above `surgeMaxStep` |
+
+Scale-in is therefore legal only in the normal gear, at `step = -1`, with one victim. If the replica set degrades within
+`rollbackWatchSeconds = 60` (the contract's `T+60s`), the kernel reverts the step and journals the revert. The
+supervisor reads that outcome by `opId`, publishes the contract's rollback event and records a negative outcome. Every
+change to the envelope's bounds goes through a passkey card that fails closed
 (`changing_envelope_caps_or_stateful_single_writer = "passkey_webauthn_required_fail_closed"`).
 
 **The step protocol.** Each step is one **operation** named by the supervisor's `opId` and kept in the node's local
@@ -579,7 +587,7 @@ journal, which is written and synced before the kernel acts on it.
 1. **Admit and reserve.** Holding the write gate, the kernel runs every check of §8.2, then journals the `opId`, the
    capacity reservation (the replica's size at the band ceiling, counted in tenant usage and in the node's budget
    share from that moment) and a startup deadline (`startupDeadlineSeconds`, proposed 60 s from the journal entry).
-   Only then does it launch anything.
+   It releases the write gate only once that entry is synced, and only then does it launch anything.
 2. **Readiness.** The clone must pass its health check and the admission guard before the startup deadline. Until it
    does, it is not published and carries no stream. A clone that misses the deadline, or whose restore fails, is
    removed directly and its reservation released. It counts as a revert for the backoff in point 7.
@@ -587,9 +595,9 @@ journal, which is written and synced before the kernel acts on it.
    the clone as admitting for the router. The 60 s watch starts at publication, so a slow start can never use up the
    watch, and the watch never starts for a clone that was not published. For a scale-in, the watch starts when the
    victim is set to draining, and the victim **outlives the watch**: it stays at weight 0, its capacity still
-   counted in tenant usage and in the budget share, until **both** its drain has ended (open streams at zero, or
-   `drain_timeout_s = 120` passed) **and** the watch has confirmed the step. Only then is it removed. A victim whose
-   last stream ends at second 1 therefore waits, drained, until second 60.
+   counted in tenant usage and in the budget share, until **both** its drain has ended (open streams at zero, by
+   themselves or through the router's cut at `drain_timeout_s = 120`) **and** the watch has confirmed the step. Only
+   then is it removed. A victim whose last stream ends at second 1 therefore waits, drained, until second 60.
 4. **Revert.** A scale-out the watch reverts goes to draining at weight 0. The operation stays open, and the clone
    stays, until its open streams reach zero or `drain_timeout_s = 120` passes. Only then is it removed and the
    reservation released. A scale-in the watch reverts undrains the victim, which is still running and still
@@ -600,7 +608,10 @@ journal, which is written and synced before the kernel acts on it.
    exists. A reservation with no clone is released. A clone that was never published is removed. A published clone
    whose watch was open gets a fresh full watch. A scale-in victim whose watch was open also gets a fresh full watch
    and stays reserved at weight 0; it is removed only when its drain has ended and that watch has confirmed, both
-   checked again after the restart. A drain keeps its journaled start, so no stream is cut before 120 s.
+   checked again after the restart. A drain keeps its journaled start, so no stream is cut before 120 s, and the
+   router's cut ends the drain without removing a victim whose watch is open. A victim drained at T+0, on a kernel
+   stopped at T+50 and restarted at T+110, gets a watch to T+170; its remaining streams are cut at T+120 and it waits
+   in `DrainedWaitingWatch`; degradation at T+130 undrains it, and with none it is removed at T+170.
    A jail or instance carrying a replica mark with no operation and no record is an orphan: it is listed as draining,
    at weight 0, and removed once drained, and the journal says so.
 7. **Backoff after a revert.** A **successful** revert under persistent pressure does not invite the same step again
@@ -611,15 +622,17 @@ journal, which is written and synced before the kernel acts on it.
    carry the pressure.
 
 **Surge batches.** A surge step of `+k` (`1 < k ≤ surgeMaxStep`) is one operation with one `opId`, holding one
-sub-reservation and one sub-state per replica, each journaled before that replica is launched; the checks of §8.2 run
-once for the whole `k`. Each replica becomes ready on its own and is published when it does. One that misses the startup
-deadline or fails its restore is abandoned alone and its sub-reservation released, while its ready siblings stay
-published. The watch opens at the batch's first publication and closes 60 s after its last, so every published replica
-is watched for a full 60 s. On degradation in that window, every published replica of the batch reverts by a weight-0
-drain as in point 4, and every replica not yet published is abandoned. The batch closes when each replica is confirmed
-or gone. A reverted batch counts as one revert for the backoff, and after a restart each sub-state is reconciled as
-point 6 states. A batch in which no replica becomes ready closes as `abandoned`. The diagrams below and in §7.2 show one
-replica; a batch runs the same path per replica under one `opId`.
+sub-reservation and one sub-state per replica. The checks of §8.2 run once for the whole `k`, and every
+sub-reservation is in the entry synced before the write gate is released (point 1), so no other operation of the
+tenant can take a later sibling's capacity before that sibling launches. Each replica becomes ready on its own and is
+published when it does. One that misses the startup deadline or fails its restore is abandoned alone and its
+sub-reservation released, while its ready siblings stay published. The watch opens at the batch's first publication and
+closes 60 s after its last, so every published replica is watched for a full 60 s. On degradation in that window, every
+published replica of the batch reverts by a weight-0 drain as in point 4, and every replica not yet published is
+abandoned. The batch closes when each replica is confirmed or gone. A reverted batch counts as one revert for the
+backoff, and after a restart each sub-state is reconciled as point 6 states. A batch in which no replica becomes ready
+closes as `abandoned`. The diagrams below and in §7.2 show one replica; a batch runs the same path per replica under one
+`opId`.
 
 **Resizes.** A vertical `resize` is an operation too, with the same rules for admission, duplicates, backoff and
 freeze. Its journal entry, write order, watch, revert and restart recovery are in §7.4, because a resize changes a
@@ -753,17 +766,26 @@ crash and must journal everything a revert needs. It follows the operation rules
    desired sizes in tenant usage and in its node's budget share. A grow reserves the desired size before any write. A
    shrink keeps the prior size as its `revert_reservation`, so no other replica can claim the capacity a late revert
    needs.
-3. **Write in a safe order, and read back.** A grow raises the hard limit (`memory.max`, `limits.memory`) first, then
-   lowers the balloon target, then raises `cpu.max` or `limits.cpu`. A shrink lowers the balloon target first, lowers
-   `memory.high` and `memory.max` (or `limits.memory`) only once the host charge is under the new value, and lowers
-   the CPU limit last. A charge that is not under the new value within `balloonSettleSeconds` leaves the shrink not
-   reached: it closes as `abandoned` with no hard or CPU limit lowered, its reservation unchanged and the balloon
-   target set back as above, inside the reservation held. Every write is read back, and the kernel journals the
-   operation as `applied` once every setting reads as desired.
-4. **Watch.** The 60 s watch starts at `applied`. On degradation the kernel restores `prior_limits` in the reverse
-   direction's order, within the reservation it already holds, reads them back and journals the revert, which counts
-   for the backoff. A revert that cannot restore a setting freezes the group (`GroupFrozen`) with the larger size
-   still reserved.
+3. **Write in a safe order, and read back.** Firecracker's `amount_mib` is the memory the balloon holds, taken from
+   the guest: on a 4096 MiB VM, moving the guest from 3072 to 2048 MiB raises `amount_mib` from 1024 to 2048. A grow
+   raises `memory.max` and `memory.high` (or `limits.memory`) first, then deflates the balloon by lowering
+   `amount_mib`, then raises `cpu.max` or `limits.cpu`. A shrink inflates the balloon by raising `amount_mib` first,
+   lowers `memory.high` and `memory.max` (or `limits.memory`) only once the host charge (`memory.current`) is at or
+   below the new hard limit, and lowers `cpu.max` or `limits.cpu` last. A charge that is not under the new value within
+   `balloonSettleSeconds` leaves the shrink not reached: it closes as `abandoned` with no hard or CPU limit lowered, its
+   reservation unchanged and the balloon target set back as above, inside the reservation held. Every write is read
+   back, and the kernel journals the operation as `applied` once every setting reads as desired.
+4. **Watch and revert.** The 60 s watch starts at `applied`. On degradation the kernel first journals the operation
+   as `reverting`, synced, with its `opId`, target member, `prior_limits` and `revert_reservation`, and only then
+   issues the first reverse write. It restores `prior_limits` in point 3's order for the opposite direction: a
+   reverted shrink grows back (`memory.max` and `memory.high` raised, balloon deflated, CPU raised), a reverted grow
+   shrinks back (balloon inflated, memory limits lowered once the charge fits, CPU last). It stays within the
+   reservation it already holds, reads every setting back and journals the revert, which counts for the backoff. A
+   revert that cannot restore a setting freezes the group (`GroupFrozen`) with the larger size still reserved.
+   **A KV-capable member is never shrunk back:** lowering memory a grow raised is a shrink the guard above refuses.
+   When the revert of a KV-capable member's memory grow, or its rollback at restart (point 6), would lower a memory
+   setting the grow already raised, the kernel keeps every such setting and its reservation, restores CPU if CPU
+   grew, journals the operation `revert_blocked_kv` and freezes the group for the owner's review.
 5. **Release.** When the watch confirms a shrink whose verified figures above are journaled, one journal entry
    confirms the operation and releases the freed delta; only then is it available to another replica. When it
    confirms a grow, the desired size becomes the member's reservation in the same way.
@@ -771,9 +793,12 @@ crash and must journal everything a revert needs. It follows the operation rules
    from the host (`cpu.max`, `memory.high` and `memory.max`, the balloon target through `GET /balloon`, Incus
    `limits.cpu` and `limits.memory`) and compares it with the journaled `prior_limits` and `desired_limits`. An
    operation not yet journaled as `applied` is rolled back to `prior_limits`, whichever of its writes landed, and
-   closed as `abandoned`; that includes a crash right after the first live CPU or memory write. An `applied`
-   operation whose watch was open gets a fresh full watch with its reservation unchanged. A revert in progress is
-   completed. A setting that cannot be read back, or a prior memory limit the host charge no longer fits under,
+   closed as `abandoned`, unless point 4's rule keeps a KV-capable member's raised memory; that includes a crash right
+   after the first live CPU or memory write. An `applied` operation whose watch was open gets a fresh full watch with
+   its reservation unchanged: since `reverting` is synced first, no reverse write can have been issued. An operation
+   journaled as `reverting` is never watched again: the kernel completes the restoration idempotently, in point 4's
+   order and whichever reverse writes landed, with the larger size still reserved. A setting that cannot be read back,
+   an `applied` setting that no longer reads as desired, or a prior memory limit the host charge no longer fits under,
    freezes the group with the larger size still reserved.
 
 ## 8. Proposed Arca Kernel Surface
@@ -815,6 +840,7 @@ existing `active` groups do not change.
     "autonomy": "envelope",
     "elasticMode": "horizontal",
     "allowanceEpoch": 2,
+    "priorMembers": ["node-a-id", "node-b-id"],
     "minReplicas": 2,
     "maxReplicas": 8,
     "perNode": { "min": 1, "max": 4 },
@@ -858,8 +884,10 @@ the allowance is the second line, for a node that acts on a stale view.
 change nodes hold different records and the sum of their allowances can pass the bound. Take a group capped at eight
 moving from `4 + 4` on nodes A and B to `2 + 2 + 2 + 2` on A, B, C and D: a stale B at 4 beside A, C and D at 2 each
 would allow 10. The envelope therefore carries `allowanceEpoch`, a counter that every card of one change shares and
-that only grows. A node keeps the allowance it has been **granted** apart from the one it may **spend**, and both
-apart from what it **holds**:
+that only grows, and `priorMembers`, the node ids of the roster the change starts from. Both are in the digest, so
+every card of one change binds the same old roster. The group's first card omits `priorMembers`; every later card
+carries it, equal to the nodes of `members` when the roster does not change. A node keeps the allowance it has been
+**granted** apart from the one it may **spend**, and both apart from what it **holds**:
 
 - **Held count.** Everything the node could still be running for the group: its declared member, its active clones,
   its draining clones (a scale-in victim waiting for its watch included) and the replicas of every open operation.
@@ -878,25 +906,40 @@ apart from what it **holds**:
 
 1. **Tighten at once.** A card that lowers the node's allowance or share takes effect when it is spent. Clones above
    the new maximum are drained under that card, as the owner's action rather than an autonomous step, and the node
-   refuses every scale-out until they are gone and it has retired.
+   refuses every scale-out until they are gone and it has retired. A raised rate is checked against what the node
+   holds before it takes effect (Budget, below).
 2. **Release only what is retired.** Room passes to another node only against counts and shares that are retired:
-   by admitting a joining node's declared member, or by activating a raised allowance or share. Before a join the
-   kernel reads every node of the **old roster**; before an activation, every node of the **old roster and of the
-   new roster**. Each must report its retirement into this change's envelope, matched by `allowanceEpoch` and digest,
-   or, for a node that left, its tombstone (point 4). An unreadable node, an older epoch, or a missing or mismatched
-   retirement releases nothing: the joining member is refused, or the raised allowance and share keep their old
-   values. Activation is journaled. It is not a scale step and cannot happen during a partition.
-3. **Join inside the room left.** A card that adds members is refused unless point 2 holds and the existing members'
-   ceilings, read at card time, plus one per joining member stay within `maxReplicas`, and their held rates plus each
-   joining node's `perNode.min × replicaUsdPerHour` stay within `budget.maxHourlyUsd`. Every existing member must be
-   readable, or the card fails closed. A joining node's spendable maximum is its declared member alone until
-   activation.
-4. **Leave through retirement.** A node leaves through its own card, which drains and removes its clones and takes
-   its declared member out of the group. Its entry stays, as `leaving`, until it has retired to 0; it then keeps a
-   tombstone with that retirement for peers to read. Until the remaining members have read it, the departed node's
-   count and share stay counted at its last ceiling and pass to no one. A departed node that cannot be read releases
-   nothing: the remaining members keep their old allowances and the group runs at its old size, which is safe and
-   only cannot grow.
+   by admitting a joining node's declared member, or by activating a raised allowance or share. A node of
+   `priorMembers` spends its card at once, so that it can tighten and retire under it. A joining node, one not in
+   `priorMembers`, refuses its card until every node of **`priorMembers`** reports its retirement into this change's
+   envelope, matched by `allowanceEpoch` and digest, or, for a node that left, its tombstone (point 4); it never waits
+   on another joining node. An activation reads every node of `priorMembers` and of `members` the same way. An
+   unreadable node, an older epoch, or a missing or mismatched retirement releases nothing: the joining member is
+   refused, or the raised allowance and share keep their old values. Activation is journaled. It is not a scale step
+   and cannot happen during a partition.
+3. **Join inside the room left.** A card that adds members is refused unless point 2 holds and the ceilings of the
+   nodes of `priorMembers`, read at card time, plus one per joining member stay within `maxReplicas`, and their rate
+   ceilings, `max(held rate, spendable share)`, plus each joining node's `perNode.min × replicaUsdPerHour` stay within
+   `budget.maxHourlyUsd`. Every node of `priorMembers` must be readable, or the card fails closed. A joining node's
+   spendable maximum is its declared member alone until activation.
+4. **Leave through retirement.** A node leaves through its own `group_retire` card, a proposed verb that is
+   passkey-only like `group_create` and carries the successor envelope's `allowanceEpoch` and digest, so the leaving
+   node's retirement and tombstone are bound to that change. Plain `group_remove` binds only the current record's
+   `id` and digest (`crates/arca/src/group/mod.rs:295-298`) and is refused for an elastic group. The card drains and
+   removes the node's clones and withdraws its declared member, each under point 5. Its entry stays, as `leaving`, until
+   it has retired to 0; it then keeps a tombstone with that retirement for peers to read. Until the remaining members
+   have read it, the departed node's count and share stay counted at its last ceiling and pass to no one. A departed
+   node that cannot be read releases nothing: the remaining members keep their old allowances and the group runs at its
+   old size, which is safe and only cannot grow.
+5. **Keep the serving floor.** A leaving node withdraws a serving replica, clone or declared member, only once it
+   reads every staying node (in both `priorMembers` and `members`) on this change's `allowanceEpoch` and digest, and
+   those nodes alone serve at least `minReplicas`, counting declared members and clones whose watch has confirmed.
+   Until then it keeps serving, and an unreadable staying node lets it withdraw nothing. While a node of
+   `priorMembers` that is not in `members` has no tombstone, the staying nodes take no scale-in, so the count it read
+   cannot fall. They reach that count by scale-out inside the room they may spend before activation, the lower of
+   their current and successor allowances and shares. A card that removes a member is therefore refused unless those
+   spendable maxima sum to at least `minReplicas`, and it cannot lower `minReplicas`: the owner first widens that
+   room, or lowers `minReplicas`, in an earlier change.
 
 So `4 + 4 → 2 + 2 + 2 + 2` never passes through 10, whether the owner signs it as one change or as tighten-then-join:
 C and D are admitted only after A and B have both retired to 2 under the envelope that adds them. **Join mid-drain:**
@@ -906,8 +949,12 @@ retired, so the join card is refused. Once both have, it reads `2 + 2 + 1 + 1 = 
 allowances of 2 only when all four nodes report retirement into the envelope: `2 + 2 + 2 + 2 = 8`. A partition that
 hides B before it retires keeps C and D out, and A and B alone stay within their ceilings of 4 each. **Removal with an
 unreadable holder:** for `2 + 2 + 2 + 2 → 4 + 4`, A and B rise to 4 only after reading C's and D's tombstones at 0.
-While C cannot be read, A and B stay at 2, and C's replica and budget shares pass to no one. Budget shares are
-allowances too and follow the same rules. A card whose `allowanceEpoch` is lower than the node's current one is refused.
+While C cannot be read, A and B stay at 2, and C's replica and budget shares pass to no one. **Joins read the old
+roster only:** for `{A, B} → {A, B, C, D}`, C reads A and B and joins before D does; for `{A, B, E} → {A, B, C}`, C
+also reads E, which is in `priorMembers`, and stays out until E's tombstone. **Leaving above the floor:** from four
+nodes at `1..2` with `minReplicas` 4 to A and B at `2..4`, the card passes because A and B may already spend 2 each,
+and C and D keep serving until A and B each serve two confirmed replicas. Budget shares are allowances too and follow
+the same rules. A card whose `allowanceEpoch` is lower than the node's current one is refused.
 
 **Tenant caps.** Tenant caps are per node, so a card is checked against the caps on its own node, as one
 prospective total through the existing `caps_exceeded` (`crates/arca/src/tenants.rs:566-667`):
@@ -918,19 +965,25 @@ prospective total through the existing `caps_exceeded` (`crates/arca/src/tenants
   member, every clone (active, draining or pending) and every open reservation of the group. Each is taken out once,
   so nothing the group already holds is counted again. `used` already takes an instance to leave out
   (`crates/arca/src/tenants.rs:566-583`); here it leaves out the group's whole set.
-- **Prospective group usage** is what the node may hold under the card. In CPU and memory it is
-  `max(held count, perNode.max) × (max(replica, band ceiling) + VMM overhead)`, where the VMM overhead is the fixed
-  per-jail allowance for a Firecracker replica and 0 for a container; the held count enters only while a tightened
-  node still holds more than its new maximum. It adds that many instances and as many root disks at the replica's
-  root size, and the declared member's own `data` volume exactly as its record declares it (the record's `data`
-  field, `crates/arca/src/service.rs:462`, of type `Data`, `crates/arca/src/service.rs:124-132`), so a
-  `verticalOnly` member with a data volume keeps its storage charge.
+- **Prospective group usage** is what the node may hold under the card. In CPU and memory, each replica the node
+  holds counts at `max(its reservation, slot) + VMM overhead`, and each of the `max(0, perNode.max − held count)`
+  further slots at `slot + VMM overhead`. The slot is the card's `max(replica, band ceiling)`; a held replica's
+  reservation is what it holds now, for an open resize the larger of its prior and desired sizes; the VMM overhead is
+  the fixed per-jail allowance for a Firecracker replica and 0 for a container. A held replica is never priced at a
+  smaller successor slot: a band cut frees nothing until a resize has verified it. The sum adds
+  `max(held count, perNode.max)` instances and as many root disks at the replica's root size, and the declared
+  member's own `data` volume exactly as its record declares it (the record's `data` field,
+  `crates/arca/src/service.rs:462`, of type `Data`, `crates/arca/src/service.rs:124-132`), so a `verticalOnly` member
+  with a data volume keeps its storage charge.
 
 Take one declared member and three clones at 2 GiB on a tenant capped at 8 GiB, with `perNode.max` 4 and a 2 GiB band
 ceiling, as containers. Unaffected usage is `8 − 8 = 0` GiB and prospective usage is `4 × 2 = 8` GiB, so a card that
 changes only the rates fits at the cap; subtracting the declared member alone would have read `6 + 8 = 14` GiB and
 refused an envelope that already fits. As Firecracker replicas the same sum carries each jail's VMM overhead in both
 the usage it takes out and the usage it adds, so the card fits exactly when the caps already hold the four jails.
+A band cut is priced against what is held: a member in an open shrink watch (2 GiB now, `revert_reservation` 4 GiB)
+and a clone at 4 GiB under an 8 GiB cap, with a card that cuts the band ceiling to 2 GiB and raises `perNode.max` to
+4, read `4 + 4 + 2 × 2 = 12` GiB, so the card is refused until both have shrunk and their watches have confirmed.
 
 Today `used` sums service records only (§3), and clones are recorded under the group entry. The slice that creates
 clones extends it:
@@ -943,7 +996,8 @@ clones extends it:
   reservation becomes the clone's own usage in the same journal entry, so it is never counted twice.
 
 Every `group_scale` step and every resize re-checks its delta against the **current** caps with `caps_exceeded` while
-it holds the kernel write gate, and journals its reservation before it creates or resizes anything. A cap cut, or a
+it holds the kernel write gate, and journals its reservation, for a surge batch every sub-reservation, before it
+releases the gate and before it creates or resizes anything. A cap cut, or a
 service created since the card, is therefore seen at the step.
 
 **Budget.** The kernel reads no price list. The card carries the group's `budget.maxHourlyUsd` and, for each node, the
@@ -954,7 +1008,16 @@ node's held rate, its active, draining and pending replicas times its rate, woul
 maximum is thus the lesser of its activated allowance and `floor(share ÷ rate)`, and the card shows it. Take a `$4`/h
 ceiling split `$2`/h per node, with replicas at `$1.25`/h: each node holds one replica, because a second would cost
 `$2.50`/h on that node. Replica counts alone would have let a fourth `$1.25`/h replica in under spare replica slots. The
-supervisor still enforces the fleet-wide ceiling across nodes with its live prices. Because `GroupCreate` is already
+supervisor still enforces the fleet-wide ceiling across nodes with its live prices.
+
+A card never prices what a node already holds past an approved share. A card that raises a node's
+`replicaUsdPerHour` is refused unless the new rate times its held count (declared member, active, draining and
+pending replicas, open operations included) fits both its new share and the share it may spend now, since a raised
+share waits for activation. A lowered share or allowance needs no such check: at an unchanged rate the node already
+fits its old share, and what it gives up passes to no one until it retires (point 1 above). Take shares of `$4`/h and
+`$1`/h under a `$5`/h ceiling, with A holding four replicas and B one at `$1`/h: raising only A's rate to `$2`/h keeps
+the shares at `$5` and both minimums fit, but A would hold `$8`/h against its `$4`/h share and the group `$9`/h, so
+the card is refused; the owner first lowers A's allowance and lets it retire. Because `GroupCreate` is already
 passkey-only, every envelope change, rates and shares included, needs the passkey with no new approval path.
 
 **`group_scale`** (new verb, writes). It runs without a card only when the envelope's `autonomy` is `"envelope"`
@@ -981,9 +1044,9 @@ Before acting, the kernel refuses when any of these fails:
   this node.
 - A `step` needs `elasticMode` `"horizontal"`. A `resize` stays inside `band`, names its target member, and a
   `resize` that lowers memory on a KV-capable replica meets the guard of §7.4.
-- `|step|` is exactly 1 when `gear` is `"normal"`, whatever the record holds: the card already refuses any `maxStep`
-  other than 1, and the kernel checks the contract's bound again here. A `step` above 1 needs `gear` `"surge"`, a
-  positive `step` and at most `surgeMaxStep`, and runs as one batch (§7.3.5).
+- The `step` is legal for its `gear` by the table of §7.3.5, whatever the record holds: `-1` or `+1` in `"normal"`,
+  and `+1` to `surgeMaxStep` in `"surge"`, which refuses every `step ≤ 0`. A surge `step` above 1 runs as one batch
+  (§7.3.5).
 - After the step the node keeps at least `perNode.min` replicas serving, and its held count, draining replicas and
   open operations included, stays at or below its spendable maximum.
 - The node's held rate after the step (active, draining and pending replicas, times its approved rate) stays within
@@ -992,13 +1055,15 @@ Before acting, the kernel refuses when any of these fails:
 - For a scale-out, the host's own PSI and free memory can hold the new replica.
 - The `victim` is a clone, past `minReplicaUptimeSeconds` and not draining, and a scale-in names exactly one.
 - The peer view is fresh and shows every member readable, on the same `allowanceEpoch` and not frozen. For a
-  scale-in, no member's last step falls within `scaleInCooldownSeconds` (§7.3.2).
+  scale-in, no member's last step falls within `scaleInCooldownSeconds` (§7.3.2), and no node that is leaving lacks
+  its tombstone (point 5 above).
 - No revert backoff in the step's direction is running, and the group is not frozen.
 
 `traceId` ties the step to the supervisor's audit trace. Deduplication is by `opId`: every retry of one intended step
 reuses it, just as the supervisor's `Nats-Msg-Id` deduplicates on its own stream. The supervisor reads an operation's
-state (`reserved`, `published` or for a resize `applied`, `confirmed`, `reverted`, `abandoned`, and per replica for
-a surge batch) by calling again with the same `opId`, or through `group_status`.
+state (`reserved`, `published` or for a resize `applied` and `reverting`, `confirmed`, `reverted`,
+`revert_blocked_kv`, `abandoned`, and per replica for a surge batch) by calling again with the same `opId`, or through
+`group_status`.
 
 **`replica_signals`** (new verb, read-only, Viewer scope). It returns each local replica's `node_cross_checked`
 signals with source, replica and measurement time, and names each missing signal with its reason.
@@ -1022,14 +1087,14 @@ them adds an ownership rule, a replica mark under the group entry and that rule'
 |---|---|---|
 | **E0** | This RFC | Citations resolve at `dev`; Mermaid parses; no Rust change |
 | **E1** | Per-replica host signals: cgroup `memory.pressure` `some avg10`, working-set ratio, `cpu.stat` throttling; `replica_signals`, with `kv_cache_usage_pct` and `prefix_cache_hit_ratio` reported missing, and `kv_cache_usage_pct` not applicable on a replica the host verifies is not KV-capable | Fixture tests through the existing `avg10` parser; a stale reading reports missing; no input path from a guest; no signal derived from VRAM bytes or TTFT; not applicable decided from host configuration only |
-| **E2** | `arca.group` `Mode::Elastic` and `envelope` in the record, card rows and digest: `elasticMode`, `allowanceEpoch`, per-node allowances, budget shares and rates; retirement records and tombstones | Existing `active` digests unchanged; envelope changes the digest; per-node bounds that do not sum inside `[minReplicas..maxReplicas]` refused; `perNode.min < 1` refused; `maxStep` other than 1 refused; `unaffected usage + prospective group usage` above the local tenant caps refused, VMM overhead counted per jail; **rate-only card at the cap:** one member and three clones at 2 GiB under an 8 GiB cap accepted, never read as `6 + 8 = 14` GiB; **data-bearing member:** a `verticalOnly` member's data volume counted once in the prospective disk, and refused when it and the allowance pass the disk cap; shares above the group ceiling, or a share below `perNode.min × rate`, refused; `horizontal` refused for a member with a data volume; a lower `allowanceEpoch` refused; **join mid-drain:** a join card refused while A, tightened to 2, still holds 4, and accepted once every existing member has retired into its envelope; **removal with an unreadable holder:** a raised allowance or share stays at its old value while a departed node cannot be read; a join card refused when an existing member is unreadable; a retirement under another envelope's digest releases nothing; older peer reads the group not formed |
-| **E3** | `group_scale` for container replicas **in dry-run**, with the **room checks** of §8.2: the `opId` journal and duplicates, `elasticMode`, held counts and ceilings, activation and retirement, tenant caps with clones and reservations, budget shares, host room, and the peer view with its degraded refusal; against a fake Incus in tests. The live verb journals the plan and changes nothing; Tier 1 writes stay off | Every room refusal tested; duplicate `opId` returns the first outcome; a degraded peer view refuses both directions; **join mid-drain** and **removal with an unreadable holder** repeated through activation; **mixed-generation partition:** with B stale on the old epoch at 4 and then unreadable, C and D are never admitted, every node refuses steps, and the group's replica total stays at most 8; anchor and declared members never chosen; scale to 0 impossible; no Incus write in dry-run |
+| **E2** | `arca.group` `Mode::Elastic` and `envelope` in the record, card rows and digest: `elasticMode`, `allowanceEpoch`, per-node allowances, budget shares and rates, `priorMembers`; retirement records and tombstones; the passkey-only `group_retire` card | Existing `active` digests unchanged; envelope and `priorMembers` change the digest; `group_remove` refused on an elastic group; per-node bounds that do not sum inside `[minReplicas..maxReplicas]` refused; `perNode.min < 1` refused; `maxStep` other than 1 refused; `unaffected usage + prospective group usage` above the local tenant caps refused, VMM overhead counted per jail; **rate-only card at the cap:** one member and three clones at 2 GiB under an 8 GiB cap accepted, never read as `6 + 8 = 14` GiB; **band cut with a count increase:** with a member in an open shrink watch (`revert_reservation` 4 GiB) and a clone at 4 GiB under an 8 GiB cap, a card for a 2 GiB band ceiling at `perNode.max` 4 is refused (`4 + 4 + 2 × 2 = 12` GiB); **rate-only spend:** shares `$4` and `$1` under `$5`, four and one replicas held at `$1`/h, a card raising A's rate to `$2`/h refused, beside the accepted tenant-memory card above; **data-bearing member:** a `verticalOnly` member's data volume counted once in the prospective disk, and refused when it and the allowance pass the disk cap; shares above the group ceiling, or a share below `perNode.min × rate`, refused; `horizontal` refused for a member with a data volume; a lower `allowanceEpoch` refused; **join mid-drain:** a join card refused while A, tightened to 2, still holds 4, and accepted once every existing member has retired into its envelope; **removal with an unreadable holder:** a raised allowance or share stays at its old value while a departed node cannot be read; a join card refused when an existing member is unreadable; a retirement under another envelope's digest releases nothing; **old roster:** for `{A, B} → {A, B, C, D}` C joins before D, and for `{A, B, E} → {A, B, C}` C is refused while E is unreadable or has no tombstone; **leaving floor:** a card removing a member refused when the staying nodes' spendable maxima before activation sum below `minReplicas`, or when it lowers `minReplicas`; older peer reads the group not formed |
+| **E3** | `group_scale` for container replicas **in dry-run**, with the **room checks** of §8.2: the `opId` journal and duplicates, `elasticMode`, held counts and ceilings, activation and retirement, tenant caps with clones and reservations, budget shares, host room, and the peer view with its degraded refusal; against a fake Incus in tests. The live verb journals the plan and changes nothing; Tier 1 writes stay off | Every room refusal tested; duplicate `opId` returns the first outcome; a degraded peer view refuses both directions; **join mid-drain** and **removal with an unreadable holder** repeated through activation; **mixed-generation partition:** with B stale on the old epoch at 4 and then unreadable, C and D are never admitted, every node refuses steps, and the group's replica total stays at most 8; **serving floor on leave:** four nodes at `1..2` with `minReplicas` 4 moving to A and B at `2..4`, with the supervisor idle and again with A's replacement interrupted before its watch confirms, C and D keep serving and the group never serves fewer than 4; **old roster** of E2 repeated through admission; anchor and declared members never chosen; scale to 0 impossible; no Incus write in dry-run |
 | **E4** | Firecracker service replica classes: snapshot before secrets, reflink restore, identity request then settings and secrets over vsock, per-jail `cpu.max`, `memory.high` and `memory.max` with VMM overhead; jails in tenant usage | Fake-helper tests in `crates/arca-runners/src/firecracker/fake.rs`; snapshot holds no secret; reflink reported; cgroup files written; **abrupt allocation:** a replica that grows past the RSS watermark and stays below `memory.max` closes admission at the next RSS sample, before `avg10` reaches `5.0`; one that jumps from below the watermark to `memory.max` between two samples, which both sampled signals miss, is asserted on **containment**: the overrun stops at its own `memory.max` and no neighbour is touched; **stale sample:** an old PSI reading counts as missing and closes admission |
-| **E5** | Drain-aware status: the lifecycle record the router reads, `draining` and `drained` in `group_status`, a drained scale-in victim shown waiting for its watch, alert suppression, 120 s drain timeout, drain recovery on restart | A draining replica is never reported down, including one with a TCP-only health check; no stream is cut before 120 s, across a kernel restart; the timeout stops the replica once |
-| **E6** | Passkey and autonomy hardening, with the **pacing and approval checks** of §8.2: `TenantCapsSet` passkey-only; the step bound (`±1` in the normal gear, a positive surge batch up to `surgeMaxStep`); minimum uptime, cooldown and revert backoff; `GroupFrozen` after a failed revert or three consecutive reverts, and its propagation through the peer view; `service_reconfigure` refuses effective limits outside the band on an elastic member | A terminal approval of `tenant_caps_set` is refused; a normal step of `±2` refused even against a record that carried `maxStep: 2`; a surge scale-in refused; a frozen group refuses `group_scale` until a new card; backoff doubles per consecutive revert and resets on a confirmed step; `service_reconfigure` outside the band on a member is refused, inside it is accepted; **legacy call:** `service_reconfigure` with `limits` omitted on a member whose current template renders limits outside the band is refused |
-| **E7** | Vertical, card-approved only, through the resize protocol of §7.4 (journal first, larger size held, safe write order, readback, watch, revert, restart recovery): live CPU and memory limits for containers; balloon and `cpu.max` for stateful microVMs; the KV-capable no-shrink guard. Tier 1 `resize` stays off until E9 | Read-back equals applied with no restart; balloon calls match the pinned v1.18.0 API, and **API readback alone does not pass**; **working-set illusion:** a falling working-set estimate with `memory.current` unchanged releases no reservation; capacity is released only after the smaller `memory.max` is written and read back, `memory.current` is under it, the transition is journaled and the watch confirms; **non-cooperating guest:** a guest whose driver does not inflate keeps its previous reservation and `memory.max`, the resize is reported not reached, and the target moves back only within the held reservation; host PSI never raises a reservation; **crash after a live write:** a kernel killed right after the `cpu.max` or `memory.max` write, or between the `memory.max` write and the accounting entry, recovers to `prior_limits` or to its journaled state, with no capacity credited before it is journaled; **late degradation:** degradation at T+30 s after a memory shrink restores the prior limit within the held `revert_reservation`, which no other replica could claim meanwhile; **abrupt allocation** in a ballooned guest meets `memory.high`, then its own `memory.max`, never a neighbour; **stale sample** counts as missing; **KV guard:** a CPU-only microVM the host verifies as not KV-capable shrinks through its balloon and cgroup limits, and a GPU or KV-capable replica with `kv_cache_usage_pct` missing refuses the shrink |
+| **E5** | Drain-aware status: the lifecycle record the router reads, `draining` and `drained` in `group_status`, a drained scale-in victim shown waiting for its watch, alert suppression, 120 s drain timeout, drain recovery on restart | A draining replica is never reported down, including one with a TCP-only health check; no stream is cut before 120 s, across a kernel restart; at 120 s the router cuts the remaining streams once, which ends the drain and never stops a scale-in victim whose watch is open; **interrupted watch:** a victim drained at T+0 on a kernel stopped at T+50 and restarted at T+110 is cut at T+120, shown waiting for its watch, and not stopped before T+170 |
+| **E6** | Passkey and autonomy hardening, with the **pacing and approval checks** of §8.2: `TenantCapsSet` passkey-only; the step table of §7.3.5 (`±1` in the normal gear, `+1` to `surgeMaxStep` in the surge gear); minimum uptime, cooldown and revert backoff; `GroupFrozen` after a failed revert or three consecutive reverts, and its propagation through the peer view; `service_reconfigure` refuses effective limits outside the band on an elastic member | A terminal approval of `tenant_caps_set` is refused; **step table:** a normal step of `0` or `±2` refused even against a record that carried `maxStep: 2`, and with `gear` `surge` a `step` of `-1`, `0` or `surgeMaxStep + 1` refused while `+1` and `surgeMaxStep` pass; a frozen group refuses `group_scale` until a new card; backoff doubles per consecutive revert and resets on a confirmed step; `service_reconfigure` outside the band on a member is refused, inside it is accepted; **legacy call:** `service_reconfigure` with `limits` omitted on a member whose current template renders limits outside the band is refused |
+| **E7** | Vertical, card-approved only, through the resize protocol of §7.4 (journal first, larger size held, safe write order, readback, watch, revert, restart recovery): live CPU and memory limits for containers; balloon and `cpu.max` for stateful microVMs; the KV-capable no-shrink guard. Tier 1 `resize` stays off until E9 | Read-back equals applied with no restart; balloon calls match the pinned v1.18.0 API, and **API readback alone does not pass**; **balloon direction:** on a 4096 MiB VM a shrink from 3072 to 2048 MiB raises `amount_mib` from 1024 to 2048 before any limit is lowered, a grow back lowers it from 2048 to 1024 only after `memory.max` and `memory.high` are raised, and `memory.high`, `memory.max`, `cpu.max` and `GET /balloon` read back as desired in both directions; **working-set illusion:** a falling working-set estimate with `memory.current` unchanged releases no reservation; capacity is released only after the smaller `memory.max` is written and read back, `memory.current` is under it, the transition is journaled and the watch confirms; **non-cooperating guest:** a guest whose driver does not inflate keeps its previous reservation and `memory.max`, the resize is reported not reached, and the target moves back only within the held reservation; host PSI never raises a reservation; **crash after a live write:** a kernel killed right after the `cpu.max` or `memory.max` write, or between the `memory.max` write and the accounting entry, recovers to `prior_limits` or to its journaled state, with no capacity credited before it is journaled; **late degradation:** degradation at T+30 s after a memory shrink restores the prior limit within the held `revert_reservation`, which no other replica could claim meanwhile; **crash during a revert:** a kernel killed before `reverting` is synced finds every setting as desired and opens a fresh watch, and one killed after it, before or after the first reverse write lands, completes the restoration on restart with the larger size reserved and no new watch; **KV grow revert:** degradation after a memory grow of a KV-capable member keeps the larger memory and its reservation, restores CPU, and ends `revert_blocked_kv` with the group frozen; **abrupt allocation** in a ballooned guest meets `memory.high`, then its own `memory.max`, never a neighbour; **stale sample** counts as missing; **KV guard:** a CPU-only microVM the host verifies as not KV-capable shrinks through its balloon and cgroup limits, and a GPU or KV-capable replica with `kv_cache_usage_pct` missing refuses the shrink |
 | **E8** | Audit journal: one line per step with `opId`, `traceId`, before and after counts, gear and the kernel's own readings | Each line is at most 16 KiB; a test proves no request or response body is ever written |
-| **E9** | **Enable Tier 1 writes** for the replica kinds whose slices have landed: container clones (E3), Firecracker clones (E4) and in-band `resize` (E7). It lands only after E5, E6 and E8 | Real create, drain and remove; a kernel killed after the reservation, after the launch, after publication and mid-drain recovers as §7.3.5 states; a reverted scale-out drains at weight 0 until streams end or 120 s pass; **scale-in watch:** a victim whose streams reach zero at second 1, with degradation injected at second 20, is still present and reserved and returns to admitting with no cold boot, and with no degradation it is removed only after the watch confirms; **surge batch:** with one replica missing its deadline, the ready ones are published, and on injected degradation every published one drains at weight 0 and the rest are abandoned; budget-share refusal at `$1.25`/h; **join mid-drain**, **removal with an unreadable holder** and the mixed-generation partition case of E3 repeated with real replicas; **Tier 1 resize:** the crash after a live write and the late degradation at T+30 s of E7 repeated through `group_scale`; rollback on injected health failure |
+| **E9** | **Enable Tier 1 writes** for the replica kinds whose slices have landed: container clones (E3), Firecracker clones (E4) and in-band `resize` (E7). It lands only after E5, E6 and E8 | Real create, drain and remove; a kernel killed after the reservation, after the launch, after publication and mid-drain recovers as §7.3.5 states; a reverted scale-out drains at weight 0 until streams end or 120 s pass; **scale-in watch:** a victim whose streams reach zero at second 1, with degradation injected at second 20, is still present and reserved and returns to admitting with no cold boot, and with no degradation it is removed only after the watch confirms; **interrupted watch:** the T+0 drain, T+50 kill and T+110 restart of E5 with degradation at T+130 returns the victim to admitting with no cold boot, and without it removes the victim at T+170; **surge batch:** with one replica missing its deadline, the ready ones are published, and on injected degradation every published one drains at weight 0 and the rest are abandoned; a tenant operation admitted after the batch cannot take a later sibling's journaled capacity before that sibling launches; budget-share refusal at `$1.25`/h; **join mid-drain**, **removal with an unreadable holder** and the mixed-generation partition case of E3 repeated with real replicas; **Tier 1 resize:** the crash after a live write, the crash during a revert and the late degradation at T+30 s of E7 repeated through `group_scale`; rollback on injected health failure |
 
 E3 owns the room checks and E6 the pacing and approval checks; together they are every refusal of §8.2, and each is
 tested in the slice that owns it. Neither enables a write.
@@ -1043,17 +1108,17 @@ replica: until then the safety gates of E5, E6 and E8 are prerequisites, not fol
 |---|---|---|---|
 | Flapping or oscillation | Steps against the band, soaks, cooldown and precedence | Refuses a scale-in inside `scale_in_cooldown_s` of its own last step, or of any member's last step once its peer view shows it (within `peerViewMaxAgeSeconds`), a victim younger than `min_replica_uptime_s`, any step while an operation is open, and a same-direction step during revert backoff | For a `±1` step on the concurrency trigger alone the `0.70` / `0.25` band cannot reverse a step; the soaks, uptime, cooldown and precedence cover the rest (§7.3.2) |
 | Stale, spoofed or unmeasurable metrics | Source tag, timestamp, host cross-check | Self-reported sources dropped; a stale or failed cross-check counts as missing; KV occupancy and prefix hits stay missing rather than derived; missing data never causes a scale step, halves or holds the free tier, and closes admission when it is a watermark | Only `router` and `node_cross_checked` drive allocation |
-| Partial drain timeout | Open streams still above 0 at 120 s | Stops the replica once at `drain_timeout_s`; the journal records the cut; affinity moves those sessions | No open stream is cut before 120 s |
+| Partial drain timeout | Open streams still above 0 at 120 s | The router closes the remaining streams once at `drain_timeout_s`, which ends the drain; the journal records the cut; the kernel then removes the replica, a scale-in victim only once its watch, a recovered one included, confirms; affinity moves those sessions | No open stream is cut before 120 s; the cut never removes a victim whose watch is open |
 | Supervisor outage | No calls; signals stop arriving | Fail-static: count, envelope and caps held; admission caps, drain timeouts and open watches keep running locally | Never scale to 0; the anchor stays |
 | Peer partition or degraded group | A peer unreadable over `linkedHosts`, or a peer view older than `peerViewMaxAgeSeconds` | Refuses every autonomous step in both directions once its view shows the partition, at most `peerViewMaxAgeSeconds` after it began; admits no joining member and activates no raised allowance or share; admission, open drains, open watches and reverts of its own last step continue locally | Ceilings sum inside `[minReplicas..maxReplicas]` across mixed generations, so a step taken before the view turns stale still fits the node's own allowance and neither group bound is crossed |
-| Membership change while a node still drains, holds an open operation or cannot be read | Ceilings and retirement records read across the old and new rosters | Counts every node at its ceiling; admits a joining member, or activates a raised allowance or share, only after every node of the old roster (and, for activation, the new roster) reports retirement into the change's envelope; an unreadable holder releases nothing | No replica or dollar share is spent twice across old and new rosters |
+| Membership change while a node still drains, holds an open operation or cannot be read | Ceilings and retirement records read across `priorMembers` and `members` | Counts every node at its ceiling; admits a joining member, or activates a raised allowance or share, only after every node of `priorMembers` (and, for activation, of `members`) reports retirement into the change's envelope; an unreadable holder releases nothing; a leaving node keeps serving until the staying nodes serve `minReplicas` | No replica or dollar share is spent twice across old and new rosters; a departure never takes the group below `minReplicas` |
 | Step degrades the set | Health, PSI or router pressure within 60 s of publication, or of a scale-in victim's drain | Reverts its own step: drains the clone at weight 0 and removes it once streams end or 120 s pass, or undrains the victim, which is still present and reserved until its watch confirms; doubles the revert backoff | At most one open operation per group on each node; no stream cut before 120 s; a scale-in victim outlives its watch |
-| Resize interrupted or degrades | An open resize in the journal at boot, or degradation within 60 s of `applied` | Reads every setting back; rolls an unapplied resize back to `prior_limits`; restores `prior_limits` on degradation within the held `revert_reservation`; freezes the group on a setting it cannot restore | A revert never needs capacity another replica took; nothing is credited before the watch confirms |
+| Resize interrupted or degrades | An open resize in the journal at boot, or degradation within 60 s of `applied` | Reads every setting back; rolls an unapplied resize back to `prior_limits`; on degradation syncs `reverting`, then restores `prior_limits` within the held `revert_reservation`; completes a `reverting` resize at boot with no new watch; keeps a KV-capable member's raised memory and freezes as `revert_blocked_kv`; freezes the group on a setting it cannot restore | A revert never needs capacity another replica took; nothing is credited before the watch confirms |
 | Clone never becomes ready | Startup deadline passes before health and the guard clear | Removes the unpublished clone and releases its reservation; counts as a revert for the backoff | A clone carries traffic only once ready |
 | Kernel restarts mid-step | Open operations in the local journal at boot | Reconciles before accepting calls: releases bare reservations, removes unpublished clones, restarts open watches with scale-in victims still reserved, resumes drains from their journaled start, recovers open resizes from their read-back settings, drains orphans | Every external effect has a journaled operation; a duplicate `opId` never starts a second step |
 | Repeated reverts under persistent pressure | Consecutive reverts in one direction | Backoff from 180 s doubling to 3600 s; the third consecutive revert freezes the group | No scale-out, revert, scale-out loop |
 | Rollback fails | The revert step errors | Journals `rollback_failed`, alerts, freezes the group (`GroupFrozen`) until a new passkey card; peers refuse steps too once their view shows the freeze, within `peerViewMaxAgeSeconds` | No second automatic action on a group in an unknown state |
-| Budget exhausted | The node's held rate (active, draining and pending replicas times its approved rate) reaches its share; the supervisor at `budget.maxHourlyUsd` fleet-wide | Refuses any step past the node's share even with spare replica slots; the supervisor stops calling past the group ceiling; best-effort AIMD falls to 0; paid admission answers retryable at the cap | Approved shares sum within the group ceiling, so dollars, not only counts, are bounded; saturation shows as refusals, never as OOM |
+| Budget exhausted | The node's held rate (active, draining and pending replicas times its approved rate) reaches its share; the supervisor at `budget.maxHourlyUsd` fleet-wide | Refuses any step past the node's share even with spare replica slots, and any card whose raised rate prices what the node holds past its share; the supervisor stops calling past the group ceiling; best-effort AIMD falls to 0; paid admission answers retryable at the cap | Approved shares sum within the group ceiling, so dollars, not only counts, are bounded; saturation shows as refusals, never as OOM |
 | Snapshot invalid after a host update | Snapshot key mismatch | Remakes the class in the background; cold-boots meanwhile and says so | A snapshot restores only on compatible software and hardware, and its files never leave the host's local storage |
 | Tenant usage changed since the card | A cap cut, or another service or clone, seen at the step | Re-checks the delta with clones, jails and reservations counted, under the write gate; refuses what does not fit | Clones and jails never pass the tenant's caps, inside or outside Incus |
 | Balloon target not reached | Host charge (`memory.current`) not under the new hard limit at `balloonSettleSeconds` | Keeps the previous reservation and `memory.max`; reports the resize not reached; moves the target back near the reached size, only within the held reservation | Capacity is credited elsewhere only after a smaller `memory.max` is applied and read back, the host charge fits under it, the transition is journaled and the watch confirms; a falling working-set estimate never counts; an overrun stops at that VM's own `memory.max` |
@@ -1068,16 +1133,18 @@ Standing invariants:
    lowered, and at restart removes clones it never published, rolls back resizes it never applied and drains
    orphans. It never raises a reservation on its own.
 2. **Envelope bounds change only by passkey.** `minReplicas`, `maxReplicas`, per-node allowances, `allowanceEpoch`,
-   `surgeMaxStep`, budget shares and rates, `elasticMode`, replica size and band live in the `arca.group` digest.
-   The normal step is fixed at 1 and no card changes it. That
-   digest changes only through `group_create`, a passkey-only action.
+   `priorMembers`, `surgeMaxStep`, budget shares and rates, `elasticMode`, replica size and band live in the
+   `arca.group` digest. The normal step is fixed at 1 and no card changes it. That digest changes only through
+   `group_create` or `group_retire`, both passkey-only.
 3. **Room passes only once retired.** A lowered allowance applies at once. A joining member is admitted, and a raised
-   allowance or share becomes spendable, only after every node of the old roster, and for activation of the new
-   roster too, reports retirement into the change's envelope; an unreadable holder releases nothing (§8.2).
+   allowance or share becomes spendable, only after every node of `priorMembers`, and for activation of `members`
+   too, reports retirement into the change's envelope; an unreadable holder releases nothing. A leaving node
+   withdraws nothing while the staying nodes serve fewer than `minReplicas` without it (§8.2).
 4. **Every effect is journaled first.** An operation's `opId`, reservation and startup deadline, and for a resize its
    target, `prior_limits`, `desired_limits` and `revert_reservation`, are synced to the journal before anything is
-   launched or written. The operation stays open until its clone is confirmed or gone, its scale-in victim is gone
-   after a confirmed watch, or its resize is confirmed or reverted.
+   launched or written, and a resize's `reverting` before its first reverse write. The operation stays open until its
+   clone is confirmed or gone, its scale-in victim is gone after a confirmed watch, or its resize is confirmed,
+   reverted or frozen as `revert_blocked_kv`.
 5. **Freed capacity is verified before it is credited.** A shrink releases capacity only after the smaller hard limit
    is applied and read back, the host charge fits under it, the transition is journaled and the watch confirms.
 6. **The pool never empties.** `minReplicas ≥ protectedAnchorReplicas ≥ 1`. The anchor and the declared members are
