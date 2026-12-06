@@ -1,5 +1,6 @@
 //! Redundancy membership is a local desired-state record. Linked kernels supply observations only.
 
+mod connector;
 mod peers;
 mod rollout;
 
@@ -206,6 +207,45 @@ fn group_record(entry: &Entry) -> Option<Record> {
         .flatten()
 }
 
+pub(crate) struct IngressMember {
+    pub(crate) id: String,
+    pub(crate) coordinator: NodeId,
+    pub(crate) service: ServiceConfig,
+    pub(crate) peers: Vec<NodeId>,
+}
+
+/// Associate ingress only with an unambiguous group and its locally declared service.
+pub(crate) fn ingress_member(
+    entries: &[Entry],
+    node: NodeId,
+    group: &str,
+) -> Option<IngressMember> {
+    let mut records = entries.iter().filter_map(group_record).filter(|record| {
+        (record.id == group || record.name == group)
+            && record.members.iter().any(|member| member.node == node)
+    });
+    let record = records.next()?;
+    if records.next().is_some() {
+        return None;
+    }
+    let member = record.members.iter().find(|member| member.node == node)?;
+    let id = service::entry_id(member.tenant.as_deref(), &member.service);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.id.0 == id && entry.plugin.0 == "arca.service" && !entry.disabled)?;
+    Some(IngressMember {
+        id: record.id,
+        coordinator: record.coordinator,
+        service: serde_json::from_value(entry.config.clone()).ok()?,
+        peers: record
+            .members
+            .iter()
+            .filter(|peer| peer.node != node)
+            .map(|peer| peer.node)
+            .collect(),
+    })
+}
+
 fn record_busy() -> CallError {
     refusal(
         GROUP_BUSY,
@@ -351,6 +391,8 @@ pub(crate) struct Groups {
     service_update: Arc<dyn ToolHandler>,
     rollouts: rollout::Journal,
     claims: rollout::Claims,
+    connectors: connector::Connectors,
+    exec: Arc<crate::service_exec::ServiceExec>,
 }
 
 impl Groups {
@@ -377,6 +419,8 @@ impl Groups {
         Self {
             rollouts: rollout::Journal::new(&cfg.state_dir),
             claims: rollout::Claims::default(),
+            connectors: connector::Connectors::new(&cfg.state_dir),
+            exec: crate::handlers::service_exec(services),
             cfg,
             kernel,
             clock,
@@ -410,7 +454,8 @@ impl Groups {
     }
 
     pub(crate) fn recover(&self) -> std::io::Result<()> {
-        self.rollouts.interrupt((self.clock)())
+        self.rollouts.interrupt((self.clock)())?;
+        self.connectors.recover()
     }
 }
 
@@ -571,6 +616,9 @@ impl Groups {
             "id": record.id, "name": record.name, "mode": record.mode, "coordinator": record.coordinator,
             "digest": digest, "members": [own],
         });
+        if let Some(connector) = self.local_connector(&record) {
+            answer["connector"] = self.connector_view(&connector);
+        }
         if let Some(rollout) = self.rollouts.latest(&record.id).map_err(|_| internal())? {
             answer["rollout"] = rollout.status();
         }

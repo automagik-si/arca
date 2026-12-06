@@ -6625,6 +6625,38 @@ Stopped or unreadable backends keep their previous address and appear in `routes
 Only `public` routes are written to the tunnel and public DNS. Check `caddy_reloaded`,
 `cloudflare_synced` and any notes in the result.
 
+### Per-group Cloudflare ingress
+
+Set `groupTunnels` in each member's node JSON after forming the redundancy group. Each entry takes
+`group` (the shared group ID or an unambiguous local group name), `accountId`, `tunnelId`, `tunnelService`, `tunnelPort`, and
+`owner`. Use the same remotely managed tunnel and internal port on every member, with a separate
+connector service per group on each node. Set `owner: true` on the coordinator. It writes the
+tunnel rules and CNAMEs marked `arca-managed:group:<group-id>` using its edge's Cloudflare API credential.
+It can convert a CNAME carrying its own node marker. Each connector uses the shared tunnel's
+`TUNNEL_TOKEN`, set through `service_secret_set`.
+
+Run `ingress_sync` on each member to link its connector to the isolated edge listener and associate
+public routes targeting the local group service. The origin name must resolve to the local edge from
+each connector. Set `originHost` if the edge is reachable under a name other than the default `arca-edge`.
+Configure matching public hostnames on every member. Remove the public routes and synchronize DNS
+before replacing the tunnel or transferring its ownership.
+
+For mesh retry, name each relevant `fabric.mesh.peers` entry with the peer's node ID and give it a
+`/32` address in `allowedIps`. Each member must serve or forward the route's backend port on its
+`wg-arca-mesh` address. Keep those ports restricted to the mesh. After `ingress_sync`, Caddy tries the
+local backend first and can retry through those peer endpoints for up to three seconds, at 100 ms
+intervals. A request marked with `X-Arca-Mesh-Hop: 1` uses only the local backend.
+
+Arca checks the declared workload health about every five seconds. Three consecutive failures drain
+the local connector only when a peer reports a healthy workload and a ready connector on the same tunnel.
+The readiness check uses cloudflared's local metrics listener on port 20241. If Arca cannot verify an
+active peer, the local connector stays on. After two consecutive passes Arca restarts a connector it
+drained. `group_status` shows the local connector readiness and alert flag, and
+`group-connectors.jsonl` records transitions and suppressed drains. During a rollout the coordinator
+drains each connector before calling `service_update` and undrains it after the new or restored digest
+settles healthy. The linked members read and acknowledge those steps through `group_status`, and the
+coordinator records them in `group-rollouts.jsonl`.
+
 ### `route_add`, `route_remove`, `route_list`
 
 - **`route_add`** `{"hostname": "app.example.com", "instance": "web", "project": "default", "port": 8080, "reach": "lan"}`.

@@ -12,7 +12,7 @@
 //! The render is a pure function of the routes: sorted by hostname, every value checked when the route was made, so
 //! nothing a caller gives can add a line of its own to the file.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
@@ -98,6 +98,30 @@ pub struct Route {
     pub address: Ipv4Addr,
     pub port: u16,
     pub reach: Reach,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_upstreams: Vec<PeerUpstream>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerUpstream {
+    pub address: Ipv4Addr,
+    pub port: u16,
+}
+
+impl PeerUpstream {
+    pub(crate) fn address_ok(address: Ipv4Addr) -> bool {
+        !(address.is_unspecified()
+            || address.is_loopback()
+            || address.is_multicast()
+            || address.is_broadcast())
+    }
+
+    pub fn ok(self) -> bool {
+        self.port != 0 && Self::address_ok(self.address)
+    }
 }
 
 impl Route {
@@ -107,6 +131,20 @@ impl Route {
             && self.port != 0
             && arca_incus::exec::node_ok(&self.instance)
             && project_ok(&self.project)
+            && self.group.as_deref().is_none_or(group_ok)
+            && self.peer_upstreams.iter().all(|peer| peer.ok())
+    }
+
+    fn peers(&self) -> BTreeSet<PeerUpstream> {
+        self.peer_upstreams
+            .iter()
+            .copied()
+            .filter(|peer| peer.ok() && (peer.address, peer.port) != (self.address, self.port))
+            .collect()
+    }
+
+    pub(crate) fn normalize_peers(&mut self) {
+        self.peer_upstreams = self.peers().into_iter().collect();
     }
 
     pub(crate) fn targets_workspace(&self, workspace: &crate::service::ServiceConfig) -> bool {
@@ -207,6 +245,52 @@ impl CloudflareIngress {
     }
 }
 
+pub(crate) fn group_ok(group: &str) -> bool {
+    crate::service::service_name_ok(group)
+        || group.strip_prefix("grp_").is_some_and(|id| {
+            hex_segment(id, 32) && !id.bytes().any(|byte| byte.is_ascii_uppercase())
+        })
+}
+
+/// A shared remotely managed tunnel with one local connector per group member.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GroupTunnel {
+    pub group: String,
+    pub account_id: String,
+    pub tunnel_id: String,
+    pub tunnel_service: String,
+    pub tunnel_port: u16,
+    pub owner: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host: Option<String>,
+}
+
+impl GroupTunnel {
+    pub fn origin_host(&self) -> &str {
+        self.origin_host.as_deref().unwrap_or("arca-edge")
+    }
+
+    pub fn ok(&self) -> bool {
+        group_ok(&self.group)
+            && cloudflare_id_ok(&self.account_id)
+            && tunnel_id_ok(&self.tunnel_id)
+            && crate::service::service_name_ok(&self.tunnel_service)
+            && CloudflareIngress::port_ok(self.tunnel_port)
+            && (dns_label_ok(self.origin_host()) || hostname_ok(self.origin_host()))
+    }
+
+    pub fn connector_address(&self, incoming: &[ServiceGrant]) -> Option<Ipv4Addr> {
+        incoming
+            .iter()
+            .find(|grant| grant.consumer == self.tunnel_service && grant.port == self.tunnel_port)?
+            .address
+            .parse()
+            .ok()
+            .filter(|address| PeerUpstream::address_ok(*address))
+    }
+}
+
 /// The non-secret configuration of the edge's embedded Tailscale node.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -240,12 +324,47 @@ pub struct EdgeRecord {
     pub tailnet: Option<TailnetEdge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloudflare: Option<CloudflareIngress>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_tunnels: Vec<GroupTunnel>,
     /// DNS removals survive partial failures and a restart after the local route is gone.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub cloudflare_removals: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_cloudflare_removals: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl EdgeRecord {
+    pub fn valid_group_tunnels(&self) -> impl Iterator<Item = &GroupTunnel> {
+        self.group_tunnels.iter().filter(|tunnel| {
+            tunnel.ok()
+                && !self.cloudflare.as_ref().is_some_and(|node| {
+                    tunnel.tunnel_port == node.tunnel_port
+                        || tunnel.tunnel_service == node.tunnel_service
+                        || tunnel.tunnel_id.eq_ignore_ascii_case(&node.tunnel_id)
+                })
+                && !self.group_tunnels.iter().any(|other| {
+                    !std::ptr::eq(other, *tunnel)
+                        && (tunnel.tunnel_port == other.tunnel_port
+                            || tunnel.group == other.group
+                            || tunnel.tunnel_service == other.tunnel_service
+                            || tunnel.tunnel_id.eq_ignore_ascii_case(&other.tunnel_id))
+                })
+        })
+    }
+
+    pub(crate) fn invalid_group_tunnel(&self, route: &Route) -> bool {
+        self.group_tunnels
+            .iter()
+            .any(|tunnel| route.group.as_deref() == Some(tunnel.group.as_str()))
+            && self.group_tunnel(route).is_none()
+    }
+
+    pub(crate) fn group_tunnel(&self, route: &Route) -> Option<&GroupTunnel> {
+        let group = route.group.as_deref()?;
+        self.valid_group_tunnels()
+            .find(|tunnel| tunnel.group == group)
+    }
+
     /// The configured node, if its name can safely be used as a Caddyfile token.
     pub fn tailnet(&self) -> Option<&TailnetEdge> {
         self.tailnet
@@ -254,7 +373,10 @@ impl EdgeRecord {
     }
 
     /// Puts `route` in place of one of the same hostname, keeping the list sorted.
-    pub fn put(&mut self, route: Route) {
+    pub fn put(&mut self, mut route: Route) {
+        if route.peer_upstreams.iter().all(|peer| peer.ok()) {
+            route.normalize_peers();
+        }
         self.routes.retain(|held| held.hostname != route.hostname);
         self.routes.push(route);
         self.routes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
@@ -394,9 +516,15 @@ pub fn destinations(record: &EdgeRecord) -> Vec<Destination> {
     let mut out: Vec<Destination> = record
         .routes
         .iter()
-        .map(|route| Destination {
-            address: route.address,
-            port: route.port,
+        .flat_map(|route| {
+            let local = Destination {
+                address: route.address,
+                port: route.port,
+            };
+            std::iter::once(local).chain(route.peers().into_iter().map(|peer| Destination {
+                address: peer.address,
+                port: peer.port,
+            }))
         })
         .collect();
     out.sort();
@@ -417,42 +545,36 @@ pub fn destinations(record: &EdgeRecord) -> Vec<Destination> {
 /// - Public routes use a dedicated HTTP listener restricted to the named connector when a tunnel is configured.
 /// - Every site streams its answers unbuffered (`flush_interval -1`), for server-sent events and LLM completions.
 pub fn caddyfile(record: &EdgeRecord, linked: &[Ipv4Addr]) -> String {
-    render(record, linked, None)
+    render(record, linked, None, &[])
 }
 
 pub fn service_caddyfile(record: &EdgeRecord, incoming: &[ServiceGrant], edge: &str) -> String {
-    let network = edge.parse::<Ipv4Addr>().ok().map(|edge| {
-        let connector = record
-            .cloudflare
-            .as_ref()
-            .and_then(|config| config.connector_address(incoming));
-        (edge, connector)
-    });
-    render(record, &linked(incoming), network)
+    render(record, &linked(incoming), edge.parse().ok(), incoming)
 }
 
 fn render(
     record: &EdgeRecord,
     linked: &[Ipv4Addr],
-    network: Option<(Ipv4Addr, Option<Ipv4Addr>)>,
+    edge: Option<Ipv4Addr>,
+    incoming: &[ServiceGrant],
 ) -> String {
     let tailnet = record.tailnet();
     let mut routes: Vec<&Route> = record
         .routes
         .iter()
-        .filter(|route| route.ok() && (route.reach != Reach::Tailnet || tailnet.is_some()))
+        .filter(|route| {
+            route.ok()
+                && (route.reach != Reach::Tailnet || tailnet.is_some())
+                && (route.reach != Reach::Public || !record.invalid_group_tunnel(route))
+        })
         .collect();
     routes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
     routes.dedup_by(|a, b| a.hostname == b.hostname);
-    let tunnel_port = record
-        .cloudflare
-        .as_ref()
-        .filter(|config| config.ok() && routes.iter().any(|route| route.reach == Reach::Public))
-        .map(|config| config.tunnel_port);
+    let node_tunnel = record.cloudflare.as_ref().filter(|config| config.ok());
     let needs_health_listener = !routes.is_empty()
         && !routes.iter().any(|route| match route.reach {
             Reach::Private | Reach::Lan => true,
-            Reach::Public => tunnel_port.is_none(),
+            Reach::Public => record.group_tunnel(route).is_none() && node_tunnel.is_none(),
             Reach::Tailnet => false,
         });
     let mut out = String::new();
@@ -509,18 +631,23 @@ fn render(
             route.port,
             route.reach.as_str()
         ));
+        let tunnel = record
+            .group_tunnel(route)
+            .map(|group| (group.tunnel_port, group.connector_address(incoming)))
+            .or_else(|| {
+                node_tunnel.map(|node| (node.tunnel_port, node.connector_address(incoming)))
+            });
         if route.reach == Reach::Public
-            && let Some(port) = tunnel_port
+            && let Some((port, connector)) = tunnel
         {
             writeln!(out, "http://{}:{port} {{", route.hostname).expect("writing to a String");
-            if let Some((edge, _)) = network {
+            if let Some(edge) = edge {
                 writeln!(out, "\tbind {edge}").expect("writing to a String");
             }
-            if let Some((_, Some(address))) = network {
+            if let Some((_, address)) = edge.zip(connector) {
                 writeln!(out, "\t@not_tunnel not remote_ip {address}/32")
                     .expect("writing to a String");
-                out.push_str("\trespond @not_tunnel 403\n");
-                proxy(&mut out, route);
+                proxy(&mut out, route, Some("@not_tunnel"));
             } else {
                 out.push_str("\trespond 403\n\theader -Server\n");
             }
@@ -536,7 +663,9 @@ fn render(
         if !ranges.is_empty() {
             writeln!(out, "\t@outside not remote_ip {}", ranges.join(" "))
                 .expect("writing to a String");
-            out.push_str("\trespond @outside 403\n");
+            if route.peers().is_empty() {
+                out.push_str("\trespond @outside 403\n");
+            }
         }
         if route.reach == Reach::Tailnet
             && let Some(binding) = &binding
@@ -546,18 +675,62 @@ fn render(
                 out.push_str("\ttls {\n\t\tget_certificate tailscale\n\t}\n");
             }
         }
-        proxy(&mut out, route);
+        let guard = (!ranges.is_empty() && !route.peers().is_empty()).then_some("@outside");
+        proxy(&mut out, route, guard);
         out.push_str("}\n");
     }
     out
 }
 
-fn proxy(out: &mut String, route: &Route) {
+fn proxy(out: &mut String, route: &Route, guard: Option<&str>) {
+    let peers = route.peers();
+    if !peers.is_empty() {
+        mesh_proxy(out, route, peers, guard);
+        return;
+    }
+    if let Some(guard) = guard {
+        writeln!(out, "\trespond {guard} 403").expect("writing to a String");
+    }
     out.push_str(&format!(
         "\treverse_proxy {}:{} {{\n",
         route.address, route.port
     ));
     out.push_str("\t\tflush_interval -1\n\t}\n\theader -Server\n");
+}
+
+fn mesh_proxy(out: &mut String, route: &Route, peers: BTreeSet<PeerUpstream>, guard: Option<&str>) {
+    let local = format!("{}:{}", route.address, route.port);
+    out.push_str("\t@from_mesh_peer header X-Arca-Mesh-Hop 1\n");
+    let indent = if let Some(guard) = guard {
+        // A route block preserves the access check before Caddy's handle directives.
+        writeln!(out, "\troute {{\n\t\trespond {guard} 403").expect("writing to a String");
+        "\t\t"
+    } else {
+        "\t"
+    };
+    write!(
+        out,
+        "{indent}handle @from_mesh_peer {{\n{indent}\treverse_proxy {local} {{\n\
+         {indent}\t\tflush_interval -1\n{indent}\t}}\n{indent}}}\n\
+         {indent}handle {{\n{indent}\treverse_proxy {local}",
+    )
+    .expect("writing to a String");
+    for peer in peers {
+        write!(out, " {}:{}", peer.address, peer.port).expect("writing to a String");
+    }
+    write!(
+        out,
+        " {{\n{indent}\t\tlb_policy first\n{indent}\t\tlb_try_duration 3s\n\
+         {indent}\t\tlb_try_interval 100ms\n{indent}\t\tfail_duration 3s\n\
+         {indent}\t\ttransport http {{\n{indent}\t\t\tdial_timeout 500ms\n{indent}\t\t}}\n\
+         {indent}\t\theader_up X-Arca-Mesh-Hop 1\n{indent}\t\tflush_interval -1\n\
+         {indent}\t}}\n{indent}}}\n",
+    )
+    .expect("writing to a String");
+    if guard.is_some() {
+        out.push_str("\t}\n");
+    }
+    out.push_str("\theader -Server\n");
 }
 
 #[cfg(test)]
@@ -570,9 +743,179 @@ mod tests {
             instance: "app".into(),
             project: "default".into(),
             workspace_id: None,
+            group: None,
+            peer_upstreams: Vec::new(),
             address: Ipv4Addr::new(192, 0, 2, 10),
             port: 8080,
             reach,
+        }
+    }
+
+    fn group_tunnel() -> GroupTunnel {
+        GroupTunnel {
+            group: "web".into(),
+            account_id: "a".repeat(32),
+            tunnel_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            tunnel_service: "group-tunnel".into(),
+            tunnel_port: 9080,
+            owner: false,
+            origin_host: None,
+        }
+    }
+
+    #[test]
+    fn group_tunnel_uses_its_own_listener_and_grant() {
+        let mut public = route("app.example.com", Reach::Public);
+        public.group = Some("web".into());
+        let mut record = EdgeRecord {
+            routes: vec![public],
+            group_tunnels: vec![group_tunnel()],
+            ..Default::default()
+        };
+        let grant = ServiceGrant {
+            consumer: "group-tunnel".into(),
+            address: "192.0.2.15".into(),
+            port: 9080,
+            uuid: String::new(),
+            provider_uuid: String::new(),
+        };
+        let text = service_caddyfile(&record, std::slice::from_ref(&grant), "192.0.2.20");
+        assert!(text.contains(
+            "https://:443 {
+	respond 404
+}"
+        ));
+        assert!(text.contains(
+            "http://app.example.com:9080 {
+	bind 192.0.2.20
+	@not_tunnel not remote_ip 192.0.2.15/32
+	respond @not_tunnel 403
+"
+        ));
+        let missing = service_caddyfile(
+            &record,
+            &[ServiceGrant {
+                port: 8080,
+                ..grant
+            }],
+            "192.0.2.20",
+        );
+        assert!(missing.contains(
+            "http://app.example.com:9080 {
+	bind 192.0.2.20
+	respond 403"
+        ));
+        assert!(!missing.contains("reverse_proxy"));
+        record.group_tunnels[0].tunnel_port = 443;
+        assert!(!service_caddyfile(&record, &[], "192.0.2.20").contains("app.example.com"));
+    }
+
+    #[test]
+    fn mesh_retries_local_first_without_forwarding_a_hop_twice() {
+        let mut app = route("app.example.com", Reach::Lan);
+        let peer = |address: &str| PeerUpstream {
+            address: address.parse().unwrap(),
+            port: app.port,
+        };
+        app.peer_upstreams = vec![
+            peer("192.0.2.22"),
+            peer("192.0.2.11"),
+            peer("192.0.2.22"),
+            PeerUpstream {
+                address: app.address,
+                port: app.port,
+            },
+        ];
+        let mut record = EdgeRecord::default();
+        record.put(app);
+        let text = caddyfile(&record, &[]);
+        assert!(text.contains("@from_mesh_peer header X-Arca-Mesh-Hop 1"));
+        assert!(text.contains(
+            "route {
+		respond @outside 403
+		handle @from_mesh_peer {
+			reverse_proxy 192.0.2.10:8080 {"
+        ));
+        assert!(text.contains("reverse_proxy 192.0.2.10:8080 192.0.2.11:8080 192.0.2.22:8080 {"));
+        for directive in [
+            "lb_policy first",
+            "lb_try_duration 3s",
+            "lb_try_interval 100ms",
+            "header_up X-Arca-Mesh-Hop 1",
+            "header -Server",
+        ] {
+            assert!(text.contains(directive), "{directive}");
+        }
+        assert_eq!(record.routes[0].peer_upstreams.len(), 2);
+        assert_eq!(
+            destinations(&record),
+            [10, 11, 22].map(|host| Destination {
+                address: Ipv4Addr::new(192, 0, 2, host),
+                port: 8080,
+            })
+        );
+    }
+
+    #[test]
+    fn empty_group_and_peer_settings_preserve_legacy_wire_and_render_bytes() {
+        let legacy = json!({"routes":[{"hostname":"app.example.com","instance":"app","project":"default",
+            "address":"192.0.2.10","port":8080,"reach":"public"}]});
+        let record: EdgeRecord = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&record).unwrap(), legacy);
+        assert_eq!(
+            caddyfile(&record, &[]),
+            format!(
+                "{GLOBAL}\n# app.example.com -> app (default) port 8080, public\napp.example.com {{\n\treverse_proxy 192.0.2.10:8080 {{\n\t\tflush_interval -1\n\t}}\n\theader -Server\n}}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn group_listener_collisions_and_invalid_peer_endpoints_are_rejected() {
+        let mut tunnel = group_tunnel();
+        for port in [0, 80, 443, 2019] {
+            tunnel.tunnel_port = port;
+            assert!(!tunnel.ok());
+        }
+        tunnel.tunnel_port = 9080;
+        let mut record = EdgeRecord {
+            group_tunnels: vec![tunnel.clone()],
+            ..Default::default()
+        };
+        record.cloudflare = Some(CloudflareIngress {
+            account_id: tunnel.account_id.clone(),
+            tunnel_id: "12345678-89ab-cdef-0123-456789abcdef".into(),
+            tunnel_service: "node-tunnel".into(),
+            tunnel_port: 9080,
+            node_tag: "node".into(),
+        });
+        assert_eq!(record.valid_group_tunnels().count(), 0);
+        record.cloudflare = None;
+        record.group_tunnels.push(GroupTunnel {
+            group: "other".into(),
+            tunnel_service: "other-tunnel".into(),
+            tunnel_id: "12345678-89ab-cdef-0123-456789abcdef".into(),
+            ..tunnel
+        });
+        assert_eq!(record.valid_group_tunnels().count(), 0);
+        for (address, port) in [
+            ("0.0.0.0", 8080),
+            ("127.0.0.1", 8080),
+            ("224.0.0.1", 8080),
+            ("255.255.255.255", 8080),
+            ("192.0.2.22", 0),
+        ] {
+            let mut app = route("app.example.com", Reach::Public);
+            app.peer_upstreams = vec![PeerUpstream {
+                address: address.parse().unwrap(),
+                port,
+            }];
+            assert!(!app.ok(), "{address}:{port}");
+            let record = EdgeRecord {
+                routes: vec![app],
+                ..Default::default()
+            };
+            assert_eq!(destinations(&record).len(), 1);
         }
     }
 

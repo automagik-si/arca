@@ -732,6 +732,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                 "the group rollout journal could not be recovered: {error}"
             ))
         })?;
+        if let Err(error) = groups.spawn_connector_monitor() {
+            eprintln!("arca: the group connector monitor did not start: {error}");
+        }
     }
     if kernel_mode
         && cfg.kernel.service_cidr.is_some()

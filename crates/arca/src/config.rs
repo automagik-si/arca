@@ -65,6 +65,9 @@ pub struct NodeConfig {
     /// The kernel WireGuard storage and mesh planes.
     #[serde(default)]
     pub fabric: Option<crate::fabric::FabricConfig>,
+    /// Declarative group tunnels copied to the edge by ingress_sync.
+    #[serde(default)]
+    pub group_tunnels: Option<Vec<crate::route::GroupTunnel>>,
     /// Multi-host approvals on one machine: the other kernels' passkeys files this kernel also trusts, and the linked hosts
     /// whose proposals this kernel's approval page lists and relays. Absent, a kernel trusts only its own owner keys and its
     /// page serves only its own proposals.

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use arca_api::Scope;
 use arca_api::refusals::{GROUP_UPDATE_HALTED, NOT_COORDINATOR};
 
+use super::connector::{Action, Command, active_peer};
 use super::*;
 use crate::handlers::service_update::health_seconds;
 use crate::linked;
@@ -73,7 +74,7 @@ enum Outcome {
     RevertFailed,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct MemberOutcome {
     #[serde(flatten)]
     member: Member,
@@ -82,7 +83,7 @@ struct MemberOutcome {
     code: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Event {
     id: String,
     group: String,
@@ -96,6 +97,8 @@ pub(super) struct Event {
     old_digests: BTreeMap<NodeId, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connector: Option<Command>,
 }
 
 impl Event {
@@ -107,7 +110,11 @@ impl Event {
             value["reason"] = json!(reason);
         }
         match self.state {
-            Phase::Begin => {}
+            Phase::Begin => {
+                if let Some(connector) = self.connector {
+                    value["connector"] = json!(connector);
+                }
+            }
             Phase::End => value["members"] = json!(self.members),
             Phase::Halt => {
                 value["alert"] = json!(GROUP_UPDATE_HALTED);
@@ -218,6 +225,7 @@ impl Journal {
         }
         for (_, mut event) in unfinished {
             event.state = Phase::Interrupted;
+            event.connector = None;
             event.at = now;
             event.reason = Some("the coordinator stopped before recording an outcome".into());
             for member in &mut event.members {
@@ -366,8 +374,12 @@ impl Groups {
                 .collect(),
             old_digests,
             reason: None,
+            connector: None,
         };
-        self.rollouts.append(&event).map_err(journal_error)?;
+        {
+            let _write = self.writes.lock().map_err(|_| internal())?;
+            self.rollouts.append(&event).map_err(journal_error)?;
+        }
         event.reason = run.roll(&mut event);
         event.at = (self.clock)();
         if let Some(reason) = &event.reason {
@@ -548,7 +560,6 @@ impl Run<'_> {
         let mut args = member.args(&member.service);
         args["digest"] = json!(digest);
         args["timeoutSeconds"] = json!(self.timeout);
-        // Keep the connector drain/undrain boundary here: a change runs on one verified member.
         let result = if member.node == self.node {
             let view = self.member_view(member.node);
             self.check_target(&view, from)?;
@@ -611,6 +622,121 @@ impl Run<'_> {
         Ok(())
     }
 
+    fn connector(
+        &self,
+        event: &Event,
+        member: &Member,
+        action: Action,
+    ) -> Result<(), ChangeFailure> {
+        let unavailable = || ChangeFailure {
+            outcome: Outcome::Unknown,
+            code: "GroupConnectorUnavailable".into(),
+        };
+        let local = self.groups.local_connector(self.record);
+        let remote_connector = if member.node == self.node {
+            None
+        } else {
+            Some(
+                self.groups
+                    .read_peers(self.record, &[member])
+                    .pop()
+                    .and_then(Result::ok)
+                    .filter(|reply| reply["digest"] == self.shared && reply["id"] == self.record.id)
+                    .ok_or_else(unavailable)?,
+            )
+        };
+        let tunnel = if let Some(reply) = &remote_connector {
+            reply["connector"]["tunnelId"].as_str()
+        } else {
+            local
+                .as_ref()
+                .map(|connector| connector.tunnel.tunnel_id.as_str())
+        };
+        let Some(tunnel) = tunnel else { return Ok(()) };
+        if action == Action::Drain {
+            let peers: Vec<_> = self
+                .record
+                .members
+                .iter()
+                .filter(|peer| peer.node != member.node && peer.node != self.node)
+                .collect();
+            let local_active = self.node != member.node
+                && local.as_ref().is_some_and(|connector| {
+                    connector.tunnel.tunnel_id.eq_ignore_ascii_case(tunnel)
+                        && self.ready(&self.member_view(self.node))
+                        && self.groups.connector_view(connector)["active"] == true
+                });
+            if !local_active
+                && !peers
+                    .iter()
+                    .zip(self.groups.read_peers(self.record, &peers))
+                    .any(|(peer, reply)| {
+                        reply.is_ok_and(|value| {
+                            value["digest"] == self.shared
+                                && value["id"] == self.record.id
+                                && active_peer(peer, &value, tunnel)
+                        })
+                    })
+            {
+                return Err(ChangeFailure::refusal("NoHealthyGroupConnector"));
+            }
+        }
+        let mut row = event.clone();
+        row.at = (self.groups.clock)();
+        row.connector = Some(Command {
+            node: member.node,
+            action,
+        });
+        self.groups
+            .rollouts
+            .append(&row)
+            .map_err(|_| unavailable())?;
+        if member.node == self.node {
+            return self
+                .groups
+                .apply_rollout_connector(self.record, &event.id, action)
+                .map_err(|_| unavailable());
+        }
+        let deadline = Instant::now() + Duration::from_secs(110);
+        loop {
+            if self
+                .groups
+                .read_peers(self.record, &[member])
+                .pop()
+                .and_then(Result::ok)
+                .is_some_and(|value| {
+                    value["digest"] == self.shared
+                        && value["id"] == self.record.id
+                        && value["connector"]["ack"]["id"] == event.id
+                        && value["connector"]["ack"]["action"] == json!(action)
+                })
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(unavailable());
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    fn change_member(
+        &self,
+        event: &Event,
+        member: &Member,
+        from: &str,
+        digest: &str,
+    ) -> Result<(), ChangeFailure> {
+        self.check_target(&self.member_view(member.node), from)?;
+        change_with_connector(
+            |action| self.connector(event, member, action),
+            || self.change(member, from, digest),
+            |digest| self.settled(member.node, digest),
+            from,
+            digest,
+        )
+    }
+
     fn roll(&self, event: &mut Event) -> Option<String> {
         for i in 0..event.members.len() {
             let member = &event.members[i].member;
@@ -624,22 +750,21 @@ impl Run<'_> {
                 event.members[i].outcome = Outcome::AlreadyCurrent;
                 continue;
             }
-            if let Err(failure) = self.change(member, &event.old_digests[&node], &event.new_digest)
+            if let Err(failure) =
+                self.change_member(event, member, &event.old_digests[&node], &event.new_digest)
             {
                 event.members[i].outcome = failure.outcome;
                 event.members[i].code = Some(failure.code);
                 if failure.outcome != Outcome::Unknown {
                     self.revert(event);
                 }
-                return Some(format!("the update of member {node} failed"));
+                return Some(if failure.outcome == Outcome::Updated {
+                    format!("member {node} did not stay healthy after the update")
+                } else {
+                    format!("the update of member {node} failed")
+                });
             }
             event.members[i].outcome = Outcome::Updated;
-            if !self.settled(node, &event.new_digest) {
-                self.revert(event);
-                return Some(format!(
-                    "member {node} did not stay healthy after the update"
-                ));
-            }
         }
         None
     }
@@ -655,17 +780,18 @@ impl Run<'_> {
         }) {
             return;
         }
-        for row in event
-            .members
-            .iter_mut()
-            .rev()
-            .filter(|r| r.outcome == Outcome::Updated)
-        {
+        for index in (0..event.members.len()).rev() {
+            let row = &event.members[index];
+            if row.outcome != Outcome::Updated {
+                continue;
+            }
             if self.blocked_peer(row.member.node).is_some() {
                 return;
             }
             let old = &event.old_digests[&row.member.node];
-            match self.change(&row.member, &event.new_digest, old) {
+            let result = self.change_member(event, &row.member, &event.new_digest, old);
+            let row = &mut event.members[index];
+            match result {
                 Ok(()) => row.outcome = Outcome::Reverted,
                 Err(failure) => {
                     row.outcome = Outcome::RevertFailed;
@@ -673,6 +799,105 @@ impl Run<'_> {
                     return;
                 }
             }
+        }
+    }
+}
+
+fn change_with_connector(
+    mut connector: impl FnMut(Action) -> Result<(), ChangeFailure>,
+    update: impl FnOnce() -> Result<(), ChangeFailure>,
+    settled: impl Fn(&str) -> bool,
+    from: &str,
+    digest: &str,
+) -> Result<(), ChangeFailure> {
+    connector(Action::Drain)?;
+    match update() {
+        Ok(()) if settled(digest) => connector(Action::Undrain),
+        Ok(()) => Err(ChangeFailure {
+            outcome: Outcome::Updated,
+            code: "MemberUnhealthy".into(),
+        }),
+        Err(failure) => {
+            if failure.outcome != Outcome::Unknown && settled(from) {
+                connector(Action::Undrain)?;
+            }
+            Err(failure)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    #[test]
+    fn drains_before_update_and_undrains_after_the_new_digest_settles() {
+        let calls = RefCell::new(Vec::new());
+        assert!(
+            change_with_connector(
+                |action| {
+                    calls.borrow_mut().push(if action == Action::Drain {
+                        "drain"
+                    } else {
+                        "undrain"
+                    });
+                    Ok(())
+                },
+                || {
+                    calls.borrow_mut().push("update");
+                    Ok(())
+                },
+                |digest| {
+                    assert_eq!(digest, "new");
+                    calls.borrow_mut().push("healthy");
+                    true
+                },
+                "old",
+                "new",
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            calls.into_inner(),
+            ["drain", "update", "healthy", "undrain"]
+        );
+    }
+
+    #[test]
+    fn rollback_undrains_only_after_the_old_digest_is_healthy() {
+        for healthy in [false, true] {
+            let calls = RefCell::new(Vec::new());
+            let failure = change_with_connector(
+                |action| {
+                    calls.borrow_mut().push(if action == Action::Drain {
+                        "drain"
+                    } else {
+                        "undrain"
+                    });
+                    Ok(())
+                },
+                || {
+                    calls.borrow_mut().extend(["update", "rollback"]);
+                    Err(ChangeFailure::refusal("rolled_back"))
+                },
+                |digest| {
+                    assert_eq!(digest, "old");
+                    calls.borrow_mut().push("old health");
+                    healthy
+                },
+                "old",
+                "new",
+            )
+            .err()
+            .unwrap();
+            assert!(failure.outcome == Outcome::RolledBack);
+            let mut expected = vec!["drain", "update", "rollback", "old health"];
+            if healthy {
+                expected.push("undrain");
+            }
+            assert_eq!(calls.into_inner(), expected);
         }
     }
 }

@@ -408,6 +408,19 @@ impl ServiceExec {
     ) -> Result<Vec<u8>, ExecError> {
         self.run_command(target, &ExecCommand::Journal(lines), &[], None, None)
     }
+
+    pub(crate) fn cloudflare_ready(&self, target: &ExecTarget) -> bool {
+        crate::reach::kind(&self.cfg, &target.service).as_deref() == Some("cloudflare")
+            && self
+                .run_command(
+                    target,
+                    &ExecCommand::CloudflareReady,
+                    &[],
+                    Some(Instant::now() + Duration::from_secs(2)),
+                    None,
+                )
+                .is_ok()
+    }
     fn run_command(
         &self,
         target: &ExecTarget,
@@ -438,7 +451,10 @@ impl ServiceExec {
             let owned = self.check_command(
                 target,
                 &writer,
-                matches!(command, ExecCommand::ConnectorStatus),
+                matches!(
+                    command,
+                    ExecCommand::ConnectorStatus | ExecCommand::CloudflareReady
+                ),
             )?;
             let (watch, admitted) = self.refuse_hung(
                 target,

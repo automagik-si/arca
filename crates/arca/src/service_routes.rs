@@ -112,7 +112,25 @@ pub(super) fn validate_cloudflare_port(
     edge: &ServiceConfig,
     config: &CloudflareIngress,
 ) -> Result<(), CallError> {
-    let port = config.tunnel_port;
+    if edge.edge.as_ref().is_some_and(|record| {
+        record.group_tunnels.iter().any(|tunnel| {
+            tunnel.tunnel_port == config.tunnel_port
+                || tunnel.tunnel_service == config.tunnel_service
+                || tunnel.tunnel_id.eq_ignore_ascii_case(&config.tunnel_id)
+        })
+    }) {
+        return Err(service_refused(
+            "the node tunnel conflicts with a group tunnel",
+        ));
+    }
+    validate_tunnel_port(edge, config.tunnel_port, &config.tunnel_service)
+}
+
+pub(super) fn validate_tunnel_port(
+    edge: &ServiceConfig,
+    port: u16,
+    connector: &str,
+) -> Result<(), CallError> {
     if edge.on_host_bridge()
         || edge.ports.first() == Some(&port)
         || edge.droidd_port == Some(port)
@@ -127,7 +145,7 @@ pub(super) fn validate_cloudflare_port(
         || edge
             .incoming
             .iter()
-            .any(|grant| grant.port == port && grant.consumer != config.tunnel_service)
+            .any(|grant| grant.port == port && grant.consumer != connector)
         || edge
             .health
             .as_ref()
@@ -292,28 +310,67 @@ impl ServiceHandler {
                 }),
             },
             Some(hostname) => {
-                let route = self.route_from(args, hostname, &edge, entries)?;
+                let mut route = self.route_from(args, hostname, &edge, entries)?;
+                if let Some(prior) = before.find(hostname)
+                    && (route.project.as_str(), route.instance.as_str())
+                        == (prior.project.as_str(), prior.instance.as_str())
+                {
+                    route.group.clone_from(&prior.group);
+                    route.peer_upstreams.clone_from(&prior.peer_upstreams);
+                }
+                if !record.group_tunnels.is_empty() {
+                    self.assign_group_routes(entries, &record, std::slice::from_mut(&mut route))?;
+                }
                 let view = route.view();
                 record.put(route);
                 view
             }
         };
         let mut sync = false;
-        if record.cloudflare.is_some()
-            && let Some(hostname) = hostname.as_ref()
-        {
-            let was_public = before
+        if let Some(hostname) = hostname.as_ref() {
+            let old_public = before
                 .find(hostname)
-                .is_some_and(|route| route.reach == Reach::Public);
-            let is_public = record
+                .filter(|route| route.reach == Reach::Public);
+            let new_public = record
                 .find(hostname)
-                .is_some_and(|route| route.reach == Reach::Public);
-            if is_public {
-                record.cloudflare_removals.remove(hostname);
-            } else if was_public {
-                record.cloudflare_removals.insert(hostname.clone());
+                .filter(|route| route.reach == Reach::Public);
+            let old_group = old_public.and_then(|route| before.group_tunnel(route));
+            let new_group = new_public.and_then(|route| record.group_tunnel(route));
+            if let (Some(old), Some(_)) = (old_group, new_public)
+                && new_group != Some(old)
+            {
+                return Err(service_refused(
+                    "remove the group route and synchronize its DNS before moving the hostname",
+                ));
             }
-            sync = was_public || is_public || !record.cloudflare_removals.is_empty();
+            let is_public = new_public.is_some();
+            let new_group = new_group.map(|tunnel| (tunnel.group.clone(), tunnel.owner));
+            if let Some(group) = old_group.filter(|group| group.owner)
+                && !is_public
+            {
+                record
+                    .group_cloudflare_removals
+                    .entry(group.group.clone())
+                    .or_default()
+                    .insert(hostname.clone());
+                sync = true;
+            }
+            if let Some((group, owner)) = new_group {
+                record.cloudflare_removals.remove(hostname);
+                if let Some(removals) = record.group_cloudflare_removals.get_mut(&group) {
+                    removals.remove(hostname);
+                }
+                sync |= owner;
+            } else if record.cloudflare.is_some() {
+                if is_public {
+                    record.cloudflare_removals.remove(hostname);
+                } else if old_public.is_some() && old_group.is_none() {
+                    record.cloudflare_removals.insert(hostname.clone());
+                }
+                sync |= (old_public.is_some() && old_group.is_none())
+                    || is_public
+                    || !record.cloudflare_removals.is_empty();
+            }
         }
         let old_route = hostname.as_deref().and_then(|name| before.find(name));
         let new_route = hostname.as_deref().and_then(|name| record.find(name));
@@ -531,14 +588,26 @@ impl ServiceHandler {
         if applied.is_err() {
             return Err("Cloudflare synchronization is waiting for the edge config and firewall. Retry the same change".into());
         }
-        let config = record.cloudflare.as_ref().expect("configured");
-        if record
-            .routes
-            .iter()
-            .any(|route| route.reach == Reach::Public)
+        if let Some(config) = &record.cloudflare
+            && record
+                .routes
+                .iter()
+                .any(|route| route.reach == Reach::Public && record.group_tunnel(route).is_none())
             && config.connector_address(&edge.incoming).is_none()
         {
             return Err("Link the configured Cloudflare connector to the edge with service_connect, then retry the route change".into());
+        }
+        if record.valid_group_tunnels().any(|tunnel| {
+            tunnel.owner
+                && tunnel.connector_address(&edge.incoming).is_none()
+                && record.routes.iter().any(|route| {
+                    route.reach == Reach::Public && record.group_tunnel(route) == Some(tunnel)
+                })
+        }) {
+            return Err("Link the group Cloudflare connector to its edge listener, then retry with ingress_sync".into());
+        }
+        if record.cloudflare.is_none() && !record.valid_group_tunnels().any(|tunnel| tunnel.owner) {
+            return Ok(());
         }
         let address = edge
             .ipv4
@@ -550,17 +619,33 @@ impl ServiceHandler {
             &edge.secret_refs,
         )
         .map_err(|error| error.to_string())?;
-        crate::cloudflare_api::sync(record, address, token, adopt)
+        let node_tag = lock(&self.kernel)
+            .map_err(|error| words(&error))?
+            .node_id()
+            .to_hex();
+        let node_tag = record
+            .cloudflare
+            .as_ref()
+            .map_or(node_tag.as_str(), |config| &config.node_tag);
+        crate::cloudflare_api::sync(record, address, token, adopt, node_tag)
             .map_err(|error| error.to_string())?;
-        if !record.cloudflare_removals.is_empty() {
+        if !record.cloudflare_removals.is_empty() || !record.group_cloudflare_removals.is_empty() {
+            let owners: BTreeSet<_> = record
+                .valid_group_tunnels()
+                .filter(|tunnel| tunnel.owner)
+                .map(|tunnel| tunnel.group.clone())
+                .collect();
             let mut cleared = record.clone();
             cleared.cloudflare_removals.clear();
+            cleared
+                .group_cloudflare_removals
+                .retain(|group, _| !owners.contains(group));
             let mut edge = edge.clone();
-            edge.edge = Some(cleared);
+            edge.edge = Some(cleared.clone());
             self.put(&[edge], now).map_err(|_| {
                     "Cloudflare took the change, but the node could not confirm the DNS cleanup in desired state. Retry the route change"
                 })?;
-            record.cloudflare_removals.clear();
+            *record = cleared;
         }
         Ok(())
     }
@@ -632,6 +717,8 @@ impl ServiceHandler {
                 instance,
                 project,
                 workspace_id: Some(workspace_id),
+                group: None,
+                peer_upstreams: Vec::new(),
                 address,
                 port,
                 reach,
@@ -680,6 +767,8 @@ impl ServiceHandler {
             instance,
             project,
             workspace_id: None,
+            group: None,
+            peer_upstreams: Vec::new(),
             address,
             port,
             reach,

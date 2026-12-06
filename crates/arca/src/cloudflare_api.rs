@@ -13,7 +13,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::github_api::Secret;
-use crate::route::{self, ACME_TOKEN, CloudflareIngress, EdgeRecord, INGRESS_TOKEN, Reach};
+use crate::route::{self, ACME_TOKEN, EdgeRecord, GroupTunnel, INGRESS_TOKEN, Reach};
 use crate::service;
 
 const API: &str = "https://api.cloudflare.com/client/v4";
@@ -21,7 +21,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const ANSWER_MAX: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Error {
+pub enum Error {
     Setup(&'static str),
     Timeout,
     Transport(&'static str),
@@ -60,7 +60,7 @@ impl fmt::Display for Error {
             ),
             Self::UnmanagedDnsRecord(hostname) => write!(
                 f,
-                "unmanaged_dns_record: {hostname} has a DNS record without this node's ownership comment. Move or remove the conflicting record in Cloudflare, then retry"
+                "unmanaged_dns_record: {hostname} has a DNS record without the required ownership comment. Move or remove the conflicting record in Cloudflare, then retry"
             ),
         }
     }
@@ -109,12 +109,13 @@ pub(crate) fn sync(
     edge: Ipv4Addr,
     token: Secret,
     adopt: &BTreeSet<String>,
+    node_tag: &str,
 ) -> Result<(), Error> {
     #[cfg(test)]
     if let Some(api) = TEST_API.with(|api| api.borrow().clone()) {
-        return sync_at(&api, record, edge, token, adopt);
+        return sync_at(&api, record, edge, token, adopt, node_tag);
     }
-    sync_at(API, record, edge, token, adopt)
+    sync_at(API, record, edge, token, adopt, node_tag)
 }
 
 #[cfg(test)]
@@ -128,23 +129,65 @@ fn sync_at(
     edge: Ipv4Addr,
     token: Secret,
     adopt: &BTreeSet<String>,
+    node_tag: &str,
 ) -> Result<(), Error> {
     let client = Client::new(api, token, REQUEST_TIMEOUT)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| Error::Setup("Cloudflare synchronization could not start"))?;
-    runtime.block_on(client.reconcile(record, edge, adopt))
+    runtime.block_on(async {
+        let mut failure = None;
+        for tunnel in record.valid_group_tunnels() {
+            if let Err(error) = client
+                .reconcile_group_tunnel(record, tunnel, node_tag)
+                .await
+            {
+                failure.get_or_insert(error);
+            }
+        }
+        if record.cloudflare.is_some()
+            && let Err(error) = client.reconcile(record, edge, adopt).await
+        {
+            failure.get_or_insert(error);
+        }
+        failure.map_or(Ok(()), Err)
+    })
 }
 
-struct Client {
+pub struct Client {
     http: reqwest::Client,
     api: String,
     token: Secret,
 }
 
+struct TunnelDns<'a> {
+    account_id: &'a str,
+    tunnel_id: &'a str,
+    marker: String,
+    previous_marker: Option<String>,
+}
+
+pub fn group_dns_marker(group: &str) -> String {
+    format!("arca-managed:group:{group}")
+}
+
+/// A connector and whether any of its Cloudflare edge connections is active.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TunnelConnection {
+    pub id: String,
+    pub active: bool,
+}
+
+fn tunnel_path(account_id: &str, tunnel_id: &str) -> Result<String, Error> {
+    if !route::cloudflare_id_ok(account_id) || !route::tunnel_id_ok(tunnel_id) {
+        return Err(Error::Setup("Cloudflare account or tunnel ID is invalid"));
+    }
+    Ok(format!("/accounts/{account_id}/cfd_tunnel/{tunnel_id}"))
+}
+
 impl Client {
-    fn new(api: &str, token: Secret, timeout: Duration) -> Result<Self, Error> {
+    pub fn new(api: &str, token: Secret, timeout: Duration) -> Result<Self, Error> {
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -167,6 +210,65 @@ impl Client {
             api: api.into(),
             token,
         })
+    }
+
+    pub async fn fetch_tunnel_token(
+        &self,
+        account_id: &str,
+        tunnel_id: &str,
+    ) -> Result<Secret, Error> {
+        let operation = "fetching the tunnel token";
+        let answer = self
+            .request(
+                Method::GET,
+                &format!("{}/token", tunnel_path(account_id, tunnel_id)?),
+                &[],
+                None,
+                operation,
+            )
+            .await?;
+        answer["result"]
+            .as_str()
+            .filter(|token| !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()))
+            .map(Secret::new)
+            .ok_or(Error::Response(operation))
+    }
+
+    pub async fn tunnel_connections(
+        &self,
+        account_id: &str,
+        tunnel_id: &str,
+    ) -> Result<Vec<TunnelConnection>, Error> {
+        let operation = "checking tunnel connections";
+        let answer = self
+            .request(
+                Method::GET,
+                &format!("{}/connections", tunnel_path(account_id, tunnel_id)?),
+                &[],
+                None,
+                operation,
+            )
+            .await?;
+        answer["result"]
+            .as_array()
+            .ok_or(Error::Response(operation))?
+            .iter()
+            .map(|connector| {
+                let id = connector["id"]
+                    .as_str()
+                    .filter(|id| route::tunnel_id_ok(id))
+                    .ok_or(Error::Response(operation))?;
+                let active = connector["conns"]
+                    .as_array()
+                    .ok_or(Error::Response(operation))?
+                    .iter()
+                    .any(|connection| connection["is_pending_reconnect"] == false);
+                Ok(TunnelConnection {
+                    id: id.into(),
+                    active,
+                })
+            })
+            .collect()
     }
 
     async fn request(
@@ -263,15 +365,100 @@ impl Client {
         let public: BTreeSet<&str> = record
             .routes
             .iter()
-            .filter(|route| route.reach == Reach::Public && route.ok())
+            .filter(|route| {
+                route.reach == Reach::Public
+                    && route.ok()
+                    && record.group_tunnel(route).is_none()
+                    && !record.invalid_group_tunnel(route)
+            })
             .map(|route| route.hostname.as_str())
             .collect();
+        let tunnel = TunnelDns {
+            account_id: &config.account_id,
+            tunnel_id: &config.tunnel_id,
+            marker: format!("arca-managed:{}", config.node_tag),
+            previous_marker: None,
+        };
+        let removals = record
+            .cloudflare_removals
+            .iter()
+            .filter(|hostname| {
+                !record.find(hostname).is_some_and(|route| {
+                    route.reach == Reach::Public && record.group_tunnel(route).is_some()
+                })
+            })
+            .cloned()
+            .collect();
+        self.reconcile_tunnel(
+            &tunnel,
+            &format!("http://{edge}:{}", config.tunnel_port),
+            public,
+            &removals,
+            adopt,
+        )
+        .await
+    }
+
+    pub async fn reconcile_group_tunnel(
+        &self,
+        record: &EdgeRecord,
+        tunnel: &GroupTunnel,
+        node_tag: &str,
+    ) -> Result<(), Error> {
+        if !tunnel.owner {
+            return Ok(());
+        }
+        if !record.valid_group_tunnels().any(|valid| valid == tunnel) {
+            return Err(Error::Setup("Cloudflare group tunnel settings are invalid"));
+        }
+        let public = record
+            .routes
+            .iter()
+            .filter(|route| {
+                route.reach == Reach::Public
+                    && route.ok()
+                    && record.group_tunnel(route) == Some(tunnel)
+            })
+            .map(|route| route.hostname.as_str())
+            .collect();
+        let empty = BTreeSet::new();
+        let dns = TunnelDns {
+            account_id: &tunnel.account_id,
+            tunnel_id: &tunnel.tunnel_id,
+            marker: group_dns_marker(&tunnel.group),
+            previous_marker: ((1..=64).contains(&node_tag.len())
+                && node_tag.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                }))
+            .then(|| format!("arca-managed:{node_tag}")),
+        };
+        self.reconcile_tunnel(
+            &dns,
+            &format!("http://{}:{}", tunnel.origin_host(), tunnel.tunnel_port),
+            public,
+            record
+                .group_cloudflare_removals
+                .get(&tunnel.group)
+                .unwrap_or(&empty),
+            &empty,
+        )
+        .await
+    }
+
+    async fn reconcile_tunnel(
+        &self,
+        config: &TunnelDns<'_>,
+        origin: &str,
+        public: BTreeSet<&str>,
+        removals: &BTreeSet<String>,
+        adopt: &BTreeSet<String>,
+    ) -> Result<(), Error> {
         let mut ingress = public
             .iter()
             .map(|hostname| {
                 json!({
                     "hostname": hostname,
-                    "service": format!("http://{edge}:{}", config.tunnel_port),
+                    "service": origin,
                 })
             })
             .collect::<Vec<_>>();
@@ -290,8 +477,7 @@ impl Client {
 
         let mut zones = BTreeMap::new();
         let mut failure = None;
-        let removals = record
-            .cloudflare_removals
+        let removals = removals
             .iter()
             .filter(|hostname| !public.contains(hostname.as_str()) && route::hostname_ok(hostname))
             .map(|hostname| (hostname.as_str(), false));
@@ -332,7 +518,7 @@ impl Client {
 
     async fn zone(
         &self,
-        config: &CloudflareIngress,
+        config: &TunnelDns<'_>,
         hostname: &str,
         cache: &mut BTreeMap<String, Option<String>>,
     ) -> Result<(String, bool), Error> {
@@ -347,7 +533,7 @@ impl Client {
                 let zones = self
                     .list(
                         "/zones",
-                        &[("name", suffix), ("account.id", &config.account_id)],
+                        &[("name", suffix), ("account.id", config.account_id)],
                         operation,
                     )
                     .await?;
@@ -373,7 +559,7 @@ impl Client {
 
     async fn dns(
         &self,
-        config: &CloudflareIngress,
+        config: &TunnelDns<'_>,
         hostname: &str,
         zone: &str,
         present: bool,
@@ -382,7 +568,7 @@ impl Client {
     ) -> Result<(), Error> {
         let path = format!("/zones/{zone}/dns_records");
         let operation = "looking up DNS records";
-        let marker = format!("arca-managed:{}", config.node_tag);
+        let marker = config.marker.as_str();
         let records = self
             .list(&path, &[("name.exact", hostname)], operation)
             .await?;
@@ -398,7 +584,17 @@ impl Client {
             && !apex
             && matches!(records.as_slice(), [record] if record["type"] == "CNAME"
                 && record["comment"].as_str().is_none_or(|comment| !comment.starts_with("arca-managed:")));
-        if !adoptable && records.iter().any(|record| record["comment"] != marker) {
+        if !adoptable
+            && records.iter().any(|record| {
+                record["comment"] != marker
+                    && !(present
+                        && record["type"] == "CNAME"
+                        && config
+                            .previous_marker
+                            .as_deref()
+                            .is_some_and(|previous| record["comment"] == previous))
+            })
+        {
             return Err(Error::UnmanagedDnsRecord(hostname.into()));
         }
         if records.iter().any(|record| record["type"] != "CNAME") {
@@ -470,6 +666,7 @@ fn cf_id<'a>(record: &'a Value, operation: &'static str) -> Result<&'a str, Erro
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::route::CloudflareIngress;
     use axum::Router;
     use axum::body::to_bytes;
     use axum::extract::{Request, State};
@@ -504,6 +701,8 @@ pub(crate) mod tests {
             instance: "app".into(),
             project: "default".into(),
             workspace_id: None,
+            group: None,
+            peer_upstreams: Vec::new(),
             address: Ipv4Addr::new(198, 51, 100, 21),
             port: 8300,
             reach: Reach::Public,
@@ -627,6 +826,173 @@ pub(crate) mod tests {
             ])),
             ok(held),
         ]
+    }
+
+    fn group_record(owner: bool) -> EdgeRecord {
+        let mut record = record();
+        record.cloudflare = None;
+        record.routes[0].group = Some("web".into());
+        record.group_tunnels.push(GroupTunnel {
+            group: "web".into(),
+            account_id: ACCOUNT.into(),
+            tunnel_id: TUNNEL.into(),
+            tunnel_service: "group-tunnel".into(),
+            tunnel_port: 9080,
+            owner,
+            origin_host: None,
+        });
+        record
+    }
+
+    #[tokio::test]
+    async fn a_group_replica_never_calls_cloudflare() {
+        let record = group_record(false);
+        let mock = Mock::start([]).await;
+        mock.client(REQUEST_TIMEOUT)
+            .reconcile_group_tunnel(&record, &record.group_tunnels[0], "node")
+            .await
+            .unwrap();
+        assert!(mock.received().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_owner_sets_only_group_ingress_and_its_dns_marker() {
+        let mut record = group_record(true);
+        let mut other = record.routes[0].clone();
+        other.hostname = "other.example.com".into();
+        other.group = None;
+        record.put(other);
+        let mock = Mock::start(dns_exchange(json!([])).into_iter().chain([ok(json!({}))])).await;
+        mock.client(REQUEST_TIMEOUT)
+            .reconcile_group_tunnel(&record, &record.group_tunnels[0], "node")
+            .await
+            .unwrap();
+        let seen = mock.received();
+        assert_eq!(
+            seen[0],
+            (
+                Method::PUT,
+                format!("/accounts/{ACCOUNT}/cfd_tunnel/{TUNNEL}/configurations"),
+                json!({"config":{"ingress":[{"hostname":HOST,"service":"http://arca-edge:9080"},
+                {"service":"http_status:404"}]}})
+            )
+        );
+        assert_eq!(seen[4].0, Method::POST);
+        assert_eq!(seen[4].2["comment"], "arca-managed:group:web");
+    }
+
+    #[tokio::test]
+    async fn a_group_can_take_over_only_its_own_nodes_cname() {
+        let record = group_record(true);
+        let mock = Mock::start(
+            dns_exchange(json!([dns_record()]))
+                .into_iter()
+                .chain([ok(json!({}))]),
+        )
+        .await;
+        mock.client(REQUEST_TIMEOUT)
+            .reconcile_group_tunnel(&record, &record.group_tunnels[0], "node")
+            .await
+            .unwrap();
+        let seen = mock.received();
+        assert_eq!(seen[4].0, Method::PUT);
+        assert_eq!(seen[4].1, format!("/zones/{ZONE}/dns_records/{DNS}"));
+        assert_eq!(seen[4].2["comment"], "arca-managed:group:web");
+
+        for marker in [
+            "arca-managed:another-node",
+            "arca-managed:group:other",
+            "unmanaged",
+        ] {
+            let mut held = dns_record();
+            held["comment"] = json!(marker);
+            let mock = Mock::start(dns_exchange(json!([held]))).await;
+            let error = mock
+                .client(REQUEST_TIMEOUT)
+                .reconcile_group_tunnel(&record, &record.group_tunnels[0], "node")
+                .await
+                .unwrap_err();
+            assert_eq!(error, Error::UnmanagedDnsRecord(HOST.into()));
+            assert_eq!(mock.received().len(), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tunnel_token_is_validated_and_redacted() {
+        let mock = Mock::start([
+            ok(json!("synthetic-tunnel-token")),
+            ok(json!("synthetic token")),
+            ok(json!("")),
+            (
+                StatusCode::FORBIDDEN,
+                json!({"synthetic-tunnel-token": TEST_SECRET}),
+                Duration::ZERO,
+            ),
+        ])
+        .await;
+        let client = mock.client(REQUEST_TIMEOUT);
+        let token = client.fetch_tunnel_token(ACCOUNT, TUNNEL).await.unwrap();
+        assert_eq!(token.expose(), "synthetic-tunnel-token");
+        assert_eq!(format!("{token:?}"), "<secret>");
+        for _ in 0..2 {
+            assert_eq!(
+                client.fetch_tunnel_token(ACCOUNT, TUNNEL).await,
+                Err(Error::Response("fetching the tunnel token"))
+            );
+        }
+        let error = client
+            .fetch_tunnel_token(ACCOUNT, TUNNEL)
+            .await
+            .unwrap_err();
+        assert_eq!(error, Error::Status("fetching the tunnel token", 403));
+        assert!(!format!("{error:?} {error}").contains("synthetic"));
+        assert!(mock.received().iter().all(|(method, path, _)| {
+            *method == Method::GET
+                && *path == format!("/accounts/{ACCOUNT}/cfd_tunnel/{TUNNEL}/token")
+        }));
+    }
+
+    #[tokio::test]
+    async fn tunnel_connections_report_active_inactive_empty_and_http_error() {
+        let inactive = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let mock = Mock::start([
+            ok(json!([
+                {"id": TUNNEL, "conns": [{"is_pending_reconnect": false}]},
+                {"id": inactive, "conns": []}
+            ])),
+            ok(json!([])),
+            (StatusCode::BAD_GATEWAY, json!(null), Duration::ZERO),
+        ])
+        .await;
+        let client = mock.client(REQUEST_TIMEOUT);
+        assert_eq!(
+            client.tunnel_connections(ACCOUNT, TUNNEL).await.unwrap(),
+            vec![
+                TunnelConnection {
+                    id: TUNNEL.into(),
+                    active: true
+                },
+                TunnelConnection {
+                    id: inactive.into(),
+                    active: false
+                }
+            ]
+        );
+        assert!(
+            client
+                .tunnel_connections(ACCOUNT, TUNNEL)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            client.tunnel_connections(ACCOUNT, TUNNEL).await,
+            Err(Error::Status("checking tunnel connections", 502))
+        );
+        assert!(mock.received().iter().all(|(method, path, _)| {
+            *method == Method::GET
+                && *path == format!("/accounts/{ACCOUNT}/cfd_tunnel/{TUNNEL}/connections")
+        }));
     }
 
     #[tokio::test]
