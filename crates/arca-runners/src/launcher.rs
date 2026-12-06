@@ -40,6 +40,11 @@ impl std::fmt::Display for LaunchError {
 
 /// A maker of job machines.
 pub trait Launcher: Send + Sync + 'static {
+    /// Stable launcher kind for job records, when known.
+    fn kind(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Makes the machine and starts it. On return it is booting.
     fn create(&self, spec: &MachineSpec) -> Result<(), LaunchError>;
 
@@ -89,6 +94,10 @@ impl AnyLauncher {
 }
 
 impl Launcher for AnyLauncher {
+    fn kind(&self) -> Option<&'static str> {
+        self.inner().kind()
+    }
+
     fn create(&self, spec: &MachineSpec) -> Result<(), LaunchError> {
         self.inner().create(spec)
     }

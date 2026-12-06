@@ -765,6 +765,10 @@ impl Shared {
 }
 
 impl Launcher for FirecrackerLauncher {
+    fn kind(&self) -> Option<&'static str> {
+        Some("firecracker")
+    }
+
     fn class_ready(&self, cpu: u32, memory_mib: u64) -> bool {
         locked(&self.shared.classes)
             .get(&(cpu, memory_mib))
@@ -950,6 +954,17 @@ impl Launcher for FirecrackerLauncher {
 mod tests {
     use super::*;
     use fake::FakeHelper;
+
+    #[test]
+    fn reports_firecracker_launcher_kind() {
+        let bench = Bench::new();
+        let launcher = bench.launcher(&[]);
+        assert_eq!(launcher.kind(), Some("firecracker"));
+        assert_eq!(
+            crate::launcher::AnyLauncher::Firecracker(launcher).kind(),
+            Some("firecracker")
+        );
+    }
 
     /// The fake helper a test's launcher is given: it hangs up its sender once the launcher and its snapshot maker
     /// are done with it.

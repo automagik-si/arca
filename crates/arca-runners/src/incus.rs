@@ -248,6 +248,10 @@ impl IncusLauncher {
 }
 
 impl Launcher for IncusLauncher {
+    fn kind(&self) -> Option<&'static str> {
+        Some("incus")
+    }
+
     fn create(&self, spec: &MachineSpec) -> Result<(), LaunchError> {
         // The host's addresses as they are now: an address it gained since the last machine is rejected from this one.
         let egress = job_rules(&self.socket, self.gateway, &self.closed)?;
@@ -555,4 +559,29 @@ pub fn remove_gone_pools(socket: &Path, pools: &[&str], own: &[&str]) -> Vec<Str
 
 fn incus(error: IncusError) -> LaunchError {
     LaunchError(format!("incus: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launcher::AnyLauncher;
+
+    #[test]
+    fn reports_incus_launcher_kind() {
+        let socket = PathBuf::new();
+        let launcher = IncusLauncher {
+            vms: RunnerVms::new(socket.clone(), "test", "test").expect("valid names"),
+            socket,
+            source: VmSource::Image(String::new()),
+            profiles: vec![],
+            storage_pool: None,
+            network: String::new(),
+            gateway: Ipv4Addr::UNSPECIFIED,
+            closed: vec![],
+            acl: AclState::Created,
+            runs: Mutex::default(),
+        };
+        assert_eq!(launcher.kind(), Some("incus"));
+        assert_eq!(AnyLauncher::Incus(Box::new(launcher)).kind(), Some("incus"));
+    }
 }
