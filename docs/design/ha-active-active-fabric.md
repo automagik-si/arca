@@ -163,9 +163,18 @@ touch datacenter performance — Arca will introduce **`arca witness`** as a fir
   The Eco-Witness atomically persists `epoch + 1` via `fsync` and signs the lease ONLY if `epoch` has not
   already been granted to Node 1. Node 2 MUST present the signed lease and fence Node 1 before promoting
   storage or PostgreSQL, attaching the volume, or serving traffic. Ceph will fence the old client with
-  `ceph osd blocklist`. DRBD 9 promotion will require both the signed Eco-Witness lease and native DRBD quorum.
+  `ceph osd blocklist`.
+  - On a **3-node DRBD 9 cluster** with a diskless tiebreaker (Plane 2, Driver A), promotion will require both
+    native DRBD quorum and the signed Eco-Witness lease.
+    [DRBD 9 diskless tiebreaker](https://linbit.com/drbd-user-guide/drbd-guide-9_0-en/#s-configuring-quorum-tiebreaker)
+  - On a **2-node DRBD 9 cluster**, the survivor cannot form a native majority after ungraceful peer loss.
+    Arca will configure `quorum off` and `fencing resource-and-stonith`. The signed Eco-Witness lease will
+    authorize fencing, and the `fence-peer` handler will report success only after the survivor holds the
+    valid lease and confirms that the peer has been fenced.
+    [DRBD 9 two-node fencing](https://linbit.com/drbd-user-guide/drbd-guide-9_0-en/#s-drbd-reactor-promoter-fencing-2-node)
+
   If an isolated Node 1 later reconnects with stale `epoch`, every peer and storage backend rejects it
-  immediately. [DRBD 9 quorum](https://linbit.com/drbd-user-guide/drbd-guide-9_0-en/#s-configuring-quorum)
+  immediately.
 - **Generalization to 3+ DC nodes:** On a 3-baremetal cluster, each node runs the witness endpoint for volumes
   whose 2 data replicas live on the other 2 nodes — **identical protocol, zero special-case code**.
 
@@ -214,8 +223,8 @@ pub trait StorageBackend: Send + Sync {
     2-of-3 quorum.
   - **Latency & IOPS:** **~180–300 µs** 4K synchronous writes (`RPO = 0 bytes`); **~25 µs / 600k–1M+ IOPS**
     local reads (100% raw local NVMe, zero network hops).
-  - **Failover speed:** With a synced `Secondary`, the signed lease, and native quorum, `drbdadm primary` will
-    target promotion in **`<5 ms`**.
+  - **Failover speed:** In this 3-node topology, promotion of a synced `Secondary` will require both native
+    DRBD quorum and the signed Eco-Witness lease. `drbdadm primary` will target promotion in **`<5 ms`**.
   - **Overhead:** **`<15 MB` RAM** for `arca-storage` (talking directly to DRBD 9 Generic Netlink + LVM thin
     commands — **zero JVM / zero LINSTOR controller**) and **`~100 MB` RAM / `<1%` CPU** in kernel DRBD 9.
   - **Single NVMe or full-host loss:** Survives any single NVMe failure (zero downtime, online background
@@ -270,12 +279,13 @@ pub trait StorageBackend: Send + Sync {
 
 #### 2. SQLite Services (Control Plane & Workspace DBs)
 
-- Continuous WAL frame shipping over `wg-arca-mesh` / NATS JetStream (Litestream/LiteFS-style) to a hot
-  read-only SQLite replica on peer nodes:
-  - Read endpoints (`/open.json`, `/status/`, analytics, read APIs) serve locally on all nodes (**2×–3×
-    throughput**).
-  - Write requests proxy over `wg-arca-mesh` (`arca-link`) to the current lease holder; on lease flip, the peer
-    promotes its synced SQLite copy in `<200 ms`.
+Arca will ship continuous WAL frame streaming in P1E over `wg-arca-mesh` / NATS JetStream
+(Litestream/LiteFS-style) to a hot read-only SQLite replica on peer nodes.
+
+- Read endpoints (`/open.json`, `/status/`, analytics, read APIs) will serve locally on all nodes (**2×–3×
+  throughput**).
+- Write requests will proxy over `wg-arca-mesh` (`arca-link`) to the current lease holder. On lease flip, the
+  peer will promote its synced SQLite copy in `<200 ms`.
 
 #### 3. NATS JetStream (`nats-cluster` 3-Node RAFT)
 
@@ -347,9 +357,10 @@ when they are in separate sites.
    on Ceph or an LVM-Thin snapshot on DRBD) and stream `zstd`-compressed extents into a volume allocated through
    the destination's `StorageBackend` (`CephRbdBackend` or `DrbdLvmBackend`).
 2. **Stage 2 — Iterative Dirty-Block Catch-Up.** Ship changed extents from successive snapshots using
-   `rbd export-diff` or reading the LVM-Thin extents identified by `thin_delta`. Run PostgreSQL WAL streaming
-   or logical replication in parallel. Repeat until the block delta is a few MiB and PostgreSQL is caught up
-   for cutover.
+   `rbd export-diff` or reading the LVM-Thin extents identified by `thin_delta`. On a live LVM-Thin pool,
+   reserve a metadata snapshot with `reserve_metadata_snap`, read it with `thin_delta --metadata-snap`, and
+   release it with `release_metadata_snap`. Run PostgreSQL WAL streaming or logical replication in parallel.
+   Repeat until the block delta is a few MiB and PostgreSQL is caught up for cutover.
 3. **Stage 3 — Sub-Second Zero-502 Cutover.** The destination will join the tenant's Cloudflare Tunnel connector
    group, forwarding to the source until the handoff. Source `arca-edge` will hold eligible HTTP requests while
    Caddy retries upstream selection (`lb_try_duration 5s`). Quiesce source writes, `fsfreeze` the source guest's
