@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.88.0 (2026-12-06)
+
+- feat(ha): declarative dual-10GbE WireGuard fabric, arca-link LAN hints, and witness client hardening (#475)
+
 ## 0.87.0 (2026-12-06)
 
 - feat(group): staggered rolling group_update and group-aware service_follow (#474)
