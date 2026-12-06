@@ -1,0 +1,22 @@
+[package]
+name = "arca-witness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The Automagik Arca signed epoch lease witness"
+
+[dependencies]
+arca-link.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+iroh.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

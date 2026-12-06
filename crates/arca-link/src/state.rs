@@ -2,7 +2,7 @@
 
 use crate::{Error, Result, now_ms, runtime};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use iroh::{EndpointAddr, SecretKey};
+use iroh::{EndpointAddr, EndpointId, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 const REMOVED_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
@@ -133,6 +133,19 @@ impl State {
         Ok(state)
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Returns the public identity of an existing key without creating or rewriting it.
+    pub fn existing_id(&self) -> Result<Option<EndpointId>> {
+        match fs::read(self.dir.join("secret.key")) {
+            Ok(bytes) => Ok(Some(SecretKey::from_bytes(&key_bytes(bytes)?).public())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(Error::Runtime("cannot read link secret file")),
+        }
+    }
+
     pub(crate) fn lock(&self) -> Result<File> {
         let file = self.open_lock(".link.lock")?;
         runtime(file.lock())?;
@@ -156,9 +169,7 @@ impl State {
         let path = self.dir.join("secret.key");
         match fs::read(&path) {
             Ok(bytes) => {
-                let bytes: [u8; 32] = bytes
-                    .try_into()
-                    .map_err(|_| Error::Config("invalid link secret file"))?;
+                let bytes = key_bytes(bytes)?;
                 runtime(fs::set_permissions(path, fs::Permissions::from_mode(0o600)))?;
                 Ok(SecretKey::from_bytes(&bytes))
             }
@@ -414,6 +425,12 @@ impl State {
             Err(_) => Err(Error::Runtime("cannot remove link state")),
         }
     }
+}
+
+fn key_bytes(bytes: Vec<u8>) -> Result<[u8; 32]> {
+    bytes
+        .try_into()
+        .map_err(|_| Error::Config("invalid link secret file"))
 }
 
 #[cfg(test)]

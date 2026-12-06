@@ -1944,11 +1944,12 @@ fn help_says_the_defaults_and_the_order_they_are_taken_in() {
         "  The order is: the flag, then the variable (ARCA_CONFIG, ARCA_TOKEN_FILE), then the default.",
         "  status alone takes one step more: with no token file named and none at the default, it uses a viewer token of this",
         "  node from the default's directory (the viewer.secret of a node installed before that default existed).",
-        "  Every command finds its config this way. One that writes to a node or acts on it, without --config, first says on",
-        "  stderr which config it uses; one that removes or cuts something off also names the node's state directory.",
+        "  Witness commands can use --state-dir directly, and witness verify reads only the lease file.",
+        "  A command that writes to a node or acts on it using an implicit config first names the file on stderr.",
+        "  A command that removes or cuts something off also names the node's state directory.",
         "  A call with --peer sends its token to another node, so its --token-file is always named: it has no default.",
-        "  token mint, token revoke, token reload, call --peer, link pair, link join, link remove, probe consumer remove,",
-        "  adopt apply, adopt release and init hand out, remove or rewrite something on one node, so the variable alone never",
+        "  token mint, token revoke, token reload, call --peer, link pair, link join, link remove, witness pair,",
+        "  probe consumer remove, adopt apply, adopt release and init change one node, so the variable alone never",
         "  picks it: when ARCA_CONFIG names another file than the default, they refuse and say the --config to run them with.",
         "  init --watch-only [--config <file>] (back to a node that only looks)",
         "  call --peer <name> <verb> --token-file <file> [--config <file>] [--args <json> | --args-file <file>]",
@@ -3116,6 +3117,7 @@ fn the_variable_alone_never_picks_the_node_for_a_command_that_hands_out_or_remov
         // The reload is the step that makes a revoke take effect; pairing hands out a peer.
         vec!["token", "reload"],
         vec!["link", "pair"],
+        vec!["witness", "pair"],
         vec![
             "call",
             "--peer",
@@ -3225,7 +3227,8 @@ fn the_variable_alone_never_picks_the_node_for_a_command_that_hands_out_or_remov
         "{}",
         stderr_text(&out)
     );
-    // A command the variable may steer says a relative path in it as the whole path.
+    // A relative path is resolved from the child's working directory, which
+    // may be reached through a symlink in the test's temporary path.
     let out = arca()
         .args(["templates", "install"])
         .current_dir(variable.config.parent().expect("the config's directory"))
@@ -3237,7 +3240,172 @@ fn the_variable_alone_never_picks_the_node_for_a_command_that_hands_out_or_remov
         stderr_text(&out),
         format!(
             "arca: using the config {} (from ARCA_CONFIG)\n",
-            variable.config.display()
+            variable.config.canonicalize().unwrap().display()
         )
+    );
+}
+
+#[test]
+fn witness_is_standalone_and_status_and_verify_are_read_only() {
+    use arca_witness::{LeaseStore, Request, Response};
+    let scratch = Scratch::new("witness");
+    let dir = scratch.at("w");
+    let status = || {
+        arca()
+            .args(["witness", "status", "--state-dir"])
+            .arg(&dir)
+            .output()
+            .unwrap()
+    };
+    let cold = status();
+    assert!(cold.status.success(), "{}", stderr_text(&cold));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cold.stdout).unwrap(),
+        json!({"running": false, "witnessNodeId": null, "peers": [], "leases": []}),
+    );
+    assert!(!dir.exists());
+
+    let state = arca_link::State::new(&dir).unwrap();
+    let store = LeaseStore::open(state.clone()).unwrap();
+    let caller = arca_link::State::new(scratch.at("caller"))
+        .unwrap()
+        .secret()
+        .unwrap()
+        .public();
+    let Response::Granted { lease } = store.handle(
+        caller,
+        Request::Claim {
+            cluster_id: "test".into(),
+            resource_id: "workspace".into(),
+            expected_epoch: 0,
+            holder_node_id: None,
+            fence_target_node_id: None,
+            ttl_ms: 10_000,
+        },
+    ) else {
+        panic!("fixture grant failed");
+    };
+    drop(store);
+    let lease_file = scratch.at("lease.json");
+    fs::write(&lease_file, serde_json::to_vec(&lease).unwrap()).unwrap();
+    let verify = || {
+        arca()
+            .args(["witness", "verify", "--lease-file"])
+            .arg(&lease_file)
+            .args(["--witness-id", &lease.witness_node_id])
+            .output()
+            .unwrap()
+    };
+    let valid = verify();
+    assert!(valid.status.success(), "{}", stderr_text(&valid));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&valid.stdout).unwrap()["valid"],
+        true
+    );
+    let mut tampered = serde_json::to_value(&lease).unwrap();
+    tampered["epoch"] = json!(2);
+    fs::write(&lease_file, serde_json::to_vec(&tampered).unwrap()).unwrap();
+    let refusal = verify();
+    assert!(!refusal.status.success());
+    assert!(stderr_text(&refusal).contains("lease signature is invalid"));
+
+    let offline = serde_json::from_slice::<Value>(&status().stdout).unwrap();
+    assert_eq!(offline["running"], false);
+    assert_eq!(offline["witnessNodeId"], lease.witness_node_id);
+    assert_eq!(offline["leases"][0]["epoch"], 1);
+    assert_eq!(offline["leases"][0]["holderNodeId"], caller.to_string());
+    assert!(offline["leases"][0].get("witnessSig").is_none());
+
+    let node_config = config_with_state(&scratch).0;
+    let from_config = arca()
+        .args(["witness", "status", "--config"])
+        .arg(node_config)
+        .output()
+        .unwrap();
+    assert!(
+        from_config.status.success(),
+        "{}",
+        stderr_text(&from_config)
+    );
+
+    for (action, option, value) in [
+        ("pair", "--minutes", "0"),
+        ("pair", "--minutes", "61"),
+        ("serve", "--port", "65536"),
+        ("serve", "--port", "0"),
+    ] {
+        let out = arca()
+            .args(["witness", action, option, value, "--state-dir"])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(stderr_text(&out).contains(&format!("{option} must be a whole number")));
+    }
+
+    let mut server = Node(
+        arca()
+            .args([
+                "witness",
+                "serve",
+                "--name",
+                "witness",
+                "--local-only",
+                "--state-dir",
+            ])
+            .arg(&dir)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + WAIT;
+    let live = loop {
+        let out = status();
+        assert!(out.status.success(), "{}", stderr_text(&out));
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if row["running"] == true {
+            break row;
+        }
+        assert!(
+            server.try_wait().unwrap().is_none(),
+            "witness exited before publishing status"
+        );
+        assert!(Instant::now() < deadline, "witness did not start");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(live["witnessNodeId"], lease.witness_node_id);
+    let paired = arca()
+        .args(["witness", "pair", "--minutes", "2", "--state-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(paired.status.success(), "{}", stderr_text(&paired));
+    let invite: Value = serde_json::from_slice(&paired.stdout).unwrap();
+    let link = invite["link"].as_str().unwrap();
+    assert!(arca_link::PairLink::parse(link).is_ok());
+    assert!(!paired.stderr.is_empty(), "pair renders a terminal QR");
+    assert!(!stdout_text(&status()).contains(link));
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &server.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(wait_exit(&mut server).success());
+    let mut startup = String::new();
+    server
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut startup)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&startup).unwrap()["witnessNodeId"],
+        lease.witness_node_id
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status().stdout).unwrap()["running"],
+        false
     );
 }
