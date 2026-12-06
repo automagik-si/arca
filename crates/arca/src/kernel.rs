@@ -462,7 +462,7 @@ impl Kernel {
     }
 
     /// The stable identity of this node, derived from its public signing key.
-    pub(crate) fn node_id(&self) -> NodeId {
+    pub fn node_id(&self) -> NodeId {
         NodeId::of_public(&self.store.signer())
     }
 

@@ -171,6 +171,13 @@ impl Node {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    fn loopback_services(&self) {
+        let mut cfg: Value =
+            serde_json::from_slice(&fs::read(self.scratch.path("node.json")).unwrap()).unwrap();
+        cfg["kernel"]["serviceCidr"] = json!(format!("{}/24", Ipv4Addr::new(127, 0, 0, 0)));
+        self.write_private("node.json", &cfg.to_string());
+    }
+
     fn add_link(&self, host: &LinkedHost) {
         let mut cfg: Value =
             serde_json::from_slice(&fs::read(self.scratch.path("node.json")).unwrap()).unwrap();
@@ -698,23 +705,43 @@ const NEW: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 type ProbeHook = Box<dyn FnMut(usize) -> bool + Send>;
 
+/// A member's health endpoint. Its port is held on 127.0.0.1 until the service exists; it then answers on the service's
+/// own loopback address, where the kernel's probe looks, and counts the rebuilds of that tenant's instance.
 struct Health {
+    fake: Arc<FakeIncus>,
     port: u16,
+    _reserved: TcpListener,
     hook: Arc<std::sync::Mutex<ProbeHook>>,
     stop: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
+    worker: Option<(Ipv4Addr, thread::JoinHandle<()>)>,
 }
 
 impl Health {
     fn start(fake: Arc<FakeIncus>) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let hook: Arc<std::sync::Mutex<ProbeHook>> =
-            Arc::new(std::sync::Mutex::new(Box::new(|_| true)));
+        let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        Self {
+            fake,
+            port: reserved.local_addr().unwrap().port(),
+            _reserved: reserved,
+            hook: Arc::new(std::sync::Mutex::new(Box::new(|_| true))),
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        }
+    }
+
+    /// Answers for the service `created` in `tenant`; returns the project and instance whose rebuilds it counts.
+    fn watch(&mut self, tenant: &Value, created: &Value) -> (String, String) {
+        let tenant = tenant.as_str().unwrap();
+        let (project, instance) = (
+            arca_kernel::ownership::tenant_project(tenant, true),
+            format!("web-{tenant}"),
+        );
+        let address: Ipv4Addr = created["ipv4"].as_str().unwrap().parse().unwrap();
+        assert!(address.is_loopback(), "{created}");
+        let listener = TcpListener::bind((address, self.port)).unwrap();
         let worker = thread::spawn({
-            let stop = stop.clone();
-            let hook = hook.clone();
+            let (fake, stop, hook) = (self.fake.clone(), self.stop.clone(), self.hook.clone());
+            let (project, instance) = (project.clone(), instance.clone());
             move || {
                 for socket in listener.incoming() {
                     let mut socket = socket.unwrap();
@@ -729,7 +756,7 @@ impl Health {
                     while header.read_line(&mut line).is_ok_and(|n| n > 2) {
                         line.clear();
                     }
-                    let rebuilds = fake.rebuilds(arca_netproject::PROJECT, "web").len();
+                    let rebuilds = fake.rebuilds(&project, &instance).len();
                     let status = if hook.lock().unwrap()(rebuilds) {
                         "200 OK"
                     } else {
@@ -739,12 +766,8 @@ impl Health {
                 }
             }
         });
-        Self {
-            port,
-            hook,
-            stop,
-            worker: Some(worker),
-        }
+        self.worker = Some((address, worker));
+        (project, instance)
     }
 
     fn react(&self, hook: impl FnMut(usize) -> bool + Send + 'static) {
@@ -771,8 +794,10 @@ impl Health {
 impl Drop for Health {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
-        self.worker.take().unwrap().join().unwrap();
+        if let Some((address, worker)) = self.worker.take() {
+            let _ = TcpStream::connect((address, self.port));
+            worker.join().unwrap();
+        }
     }
 }
 
@@ -781,6 +806,10 @@ struct RolloutRig {
     b: Node,
     node_a: Value,
     node_b: Value,
+    tenant_a: Value,
+    tenant_b: Value,
+    target_a: (String, String),
+    target_b: (String, String),
     health_a: Health,
     health_b: Health,
 }
@@ -791,46 +820,54 @@ impl RolloutRig {
         let passkey = SoftPasskey::from_seed(2);
         let mut a = Node::new("node-a");
         let mut b = Node::new("node-b");
-        let health_a = Health::start(a.fake.clone());
-        let health_b = Health::start(b.fake.clone());
+        let mut health_a = Health::start(a.fake.clone());
+        let mut health_b = Health::start(b.fake.clone());
         a.configure(&b, &ssh, &passkey);
         b.configure(&a, &ssh, &passkey);
-        for (node, health) in [(&mut a, &health_a), (&mut b, &health_b)] {
+        let mut tenants = Vec::new();
+        let mut targets = Vec::new();
+        for (node, health) in [(&mut a, &mut health_a), (&mut b, &mut health_b)] {
+            // Tenant services take addresses from the service CIDR. A loopback one lets the kernel's probe reach the rig.
+            node.loopback_services();
             fs::write(
                 node.scratch.path("templates/app.json"),
                 json!({
                     "name": "app", "kind": "oci", "image": "registry.example.com/app",
                     "digest": OLD, "ports": [health.port], "autostart": true,
-                    "lan": {"port": health.port},
                     "health": {"port": health.port, "httpPath": "/health"},
                 })
                 .to_string(),
             )
             .unwrap();
             node.start();
-            linked::call(
-                &node.admin,
-                "service_create",
-                json!({"name": "web", "template": "app"}),
-            )
-            .unwrap();
+            let tenant = node
+                .approve(&node.propose("tenant_create", json!({})), &passkey)
+                .unwrap()["result"]["id"]
+                .clone();
+            let created = node.create_service("web", "app", &tenant);
+            targets.push(health.watch(&tenant, &created));
+            tenants.push(tenant);
         }
+        let [tenant_a, tenant_b] = <[Value; 2]>::try_from(tenants).unwrap();
+        let [target_a, target_b] = <[(String, String); 2]>::try_from(targets).unwrap();
         let node_a = a.read("arca_status", json!({}))["node"].clone();
         let node_b = b.read("arca_status", json!({}))["node"].clone();
         let mut args = json!({
-            "name": "web", "mode": "active", "coordinator": node_a,
+            "name": "web", "mode": "active", "coordinator": node_a, "tenant": tenant_a,
             "members": [
-                {"node": node_a, "service": "web"}, {"node": node_b, "service": "web"},
+                {"node": node_a, "service": "web", "tenant": tenant_a},
+                {"node": node_b, "service": "web", "tenant": tenant_b},
             ],
             "rollout": {"order": [node_a, node_b], "settleSeconds": 0},
         });
         let card = a.propose("group_create", args.clone());
         a.approve(&card, &passkey).unwrap();
         args["id"] = card["args"]["id"].clone();
+        args["tenant"] = tenant_b.clone();
         b.approve(&b.propose("group_create", args), &passkey)
             .unwrap();
         assert!(
-            a.read("group_status", json!({"name": "web"}))["members"]
+            a.read("group_status", json!({"name": "web", "tenant": tenant_a}))["members"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -841,19 +878,29 @@ impl RolloutRig {
             b,
             node_a,
             node_b,
+            tenant_a,
+            tenant_b,
+            target_a,
+            target_b,
             health_a,
             health_b,
         }
     }
 
     fn update(&self) -> Result<Value, RelayError> {
-        update_group(&self.a.admin, 1)
+        update_group(&self.a.admin, &self.tenant_a, 1)
+    }
+
+    /// The coordinator's own view of the group: its local member and its rollout.
+    fn local_status(&self) -> Value {
+        self.a.read(
+            "group_status",
+            json!({"name": "web", "tenant": self.tenant_a, "local": true}),
+        )
     }
 
     fn outcomes(&self, state: &str, first: &str, second: &str) {
-        let status = self
-            .a
-            .read("group_status", json!({"name": "web", "local": true}));
+        let status = self.local_status();
         let rollout = &status["rollout"];
         assert_eq!(rollout["state"], state, "{rollout}");
         assert_eq!(rollout["members"][0]["node"], self.node_a);
@@ -874,23 +921,19 @@ impl RolloutRig {
     }
 
     fn assert_builds(&self, a: usize, b: usize) {
-        assert_eq!(
-            self.a.fake.rebuilds(arca_netproject::PROJECT, "web").len(),
-            a
-        );
-        assert_eq!(
-            self.b.fake.rebuilds(arca_netproject::PROJECT, "web").len(),
-            b
-        );
+        let (project, instance) = &self.target_a;
+        assert_eq!(self.a.fake.rebuilds(project, instance).len(), a);
+        let (project, instance) = &self.target_b;
+        assert_eq!(self.b.fake.rebuilds(project, instance).len(), b);
     }
 }
 
-fn update_group(host: &LinkedHost, timeout: u64) -> Result<Value, RelayError> {
+fn update_group(host: &LinkedHost, tenant: &Value, timeout: u64) -> Result<Value, RelayError> {
     linked::call_within(
         host,
         "group_update",
         json!({
-            "name": "web", "digest": NEW, "timeoutSeconds": timeout,
+            "name": "web", "digest": NEW, "timeoutSeconds": timeout, "tenant": tenant,
         }),
         Duration::from_secs(30),
     )
@@ -920,7 +963,7 @@ fn second_member_health_failure_rolls_it_back_and_reverts_the_first() {
         &rig.a.admin,
         "group_update",
         json!({
-            "name": "web", "digest": NEW, "timeoutSeconds": 1,
+            "name": "web", "digest": NEW, "timeoutSeconds": 1, "tenant": rig.tenant_a,
         }),
     )
     .unwrap();
@@ -929,7 +972,10 @@ fn second_member_health_failure_rolls_it_back_and_reverts_the_first() {
     rig.assert_builds(2, 2);
     rig.outcomes("halt", "reverted", "rolledBack");
     assert_eq!(
-        rig.a.read("group_status", json!({"name": "web"}))["members"][0]["imageDigest"],
+        rig.a.read(
+            "group_status",
+            json!({"name": "web", "tenant": rig.tenant_a})
+        )["members"][0]["imageDigest"],
         OLD
     );
 }
@@ -963,14 +1009,12 @@ fn a_peer_lost_after_the_first_rebuild_vetoes_revert() {
         }
         true
     });
-    refused(rig.update(), "GroupUpdateHalted", "left untouched");
+    // The second member cannot be read before its move: its state is unknown, and an unknown member vetoes the revert.
+    refused(rig.update(), "GroupUpdateHalted", "failed");
     rig.assert_builds(1, 0);
-    rig.outcomes("halt", "updated", "untouched");
-    assert_eq!(
-        rig.a
-            .read("group_status", json!({"name": "web", "local": true}))["members"][0]["imageDigest"],
-        NEW
-    );
+    rig.outcomes("halt", "updated", "unknown");
+    assert_eq!(rig.journal()[1]["members"][1]["code"], "MemberUnknown");
+    assert_eq!(rig.local_status()["members"][0]["imageDigest"], NEW);
 }
 
 #[test]
@@ -978,11 +1022,12 @@ fn a_concurrent_call_is_busy_and_a_non_coordinator_names_the_coordinator() {
     let rig = RolloutRig::start();
     let (paused, resume) = rig.health_a.pause_on_rebuild();
     let host = rig.a.admin.clone();
-    let first = thread::spawn(move || update_group(&host, 15));
+    let tenant = rig.tenant_a.clone();
+    let first = thread::spawn(move || update_group(&host, &tenant, 15));
     paused.recv_timeout(Duration::from_secs(10)).unwrap();
     refused(rig.update(), "GroupBusy", "holds");
     refused(
-        update_group(&rig.b.admin, 1),
+        update_group(&rig.b.admin, &rig.tenant_b, 1),
         "NotCoordinator",
         rig.node_a.as_str().unwrap(),
     );
@@ -997,7 +1042,8 @@ fn restart_records_interrupted_once_and_does_not_continue_members() {
     let mut rig = RolloutRig::start();
     let (paused, resume) = rig.health_a.pause_on_rebuild();
     let host = rig.a.admin.clone();
-    let first = thread::spawn(move || update_group(&host, 15));
+    let tenant = rig.tenant_a.clone();
+    let first = thread::spawn(move || update_group(&host, &tenant, 15));
     paused.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(rig.journal()[0]["state"], "begin");
     rig.a.stop();
@@ -1005,9 +1051,7 @@ fn restart_records_interrupted_once_and_does_not_continue_members() {
     assert!(first.join().unwrap().is_err());
     for _ in 0..2 {
         rig.a.start();
-        let group = rig
-            .a
-            .read("group_status", json!({"name": "web", "local": true}));
+        let group = rig.local_status();
         assert_eq!(group["rollout"]["state"], "interrupted");
         assert_eq!(group["rollout"]["alert"], "GroupUpdateInterrupted");
         assert_eq!(rig.journal().len(), 2);
