@@ -896,6 +896,11 @@ carries it, equal to the nodes of `members` when the roster does not change. A n
 - **Ceiling.** `max(held count, spendable maximum)`: the most the node can reach without another card. Every room
   check below sums ceilings, never spendable maxima alone, because a node tightened to 2 that still drains two
   clones holds 4.
+- **Floor.** `min(confirmed, perNode.min)`, where confirmed counts the declared member and the clones whose watch has
+  confirmed: a scale-in stops at `perNode.min` and a revert removes only an unconfirmed clone, so the node serves no
+  less without another card. Once a node has spent an open change's card it takes no scale-in until it activates
+  that change (point 5), and its floor is its confirmed count. Every floor check below sums floors, never confirmed
+  counts alone, because a node still on its old card may take a scale-in that its stale peer view allows.
 - **Retirement.** Each node **retires** into every envelope it spends: once, under that envelope, it has no open
   operation and no draining clone, and its held count and held rate are at or below the envelope's maximum and share
   for it (0 and `$0` for a node the envelope removes), it journals the retirement with the envelope's
@@ -905,18 +910,21 @@ carries it, equal to the nodes of `members` when the roster does not change. A n
   one.
 
 1. **Tighten at once.** A card that lowers the node's allowance or share takes effect when it is spent. Clones above
-   the new maximum are drained under that card, as the owner's action rather than an autonomous step, and the node
-   refuses every scale-out until they are gone and it has retired. A raised rate is checked against what the node
-   holds before it takes effect (Budget, below).
+   the new maximum are drained under that card, those whose watch has not confirmed first, as the owner's action
+   rather than an autonomous step, and the node refuses every scale-out until they are gone and it has retired. A
+   raised rate is checked against what the node holds before it takes effect (Budget, below).
 2. **Release only what is retired.** Room passes to another node only against counts and shares that are retired:
    by admitting a joining node's declared member, or by activating a raised allowance or share. A node of
-   `priorMembers` spends its card at once, so that it can tighten and retire under it. A joining node, one not in
-   `priorMembers`, refuses its card until every node of **`priorMembers`** reports its retirement into this change's
-   envelope, matched by `allowanceEpoch` and digest, or, for a node that left, its tombstone (point 4); it never waits
-   on another joining node. An activation reads every node of `priorMembers` and of `members` the same way. An
-   unreadable node, an older epoch, or a missing or mismatched retirement releases nothing: the joining member is
-   refused, or the raised allowance and share keep their old values. Activation is journaled. It is not a scale step
-   and cannot happen during a partition.
+   `priorMembers` spends its card as soon as it has activated the change it holds (point 6), so that it can tighten
+   and retire under it. A joining node, one not in `priorMembers`, refuses its card until every node of
+   **`priorMembers`** reports its retirement into this change's envelope, matched by `allowanceEpoch` and digest, or,
+   for a node that left, its tombstone (point 4); it never waits on another joining node. A node **activates** the
+   change once it reads every node of `priorMembers` and of `members` the same way, and journals it whether or not
+   the card raised anything. `group_status` reports the last change each node has activated, and a node that has
+   activated this change counts as retired into it, since no later change can raise it before every node has
+   activated this one (point 6). An unreadable node, an older epoch, or a missing or mismatched retirement releases
+   nothing: the joining member is refused, or the raised allowance and share keep their old values. Activation is
+   not a scale step and cannot happen during a partition.
 3. **Join inside the room left.** A card that adds members is refused unless point 2 holds and the ceilings of the
    nodes of `priorMembers`, read at card time, plus one per joining member stay within `maxReplicas`, and their rate
    ceilings, `max(held rate, spendable share)`, plus each joining node's `perNode.min × replicaUsdPerHour` stay within
@@ -931,15 +939,25 @@ carries it, equal to the nodes of `members` when the roster does not change. A n
    have read it, the departed node's count and share stay counted at its last ceiling and pass to no one. A departed
    node that cannot be read releases nothing: the remaining members keep their old allowances and the group runs at its
    old size, which is safe and only cannot grow.
-5. **Keep the serving floor.** A leaving node withdraws a serving replica, clone or declared member, only once it
-   reads every staying node (in both `priorMembers` and `members`) on this change's `allowanceEpoch` and digest, and
-   those nodes alone serve at least `minReplicas`, counting declared members and clones whose watch has confirmed.
-   Until then it keeps serving, and an unreadable staying node lets it withdraw nothing. While a node of
-   `priorMembers` that is not in `members` has no tombstone, the staying nodes take no scale-in, so the count it read
-   cannot fall. They reach that count by scale-out inside the room they may spend before activation, the lower of
-   their current and successor allowances and shares. A card that removes a member is therefore refused unless those
-   spendable maxima sum to at least `minReplicas`, and it cannot lower `minReplicas`: the owner first widens that
-   room, or lowers `minReplicas`, in an earlier change.
+5. **Keep the serving floor.** Until a node has activated the change it holds, it takes no scale-in. A card that
+   lowers the spendable maximum of a staying node, one in both `priorMembers` and `members`, is refused unless the
+   staying nodes' `min(floor, spendable maximum under the card)`, read live from each, sum to at least `minReplicas`,
+   and an unreadable staying node refuses it, so the drains of point 1 never take the staying nodes below
+   `minReplicas`. A leaving node withdraws a serving replica, clone or declared member, only once it reads every
+   staying node on this change's `allowanceEpoch` and digest, and those nodes alone serve at least `minReplicas`,
+   counting declared members and clones whose watch has confirmed. Until then it keeps serving, and an unreadable
+   staying node lets it withdraw nothing. The staying nodes reach that count by scale-out inside the room they may
+   spend before activation, the lower of their current and successor allowances and shares. A card that removes a
+   member is therefore refused unless those spendable maxima sum to at least `minReplicas`. Neither kind of card can
+   lower `minReplicas`: the owner first widens that room, or lowers `minReplicas`, in an earlier change.
+6. **One change at a time.** A card with a new digest starts a new change: it must carry a higher `allowanceEpoch`,
+   and the node refuses it until it has activated the change it holds. A card with the node's current digest, the
+   same record signed again, starts nothing and is accepted, as the shipped card keeps `generation` when the digest
+   is unchanged (`crates/arca/src/group/mod.rs:462-464`); it is how the owner clears a freeze (§7.3.5) while a
+   change is open. A card whose `members` both drop a node of `priorMembers` and add one outside it is refused: a
+   change only adds nodes or only removes them, and a replacement is two changes. A change that cannot activate,
+   such as one waiting on a node that stays unreadable, holds every later card while the group runs inside the
+   allowances it can spend. This RFC adds no way to forget a node that may still hold replicas.
 
 So `4 + 4 → 2 + 2 + 2 + 2` never passes through 10, whether the owner signs it as one change or as tighten-then-join:
 C and D are admitted only after A and B have both retired to 2 under the envelope that adds them. **Join mid-drain:**
@@ -950,11 +968,20 @@ allowances of 2 only when all four nodes report retirement into the envelope: `2
 hides B before it retires keeps C and D out, and A and B alone stay within their ceilings of 4 each. **Removal with an
 unreadable holder:** for `2 + 2 + 2 + 2 → 4 + 4`, A and B rise to 4 only after reading C's and D's tombstones at 0.
 While C cannot be read, A and B stay at 2, and C's replica and budget shares pass to no one. **Joins read the old
-roster only:** for `{A, B} → {A, B, C, D}`, C reads A and B and joins before D does; for `{A, B, E} → {A, B, C}`, C
-also reads E, which is in `priorMembers`, and stays out until E's tombstone. **Leaving above the floor:** from four
-nodes at `1..2` with `minReplicas` 4 to A and B at `2..4`, the card passes because A and B may already spend 2 each,
-and C and D keep serving until A and B each serve two confirmed replicas. Budget shares are allowances too and follow
-the same rules. A card whose `allowanceEpoch` is lower than the node's current one is refused.
+roster only:** for `{A, B} → {A, B, C, D}`, C reads A and B and joins before D does. **Replacement:** a single card
+for `{A, B, E} → {A, B, C}` is refused. Removing E first, `members` holds no node that has yet to join, so A and B
+see every member, scale out to `minReplicas` if they must, and E then withdraws and leaves its tombstone; adding C
+first, C reads A, B and E and joins, and E leaves in the next change. Nothing waits in a cycle. If E stays
+unreadable after the card removing it, that change never activates, so A and B refuse the card adding C, and C,
+whose `priorMembers` would hold A and B alone, is never admitted beside E's replicas. **Tightening for a join:**
+with `minReplicas` and `maxReplicas` 4 and A and B each serving 2 at `2..2`, a card moving to A, B, C and D at 1
+each reads `min(floor, spendable maximum under the card)` as `1 + 1 = 2` and is refused before either drains; the
+owner first raises `maxReplicas` or lowers `minReplicas` in a change of its own. With `minReplicas` 2 and A and B at
+`1..2`, the same move reads `1 + 1 = 2` and passes: A and B drain to 1 each, `4 → 3 → 2`, and C and D join.
+**Leaving above the floor:** from four nodes at `1..2` with `minReplicas` 4 to A and B at `2..4`, the card passes
+because A and B may already spend 2 each, and C and D keep serving until A and B each serve two confirmed replicas.
+Budget shares are allowances too and follow the same rules. A card whose `allowanceEpoch` is lower than the node's
+current one is refused.
 
 **Tenant caps.** Tenant caps are per node, so a card is checked against the caps on its own node, as one
 prospective total through the existing `caps_exceeded` (`crates/arca/src/tenants.rs:566-667`):
@@ -1047,16 +1074,17 @@ Before acting, the kernel refuses when any of these fails:
 - The `step` is legal for its `gear` by the table of §7.3.5, whatever the record holds: `-1` or `+1` in `"normal"`,
   and `+1` to `surgeMaxStep` in `"surge"`, which refuses every `step ≤ 0`. A surge `step` above 1 runs as one batch
   (§7.3.5).
-- After the step the node keeps at least `perNode.min` replicas serving, and its held count, draining replicas and
-  open operations included, stays at or below its spendable maximum.
+- For a scale-in, after the step the node keeps at least `perNode.min` replicas serving; for a scale-out, its held
+  count, draining replicas and open operations included, stays at or below its spendable maximum.
 - The node's held rate after the step (active, draining and pending replicas, times its approved rate) stays within
   its budget share.
 - The delta fits the tenant's current caps, with clones and reservations counted, checked under the write gate.
 - For a scale-out, the host's own PSI and free memory can hold the new replica.
 - The `victim` is a clone, past `minReplicaUptimeSeconds` and not draining, and a scale-in names exactly one.
 - The peer view is fresh and shows every member readable, on the same `allowanceEpoch` and not frozen. For a
-  scale-in, no member's last step falls within `scaleInCooldownSeconds` (§7.3.2), and no node that is leaving lacks
-  its tombstone (point 5 above).
+  scale-in, no member's last step falls within `scaleInCooldownSeconds` (§7.3.2), every member serves at least
+  `perNode.min`, so the group still serves `minReplicas` after the step, and the node has activated the change it
+  holds (point 5 above).
 - No revert backoff in the step's direction is running, and the group is not frozen.
 
 `traceId` ties the step to the supervisor's audit trace. Deduplication is by `opId`: every retry of one intended step
@@ -1087,8 +1115,8 @@ them adds an ownership rule, a replica mark under the group entry and that rule'
 |---|---|---|
 | **E0** | This RFC | Citations resolve at `dev`; Mermaid parses; no Rust change |
 | **E1** | Per-replica host signals: cgroup `memory.pressure` `some avg10`, working-set ratio, `cpu.stat` throttling; `replica_signals`, with `kv_cache_usage_pct` and `prefix_cache_hit_ratio` reported missing, and `kv_cache_usage_pct` not applicable on a replica the host verifies is not KV-capable | Fixture tests through the existing `avg10` parser; a stale reading reports missing; no input path from a guest; no signal derived from VRAM bytes or TTFT; not applicable decided from host configuration only |
-| **E2** | `arca.group` `Mode::Elastic` and `envelope` in the record, card rows and digest: `elasticMode`, `allowanceEpoch`, per-node allowances, budget shares and rates, `priorMembers`; retirement records and tombstones; the passkey-only `group_retire` card | Existing `active` digests unchanged; envelope and `priorMembers` change the digest; `group_remove` refused on an elastic group; per-node bounds that do not sum inside `[minReplicas..maxReplicas]` refused; `perNode.min < 1` refused; `maxStep` other than 1 refused; `unaffected usage + prospective group usage` above the local tenant caps refused, VMM overhead counted per jail; **rate-only card at the cap:** one member and three clones at 2 GiB under an 8 GiB cap accepted, never read as `6 + 8 = 14` GiB; **band cut with a count increase:** with a member in an open shrink watch (`revert_reservation` 4 GiB) and a clone at 4 GiB under an 8 GiB cap, a card for a 2 GiB band ceiling at `perNode.max` 4 is refused (`4 + 4 + 2 × 2 = 12` GiB); **rate-only spend:** shares `$4` and `$1` under `$5`, four and one replicas held at `$1`/h, a card raising A's rate to `$2`/h refused, beside the accepted tenant-memory card above; **data-bearing member:** a `verticalOnly` member's data volume counted once in the prospective disk, and refused when it and the allowance pass the disk cap; shares above the group ceiling, or a share below `perNode.min × rate`, refused; `horizontal` refused for a member with a data volume; a lower `allowanceEpoch` refused; **join mid-drain:** a join card refused while A, tightened to 2, still holds 4, and accepted once every existing member has retired into its envelope; **removal with an unreadable holder:** a raised allowance or share stays at its old value while a departed node cannot be read; a join card refused when an existing member is unreadable; a retirement under another envelope's digest releases nothing; **old roster:** for `{A, B} → {A, B, C, D}` C joins before D, and for `{A, B, E} → {A, B, C}` C is refused while E is unreadable or has no tombstone; **leaving floor:** a card removing a member refused when the staying nodes' spendable maxima before activation sum below `minReplicas`, or when it lowers `minReplicas`; older peer reads the group not formed |
-| **E3** | `group_scale` for container replicas **in dry-run**, with the **room checks** of §8.2: the `opId` journal and duplicates, `elasticMode`, held counts and ceilings, activation and retirement, tenant caps with clones and reservations, budget shares, host room, and the peer view with its degraded refusal; against a fake Incus in tests. The live verb journals the plan and changes nothing; Tier 1 writes stay off | Every room refusal tested; duplicate `opId` returns the first outcome; a degraded peer view refuses both directions; **join mid-drain** and **removal with an unreadable holder** repeated through activation; **mixed-generation partition:** with B stale on the old epoch at 4 and then unreadable, C and D are never admitted, every node refuses steps, and the group's replica total stays at most 8; **serving floor on leave:** four nodes at `1..2` with `minReplicas` 4 moving to A and B at `2..4`, with the supervisor idle and again with A's replacement interrupted before its watch confirms, C and D keep serving and the group never serves fewer than 4; **old roster** of E2 repeated through admission; anchor and declared members never chosen; scale to 0 impossible; no Incus write in dry-run |
+| **E2** | `arca.group` `Mode::Elastic` and `envelope` in the record, card rows and digest: `elasticMode`, `allowanceEpoch`, per-node allowances, budget shares and rates, `priorMembers`; retirement records and tombstones; the passkey-only `group_retire` card | Existing `active` digests unchanged; envelope and `priorMembers` change the digest; `group_remove` refused on an elastic group; per-node bounds that do not sum inside `[minReplicas..maxReplicas]` refused; `perNode.min < 1` refused; `maxStep` other than 1 refused; `unaffected usage + prospective group usage` above the local tenant caps refused, VMM overhead counted per jail; **rate-only card at the cap:** one member and three clones at 2 GiB under an 8 GiB cap accepted, never read as `6 + 8 = 14` GiB; **band cut with a count increase:** with a member in an open shrink watch (`revert_reservation` 4 GiB) and a clone at 4 GiB under an 8 GiB cap, a card for a 2 GiB band ceiling at `perNode.max` 4 is refused (`4 + 4 + 2 × 2 = 12` GiB); **rate-only spend:** shares `$4` and `$1` under `$5`, four and one replicas held at `$1`/h, a card raising A's rate to `$2`/h refused, beside the accepted tenant-memory card above; **data-bearing member:** a `verticalOnly` member's data volume counted once in the prospective disk, and refused when it and the allowance pass the disk cap; shares above the group ceiling, or a share below `perNode.min × rate`, refused; `horizontal` refused for a member with a data volume; a lower `allowanceEpoch` refused; **join mid-drain:** a join card refused while A, tightened to 2, still holds 4, and accepted once every existing member has retired into its envelope; **removal with an unreadable holder:** a raised allowance or share stays at its old value while a departed node cannot be read; a join card refused when an existing member is unreadable; a retirement under another envelope's digest releases nothing; **old roster:** for `{A, B} → {A, B, C, D}` C joins before D; **one change at a time:** a single card for `{A, B, E} → {A, B, C}` refused; after a card removing E while E is unreadable, A and B refuse the next card adding C, and C is never admitted beside E's replicas; a card with a new digest refused until the node has activated the change it holds, and the current record signed again accepted and clearing a freeze; **leaving floor:** a card removing a member refused when the staying nodes' spendable maxima before activation sum below `minReplicas`, or when it lowers `minReplicas`; **tightening for a join:** with `minReplicas` and `maxReplicas` 4, A and B serving 2 each at `2..2` and a card moving to A, B, C and D at 1 each, refused (`1 + 1 = 2`); A serving 1 and B serving 3 at a `perNode.min` of 2, with B lowered to 2 while C joins under `minReplicas` 4, refused (`1 + 2 = 3`); with `minReplicas` 2 and A and B at `1..2`, the first move accepted (`1 + 1 = 2`); an unreadable staying node refuses a card that lowers one; older peer reads the group not formed |
+| **E3** | `group_scale` for container replicas **in dry-run**, with the **room checks** of §8.2: the `opId` journal and duplicates, `elasticMode`, held counts and ceilings, activation and retirement, tenant caps with clones and reservations, budget shares, host room, and the peer view with its degraded refusal; against a fake Incus in tests. The live verb journals the plan and changes nothing; Tier 1 writes stay off | Every room refusal tested; duplicate `opId` returns the first outcome; a degraded peer view refuses both directions; **join mid-drain** and **removal with an unreadable holder** repeated through activation; **mixed-generation partition:** with B stale on the old epoch at 4 and then unreadable, C and D are never admitted, every node refuses steps, and the group's replica total stays at most 8; **serving floor on leave:** four nodes at `1..2` with `minReplicas` 4 moving to A and B at `2..4`, with the supervisor idle and again with A's replacement interrupted before its watch confirms, C and D keep serving and the group never serves fewer than 4; **old roster** of E2 repeated through admission; **replacement:** `{A, B, E} → {A, B, C}` run as remove-then-add and as add-then-remove, with A and B serving below `minReplicas` at the start, completes with no deadlock, and with E unreadable after its removal C is never admitted and the replica total never passes `maxReplicas`; **serving floor:** in the accepted tightening of E2 (`4 → 3 → 2`, then C and D join) and every case above, the confirmed serving count is at least `minReplicas` after every drain, withdrawal and scale-in, including a scale-in that a stale peer view allows on a node still on its old card; a scale-in refused while any member serves below `perNode.min`, and a `+1` from 1 to 2 accepted after `perNode.min` rises from 1 to 3; anchor and declared members never chosen; scale to 0 impossible; no Incus write in dry-run |
 | **E4** | Firecracker service replica classes: snapshot before secrets, reflink restore, identity request then settings and secrets over vsock, per-jail `cpu.max`, `memory.high` and `memory.max` with VMM overhead; jails in tenant usage | Fake-helper tests in `crates/arca-runners/src/firecracker/fake.rs`; snapshot holds no secret; reflink reported; cgroup files written; **abrupt allocation:** a replica that grows past the RSS watermark and stays below `memory.max` closes admission at the next RSS sample, before `avg10` reaches `5.0`; one that jumps from below the watermark to `memory.max` between two samples, which both sampled signals miss, is asserted on **containment**: the overrun stops at its own `memory.max` and no neighbour is touched; **stale sample:** an old PSI reading counts as missing and closes admission |
 | **E5** | Drain-aware status: the lifecycle record the router reads, `draining` and `drained` in `group_status`, a drained scale-in victim shown waiting for its watch, alert suppression, 120 s drain timeout, drain recovery on restart | A draining replica is never reported down, including one with a TCP-only health check; no stream is cut before 120 s, across a kernel restart; at 120 s the router cuts the remaining streams once, which ends the drain and never stops a scale-in victim whose watch is open; **interrupted watch:** a victim drained at T+0 on a kernel stopped at T+50 and restarted at T+110 is cut at T+120, shown waiting for its watch, and not stopped before T+170 |
 | **E6** | Passkey and autonomy hardening, with the **pacing and approval checks** of §8.2: `TenantCapsSet` passkey-only; the step table of §7.3.5 (`±1` in the normal gear, `+1` to `surgeMaxStep` in the surge gear); minimum uptime, cooldown and revert backoff; `GroupFrozen` after a failed revert or three consecutive reverts, and its propagation through the peer view; `service_reconfigure` refuses effective limits outside the band on an elastic member | A terminal approval of `tenant_caps_set` is refused; **step table:** a normal step of `0` or `±2` refused even against a record that carried `maxStep: 2`, and with `gear` `surge` a `step` of `-1`, `0` or `surgeMaxStep + 1` refused while `+1` and `surgeMaxStep` pass; a frozen group refuses `group_scale` until a new card; backoff doubles per consecutive revert and resets on a confirmed step; `service_reconfigure` outside the band on a member is refused, inside it is accepted; **legacy call:** `service_reconfigure` with `limits` omitted on a member whose current template renders limits outside the band is refused |
@@ -1111,7 +1139,7 @@ replica: until then the safety gates of E5, E6 and E8 are prerequisites, not fol
 | Partial drain timeout | Open streams still above 0 at 120 s | The router closes the remaining streams once at `drain_timeout_s`, which ends the drain; the journal records the cut; the kernel then removes the replica, a scale-in victim only once its watch, a recovered one included, confirms; affinity moves those sessions | No open stream is cut before 120 s; the cut never removes a victim whose watch is open |
 | Supervisor outage | No calls; signals stop arriving | Fail-static: count, envelope and caps held; admission caps, drain timeouts and open watches keep running locally | Never scale to 0; the anchor stays |
 | Peer partition or degraded group | A peer unreadable over `linkedHosts`, or a peer view older than `peerViewMaxAgeSeconds` | Refuses every autonomous step in both directions once its view shows the partition, at most `peerViewMaxAgeSeconds` after it began; admits no joining member and activates no raised allowance or share; admission, open drains, open watches and reverts of its own last step continue locally | Ceilings sum inside `[minReplicas..maxReplicas]` across mixed generations, so a step taken before the view turns stale still fits the node's own allowance and neither group bound is crossed |
-| Membership change while a node still drains, holds an open operation or cannot be read | Ceilings and retirement records read across `priorMembers` and `members` | Counts every node at its ceiling; admits a joining member, or activates a raised allowance or share, only after every node of `priorMembers` (and, for activation, of `members`) reports retirement into the change's envelope; an unreadable holder releases nothing; a leaving node keeps serving until the staying nodes serve `minReplicas` | No replica or dollar share is spent twice across old and new rosters; a departure never takes the group below `minReplicas` |
+| Membership change while a node still drains, holds an open operation or cannot be read | Ceilings and retirement records read across `priorMembers` and `members` | Counts every node at its ceiling; admits a joining member, or activates a raised allowance or share, only after every node of `priorMembers` (and, for activation, of `members`) reports retirement into the change's envelope; an unreadable holder releases nothing; a leaving node keeps serving until the staying nodes serve `minReplicas`; takes one change at a time, each only adding or only removing nodes; refuses a card that lowers a staying node unless the staying floors still reach `minReplicas` | No replica or dollar share is spent twice across old and new rosters; neither a departure nor a tightening takes the group below `minReplicas` |
 | Step degrades the set | Health, PSI or router pressure within 60 s of publication, or of a scale-in victim's drain | Reverts its own step: drains the clone at weight 0 and removes it once streams end or 120 s pass, or undrains the victim, which is still present and reserved until its watch confirms; doubles the revert backoff | At most one open operation per group on each node; no stream cut before 120 s; a scale-in victim outlives its watch |
 | Resize interrupted or degrades | An open resize in the journal at boot, or degradation within 60 s of `applied` | Reads every setting back; rolls an unapplied resize back to `prior_limits`; on degradation syncs `reverting`, then restores `prior_limits` within the held `revert_reservation`; completes a `reverting` resize at boot with no new watch; keeps a KV-capable member's raised memory and freezes as `revert_blocked_kv`; freezes the group on a setting it cannot restore | A revert never needs capacity another replica took; nothing is credited before the watch confirms |
 | Clone never becomes ready | Startup deadline passes before health and the guard clear | Removes the unpublished clone and releases its reservation; counts as a revert for the backoff | A clone carries traffic only once ready |
@@ -1138,8 +1166,10 @@ Standing invariants:
    `group_create` or `group_retire`, both passkey-only.
 3. **Room passes only once retired.** A lowered allowance applies at once. A joining member is admitted, and a raised
    allowance or share becomes spendable, only after every node of `priorMembers`, and for activation of `members`
-   too, reports retirement into the change's envelope; an unreadable holder releases nothing. A leaving node
-   withdraws nothing while the staying nodes serve fewer than `minReplicas` without it (§8.2).
+   too, reports retirement into the change's envelope; an unreadable holder releases nothing. A node takes one change
+   at a time, and each change only adds or only removes nodes. A leaving node withdraws nothing while the staying
+   nodes serve fewer than `minReplicas` without it, and a card lowers a staying node only if the staying floors
+   still reach `minReplicas` (§8.2).
 4. **Every effect is journaled first.** An operation's `opId`, reservation and startup deadline, and for a resize its
    target, `prior_limits`, `desired_limits` and `revert_reservation`, are synced to the journal before anything is
    launched or written, and a resize's `reverting` before its first reverse write. The operation stays open until its
