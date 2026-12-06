@@ -2807,6 +2807,40 @@ id with `after` and `limit` (default 100, maximum 500). Each record exposes only
 secrets. The read decodes the whole append-only file without the journal's open-time integrity checks, so a listing can show a
 sequence `serve` would refuse at open; its cost grows with history.
 
+## Redundancy groups
+
+An active redundancy group records one service on each of two to sixteen nodes. Create the services first, from the same
+template, with a declared TCP or HTTP `health` check and no instance snapshots. Each node holds its own signed
+`arca.group` entry. Give each member's node id as shown by that node's `arca_status`, its own service name, and its own
+`tenant` if it belongs to one. Tenant ids are assigned locally, so copy the id from the member's node.
+
+Use a node-wide token with doctor scope to propose `group_create` on the first node. Give its local `tenant` if
+applicable, a group `name`, `mode: "active"`, the `members` array and one member's node id as `coordinator`.
+The first card issues an `args.id` of the form `grp_<32 lowercase hex digits>`. Copy that id, the group name, the
+members and the coordinator to the other cards. Set the outer `args.tenant` to the tenant of the node receiving
+each card. Use `action_propose.node` with the target's local linked-host label to place its card from this node.
+Approve each card with the owner's passkey. Arca checks the local service and reads the peers' service templates before
+saving the record. If supplied, `rollout` contains `order` with every member once and `settleSeconds`. The default
+rollout order lists members by node id with the coordinator last and gives them 30 seconds to settle. Propose
+`group_create` again with the same group id to revise a local record. Its generation advances when the shared
+digest changes.
+
+The links are configured in `approval.linkedHosts`. Arca resolves a node id by reading `arca_status` through those
+links, caches the mapping and reads it again after a linked call fails. The peer token needs `arca_status`,
+`service_status` and `group_status`. Add `action_propose` for relayed proposals and the usual approval-page
+verbs when the same token serves the approval page.
+
+A node-wide viewer can call `group_status {name, tenant?}` on any node that holds the group. It shows each member's
+reachability, record digest, service state and live health. Each member checks health on its own node. The group is
+`formed` when every member reports the same digest of the id, mode, members and coordinator. An unreachable member
+has `reachable: false` and unknown health. A reachable member with no record has a null digest. A refused peer token
+returns `LinkToken`. Use `local: true` to read only the local member, with no `formed` field and no calls to peers.
+If this node has no matching record it returns `GroupNotFormed`.
+
+To remove membership, propose `group_remove {name, tenant?}` on each affected node and approve each card. The
+card binds the current group's id and shared digest. The action removes that node's group entry. Its member service,
+instance and data stay in place. Membership by itself schedules no updates or failover.
+
 ## Host metrics
 
 `node_metrics`, and `arca metrics --json`, describe the machine the node's Incus serves, never the machine Arca happens to run

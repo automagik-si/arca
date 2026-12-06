@@ -115,7 +115,7 @@ pub const LINKED_NODE: &str = "linkedNode";
 /// The verbs that take [`NODE`]: the MCP door's linked reads and `action_propose`. The `owner_approval_*` verbs address
 /// the kernel that owns the requests. The approval page calls that kernel directly with its relay token.
 /// Not the `support_*` verbs either: a report is filed, read and picked up on the node it is filed with.
-pub const NODE_VERBS: [&str; 32] = [
+pub const NODE_VERBS: [&str; 33] = [
     "arca_status",
     "node_metrics",
     "watch_report",
@@ -128,6 +128,7 @@ pub const NODE_VERBS: [&str; 32] = [
     "ontology_query",
     "service_list",
     "service_status",
+    "group_status",
     "service_logs",
     "omni_status",
     "storage_list",
@@ -173,7 +174,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 112] = [
+static VERBS: [Verb; 115] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -503,6 +504,51 @@ static VERBS: [Verb; 112] = [
         params: on_node!(service_status_params),
         result: service_status_result,
         target: Target::Service("name"),
+    },
+    Verb {
+        name: "group_status",
+        summary: "Read the redundancy group and each member's reachability, record digest, service state and live health. Set local to true for this node's member only.",
+        class: VerbClass::L,
+        min_scope: Scope::Viewer,
+        writes: false,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_group_status,
+        cut: no_cut,
+        params: on_node!(group_status_params),
+        result: group_status_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "group_create",
+        summary: "Record this node's membership in an active redundancy group, behind one owner passkey card. Propose it on each member, reusing the id issued by the first card.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_group_change,
+        cut: no_cut,
+        params: group_create_params,
+        result: group_change_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "group_remove",
+        summary: "Remove this node's redundancy group record with an owner passkey card. The service and other nodes' records stay in place.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_group_change,
+        cut: no_cut,
+        params: group_remove_params,
+        result: group_change_result,
+        target: Target::Node,
     },
     Verb {
         name: "service_logs",
@@ -5251,9 +5297,11 @@ fn plan_list_result() -> Value {
 }
 
 /// The verbs an action proposal may name. The list is closed here and checked by the handler again.
-pub(crate) const ACTION_NAMES: [&str; 38] = [
+pub(crate) const ACTION_NAMES: [&str; 40] = [
     "reach_connect",
     "reach_disconnect",
+    "group_create",
+    "group_remove",
     "service_create",
     "service_remove",
     "service_update",
@@ -5313,11 +5361,13 @@ fn action_propose_params() -> Value {
 /// removed or overwritten before the action's own check runs (the GPU verbs from the instance, storage_add from the
 /// disk survey, the snapshot verbs from the source or the snapshot). A branch takes any value for them, as the door did
 /// before it held `args` to a branch, and says so.
-pub const KERNEL_FILLED: [(&str, &[&str]); 9] = [
+pub const KERNEL_FILLED: [(&str, &[&str]); 11] = [
     (
         "tenant_image_import",
         &["project", "tenantIncarnation", "properties", "destination"],
     ),
+    ("group_create", &["template", "previous"]),
+    ("group_remove", &["id", "digest"]),
     ("service_reconfigure", &["changes"]),
     ("tenant_caps_set", &["previous", "changes"]),
     ("service_update", &["changes"]),
@@ -5369,11 +5419,16 @@ pub fn kernel_filled(action: &str) -> &'static [&'static str] {
 }
 
 /// One `args` of each action, as an assistant proposes it: the fields it must name, and no field in [`KERNEL_FILLED`].
-const ACTION_EXAMPLES: [(&str, &str); 38] = [
+const ACTION_EXAMPLES: [(&str, &str); 40] = [
     ("reach_connect", r#"{"kind":"tailscale"}"#),
     ("reach_disconnect", r#"{"name":"node-ts"}"#),
     ("service_create", r#"{"name":"nats","template":"nats"}"#),
     ("service_remove", r#"{"name":"nats"}"#),
+    (
+        "group_create",
+        r#"{"name":"web","mode":"active","members":[{"node":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","service":"web"},{"node":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","service":"web"}],"coordinator":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+    ),
+    ("group_remove", r#"{"name":"web"}"#),
     (
         "service_update",
         r#"{"name":"nats","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#,
@@ -6583,6 +6638,142 @@ fn service_list_result() -> Value {
         "required": ["services"],
         "type": "object"
     })
+}
+
+/// Maximum nodes in one redundancy group.
+pub const GROUP_MAX_MEMBERS: usize = 16;
+
+fn group_name() -> Value {
+    service_name_schema("The local name of the redundancy group.")
+}
+
+fn group_id() -> Value {
+    json!({"type": "string", "pattern": "^grp_[0-9a-f]{32}$"})
+}
+
+fn group_node() -> Value {
+    json!({"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The node id from arca_status."})
+}
+
+fn group_member_fields() -> Vec<Field> {
+    vec![
+        ("node", true, group_node()),
+        (
+            "service",
+            true,
+            service_name_schema("The member's service name."),
+        ),
+        ("tenant", false, tenant_id_schema()),
+    ]
+}
+
+fn group_create_params() -> Value {
+    with_tenant(params(vec![
+        ("name", true, group_name()),
+        ("id", false, group_id()),
+        ("mode", true, one_of(&["active"])),
+        (
+            "members",
+            true,
+            json!({
+                "type": "array", "maxItems": GROUP_MAX_MEMBERS,
+                "items": object_of(group_member_fields(), true),
+            }),
+        ),
+        ("coordinator", true, group_node()),
+        (
+            "rollout",
+            false,
+            object_of(
+                vec![
+                    (
+                        "order",
+                        true,
+                        json!({
+                            "type": "array", "maxItems": GROUP_MAX_MEMBERS, "items": group_node(),
+                        }),
+                    ),
+                    ("settleSeconds", true, bounded_int(0, 900)),
+                ],
+                true,
+            ),
+        ),
+        (
+            "template",
+            false,
+            service_name_schema("The template recorded by the local member service."),
+        ),
+        ("previous", false, hex64()),
+        ("approval", false, approval_schema()),
+    ]))
+}
+
+fn group_remove_params() -> Value {
+    with_tenant(params(vec![
+        ("name", true, group_name()),
+        ("id", false, group_id()),
+        ("digest", false, hex64()),
+        ("approval", false, approval_schema()),
+    ]))
+}
+
+fn group_status_params() -> Value {
+    with_tenant(params(vec![
+        ("name", true, group_name()),
+        (
+            "local",
+            false,
+            json!({
+                "type": "boolean",
+                "description": "Read this node's member only, without contacting any peer.",
+            }),
+        ),
+    ]))
+}
+
+fn group_change_result() -> Value {
+    result(vec![
+        ("id", true, group_id()),
+        ("entry", true, string()),
+        ("digest", true, hex64()),
+    ])
+}
+
+fn group_status_result() -> Value {
+    let mut member = group_member_fields();
+    member.extend([
+        ("reachable", true, boolean()),
+        ("digest", true, nullable(hex64())),
+        (
+            "state",
+            true,
+            one_of(&["running", "stopped", "missing", "unknown"]),
+        ),
+        ("healthy", true, nullable(boolean())),
+    ]);
+    result(vec![
+        ("id", true, group_id()),
+        ("name", true, group_name()),
+        ("mode", true, one_of(&["active"])),
+        ("coordinator", true, group_node()),
+        ("digest", true, hex64()),
+        ("formed", false, boolean()),
+        ("members", true, array(object_of(member, true))),
+    ])
+}
+
+fn summary_group_status(value: &Value) -> String {
+    format!(
+        "Redundancy group {}.",
+        value["name"].as_str().unwrap_or("status")
+    )
+}
+
+fn summary_group_change(value: &Value) -> String {
+    format!(
+        "Group record {}.",
+        value["entry"].as_str().unwrap_or_default()
+    )
 }
 
 fn service_status_params() -> Value {

@@ -19,6 +19,30 @@ const RELEASED: &str = concat!(
 const RELEASED_SHA256: &str = "2afb4621ced2dd06cd744b2c883671ba2e76dca52deee54162cf8f4779221ca7";
 
 #[test]
+fn group_status_is_a_linked_viewer_read_and_membership_writes_are_proposable() {
+    let read = verb("group_status").unwrap();
+    assert!(may_call(Scope::Viewer, read));
+    assert!(read.takes_node());
+    let local = json!({"name": "web", "local": true, "tenant": "abcdefgh"});
+    assert!(conforms(&(read.params)(), &local).is_ok());
+    for name in ["group_create", "group_remove"] {
+        let write = verb(name).unwrap();
+        assert!(write.writes);
+        assert_eq!(write.min_scope, Scope::Doctor);
+        assert!(!write.takes_node());
+        assert!(
+            openrpc()["methods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|method| method["name"] == name)
+        );
+    }
+    let args = json!({"node": "node-b", "action": "group_remove", "args": {"name": "web"}});
+    assert!(conforms(&(verb("action_propose").unwrap().params)(), &args).is_ok());
+}
+
+#[test]
 fn edge_tailnet_configuration_schema_checks_names_and_clear_values() {
     let configure = verb("edge_tailnet_configure").unwrap();
     let params = (configure.params)();
@@ -84,6 +108,9 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "service_create",
             "service_list",
             "service_status",
+            "group_status",
+            "group_create",
+            "group_remove",
             "service_logs",
             "service_remove",
             "service_update",
@@ -210,6 +237,9 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
         ),
         ("service_list", VerbClass::L, Scope::Viewer, false, false),
         ("service_status", VerbClass::L, Scope::Viewer, false, false),
+        ("group_status", VerbClass::L, Scope::Viewer, false, false),
+        ("group_create", VerbClass::L, Scope::Doctor, true, false),
+        ("group_remove", VerbClass::L, Scope::Doctor, true, false),
         ("service_logs", VerbClass::L, Scope::Viewer, false, false),
         ("service_remove", VerbClass::L, Scope::Doctor, true, true),
         ("service_update", VerbClass::L, Scope::Doctor, true, true),
@@ -518,6 +548,8 @@ fn plan_verb_schemas_equal_their_table_rows() {
     let action_names: &[&str] = &[
         "reach_connect",
         "reach_disconnect",
+        "group_create",
+        "group_remove",
         "service_create",
         "service_remove",
         "service_update",
@@ -2147,7 +2179,7 @@ fn action_propose_describes_the_args_of_every_action_with_an_example_it_takes() 
         .iter()
         .map(|action| action.as_str().expect("a name"))
         .collect();
-    assert_eq!(actions.len(), 38);
+    assert_eq!(actions.len(), 40);
     let args = &params["properties"]["args"];
     assert_eq!(args["type"], json!("object"));
     assert_eq!(args["x-arca-by"], json!("action"));

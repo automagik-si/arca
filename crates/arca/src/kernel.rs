@@ -103,6 +103,8 @@ pub enum ActionApprovalError {
     NoSuch,
     /// The proposal's fifteen minutes have run.
     Expired,
+    /// This action needs the owner's passkey card.
+    PasskeyOnly,
     /// The owner's statement or proof was refused.
     Approval(ApprovalRefusal),
     /// The proposal is a create from the named template that does not bind the template's content: one recorded
@@ -659,6 +661,9 @@ impl Kernel {
                 why: "the waiting proposal names an action the verifier does not know".to_string(),
             })
         })?;
+        if terminal.is_some() && statement_action.passkey_only() {
+            return Err(ActionApprovalError::PasskeyOnly);
+        }
         let grant = fresh_grant().ok_or_else(|| {
             ActionApprovalError::Store(KernelError::Io {
                 path: ACTION_PROPOSALS_FILE.to_string(),

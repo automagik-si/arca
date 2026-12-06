@@ -1818,6 +1818,16 @@ the tenant by containment and Arca removes them only with the tenant, through Ru
 Source: `ImageWriter` in `crates/arca-incus/src/image.rs`, `tenant_images` in `crates/arca/src/tenant_images.rs`;
 tests in `crates/arca/tests/tenants/image_import.rs`.
 
+## Redundancy group membership
+
+**Rule 83.** An `arca.group` entry holds membership in the node's signed desired-state document. Its entry id is `group-<name>`
+or `t-<tenant>-group-<name>` using that node's tenant id. The group plugin declares no Incus effects and owns no
+Incus objects. Each node's passkey card creates or removes only that node's group entry. The service's entry owns
+its instance and storage as before. A group read contacts peers through `approval.linkedHosts` for their own
+status. No peer call writes a group entry.
+Source: `crates/arca/src/group/mod.rs` and `two_kernels_form_only_with_matching_records_and_keep_membership_local`
+in `crates/arca/tests/group_status.rs`.
+
 ## A service's snapshots
 
 **Rule 81.** A service's instance and the custom volumes it mounts are snapshotted, restored and their snapshots removed only

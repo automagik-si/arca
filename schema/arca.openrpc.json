@@ -2743,6 +2743,8 @@
                         "enum": [
                           "reach_connect",
                           "reach_disconnect",
+                          "group_create",
+                          "group_remove",
                           "service_create",
                           "service_remove",
                           "service_update",
@@ -2890,6 +2892,8 @@
             "enum": [
               "reach_connect",
               "reach_disconnect",
+              "group_create",
+              "group_remove",
               "service_create",
               "service_remove",
               "service_update",
@@ -2993,6 +2997,153 @@
                   "name"
                 ],
                 "title": "reach_disconnect",
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The args of group_create: Record this node's membership in an active redundancy group, behind one owner passkey card. Propose it on each member, reusing the id issued by the first card. Example: {\"coordinator\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"members\":[{\"node\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"service\":\"web\"},{\"node\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"service\":\"web\"}],\"mode\":\"active\",\"name\":\"web\"}",
+                "examples": [
+                  {
+                    "coordinator": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "members": [
+                      {
+                        "node": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "service": "web"
+                      },
+                      {
+                        "node": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "service": "web"
+                      }
+                    ],
+                    "mode": "active",
+                    "name": "web"
+                  }
+                ],
+                "properties": {
+                  "coordinator": {
+                    "description": "The node id from arca_status.",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "id": {
+                    "pattern": "^grp_[0-9a-f]{32}$",
+                    "type": "string"
+                  },
+                  "members": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "node": {
+                          "description": "The node id from arca_status.",
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        },
+                        "service": {
+                          "description": "The member's service name.",
+                          "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+                          "type": "string"
+                        },
+                        "tenant": {
+                          "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+                          "pattern": "^[a-z2-7]{8}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "node",
+                        "service"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 16,
+                    "type": "array"
+                  },
+                  "mode": {
+                    "enum": [
+                      "active"
+                    ],
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "The local name of the redundancy group.",
+                    "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+                    "type": "string"
+                  },
+                  "previous": {
+                    "description": "The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                  },
+                  "rollout": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "order": {
+                        "items": {
+                          "description": "The node id from arca_status.",
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        },
+                        "maxItems": 16,
+                        "type": "array"
+                      },
+                      "settleSeconds": {
+                        "maximum": 900,
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "order",
+                      "settleSeconds"
+                    ],
+                    "type": "object"
+                  },
+                  "template": {
+                    "description": "The template recorded by the local member service. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                  },
+                  "tenant": {
+                    "description": "Optional. The tenant to act in: the verb then sees and changes only that tenant's project. Left out, it acts in the token's bound tenant, or in the node's own project when the token has no tenant binding. A node without kernel.tenants has no tenants.",
+                    "pattern": "^[a-z2-7]{8}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "mode",
+                  "members",
+                  "coordinator"
+                ],
+                "title": "group_create",
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The args of group_remove: Remove this node's redundancy group record with an owner passkey card. The service and other nodes' records stay in place. Example: {\"name\":\"web\"}",
+                "examples": [
+                  {
+                    "name": "web"
+                  }
+                ],
+                "properties": {
+                  "digest": {
+                    "description": "The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                  },
+                  "id": {
+                    "description": "The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                  },
+                  "name": {
+                    "description": "The local name of the redundancy group.",
+                    "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+                    "type": "string"
+                  },
+                  "tenant": {
+                    "description": "Optional. The tenant to act in: the verb then sees and changes only that tenant's project. Left out, it acts in the token's bound tenant, or in the node's own project when the token has no tenant binding. A node without kernel.tenants has no tenants.",
+                    "pattern": "^[a-z2-7]{8}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "title": "group_remove",
                 "type": "object"
               },
               {
@@ -4921,6 +5072,8 @@
               "enum": [
                 "reach_connect",
                 "reach_disconnect",
+                "group_create",
+                "group_remove",
                 "service_create",
                 "service_remove",
                 "service_update",
@@ -5433,6 +5586,8 @@
               "enum": [
                 "reach_connect",
                 "reach_disconnect",
+                "group_create",
+                "group_remove",
                 "service_create",
                 "service_remove",
                 "service_update",
@@ -8139,6 +8294,407 @@
       "x-arca-read-only-hint": true,
       "x-arca-scope": "viewer",
       "x-arca-writes": false
+    },
+    {
+      "name": "group_status",
+      "params": [
+        {
+          "name": "name",
+          "required": true,
+          "schema": {
+            "description": "The local name of the redundancy group.",
+            "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "local",
+          "required": false,
+          "schema": {
+            "description": "Read this node's member only, without contacting any peer.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "node",
+          "required": false,
+          "schema": {
+            "description": "Ask a linked node instead of this kernel: the name of one of its linked hosts (arca_status lists them under approval.linkedHosts). Your own access is checked here first; the call then runs on that node and its answer comes back as that node gave it, with linkedNode naming it (a proposal waits on that node, and this kernel's approval page shows it with the node named). A name that is not linked, or a node that does not answer, is an error, never this kernel's answer. Absent: this kernel.",
+            "maxLength": 253,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "tenant",
+          "required": false,
+          "schema": {
+            "description": "Optional. The tenant to act in: the verb then sees and changes only that tenant's project. Left out, it acts in the token's bound tenant, or in the node's own project when the token has no tenant binding. A node without kernel.tenants has no tenants.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "coordinator": {
+              "description": "The node id from arca_status.",
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "digest": {
+              "maxLength": 64,
+              "minLength": 64,
+              "type": "string"
+            },
+            "formed": {
+              "type": "boolean"
+            },
+            "id": {
+              "pattern": "^grp_[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "members": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "digest": {
+                    "maxLength": 64,
+                    "minLength": 64,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "healthy": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "node": {
+                    "description": "The node id from arca_status.",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "reachable": {
+                    "type": "boolean"
+                  },
+                  "service": {
+                    "description": "The member's service name.",
+                    "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+                    "type": "string"
+                  },
+                  "state": {
+                    "enum": [
+                      "running",
+                      "stopped",
+                      "missing",
+                      "unknown"
+                    ],
+                    "type": "string"
+                  },
+                  "tenant": {
+                    "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+                    "pattern": "^[a-z2-7]{8}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "node",
+                  "service",
+                  "reachable",
+                  "digest",
+                  "state",
+                  "healthy"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "mode": {
+              "enum": [
+                "active"
+              ],
+              "type": "string"
+            },
+            "name": {
+              "description": "The local name of the redundancy group.",
+              "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "mode",
+            "coordinator",
+            "digest",
+            "members"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Read the redundancy group and each member's reachability, record digest, service state and live health. Set local to true for this node's member only.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": true,
+      "x-arca-scope": "viewer",
+      "x-arca-writes": false
+    },
+    {
+      "name": "group_create",
+      "params": [
+        {
+          "name": "coordinator",
+          "required": true,
+          "schema": {
+            "description": "The node id from arca_status.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "members",
+          "required": true,
+          "schema": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "node": {
+                  "description": "The node id from arca_status.",
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "service": {
+                  "description": "The member's service name.",
+                  "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+                  "type": "string"
+                },
+                "tenant": {
+                  "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+                  "pattern": "^[a-z2-7]{8}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "node",
+                "service"
+              ],
+              "type": "object"
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        {
+          "name": "mode",
+          "required": true,
+          "schema": {
+            "enum": [
+              "active"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "name",
+          "required": true,
+          "schema": {
+            "description": "The local name of the redundancy group.",
+            "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "approval",
+          "required": false,
+          "schema": {
+            "description": "The one-shot execution grant an approved action proposal arms. A direct call carries none that works.",
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        {
+          "name": "id",
+          "required": false,
+          "schema": {
+            "pattern": "^grp_[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "previous",
+          "required": false,
+          "schema": {
+            "maxLength": 64,
+            "minLength": 64,
+            "type": "string"
+          }
+        },
+        {
+          "name": "rollout",
+          "required": false,
+          "schema": {
+            "additionalProperties": false,
+            "properties": {
+              "order": {
+                "items": {
+                  "description": "The node id from arca_status.",
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "maxItems": 16,
+                "type": "array"
+              },
+              "settleSeconds": {
+                "maximum": 900,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "order",
+              "settleSeconds"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "name": "template",
+          "required": false,
+          "schema": {
+            "description": "The template recorded by the local member service.",
+            "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "tenant",
+          "required": false,
+          "schema": {
+            "description": "Optional. The tenant to act in: the verb then sees and changes only that tenant's project. Left out, it acts in the token's bound tenant, or in the node's own project when the token has no tenant binding. A node without kernel.tenants has no tenants.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "digest": {
+              "maxLength": 64,
+              "minLength": 64,
+              "type": "string"
+            },
+            "entry": {
+              "type": "string"
+            },
+            "id": {
+              "pattern": "^grp_[0-9a-f]{32}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "entry",
+            "digest"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Record this node's membership in an active redundancy group, behind one owner passkey card. Propose it on each member, reusing the id issued by the first card.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
+    },
+    {
+      "name": "group_remove",
+      "params": [
+        {
+          "name": "name",
+          "required": true,
+          "schema": {
+            "description": "The local name of the redundancy group.",
+            "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "approval",
+          "required": false,
+          "schema": {
+            "description": "The one-shot execution grant an approved action proposal arms. A direct call carries none that works.",
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        {
+          "name": "digest",
+          "required": false,
+          "schema": {
+            "maxLength": 64,
+            "minLength": 64,
+            "type": "string"
+          }
+        },
+        {
+          "name": "id",
+          "required": false,
+          "schema": {
+            "pattern": "^grp_[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "tenant",
+          "required": false,
+          "schema": {
+            "description": "Optional. The tenant to act in: the verb then sees and changes only that tenant's project. Left out, it acts in the token's bound tenant, or in the node's own project when the token has no tenant binding. A node without kernel.tenants has no tenants.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "digest": {
+              "maxLength": 64,
+              "minLength": 64,
+              "type": "string"
+            },
+            "entry": {
+              "type": "string"
+            },
+            "id": {
+              "pattern": "^grp_[0-9a-f]{32}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "entry",
+            "digest"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Remove this node's redundancy group record with an owner passkey card. The service and other nodes' records stay in place.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
     },
     {
       "name": "service_logs",
