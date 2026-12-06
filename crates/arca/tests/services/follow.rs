@@ -211,6 +211,65 @@ fn journal(rig: &Rig) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+fn record_group_for_following(rig: &Rig, coordinator_is_local: bool) {
+    use arca::desired_store::EntryChange;
+    use arca_kernel::identity::NodeId;
+
+    let mut kernel = rig.kernel.lock().unwrap();
+    let node = kernel.node_id();
+    let peer = NodeId([2; 32]);
+    let coordinator = if coordinator_is_local { node } else { peer };
+    let group = arca::handlers::service_entry("group-web", "arca.group", json!({
+        "id": "grp_0123456789abcdef0123456789abcdef", "name": "web", "mode": "active",
+        "coordinator": coordinator, "generation": 1,
+        "members": [{"node": node, "service": "automagik"}, {"node": peer, "service": "web"}],
+        "rollout": {"order": [node, peer], "settleSeconds": 0},
+    }));
+    kernel.propose(vec![EntryChange::Put(group)], NOW).unwrap();
+}
+
+#[test]
+fn a_group_follower_on_a_non_coordinator_holds_once_per_digest() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    record_group_for_following(&rig, false);
+    let source = Source::new();
+    let follower = follower(&rig, &up, &source);
+    for (digest, version) in [(D_NEW, "3.137.0"), (D_NEWER, "3.138.0")] {
+        source.set(LANE, &record(version, digest));
+        assert!(follower.tick().is_empty());
+        assert!(follower.tick().is_empty());
+    }
+    assert!(rig.fake.rebuilds(PROJECT, "automagik").is_empty());
+    assert!(!rig.dir.join("group-rollouts.jsonl").exists());
+    let rows = journal(&rig);
+    let held: Vec<_> = rows.iter().filter(|row| row["step"] == "follow held: group web").collect();
+    assert_eq!(held.len(), 2);
+    assert_eq!(held[0]["detail"]["to"], D_NEW);
+    assert_eq!(held[1]["detail"]["to"], D_NEWER);
+}
+
+#[test]
+fn a_coordinator_follower_refuses_a_degraded_group_and_does_not_retry() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    record_group_for_following(&rig, true);
+    let source = Source::new();
+    source.set(LANE, &record("3.137.0", D_NEW));
+    let follower = follower(&rig, &up, &source);
+    let tried = follower.tick();
+    assert_eq!(tried.len(), 1);
+    assert!(tried[0].outcome.is_err());
+    assert!(follower.tick().is_empty());
+    assert!(rig.fake.rebuilds(PROJECT, "automagik").is_empty());
+    let rows = journal(&rig);
+    let start = rows.iter().find(|row| row["step"] == "follow").unwrap();
+    assert_eq!(start["detail"]["attestation"]["result"], "verified");
+    let ends: Vec<_> = rows.iter().filter(|row| row["step"] == "follow end").collect();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0]["detail"]["code"], "GroupDegraded");
+}
+
 fn steps(rig: &Rig) -> Vec<String> {
     journal(rig)
         .iter()

@@ -1071,7 +1071,22 @@ pub(super) fn check_remove(
     if cfg.kernel.tenants.is_none() {
         return Err(no_tenants());
     }
-    scope_of(cfg, id_arg(payload)?, entries).map(|_| ())
+    let scope = scope_of(cfg, id_arg(payload)?, entries)?;
+    check_no_groups(entries, &scope.id)
+}
+
+fn check_no_groups(entries: &[Entry], tenant: &str) -> Result<(), CallError> {
+    let prefix = format!("t-{tenant}-group-");
+    if let Some(group) = entries.iter().find_map(|entry| {
+        (entry.plugin.0 == "arca.group")
+            .then(|| entry.id.0.strip_prefix(&prefix))
+            .flatten()
+    }) {
+        return Err(service_refused(format!(
+            "remove tenant {tenant}: remove membership of redundancy group {group} with group_remove first"
+        )));
+    }
+    Ok(())
 }
 
 struct CreateArgs {
@@ -2011,6 +2026,7 @@ impl TenantHandler {
         now: u64,
     ) -> Result<Value, CallError> {
         let scope = scope_of(&self.cfg, id_arg(args)?, entries)?;
+        check_no_groups(entries, &scope.id)?;
         let inside: Vec<EntryId> = entries
             .iter()
             .filter(|entry| record_project(entry) == Some(scope.project.as_str()))

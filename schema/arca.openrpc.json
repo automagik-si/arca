@@ -8369,9 +8369,22 @@
                       "null"
                     ]
                   },
+                  "hasSnapshots": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
                   "healthy": {
                     "type": [
                       "boolean",
+                      "null"
+                    ]
+                  },
+                  "imageDigest": {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": [
+                      "string",
                       "null"
                     ]
                   },
@@ -8401,6 +8414,12 @@
                     "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
                     "pattern": "^[a-z2-7]{8}$",
                     "type": "string"
+                  },
+                  "updating": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -8409,7 +8428,10 @@
                   "reachable",
                   "digest",
                   "state",
-                  "healthy"
+                  "healthy",
+                  "imageDigest",
+                  "updating",
+                  "hasSnapshots"
                 ],
                 "type": "object"
               },
@@ -8425,6 +8447,93 @@
               "description": "The local name of the redundancy group.",
               "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
               "type": "string"
+            },
+            "rollout": {
+              "additionalProperties": false,
+              "properties": {
+                "alert": {
+                  "enum": [
+                    "GroupUpdateHalted",
+                    "GroupUpdateInterrupted"
+                  ],
+                  "type": "string"
+                },
+                "at": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "digest": {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "members": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "code": {
+                        "type": "string"
+                      },
+                      "node": {
+                        "description": "The node id from arca_status.",
+                        "pattern": "^[0-9a-f]{64}$",
+                        "type": "string"
+                      },
+                      "outcome": {
+                        "enum": [
+                          "untouched",
+                          "alreadyCurrent",
+                          "updated",
+                          "rolledBack",
+                          "refused",
+                          "unknown",
+                          "reverted",
+                          "revertFailed"
+                        ],
+                        "type": "string"
+                      },
+                      "service": {
+                        "description": "The member's service name.",
+                        "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+                        "type": "string"
+                      },
+                      "tenant": {
+                        "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+                        "pattern": "^[a-z2-7]{8}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "node",
+                      "service",
+                      "outcome"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "begin",
+                    "end",
+                    "halt",
+                    "interrupted"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "state",
+                "digest",
+                "at"
+              ],
+              "type": "object"
             }
           },
           "required": [
@@ -8444,6 +8553,215 @@
       "x-arca-read-only-hint": true,
       "x-arca-scope": "viewer",
       "x-arca-writes": false
+    },
+    {
+      "name": "group_update",
+      "params": [
+        {
+          "name": "digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "name",
+          "required": true,
+          "schema": {
+            "description": "The local name of the redundancy group.",
+            "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "tenant",
+          "required": false,
+          "schema": {
+            "description": "Optional. The tenant to act in: the verb then sees and changes only that tenant's project. Left out, it acts in the token's bound tenant, or in the node's own project when the token has no tenant binding. A node without kernel.tenants has no tenants.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "timeoutSeconds",
+          "required": false,
+          "schema": {
+            "default": 120,
+            "description": "Health timeout for each service update, in seconds.",
+            "maximum": 900,
+            "minimum": 1,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "digest": {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "members": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "node": {
+                    "description": "The node id from arca_status.",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "enum": [
+                      "untouched",
+                      "alreadyCurrent",
+                      "updated",
+                      "rolledBack",
+                      "refused",
+                      "unknown",
+                      "reverted",
+                      "revertFailed"
+                    ],
+                    "type": "string"
+                  },
+                  "service": {
+                    "description": "The member's service name.",
+                    "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+                    "type": "string"
+                  },
+                  "tenant": {
+                    "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+                    "pattern": "^[a-z2-7]{8}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "node",
+                  "service",
+                  "outcome"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "name": {
+              "description": "The local name of the redundancy group.",
+              "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+              "type": "string"
+            },
+            "rollout": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "rollout",
+            "digest",
+            "members"
+          ],
+          "type": "object",
+          "x-arca-refusal-data": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "coordinator": {
+                    "description": "The node id from arca_status.",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "refusal": {
+                    "enum": [
+                      "NotCoordinator"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "refusal",
+                  "coordinator"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "members": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "node": {
+                          "description": "The node id from arca_status.",
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        },
+                        "outcome": {
+                          "enum": [
+                            "untouched",
+                            "alreadyCurrent",
+                            "updated",
+                            "rolledBack",
+                            "refused",
+                            "unknown",
+                            "reverted",
+                            "revertFailed"
+                          ],
+                          "type": "string"
+                        },
+                        "service": {
+                          "description": "The member's service name.",
+                          "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+                          "type": "string"
+                        },
+                        "tenant": {
+                          "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+                          "pattern": "^[a-z2-7]{8}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "node",
+                        "service",
+                        "outcome"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "refusal": {
+                    "enum": [
+                      "GroupUpdateHalted"
+                    ],
+                    "type": "string"
+                  },
+                  "rollout": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "refusal",
+                  "rollout",
+                  "members"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        }
+      },
+      "summary": "Roll a redundancy group to an image digest, one member at a time, on its coordinator. The rollout halts if a member fails and never reverts a member while another member's state is unknown.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
     },
     {
       "name": "group_create",

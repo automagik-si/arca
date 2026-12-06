@@ -174,7 +174,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 115] = [
+static VERBS: [Verb; 116] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -518,6 +518,21 @@ static VERBS: [Verb; 115] = [
         cut: no_cut,
         params: on_node!(group_status_params),
         result: group_status_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "group_update",
+        summary: "Roll a redundancy group to an image digest, one member at a time, on its coordinator. The rollout halts if a member fails and never reverts a member while another member's state is unknown.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_group_update,
+        cut: no_cut,
+        params: group_update_params,
+        result: group_update_result,
         target: Target::Node,
     },
     Verb {
@@ -6731,6 +6746,53 @@ fn group_status_params() -> Value {
     ]))
 }
 
+fn group_image_digest() -> Value {
+    json!({"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"})
+}
+
+fn group_update_params() -> Value {
+    with_tenant(params(vec![
+        ("name", true, group_name()),
+        ("digest", true, group_image_digest()),
+        ("timeoutSeconds", false, json!({
+            "type": "integer", "minimum": 1, "maximum": 900, "default": 120,
+            "description": "Health timeout for each service update, in seconds."
+        })),
+    ]))
+}
+
+fn group_update_members() -> Value {
+    let mut member = group_member_fields();
+    member.extend([
+        ("outcome", true, one_of(&[
+            "untouched", "alreadyCurrent", "updated", "rolledBack", "refused", "unknown", "reverted", "revertFailed",
+        ])),
+        ("code", false, string()),
+    ]);
+    array(object_of(member, true))
+}
+
+fn group_update_result() -> Value {
+    let mut schema = result(vec![
+        ("name", true, group_name()),
+        ("rollout", true, string()),
+        ("digest", true, group_image_digest()),
+        ("members", true, group_update_members()),
+    ]);
+    schema["x-arca-refusal-data"] = json!({"anyOf": [
+        object_of(vec![
+            ("refusal", true, one_of(&[crate::refusals::NOT_COORDINATOR])),
+            ("coordinator", true, group_node()),
+        ], true),
+        object_of(vec![
+            ("refusal", true, one_of(&[crate::refusals::GROUP_UPDATE_HALTED])),
+            ("rollout", true, string()),
+            ("members", true, group_update_members()),
+        ], true),
+    ]});
+    schema
+}
+
 fn group_change_result() -> Value {
     result(vec![
         ("id", true, group_id()),
@@ -6750,6 +6812,9 @@ fn group_status_result() -> Value {
             one_of(&["running", "stopped", "missing", "unknown"]),
         ),
         ("healthy", true, nullable(boolean())),
+        ("imageDigest", true, nullable(group_image_digest())),
+        ("updating", true, nullable(boolean())),
+        ("hasSnapshots", true, nullable(boolean())),
     ]);
     result(vec![
         ("id", true, group_id()),
@@ -6759,7 +6824,20 @@ fn group_status_result() -> Value {
         ("digest", true, hex64()),
         ("formed", false, boolean()),
         ("members", true, array(object_of(member, true))),
+        ("rollout", false, object_of(vec![
+            ("id", true, string()),
+            ("state", true, one_of(&["begin", "end", "halt", "interrupted"])),
+            ("digest", true, group_image_digest()),
+            ("at", true, json!({"type": "integer", "minimum": 0})),
+            ("alert", false, one_of(&[crate::refusals::GROUP_UPDATE_HALTED, "GroupUpdateInterrupted"])),
+            ("reason", false, string()),
+            ("members", false, group_update_members()),
+        ], true)),
     ])
+}
+
+fn summary_group_update(value: &Value) -> String {
+    format!("Redundancy group {} updated.", value["name"].as_str().unwrap_or_default())
 }
 
 fn summary_group_status(value: &Value) -> String {

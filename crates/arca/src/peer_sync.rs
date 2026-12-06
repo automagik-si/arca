@@ -152,7 +152,7 @@ impl PeerSyncer {
             }
             // A token that may not read the status belongs to a link set up only for relaying (a kernel on this machine
             // that reads this host's passkeys file itself): that host does not ask for the list.
-            Err(RelayError::Token) => None,
+            Err(RelayError::Token | RelayError::Scope) => None,
             Err(error) => return self.failed(host, &error),
         };
         let Some(by_name) = asked else {
@@ -254,7 +254,7 @@ impl PeerSyncer {
     fn failed(&self, host: &LinkedHost, error: &RelayError) -> SyncOutcome {
         let why = match error {
             RelayError::Unreachable => "it could not be reached".to_string(),
-            RelayError::Token => "it does not accept this page's token".to_string(),
+            RelayError::Token | RelayError::Scope => "it does not accept this page's token".to_string(),
             RelayError::Refused { code, .. } => format!("it refused ({code})"),
             RelayError::Failed(_) => "it could not complete the call".to_string(),
         };
