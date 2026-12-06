@@ -130,7 +130,7 @@ flowchart TB
 #### Eco-Witness Protocol (`crates/arca-witness`)
 
 To eliminate 2-node split-brain without requiring a 3rd datacenter server — and without letting WAN latency ever
-touch datacenter performance — Arca introduces **`arca witness`** as a first-class subcommand.
+touch datacenter performance — Arca will introduce **`arca witness`** as a first-class subcommand.
 
 - **Hardware footprint:** Runs on any spare laptop (free UPS via battery), Raspberry Pi, low-power ARM board,
   Android/Linux phone, or tiny VPS. Consumes `<8 MB` RSS, `<0.01%` CPU, and stores only ~4 KB of signed lease
@@ -161,17 +161,18 @@ touch datacenter performance — Arca introduces **`arca witness`** as a first-c
 - **Invariant 3 — Fence-first, promote-second:** When Node 1 stops heartbeating (after `missed_heartbeats`
   threshold, e.g. `1.5–3.0 s` over BOTH VLAN-A and VLAN-B), Node 2 requests `epoch + 1` from the Eco-Witness.
   The Eco-Witness atomically persists `epoch + 1` via `fsync` and signs the lease ONLY if `epoch` has not
-  already been granted to Node 1. Node 2 MUST present the signed lease epoch to execute local fencing
-  (`ceph osd blocklist` / `drbdadm primary --force` only with quorum / `pg_ctl promote`) before attaching storage or
-  serving traffic. If an isolated Node 1 later reconnects with stale `epoch`, every peer and storage backend
-  rejects it immediately.
+  already been granted to Node 1. Node 2 MUST present the signed lease and fence Node 1 before promoting
+  storage or PostgreSQL, attaching the volume, or serving traffic. Ceph will fence the old client with
+  `ceph osd blocklist`. DRBD 9 promotion will require both the signed Eco-Witness lease and native DRBD quorum.
+  If an isolated Node 1 later reconnects with stale `epoch`, every peer and storage backend rejects it
+  immediately. [DRBD 9 quorum](https://linbit.com/drbd-user-guide/drbd-guide-9_0-en/#s-configuring-quorum)
 - **Generalization to 3+ DC nodes:** On a 3-baremetal cluster, each node runs the witness endpoint for volumes
   whose 2 data replicas live on the other 2 nodes — **identical protocol, zero special-case code**.
 
 ### Plane 1: East-West Dual-10GbE Kernel WireGuard Fabric
 
 Intra-datacenter east-west traffic MUST bypass userspace overlays (userspace WireGuard / DERP relays cap around
-~2–4 Gbps and consume high CPU). Arca configures **Linux in-kernel WireGuard** directly on two separate `10GbE`
+~2–4 Gbps and consume high CPU). Arca will configure **Linux in-kernel WireGuard** directly on two separate `10GbE`
 physical/VLAN links (`MTU 8920` over `MTU 9000` jumbo-frame VLANs):
 
 | Interface | Physical Path | MTU | Workload | Throughput & CPU (Xeon AVX-512) |
@@ -181,12 +182,12 @@ physical/VLAN links (`MTU 8920` over `MTU 9000` jumbo-frame VLANs):
 
 - **Zero-trust inside the datacenter:** All storage blocks, VM RAM pages, WAL frames, and internal HTTP traffic
   remain encrypted with ChaCha20-Poly1305 even if datacenter switches are multi-tenant.
-- **Control plane isolation:** `arca-link` (Iroh QUIC) automatically prefers `wg-arca-mesh` direct LAN hints for
-  intra-DC peers and falls back to Iroh relay/Tailscale only for cross-DC nodes and the remote Eco-Witness.
+- **Control plane isolation:** `arca-link` (Iroh QUIC) will prefer `wg-arca-mesh` direct LAN hints for
+  intra-DC peers and will fall back to Iroh relay/Tailscale for cross-DC nodes and the remote Eco-Witness.
 
 ### Plane 2: Unified Pluggable Storage (`crates/arca-storage`)
 
-Arca introduces a lean Rust `StorageBackend` trait shared by `arca-fc-helper` and `arca-microvm`:
+Arca will introduce a lean Rust `StorageBackend` trait shared by `arca-fc-helper` and `arca-microvm`:
 
 ```rust
 pub trait StorageBackend: Send + Sync {
@@ -213,8 +214,8 @@ pub trait StorageBackend: Send + Sync {
     2-of-3 quorum.
   - **Latency & IOPS:** **~180–300 µs** 4K synchronous writes (`RPO = 0 bytes`); **~25 µs / 600k–1M+ IOPS**
     local reads (100% raw local NVMe, zero network hops).
-  - **Failover speed:** Peer already holds `/dev/drbd<N>` in synced `Secondary` state → `drbdadm primary` takes
-    **`<5 ms`**.
+  - **Failover speed:** With a synced `Secondary`, the signed lease, and native quorum, `drbdadm primary` will
+    target promotion in **`<5 ms`**.
   - **Overhead:** **`<15 MB` RAM** for `arca-storage` (talking directly to DRBD 9 Generic Netlink + LVM thin
     commands — **zero JVM / zero LINSTOR controller**) and **`~100 MB` RAM / `<1%` CPU** in kernel DRBD 9.
   - **Single NVMe or full-host loss:** Survives any single NVMe failure (zero downtime, online background
@@ -222,18 +223,19 @@ pub trait StorageBackend: Send + Sync {
 
 #### Driver B: `CephRbdBackend` (Existing Multi-Disk Ceph Baremetal Clusters)
 
-- Reuses existing independent Ceph RBD pools (`incus/arca-workspaces`) with **zero risk to co-located VMs**.
-- Configures **`rbd-mirror` (snapshot-mode, 5–15 s incremental deltas)** bound to `wg-arca-stor` (`10GbE` MTU
+- The backend will reuse existing independent Ceph RBD pools (`incus/arca-workspaces`) with **zero risk to
+  co-located VMs**.
+- Arca will configure **`rbd-mirror` (snapshot-mode, 5–15 s incremental deltas)** bound to `wg-arca-stor` (`10GbE` MTU
   8920).
   - **Write latency:** `0 ms` cross-host write tax (pure local Ceph write); **2× aggregate write & read IOPS**.
   - **Graceful live-move:** Quiesced final incremental delta → **`RPO = 0 bytes`**, ~1–2 s cutover.
   - **Hard crash failover:** Eco-Witness signs `epoch + 1` → `rbd mirror image promote --force` + `rbd map` →
-    **`RPO = 5–15 s`** for workspace `/data` files (while Postgres WAL and NATS JetStream maintain
-    **`RPO = 0`**).
+    **`RPO = 5–15 s`** for workspace `/data` files. PostgreSQL WAL and NATS JetStream will target **`RPO = 0`**
+    on single-host loss, with PostgreSQL durability scoped in Plane 3.
 
 #### Shared Objects & Artifacts: `Garage` (Rust S3)
 
-- For multi-node active-active blobs, build caches, backups, and shared tenant artifacts, Arca ships an optional
+- For multi-node active-active blobs, build caches, backups, and shared tenant artifacts, Arca will ship an optional
   **`garage` template** (pure Rust, CRDT-based S3-compatible object store built specifically for 3-node
   baremetal clusters, `~50 MB` RAM, `R=2` replication over `wg-arca-mesh`).
 
@@ -241,23 +243,30 @@ pub trait StorageBackend: Send + Sync {
 
 #### 1. PostgreSQL 18 (`postgres-autopg` Primary + Hot Read-Replica)
 
-- Extends `templates/postgres-autopg.json` and `templates/postgres-autopg.sh` with native **PostgreSQL 18
+- Arca will extend `templates/postgres-autopg.json` and `templates/postgres-autopg.sh` with native **PostgreSQL 18
   physical streaming WAL replication** over `wg-arca-mesh`:
   - Replication role (`replicator`, `REPLICATION LOGIN`, SCRAM-SHA-256, `pg_hba.conf` restricted strictly to
     `wg-arca-mesh` peer subnet).
-  - `synchronous_commit = remote_write` on LAN (`<0.3 ms` RTT → **`RPO = 0`**); configurable fallback to async
-    if peer is offline past `sync_standby_timeout` so a single-node outage never wedges writes after lease
-    fencing.
+  - With a healthy synchronous pair, `synchronous_commit = remote_write` on LAN (`<0.3 ms` RTT) gives
+    **`RPO = 0` across any single-host crash** for acknowledged commits. The primary flushes WAL locally and
+    the standby acknowledges after writing WAL into its OS buffer. Surviving simultaneous power loss on both
+    hosts with `RPO = 0` requires `on` or `remote_apply` so the standby flushes WAL to durable storage.
+    [PostgreSQL commit durability](https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT)
+  - Arca's configurable PostgreSQL failover timeout will bound how long it waits for an offline peer before
+    requesting a witness lease. After acquiring the lease and fencing the peer, Arca will remove that peer from
+    `synchronous_standby_names` on the surviving primary, clear the setting if no standby remains, and reload
+    PostgreSQL to release waiting commits. When a healthy standby catches up, Arca will restore synchronous
+    replication. [PostgreSQL synchronous replication](https://www.postgresql.org/docs/18/warm-standby.html#SYNCHRONOUS-REPLICATION)
 - **Zero-waste read scaling (default):**
-  - `arca-postgres` automatically exposes **both** `DATABASE_URL` (primary read/write via PgBouncer on `:5432`)
+  - `arca-postgres` will expose **both** `DATABASE_URL` (primary read/write via PgBouncer on `:5432`)
     and **`DATABASE_READ_URL`** (hot standby read-only via PgBouncer on `:5433`, locally routed to the node's
     own replica!).
   - Strict read-your-own-writes safety by default — zero SQL-parsing surprises.
   - **Optional per-service auto-RW splitter:** Services with read-heavy legacy ORMs can opt into
     **`pgdog: true`** (pure Rust PgDog drop-in pooler on `:5432` routing `SELECT` statements automatically to read
     replicas while pinning transactions/writes to primary).
-- **Failover:** Witness signs `epoch + 1` → survivor fences old primary → runs `pg_ctl promote` (**~1 s**) →
-  `arca-postgres` updates consumer endpoints / PgBouncer target → zero lost committed transactions.
+- **Primary failover:** The witness will sign `epoch + 1` and the survivor will fence the old primary, run
+  `pg_ctl promote` (**~1 s**), and update consumer endpoints and PgBouncer through `arca-postgres`.
 
 #### 2. SQLite Services (Control Plane & Workspace DBs)
 
@@ -270,23 +279,23 @@ pub trait StorageBackend: Send + Sync {
 
 #### 3. NATS JetStream (`nats-cluster` 3-Node RAFT)
 
-- Upgrades `nats-primary`/`nats-replica` cold leaf mirroring to a **native JetStream RAFT cluster** over
+- Arca will upgrade `nats-primary`/`nats-replica` cold leaf mirroring to a **native JetStream RAFT cluster** over
   `wg-arca-mesh` (`R=2` streams on 2-node + non-storage witness, or native `R=2/3` on 3-node baremetals).
-- Provides true **active-active pub/sub, WorkQueues, KV, and fast intra-DC placement coordination** (~200 ms
+- The cluster will provide **active-active pub/sub, WorkQueues, KV, and fast intra-DC placement coordination** (~200 ms
   leader election) while eliminating external etcd/Consul dependencies.
 
 ### Plane 4: Edge Ingress & Firecracker Sub-Second Failover / Sub-100ms Live Migration
 
 #### Edge Ingress (`arca-edge` + Dual/Tri-Connector Cloudflare Tunnel)
 
-- Deploy `arca-edge` (Caddy) + `cloudflared` on **every baremetal node bound to the SAME Cloudflare Tunnel**:
-  - Cloudflare's Anycast edge natively balances connections across all live connectors (**2×–3× ingress
-    throughput**) and fails over dead connectors in `<2 s`.
-  - Caddy configures **local backend first** (`0 ms`) + **peer node backends over `wg-arca-mesh`** with
+- Arca will deploy `arca-edge` (Caddy) and `cloudflared` on **every baremetal node bound to the same Cloudflare Tunnel**.
+  - Cloudflare's Anycast edge routes traffic to the nearest healthy tunnel connector and switches to an
+    available connector on failure. P1C will validate `<2 s` connector failover and **2×–3× aggregate ingress
+    throughput**. [Cloudflare Tunnel replicas](https://developers.cloudflare.com/tunnel/configuration/#replicas-and-high-availability)
+  - Caddy will prefer the **local backend** and retry against **peer node backends over `wg-arca-mesh`** with
     `lb_try_duration 3s` and `lb_try_interval 100ms`.
-  - **Result:** Stateless apps get **0 ms failover and 2×–3× single-tenant throughput**; stateful Firecracker
-    workspaces hide their entire `~300–500 ms` crash takeover inside Caddy's retry window (**zero client-visible
-    HTTP 502s**).
+  - For stateful Firecracker workspaces, the retry window will cover the targeted `~300–500 ms` crash takeover
+    with **zero client-visible HTTP 502s**.
 
 #### Firecracker Unplanned Crash Failover (`~300–500 ms` on DRBD 9, `0 MB` Idle Standby RAM)
 
@@ -323,10 +332,31 @@ This sequence supports zero-downtime kernel upgrades, baremetal maintenance, and
 
 #### Single-Tenant Active-Active Tier (2×–3× Throughput for ONE Heavy Tenant)
 
-Tenants that require horizontal scaling beyond a single host run **stateless Firecracker microVMs on all nodes
+Tenants that require horizontal scaling beyond a single host will run **stateless Firecracker microVMs on all nodes
 simultaneously** (identical RO `workspace.ext4` + ephemeral scratch disk), backed by `postgres-autopg` (Primary
 + Read Replicas), NATS JetStream, and `Garage` S3 — delivering **full N× single-tenant throughput and 0 ms
 failover**.
+
+#### Cross-Cluster Heterogeneous Instance Portability (Fiber OR WAN, Ceph ↔ DRBD)
+
+Arca will move tenants between Ceph and DRBD clusters with a storage-agnostic **`cluster_move`** pipeline over
+**`arca-link`**. Iroh QUIC will use a direct LAN WireGuard path when the clusters share fiber and a WAN path
+when they are in separate sites.
+
+1. **Stage 1 — Live Pre-Seed.** While the tenant keeps running, take an online copy-on-write snapshot (`rbd snap`
+   on Ceph or an LVM-Thin snapshot on DRBD) and stream `zstd`-compressed extents into a volume allocated through
+   the destination's `StorageBackend` (`CephRbdBackend` or `DrbdLvmBackend`).
+2. **Stage 2 — Iterative Dirty-Block Catch-Up.** Ship changed extents from successive snapshots using
+   `rbd export-diff` or reading the LVM-Thin extents identified by `thin_delta`. Run PostgreSQL WAL streaming
+   or logical replication in parallel. Repeat until the block delta is a few MiB and PostgreSQL is caught up
+   for cutover.
+3. **Stage 3 — Sub-Second Zero-502 Cutover.** The destination will join the tenant's Cloudflare Tunnel connector
+   group, forwarding to the source until the handoff. Source `arca-edge` will hold eligible HTTP requests while
+   Caddy retries upstream selection (`lb_try_duration 5s`). Quiesce source writes, `fsfreeze` the source guest's
+   data filesystem, then ship and durably apply the final block delta and PostgreSQL changes. Fence the source
+   before promoting the destination volume and PostgreSQL, then restore the Golden Firecracker Snapshot and
+   release waiting traffic once the destination is ready. P3A will validate a sub-second pause, zero HTTP 502s,
+   and **`RPO = 0`** for the planned move. [Caddy retry behavior](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#load-balancing)
 
 ## 4. Phased Implementation Plan (PR-by-PR DAG)
 
@@ -335,12 +365,12 @@ failover**.
 | **P0** | **Design RFC and rollout checks** | `arca` and control plane | Publish this RFC and document the rollout checks, including a non-mutating `2×10GbE` VLAN/MTU probe. |
 | **P1A** | **`crates/arca-witness` + `arca witness` CLI** | `arca` | Signed monotonic epoch lease judge over `arca-link` (Iroh QUIC, Ed25519, `fsync` state, non-leadable invariant, chaos partition tests proving zero split-brain under 200 ms / 30% packet-loss WAN). |
 | **P1B** | **East-West Dual-10GbE WireGuard Network Profile** | `arca` | Declarative `wg-arca-stor` / `wg-arca-mesh` (MTU 8920) node fabric config + `arca-link` direct LAN hint preference + dual-VLAN health probe. |
-| **P1C** | **Dual/Multi-Connector `arca-edge` + Caddy Retry Buffer** | `arca` | Multi-node shared Cloudflare Tunnel connector support + `lb_try_duration 3s` + `wg-arca-mesh` peer upstream generation in `ingress_sync`. |
-| **P1D** | **`postgres-autopg` PG 18 Hot Read-Replica (`DATABASE_READ_URL`)** | `arca` | Streaming WAL replica template/wiring, `DATABASE_READ_URL` + PgBouncer `:5433`, optional `pgdog` flag, fenced `pg_ctl promote` integration test. |
-| **P1E** | **`nats-cluster` 3-Node JetStream RAFT + Cell Placement** | `arca` and control plane | Replace cold leaf mirroring with active-active JetStream cluster + Cell A/B/C tenant placement in the fleet scheduler + SQLite hot read-replica WAL streaming. |
+| **P1C** | **Dual/Multi-Connector `arca-edge` + Caddy Retry Buffer** | `arca` | Multi-node shared Cloudflare Tunnel connector support + `lb_try_duration 3s` + `wg-arca-mesh` peer upstream generation in `ingress_sync`. Validate `<2 s` connector failover and `2×–3×` aggregate ingress throughput. |
+| **P1D** | **`postgres-autopg` PG 18 Hot Read-Replica (`DATABASE_READ_URL`)** | `arca` | Streaming WAL replica template/wiring, `DATABASE_READ_URL` + PgBouncer `:5433`, optional `pgdog` flag. Test fenced `pg_ctl promote`, write resumption after standby loss, and `RPO = 0` for a single-host crash with `remote_write`. Document the `on`/`remote_apply` requirement for `RPO = 0` on simultaneous dual-host power loss. |
+| **P1E** | **`nats-cluster` 3-Node JetStream RAFT + Cell Placement** | `arca` and control plane | Replace cold leaf mirroring with active-active JetStream cluster + `cluster_id`-aware Cell A/B/C tenant placement in the fleet scheduler + SQLite hot read-replica WAL streaming. |
 | **P2A** | **`crates/arca-storage` (`StorageBackend` Trait + `CephRbdBackend` + `DrbdLvmBackend`)** | `arca` | Unified block device trait; `CephRbdBackend` (`rbd-mirror` + blocklist fencing); `DrbdLvmBackend` (native DRBD 9 Generic Netlink + per-NVMe LVM-Thin + diskless tiebreaker, zero JVM). |
 | **P2B** | **Firecracker Golden Template Snapshot Restore** | `arca` | Shared pre-booted workspace snapshot (`arca-fc-helper` + `arca-microvm`) + fenced `<500 ms` crash takeover E2E test with zero HTTP 502s through Caddy. |
-| **P3A** | **`crates/arca-fc-migrate` (Rust UFFD + `lz4` Live Migration)** | `arca` | Pre-copy diff snapshot + `userfaultfd` lazy post-copy over `wg-arca-stor` achieving `<80 ms` pause time with live WebSocket/TCP continuity test. |
+| **P3A** | **`crates/arca-fc-migrate` (Intra-Cluster Live Migration and Cross-Cluster Move)** | `arca` | Pre-copy diff snapshot + `userfaultfd` lazy post-copy over `wg-arca-stor` achieving `<80 ms` pause time with live WebSocket/TCP continuity test. Add the storage-agnostic `cluster_move` block-delta streamer over `arca-link` and validate Ceph ↔ DRBD cutover over shared fiber and WAN. |
 | **P3B** | **`garage` Rust S3 Template + Single-Tenant Multi-Node Tier** | `arca` and control plane | 3-node active-active `Garage` S3 template + stateless multi-node Firecracker workspace mode for 2×–3× single-tenant compute scaling. |
 
 ## 5. Failure Mode & Security Invariants
@@ -352,9 +382,10 @@ failover**.
    database credentials — and cannot hold a workload lease — compromising or losing the witness device cannot
    read tenant data or steal workloads. Losing the witness while both DC nodes are up causes zero outage (DC
    nodes keep 2-of-3 quorum).
-3. **Zero secret leakage across WireGuard/snapshots:** VM RAM migration streams and storage replication travel
-   exclusively over mutually authenticated kernel WireGuard (`wg-arca-stor`) with per-cluster rotated keys;
-   Golden Template Snapshots are taken **strictly before** any tenant identity or secret is injected over vsock
-   (`arca-fc-agent`).
+3. **Encrypted migration and secret-free template snapshots.** Intra-cluster VM RAM migration and storage
+   replication will travel over mutually authenticated kernel WireGuard (`wg-arca-stor`) with per-cluster
+   rotated keys. Cross-cluster block deltas will travel over authenticated `arca-link` (Iroh QUIC), using direct
+   LAN WireGuard on shared fiber. Arca will take Golden Template Snapshots **before** `arca-fc-agent` receives
+   tenant identity or secrets over vsock.
 4. **No single-disk cascade on dual-NVMe hosts:** Separate LVM-Thin pools per NVMe guarantee a dead SSD degrades
    only the volumes placed on that single drive while the live DRBD 9 peer serves traffic uninterrupted.
