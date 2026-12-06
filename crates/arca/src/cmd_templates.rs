@@ -49,6 +49,7 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
     "nats.json",
     "nats.sh",
     "omni-api.json",
+    "postgres-autopg-replica.json",
     "postgres-autopg.json",
     "postgres-autopg.sh",
     "tailscale.json",
@@ -63,6 +64,15 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
 /// v<previous>:templates/<name> | sha256sum`). A test checks the list against the release tags where the checkout has
 /// them. A hash is of a file exactly as a release shipped it, so an owner's edit never matches one.
 pub const EARLIER: &[(&str, &str)] = &[
+    // 0.87.0: before PostgreSQL streaming replication.
+    (
+        "postgres-autopg.json",
+        "c35d47bfa89d784b4d1e9b88d1296303460e54ee79f36e4c54fe50217a9a1055",
+    ),
+    (
+        "postgres-autopg.sh",
+        "c43cdb4aeabdf58def761cbe2f814df95fb239dbd65bfa18486ce6aa4738dca2",
+    ),
     // Post-0.63.0 Cloudflare tunnel template, before the edge image shipped embedded Tailscale.
     (
         "arca-edge.json",
@@ -556,6 +566,114 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("a scratch directory");
         dir
+    }
+
+    #[test]
+    fn installs_a_postgres_hot_standby_with_its_read_only_link() {
+        let dir = scratch("postgres-replica");
+        let report = install_into(&dir, false).unwrap();
+        assert!(
+            report["installed"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("postgres-autopg-replica.json"))
+        );
+        assert!(
+            report["installed"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("postgres-autopg.sh"))
+        );
+        let primary = crate::service::load_template(&dir, "postgres-autopg").unwrap();
+        let replica = crate::service::load_template(&dir, "postgres-autopg-replica").unwrap();
+        assert_eq!(replica.digest, primary.digest);
+        assert_eq!(replica.ports, [5433]);
+        assert_eq!(replica.health.as_ref().unwrap().port, 5433);
+        assert_eq!(
+            replica.provides.as_ref().unwrap()["env"],
+            json!({"DATABASE_READ_URL": "postgresql://app:{{secret:POSTGRES_PASSWORD}}@{{host}}:{{port}}/app"})
+        );
+
+        let secrets = dir.join("secrets");
+        let (env, starts) = crate::service::environment(
+            &primary,
+            "primary",
+            "primary",
+            "192.0.2.10",
+            "192.0.2.1",
+            &secrets,
+        )
+        .unwrap();
+        assert!(starts);
+        assert_eq!(
+            env.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["POSTGRES_PASSWORD"]
+        );
+        let set_secret = |owner, key, value| {
+            let path = crate::service::secret_file(&secrets, owner, key).unwrap();
+            crate::service::write_secret(&path, value).unwrap();
+        };
+        set_secret("primary", "POSTGRES_REPLICA_SUBNET", "192.0.2.0/24");
+        set_secret("primary", "POSTGRES_REPLICATION_PASSWORD", "test-password");
+        let (env, starts) = crate::service::environment(
+            &primary,
+            "primary",
+            "primary",
+            "192.0.2.10",
+            "192.0.2.1",
+            &secrets,
+        )
+        .unwrap();
+        assert!(starts);
+        assert!(env.contains_key("POSTGRES_REPLICA_SUBNET"));
+        assert!(env.contains_key("POSTGRES_REPLICATION_PASSWORD"));
+
+        let (_, starts) = crate::service::environment(
+            &replica,
+            "replica",
+            "replica",
+            "192.0.2.11",
+            "192.0.2.1",
+            &secrets,
+        )
+        .unwrap();
+        assert!(!starts);
+        set_secret("replica", "POSTGRES_PASSWORD", "test-app-password");
+        set_secret("replica", "POSTGRES_PRIMARY_HOST", "primary.example");
+        set_secret("replica", "POSTGRES_REPLICATION_PASSWORD", "test-password");
+        let (env, starts) = crate::service::environment(
+            &replica,
+            "replica",
+            "replica",
+            "192.0.2.11",
+            "192.0.2.1",
+            &secrets,
+        )
+        .unwrap();
+        assert!(starts);
+        assert_eq!(env["POSTGRES_ROLE"], "replica");
+        assert_eq!(env["POSTGRES_PORT"], "5433");
+        assert!(!env.contains_key("POSTGRES_PRIMARY_PORT"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn postgres_entrypoint_shell_suite() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/postgres-autopg.sh");
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/postgres-autopg.sh");
+        let output = std::process::Command::new("sh")
+            .arg(fixture)
+            .arg(script)
+            .output()
+            .expect("the entrypoint test runs");
+        assert!(
+            output.status.success(),
+            "entrypoint test failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
     fn names(dir: &Path) -> Vec<String> {

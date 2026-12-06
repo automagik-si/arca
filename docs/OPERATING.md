@@ -1415,6 +1415,48 @@ upgrade: on a node with no `kernel.postgresImage`, a token's own `postgres_creat
 image; it no longer can. A node that relied on that sets `kernel.postgresImage` to that image. A database of the
 old kind is not turned into a service, and stays as it is.
 
+#### PostgreSQL 18 hot read replica
+
+Install the shipped templates with `arca templates install`. Use `postgres-autopg` for the writable primary
+and `postgres-autopg-replica` for each hot standby. Link consumers to the primary for `DATABASE_URL` on port
+5432 and to a standby for `DATABASE_READ_URL` on port 5433. Send writes and reads that must see recent commits
+to the primary. The replica endpoint serves read-only queries and can lag behind it.
+
+- On the primary, set `POSTGRES_REPLICA_SUBNET` to the narrowly scoped `wg-arca-mesh` peer CIDR and set
+  `POSTGRES_REPLICATION_PASSWORD`. Restrict access to the primary listener to the intended mesh peers and
+  ensure PostgreSQL sees source addresses in that CIDR. Use `service_secret_set` for template values supplied
+  as secrets. Leave the replication settings unset for a standalone database.
+- On the replica, set `POSTGRES_PRIMARY_HOST` to the primary's mesh-reachable listener and set the matching
+  `POSTGRES_REPLICATION_PASSWORD` and `POSTGRES_PASSWORD`. The upstream port defaults to 5432. Set
+  `POSTGRES_APP_NAME` to a distinct name for synchronous replication. If using `POSTGRES_SLOT_NAME`, create
+  the corresponding physical slot on the primary before the first backup and monitor its WAL retention.
+  Configure the values before starting the services. The pinned image's first backup downloads a
+  checksum-pinned PostgreSQL 18 client from the PostgreSQL Apt Archive if no PG 18 client is on `PATH`.
+  A later replica restart reuses its data volume.
+- Seed synchronous replication with `POSTGRES_SYNC_STANDBY_NAMES`, a comma-separated list of replica
+  application names. The primary stores the active list with `ALTER SYSTEM` so that failover changes survive
+  a restart. With a healthy synchronous pair, the default `POSTGRES_SYNC_COMMIT=remote_write` gives RPO=0 for
+  acknowledged commits across a single-host crash. Use `on` or `remote_apply` to require a standby disk flush
+  before acknowledging a commit and achieve RPO=0 across simultaneous power loss on both hosts.
+  [PostgreSQL commit durability](https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT)
+- A failover runner uses `arca::postgres_ha::PromotionPolicy` with its pinned witness key, replication group
+  and durable epoch. With a fresh signed lease held by this node and a confirmed fence of the old primary,
+  persist the new epoch and run the planned `pg_ctl promote -D /var/lib/autopg/data/pgdata` inside the standby
+  with the bundled PostgreSQL 18 tools on the command's `PATH`.
+  Switch writable clients only after promotion, then configure the promoted service for primary-mode restarts.
+  Rebuild or rewind the fenced peer before returning it as a standby. The controller returns plans for the
+  runner to apply.
+- If a synchronous standby remains offline for the failover timeout (15 seconds by default), the surviving
+  primary can apply a standby-release plan after the witness lease and fence are verified. Run its
+  `ALTER SYSTEM` and reload as separate SQL statements. With the last standby removed, waiting commits resume
+  with local durability until a standby streams and meets the configured lag limit. Apply the restore plan to
+  resume synchronous replication. [PostgreSQL synchronous replication](https://www.postgresql.org/docs/18/warm-standby.html#SYNCHRONOUS-REPLICATION)
+- For an optional per-service PgDog pooler, set `pgdog: true` in the runner's `PgDogConfig` and deploy the
+  rendered `pgdog.toml` with a separately supplied `users.toml`. Its conservative routing sends writes and
+  ordinary explicit transactions to the primary. Standalone read-only `SELECT`s and transactions declared
+  with `BEGIN READ ONLY` can go to replicas. [PgDog routing settings](https://docs.pgdog.dev/configuration/pgdog.toml/general/#read_write_strategy)
+  [PgDog transactions](https://docs.pgdog.dev/features/load-balancer/transactions/)
+
 ### A message bus: nats
 
 `nats` is a NATS server with JetStream, made to keep what it is given. `service_create` with `"template": "nats"`
