@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.84.0 (2026-12-06)
+
+- Merge pull request #459 from automagik-si/feat/457-runner-proof-a1
+
 ## 0.83.0 (2026-12-06)
 
 - feat(workspace): pin Automagik 3.188.6 in Firecracker rootfs and emit DEEPSEEK_API_KEY_FILE (#458)
