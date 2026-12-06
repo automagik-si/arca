@@ -139,6 +139,7 @@ pub enum ArcaAction {
     /// ([`valid_enroll_code`]); the approval changes nothing in the kernel and is spent with `enroll_confirm`.
     Enroll,
     TenantCreate,
+    TenantCapsSet,
     TenantRemove,
     TenantImageImport,
     DeployRemove,
@@ -202,6 +203,7 @@ impl ArcaAction {
             Self::InstanceRestart => "instance_restart",
             Self::Enroll => "enroll",
             Self::TenantCreate => "tenant_create",
+            Self::TenantCapsSet => "tenant_caps_set",
             Self::TenantRemove => "tenant_remove",
             Self::TenantImageImport => "tenant_image_import",
             Self::DeployRemove => "deploy_remove",
@@ -257,6 +259,7 @@ impl ArcaAction {
             "instance_restart" => Some(Self::InstanceRestart),
             "enroll" => Some(Self::Enroll),
             "tenant_create" => Some(Self::TenantCreate),
+            "tenant_caps_set" => Some(Self::TenantCapsSet),
             "tenant_remove" => Some(Self::TenantRemove),
             "tenant_image_import" => Some(Self::TenantImageImport),
             "deploy_remove" => Some(Self::DeployRemove),

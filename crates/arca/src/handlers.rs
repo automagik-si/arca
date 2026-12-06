@@ -1975,6 +1975,11 @@ impl ToolHandler for ActionPropose {
             let node = self.node.as_deref().ok_or_else(tenants::no_tenants)?;
             let entries = lock(&self.kernel)?.entries().to_vec();
             tenant_images::enrich(node, &entries, &payload)?
+        } else if action == ActionKind::TenantCapsSet {
+            tenants::check_caps_caller(caller)?;
+            let node = self.node.as_deref().ok_or_else(tenants::no_tenants)?;
+            let entries = lock(&self.kernel)?.entries().to_vec();
+            tenants::propose_caps(node, &entries, payload)?
         } else if let (ActionKind::TenantCreate | ActionKind::TenantRemove, Some(node)) =
             (action, &self.node)
         {
@@ -3304,6 +3309,7 @@ impl ActionExecutor {
                 | "instance_stop"
                 | "instance_restart"
                 | "tenant_create"
+                | "tenant_caps_set"
                 | "tenant_remove"
                 | "tenant_image_import"
                 | "deploy_remove"
@@ -9517,7 +9523,7 @@ impl ServiceHandler {
                 Ok(answer)
             }
             "service_update" => self.call_update(&args, &entries, preapproved),
-            "service_reconfigure" => self.call_reconfigure(&args, &entries, preapproved),
+            "service_reconfigure" => self.call_reconfigure(&args, preapproved),
             "service_remove" => {
                 let name = service_name(&args)?;
                 let approval = args["approval"]

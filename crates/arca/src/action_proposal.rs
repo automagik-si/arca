@@ -77,6 +77,7 @@ pub enum ActionKind {
     InstanceStop,
     InstanceRestart,
     TenantCreate,
+    TenantCapsSet,
     TenantRemove,
     TenantImageImport,
     DeployRemove,
@@ -152,7 +153,7 @@ fn setting_words(value: &Value) -> String {
 
 impl ActionKind {
     /// Every allowed action, in the order the table documents them.
-    pub const ALL: [ActionKind; 39] = [
+    pub const ALL: [ActionKind; 40] = [
         Self::ServiceCreate,
         Self::ServiceRemove,
         Self::GroupCreate,
@@ -176,6 +177,7 @@ impl ActionKind {
         Self::InstanceStop,
         Self::InstanceRestart,
         Self::TenantCreate,
+        Self::TenantCapsSet,
         Self::TenantRemove,
         Self::TenantImageImport,
         Self::DeployRemove,
@@ -241,6 +243,7 @@ impl ActionKind {
             Self::InstanceStop => "Ask your assistant to start it again.",
             Self::InstanceRestart => "There is nothing to undo: it runs again once it is back.",
             Self::TenantCreate => "Ask your assistant to remove the tenant.",
+            Self::TenantCapsSet => "Propose another change to the tenant’s caps.",
             Self::TenantImageImport => {
                 "There is no automatic rollback: completed steps stay in the tenant's store. A new approved card can complete the import. Removing the tenant removes its images."
             }
@@ -361,6 +364,7 @@ impl ActionKind {
             Self::InstanceStop => "instance_stop",
             Self::InstanceRestart => "instance_restart",
             Self::TenantCreate => "tenant_create",
+            Self::TenantCapsSet => "tenant_caps_set",
             Self::TenantRemove => "tenant_remove",
             Self::TenantImageImport => "tenant_image_import",
             Self::DeployRemove => "deploy_remove",
@@ -1004,6 +1008,11 @@ impl ActionKind {
                 }
                 rows
             }
+            Self::TenantCapsSet => {
+                let mut rows = vec![row("Tenant", text("id"))];
+                rows.extend(cap_change_rows(&args["changes"]));
+                rows
+            }
             // What the tenant holds as the removal is proposed: the owner sees what goes, and not only a random id.
             Self::TenantRemove => {
                 let mut rows = vec![row("Tenant", text("id"))];
@@ -1384,6 +1393,11 @@ impl ActionKind {
                     text("project")
                 )
             }
+            Self::TenantCapsSet => format!(
+                "Change caps for tenant {}: {}",
+                text("id"),
+                change_words(cap_change_rows(&args["changes"]))
+            ),
             Self::TenantCreate if args.get("caps").is_some() => {
                 "Create a tenant with caps above this node's defaults".to_string()
             }
@@ -1826,6 +1840,10 @@ fn reconfigure_count(changes: &Value) -> String {
     if changes.get("ports").is_some() {
         parts.push("its ports".to_string());
     }
+    let limits = cap_change_rows(&changes["limits"]);
+    if !limits.is_empty() {
+        parts.push(change_words(limits));
+    }
     if changes.get("rawLxc").is_some() || changes.get("noNewPrivileges").is_some() {
         parts.push("its low-level container settings".to_string());
     }
@@ -1951,6 +1969,7 @@ fn template_rows(label: &str, changes: &Value) -> Vec<ActionDetail> {
         };
         rows.push(row(format!("Secret {name}"), words.to_string()));
     }
+    rows.extend(cap_change_rows(&changes["limits"]));
     if let Some(ports) = changes.get("ports") {
         rows.push(row(
             "Ports".into(),
@@ -2007,6 +2026,38 @@ fn template_rows(label: &str, changes: &Value) -> Vec<ActionDetail> {
         ));
     }
     rows
+}
+
+fn cap_change_rows(changes: &Value) -> Vec<ActionDetail> {
+    let value = |v: &Value| match v {
+        Value::Null => "default".to_string(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    [
+        ("instances", "Instances"),
+        ("containers", "Containers"),
+        ("virtualMachines", "Virtual machines"),
+        ("cpu", "CPUs"),
+        ("memory", "Memory"),
+        ("disk", "Disk"),
+    ]
+    .into_iter()
+    .filter_map(|(key, label)| {
+        let change = changes.get(key)?;
+        Some(ActionDetail {
+            label: label.into(),
+            value: format!("{} -> {}", value(&change["from"]), value(&change["to"])),
+        })
+    })
+    .collect()
+}
+
+fn change_words(rows: Vec<ActionDetail>) -> String {
+    rows.into_iter()
+        .map(|row| format!("{}: {}", row.label, row.value))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// One argument the owner is shown, as a label and its exact value.

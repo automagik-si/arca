@@ -1291,7 +1291,12 @@ and `project_snapshot_allowance` in `crates/arca-providers/src/incus.rs`. Tests
 by one journaled write of the project's whole config under the read's ETag (Rule 43). Incus enforces them. The kernel checks
 them first, from its own records, so a refusal names the cap: a container counts its template's limits or the tenant
 profile's (2 CPUs, 2GiB), a 16GiB root disk and its data volume's size; a virtual machine counts its limits and its root
-disk. `kernel.tenants.capacity` bounds the sum of every tenant's caps, and
+disk. An approved `tenant_caps_set` binds the prior tenant record and the exact cap changes. Under the write gate, the
+kernel checks the record, held usage, node capacity and the existing address block before saving and applying the new
+caps. A failed apply restores the previous desired caps and reconciles the Incus project back to them. An approved
+`service_reconfigure` writes the recorded CPU and memory limits of a managed container, including clearing overrides
+to inherit its profile. A limit increase is checked against the tenant's caps with the other services' usage.
+`kernel.tenants.capacity` bounds the sum of every tenant's caps, and
 `kernel.tenants.maxTenants` their number. The node's virtual-machine caps (Rule 58) cover every tenant: the sum of the
 tenants' virtual-machine caps and the node's own machines stays within the node's count, and a tenant's machine is checked
 against the node's CPU, memory and disk caps with every other machine. Rules 56 and 59 apply to a tenant's machine unchanged,

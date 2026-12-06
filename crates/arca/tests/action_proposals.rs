@@ -340,6 +340,14 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             ActionKind::TenantCreate => json!({ "id": "abcdefgh", "caps": {
                 "instances": 4, "containers": 4, "virtualMachines": 1, "cpu": 8,
                 "memory": "16GiB", "disk": "100GiB" } }),
+            ActionKind::TenantCapsSet => json!({
+                "id": "abcdefgh", "caps": { "cpu": 12, "memory": "24GiB" },
+                "previous": "a".repeat(64),
+                "changes": {
+                    "cpu": { "from": 8, "to": 12 },
+                    "memory": { "from": "16GiB", "to": "24GiB" }
+                },
+            }),
             ActionKind::TenantRemove => json!({ "id": "abcdefgh" }),
             ActionKind::TenantImageImport => {
                 json!({ "tenant": "abcdefgh", "project": "arcak-t-abcdefgh",
@@ -908,6 +916,21 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                     ("CPUs", "8"),
                     ("Memory", "16GiB"),
                     ("Disk", "100GiB"),
+                ]
+            );
+            continue;
+        }
+        if action == ActionKind::TenantCapsSet {
+            let shown: Vec<(&str, &str)> = details
+                .iter()
+                .map(|row| (row.label.as_str(), row.value.as_str()))
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    ("Tenant", "abcdefgh"),
+                    ("CPUs", "8 -> 12"),
+                    ("Memory", "16GiB -> 24GiB"),
                 ]
             );
             continue;

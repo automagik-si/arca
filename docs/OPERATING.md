@@ -476,8 +476,8 @@ the node's own records and Incus, exactly as on a node that makes changes. What 
 - `omni_status` is refused, with that reason: it answers by running a command inside the service.
 - Every tool that would change an instance, a service, a database, a tenant, storage or a GPU assignment is refused
   with that same sentence, before an approval is spent and before anything is saved: a tenant's own calls, the
-  `deploy_*` tools, `tenant_create` and `tenant_remove` included. A refusal of an instance start or stop, of a
-  storage change or of a GPU assignment keeps its own code (`InstanceLifecycleDisabled`, `StorageDisabled`,
+  `deploy_*` tools, `tenant_create`, `tenant_caps_set` and `tenant_remove` included. A refusal of an instance start or
+  stop, of a storage change or of a GPU assignment keeps its own code (`InstanceLifecycleDisabled`, `StorageDisabled`,
   `GpuDisabled`) and carries the same sentence. The tools that only keep or settle a note for the owner
   (`action_propose`, `owner_approval_request`, `owner_approval_status`, `approval_submit`, `enroll_confirm`,
   `plan_decline`, `peer_keys_sync`) still record it: what they record cannot change the node until changes are turned
@@ -2079,7 +2079,7 @@ two restarts. With `withTemplate: true` one card does both, with one restart:
 
 Install the changed template first (`arca templates install`), then propose it with `action_propose`; only the owner's
 approval runs it, and a direct call is refused with "Nothing was changed". When the proposal is made, the node works
-out what `service_reconfigure` would apply from the CURRENT template (environment, links' values, declared secrets,
+out the differences from the CURRENT template (environment, links' values, declared secrets,
 ports, `rawLxc`, no-new-privileges, entrypoint, whether `/run` is memory; see "Reconfiguring a service from its
 template") and writes it into the proposal as `changes`, so the card shows the digest, a `Template changes` row counting
 them, one row per key, secret, port list, low-level setting, entrypoint and `/run` that changes (secrets by name only),
@@ -2174,6 +2174,10 @@ difference from its record, which it writes into the proposal as `changes`:
   separately` (set it afterwards with `service_secret_set`, which renders the keys that use it), or, when the template
   says `generate`, as made by Arca now. A secret the service holds that the template no longer declares is removed
   from the record; its file stays. A secret's value never appears on the card, in the answer or in the journal.
+- `limits`: one `{from, to}` for each CPU or memory limit that changes. The card shows the exact values, such as
+  `CPUs: 2 -> 4` or `Memory: default -> 8GiB`. An omitted limit returns to the profile or Incus default. For a tenant
+  service, an increase must fit the tenant's caps with the replacement counted once and stopped services still counted.
+  The node checks capacity when the card is made and again under the write gate before applying the approved change.
 - `ports`, `rawLxc` and `noNewPrivileges`: `{from, to}` when the template says otherwise; `rawLxc` is the container's
   `raw.lxc` lines whole, `lxc.no_new_privs=1` among them when it is set. A tenant's service keeps its low-level
   container settings.
@@ -2188,21 +2192,21 @@ difference from its record, which it writes into the proposal as `changes`:
   changed its entrypoint (the edge's `arca-edge.sh`, for one) moves to the new one: install the templates, then
   propose the reconfigure.
 
-The card shows the service, a row counting the changes (`environment values 43 added, 2 changed, 1 removed; 4
-secrets; its low-level container settings`), one row for each environment key and secret that changes, the ports and
-the low-level settings, and what happens: the service is restarted once if it runs. The approval binds `changes`. When
-the approved call runs, it works the difference out again and refuses, changing nothing, when it is not the one on the
+The card names the service and shows the before and after values for changed settings, with one row per changed
+environment key or secret. It says whether applying the changes restarts the service. The approval binds `changes`.
+When the approved call runs, it works the difference out again and refuses, changing nothing, when it is not the one on the
 card ("the service or its template changed since the owner's card was made: propose it again"), so what is applied is
 exactly what the owner approved. A call without an approved card is refused the same way, naming `action_propose`.
 
 The run then, once each: makes the secrets the template generates, saves the record (the node writes the instance's
-environment, `raw.lxc`, `user.arca.ports` and the ACL from it), restarts the service if it runs, and reads the
-instance's config back. The answer carries `reconfigured`, the `changes` it applied, `restarted`, `running`, and
+environment, `limits.cpu`, `limits.memory`, `raw.lxc`, `user.arca.ports` and the ACL from it), restarts the service if
+it runs, and reads the instance's config back. The answer carries `reconfigured`, the `changes` it applied, `restarted`, `running`, and
 `readBack: {matches, differs}`, where `differs` names the keys (or `raw.lxc`) whose value Incus holds is not what was
 applied, never a value. A write the node refuses, or a restart that fails, puts the old record back and starts the
 service again, and the answer says so. Each step is a line in `service-updates.jsonl` with key and secret names only.
-A card whose only difference is a secret whose value is set separately writes nothing and restarts nothing. A secret
-the run generates is shown as generated on the card and in the answer, and is applied on the first approval. The
+An approved card with no changes returns a refusal without writing or restarting. A card whose only difference is a
+secret whose value is set separately writes
+nothing and restarts nothing. The card and the answer mark generated secrets as such. The first approval applies them. The
 record is read again under the node's write gate right before it is written: when a link, a secret, a port or the
 low-level settings changed since the plan was made (a `service_connect` or `service_secret_set` meanwhile), nothing is
 written and the call says to propose it again. A virtual
@@ -4163,7 +4167,7 @@ service, database, GPU, storage, snapshot, instance, function or tenant verbs: `
 `snapshot_delete` (see [Snapshot storage and snapshots](#snapshot-storage-and-snapshots)), `instance_start`,
 `instance_stop` or
 `instance_restart` (see [Starting, stopping and restarting instances](#starting-stopping-and-restarting-instances)).
-`function_create` and `function_remove` (see [Functions](#functions)), and `tenant_create`, `tenant_remove` and
+`function_create` and `function_remove` (see [Functions](#functions)), and `tenant_create`, `tenant_caps_set`, `tenant_remove` and
 `deploy_remove` (see [Tenants](#tenants)), and `route_add` and `route_remove` (see
 [Routes](#routes-names-for-your-instances-served-by-the-nodes-edge)), and `instance_move` and `instance_move_finish`
 (see [Moving containers and stopped virtual machines to a linked host](#moving-containers-and-stopped-virtual-machines-to-a-linked-host-instance_move)), and `github_link`
@@ -4180,8 +4184,8 @@ before its first call. The union sits inside `args`, never at the top of the inp
 one. `x-arca-by: "action"` tells the door to hold `args` to the branch `action` names, so a refusal is in that branch's
 own words (`/args: missing required field name`), not "matches none". A field the kernel fills in when the proposal is
 made (a GPU verb's `project`, `kind` and `uuid`; `storage_add`'s disk facts; the snapshot verbs' `name`, `kind`, pools
-and folder facts; `service_reconfigure`'s and `service_update`'s `changes`) takes any value in its branch and says so: the kernel removes or replaces what was sent, as it did
-before the branches. An unknown action is an invalid call and leaves no
+and folder facts; `tenant_caps_set`'s `previous` and `changes`; `service_reconfigure`'s and `service_update`'s
+`changes`) takes any value in its branch. The kernel removes or replaces what was sent. An unknown action is an invalid call and leaves no
 record. A proposal cannot choose a container image: `postgres_create` uses the image the node's `postgres-autopg`
 template names, or `kernel.postgresImage` on a node whose config sets it, and an explicit image that differs is
 refused (see "A database"). `service_create` names a template from the kernel's catalog, whose name the schema constrains;
@@ -8426,6 +8430,7 @@ The verbs:
 | Verb | What it does |
 | --- | --- |
 | `tenant_create {id?, caps?}` | Creates a tenant. Inside the node's policy (caps at or under `defaultCaps`, room in `capacity`, `maxTenants` and `createRate`) it needs no approval, from a token whose tool allowlist names `tenant_create`. Caps above a default run only from a proposal the owner approved (`action_propose`, then the approval). A refusal names the limit; past the rate it gives the time of the next allowed create. Out of room is the refusal `capacity` (always with `scope: "node"` here) and past the rate is `rate`, each with fields beside the code (see "Refusals for want of room and for asking too often"). Without `id` one is made: 8 lowercase base32 characters. |
+| `tenant_caps_set {id, caps}` | Changes one or more caps after the owner approves the proposal. Pass only the fields to change in `caps`: `instances`, `containers`, `virtualMachines`, `cpu`, `memory` or `disk`. The card shows each before and after value and binds the tenant record. The new caps must cover held services, including stopped ones, fit the node's capacity and fit the tenant's existing address block. The node checks these conditions again before applying the change. The answer includes the tenant id and effective caps. |
 | `tenant_label_set {id, label}` | Sets the display label with a doctor token. Use a short, single-line string or `null` to clear it. The tenant keeps its id, limits, and network. |
 | `tenant_list` | Every tenant's id, optional display label, block, caps, and what its records use. |
 | `tenant_status {id}` | One tenant, with the number of instances its project holds. |
@@ -8434,6 +8439,10 @@ The verbs:
 | `deploy_rollback {tenant, deploy}` | Removes exactly what a provisional deploy created, with no approval: each instance deleted and confirmed gone before its firewall rules, then its secrets and volumes. Only the token that opened the deploy, before a confirm, within 15 minutes of its first create. |
 | `deploy_remove {tenant, deploy}` | Removes everything a deploy created, once it is confirmed or its 15 minutes have passed, only from a proposal the owner approved: one approval for all its parts, in the same order. Nothing else of the tenant is touched. A provisional deploy is refused (its token rolls it back), and so is an unknown deploy id. |
 | `tenant_remove {id}` | Removes the tenant and everything in it, only from a proposal the owner approved. Its card names, beside the random id, the tenant's address block, when it was made, and each of its services with its kind (container, virtual machine or database, at most 16 by name), read from the node's records when the removal is proposed, and it says the list is as of that time. The removal deletes what the tenant holds when it runs, a service made after the proposal included, and the card says so; the same removal proposed again while the first waits gets the first card back, with its time. A card for which the node found no record of the tenant says that what the tenant holds is read when the removal runs. On approval each instance is deleted and confirmed gone before its firewall rules, then its secrets, and last the tenant's profile and project. A removal that cannot finish says what remains. |
+
+For example, call `action_propose` with
+`{"action":"tenant_caps_set","args":{"id":"abcdefgh","caps":{"cpu":12,"memory":"24GiB"}}}`.
+The cap change is node-wide. Tenant-bound and service-limited tokens cannot call it or propose it.
 
 `service_create`, `service_list`, `service_status`, `service_logs`, `service_remove`, `service_connect`,
 `service_disconnect`, `service_secret_set`, `snapshot_create`, `snapshot_list`, `snapshot_delete`, `instance_start`,
