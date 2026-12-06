@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.85.0 (2026-12-06)
+
+- feat(tenants): add tenant_caps_set and service_reconfigure limits (#464)
+
 ## 0.84.0 (2026-12-06)
 
 - Merge pull request #459 from automagik-si/feat/457-runner-proof-a1
