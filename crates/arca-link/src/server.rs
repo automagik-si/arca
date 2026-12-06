@@ -9,14 +9,16 @@ use crate::{
     state::RunningEndpoint,
 };
 use iroh::{
-    Endpoint, EndpointAddr, RelayMode,
-    endpoint::{BindOpts, Connection, Incoming, presets},
+    Endpoint, EndpointAddr, EndpointId, RelayMode,
+    endpoint::{BindOpts, Connection, Incoming, RecvStream, SendStream, presets},
 };
 use iroh_tickets::endpoint::EndpointTicket;
 use std::{
     collections::BTreeMap,
     fs::File,
+    future::Future,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -43,6 +45,14 @@ impl Network {
 
 type Connections = Arc<Mutex<BTreeMap<usize, Connection>>>;
 
+/// Handles one stream after Link admission, with the authenticated peer identity.
+pub type StreamHandler = Arc<
+    dyn Fn(EndpointId, SendStream, RecvStream) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>
+        + Send
+        + Sync,
+>;
+type Protocol = Option<(&'static [u8], StreamHandler)>;
+
 pub struct Link {
     endpoint: Endpoint,
     state: State,
@@ -55,7 +65,24 @@ pub struct Link {
 
 impl Link {
     pub async fn start(state: State, config: Config, network: Network) -> Result<Self> {
+        Self::start_with_handler(state, config, network, None).await
+    }
+
+    pub async fn start_with_handler(
+        state: State,
+        config: Config,
+        network: Network,
+        protocol: Protocol,
+    ) -> Result<Self> {
         config.check()?;
+        if let Some((alpn, _)) = &protocol
+            && (alpn.is_empty()
+                || alpn.len() > 255
+                || [PAIR_ALPN, PEERS_ALPN].contains(alpn)
+                || config.forward.keys().any(|key| key.as_bytes() == *alpn))
+        {
+            return Err(Error::Config("invalid or duplicate in-process ALPN"));
+        }
         let lock = state.hold_serve()?;
         let cleanup = Cleanup {
             state: state.clone(),
@@ -65,6 +92,7 @@ impl Link {
         let key = state.secret()?;
         let mut alpns = vec![PAIR_ALPN.to_vec(), PEERS_ALPN.to_vec()];
         alpns.extend(config.forward.keys().map(|a| a.as_bytes().to_vec()));
+        alpns.extend(protocol.iter().map(|(alpn, _)| alpn.to_vec()));
         let named = Hints::new(&config);
         let mut builder = match (network, config.port) {
             (Network::N0, None) => Endpoint::builder(presets::N0),
@@ -125,6 +153,7 @@ impl Link {
             receiver,
             refresh.clone(),
             cleanup,
+            protocol,
         ));
         Ok(Self {
             endpoint,
@@ -236,6 +265,7 @@ async fn run(
     mut stop: watch::Receiver<bool>,
     refresh: Arc<Notify>,
     _cleanup: Cleanup,
+    protocol: Protocol,
 ) {
     let guard = Guard::default();
     let connections: Connections = Arc::default();
@@ -279,7 +309,7 @@ async fn run(
                 if !incoming.remote_addr_validated() { let _ = incoming.retry(); continue; }
                 let Some(slot) = guard.take(incoming.remote_addr()) else { incoming.refuse(); continue; };
                 let deadline = Instant::now() + Duration::from_secs(10);
-                tasks.spawn(handle(incoming, slot, state.clone(), endpoint.id().to_string(), config.clone(), named.clone(), connections.clone(), refresh.clone(), deadline));
+                tasks.spawn(handle(incoming, slot, state.clone(), endpoint.id().to_string(), config.clone(), named.clone(), connections.clone(), refresh.clone(), deadline, protocol.clone()));
             },
             client = listener.accept() => {
                 if let Ok((client, _)) = client {
@@ -323,6 +353,7 @@ async fn handle(
     connections: Connections,
     refresh: Arc<Notify>,
     deadline: Instant,
+    protocol: Protocol,
 ) {
     let remote_addr = incoming.remote_addr();
     let Ok(accepting) = incoming.accept() else {
@@ -387,6 +418,9 @@ async fn handle(
                 sweep(&state, &connections);
                 refresh.notify_one();
             }
+            Ok((connection, None))
+        } else if let Some((_, handler)) = protocol.filter(|(alpn, _)| *alpn == connection.alpn()) {
+            handler(connection.remote_id(), send, recv).await?;
             Ok((connection, None))
         } else {
             let alpn = std::str::from_utf8(connection.alpn())

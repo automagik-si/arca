@@ -9,7 +9,7 @@ mod state;
 
 pub use pairing::{PairLink, PairOutput, qr};
 pub use path::PathNow;
-pub use server::{Link, Network, join_running, remove_running};
+pub use server::{Link, Network, StreamHandler, join_running, remove_running};
 pub use state::{Peer, State, Status};
 
 use serde::Deserialize;
