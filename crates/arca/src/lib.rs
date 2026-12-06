@@ -65,6 +65,7 @@ pub mod omni;
 pub mod page_gate;
 mod passkey_change;
 pub mod peer_sync;
+pub mod postgres_ha;
 pub(crate) mod reach;
 pub mod registry;
 pub mod route;

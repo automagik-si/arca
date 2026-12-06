@@ -8,8 +8,15 @@
   "ports": [5432],
   "health": { "port": 5432 },
   "data": { "path": "/var/lib/autopg/data", "uid": 1000, "gid": 1000, "size": "20GiB" },
-  "env": { "POSTGRES_PASSWORD": "{{secret:POSTGRES_PASSWORD}}" },
-  "secrets": ["POSTGRES_PASSWORD"],
+  "env": {
+    "POSTGRES_PASSWORD": "{{secret:POSTGRES_PASSWORD}}",
+    "POSTGRES_REPLICA_SUBNET": "{{secret:POSTGRES_REPLICA_SUBNET}}",
+    "POSTGRES_REPLICATION_PASSWORD": "{{secret:POSTGRES_REPLICATION_PASSWORD}}",
+    "POSTGRES_SYNC_COMMIT": "{{secret:POSTGRES_SYNC_COMMIT}}",
+    "POSTGRES_SYNC_STANDBY_NAMES": "{{secret:POSTGRES_SYNC_STANDBY_NAMES}}"
+  },
+  "secrets": ["POSTGRES_PASSWORD", "POSTGRES_REPLICA_SUBNET", "POSTGRES_REPLICATION_PASSWORD", "POSTGRES_SYNC_COMMIT", "POSTGRES_SYNC_STANDBY_NAMES"],
+  "optionalSecrets": ["POSTGRES_REPLICA_SUBNET", "POSTGRES_REPLICATION_PASSWORD", "POSTGRES_SYNC_COMMIT", "POSTGRES_SYNC_STANDBY_NAMES"],
   "generate": { "POSTGRES_PASSWORD": "" },
   "provides": { "env": { "DATABASE_URL": "postgresql://app:{{secret:POSTGRES_PASSWORD}}@{{host}}:{{port}}/app" } },
   "publishable": false,
