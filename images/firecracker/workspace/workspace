@@ -18,19 +18,22 @@ mount_data() {
 }
 
 write_model_key() (
-  local secret
+  local key=$1 filename=$2 secret env_var
+  shift 2
   # Stage the key on /run outside the workspace-owned directory before replacing it.
   secret=$(mktemp /run/arca/workspace-secret.XXXXXX)
   trap 'rm -f -- "$secret"' EXIT
-  jq -rj --arg key "$1" '.secrets[$key] // empty' /run/arca/workspace.json >"$secret"
+  jq -rj --arg key "$key" '.secrets[$key] // empty' /run/arca/workspace.json >"$secret"
   if [[ ! -s $secret ]]; then
-    rm -f -- "/run/workspace-secrets/$1"
+    rm -f -- "/run/workspace-secrets/$filename"
     return
   fi
   chmod 0400 "$secret"
   chown workspace:workspace "$secret"
-  mv -fT -- "$secret" "/run/workspace-secrets/$1"
-  printf '%s="/run/arca-secrets/%s"\n' "$2" "$1" >>/run/arca/dsh.env
+  mv -fT -- "$secret" "/run/workspace-secrets/$filename"
+  for env_var; do
+    printf '%s="/run/arca-secrets/%s"\n' "$env_var" "$filename"
+  done >>/run/arca/dsh.env
 )
 
 start() {
@@ -69,8 +72,9 @@ start() {
   jq -rj '.secrets.GITHUB_TOKEN // empty' /run/arca/workspace.json >/run/workspace-secrets/GITHUB_TOKEN
   chown workspace:workspace /run/workspace-secrets/GITHUB_TOKEN
   chmod 0400 /run/workspace-secrets/GITHUB_TOKEN
-  write_model_key AUTOMAGIK_LLM_GATEWAY_KEY AUTOMAGIK_LLM_GATEWAY_KEY_FILE
-  write_model_key DEEPSEEK_API_KEY AUTOMAGIK_MODEL_KEY_FILE
+  write_model_key AUTOMAGIK_LLM_GATEWAY_KEY AUTOMAGIK_LLM_GATEWAY_KEY AUTOMAGIK_LLM_GATEWAY_KEY_FILE
+  rm -f /run/workspace-secrets/DEEPSEEK_API_KEY
+  write_model_key DEEPSEEK_API_KEY deepseek_api_key AUTOMAGIK_MODEL_KEY_FILE DEEPSEEK_API_KEY_FILE
   address=$(ip -4 -o addr show scope global | awk 'NR==1 {split($4, ip, "/"); print ip[1]}')
   [[ -n $address ]]
   install -d /run/systemd/system/arca-workspace-relay.socket.d
@@ -147,7 +151,7 @@ stop() {
     units=(arca-workspace-relay.socket "${units[@]}")
   fi
   systemctl stop "${units[@]}" || status=$?
-  rm -f /run/workspace-secrets/AUTOMAGIK_LLM_GATEWAY_KEY /run/workspace-secrets/DEEPSEEK_API_KEY || status=$?
+  rm -f /run/arca/dsh.env /run/workspace-secrets/{AUTOMAGIK_LLM_GATEWAY_KEY,DEEPSEEK_API_KEY,deepseek_api_key} || status=$?
   if mountpoint -q /run/arca/release; then umount /run/arca/release || status=$?; fi
   if mountpoint -q /data; then
     sync -f /data || status=$?
