@@ -15,7 +15,7 @@ pub mod action_proposal;
 pub mod adoptions;
 pub mod app_formula;
 pub mod approval_requests;
-mod cloudflare_api;
+pub mod cloudflare_api;
 pub mod cmd_adopt;
 pub mod cmd_call;
 mod cmd_fabric;

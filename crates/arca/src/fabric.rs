@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
@@ -158,6 +158,31 @@ fn valid_public_key(key: &str) -> bool {
 }
 
 impl FabricConfig {
+    /// One host address per /32 mesh route. Subnet routes and the local address are excluded.
+    pub fn mesh_peer_ipv4(&self) -> BTreeMap<String, BTreeSet<Ipv4Addr>> {
+        let local = Cidr::parse(&self.mesh.address).map(|cidr| cidr.ip);
+        self.mesh
+            .peers
+            .iter()
+            .filter_map(|peer| {
+                let addresses: BTreeSet<_> = peer
+                    .allowed_ips
+                    .iter()
+                    .filter_map(|cidr| match Cidr::parse(cidr)?.host()? {
+                        IpAddr::V4(ip)
+                            if Some(IpAddr::V4(ip)) != local
+                                && crate::route::PeerUpstream::address_ok(ip) =>
+                        {
+                            Some(ip)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                (!addresses.is_empty()).then(|| (peer.name.clone(), addresses))
+            })
+            .collect()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let storage = self.storage.validate(FabricPlane::Storage)?;
         let mesh = self.mesh.validate(FabricPlane::Mesh)?;

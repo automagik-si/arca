@@ -727,11 +727,12 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     ));
     let groups = follower.groups().clone();
     if kernel_mode {
-        groups.recover().map_err(|error| {
-            Failure::Runtime(format!(
-                "the group rollout journal could not be recovered: {error}"
-            ))
-        })?;
+        groups
+            .recover()
+            .map_err(|error| Failure::Runtime(error.to_string()))?;
+        if let Err(error) = groups.spawn_connector_monitor() {
+            eprintln!("arca: the group connector monitor did not start: {error}");
+        }
     }
     if kernel_mode
         && cfg.kernel.service_cidr.is_some()

@@ -363,7 +363,7 @@ impl ServiceExec {
         if connector_status && crate::reach::kind(&self.cfg, cfg).is_none() {
             return Err(ExecError::Refused("connector"));
         }
-        // The connector's status read is the sole new OCI command; every existing command keeps its old rule.
+        // Connector probes can run in OCI services as well as system containers.
         if cfg.source["protocol"] == "oci" && cfg.edge.is_none() && !connector_status {
             return Err(ExecError::Refused("oci"));
         }
@@ -408,6 +408,19 @@ impl ServiceExec {
     ) -> Result<Vec<u8>, ExecError> {
         self.run_command(target, &ExecCommand::Journal(lines), &[], None, None)
     }
+
+    pub(crate) fn cloudflare_ready(&self, target: &ExecTarget) -> bool {
+        crate::reach::kind(&self.cfg, &target.service).as_deref() == Some("cloudflare")
+            && self
+                .run_command(
+                    target,
+                    &ExecCommand::CloudflareReady,
+                    &[],
+                    Some(Instant::now() + Duration::from_secs(5)),
+                    None,
+                )
+                .is_ok()
+    }
     fn run_command(
         &self,
         target: &ExecTarget,
@@ -438,7 +451,10 @@ impl ServiceExec {
             let owned = self.check_command(
                 target,
                 &writer,
-                matches!(command, ExecCommand::ConnectorStatus),
+                matches!(
+                    command,
+                    ExecCommand::ConnectorStatus | ExecCommand::CloudflareReady
+                ),
             )?;
             let (watch, admitted) = self.refuse_hung(
                 target,
@@ -448,25 +464,29 @@ impl ServiceExec {
             )?;
             probe = admitted;
             attempted = true;
+            let exec_error = |error| {
+                if matches!(command, ExecCommand::CloudflareReady) && error == IncusError::Timeout {
+                    return ExecError::Failed("Cloudflare readiness deadline passed".into());
+                }
+                self.error(target, watch, error)
+            };
             let operation = writer
                 .start_service_exec(&owned, command, budget.min(Duration::from_secs(10)))
-                .map_err(|e| self.error(target, watch, e))?;
+                .map_err(exec_error)?;
             op = Some(operation.clone());
             if let Some(id) = id {
                 self.append(&json!({"kind":"op","id":id,"op":operation,"instance":target.service.name,"project":SERVICE_PROJECT}))?;
             }
-            let status = writer
-                .wait_service_exec(&operation)
-                .map_err(|e| self.error(target, watch, e))?;
+            let status = writer.wait_service_exec(&operation).map_err(exec_error)?;
             exit = Some(status);
             let stdout = writer
                 .service_output(&owned, &operation, false)
-                .map_err(|e| self.error(target, watch, e))?;
+                .map_err(exec_error)?;
             bytes = stdout.len();
             let stderr = if matches!(command, ExecCommand::Join(_)) {
                 writer
                     .service_output(&owned, &operation, true)
-                    .map_err(|e| self.error(target, watch, e))?
+                    .map_err(exec_error)?
             } else {
                 Vec::new()
             };
@@ -592,9 +612,9 @@ impl ServiceExec {
         secrets.extend(environment_values(&instance));
         Ok(kept(command.part, exit, &stdout, &stderr, &secrets))
     }
-    /// Whether `target`'s instance is marked hung, in the instance with this uuid: a command of either kind that Incus
-    /// did not answer for by Arca's deadline, a declared command whose end Incus did not show once its start request
-    /// was being sent, or a timeout on the owner re-read that request makes before it is sent (Rule 82).
+    /// Whether `target`'s instance is marked hung for this uuid: an exec other than the Cloudflare readiness probe
+    /// exceeded Arca's deadline, or a declared command left its outcome unknown after its start request began.
+    /// A timeout on the owner re-read before starting a declared command also sets the mark (Rule 82).
     pub fn hung(&self, target: &ExecTarget) -> bool {
         self.hung.lock().is_ok_and(|hung| {
             hung.marks
@@ -1096,6 +1116,61 @@ fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloudflare_readiness_timeout_leaves_the_next_probe_admitted() {
+        use arca_incus::{FakeIncus, FakeState, IncusRead, UnixIncus, fake::ExecScript};
+
+        let dir = std::env::temp_dir().join(format!("readiness-timeout-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fake = FakeIncus::start(
+            &dir,
+            FakeState {
+                server: json!({}),
+                projects: vec![],
+                instances: vec![],
+                networks: vec![],
+                pools: vec![],
+            },
+        )
+        .unwrap();
+        fake.add_instance(json!({
+            "name": "tunnel", "project": SERVICE_PROJECT, "status": "Running",
+            "config": {"user.arcakernel.entry": "service-tunnel"}
+        }));
+        let instance = UnixIncus::new(fake.socket().into())
+            .get(&format!("/1.0/instances/tunnel?project={SERVICE_PROJECT}"))
+            .unwrap();
+        let cfg = Arc::new(serde_json::from_value(json!({
+            "stateDir": dir, "incus": {"socket": fake.socket()},
+            "listen": {"unix": dir.join("arca.sock")}, "tokens": {"hashDir": dir.join("tokens")},
+            "kernel": {"projects": [SERVICE_PROJECT], "droiddProjects": []}
+        })).unwrap());
+        let target = ExecTarget {
+            entry: EntryId("service-tunnel".into()),
+            uuid: Some(instance["config"]["volatile.uuid"].as_str().unwrap().into()),
+            service: serde_json::from_value(json!({
+                "name": "tunnel", "template": "cloudflare-tunnel", "instance": "tunnel",
+                "ipv4": "192.0.2.10", "ports": [], "created": 1, "source": {"protocol": "oci"},
+                "pool": "pool1", "project": SERVICE_PROJECT, "bridge": "br0", "gateway": "192.0.2.1",
+                "connector": "cloudflare"
+            })).unwrap(),
+            retained: BTreeMap::new(),
+        };
+        let exec = ServiceExec::new(cfg);
+        let argv = ExecCommand::CloudflareReady.argv();
+        let mut slow = ExecScript::new(argv.clone(), 0, "");
+        slow.held = true;
+        fake.script_exec(slow);
+        fake.script_exec(ExecScript::new(argv, 0, ""));
+
+        assert!(!exec.cloudflare_ready(&target));
+        assert!(!exec.hung(&target));
+        assert!(exec.cloudflare_ready(&target));
+
+        drop(fake);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn exec(clock: Arc<AtomicU64>) -> ServiceExec {
         let cfg: NodeConfig = serde_json::from_value(json!({

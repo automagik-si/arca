@@ -6840,6 +6840,29 @@ fn group_status_result() -> Value {
         ("formed", false, boolean()),
         ("members", true, array(object_of(member, true))),
         (
+            "connector",
+            false,
+            object_of(
+                vec![
+                    ("tunnelId", true, string()),
+                    ("active", true, boolean()),
+                    ("alert", true, boolean()),
+                    (
+                        "ack",
+                        false,
+                        object_of(
+                            vec![
+                                ("id", true, string()),
+                                ("action", true, group_connector_action()),
+                            ],
+                            true,
+                        ),
+                    ),
+                ],
+                true,
+            ),
+        ),
+        (
             "rollout",
             false,
             object_of(
@@ -6862,11 +6885,26 @@ fn group_status_result() -> Value {
                     ),
                     ("reason", false, string()),
                     ("members", false, group_update_members()),
+                    (
+                        "connector",
+                        false,
+                        object_of(
+                            vec![
+                                ("node", true, group_node()),
+                                ("action", true, group_connector_action()),
+                            ],
+                            true,
+                        ),
+                    ),
                 ],
                 true,
             ),
         ),
     ])
+}
+
+fn group_connector_action() -> Value {
+    one_of(&["connector_drain", "connector_undrain"])
 }
 
 fn summary_group_update(value: &Value) -> String {

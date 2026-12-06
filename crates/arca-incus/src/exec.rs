@@ -126,6 +126,8 @@ pub enum ExecCommand {
     TailnetStatus,
     /// Read the OCI Tailscale connector through its own socket.
     ConnectorStatus,
+    /// Check cloudflared's local readiness endpoint.
+    CloudflareReady,
     ServeOn(DashPort),
     ServeStatus,
     ServeOff,
@@ -146,6 +148,7 @@ impl ExecCommand {
             Self::Join(_) => "join",
             Self::TailnetStatus => "tailnet_status",
             Self::ConnectorStatus => "connector_status",
+            Self::CloudflareReady => "cloudflare_ready",
             Self::ServeOn(_) => "serve_on",
             Self::ServeStatus => "serve_status",
             Self::ServeOff => "serve_off",
@@ -159,6 +162,7 @@ impl ExecCommand {
             Self::TailscaleVersion => 15,
             Self::StartDaemon | Self::Logout => 60,
             Self::Join(_) => 120,
+            Self::CloudflareReady => 2,
             _ => 30,
         }
     }
@@ -224,6 +228,13 @@ impl ExecCommand {
                 "--json".into(),
                 "--peers=false".into(),
             ],
+            Self::CloudflareReady => vec![
+                "/usr/local/bin/cloudflared".into(),
+                "tunnel".into(),
+                "--metrics".into(),
+                "127.0.0.1:20241".into(),
+                "ready".into(),
+            ],
             Self::TailnetStatus => vec![
                 "/usr/bin/tailscale".into(),
                 "status".into(),
@@ -259,6 +270,10 @@ impl ExecCommand {
                 "--force".into(),
             ],
         };
+        // The cloudflared image is distroless. Incus bounds the caller's wait for this local read.
+        if matches!(self, Self::CloudflareReady) {
+            return args;
+        }
         let mut wrapped = vec![
             "/usr/bin/timeout".into(),
             "-k".into(),

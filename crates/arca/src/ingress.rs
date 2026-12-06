@@ -7,7 +7,7 @@ use crate::service::{self, ServiceConfig, TemplateContent};
 use arca_kernel::desired::Entry;
 use service_routes::{
     Applied, EdgeApply, apply_note, clear_dns_removals_on_tunnel_change, cloudflare_arg, edge_of,
-    no_edge, tailnet_arg, validate_cloudflare_port,
+    no_edge, tailnet_arg, validate_cloudflare_port, validate_tunnel_port,
 };
 use service_wiring::{LinkChange, cloudflare_connector, secret_reference_in};
 use std::net::Ipv4Addr;
@@ -550,8 +550,46 @@ impl ServiceHandler {
         args: &Value,
         now: u64,
     ) -> Result<Value, CallError> {
-        let (entry, mut edge) = edge_of(entries).ok_or_else(no_edge)?;
+        let (mut entry, mut edge) = edge_of(entries).ok_or_else(no_edge)?;
         let mut record = edge.edge.clone().unwrap_or_default();
+        record
+            .group_cloudflare_removals
+            .retain(|_, removals| !removals.is_empty());
+        if let Some(configured) = &self.cfg.group_tunnels {
+            let node = lock(&self.kernel)?.node_id();
+            let mut tunnels = configured.clone();
+            for tunnel in &mut tunnels {
+                let member = ingress_group_member(entries, node, &tunnel.group)?;
+                if tunnel.owner && member.coordinator != node {
+                    return Err(service_refused(
+                        "only the group coordinator can own its Cloudflare tunnel",
+                    ));
+                }
+                tunnel.group = member.id;
+            }
+            for prior in &record.group_tunnels {
+                if !tunnels.iter().any(|tunnel| {
+                    prior.group == tunnel.group
+                        && prior.account_id.eq_ignore_ascii_case(&tunnel.account_id)
+                        && prior.tunnel_id.eq_ignore_ascii_case(&tunnel.tunnel_id)
+                        && (!prior.owner || tunnel.owner)
+                }) && (record.routes.iter().any(|route| {
+                    route.reach == Reach::Public
+                        && route.group.as_deref() == Some(prior.group.as_str())
+                }) || record.group_cloudflare_removals.contains_key(&prior.group))
+                {
+                    return Err(service_refused(
+                        "remove the group routes and synchronize their DNS before replacing the tunnel or transferring ownership",
+                    ));
+                }
+            }
+            record.group_tunnels = tunnels;
+        }
+        if record.valid_group_tunnels().count() != record.group_tunnels.len() {
+            return Err(CallError::Invalid(
+                "groupTunnels contains invalid or conflicting tunnel settings".into(),
+            ));
+        }
         let adopt = adoption_hostnames(args, &record)?;
         let checked = record.routes.len();
         let mut updated = 0;
@@ -578,6 +616,47 @@ impl ServiceHandler {
                 }
                 route.workspace_id.clone_from(workspace_id);
             }
+        }
+        let mut routes = std::mem::take(&mut record.routes);
+        self.assign_group_routes(entries, &record, &mut routes)?;
+        record.routes = routes;
+        let records = node_services(entries);
+        let missing_links = record
+            .valid_group_tunnels()
+            .filter_map(|tunnel| {
+                let result =
+                    validate_tunnel_port(&edge, tunnel.tunnel_port, &tunnel.tunnel_service)
+                        .and_then(|()| {
+                            named(&records, &tunnel.tunnel_service)
+                                .filter(|connector| {
+                                    cloudflare_connector(&self.cfg, connector)
+                                        && connector.links.iter().all(|link| link.to == edge.name)
+                                })
+                                .ok_or_else(|| {
+                                    service_refused(format!(
+                                        "group {} needs a dedicated cloudflared service named {}",
+                                        tunnel.group, tunnel.tunnel_service
+                                    ))
+                                })
+                        })
+                        .map(|connector| {
+                            (!linked_to_edge(connector, &edge, tunnel.tunnel_port))
+                                .then_some(tunnel)
+                        });
+                result.transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut current = entries.to_vec();
+        for tunnel in missing_links {
+            self.link(
+                &json!({"from": tunnel.tunnel_service, "to": edge.name}),
+                caller,
+                &current,
+                now,
+                LinkChange::Ingress(tunnel.tunnel_port),
+            )?;
+            current = lock(&self.kernel)?.entries().to_vec();
+            (entry, edge) = edge_of(&current).ok_or_else(no_edge)?;
         }
         let skipped = targets
             .into_iter()
@@ -608,9 +687,7 @@ impl ServiceHandler {
                 workspaces: &workspaces,
             },
         )?;
-        let cf_result = record
-            .cloudflare
-            .is_some()
+        let cf_result = (record.cloudflare.is_some() || !record.group_tunnels.is_empty())
             .then(|| self.reconcile_cloudflare(&entry, &edge, &mut record, &applied, now, &adopt));
         let mut answer = json!({
             "edge": {"name":edge.name, "state":service_state(read, &edge)},
@@ -619,7 +696,7 @@ impl ServiceHandler {
             "routes_skipped":skipped,
             "caddy_reloaded":reloaded(&applied),
             "cloudflare_synced":cf_result.as_ref().is_some_and(Result::is_ok),
-            "pending_dns_removals":record.cloudflare_removals,
+            "pending_dns_removals":pending_dns_removals(&record),
         });
         if let Some(note) = apply_note(&applied) {
             answer["note"] = json!(note);
@@ -628,6 +705,78 @@ impl ServiceHandler {
             answer["cloudflare_note"] = json!(note);
         }
         Ok(answer)
+    }
+
+    pub(super) fn assign_group_routes(
+        &self,
+        entries: &[Entry],
+        record: &EdgeRecord,
+        routes: &mut [route::Route],
+    ) -> Result<(), CallError> {
+        if record.group_tunnels.is_empty() {
+            return Ok(());
+        }
+        let node = lock(&self.kernel)?.node_id();
+        let groups = record
+            .valid_group_tunnels()
+            .map(|tunnel| {
+                ingress_group_member(entries, node, &tunnel.group).map(|member| (tunnel, member))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mesh = self
+            .cfg
+            .fabric
+            .as_ref()
+            .map(crate::fabric::FabricConfig::mesh_peer_ipv4);
+        for route in routes {
+            let mut matching = groups.iter().filter(|(tunnel, member)| {
+                route.reach == Reach::Public
+                    && route.project == member.service.project
+                    && route.instance == member.service.instance
+                    && route
+                        .group
+                        .as_ref()
+                        .is_none_or(|name| name == &tunnel.group)
+            });
+            if let Some((tunnel, member)) = matching.next() {
+                if matching.next().is_some() {
+                    return Err(service_refused(
+                        "a public route matches more than one group tunnel",
+                    ));
+                }
+                route.group = Some(tunnel.group.clone());
+                route.peer_upstreams = mesh
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|mesh| {
+                        member
+                            .peers
+                            .iter()
+                            .filter_map(|peer| mesh.get(&peer.to_hex()))
+                    })
+                    .flatten()
+                    .map(|&address| route::PeerUpstream {
+                        address,
+                        port: route.port,
+                    })
+                    .collect();
+            } else if route.group.is_some() {
+                if route.reach == Reach::Public {
+                    return Err(service_refused(
+                        "the public route's target is not a local member of its ingress group",
+                    ));
+                }
+                route.group = None;
+                route.peer_upstreams.clear();
+            }
+            if route.peer_upstreams.iter().any(|peer| !peer.ok()) {
+                return Err(CallError::Invalid(
+                    "route has an invalid peer upstream".into(),
+                ));
+            }
+            route.normalize_peers();
+        }
+        Ok(())
     }
     fn live_route(
         &self,
@@ -653,6 +802,18 @@ impl ServiceHandler {
             _ => live_address(read, route).map(|address| (address, None)),
         }
     }
+}
+
+fn ingress_group_member(
+    entries: &[Entry],
+    node: arca_kernel::identity::NodeId,
+    group: &str,
+) -> Result<crate::group::IngressMember, CallError> {
+    crate::group::ingress_member(entries, node, group).ok_or_else(|| {
+        service_refused(format!(
+            "group {group} needs an unambiguous local membership"
+        ))
+    })
 }
 
 fn adoption_hostnames(args: &Value, record: &EdgeRecord) -> Result<BTreeSet<String>, CallError> {
@@ -771,7 +932,7 @@ fn cloudflare_view(
         "ingress_token_set":edge.is_some_and(|edge| secret_reference_in(node, edge, INGRESS_TOKEN).is_some()),
         "api_token_set":edge.is_some_and(|edge| secret_reference_in(node, edge, ACME_TOKEN).is_some()),
         "tunnel_token_set":connector.is_some_and(|connector| secret_reference_in(node, connector, TUNNEL_TOKEN).is_some()),
-        "pending_dns_removals":record.cloudflare_removals,
+        "pending_dns_removals":pending_dns_removals(record),
     });
     if let Some(cf) = cf {
         answer["account_id"] = json!(cf.account_id);
@@ -782,6 +943,15 @@ fn cloudflare_view(
             json!(connector.map_or("missing", |connector| service_state(read, connector)));
     }
     answer
+}
+
+fn pending_dns_removals(record: &EdgeRecord) -> BTreeSet<&str> {
+    record
+        .cloudflare_removals
+        .iter()
+        .chain(record.group_cloudflare_removals.values().flatten())
+        .map(String::as_str)
+        .collect()
 }
 
 fn missing_secrets(
@@ -870,6 +1040,10 @@ mod tests {
     }
 
     fn rig() -> Rig {
+        rig_with(json!({}))
+    }
+
+    fn rig_with(extra: Value) -> Rig {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -897,21 +1071,20 @@ mod tests {
         fake.add_profile("default", json!({
             "name":"default", "config":{}, "devices":{"root":{"type":"disk","pool":"pool1","path":"/"}}
         }));
-        let node = Arc::new(
-            serde_json::from_value::<NodeConfig>(json!({
-                "stateDir":dir,
-                "incus":{"socket":fake.socket()},
-                "listen":{"unix":dir.join("arca.sock")},
-                "tokens":{"hashDir":dir.join("tokens")},
-                "kernel":{
-                    "projects":[PROJECT], "droiddProjects":["other"], "serviceCidr":"192.0.2.0/24",
-                },
-                "runners": {"pools": [{
-                    "name":"workspaces", "binding":"test", "launcher":"firecracker",
-                    "budget":{"cpu":2,"memory":"2GiB"},
-                    "classes":[{"labels":["test"],"cpu":2,"memory":"2GiB","max":1}],
-                    "firecracker":{"kernel":"vmlinux","rootfs":"runner.ext4","subnet":"192.0.2.0/28",
-                        "helper":["sh","-c",r#"
+        let mut settings = json!({
+            "stateDir":dir,
+            "incus":{"socket":fake.socket()},
+            "listen":{"unix":dir.join("arca.sock")},
+            "tokens":{"hashDir":dir.join("tokens")},
+            "kernel":{
+                "projects":[PROJECT], "droiddProjects":["other"], "serviceCidr":"192.0.2.0/24",
+            },
+            "runners": {"pools": [{
+                "name":"workspaces", "binding":"test", "launcher":"firecracker",
+                "budget":{"cpu":2,"memory":"2GiB"},
+                "classes":[{"labels":["test"],"cpu":2,"memory":"2GiB","max":1}],
+                "firecracker":{"kernel":"vmlinux","rootfs":"runner.ext4","subnet":"192.0.2.0/28",
+                    "helper":["sh","-c",r#"
                             case "$2 $3" in
                                 'workspace inspect')
                                     running=true
@@ -923,11 +1096,14 @@ mod tests {
                                 *) exit 1;;
                             esac
                         "#,"helper",dir]
-                    }
-                }]},
-            }))
-            .unwrap(),
-        );
+                }
+            }]},
+        });
+        settings
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let node = Arc::new(serde_json::from_value::<NodeConfig>(settings).unwrap());
         let templates = dir.join("templates");
         fs::create_dir(&templates).unwrap();
         for (name, content) in [
@@ -950,6 +1126,7 @@ mod tests {
         let mut plugins = PluginSet::new();
         plugins.add::<arca_netproject::NetProject>().unwrap();
         plugins.add::<service::Service>().unwrap();
+        plugins.add::<crate::group::Group>().unwrap();
         let verifier = ApprovalVerifier::new(
             "node".into(),
             OwnerKeys::new(
@@ -1038,6 +1215,149 @@ mod tests {
             self.fake
                 .script_exec(ExecScript::new(ExecCommand::EdgeReload.argv(), 0, ""));
         }
+
+        fn seed_group(&self, group: &str, coordinator: &str, peer: &str) -> Value {
+            let mut app: Value =
+                serde_json::from_str(include_str!("../../../templates/cloudflare-tunnel.json"))
+                    .unwrap();
+            app["name"] = json!("group-app");
+            app["ports"] = json!([8080]);
+            for field in ["connector", "env", "secrets"] {
+                app.as_object_mut().unwrap().remove(field);
+            }
+            fs::write(self.dir.0.join("templates/group-app.json"), app.to_string()).unwrap();
+            self.call(
+                "service_create",
+                json!({"name":"edge","template":"arca-edge","start":false}),
+            );
+            self.call(
+                "service_create",
+                json!({"name":"app","template":"group-app","start":false}),
+            );
+            self.call(
+                "service_create",
+                json!({"name":"group-tunnel","template":"cloudflare-tunnel","start":false}),
+            );
+            self.call("service_connect", json!({"from":"edge","to":"app"}));
+            let node = self.tag();
+            self.kernel
+                .lock()
+                .unwrap()
+                .propose(
+                    vec![crate::desired_store::EntryChange::Put(service_entry(
+                        "group-blue",
+                        "arca.group",
+                        json!({
+                            "id":group,"name":"blue","mode":"active","coordinator":coordinator,"generation":1,
+                            "members":[{"node":node,"service":"app"},{"node":peer,"service":"app"}],
+                            "rollout":{"order":[node,peer],"settleSeconds":1}
+                        }),
+                    ))],
+                    NOW,
+                )
+                .unwrap();
+            let args = json!({"hostname":"group.example.com","project":PROJECT,
+                "instance":"app","port":8080,"reach":"public"});
+            self.call("route_add", args.clone());
+            args
+        }
+    }
+
+    #[tokio::test]
+    async fn ingress_sync_links_a_group_replica_and_selects_only_member_mesh_addresses() {
+        let peer = "a".repeat(64);
+        let other = "b".repeat(64);
+        let group = format!("grp_{}", "c".repeat(32));
+        let rig = rig_with(json!({
+            "groupTunnels":[{"group":"blue","accountId":ACCOUNT,"tunnelId":TUNNEL,
+                "tunnelService":"group-tunnel","tunnelPort":9080,"owner":false,"originHost":"edge"}],
+            "fabric":{
+                "storage":{"address":"203.0.113.1/32","privateKeyFile":std::env::temp_dir().join("arca-fabric-storage.key")},
+                "mesh":{"address":"192.0.2.230/32","privateKeyFile":std::env::temp_dir().join("arca-fabric-mesh.key"),"peers":[
+                    {"name":peer,"publicKey":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                        "endpoint":"203.0.113.2:51821","allowedIps":["198.51.100.84/32"]},
+                    {"name":other,"publicKey":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                        "endpoint":"203.0.113.3:51821","allowedIps":["198.51.100.85/32"]}
+                ]}
+            }
+        }));
+        let requests = run_against_mock([], move || {
+            rig.seed_group(&group, &peer, &peer);
+            let synced = rig.call("ingress_sync", json!({}));
+            assert_eq!(synced["cloudflare_synced"], true, "{synced}");
+            let (_, edge) = edge_of(rig.kernel.lock().unwrap().entries()).unwrap();
+            let record = edge.edge.unwrap();
+            assert_eq!(record.group_tunnels[0].group, group);
+            let app = record.find("group.example.com").unwrap();
+            assert_eq!(app.group.as_deref(), Some(group.as_str()));
+            assert_eq!(
+                app.peer_upstreams,
+                [route::PeerUpstream {
+                    address: "198.51.100.84".parse().unwrap(),
+                    port: 8080
+                }]
+            );
+            assert!(
+                record.group_tunnels[0]
+                    .connector_address(&edge.incoming)
+                    .is_some()
+            );
+        })
+        .await;
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn group_dns_removals_are_reported_and_retried_without_a_node_tunnel() {
+        const HOST: &str = "group.example.com";
+        let peer = "a".repeat(64);
+        let group = format!("grp_{}", "c".repeat(32));
+        let rig = rig_with(json!({
+            "groupTunnels":[{"group":"blue","accountId":ACCOUNT,"tunnelId":TUNNEL,
+                "tunnelService":"group-tunnel","tunnelPort":9080,"owner":true,"originHost":"edge"}]
+        }));
+        let fail = || (StatusCode::SERVICE_UNAVAILABLE, json!({}), Duration::ZERO);
+        let responses = [fail(), fail(), fail(), fail()]
+            .into_iter()
+            .chain(dns_exchange(json!([{
+                "id":DNS,"name":HOST,"type":"CNAME","comment":format!("arca-managed:group:{group}")
+            }])))
+            .chain([ok(json!({}))]);
+        let requests = run_against_mock(responses, move || {
+            let args = rig.seed_group(&group, &rig.tag(), &peer);
+            let initial = rig.call("ingress_sync", json!({}));
+            assert_eq!(initial["cloudflare_synced"], false, "{initial}");
+            rig.set_token();
+
+            let remove = || rig.call("route_remove", json!({"hostname":HOST}));
+            let status = || rig.call("ingress_status", json!({}));
+            let removed = remove();
+            assert_eq!(removed["removed"], true, "{removed}");
+            assert_eq!(removed["cloudflareSynced"], false, "{removed}");
+            assert_eq!(
+                status()["cloudflare"]["pending_dns_removals"],
+                json!([HOST])
+            );
+            let failed_sync = rig.call("ingress_sync", json!({}));
+            assert_eq!(failed_sync["cloudflare_synced"], false, "{failed_sync}");
+            assert_eq!(failed_sync["pending_dns_removals"], json!([HOST]));
+
+            let added = rig.call("route_add", args);
+            assert_eq!(added["cloudflareSynced"], false, "{added}");
+            let (_, edge) = edge_of(rig.kernel.lock().unwrap().entries()).unwrap();
+            let record = edge.edge.unwrap();
+            assert!(record.cloudflare.is_none());
+            assert!(!record.group_cloudflare_removals.contains_key(&group));
+
+            assert_eq!(remove()["cloudflareSynced"], false);
+            let retried = remove();
+            assert_eq!(retried["removed"], false, "{retried}");
+            assert_eq!(retried["cloudflareSynced"], true, "{retried}");
+            assert_eq!(status()["cloudflare"]["pending_dns_removals"], json!([]));
+        })
+        .await;
+        assert_eq!(requests[8].0, Method::DELETE);
+        assert_eq!(requests[8].1, format!("/zones/{ZONE}/dns_records/{DNS}"));
     }
 
     #[tokio::test]

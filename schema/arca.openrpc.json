@@ -8340,6 +8340,46 @@
         "name": "result",
         "schema": {
           "properties": {
+            "connector": {
+              "additionalProperties": false,
+              "properties": {
+                "ack": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "action": {
+                      "enum": [
+                        "connector_drain",
+                        "connector_undrain"
+                      ],
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "action"
+                  ],
+                  "type": "object"
+                },
+                "active": {
+                  "type": "boolean"
+                },
+                "alert": {
+                  "type": "boolean"
+                },
+                "tunnelId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tunnelId",
+                "active",
+                "alert"
+              ],
+              "type": "object"
+            },
             "coordinator": {
               "description": "The node id from arca_status.",
               "pattern": "^[0-9a-f]{64}$",
@@ -8461,6 +8501,28 @@
                 "at": {
                   "minimum": 0,
                   "type": "integer"
+                },
+                "connector": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "action": {
+                      "enum": [
+                        "connector_drain",
+                        "connector_undrain"
+                      ],
+                      "type": "string"
+                    },
+                    "node": {
+                      "description": "The node id from arca_status.",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "node",
+                    "action"
+                  ],
+                  "type": "object"
                 },
                 "digest": {
                   "pattern": "^sha256:[0-9a-f]{64}$",
