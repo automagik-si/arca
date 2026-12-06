@@ -37,6 +37,9 @@ pub enum Request {
         fence_target_node_id: Option<String>,
         #[serde(default = "default_ttl")]
         ttl_ms: u64,
+        /// The client replaces this with a fresh ID for each call and reuses it across retries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     Release {
         cluster_id: String,
@@ -69,6 +72,8 @@ pub enum Response {
         current_epoch: u64,
         current_lease: Option<SignedLease>,
         active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     LeaseHeld {
         lease: SignedLease,
@@ -106,6 +111,14 @@ pub enum Refusal {
     Capacity,
     EpochExhausted,
     StorageUnavailable,
+}
+
+fn valid_request_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[derive(Debug)]
@@ -196,6 +209,7 @@ mod test_support {
             holder_node_id: None,
             fence_target_node_id: fence,
             ttl_ms,
+            request_id: None,
         }
     }
 

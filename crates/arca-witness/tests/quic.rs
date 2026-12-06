@@ -42,6 +42,7 @@ fn claim(expected_epoch: u64, target: Option<String>) -> Request {
         holder_node_id: None,
         fence_target_node_id: target,
         ttl_ms: DEFAULT_TTL_MS,
+        request_id: None,
     }
 }
 
@@ -256,6 +257,7 @@ async fn exercise_quic() {
         holder_node_id: None,
         fence_target_node_id: Some(a_id),
         ttl_ms: DEFAULT_TTL_MS,
+        request_id: None,
     };
     assert!(matches!(client_b.request(takeover_b).await.unwrap(),
         Response::Granted { lease } if lease.holder_node_id == b_id && lease.epoch == 2

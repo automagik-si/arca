@@ -3,8 +3,9 @@ use crate::{
     verify_lease,
 };
 use arca_link::{Config, Link, Network, State, StreamHandler};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{
-    EndpointId,
+    EndpointId, SecretKey,
     endpoint::{ReadToEndError, RecvStream, SendStream},
 };
 use std::{io::Read, sync::Arc, time::Duration};
@@ -97,10 +98,10 @@ impl<'a> WitnessClient<'a> {
         }
     }
 
+    /// A holder timing a grant must start its TTL budget before calling this method.
     pub async fn request(&self, request: Request) -> Result<Response, Error> {
-        let bytes = encode(&request)?;
-        retry(self.link.endpoint().id(), &request, || {
-            self.exchange(&bytes)
+        request_with(self.link.endpoint().id(), request, async |bytes| {
+            self.exchange(bytes).await
         })
         .await
     }
@@ -134,15 +135,24 @@ impl<'a> WitnessClient<'a> {
     }
 }
 
-async fn retry(
+fn prepare_request(mut request: Request) -> Request {
+    if let Request::Claim { request_id, .. } = &mut request {
+        *request_id = Some(URL_SAFE_NO_PAD.encode(&SecretKey::generate().to_bytes()[..16]));
+    }
+    request
+}
+
+async fn request_with(
     caller: EndpointId,
-    request: &Request,
-    mut exchange: impl AsyncFnMut() -> Result<(EndpointId, Response), Error>,
+    request: Request,
+    mut exchange: impl AsyncFnMut(&[u8]) -> Result<(EndpointId, Response), Error>,
 ) -> Result<Response, Error> {
+    let request = prepare_request(request);
+    let bytes = encode(&request)?;
     for attempt in 0..ATTEMPTS {
-        match timeout(ATTEMPT_TIMEOUT, exchange()).await {
+        match timeout(ATTEMPT_TIMEOUT, exchange(&bytes)).await {
             Ok(Ok((remote, response))) => {
-                return accept_reply(caller, remote, request, response, attempt > 0);
+                return accept_reply(caller, remote, &request, response, attempt > 0);
             }
             Ok(Err(Error::Unreachable)) | Err(_) => {}
             Ok(Err(err)) => return Err(err),
@@ -176,6 +186,7 @@ fn accept_reply(
                 expected_epoch,
                 fence_target_node_id,
                 ttl_ms,
+                request_id,
                 ..
             },
             _,
@@ -193,8 +204,14 @@ fn accept_reply(
                     current_epoch,
                     current_lease: Some(ref lease),
                     active,
+                    request_id: ref committed_request_id,
                 } if current_epoch == lease.epoch && valid(lease, cluster_id, resource_id) => {
-                    if active && retried && matches(lease) {
+                    if active
+                        && retried
+                        && request_id.is_some()
+                        && request_id == committed_request_id
+                        && matches(lease)
+                    {
                         return Ok(Response::Granted {
                             lease: lease.clone(),
                         });
@@ -204,6 +221,7 @@ fn accept_reply(
                     current_epoch: 0,
                     current_lease: None,
                     active: false,
+                    request_id: None,
                 } => {}
                 Response::LeaseHeld {
                     ref lease,

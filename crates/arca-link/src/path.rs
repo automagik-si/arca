@@ -30,6 +30,20 @@ use std::{
     time::Duration,
 };
 
+impl Config {
+    /// Combine explicit and discovered preferred addresses, keeping the explicit order.
+    pub fn with_merged_hints(mut self, hints: BTreeMap<String, Vec<SocketAddr>>) -> Self {
+        for (name, addresses) in hints {
+            self.peers.entry(name).or_default().extend(addresses);
+        }
+        for addresses in self.peers.values_mut() {
+            let mut seen = BTreeSet::new();
+            addresses.retain(|address| seen.insert(*address));
+        }
+        self
+    }
+}
+
 /// The path one peer is reached on now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathNow {
@@ -228,6 +242,43 @@ mod tests {
             base.clone().with_ip_addr(addr)
         );
         assert_eq!(named.dial("other", base.clone()), base);
+    }
+
+    #[test]
+    fn merged_mesh_hints_dial_in_tier_zero_with_explicit_addresses_and_keep_fallbacks() {
+        let mesh: SocketAddr = "10.251.11.2:7000".parse().unwrap();
+        let explicit: SocketAddr = "[2001:db8::2]:7000".parse().unwrap();
+        let wan: SocketAddr = "198.51.100.2:7000".parse().unwrap();
+        let id = SecretKey::from_bytes(&[7; 32]).public();
+        let config = Config {
+            peers: BTreeMap::from([("node-b".into(), vec![explicit])]),
+            ..Config::default()
+        }
+        .with_merged_hints(BTreeMap::from([("node-b".into(), vec![mesh, explicit])]));
+        assert_eq!(config.peers["node-b"], [explicit, mesh]);
+
+        let hints = Hints::new(&config);
+        let base = EndpointAddr::new(id).with_ip_addr(wan);
+        assert_eq!(
+            hints.dial("node-b", base.clone()),
+            base.clone().with_ip_addr(mesh).with_ip_addr(explicit)
+        );
+        assert_eq!(hints.dial("remote-witness", base.clone()), base);
+
+        let prefer = Prefer(hints.all());
+        let ip = |address| FourTuple::from_remote(Addr::Ip(address));
+        let relay = FourTuple::from_remote(Addr::Relay(
+            "https://relay.example.com".parse::<RelayUrl>().unwrap(),
+            id,
+        ));
+        assert!(
+            prefer.key(&ip(mesh), Duration::from_millis(20))
+                < prefer.key(&ip(wan), Duration::from_millis(1))
+        );
+        assert!(
+            prefer.key(&ip(wan), Duration::from_millis(20))
+                < prefer.key(&relay, Duration::from_millis(1))
+        );
     }
 
     #[test]

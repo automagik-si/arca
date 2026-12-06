@@ -1,7 +1,7 @@
 use crate::{
     Error, MAX_RESOURCES, MAX_TTL_MS, MIN_TTL_MS, Refusal, Request, Response, SignedLease,
     lease::{endpoint_id, valid_resource},
-    verify_lease,
+    valid_request_id, verify_lease,
 };
 use arca_link::State;
 use ed25519_dalek::SigningKey;
@@ -32,6 +32,8 @@ struct Record {
     released: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hold_over: Option<LeaseWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -135,14 +137,18 @@ impl LeaseStore {
         if fs::metadata(dir)?.permissions().mode() & 0o777 != 0o700 {
             return Err(Error::InvalidState);
         }
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(dir.join(LOCK))?;
-        lock.try_lock().map_err(io::Error::from)?;
+        let lock = {
+            let _gate = serve_gate(dir)?;
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(dir.join(LOCK))?;
+            lock.try_lock().map_err(io::Error::from)?;
+            lock
+        };
         let directory = File::open(dir)?;
         if state.existing_id()?.is_none() && dir.join(LEASES).try_exists()? {
             return Err(Error::InvalidState);
@@ -246,7 +252,14 @@ impl LeaseStore {
                 holder_node_id,
                 fence_target_node_id,
                 ttl_ms,
+                request_id,
             } => {
+                if request_id
+                    .as_deref()
+                    .is_some_and(|id| !valid_request_id(id))
+                {
+                    return Err(Refusal::InvalidFrame);
+                }
                 if holder_node_id.is_some_and(|holder| holder != caller) {
                     return Err(Refusal::HolderMismatch);
                 }
@@ -259,10 +272,16 @@ impl LeaseStore {
                     return Err(Refusal::InvalidFenceTarget);
                 }
                 if expected_epoch != epoch {
+                    let request_id = entry
+                        .filter(|entry| active && entry.record.lease.holder_node_id == caller)
+                        .and_then(|entry| entry.record.request_id.as_ref())
+                        .filter(|id| Some(*id) == request_id.as_ref())
+                        .cloned();
                     return Ok(Response::Conflict {
                         current_epoch: epoch,
                         current_lease: current.cloned(),
                         active,
+                        request_id,
                     });
                 }
                 if let Some(prior) = current.filter(|lease| lease.holder_node_id != caller) {
@@ -306,6 +325,7 @@ impl LeaseStore {
                             lease: lease.clone(),
                             released: false,
                             hold_over,
+                            request_id,
                         },
                         lease_deadline,
                         exclusion_deadline: extended
@@ -388,6 +408,14 @@ fn remove_temp(dir: &Path) -> io::Result<()> {
     }
 }
 
+// Serialize the brief status lock and serve's exclusive try-lock. Using the
+// state directory as the gate lets status work without creating a file.
+fn serve_gate(dir: &Path) -> io::Result<File> {
+    let gate = File::open(dir)?;
+    gate.lock()?;
+    Ok(gate)
+}
+
 fn load(dir: &Path, witness: Option<&str>) -> Result<BTreeMap<Resource, Record>, Error> {
     let file = match File::open(dir.join(LEASES)) {
         Ok(file) => file,
@@ -411,6 +439,13 @@ fn load(dir: &Path, witness: Option<&str>) -> Result<BTreeMap<Resource, Record>,
     let mut entries = BTreeMap::new();
     for record in records {
         verify_lease(witness, &record.lease).map_err(|_| Error::InvalidState)?;
+        if record
+            .request_id
+            .as_deref()
+            .is_some_and(|id| !valid_request_id(id))
+        {
+            return Err(Error::InvalidState);
+        }
         if record
             .hold_over
             .is_some_and(|old| record.released || !(MIN_TTL_MS..=MAX_TTL_MS).contains(&old.ttl_ms))
@@ -457,13 +492,21 @@ impl LeaseStatus {
 
     /// Read the existing judge lock without creating any status files.
     pub fn running(state: &State) -> Result<bool, Error> {
+        Self::running_with(state, || {})
+    }
+
+    fn running_with(state: &State, on_idle_lock: impl FnOnce()) -> Result<bool, Error> {
+        let _gate = serve_gate(state.dir())?;
         let lock = match File::open(state.dir().join(LOCK)) {
             Ok(lock) => lock,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err.into()),
         };
         match lock.try_lock_shared() {
-            Ok(()) => Ok(false),
+            Ok(()) => {
+                on_idle_lock();
+                Ok(false)
+            }
             Err(std::fs::TryLockError::WouldBlock) => {
                 Ok(state.dir().join("status.json").try_exists()?)
             }
