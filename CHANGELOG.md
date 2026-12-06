@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.87.0 (2026-12-06)
+
+- feat(group): staggered rolling group_update and group-aware service_follow (#474)
+
 ## 0.86.0 (2026-12-06)
 
 - fix(cargo): sync arca-witness workspace version in Cargo.lock (#473)
