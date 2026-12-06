@@ -64,7 +64,7 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
 /// v<previous>:templates/<name> | sha256sum`). A test checks the list against the release tags where the checkout has
 /// them. A hash is of a file exactly as a release shipped it, so an owner's edit never matches one.
 pub const EARLIER: &[(&str, &str)] = &[
-    // 0.39.0-0.87.0 (JSON) and 0.14.0-0.87.0 (script), before PostgreSQL streaming replication.
+    // 0.39.0-0.89.0 (JSON) and 0.14.0-0.89.0 (script), before PostgreSQL streaming replication.
     (
         "postgres-autopg.json",
         "c35d47bfa89d784b4d1e9b88d1296303460e54ee79f36e4c54fe50217a9a1055",
