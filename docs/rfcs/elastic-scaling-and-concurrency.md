@@ -42,8 +42,12 @@ milliseconds to seconds, and **reverts its own last step** when the replica set 
 - **No GPU VRAM shrinking, and no balloon inflation, under an active KV or radix cache.** A GPU replica gets smaller
   only by being drained and removed.
 - **No horizontal scaling of single-writer state.** A PostgreSQL primary or a workspace's data disk is scaled
-  vertically (Phase 3) or made highly available as `docs/design/ha-active-active-fabric.md` describes.
-- **No prices and no billing in the kernel.** The supervisor computes cost; the kernel enforces counts and sizes.
+  vertically (Phase 3) or made highly available as `docs/design/ha-active-active-fabric.md` describes. The card
+  classifies every elastic group as `horizontal` or `verticalOnly` (§8.2), and a horizontal step on a
+  `verticalOnly` group is refused.
+- **No price lists and no billing in the kernel.** The supervisor computes prices. The owner approves per-replica
+  hourly rates and per-node hourly ceilings on the card, and the kernel only multiplies those approved numbers by its
+  own replica counts (§8.2).
 
 ## 2. Problem Statement: Memory & Energy Economics
 
@@ -105,13 +109,17 @@ contract's mission cites warm prefix caches near 99.4% hit ratio. That changes w
   proposal (`crates/arca/src/tenants.rs:1464-1521`). The proposal binds the tenant record's digest as `previous` and
   the exact before and after values as `changes` (`crates/arca/src/tenants.rs:1253-1273`). The approved call derives
   both again and refuses on any drift. It also refuses caps below held usage, beyond the node's tenant capacity or
-  beyond the tenant's address block (`crates/arca/src/tenants.rs:1138-1234`). A failed apply restores the previous
-  caps (`crates/arca/src/tenants.rs:1618-1664`, `docs/OWNERSHIP.md:1289-1309`).
+  beyond the tenant's address block (`crates/arca/src/tenants.rs:1138-1234`). A failed apply attempts to restore the
+  previous caps and has an explicit branch for a restoration that itself fails, which it reports
+  (`crates/arca/src/tenants.rs:1618-1664`, `crates/arca/src/tenants.rs:1649-1661`, `docs/OWNERSHIP.md:1289-1309`).
+  Usage is the sum of the tenant's **service records** in its project (`crates/arca/src/tenants.rs:566-583`):
+  nothing else a tenant runs enters it today.
 - **Service limits.** `service_reconfigure` renders a container's CPU and memory limits from its CURRENT template
   and puts the difference on the owner's card (`crates/arca/src/service_reconfigure.rs:1-18`,
   `crates/arca/src/service_reconfigure.rs:390-420`). An increase is checked against the tenant's caps with the other
   services' usage (`crates/arca/src/tenants.rs:707-737`). The approved call holds the write gate for the whole change
-  and restarts a running service once. If the restart fails it puts the old record back. It then reads
+  and restarts a running service once. If the restart fails it attempts to put the old record back and reports
+  separately when that restoration fails (`crates/arca/src/service_reconfigure.rs:911-940`). It then reads
   `limits.cpu` and `limits.memory` back from Incus (`crates/arca/src/service_reconfigure.rs:772-778`,
   `crates/arca/src/service_reconfigure.rs:911-941`, `crates/arca/src/service_reconfigure.rs:600-646`). A service's
   `Limits` also carries disk and network I/O limits and a VM-only `memoryHotplug` flag
@@ -120,7 +128,10 @@ contract's mission cites warm prefix caches near 99.4% hit ratio. That changes w
   observations only" (`crates/arca/src/group/mod.rs:1`, `crates/arca/src/group/mod.rs:33-53`). Its record holds
   `id`, `name`, `mode` (only `active`), `members` (node, service, optional tenant), `coordinator`, `rollout`
   (`order`, `settleSeconds`, default 30) and `generation` (`crates/arca/src/group/mod.rs:55-97`,
-  `crates/arca/src/group/mod.rs:121-134`). It names 2 to `GROUP_MAX_MEMBERS` (16) distinct nodes, one service per
+  `crates/arca/src/group/mod.rs:121-134`). `generation` is local: each node raises its own when a card changes its
+  record's shared fields (`crates/arca/src/group/mod.rs:456-464`). Each node's passkey card writes only that node's
+  entry (Rule 83, `docs/OWNERSHIP.md:1823-1829`), so while a change is being rolled out, different nodes can hold
+  different records. It names 2 to `GROUP_MAX_MEMBERS` (16) distinct nodes, one service per
   node (`crates/arca/src/group/mod.rs:100-113`, `crates/arca-api/src/verbs.rs:6644`). Its digest covers `id`, `mode`,
   `members` and `coordinator` (`crates/arca/src/group/mod.rs:154-163`). The local member must declare a health check,
   be the instance Arca recorded and hold no instance snapshot (`crates/arca/src/group/mod.rs:235-279`).
@@ -135,12 +146,15 @@ contract's mission cites warm prefix caches near 99.4% hit ratio. That changes w
   through `/snapshot/load` with a tap override, `clock_realtime` and `resume_vm`
   (`crates/arca-runners/src/firecracker/mod.rs:778-810`). The root helper's `JailRestore` gives each job a
   copy-on-write copy of the class's frozen root file through `FICLONE`, a reflink on XFS or btrfs and a full copy
-  elsewhere. It hard-links the snapshot files (`crates/arca-fc-helper/src/lib.rs:303-311`,
-  `crates/arca-fc-helper/src/lib.rs:854-882`, `crates/arca-fc-helper/src/lib.rs:1783-1816`,
-  `docs/RUNNERS.md:390-395`). The snapshot key binds the Firecracker binary, the kernel and root files, the class
-  size, the host kernel and the host CPU, so a snapshot restores only where it was made (`docs/RUNNERS.md:370-376`,
-  `crates/arca-runners/src/firecracker/mod.rs:77-93`). After a restore the guest is reseeded and given its own
-  identity before anything runs (`docs/RUNNERS.md:396-400`).
+  elsewhere. It hard-links the snapshot files, and falls back to a reflink or a full copy when a hard link fails
+  (`crates/arca-fc-helper/src/lib.rs:303-311`, `crates/arca-fc-helper/src/lib.rs:854-882`,
+  `crates/arca-fc-helper/src/lib.rs:884-889`, `crates/arca-fc-helper/src/lib.rs:1783-1816`,
+  `docs/RUNNERS.md:390-395`). The class key describes the software and hardware a snapshot is compatible with: the
+  Firecracker binary, the kernel and root files (each by path, size and modification time, not by content), the class
+  size, the host kernel, the host CPU and the launcher's boot settings (`docs/RUNNERS.md:370-376`,
+  `crates/arca-runners/src/firecracker/mod.rs:77-93`). The snapshot files live on the host's local storage and are
+  never sent anywhere; that, not the key, is what keeps a restore on the host that made it. After a restore the guest
+  is reseeded and given its own identity before anything runs (`docs/RUNNERS.md:396-400`).
 - **Jailer and cgroup v2.** Every jail runs under the jailer with `--cgroup-version 2`, a parent cgroup of its own
   (`arca-fc/<name>`) and a new PID namespace (`crates/arca-fc-helper/src/lib.rs:33`,
   `crates/arca-fc-helper/src/lib.rs:39`, `crates/arca-fc-helper/src/lib.rs:896-898`,
@@ -155,17 +169,25 @@ contract's mission cites warm prefix caches near 99.4% hit ratio. That changes w
   for 60 s (`crates/arca-alerts/src/eval.rs:127-137`, `crates/arca-alerts/src/eval.rs:152`). A remote metrics source
   never supplies its own PSI; the evaluator marks that rule unavailable instead
   (`crates/arca-alerts/src/inputs.rs:17-22`). GPU telemetry attributes each compute process's VRAM to its Incus
-  instance from the host (`crates/arca-metrics/src/gpu.rs:1-6`, `crates/arca-metrics/src/gpu.rs:201-211`).
+  instance from the host (`crates/arca-metrics/src/gpu.rs:1-6`, `crates/arca-metrics/src/gpu.rs:201-211`). The
+  record carries the card, the PID, the bytes of VRAM the process holds and its owner: nothing about what the engine
+  keeps inside that memory.
 - **Health and rollback.** A template declares `health` as a port and an optional HTTP path
-  (`crates/arca/src/service.rs:1901-1909`). The probe sends `GET <path>` and counts only a 2xx status as healthy,
-  never following a redirect (`crates/arca/src/service_update.rs:119-174`). `service_update` waits up to
+  (`crates/arca/src/service.rs:1901-1909`). **Without a path the probe checks only the TCP connection**, and for a
+  forwarded port that the proxy keeps it open (`crates/arca/src/service_update.rs:80-116`): such a check stays healthy
+  while the service answers HTTP 503. With a path the probe sends `GET <path>`, the template's own path and not
+  necessarily `/healthz`, and counts only a 2xx status as healthy, never following a redirect
+  (`crates/arca/src/service_update.rs:119-174`). `service_update` waits up to
   `timeoutSeconds` (default 120, at most 900) for health and rolls back to the old image on failure, answering
   `rolled_back` or `rollback_failed` (`crates/arca/src/service_update.rs:1-30`,
   `crates/arca/src/service_update.rs:47-57`, `crates/arca/src/service_update.rs:1637-1699`). Tenant deploys already
   have a journaled provisional window that a caller confirms or rolls back (`crates/arca/src/tenants.rs:216-238`).
 - **Approval boundary.** Arca is its own WebAuthn verifier (ES256 and RS256). It requires user presence and user
-  verification and a sign count that only grows, and it spends each nonce durably before the action runs
-  (`crates/arca-approval/src/lib.rs:14-18`, `docs/OPERATING.md:43-45`). An approved proposal arms one grant bound
+  verification, and it spends each nonce durably before the action runs (`crates/arca-approval/src/lib.rs:14-18`,
+  `docs/OPERATING.md:43-45`). A sign count above 0 must exceed the one kept for that passkey. A synced passkey may
+  report 0 on every use, which is accepted while no positive count has been kept, so for such a passkey replay
+  protection rests on the durable single-use nonce (`crates/arca-approval/src/passkey.rs:877-919`). An approved
+  proposal arms one grant bound
   to the action and its argument digest, spent on first use (`crates/arca/src/kernel.rs:585-594`,
   `crates/arca/src/kernel.rs:712-727`). A proposal lapses after `PLAN_TTL_MS` (15 min), and at most `MAX_WAITING`
   (8) wait at once (`crates/arca-reconcile/src/lib.rs:39`, `crates/arca/src/action_proposal.rs:38`,
@@ -245,14 +267,22 @@ flowchart LR
 `tenant_caps_set`, per-service `limits` from `service_reconfigure`, and the proposed `envelope` on `arca.group`).
 It refuses any step outside it. It makes replicas by Firecracker `/snapshot/load` over an XFS reflink clone, or by an
 Incus replica for container services. It writes host cgroup v2 limits (`cpu.max`, `memory.high`, `memory.max`) and
-reads each replica's PSI and working set. It flips a replica's drain state, so its `GET /healthz` answers `HTTP 503`.
-For 60 s after each step it watches the replica set and reverts the step on degradation. The kernel **never starts**
-a scale step of its own. It only reverts its own last step, and it ends drains that pass their timeout.
+reads each replica's PSI and working set. It keeps each replica's **lifecycle record** (admitting, draining, drained)
+and lists the replicas the router may use. The router reads that list, so a drain reaches the router as an explicit
+signal and is never inferred from a health probe. A workload that implements the contract's drain endpoint also
+answers `HTTP 503` on its declared HTTP health path once told to drain. A TCP-only health check cannot show that, so
+it is corroboration, not the signal. Every step is journaled before its first effect (§7.3.5). For 60 s after each
+step the kernel watches the replica set and reverts the step on degradation. The kernel **never starts** a scale step
+of its own. It only reverts its own last step, and it ends drains that pass their timeout.
 
 **External telemetry and capacity supervisor: the control plane.** It consumes `router` and `node_cross_checked`
 signals, applies hysteresis, gear policy and cost-first victim selection, and calls the kernel. It keeps a compact
-audit trace per decision: at most 16 KiB, with zero bytes of inference payload. It holds no grant and cannot change
-an envelope. With no supervisor, the replica count stays where it is (§9).
+audit trace per decision: at most 16 KiB, with zero bytes of inference payload. It also owns the contract's event
+stream: it publishes Tier 0 proposals with `Nats-Msg-Id` deduplication, and it turns the kernel's journaled revert
+into the contract's rollback event on that stream. The kernel publishes nothing to the stream. It journals each step
+and reports the step's outcome when the supervisor reads it back by `opId` (§8.2). The supervisor enforces the
+group's fleet-wide hourly budget across nodes, while each kernel enforces its own node's approved share (§8.2). It
+holds no grant and cannot change an envelope. With no supervisor, the replica count stays where it is (§9).
 
 **Open workload contract (`automagik-si/alexandria` v1.1).** It defines the signal schema and thresholds, the
 best-effort tier's AIMD shock absorber, and tenant-scoped HMAC session affinity. The router and the supervisor
@@ -278,9 +308,30 @@ dropped, and the signal counts as missing.
 | `paid_p95_ttft_ms` | `router` | p95 time to first token, at the router | Scale-out above `1500` ms |
 | `replica_rss_watermark_ratio` | `node_cross_checked` | Replica cgroup working set (`memory.current` less `memory.stat` `inactive_file`) over its `memory.max` | Admission guard at `0.75`; AIMD |
 | `cgroup_memory_psi_some_avg10` | `node_cross_checked` | Replica cgroup `memory.pressure`, `some` line, `avg10` | Admission guard at `5.0`; AIMD |
-| `kv_cache_usage_pct` | `node_cross_checked` | Engine figure accepted only if consistent with the host-attributed VRAM of the replica's processes | AIMD at `70` / `78`; victim order |
-| `prefix_cache_hit_ratio` | `router` | Share of turns the affinity router delivered to the replica already holding the session's prefix, checked against the TTFT it measured | Victim order |
-| `replica_drain_state` | `node_cross_checked` | The kernel's own drain record, matched against the `503` the router sees | Routing weight; victim exclusion |
+| `kv_cache_usage_pct` | `node_cross_checked` | **Missing today** (see below). Never derived from VRAM bytes | AIMD at `70` / `78` when present |
+| `prefix_cache_hit_ratio` | `router` | **Missing today** (see below). Never derived from routing or TTFT | Victim order (`prefix_cache_hit_ratio_asc`) when present |
+| `replica_drain_state` | `node_cross_checked` | The kernel's own lifecycle record, which the router reads; a `503` on the replica's HTTP health path corroborates it where the template declares one | Routing weight; victim exclusion |
+
+**What the host cannot measure.** Two of the nine signals have no trusted source yet, and Arca reports them as
+**missing** (`null` with a reason) instead of filling them in:
+
+- **KV occupancy.** The host's GPU record holds a process's VRAM bytes and its owner
+  (`crates/arca-metrics/src/gpu.rs:201-211`). An engine that reserves a fixed-size KV arena at start holds the same
+  VRAM whether its cache is 5% or 95% full, so the host can confirm that the arena exists and belongs to the replica,
+  but cannot check an occupancy figure. An engine's own figure is `engine_self_reported` and is dropped.
+- **Prefix-cache hits.** A sticky route can deliver a turn to the replica that held the session's prefix after that
+  replica evicted it, and TTFT mixes queueing, prefill and decode time. Neither proves a hit. The router may publish
+  `affinity_route_ratio`, the share of warm turns it delivered to the replica that last served the session, under that
+  name. It is never reported as `prefix_cache_hit_ratio`.
+
+**Missing inputs fail safe.** A missing or stale signal never causes a scale step. For AIMD, a missing
+`kv_cache_usage_pct` makes the additive-increase condition unprovable, so the free allowance on that replica only holds
+or halves. A missing paid-tier or host signal (`paid_queue_wait_ms`, `paid_p95_ttft_ms`, RSS or PSI) counts as
+pressure and halves it: AIMD only ever takes capacity from the free tier. For victim selection, a replica whose
+`prefix_cache_hit_ratio` is missing ranks as if its cache were the warmest, so a replica with an unknown cache is never
+chosen over one known to be cold. When the key is missing for every candidate it ties them all, and the order falls
+through to `paid_inflight_asc`, then to `affinity_route_ratio` ascending, then to the replica id, so the choice is
+deterministic.
 
 `forbidden_sources` is `["guest_self_reported", "engine_self_reported"]`. Tenant and workload code is untrusted:
 inflated figures would buy paid scale-out at other tenants' expense, and deflated figures would dodge shedding.
@@ -289,16 +340,26 @@ Firecracker's balloon documentation states that the host cannot verify the guest
 statistics are guest-reported and are never a trigger. Each signal carries its source, replica and measurement time.
 A signal older than the supervisor's staleness bound counts as missing, and a missing signal never causes a step.
 
-**Why cgroup memory PSI fires first.** A cgroup's `memory.pressure` `some avg10` is the share of the last 10 seconds
-in which at least one of its tasks was stalled on memory: direct reclaim, refaulting evicted pages, swap-in, or
-throttling above `memory.high` ([Linux PSI](https://docs.kernel.org/accounting/psi.html)). It rises at the **first**
-stall, while swap still has room and long before the OOM killer acts. An RSS ratio shows a level; PSI shows that the
-kernel is already taking time from the workload to find memory. A single-threaded event loop shows that as stalled
-heartbeats and timed-out streams across every client. The contract's measured recovery found PSI firing before
-those stalls (`why_psi`), so `memory_psi_trigger_some_avg10 = 5.0` gates admission: 5% of wall time stalled. Arca's
-host-wide alert at 25 (§3) is a node alarm, not an admission signal. Per-replica PSI reads the cgroup's
-`memory.pressure`, which has the same line format as `/proc/pressure/memory`, so the existing `avg10` parser is
-reused ([cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)).
+**What cgroup memory PSI does and does not tell.** A cgroup's `memory.pressure` `some avg10` is a running average of
+the share of time in which at least one of its tasks was stalled on memory: direct reclaim, refaulting evicted pages,
+swap-in, or throttling above `memory.high` ([Linux PSI](https://docs.kernel.org/accounting/psi.html)). The kernel
+updates it periodically (every 2 s) as a decaying average of stalls that **have already happened**. It shows reclaim
+pressure before the event loop's heartbeats and streams time out, which is what the contract's measured recovery found
+(`why_psi`), so `memory_psi_trigger_some_avg10 = 5.0` gates admission: 5% of wall time stalled. It is **not** an
+advance warning of every OOM:
+
+- A fast allocation can reach `memory.max` before the average climbs to `5.0`.
+- A sample can be stale; a stale reading counts as missing, and the admission guard treats a missing watermark
+  reading as at the watermark, so new streams are refused while open ones continue.
+- A microVM's host cgroup holds the VMM, not the guest's tasks. Reclaim inside the guest is guest CPU time, not a host
+  memory stall, so per-replica PSI for a Firecracker replica shows only host-side pressure on the VMM.
+
+So `5.0` is one admission threshold among four layers: the hard per-replica stream cap, the RSS watermark at `0.75`
+(the level signal that catches abrupt growth), `memory.high` below the hard limit (reclaim the host can see) and a
+hard `memory.max` that confines an overrun to the one replica. For a microVM replica the stream cap is the primary
+guard against guest-internal exhaustion. Arca's host-wide alert at 25 (§3) is a node alarm, not an admission signal.
+Per-replica PSI reads the cgroup's `memory.pressure`, which has the same line format as `/proc/pressure/memory`, so
+the existing `avg10` parser is reused ([cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)).
 
 ## 6. Best-Effort Tier Isolation: the AIMD Shock Absorber
 
@@ -314,14 +375,15 @@ The best-effort (free) tier borrows only capacity the paid tier is not using. It
 
 ```text
 every control interval, per replica:
-  if paid_queue_wait_ms > 0 or paid_p95_ttft_ms rose or kv_cache_usage_pct > 78
+  if any of paid_queue_wait_ms, paid_p95_ttft_ms, rss_ratio, memory_psi_some_avg10 is missing
+     or paid_queue_wait_ms > 0 or paid_p95_ttft_ms rose or kv_cache_usage_pct > 78
      or rss_ratio >= 0.75 or memory_psi_some_avg10 >= 5.0:
        free_allowance = floor(free_allowance * 0.5)          # reaches 0
-  else if paid_slack > 0 and kv_cache_usage_pct < 70
+  else if paid_slack > 0 and kv_cache_usage_pct is present and kv_cache_usage_pct < 70
      and rss_ratio < 0.75 and memory_psi_some_avg10 == 0:
        free_allowance = free_allowance + step                # additive
   else:
-       hold
+       hold                                                  # includes kv_cache_usage_pct missing
 ```
 
 The contract leaves three points open, and this RFC reads them as follows. "Host RSS / PSI pressure" means the
@@ -352,29 +414,38 @@ The router enforces `phases[1].invariants` at the replica boundary:
 | `never_kill_active_sse_before_drain_timeout_s` | `120` | No open stream is cut before 120 s of drain |
 
 A refused stream is refused **before** it is accepted, with a retryable status. It is never accepted and then
-starved. Arca supplies the two watermark signals from the host. It sets the drain state, and the replica's
-`GET /healthz` then answers `HTTP 503`. Arca stops the replica only when its open streams reach zero or
+starved. Arca supplies the two watermark signals from the host. It sets the replica's lifecycle record to draining,
+the router reads it and gives the replica weight 0, and a workload that implements the drain endpoint answers
+`HTTP 503` on its HTTP health path. Arca stops the replica only when its open streams reach zero or
 `drain_timeout_s = 120` has passed.
 
-Arca's health probe counts only 2xx as healthy (§3), so today a draining member would read `healthy: false` in
-`group_status`. Phase 1 adds an explicit drain state (§8), so a drain is never mistaken for an outage.
+Today a draining member reads `healthy: false` in `group_status` when its template declares an HTTP path, and still
+reads healthy when the check is TCP-only (§3). Neither expresses a drain, so Phase 1 adds the explicit lifecycle
+record (§8), and a drain is never mistaken for an outage or hidden behind an open port.
+
+The diagram below is the replica lifecycle; the step protocol around it is in §7.3.5. A clone's capacity is reserved
+and its operation journaled **before** it is launched, it is published to the router only once ready, and its
+operation stays open until the clone is gone or confirmed.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Restoring: group_scale step +1 inside envelope
-    Restoring --> Warming: snapshot loaded and identity set
-    Warming --> Admitting: healthz 200 and admission guard clear
+    [*] --> Reserved: step +1 accepted, opId, reservation and deadline journaled
+    Reserved --> Restoring: clone launched
+    Reserved --> Released: launch refused
+    Restoring --> Warming: snapshot loaded, identity then settings and secrets sent
+    Restoring --> Removed: restore fails
+    Warming --> Removed: not ready by the startup deadline
+    Warming --> Admitting: ready and guard clear, published, 60 s watch opened
     Admitting --> Saturated: at stream cap or RSS 0.75 or PSI 5.0
     Saturated --> Admitting: below cap and guard clear
-    Admitting --> Draining: chosen as victim and healthz 503
-    Saturated --> Draining: chosen as victim and healthz 503
-    Draining --> Admitting: T+60s rollback undrains it
+    Admitting --> Draining: chosen as victim, or watch reverts the scale-out
+    Saturated --> Draining: chosen as victim, or watch reverts the scale-out
+    Draining --> Admitting: watch reverts the scale-in, undrained
     Draining --> Drained: open streams reach zero
     Draining --> Drained: drain_timeout_s 120 passes
-    Drained --> [*]: instance stopped and removed
-    Restoring --> RolledBack: restore fails
-    Warming --> RolledBack: not admitting by T+60s
-    RolledBack --> [*]: clone removed and journaled
+    Drained --> Removed: instance stopped and removed
+    Removed --> Released: reservation released, op closed and journaled
+    Released --> [*]
 ```
 
 ### 7.3 Phase 2 — Horizontal Snapshot-Backed Replica Auto-Scale / Descale
@@ -385,9 +456,11 @@ stateDiagram-v2
   **before** any tenant secret reaches the guest. This is the runner path of §3 applied to services: boot once,
   pause, `/snapshot/create`, then per replica a `JailRestore`-style jail with an XFS `reflink=1` copy of the frozen
   root and `/snapshot/load` with `resume_vm`. Identity, settings and secrets are sent over vsock after the restore,
-  as `WorkspaceStart` carries them today (`crates/arca-fc-agent/src/lib.rs:90-95`). Each replica jail gets its own
-  cgroup v2 limits (Phase 3). A snapshot whose key no longer matches the host is remade in the background. Until
-  then a scale-out cold-boots, and the journal says so.
+  in the order a workspace start uses today: a preceding `Identity` request installs the identity, then
+  `WorkspaceStart` carries the settings and secrets (`crates/arca-microvm/src/start.rs:85-90`,
+  `crates/arca-fc-agent/src/lib.rs:90-95`). Each replica jail gets its own cgroup v2 limits (Phase 3). A snapshot
+  whose key no longer matches the host is remade in the background. Until then a scale-out cold-boots, and the
+  journal says so.
 - **Container services.** A replica is an Incus instance made from the member service's pinned image and recorded
   template. On a copy-on-write storage pool it may instead be an Incus copy of a stopped seed's snapshot, the form
   runner machines already use (`crates/arca-incus/src/runner_vm.rs:161-165`). The seed is never the member itself,
@@ -395,6 +468,10 @@ stateDiagram-v2
 - **Integration with `arca.group`.** The record's declared members are the replica set's floor. Replicas that
   `group_scale` adds are clones recorded under the group entry. `group_scale` never removes a declared member; that
   is a group change behind a passkey card.
+- **Eligibility.** Only a group the card classifies `elasticMode: "horizontal"` is cloned. `group_create` refuses
+  `horizontal` when a member's record declares a `data` volume (`crates/arca/src/service.rs:124-132`) or its template
+  is a single-writer kind (a database primary, a workspace). Every other group is the owner's declaration on the card.
+  A `verticalOnly` group accepts only `resize` (§8.2), and `group_scale` refuses a `step` on it.
 
 #### 7.3.2 Triggers & asymmetric hysteresis
 
@@ -413,18 +490,40 @@ stateDiagram-v2
 | `scale_in_cooldown_s` | `180` | No scale-in within 180 s of the group's last step |
 | `protected_anchor_replicas` | `1` | The anchor is never a victim; the pool never reaches 0 |
 
-The cushion and headroom formulas are this RFC's reading of the four cushion constants. The band between `0.70` and
-`0.25` cannot reverse itself. After a scale-out from `N` at `0.70`, utilization is `0.70·N/(N+1) ≥ 0.35 > 0.25`.
-After a scale-in from `N+1` at `0.25`, it is `0.25·(N+1)/N ≤ 0.50 < 0.70`. Both hold for every `N ≥ 1`. The soaks,
-the minimum uptime and the cooldown then stop slower oscillation. The kernel enforces the minimum uptime, the
-cooldown and the step bound itself, as a second line behind the supervisor (§8).
+The cushion and headroom formulas are this RFC's reading of the four cushion constants.
+
+**What the band proves, and what it does not.** For a **`±1` step of equal-capacity replicas fired by the
+concurrency trigger alone**, the band between `0.70` and `0.25` cannot reverse itself. After a scale-out from `N` at
+`0.70`, utilization is `0.70·N/(N+1) ≥ 0.35 > 0.25`. After a scale-in from `N+1` at `0.25`, it is
+`0.25·(N+1)/N ≤ 0.50 < 0.70`. Both hold for every `N ≥ 1`. The inequality does not cover a surge step (`+2` from
+`N = 1` leaves `0.70/3 ≈ 0.23`), a vertical resize, which changes capacity rather than replica count, or a scale-out
+fired by TTFT or the cushion at low concurrency. For those, the soaks, the minimum uptime, the cooldown and the
+precedence rule below stop the reversal.
+
+**Precedence.** Scale-out wins. Scale-in is considered only when no scale-out trigger (concurrency at `0.70`,
+`paid_p95_ttft_ms` above `1500`, or a cushion breach) has fired during the whole soak window. A persistent TTFT above
+`1500` ms at low concurrency therefore blocks scale-in, and each further TTFT-driven scale-out is bounded by the
+envelope, the budget and the revert backoff of §7.3.5.
+
+**Where the cooldown and the freeze are enforced.** The supervisor applies `scale_in_cooldown_s` from the group's last
+step, which it sees on every node. Each kernel enforces it in two ways: from its own last step, which its journal
+records, and from every member's last step as its peer view reports it. A peer view is the `group_status` read of every member, refreshed
+in the background and used only while younger than `peerViewMaxAgeSeconds` (proposed 10 s), so no step waits on a
+peer. A member's `GroupFrozen` state is in the same view, and any kernel that sees it refuses steps for the group.
+**When the view is stale or any member is unreadable, the group is degraded, and the kernel refuses every autonomous
+step, scale-out and scale-in alike.** It keeps running admission, open drains, open watches and the revert of its own
+last step, all of which are local. The kernel enforces the minimum uptime, the cooldown and the step bound itself, as a
+second line behind the supervisor (§8).
 
 #### 7.3.3 Victim selection
 
-`victim_selection_order` is `["cost_usd_per_hr_desc", "prefix_cache_hit_ratio_asc", "paid_inflight_asc"]`. Among
+`victim_selection_order` is `["cost_usd_per_hr_desc", "prefix_cache_hit_ratio_asc", "paid_inflight_asc"]`, and
+these three keys, in this order, are the only contract keys victim selection uses anywhere in this RFC. Among
 replicas that are past `min_replica_uptime_s`, not the protected anchor, not a declared member and not already
-draining, remove first the most expensive per hour. Among equals, remove the one whose cache serves the fewest hits.
-Then remove the one with the fewest paid streams to drain. A victim is drained (Phase 1), never killed.
+draining, remove first the most expensive per hour, by the approved rate on the card (§8.2). Among equals, remove the
+one whose cache serves the fewest hits. Then remove the one with the fewest paid streams to drain. While
+`prefix_cache_hit_ratio` is missing (§5), a missing value ranks as the warmest and the tie-break continues as §5
+states. KV occupancy is not a victim key. A victim is drained (Phase 1), never killed.
 
 #### 7.3.4 Cache-preserving affinity
 
@@ -438,19 +537,51 @@ sessions stay where their prefix is cached. A draining replica leaves the ring f
 | Action | Tier 0: observe only | Tier 1: autonomous inside the envelope | Approval |
 |---|---|---|---|
 | Read signals, propose a change | Yes | Yes | None (viewer) |
-| Scale by ±1 within `[minReplicas..maxReplicas]`, budget, cooldown | No: records a proposal | Yes, from a token whose tool allowlist names `group_scale` | The standing envelope |
-| Step above 1 in the supervisor's surge gear, still at most `maxReplicas` | No | Yes, up to the envelope's `surgeMaxStep` | The standing envelope |
-| Change `min`, `max`, `maxStep`, budget or replica size | No | No | Passkey card (`group_create` with `previous`) |
+| Scale by ±1 within the node's spendable allowance, budget share, cooldown | No: records a proposal | Yes, once slice E9 enables writes, from a token whose tool allowlist names `group_scale` | The standing envelope |
+| Step above 1 in the supervisor's surge gear, still inside the node's allowance | No | Yes (from E9), up to the envelope's `surgeMaxStep` | The standing envelope |
+| Change `min`, `max`, per-node allowances, `maxStep`, budget, rates, `elasticMode` or replica size | No | No | Passkey card (`group_create` with `previous`) |
 | Change tenant caps | No | No | Passkey card (`tenant_caps_set`, proposed passkey-only) |
 | Change single-writer stateful topology | No | No | Passkey card, plus a witness lease once promotion paths consume one |
 | Remove the anchor, or scale to 0 | Never | Never | Not offered |
 
-Tier 0 records proposals in the supervisor's trace store and changes nothing. Tier 1 acts only inside the
-pre-approved envelope, under its per-hour budget ceiling and with the protected anchor untouched. Outside the surge
-gear it moves at most one replica per step. If the replica set degrades within `rollbackWatchSeconds = 60` (the
-contract's `T+60s`), the kernel reverts the step and emits a rollback event. The supervisor records that event as a
-negative outcome. Every change to the envelope's bounds goes through a passkey card that fails closed
+Tier 0 records proposals in the supervisor's trace store and changes nothing; the supervisor publishes them with
+`Nats-Msg-Id` deduplication. Tier 1 acts only inside the pre-approved envelope, under its per-hour budget ceiling and
+with the protected anchor untouched. Outside the surge gear it moves at most one replica per step. If the replica set
+degrades within `rollbackWatchSeconds = 60` (the contract's `T+60s`), the kernel reverts the step and journals the
+revert. The supervisor reads that outcome by `opId`, publishes the contract's rollback event and records a negative
+outcome. Every change to the envelope's bounds goes through a passkey card that fails closed
 (`changing_envelope_caps_or_stateful_single_writer = "passkey_webauthn_required_fail_closed"`).
+
+**The step protocol.** Each step is one **operation** named by the supervisor's `opId` and kept in the node's local
+journal, which is written and synced before the kernel acts on it.
+
+1. **Admit and reserve.** Holding the write gate, the kernel runs every check of §8.2, then journals the `opId`, the
+   capacity reservation (the replica's size at the band ceiling, counted in tenant usage and in the node's budget
+   share from that moment) and a startup deadline (`startupDeadlineSeconds`, proposed 60 s from the journal entry).
+   Only then does it launch anything.
+2. **Readiness.** The clone must pass its health check and the admission guard before the startup deadline. Until it
+   does, it is not published and carries no stream. A clone that misses the deadline, or whose restore fails, is
+   removed directly and its reservation released. It counts as a revert for the backoff in point 7.
+3. **Publish and watch.** On readiness the kernel journals the publication and opens the degradation watch, then lists
+   the clone as admitting for the router. The 60 s watch starts at publication, so a slow start can never use up the
+   watch, and the watch never starts for a clone that was not published. For a scale-in, the watch starts when the
+   victim is set to draining.
+4. **Revert.** A scale-out the watch reverts goes to draining at weight 0. The operation stays open, and the clone
+   stays, until its open streams reach zero or `drain_timeout_s = 120` passes. Only then is it removed and the
+   reservation released. A scale-in the watch reverts undrains the victim.
+5. **Duplicates.** A call carrying an `opId` the journal knows returns that operation's current state and never
+   starts a second step. A different `opId` while an operation is open on this node is refused.
+6. **Restart recovery.** On boot, before it accepts any call, the kernel reconciles every open operation against what
+   exists. A reservation with no clone is released. A clone that was never published is removed. A published clone
+   whose watch was open gets a fresh full watch. A drain keeps its journaled start, so no stream is cut before 120 s.
+   A jail or instance carrying a replica mark with no operation and no record is an orphan: it is listed as draining,
+   at weight 0, and removed once drained, and the journal says so.
+7. **Backoff after a revert.** A **successful** revert under persistent pressure does not invite the same step again
+   at once. The kernel refuses another step in the same direction for `revertBackoffSeconds`, starting at 180 s and
+   doubling with each consecutive revert up to 3600 s, and a confirmed step resets it. The third consecutive revert
+   (`maxConsecutiveReverts = 3`) freezes the group. `GroupFrozen` is reserved for a revert that fails and for that
+   repeated-revert case. Either way it holds until the owner's next card for the group. Meanwhile AIMD and admission
+   carry the pressure.
 
 ```mermaid
 sequenceDiagram
@@ -458,23 +589,35 @@ sequenceDiagram
     participant RT as Router
     participant SUP as Capacity supervisor
     participant K as Arca node kernel
+    participant J as Local journal
     participant FC as Jailer and Firecracker
     participant NR as New replica
     RT->>SUP: paid in-flight at 0.72 of capacity, p95 TTFT 1710 ms
     K->>SUP: replica PSI and working set, node_cross_checked
     SUP->>SUP: free tier already shed, hysteresis and gear say +1
-    SUP->>K: group_scale step +1 with traceId
-    K->>K: inside envelope and node bounds, cooldown, no open watch
+    SUP->>K: group_scale step +1 with opId and traceId
+    K->>K: envelope, allowance, caps, budget share, peer view, cooldown, backoff, no open op
+    K->>J: opId, capacity reservation and startup deadline, synced
     K->>FC: reflink clone of frozen root, jail with cgroup limits
     FC->>NR: snapshot load with resume_vm
-    K->>NR: identity, settings and secrets over vsock
-    NR-->>RT: healthz 200, joins ring for new cold turns
-    K->>K: journal step and open the 60 s watch
-    alt degraded before T+60s
-        K->>NR: drain then remove
-        K->>SUP: rollback event, negative outcome
-    else healthy at T+60s
-        K->>SUP: step confirmed
+    K->>NR: identity request, then settings and secrets over vsock
+    alt not ready by the startup deadline
+        K->>FC: stop and remove the unpublished clone
+        K->>J: op closed as abandoned, reservation released
+        K-->>SUP: outcome abandoned, read by opId, backoff doubled
+    else ready and admission guard clear
+        K->>J: published, 60 s watch opened
+        K->>RT: clone listed as admitting, joins ring for new cold turns
+        alt degraded before T+60s
+            K->>RT: clone at weight 0, draining
+            K->>NR: stop and remove once streams end or 120 s pass
+            K->>J: op closed as reverted, reservation released
+            K-->>SUP: outcome reverted, read by opId, backoff doubled
+            SUP->>SUP: rollback event, negative outcome
+        else healthy at T+60s
+            K->>J: op confirmed
+            K-->>SUP: outcome confirmed, read by opId
+        end
     end
 ```
 
@@ -489,26 +632,47 @@ sessions. A stateful microVM holds single-writer data, so it grows and shrinks i
 - **Live memory below the ceiling.** A virtio-balloon device, installed before boot with `deflate_on_oom` and
   `free_page_reporting`, is resized through `PATCH /balloon` (`amount_mib`)
   ([Firecracker ballooning](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/ballooning.md)).
-  Inflating returns memory to the host. `free_page_reporting` lets the guest hand back pages it frees, and
-  `deflate_on_oom` gives balloon pages back before the guest's OOM killer would act. The contract's target is
-  `~50–200 ms` per move. The pinned release also documents virtio-mem hotplug (`/hotplug/memory`), whose region is
-  sized before boot. This RFC keeps the contract's balloon model as the baseline and evaluates virtio-mem in its own
-  slice.
+  The contract's target is `~50–200 ms` per move. The pinned release also documents virtio-mem hotplug
+  (`/hotplug/memory`), whose region is sized before boot. This RFC keeps the contract's balloon model as the baseline
+  and evaluates virtio-mem in its own slice.
+- **A balloon target is a request, not reclaimed memory.** `PATCH /balloon` sets a target. The guest's driver decides
+  whether and how fast to inflate, and the balloon's reported `actual` size is only as accurate as that driver.
+  Firecracker cannot check the driver and tells the host to be ready for the VMM to use all the memory it booted with.
+  So the kernel keeps two figures apart:
+  - **Requested:** the target it sent. It changes no reservation.
+  - **Observed:** the drop in the VMM cgroup's working set on the host. Only an observed drop moves the replica's
+    reservation down and frees capacity for another replica, and only by the amount observed.
+  If the observed size has not reached the target within `balloonSettleSeconds` (proposed 30 s), the resize is
+  reported as not reached. The previous reservation stays, and the target is set back near the size actually reached,
+  as Firecracker's documentation advises after a stalled inflation.
+- **The hard limit includes the VMM.** Each microVM's `memory.max` is its reservation plus a fixed VMM overhead
+  allowance, with `memory.high` below it. A guest that takes memory back past its reservation, through
+  `deflate_on_oom` or a driver that does not cooperate, first meets `memory.high`. That reclaim is visible to the
+  host as PSI, and the kernel answers it by lowering the balloon target, which raises the reservation, when the node
+  has room. Past `memory.max` the host's OOM killer ends that VM alone, the containment Firecracker's documentation
+  recommends, so the overrun never reaches the replica the memory was credited to. `deflate_on_oom` is also partial:
+  it covers page allocations by guest processes, not the guest kernel's own allocations such as caches, not requests
+  larger than what the balloon holds, and not allocations the guest's memory manager refuses. It is a mitigation, not
+  a guarantee.
 - **Live CPU through the host cgroup.** The jailer already places each Firecracker process, vCPU threads included,
   in its own cgroup (`arca-fc/<name>`, §3). Writing `cpu.max` (`"<quota> <period>"`) there throttles or releases the
   VM immediately, with no reboot and no dropped stream; the contract's target is under 20 ms. `cpu.max` needs the
   `cpu` controller in `arca-fc`'s `cgroup.subtree_control`, beside the `memory` controller enabled today
   (`crates/arca-fc-helper/src/workspace.rs:335-341`). `memory.max` stays the hard VMM ceiling, and `memory.high` sits
-  below it so pressure shows in PSI before the OOM killer acts.
+  below it so host-side reclaim shows in PSI before the OOM killer acts. That PSI reflects the VMM, not the guest
+  (§5).
 - **Live container limits.** Incus applies `limits.cpu` and `limits.memory` to a running container without a
   restart ([Incus resource limits](https://linuxcontainers.org/incus/docs/main/reference/instance_options/#resource-limits)).
   Today `service_reconfigure` restarts a running service once for any change (§3). Phase 3 adds a path for a change
   that touches only CPU and memory limits: it writes them live and reads them back as now. Changes inside the
-  approved band need no card (§8). `tenant_caps_set` still bounds the sum.
+  approved band need no card (§8). `tenant_caps_set` still bounds the sum. A resize up reserves its delta against the
+  tenant's caps and the node's budget share before the write. A resize down releases capacity only once the readback,
+  or for a microVM the observed working set, shows the smaller size.
 - **Hard invariant: no shrink under live KV.** For a replica that holds a GPU, or whose `kv_cache_usage_pct` is
-  above 0, the kernel refuses balloon inflation, any lower `memory.high` or `memory.max`, any lower `limits.memory`,
-  and any VRAM change. A GPU replica gets smaller only by draining it and removing it (Phase 2). This prevents
-  eviction cliffs and OOM mid-generation.
+  missing or above 0, the kernel refuses balloon inflation, any lower `memory.high` or `memory.max`, any lower
+  `limits.memory`, and any VRAM change. Because KV occupancy is missing today (§5), this refuses every in-place shrink
+  of a GPU replica. A GPU replica gets smaller only by draining it and removing it (Phase 2). This prevents eviction
+  cliffs and OOM mid-generation.
 
 ## 8. Proposed Arca Kernel Surface
 
@@ -516,14 +680,14 @@ sessions. A stateful microVM holds single-writer data, so it grows and shrinks i
 
 | Capability | Current state at `1dbe27fd` | Proposed |
 |---|---|---|
-| Tenant ceiling | `tenant_caps_set` binds `previous` and `changes`, checks usage, capacity and address block, restores on failure (`crates/arca/src/tenants.rs:1138-1273`, `crates/arca/src/tenants.rs:1618-1664`). Terminal approval is accepted. | Add `TenantCapsSet` to `passkey_only()` (`crates/arca-approval/src/statement.rs:167-170`). An envelope's ceiling must fit the caps when approved. A later cap cut clamps the effective maximum and is reported. |
+| Tenant ceiling | `tenant_caps_set` binds `previous` and `changes`, checks usage, capacity and address block, attempts to restore on failure and reports a failed restoration (`crates/arca/src/tenants.rs:1138-1273`, `crates/arca/src/tenants.rs:1618-1664`). Usage sums service records only (`crates/arca/src/tenants.rs:566-583`). Terminal approval is accepted. | Add `TenantCapsSet` to `passkey_only()` (`crates/arca-approval/src/statement.rs:167-170`). Usage also counts clones, Firecracker jails and open reservations. The node's allowance at the band ceiling must fit the caps when approved, and each step re-checks its delta under the write gate. A later cap cut clamps the effective maximum and is reported. |
 | Per-service limits | `service_reconfigure` takes CPU and memory from the current template and restarts once (`crates/arca/src/service_reconfigure.rs:390-420`, `crates/arca/src/service_reconfigure.rs:911-941`) | A card-bound `limits` band. Live apply without a restart for CPU and memory only. Tier 1 moves inside the band. |
 | Replica set | `arca.group`: `mode` `active` only, one service per distinct node, `apply` does nothing (`crates/arca/src/group/mod.rs:33-163`) | `mode: "elastic"` with an `envelope` in the record and in its digest. Clones recorded under the group entry. `group_scale`. |
 | Clone primitive | Runner class snapshots, reflink `JailRestore`, `/snapshot/load` (`crates/arca-runners/src/firecracker/mod.rs:679-810`, `crates/arca-fc-helper/src/lib.rs:854-882`) | Service replica classes, with secrets after the restore over vsock |
 | Host limits | Jailer cgroup v2 per jail; workspace `memory.max` 5 GiB; no `cpu.max` (`crates/arca-fc-helper/src/lib.rs:955-964`, `crates/arca-fc-helper/src/lib.rs:997-1006`) | Per-replica `cpu.max`, `memory.high` and `memory.max`; `cpu` controller enabled; balloon for stateful VMs |
 | Pressure | Host-wide PSI; alert at 25 (`crates/arca-metrics/src/procfs.rs:134-141`, `crates/arca-alerts/src/eval.rs:152`) | Per-replica cgroup `memory.pressure` and working-set ratio as `node_cross_checked` signals |
-| Health and drain | 2xx-only probe; draining would read unhealthy (`crates/arca/src/service_update.rs:119-174`, `crates/arca/src/group/mod.rs:562-595`) | Kernel drain record; `group_status` reports `draining` and `drained`; no `service-down` alert while draining |
-| Rollback | `service_update` health window and rollback; deploy provisional window (`crates/arca/src/service_update.rs:1637-1699`, `crates/arca/src/tenants.rs:216-238`) | A 60 s watch on every scale step; automatic revert; `GroupFrozen` when a revert fails |
+| Health and drain | TCP-only probe, or an HTTP 2xx probe on the template's path; neither expresses a drain (`crates/arca/src/service_update.rs:80-116`, `crates/arca/src/service_update.rs:119-174`, `crates/arca/src/group/mod.rs:562-595`) | Kernel lifecycle record the router reads; `group_status` reports `draining` and `drained`; no `service-down` alert while draining |
+| Rollback | `service_update` health window and rollback; deploy provisional window (`crates/arca/src/service_update.rs:1637-1699`, `crates/arca/src/tenants.rs:216-238`) | Each step journaled before its first effect; startup deadline; a 60 s watch from publication; revert with a full drain; restart recovery; revert backoff; `GroupFrozen` when a revert fails or after three consecutive reverts |
 | Witness | Signed epoch leases and `arca witness` CLI; no promotion path consumes a lease yet (`crates/arca-witness/src/store.rs:241-267`, `crates/arca/src/cmd_witness.rs:13-14`) | Required only for single-writer topology changes, once promotion consumes leases |
 
 ### 8.2 Schema extensions
@@ -547,6 +711,8 @@ existing `active` groups do not change.
   "generation": 3,
   "envelope": {
     "autonomy": "envelope",
+    "elasticMode": "horizontal",
+    "allowanceEpoch": 2,
     "minReplicas": 2,
     "maxReplicas": 8,
     "perNode": { "min": 1, "max": 4 },
@@ -560,32 +726,96 @@ existing `active` groups do not change.
     "minReplicaUptimeSeconds": 900,
     "scaleInCooldownSeconds": 180,
     "rollbackWatchSeconds": 60,
-    "budgetUsdPerHour": 4.0
+    "startupDeadlineSeconds": 60,
+    "revertBackoffSeconds": { "initial": 180, "max": 3600 },
+    "maxConsecutiveReverts": 3,
+    "budget": {
+      "maxHourlyUsd": 4.0,
+      "nodes": [
+        { "node": "node-a-id", "replicaUsdPerHour": 0.5, "maxHourlyUsd": 2.0 },
+        { "node": "node-b-id", "replicaUsdPerHour": 0.5, "maxHourlyUsd": 2.0 }
+      ]
+    }
   }
 }
 ```
 
 The coordinator's member service is the protected anchor. `autonomy` is `"observe"` (Tier 0) or `"envelope"`
-(Tier 1). Group bounds are enforced as per-node bounds that the card fixes: the card is refused unless
-`members × perNode.min ≥ minReplicas` and `members × perNode.max ≤ maxReplicas`. Each kernel then enforces its own
-node's bounds alone, so steps taken at the same time on two nodes, or on both sides of a partition, can never cross
-a group bound, and no step waits on a peer.
+(Tier 1). `elasticMode` is `"horizontal"` or `"verticalOnly"` (§7.3.1).
 
-The kernel never reads prices: `budgetUsdPerHour` is the supervisor's figure, shown on the card and kept in the digest
-so the owner approves it. The kernel enforces the counts and sizes it implies. When a group is created or changed,
-the kernel refuses an envelope whose `maxReplicas × replica` does not fit the tenant's caps, using the existing `used`
-and `caps_exceeded` accounting (`crates/arca/src/tenants.rs:567-667`). Because `GroupCreate` is already
-passkey-only, every envelope change needs the passkey with no new approval path.
+**Per-node allowances.** Group bounds are enforced as per-node allowances that the card fixes. The card is refused
+unless `perNode.min ≥ 1`, since every member node already holds its declared member and `group_scale` never removes
+it, `members × perNode.min ≥ minReplicas` and `members × perNode.max ≤ maxReplicas`. Each kernel enforces only its own
+node's allowance. While every node holds the same record, steps taken at the same time on two nodes, or on both sides
+of a partition, cannot cross a group bound. A partition already makes every kernel refuse autonomous steps (§7.3.2), so
+the allowance is the second line, for a node that acts on a stale view.
+
+**Changing allowances across generations.** Under Rule 83 each card writes one node's record, so in the middle of a
+change nodes hold different records and the sum of their allowances can pass the bound. Take a group capped at eight
+moving from `4 + 4` on nodes A and B to `2 + 2 + 2 + 2` on A, B, C and D: a stale B at 4 beside A, C and D at 2 each
+would allow 10. The envelope therefore carries `allowanceEpoch`, a counter that every card of one change shares and
+that only grows. A node keeps the allowance it has been **granted** apart from the one it may **spend**:
+
+1. **Tighten at once.** A card that lowers the node's allowance takes effect when it is spent. Clones above the new
+   maximum are drained under that card, as the owner's action rather than an autonomous step, and the node refuses
+   every scale-out until they are gone.
+2. **Widen only when fenced.** A card that raises the node's allowance, or adds the node as a member, leaves its
+   spendable maximum at the old value (for a joining node, its declared member alone) until **activation**. To
+   activate, the kernel reads every member the new record names and sees each one on the new `allowanceEpoch` or a
+   later one, at or below its new maximum, with no tightening drain still open. An unreadable member, an older epoch
+   or an open drain keeps the old maximum. Activation is journaled. It is not a scale step and cannot happen during a
+   partition.
+3. **Join inside the room left.** A card that adds members is refused unless the existing members' spendable maxima,
+   read at card time, plus one per joining member stay within `maxReplicas`. Every existing member must be readable,
+   or the card fails closed.
+
+So `4 + 4 → 2 + 2 + 2 + 2` is two changes: tighten A and B to 2 each, then add C and D. If B never spent its
+tightening card and still holds 4, the join card reads it: `2 + 4 + 1 + 1 = 8` fits, and neither C nor D activates
+its allowance of 2 until B is on the new epoch and drained to 2. A partition that hides B from then on holds the
+group at 8. Budget shares below are allowances too and are fenced the same way. A card whose `allowanceEpoch` is
+lower than the node's current one is refused.
+
+**Tenant caps.** Tenant caps are per node, so a card is checked against the caps on its own node. It is refused
+unless the node's whole allowance at the band ceiling fits: `used` without the declared member, plus
+`perNode.max × max(replica, band ceiling)` in CPU and memory, `perNode.max` instances and each replica's root disk,
+through the existing `caps_exceeded` (`crates/arca/src/tenants.rs:566-667`). The declared member is left out of
+`used` there because it is one of the `perNode.max` replicas and would otherwise be counted twice.
+
+Today `used` sums service records only (§3), and clones are recorded under the group entry. The slice that creates
+clones extends it:
+
+- Each clone counts at its current size.
+- A Firecracker jail counts as a virtual machine, with its vCPUs, its memory reservation plus VMM overhead and its root
+  file's full logical size. Jails are not Incus instances, so Incus project limits never see them, and this sum is the
+  only tenant bound on them. Incus `limits.*` still backs container clones as a second line.
+- Every open operation's reservation counts until the operation closes.
+
+Every `group_scale` step and every resize re-checks its delta against the **current** caps with `caps_exceeded` while
+it holds the kernel write gate, and journals its reservation before it creates or resizes anything. A cap cut, or a
+service created since the card, is therefore seen at the step.
+
+**Budget.** The kernel reads no price list. The card carries the group's `budget.maxHourlyUsd` and, for each node, the
+approved hourly rate of one replica at the band ceiling (`replicaUsdPerHour`, so a resize inside the band never needs
+a new price) and that node's share (`maxHourlyUsd`). The card is refused unless the shares sum to at most the group's
+ceiling and each node's `perNode.min × replicaUsdPerHour` fits its share. Each kernel refuses any step after which its
+node's active and pending replicas, times its rate, would pass its share. A node's spendable maximum is thus the
+lesser of its activated allowance and `floor(share ÷ rate)`, and the card shows it. Take a `$4`/h ceiling split `$2`/h
+per node, with replicas at `$1.25`/h: each node holds one replica, because a second would cost `$2.50`/h on that node.
+Replica counts alone would have let a fourth `$1.25`/h replica in under spare replica slots. The supervisor still
+enforces the fleet-wide ceiling across nodes with its live prices. Because `GroupCreate` is already passkey-only,
+every envelope change, rates and shares included, needs the passkey with no new approval path.
 
 **`group_scale`** (new verb, writes). It runs without a card only when the envelope's `autonomy` is `"envelope"`
 and the calling token's tool allowlist names `group_scale`, the precedent `tenant_create` sets inside its standing
 policy. The supervisor's token is allowlisted to `group_scale`, `group_status` and `replica_signals` only. Each
-kernel acts only on its own node's replicas; the supervisor calls the node it picked.
+kernel acts only on its own node's replicas; the supervisor calls the node it picked. Until slice E9, the verb runs in
+dry-run: it performs every check, journals the operation it would carry out and changes nothing (§8.3).
 
 ```json
 {
   "name": "llm-gateway",
   "tenant": "abcdefgh",
+  "opId": "op_5d2e8b71c4a94f06",
   "step": -1,
   "victim": "llm-gateway-r3",
   "gear": "normal",
@@ -595,21 +825,32 @@ kernel acts only on its own node's replicas; the supervisor calls the node it pi
 
 Before acting, the kernel refuses when any of these fails:
 
+- The `opId` is new. A known `opId` returns that operation's state instead (§7.3.5), and no other operation is open on
+  this node.
+- A `step` needs `elasticMode` `"horizontal"`. A `resize` stays inside `band`.
 - `|step|` is at most `maxStep`, or at most `surgeMaxStep` when `gear` is `"surge"`.
-- The node's replica count after the step stays within `[perNode.min..perNode.max]`.
+- The node's replica count after the step stays within `[perNode.min..spendable maximum]`.
+- The node's active and pending replicas, times its approved rate, stay within its budget share.
+- The delta fits the tenant's current caps, with clones and reservations counted, checked under the write gate.
 - For a scale-out, the host's own PSI and free memory can hold the new replica.
-- The `victim` is a clone, past `minReplicaUptimeSeconds`, not draining, and the cooldown has passed.
-- No earlier step's watch is still open on this node.
-- The `traceId` has not been seen. This deduplicates retries the way `Nats-Msg-Id` deduplicates on the
-  supervisor's side.
+- The `victim` is a clone, past `minReplicaUptimeSeconds` and not draining.
+- The peer view is fresh and shows every member readable, on the same `allowanceEpoch` and not frozen. For a
+  scale-in, no member's last step falls within `scaleInCooldownSeconds` (§7.3.2).
+- No revert backoff in the step's direction is running, and the group is not frozen.
+
+`traceId` ties the step to the supervisor's audit trace. Deduplication is by `opId`: every retry of one intended step
+reuses it, just as the supervisor's `Nats-Msg-Id` deduplicates on its own stream. The supervisor reads an operation's
+state (`reserved`, `published`, `confirmed`, `reverted`, `abandoned`) by calling again with the same `opId`, or
+through `group_status`.
 
 **`replica_signals`** (new verb, read-only, Viewer scope). It returns each local replica's `node_cross_checked`
-signals with source, replica and measurement time.
+signals with source, replica and measurement time, and names each missing signal with its reason.
 
-**`service_reconfigure`.** It gains an optional `limits` argument inside the envelope's `band`, bound by the card when
-it is outside the band. A change that touches only CPU and memory limits is applied live and read back, with no
-restart. Inside the band, Tier 1 applies the same change through `group_scale`, with a `resize` object (`cpu`,
-`memory`) in place of `step`.
+**`service_reconfigure`.** It gains an optional `limits` argument. For a member of an elastic group it refuses
+`limits` outside the envelope's `band`. The band widens only through a `group_create` card, which is passkey-only, so
+a terminal or session approval can never take an elastic member past what the owner approved with a passkey. Inside
+the band, a change that touches only CPU and memory limits is applied live and read back, with no restart. Tier 1
+applies the same change through `group_scale`, with a `resize` object (`cpu`, `memory`) in place of `step`.
 
 **Ownership.** Today the group plugin declares no Incus effects and owns no Incus objects
 (`docs/OWNERSHIP.md:1821-1829`). Elastic clones are Incus instances or Firecracker jails, so the slice that creates
@@ -620,43 +861,55 @@ them adds an ownership rule, a replica mark under the group entry and that rule'
 | Slice | Change | Verification gate |
 |---|---|---|
 | **E0** | This RFC | Citations resolve at `dev`; Mermaid parses; no Rust change |
-| **E1** | Per-replica host signals: cgroup `memory.pressure` `some avg10`, working-set ratio, `cpu.stat` throttling; `replica_signals` | Fixture tests through the existing `avg10` parser; a stale reading reports missing; no input path from a guest |
-| **E2** | `arca.group` `Mode::Elastic` and `envelope` in the record, card rows and digest | Existing `active` digests unchanged; envelope changes the digest; per-node bounds that do not sum inside `[minReplicas..maxReplicas]` refused; envelope above tenant caps refused; older peer reads the group not formed |
-| **E3** | `group_scale` for container replicas: create from pinned image or seed copy, drain, remove, 60 s watch, journal; ownership rule | Every refusal of §8.2 tested; anchor and declared members never removed; scale to 0 impossible; rollback on injected health failure |
-| **E4** | Firecracker service replica classes: snapshot before secrets, reflink restore, vsock identity, per-jail `cpu.max`, `memory.high` and `memory.max` | Fake-helper tests in `crates/arca-runners/src/firecracker/fake.rs`; snapshot holds no secret; reflink reported; cgroup files written |
-| **E5** | Drain-aware status: `draining` and `drained` in `group_status`; alert suppression; 120 s drain timeout | A draining replica is never reported down; no stream is cut before 120 s; the timeout stops the replica once |
-| **E6** | Passkey and autonomy hardening: `TenantCapsSet` passkey-only; kernel-side uptime, cooldown and step checks; `GroupFrozen` after a failed revert | A terminal approval of `tenant_caps_set` is refused; a frozen group refuses `group_scale` until a new card |
-| **E7** | Vertical: live CPU and memory limits for containers; balloon and `cpu.max` for stateful microVMs; GPU no-shrink refusal | Read-back equals applied with no restart; balloon calls match the pinned v1.18.0 API; shrink of a GPU replica refused |
-| **E8** | Audit journal: one line per step with `traceId`, before and after counts, gear and the kernel's own readings | Each line is at most 16 KiB; a test proves no request or response body is ever written |
+| **E1** | Per-replica host signals: cgroup `memory.pressure` `some avg10`, working-set ratio, `cpu.stat` throttling; `replica_signals`, with `kv_cache_usage_pct` and `prefix_cache_hit_ratio` reported missing | Fixture tests through the existing `avg10` parser; a stale reading reports missing; no input path from a guest; no signal derived from VRAM bytes or TTFT |
+| **E2** | `arca.group` `Mode::Elastic` and `envelope` in the record, card rows and digest: `elasticMode`, `allowanceEpoch`, per-node allowances, budget shares and rates | Existing `active` digests unchanged; envelope changes the digest; per-node bounds that do not sum inside `[minReplicas..maxReplicas]` refused; `perNode.min < 1` refused; `perNode.max × max(replica, band ceiling)` above the local tenant caps refused, with the declared member counted once; shares above the group ceiling, or a share below `perNode.min × rate`, refused; `horizontal` refused for a member with a data volume; a lower `allowanceEpoch` refused; **mixed generation:** `4 + 4 → 2 + 2 + 2 + 2` as one change refused, as tighten-then-join accepted, and a join card refused when an existing member is unreadable; older peer reads the group not formed |
+| **E3** | `group_scale` for container replicas **in dry-run**: every check of §8.2, the `opId` journal, reservations in tenant usage, the peer view and activation, against a fake Incus in tests. The live verb journals the plan and changes nothing; Tier 1 writes stay off | Every refusal of §8.2 tested; duplicate `opId` returns the first outcome; **mixed-generation partition:** with B stale on the old epoch at 4 and then unreadable, C and D never activate, every node refuses steps, and the group's replica total stays at most 8; anchor and declared members never chosen; scale to 0 impossible; no Incus write in dry-run |
+| **E4** | Firecracker service replica classes: snapshot before secrets, reflink restore, identity request then settings and secrets over vsock, per-jail `cpu.max`, `memory.high` and `memory.max` with VMM overhead; jails in tenant usage | Fake-helper tests in `crates/arca-runners/src/firecracker/fake.rs`; snapshot holds no secret; reflink reported; cgroup files written; **abrupt allocation:** a replica that allocates past the RSS watermark within one PSI sample period closes admission on the RSS ratio before `avg10` reaches `5.0`, and an overrun stops at its own `memory.max`; **stale sample:** an old PSI reading counts as missing and closes admission |
+| **E5** | Drain-aware status: the lifecycle record the router reads, `draining` and `drained` in `group_status`, alert suppression, 120 s drain timeout, drain recovery on restart | A draining replica is never reported down, including one with a TCP-only health check; no stream is cut before 120 s, across a kernel restart; the timeout stops the replica once |
+| **E6** | Passkey and autonomy hardening: `TenantCapsSet` passkey-only; kernel-side uptime, cooldown, step, peer-view and revert-backoff checks; `GroupFrozen` after a failed revert or three consecutive reverts; `service_reconfigure` refuses `limits` outside the band on an elastic member | A terminal approval of `tenant_caps_set` is refused; a frozen group refuses `group_scale` until a new card; backoff doubles per consecutive revert and resets on a confirmed step; a degraded peer view refuses both directions; `service_reconfigure` outside the band on a member is refused, inside it is accepted |
+| **E7** | Vertical, card-approved only: live CPU and memory limits for containers; balloon and `cpu.max` for stateful microVMs; GPU no-shrink refusal. Tier 1 `resize` stays off until E9 | Read-back equals applied with no restart; balloon calls match the pinned v1.18.0 API, and **API readback alone does not pass**: a reservation moves down only by the host-observed working-set drop; **non-cooperating guest:** a guest whose driver does not inflate keeps its previous reservation and the resize is reported not reached; **abrupt allocation** in a ballooned guest meets `memory.high`, then its own `memory.max`, never a neighbour; **stale sample** counts as missing; shrink of a GPU replica refused |
+| **E8** | Audit journal: one line per step with `opId`, `traceId`, before and after counts, gear and the kernel's own readings | Each line is at most 16 KiB; a test proves no request or response body is ever written |
+| **E9** | **Enable Tier 1 writes** for the replica kinds whose slices have landed: container clones (E3), Firecracker clones (E4) and in-band `resize` (E7). It lands only after E5, E6 and E8 | Real create, drain and remove; a kernel killed after the reservation, after the launch, after publication and mid-drain recovers as §7.3.5 states; a reverted scale-out drains at weight 0 until streams end or 120 s pass; budget-share refusal at `$1.25`/h; the mixed-generation partition case of E3 repeated with real replicas; rollback on injected health failure |
 
-Each slice passes the repository's CI gate and changes one contract at a time.
+Each slice passes the repository's CI gate and changes one contract at a time. No slice before E9 lets a token change a
+replica: until then the safety gates of E5, E6 and E8 are prerequisites, not follow-ups.
 
 ## 9. Failure Modes, Security & Invariants
 
 | Failure | Detection | Kernel behavior | Invariant kept |
 |---|---|---|---|
-| Flapping or oscillation | Steps against the band, soaks and cooldown | Refuses a scale-in inside `scale_in_cooldown_s`, a victim younger than `min_replica_uptime_s`, and any step while a watch is open | The `0.70` / `0.25` band cannot reverse a step (§7.3.2) |
-| Stale or spoofed metrics | Source tag, timestamp, host cross-check | Self-reported sources dropped; a stale or failed cross-check counts as missing; missing data never moves resources | Only `router` and `node_cross_checked` drive allocation |
+| Flapping or oscillation | Steps against the band, soaks, cooldown and precedence | Refuses a scale-in inside `scale_in_cooldown_s` of its own or any member's last step, a victim younger than `min_replica_uptime_s`, any step while an operation is open, and a same-direction step during revert backoff | For a `±1` step on the concurrency trigger alone the `0.70` / `0.25` band cannot reverse a step; the soaks, uptime, cooldown and precedence cover the rest (§7.3.2) |
+| Stale, spoofed or unmeasurable metrics | Source tag, timestamp, host cross-check | Self-reported sources dropped; a stale or failed cross-check counts as missing; KV occupancy and prefix hits stay missing rather than derived; missing data never causes a scale step, halves or holds the free tier, and closes admission when it is a watermark | Only `router` and `node_cross_checked` drive allocation |
 | Partial drain timeout | Open streams still above 0 at 120 s | Stops the replica once at `drain_timeout_s`; the journal records the cut; affinity moves those sessions | No open stream is cut before 120 s |
 | Supervisor outage | No calls; signals stop arriving | Fail-static: count, envelope and caps held; admission caps, drain timeouts and open watches keep running locally | Never scale to 0; the anchor stays |
-| Peer partition | A peer unreadable over `linkedHosts` | Each kernel keeps enforcing its own per-node bounds; no step needs a peer | Per-node bounds sum inside `[minReplicas..maxReplicas]`, so neither group bound is crossed |
-| Step degrades the set | Health, PSI or router pressure within 60 s | Reverts its own step: removes the clone, or undrains or restores the victim | At most one unconfirmed step per group on each node |
-| Rollback fails | The revert step errors | Journals `rollback_failed`, alerts, freezes the group (`GroupFrozen`) until a new passkey card | No second automatic action on a group in an unknown state |
-| Budget exhausted | Supervisor at `budgetUsdPerHour` | Refuses anything beyond `maxReplicas`; best-effort AIMD falls to 0; paid admission answers retryable at the cap | Saturation shows as refusals, never as OOM |
-| Snapshot invalid after a host update | Snapshot key mismatch | Remakes the class in the background; cold-boots meanwhile and says so | A snapshot restores only on the host it was made on |
+| Peer partition or degraded group | A peer unreadable over `linkedHosts`, or a peer view older than `peerViewMaxAgeSeconds` | Refuses every autonomous step in both directions; no widened allowance activates; admission, open drains, open watches and reverts of its own last step continue locally | Spendable allowances sum inside `[minReplicas..maxReplicas]` across mixed generations, so neither group bound is crossed even by a node acting on a stale view |
+| Step degrades the set | Health, PSI or router pressure within 60 s of publication | Reverts its own step: drains the clone at weight 0 and removes it once streams end or 120 s pass, or undrains the victim; doubles the revert backoff | At most one open operation per group on each node; no stream cut before 120 s |
+| Clone never becomes ready | Startup deadline passes before health and the guard clear | Removes the unpublished clone and releases its reservation; counts as a revert for the backoff | A clone carries traffic only once ready |
+| Kernel restarts mid-step | Open operations in the local journal at boot | Reconciles before accepting calls: releases bare reservations, removes unpublished clones, restarts open watches, resumes drains from their journaled start, drains orphans | Every external effect has a journaled operation; a duplicate `opId` never starts a second step |
+| Repeated reverts under persistent pressure | Consecutive reverts in one direction | Backoff from 180 s doubling to 3600 s; the third consecutive revert freezes the group | No scale-out, revert, scale-out loop |
+| Rollback fails | The revert step errors | Journals `rollback_failed`, alerts, freezes the group (`GroupFrozen`) until a new passkey card; peers that see the freeze refuse steps too | No second automatic action on a group in an unknown state |
+| Budget exhausted | The node's active and pending replicas times its approved rate reach its share; the supervisor at `budget.maxHourlyUsd` fleet-wide | Refuses any step past the node's share even with spare replica slots; the supervisor stops calling past the group ceiling; best-effort AIMD falls to 0; paid admission answers retryable at the cap | Approved shares sum within the group ceiling, so dollars, not only counts, are bounded; saturation shows as refusals, never as OOM |
+| Snapshot invalid after a host update | Snapshot key mismatch | Remakes the class in the background; cold-boots meanwhile and says so | A snapshot restores only on compatible software and hardware, and its files never leave the host's local storage |
+| Tenant usage changed since the card | A cap cut, or another service or clone, seen at the step | Re-checks the delta with clones, jails and reservations counted, under the write gate; refuses what does not fit | Clones and jails never pass the tenant's caps, inside or outside Incus |
+| Balloon target not reached | Host-observed working set above target at `balloonSettleSeconds` | Keeps the previous reservation; reports the resize not reached; sets the target back near the reached size | Capacity is credited elsewhere only after a host-observed drop; an overrun stops at that VM's own `memory.max` |
 | Secrets in a snapshot | Snapshot taken before vsock delivery | Secrets and identity sent only after the restore | No snapshot file holds a tenant secret |
-| Live KV shrink attempted | GPU held or `kv_cache_usage_pct > 0` | Refuses balloon inflation, lower memory limits and VRAM changes | `never_shrink_gpu_vram_under_active_kv` |
-| Passkey downgrade attempted | Envelope, caps or single-writer change without a passkey | Refused: envelope inside the passkey-only group digest; `tenant_caps_set` passkey-only (E6) | No token arms a grant for its own envelope |
+| Live KV shrink attempted | GPU held, or `kv_cache_usage_pct` missing or above 0 | Refuses balloon inflation, lower memory limits and VRAM changes | `never_shrink_gpu_vram_under_active_kv` |
+| Passkey downgrade attempted | Envelope, caps, band or single-writer change without a passkey | Refused: envelope inside the passkey-only group digest; `tenant_caps_set` passkey-only (E6); `service_reconfigure` refuses `limits` outside an elastic member's band (E6); a `step` on a `verticalOnly` group refused | No token arms a grant for its own envelope |
 
 Standing invariants:
 
 1. **The kernel never initiates a scale step.** It performs `group_scale` calls that fit the envelope, reverts its
-   own last step, and ends drains that pass their timeout.
-2. **Envelope bounds change only by passkey.** `minReplicas`, `maxReplicas`, per-node bounds, step sizes, budget,
-   replica size and band live in the `arca.group` digest. That digest changes only through `group_create`, a
-   passkey-only action.
-3. **The pool never empties.** `minReplicas ≥ protectedAnchorReplicas ≥ 1`. The anchor and the declared members are
+   own last step, ends drains that pass their timeout, drains clones above an allowance the owner's card lowered, and
+   at restart removes clones it never published and drains orphans.
+2. **Envelope bounds change only by passkey.** `minReplicas`, `maxReplicas`, per-node allowances, `allowanceEpoch`,
+   step sizes, budget shares and rates, `elasticMode`, replica size and band live in the `arca.group` digest. That
+   digest changes only through `group_create`, a passkey-only action.
+3. **Allowances widen only when fenced.** A lowered allowance applies at once; a raised one becomes spendable only
+   after every member is read on the new epoch and within its new allowance (§8.2).
+4. **Every effect is journaled first.** An operation's `opId`, reservation and startup deadline are synced to the
+   journal before anything is launched, and the operation stays open until its clone is confirmed or gone.
+5. **The pool never empties.** `minReplicas ≥ protectedAnchorReplicas ≥ 1`. The anchor and the declared members are
    never `group_scale` victims.
-4. **Best-effort never buys capacity.** `free_inflight_streams` appears in no scale-out rule.
-5. **Every step is attributable.** Each step journals its `traceId`, before and after counts, gear and the kernel's
-   own readings, in at most 16 KiB and with zero bytes of inference payload.
+6. **Best-effort never buys capacity.** `free_inflight_streams` appears in no scale-out rule.
+7. **Every step is attributable.** Each step journals its `opId` and `traceId`, before and after counts, gear and the
+   kernel's own readings, in at most 16 KiB and with zero bytes of inference payload.
