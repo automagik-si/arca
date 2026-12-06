@@ -2,12 +2,14 @@
 //! the entry `tenant-<id>`; everything in it is an entry whose record names the tenant's project. Rules 61 to 66 of the
 //! ownership document.
 use super::*;
+use crate::service::ServiceConfig;
 use arca_api::limits::tenant_label_ok;
 use arca_kernel::desired::Entry;
 use arca_kernel::ownership::{tenant_entry, tenant_id_ok, tenant_of_project, tenant_project};
 use arca_netproject::tenant::{
     self as block, CONTAINER_ROOT_SIZE, PROFILE_CPU, PROFILE_MEMORY, TenantCaps, TenantConfig,
 };
+use serde_json::Map;
 use std::net::Ipv4Addr;
 
 /// The tenant a call acts in: its id, its project and the first address of its block.
@@ -562,10 +564,10 @@ fn vm_use(limits: &Option<crate::service::Limits>, root_size: &str) -> Use {
 }
 
 /// What the tenant's records use together: its services, whether or not they run.
-fn used(scope: &TenantScope, entries: &[Entry]) -> Use {
+fn used(scope: &TenantScope, entries: &[Entry], except: Option<&str>) -> Use {
     let mut total = Use::default();
     for (_, record) in service_entries(entries) {
-        if record.project != scope.project {
+        if record.project != scope.project || except == Some(record.instance.as_str()) {
             continue;
         }
         total.add(match &record.vm {
@@ -580,37 +582,17 @@ fn used(scope: &TenantScope, entries: &[Entry]) -> Use {
     total
 }
 
-/// Why one more instance would pass a cap of the tenant, or `None`. The refusal names the cap, in words and as a
-/// `capacity` refusal's fields, with `scope` `tenant`: the cap is the tenant's own. It comes before any Incus request: Incus holds the same caps on the project and would
-/// refuse too, in its own words.
-fn caps_exceeded(
-    scope: &TenantScope,
-    entries: &[Entry],
-    name: &str,
-    asked: Use,
-) -> Option<CallError> {
-    let caps = &scope.config.caps;
-    let held = used(scope, entries);
-    let gib = |bytes: u128| format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64);
-    let plain = |n: u128| n.to_string();
-    type Check<'a> = (
-        Limit,
-        &'a str,
-        &'a str,
-        u128,
-        u128,
-        u128,
-        &'a dyn Fn(u128) -> String,
-    );
-    let checks: [Check<'_>; 6] = [
+type CapCheck = (Limit, &'static str, &'static str, u128, u128, u128);
+
+fn cap_checks(caps: &TenantCaps, held: Use, asked: Use) -> [CapCheck; 6] {
+    [
         (
             Limit::Instances,
             "instances",
             "limits.instances",
             held.containers + held.virtual_machines,
-            1,
+            asked.containers + asked.virtual_machines,
             u128::from(caps.instances),
-            &plain,
         ),
         (
             Limit::Containers,
@@ -619,7 +601,6 @@ fn caps_exceeded(
             held.containers,
             asked.containers,
             u128::from(caps.containers),
-            &plain,
         ),
         (
             Limit::VirtualMachines,
@@ -628,7 +609,6 @@ fn caps_exceeded(
             held.virtual_machines,
             asked.virtual_machines,
             u128::from(caps.virtual_machines),
-            &plain,
         ),
         (
             Limit::Cpu,
@@ -637,7 +617,6 @@ fn caps_exceeded(
             held.cpu,
             asked.cpu,
             u128::from(caps.cpu),
-            &plain,
         ),
         (
             Limit::Memory,
@@ -646,7 +625,6 @@ fn caps_exceeded(
             held.memory,
             asked.memory,
             crate::service::size_bytes(&caps.memory).unwrap_or(0),
-            &gib,
         ),
         (
             Limit::Disk,
@@ -655,14 +633,23 @@ fn caps_exceeded(
             held.disk,
             asked.disk,
             crate::service::size_bytes(&caps.disk).unwrap_or(0),
-            &gib,
         ),
-    ];
-    for (limit, what, key, held, asked, cap, show) in checks {
+    ]
+}
+
+/// Why adding the requested usage would pass a tenant cap. This check precedes the Incus write.
+fn caps_exceeded(scope: &TenantScope, held: Use, asked: Use, operation: &str) -> Option<CallError> {
+    for (limit, what, key, held, asked, cap) in cap_checks(&scope.config.caps, held, asked) {
         if asked != 0 && held.saturating_add(asked) > cap {
+            let show = |amount: u128| match limit {
+                Limit::Memory | Limit::Disk => {
+                    format!("{:.1} GiB", amount as f64 / (1u64 << 30) as f64)
+                }
+                _ => amount.to_string(),
+            };
             return Some(CallError::capacity(
                 format!(
-                    "creating {name} would exceed tenant {}'s cap on {what} ({key}): {} in use, {} asked, {} allowed",
+                    "{operation} would exceed tenant {}'s cap on {what} ({key}): {} in use, {} asked, {} allowed",
                     scope.id,
                     show(held),
                     if asked == u128::MAX {
@@ -709,7 +696,44 @@ pub(super) fn service_caps_refusal(
             template.data.as_ref().and_then(|data| data.size.as_deref()),
         )
     };
-    caps_exceeded(scope, entries, name, asked)
+    caps_exceeded(
+        scope,
+        used(scope, entries, None),
+        asked,
+        &format!("creating {name}"),
+    )
+}
+
+/// A reconfigure replaces one container's usage. When either limit increases, count the other services and
+/// the replacement against the current tenant caps, including services that are stopped.
+pub(super) fn reconfigure_caps_refusal(
+    node: &NodeConfig,
+    entries: &[Entry],
+    old: &ServiceConfig,
+    next: &ServiceConfig,
+) -> Result<(), CallError> {
+    let Some(tenant) = &old.tenant else {
+        return Ok(());
+    };
+    let scope = scope_of(node, &tenant.id, entries)?;
+    let usage = |config: &ServiceConfig| {
+        container_use(
+            &config.limits,
+            config.root_size.as_deref(),
+            config.data.as_ref().and_then(|data| data.size.as_deref()),
+        )
+    };
+    let before = usage(old);
+    let after = usage(next);
+    if after.cpu > before.cpu || after.memory > before.memory {
+        let held = used(&scope, entries, Some(&old.instance));
+        if let Some(refusal) =
+            caps_exceeded(&scope, held, after, &format!("reconfiguring {}", old.name))
+        {
+            return Err(refusal);
+        }
+    }
+    Ok(())
 }
 
 /// The virtual machines every tenant may hold together: the sum of their caps. The node's own virtual-machine cap covers
@@ -815,10 +839,15 @@ fn fresh_id(taken: &[String]) -> Result<String, CallError> {
 /// `capacity` refusal of `scope` `node`, whose amounts are caps set aside, not use: `have` is what the tenants the node holds were
 /// promised (with the node's own machines, for virtual machines) and `want` is what this tenant asks to be promised.
 /// A node that sets no virtual-machine caps at all is a plain refusal: nothing ran out.
-fn admission_refusal(cfg: &NodeConfig, entries: &[Entry], caps: &TenantCaps) -> Option<CallError> {
+fn admission_refusal(
+    cfg: &NodeConfig,
+    entries: &[Entry],
+    caps: &TenantCaps,
+    replacing: Option<&str>,
+) -> Option<CallError> {
     let tenants_cfg = cfg.kernel.tenants.as_ref()?;
-    let held = tenants(entries);
-    if held.len() as u64 >= u64::from(tenants_cfg.max_tenants) {
+    let mut held = tenants(entries);
+    if replacing.is_none() && held.len() as u64 >= u64::from(tenants_cfg.max_tenants) {
         return Some(CallError::capacity(
             format!(
                 "this node holds {} tenants, and kernel.tenants.maxTenants is {}",
@@ -834,6 +863,7 @@ fn admission_refusal(cfg: &NodeConfig, entries: &[Entry], caps: &TenantCaps) -> 
             ),
         ));
     }
+    held.retain(|(_, config)| Some(config.id.as_str()) != replacing);
     let capacity = &tenants_cfg.capacity;
     // What the tenants the node holds were promised, and what this one asks for.
     let promised = |pick: &dyn Fn(&TenantCaps) -> u128| -> (u128, u128) {
@@ -905,7 +935,11 @@ fn admission_refusal(cfg: &NodeConfig, entries: &[Entry], caps: &TenantCaps) -> 
             .iter()
             .filter(|(_, record)| record.vm.is_some() && record.tenant.is_none())
             .count() as u128;
-        let taken = reserved_vms(entries) + own;
+        let taken = held
+            .iter()
+            .map(|(_, config)| u128::from(config.caps.virtual_machines))
+            .sum::<u128>()
+            + own;
         let wanted = taken + u128::from(caps.virtual_machines);
         if wanted > u128::from(node.virtual_machines) {
             return Some(CallError::capacity(
@@ -1087,10 +1121,155 @@ fn create_args(cfg: &NodeConfig, entries: &[Entry], args: &Value) -> Result<Crea
             "caps: instances of 1 to 16, containers and virtualMachines of at most that, cpu of at least 1, and memory and disk as sizes such as 8GiB".into(),
         ));
     }
-    if let Some(refusal) = admission_refusal(cfg, entries, &caps) {
+    if let Some(refusal) = admission_refusal(cfg, entries, &caps, None) {
         return Err(refusal);
     }
     Ok(CreateArgs { id, label, caps })
+}
+
+/// The tenant's current record and the approved replacement for its caps.
+struct CapsChange {
+    entry: Entry,
+    scope: TenantScope,
+    caps: TenantCaps,
+    changes: Value,
+}
+
+fn caps_change(
+    cfg: &NodeConfig,
+    entries: &[Entry],
+    args: &Value,
+    approved: bool,
+) -> Result<CapsChange, CallError> {
+    let id = id_arg(args)?;
+    let scope = scope_of(cfg, id, entries)?;
+    let entry = entries
+        .iter()
+        .find(|entry| entry.id.0 == tenant_entry(id) && entry.plugin.0 == "arca.tenant")
+        .ok_or_else(|| tenant_not_found(id))?;
+    if approved && args["previous"].as_str() != Some(entry.digest.to_hex().as_str()) {
+        return Err(service_refused(format!(
+            "tenant {id} changed since the owner's card was made; propose the caps again"
+        )));
+    }
+    if entry.disabled {
+        return Err(service_refused(format!(
+            "tenant {id}'s desired record is disabled"
+        )));
+    }
+    let patch = args["caps"]
+        .as_object()
+        .filter(|patch| !patch.is_empty())
+        .ok_or_else(|| CallError::Invalid("caps: expected at least one cap to change".into()))?;
+    let mut merged = serde_json::to_value(&scope.config.caps).map_err(|_| internal())?;
+    let mut changes = Map::new();
+    for (key, value) in patch {
+        if merged[key] != *value {
+            changes.insert(key.clone(), json!({ "from": merged[key], "to": value }));
+            merged[key] = value.clone();
+        }
+    }
+    let caps: TenantCaps = serde_json::from_value(merged).map_err(|_| {
+        CallError::Invalid("caps: expected instances, containers, virtualMachines and cpu as nonnegative integers, and memory and disk as size strings".into())
+    })?;
+    if !block::caps_ok(&caps, |size| crate::service::size_bytes(size).is_some()) {
+        return Err(CallError::Invalid(
+            "caps: instances of 1 to 16, containers and virtualMachines of at most that, cpu of at least 1, and memory and disk as sizes such as 8GiB".into(),
+        ));
+    }
+    if changes.is_empty() {
+        return Err(CallError::Invalid(
+            "caps: at least one cap must change".into(),
+        ));
+    }
+    let changes = Value::Object(changes);
+    if approved && args["changes"] != changes {
+        return Err(service_refused(
+            "the approved tenant cap changes do not match",
+        ));
+    }
+
+    let held = used(&scope, entries, None);
+    for (limit, what, key, held, _, cap) in cap_checks(&caps, held, Use::default()) {
+        if held > cap {
+            let unit = if matches!(limit, Limit::Memory | Limit::Disk) {
+                " bytes"
+            } else {
+                ""
+            };
+            return Err(CallError::capacity(
+                format!(
+                    "tenant {id} holds {held}{unit} of {what} ({key}); the requested cap is {cap}{unit}"
+                ),
+                Room::of(Whose::Tenant, limit, held, 0, cap),
+            ));
+        }
+    }
+    if let Some(refusal) = admission_refusal(cfg, entries, &caps, Some(id)) {
+        return Err(refusal);
+    }
+    let addresses = scope.block.addresses().len() as u128;
+    if u128::from(caps.instances) > addresses {
+        return Err(CallError::capacity(
+            format!(
+                "tenant {id}'s address block holds {addresses} addresses; the requested cap is {} instances",
+                caps.instances
+            ),
+            Room::of(
+                Whose::Node,
+                Limit::Addresses,
+                0,
+                u128::from(caps.instances),
+                addresses,
+            ),
+        ));
+    }
+
+    Ok(CapsChange {
+        entry: entry.clone(),
+        scope,
+        caps,
+        changes,
+    })
+}
+
+/// The cap change is node-wide, including when reached through an action proposal.
+pub(super) fn check_caps_caller(caller: &Caller) -> Result<(), CallError> {
+    if caller.limits.tenant.is_some() {
+        return Err(CallError::Refused {
+            code: arca_api::tenant::OUTSIDE_TENANT.into(),
+            message: "this verb is not available to a tenant-bound token".into(),
+        });
+    }
+    if caller.limits.services.is_some() {
+        return Err(CallError::Refused {
+            code: arca_api::limits::OUTSIDE_SERVICES.into(),
+            message: "this verb reaches the whole node".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn propose_caps(
+    cfg: &NodeConfig,
+    entries: &[Entry],
+    mut args: Value,
+) -> Result<Value, CallError> {
+    if cfg.kernel.tenants.is_none() {
+        return Err(no_tenants());
+    }
+    if let Some(object) = args.as_object_mut() {
+        object.remove("previous");
+        object.remove("changes");
+    }
+    let args = crate::action_proposal::ActionKind::TenantCapsSet
+        .prepare(&args, None)
+        .map_err(CallError::Invalid)?;
+    let change = caps_change(cfg, entries, &args, false)?;
+    let mut args = args;
+    args["previous"] = json!(change.entry.digest.to_hex());
+    args["changes"] = change.changes;
+    Ok(args)
 }
 
 /// Tenant and deploy tools.
@@ -1110,6 +1289,7 @@ pub fn tenant_handlers(
     let writes = write_gate(&kernel);
     [
         "tenant_create",
+        "tenant_caps_set",
         "tenant_label_set",
         "tenant_list",
         "tenant_status",
@@ -1183,7 +1363,7 @@ fn tenant_instances(
 }
 
 fn status_json(scope: &TenantScope, entries: &[Entry], instances: Option<usize>) -> Value {
-    let held = used(scope, entries);
+    let held = used(scope, entries, None);
     let mut status = json!({
         "id": scope.id,
         "block": scope.config.block,
@@ -1240,8 +1420,12 @@ fn usage_row(row: &Value) -> Option<Value> {
 
 impl ToolHandler for TenantHandler {
     fn call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
+        if self.verb == "tenant_caps_set" {
+            check_caps_caller(caller)?;
+        }
         let allowed: &[&str] = match self.verb {
             "tenant_create" => &["id", "label", "caps", "approval"],
+            "tenant_caps_set" => &["id", "caps", "previous", "changes", "approval"],
             "tenant_label_set" => &["id", "label"],
             "tenant_remove" => &["id", "approval"],
             "tenant_status" | "tenant_usage" => &["id"],
@@ -1277,7 +1461,10 @@ impl ToolHandler for TenantHandler {
         if self.cfg.kernel.tenants.is_none() {
             return Err(no_tenants());
         }
-        let writing_with_approval = matches!(self.verb, "tenant_create" | "tenant_remove");
+        let writing_with_approval = matches!(
+            self.verb,
+            "tenant_create" | "tenant_caps_set" | "tenant_remove"
+        );
         let setting_label = self.verb == "tenant_label_set";
         if (writing_with_approval || setting_label) && caller.scope < Scope::Doctor {
             return Err(CallError::Forbidden {
@@ -1361,6 +1548,9 @@ impl ToolHandler for TenantHandler {
         if setting_label {
             return self.set_label(&args, now);
         }
+        if self.verb == "tenant_caps_set" {
+            return self.set_caps(&args, now);
+        }
         let entries = lock(&self.kernel)?.entries().to_vec();
         let read = UnixIncus::new(self.cfg.incus.socket.clone());
         match self.verb {
@@ -1425,6 +1615,54 @@ impl ToolHandler for TenantHandler {
 }
 
 impl TenantHandler {
+    fn set_caps(&self, args: &Value, now: u64) -> Result<Value, CallError> {
+        use crate::desired_store::EntryChange;
+
+        let mut kernel = lock(&self.kernel)?;
+        let CapsChange {
+            entry,
+            mut scope,
+            caps,
+            ..
+        } = caps_change(&self.cfg, kernel.entries(), args, true)?;
+        scope.config.caps = caps;
+        let mut next = entry.clone();
+        next.config = serde_json::to_value(&scope.config).map_err(|_| internal())?;
+        next.digest = Digest::of(
+            arca_kernel::canon::canonical_json(&next.config)
+                .map_err(|_| internal())?
+                .as_bytes(),
+        );
+        let ids = [entry.id.0.as_str()];
+        let why = match kernel.propose(vec![EntryChange::Put(next)], now) {
+            Ok(outcomes) => service_wiring::failure_reason(&outcomes, &ids),
+            Err(error) => {
+                if kernel.entries().contains(&entry) {
+                    eprintln!("arca: tenant_caps_set could not save desired state: {error}");
+                    return Err(service_refused(
+                        "the node could not save the new tenant caps",
+                    ));
+                }
+                Some("the node could not finish saving the change".to_string())
+            }
+        };
+        if let Some(why) = why {
+            let restored = kernel
+                .propose(vec![EntryChange::Put(entry.clone())], now)
+                .is_ok_and(|outcomes| !service_wiring::failed_for(&outcomes, &ids));
+            let state = if restored {
+                "The previous caps were restored."
+            } else {
+                "The previous caps could not be restored; tenant_status shows the saved caps."
+            };
+            return Err(service_refused(format!(
+                "tenant {}: {why}. {state}",
+                scope.id
+            )));
+        }
+        Ok(status_json(&scope, kernel.entries(), None))
+    }
+
     fn set_label(&self, args: &Value, now: u64) -> Result<Value, CallError> {
         let id = id_arg(args)?;
         let label = match args.get("label") {

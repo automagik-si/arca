@@ -537,6 +537,7 @@ fn node_verbs_and_linked_nodes_are_refused_before_any_handler() {
         "storage_list",
         "route_list",
         "tenant_create",
+        "tenant_caps_set",
     ] {
         let reply = door.call(&door.bound, name, json!({}));
         // Some write schemas require arguments; either way no handler may run.
@@ -551,6 +552,25 @@ fn node_verbs_and_linked_nodes_are_refused_before_any_handler() {
     ] {
         assert_eq!(
             refusal(&door.call(&door.bound, name, args)),
+            "OutsideTokenTenant"
+        );
+    }
+    assert!(door.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn tenant_caps_changes_are_node_wide_even_when_proposed() {
+    let door = Door::start();
+    let args = json!({ "id": TENANT, "caps": { "cpu": 12 } });
+    for (verb, args) in [
+        ("tenant_caps_set", args.clone()),
+        (
+            "action_propose",
+            json!({ "action": "tenant_caps_set", "args": args }),
+        ),
+    ] {
+        assert_eq!(
+            refusal(&door.call(&door.bound, verb, args)),
             "OutsideTokenTenant"
         );
     }
@@ -628,6 +648,7 @@ fn the_tool_list_contains_only_the_closed_tenant_allowlist() {
         "service_import",
         "service_publish",
         "tenant_create",
+        "tenant_caps_set",
     ] {
         assert!(!names.contains(&name), "{name}");
     }

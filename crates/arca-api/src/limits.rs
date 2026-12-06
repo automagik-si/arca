@@ -505,6 +505,15 @@ mod tests {
             .is_err()
         );
         assert!(call("tenant_create", json!({"id": "abcdefgh"})).is_err());
+        let args = json!({"id": "abcdefgh", "caps": {"cpu": 12}});
+        assert!(call("tenant_caps_set", args.clone()).is_err());
+        assert!(
+            call(
+                "action_propose",
+                json!({"action": "tenant_caps_set", "args": args})
+            )
+            .is_err()
+        );
         let relabel = json!({"id": "abcdefgh", "label": "Demo"});
         assert!(check(v("tenant_label_set"), &list, &relabel).is_err());
         assert!(call("host_network_restore", json!({})).is_err());
