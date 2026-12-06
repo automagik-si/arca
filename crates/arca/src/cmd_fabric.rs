@@ -108,11 +108,11 @@ pub fn fabric(args: &[String]) -> Result<Option<Value>, Failure> {
 
 fn check_key(role: FabricPlane, plane: &FabricPlaneConfig) -> Result<bool, Failure> {
     match fs::metadata(&plane.private_key_file) {
-        Ok(metadata) if metadata.is_file() && metadata.permissions().mode() & 0o7777 == 0o600 => {
+        Ok(metadata) if metadata.is_file() && metadata.permissions().mode() & 0o7027 == 0 => {
             Ok(true)
         }
         Ok(_) => Err(Failure::Config(format!(
-            "fabric.{}.privateKeyFile must be a regular file with mode 0600",
+            "fabric.{}.privateKeyFile must be a regular file without special bits, group-write or world permissions",
             role.label()
         ))),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),

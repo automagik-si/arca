@@ -112,6 +112,44 @@ fn config_refuses_invalid_plane_and_peer_fields() {
 }
 
 #[test]
+fn config_rejects_overlapping_allowed_ips_across_peers_in_each_plane() {
+    for (plane, cidr, overlapping) in [
+        ("storage", "192.0.2.2/24", "192.0.2.3/32"),
+        ("mesh", "2001:db8:1::2/128", "2001:db8:1::2/128"),
+    ] {
+        let mut value = config_json();
+        value[plane]["peers"] = json!([
+            peer("node-b", 1, &[cidr]),
+            peer("node-c", 2, &[overlapping]),
+        ]);
+        let fabric: FabricConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            fabric.validate().unwrap_err(),
+            format!("fabric.{plane}.peers[1].allowedIps must not overlap routes of other peers")
+        );
+    }
+}
+
+#[test]
+fn config_rejects_flag_like_interface_names() {
+    let mut fabric = config();
+    fabric.mesh.interface = "-foo".into();
+    assert!(fabric.validate().unwrap_err().contains("mesh.interface"));
+}
+
+#[test]
+fn config_rejects_all_zero_public_keys() {
+    let mut fabric = config();
+    fabric.mesh.peers[0].public_key = key(0);
+    assert!(
+        fabric
+            .validate()
+            .unwrap_err()
+            .contains("peers[0].publicKey")
+    );
+}
+
+#[test]
 fn rendering_is_stable_and_mesh_hints_come_only_from_host_routes() {
     let mut value = config_json();
     value["mesh"]["peers"] = json!([

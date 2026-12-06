@@ -361,7 +361,6 @@ fn fabric_check_and_status_are_read_only_and_report_key_modes_and_probe_errors()
     let storage_key = scratch.at("storage.key");
     let mesh_key = scratch.at("mesh.key");
     fs::write(&storage_key, "private key contents").unwrap();
-    fs::set_permissions(&storage_key, fs::Permissions::from_mode(0o644)).unwrap();
     let mut node = config(&scratch, &scratch.at("incus.sock"));
     node["fabric"] = json!({
         "storage": {
@@ -392,9 +391,16 @@ fn fabric_check_and_status_are_read_only_and_report_key_modes_and_probe_errors()
             .output()
             .unwrap()
     };
-    let bad = run(&["check"]);
-    assert_eq!(bad.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("mode 0600"));
+    for mode in [0o644, 0o660, 0o620, 0o604, 0o4600, 0o2600, 0o1600] {
+        fs::set_permissions(&storage_key, fs::Permissions::from_mode(mode)).unwrap();
+        let bad = run(&["check"]);
+        assert_eq!(bad.status.code(), Some(2), "mode {mode:04o}");
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("storage.privateKeyFile"));
+    }
+    for mode in [0o600, 0o640, 0o400, 0o440] {
+        fs::set_permissions(&storage_key, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(run(&["check"]).status.code(), Some(0), "mode {mode:04o}");
+    }
     fs::set_permissions(&storage_key, fs::Permissions::from_mode(0o600)).unwrap();
 
     let text = run(&["check", "--render"]);

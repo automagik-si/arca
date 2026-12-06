@@ -551,9 +551,13 @@ Each plane takes an `address` CIDR, an absolute `privateKeyFile` path, and a lis
 use non-overlapping ranges, such as `10.251.10.1/30` and `10.251.11.1/30`. Optional `interface`, `listenPort`,
 `mtu`, and `underlayMtu` override or constrain the defaults. A 9000-byte underlay leaves 80 bytes of headroom at MTU 8920.
 Each peer needs a `name`, its base64 WireGuard `publicKey`, an underlay `endpoint` such as `198.51.100.2:51821`,
-and `allowedIps` CIDRs. Set `persistentKeepalive` in seconds on peers that need periodic traffic on an idle link.
+and `allowedIps` CIDRs. Different peers on the same plane must have disjoint `allowedIps` ranges.
+Set `persistentKeepalive` in seconds on peers that need periodic traffic on an idle link.
 
-`arca fabric check` validates the profile and requires mode `0600` on any private key file it finds.
+`arca fabric check` validates the profile and accepts regular private key files without special permission bits,
+group-write permission, or any world permissions. Accepted modes include `0600` and `0640`.
+For systemd-networkd, the file must be readable by `systemd-network`. Its documentation gives
+`root:systemd-network` ownership with mode `0640` as an example.
 `--render` prints the `.netdev` and `.network` fragments, with the private key referenced by file path.
 Provision the VLANs, underlay routes, interfaces, and key ownership through the host's network manager.
 See [systemd-networkd WireGuard settings](https://www.freedesktop.org/software/systemd/man/latest/systemd.netdev.html).
@@ -564,9 +568,9 @@ Both commands are read-only, and the status recommendation is diagnostic.
 
 A mesh peer whose name matches `arca link peers` contributes a preferred LAN address for each `/32` or `/128` in
 `allowedIps`. The peer's `linkPort` specifies its Arca Link UDP port and defaults to 7000. A node with a fabric uses
-7000 as its default Link bind port. Set `link.port` locally and the corresponding `linkPort` on the other nodes when
-using a different port. Explicit `link.peers` addresses are kept and identical addresses count once toward the
-eight-address limit. Mesh peers still use other direct routes or relays when the preferred paths go down.
+7000 as its default Link bind port when `link.localOnly` is false. When using a different port, set `link.port` locally
+and the corresponding `linkPort` on the other nodes. Explicit `link.peers` addresses are kept and identical addresses
+count once toward the eight-address limit. Mesh peers still use other direct routes or relays when the preferred paths go down.
 
 ### Preferring a private network
 

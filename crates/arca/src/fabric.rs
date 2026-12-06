@@ -145,13 +145,16 @@ impl Cidr {
 
 fn valid_interface(name: &str) -> bool {
     (1..=15).contains(&name.len())
+        && !name.starts_with('-')
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
 }
 
 fn valid_public_key(key: &str) -> bool {
-    STANDARD.decode(key).is_ok_and(|bytes| bytes.len() == 32)
+    STANDARD
+        .decode(key)
+        .is_ok_and(|bytes| bytes.len() == 32 && bytes.iter().any(|&byte| byte != 0))
 }
 
 impl FabricConfig {
@@ -216,7 +219,7 @@ impl FabricPlaneConfig {
         let error = |message: &str| format!("fabric.{}.{message}", plane.label());
         if !valid_interface(&self.interface) {
             return Err(error(
-                "interface must be 1 to 15 ASCII letters, digits, underscores or hyphens",
+                "interface must be 1 to 15 ASCII letters, digits, underscores or hyphens and cannot start with a hyphen",
             ));
         }
         if !(1280..=DEFAULT_MTU).contains(&self.mtu) {
@@ -243,6 +246,7 @@ impl FabricPlaneConfig {
         }
         let mut names = BTreeSet::new();
         let mut public_keys = BTreeSet::new();
+        let mut allowed_ips: Vec<Cidr> = Vec::new();
         for (index, peer) in self.peers.iter().enumerate() {
             let error = |message| error(&format!("peers[{index}].{message}"));
             if peer.name.trim().is_empty()
@@ -256,19 +260,26 @@ impl FabricPlaneConfig {
             }
             if !valid_public_key(&peer.public_key) || !public_keys.insert(&peer.public_key) {
                 return Err(error(
-                    "publicKey must be unique within the plane and encode 32 bytes in standard base64",
+                    "publicKey must be unique within the plane and encode a nonzero 32-byte key in standard base64",
                 ));
             }
             if peer.endpoint.port() == 0 {
                 return Err(error("endpoint must have a nonzero port"));
             }
-            if peer.allowed_ips.is_empty()
-                || peer
-                    .allowed_ips
-                    .iter()
-                    .any(|cidr| Cidr::parse(cidr).is_none())
-            {
+            if peer.allowed_ips.is_empty() {
                 return Err(error("allowedIps must contain valid IPv4 or IPv6 CIDRs"));
+            }
+            let previous_peer_routes = allowed_ips.len();
+            for cidr in &peer.allowed_ips {
+                let cidr = Cidr::parse(cidr)
+                    .ok_or_else(|| error("allowedIps must contain valid IPv4 or IPv6 CIDRs"))?;
+                if allowed_ips[..previous_peer_routes]
+                    .iter()
+                    .any(|other| cidr.overlaps(*other))
+                {
+                    return Err(error("allowedIps must not overlap routes of other peers"));
+                }
+                allowed_ips.push(cidr);
             }
             if peer.link_port == Some(0)
                 || (plane == FabricPlane::Storage && peer.link_port.is_some())
