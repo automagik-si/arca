@@ -114,6 +114,8 @@ pub enum ArcaAction {
     PeerKeysSet,
     ServiceCreate,
     ServiceRemove,
+    GroupCreate,
+    GroupRemove,
     ServiceUpdate,
     ServiceReconfigure,
     ServiceImport,
@@ -161,6 +163,11 @@ pub enum ArcaAction {
 }
 
 impl ArcaAction {
+    /// Whether the owner must tap a passkey on the action's approval card.
+    pub fn passkey_only(self) -> bool {
+        matches!(self, Self::GroupCreate | Self::GroupRemove)
+    }
+
     /// The action's name as a statement writes it. For an action proposal it is the gated verb's own name.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -172,6 +179,8 @@ impl ArcaAction {
             Self::PeerKeysSet => "peer_keys_set",
             Self::ServiceCreate => "service_create",
             Self::ServiceRemove => "service_remove",
+            Self::GroupCreate => "group_create",
+            Self::GroupRemove => "group_remove",
             Self::ServiceUpdate => "service_update",
             Self::ServiceReconfigure => "service_reconfigure",
             Self::ServiceImport => "service_import",
@@ -225,6 +234,8 @@ impl ArcaAction {
             "peer_keys_set" => Some(Self::PeerKeysSet),
             "service_create" => Some(Self::ServiceCreate),
             "service_remove" => Some(Self::ServiceRemove),
+            "group_create" => Some(Self::GroupCreate),
+            "group_remove" => Some(Self::GroupRemove),
             "service_update" => Some(Self::ServiceUpdate),
             "service_reconfigure" => Some(Self::ServiceReconfigure),
             "service_import" => Some(Self::ServiceImport),

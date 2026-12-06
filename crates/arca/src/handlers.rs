@@ -1904,6 +1904,9 @@ impl ToolHandler for ActionPropose {
             enrich_gpu(gpu.as_ref(), &payload)?
         } else if let Some(storage) = storage {
             crate::storage::enrich(storage, action, &payload, now)?
+        } else if matches!(action, ActionKind::GroupCreate | ActionKind::GroupRemove) {
+            let node = self.node.as_deref().ok_or_else(import_not_approved)?;
+            crate::group::prepare_proposal(node, &self.kernel, action, payload, now)?
         } else if action == ActionKind::ServiceRebind {
             let node = self.node.as_deref().ok_or_else(import_not_approved)?;
             let kernel = lock(&self.kernel)?;
@@ -2991,6 +2994,13 @@ impl arca_mcp::TerminalApprover for TerminalApproval {
 }
 
 fn terminal_plan(row: &Value, session: bool) -> Option<arca_mcp::PendingPlan> {
+    if row["action"]
+        .as_str()
+        .and_then(ActionKind::from_name)
+        .is_some_and(ActionKind::passkey_only)
+    {
+        return None;
+    }
     Some(arca_mcp::PendingPlan {
         id: row["id"].as_str()?.to_string(),
         message: terminal_question(row, session),
@@ -3223,6 +3233,10 @@ fn action_approval_failure(error: ActionApprovalError) -> CallError {
             code: "Expired".to_string(),
             message: "the action proposal has expired".to_string(),
         },
+        ActionApprovalError::PasskeyOnly => CallError::Refused {
+            code: "PasskeyOnly".into(),
+            message: "Confirm this change with the owner's passkey on its approval card.".into(),
+        },
         ActionApprovalError::Approval(refusal) => refusal_failure(refusal),
         // Said before the approval is checked: the owner's approval is not spent on it.
         ActionApprovalError::Unbound(template) => service_refused(format!(
@@ -3268,7 +3282,9 @@ impl ActionExecutor {
         let mut call = args.clone();
         if matches!(
             action,
-            "service_create"
+            "group_create"
+                | "group_remove"
+                | "service_create"
                 | "postgres_create"
                 | "service_remove"
                 | "service_update"
@@ -3331,12 +3347,12 @@ fn write_gate(kernel: &Mutex<Kernel>) -> Arc<Mutex<()>> {
         .unwrap_or_default()
 }
 
-fn lock(kernel: &Mutex<Kernel>) -> Result<MutexGuard<'_, Kernel>, CallError> {
+pub(crate) fn lock(kernel: &Mutex<Kernel>) -> Result<MutexGuard<'_, Kernel>, CallError> {
     kernel.lock().map_err(|_| internal())
 }
 
 /// The failure a kernel error becomes. The text stays inside the server.
-fn internal() -> CallError {
+pub(crate) fn internal() -> CallError {
     CallError::Internal("the kernel could not complete the call".to_string())
 }
 
@@ -6626,7 +6642,7 @@ pub(crate) mod service_labels;
 #[path = "service_reconfigure.rs"]
 mod service_reconfigure;
 #[path = "service_update.rs"]
-mod service_update;
+pub(crate) mod service_update;
 #[path = "service_vm_settings.rs"]
 mod service_vm_settings;
 #[path = "service_wiring.rs"]
@@ -8603,7 +8619,7 @@ impl ServiceHandler {
 }
 
 /// `service_import` and `service_release` run only with the one-shot grant of an approved proposal.
-fn import_not_approved() -> CallError {
+pub(crate) fn import_not_approved() -> CallError {
     CallError::Refused {
         code: "NotApproved".into(),
         message: "this action runs only from an approved proposal: propose it with action_propose, and it runs once the owner approves it".into(),

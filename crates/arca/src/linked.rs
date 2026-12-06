@@ -222,6 +222,8 @@ pub fn timeout_for(verb: &str) -> Duration {
     match verb {
         "plan_list" | "arca_status" | "owner_approval_list" => LIST_TIMEOUT,
         "action_approve" | "approval_submit" => APPROVAL_TIMEOUT,
+        // A group read may check a local port and rediscover a link after a failed peer read.
+        "group_status" => Duration::from_secs(45),
         // GitHub's returns: the node converts GitHub's code, or reads the installation and puts its runner group in
         // place, several GitHub requests of their own limit each, before it answers.
         "github_link" => LINK_TIMEOUT,

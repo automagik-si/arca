@@ -56,6 +56,8 @@ const MAX_COMPACT_BYTES: u64 = 1024 * 1024;
 pub enum ActionKind {
     ServiceCreate,
     ServiceRemove,
+    GroupCreate,
+    GroupRemove,
     ServiceUpdate,
     ServiceReconfigure,
     ServiceImport,
@@ -150,9 +152,11 @@ fn setting_words(value: &Value) -> String {
 
 impl ActionKind {
     /// Every allowed action, in the order the table documents them.
-    pub const ALL: [ActionKind; 37] = [
+    pub const ALL: [ActionKind; 39] = [
         Self::ServiceCreate,
         Self::ServiceRemove,
+        Self::GroupCreate,
+        Self::GroupRemove,
         Self::ServiceUpdate,
         Self::ServiceReconfigure,
         Self::ServiceImport,
@@ -201,6 +205,12 @@ impl ActionKind {
                 "Ask your assistant to remove it. Removing it deletes the database with its data."
             }
             Self::ServiceRemove => "It cannot be undone: the service is deleted with its data.",
+            Self::GroupCreate => {
+                "Propose removing this node's group record to undo the membership."
+            }
+            Self::GroupRemove => {
+                "Propose recording this node's membership again with the same group id."
+            }
             Self::ServiceUpdate => {
                 "If the new version's port does not answer, Arca puts the old version back by itself. To go back after a good update, ask your assistant to update to the old digest."
             }
@@ -311,6 +321,12 @@ impl ActionKind {
             }
     }
 
+    /// Whether the owner must use the passkey card, including for an admin token.
+    pub fn passkey_only(self) -> bool {
+        arca_approval::ArcaAction::from_name(self.as_str())
+            .is_some_and(|action| action.passkey_only())
+    }
+
     /// Whether the card says what the action takes of the node: a create from a template does.
     pub fn says_uses(self) -> bool {
         matches!(
@@ -324,6 +340,8 @@ impl ActionKind {
         match self {
             Self::ServiceCreate => "service_create",
             Self::ServiceRemove => "service_remove",
+            Self::GroupCreate => "group_create",
+            Self::GroupRemove => "group_remove",
             Self::ServiceUpdate => "service_update",
             Self::ServiceReconfigure => "service_reconfigure",
             Self::ServiceImport => "service_import",
@@ -695,6 +713,34 @@ impl ActionKind {
                 }
                 rows
             }
+            Self::GroupCreate => {
+                let mut rows = vec![
+                    row("Group", text("name")),
+                    row("Group id", text("id")),
+                    row("Mode", text("mode")),
+                    row("Template", text("template")),
+                    row("Coordinator", text("coordinator")),
+                ];
+                for member in args["members"].as_array().into_iter().flatten() {
+                    let node = member["node"].as_str().unwrap_or_default();
+                    let service = member["service"].as_str().unwrap_or_default();
+                    let qualified = match member["tenant"].as_str() {
+                        Some(tenant) => format!("{tenant}/{service}"),
+                        None => service.to_string(),
+                    };
+                    rows.push(row("Member", &format!("{qualified} on {node}")));
+                }
+                if let Some(rollout) = args.get("rollout") {
+                    rows.push(row("Rollout order", &setting_words(&rollout["order"])));
+                    rows.push(row("Settle time", &format!("{} seconds", rollout["settleSeconds"])));
+                }
+                rows
+            }
+            Self::GroupRemove => vec![
+                row("Group", text("name")),
+                row("Group id", text("id")),
+                row("Effect", "Only this node's group record is removed. Its service stays."),
+            ],
             Self::ServiceRemove | Self::ServiceUnpublish | Self::ReachDisconnect => {
                 vec![row("Name", text("name"))]
             }
@@ -1229,6 +1275,8 @@ impl ActionKind {
                 text("template")
             ),
             Self::ServiceRemove => format!("Remove the service {}", text("name")),
+            Self::GroupCreate => format!("Record this node's membership in group {}", text("name")),
+            Self::GroupRemove => format!("Remove this node's record for group {}", text("name")),
             Self::ServiceUpdate if args.get("settings").is_some() => {
                 format!("Update settings of the VM service {}", text("name"))
             }
@@ -2026,7 +2074,8 @@ impl ActionProposal {
     /// Whether the owner's signed-in session may approve it: an action that deletes or erases keeps the passkey card, so
     /// it is neither asked there nor held open for it.
     pub fn for_session(&self) -> bool {
-        ActionKind::from_name(&self.action).is_some_and(|kind| !kind.erases(&self.args))
+        ActionKind::from_name(&self.action)
+            .is_some_and(|kind| !kind.passkey_only() && !kind.erases(&self.args))
     }
 
     /// Whether the owner's signed-in session still holds it open at `now`: one it may approve, less than

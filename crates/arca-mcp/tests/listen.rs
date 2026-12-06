@@ -265,6 +265,7 @@ fn a_viewer_on_the_loopback_listener_lists_only_its_tools() {
             "ontology_query",
             "service_list",
             "service_status",
+            "group_status",
             "service_logs",
             "owner_approval_list",
             "owner_approval_pending",

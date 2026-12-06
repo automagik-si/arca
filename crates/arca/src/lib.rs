@@ -45,6 +45,7 @@ pub mod github_repository;
 mod github_session;
 pub mod github_signer;
 pub mod gpu;
+mod group;
 pub mod guest_secrets;
 pub mod handlers;
 pub(crate) use handlers::ingress;
