@@ -4,6 +4,12 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.86.0 (2026-12-06)
+
+- fix(cargo): sync arca-witness workspace version in Cargo.lock (#473)
+- feat(witness): add signed epoch leases and witness CLI (#466)
+- feat(group): redundancy group desired-state record and status (#461)
+
 ## 0.85.0 (2026-12-06)
 
 - feat(tenants): add tenant_caps_set and service_reconfigure limits (#464)
