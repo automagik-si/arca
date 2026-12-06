@@ -18,6 +18,8 @@ use crate::linked;
 
 const FILE: &str = "group-rollouts.jsonl";
 const INTERRUPTED: &str = "GroupUpdateInterrupted";
+const CONNECTOR_TIMEOUT: Duration = Duration::from_secs(110);
+const CONNECTOR_PACE: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub(super) struct Claims(Mutex<BTreeSet<EntryId>>);
@@ -346,6 +348,7 @@ impl Groups {
             node,
             shared,
             timeout,
+            connector_timeout: CONNECTOR_TIMEOUT,
         };
         let old_digests = run.preflight()?;
         let started_at = (self.clock)();
@@ -377,6 +380,11 @@ impl Groups {
             connector: None,
         };
         {
+            let operation = self
+                .connectors
+                .operation(&record.id)
+                .map_err(|_| internal())?;
+            let _operation = operation.lock().map_err(|_| internal())?;
             let _write = self.writes.lock().map_err(|_| internal())?;
             self.rollouts.append(&event).map_err(journal_error)?;
         }
@@ -420,6 +428,7 @@ struct Run<'a> {
     node: NodeId,
     shared: Value,
     timeout: u64,
+    connector_timeout: Duration,
 }
 
 struct ChangeFailure {
@@ -622,11 +631,20 @@ impl Run<'_> {
         Ok(())
     }
 
+    fn peer_connector(&self, member: &Member) -> Option<Value> {
+        self.groups
+            .read_peers(self.record, &[member])
+            .pop()
+            .and_then(Result::ok)
+            .filter(|reply| reply["digest"] == self.shared && reply["id"] == self.record.id)
+    }
+
     fn connector(
         &self,
         event: &Event,
         member: &Member,
         action: Action,
+        reverting: bool,
     ) -> Result<(), ChangeFailure> {
         let unavailable = || ChangeFailure {
             outcome: Outcome::Unknown,
@@ -636,14 +654,7 @@ impl Run<'_> {
         let remote_connector = if member.node == self.node {
             None
         } else {
-            Some(
-                self.groups
-                    .read_peers(self.record, &[member])
-                    .pop()
-                    .and_then(Result::ok)
-                    .filter(|reply| reply["digest"] == self.shared && reply["id"] == self.record.id)
-                    .ok_or_else(unavailable)?,
-            )
+            Some(self.peer_connector(member).ok_or_else(unavailable)?)
         };
         let tunnel = if let Some(reply) = &remote_connector {
             reply["connector"]["tunnelId"].as_str()
@@ -653,7 +664,18 @@ impl Run<'_> {
                 .map(|connector| connector.tunnel.tunnel_id.as_str())
         };
         let Some(tunnel) = tunnel else { return Ok(()) };
-        if action == Action::Drain {
+        if action == Action::Drain
+            && !reverting
+            && !remote_connector.as_ref().map_or_else(
+                || {
+                    local.as_ref().is_some_and(|connector| {
+                        self.groups
+                            .connector_acknowledged(connector, &event.id, action)
+                    })
+                },
+                |reply| acknowledges(reply, event, action),
+            )
+        {
             let peers: Vec<_> = self
                 .record
                 .members
@@ -692,32 +714,35 @@ impl Run<'_> {
             .append(&row)
             .map_err(|_| unavailable())?;
         if member.node == self.node {
-            return self
-                .groups
+            self.groups
                 .apply_rollout_connector(self.record, &event.id, action)
-                .map_err(|_| unavailable());
-        }
-        let deadline = Instant::now() + Duration::from_secs(110);
-        loop {
-            if self
-                .groups
-                .read_peers(self.record, &[member])
-                .pop()
-                .and_then(Result::ok)
-                .is_some_and(|value| {
-                    value["digest"] == self.shared
-                        && value["id"] == self.record.id
-                        && value["connector"]["ack"]["id"] == event.id
-                        && value["connector"]["ack"]["action"] == json!(action)
-                })
-            {
+                .map_err(|_| unavailable())?;
+            if action != Action::Undrain {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+        }
+        let deadline = Instant::now() + self.connector_timeout;
+        while Instant::now() < deadline {
+            let ready = if member.node == self.node {
+                local.as_ref().is_some_and(|connector| {
+                    self.groups.connector_view(connector)["active"] == true
+                })
+            } else {
+                self.peer_connector(member).is_some_and(|value| {
+                    acknowledges(&value, event, action)
+                        && (action != Action::Undrain || value["connector"]["active"] == true)
+                })
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(unavailable());
             }
-            thread::sleep(Duration::from_millis(250));
+            if ready {
+                return Ok(());
+            }
+            thread::sleep(CONNECTOR_PACE.min(remaining));
         }
+        Err(unavailable())
     }
 
     fn change_member(
@@ -726,10 +751,11 @@ impl Run<'_> {
         member: &Member,
         from: &str,
         digest: &str,
+        reverting: bool,
     ) -> Result<(), ChangeFailure> {
         self.check_target(&self.member_view(member.node), from)?;
         change_with_connector(
-            |action| self.connector(event, member, action),
+            |action| self.connector(event, member, action, reverting),
             || self.change(member, from, digest),
             |digest| self.settled(member.node, digest),
             from,
@@ -750,9 +776,13 @@ impl Run<'_> {
                 event.members[i].outcome = Outcome::AlreadyCurrent;
                 continue;
             }
-            if let Err(failure) =
-                self.change_member(event, member, &event.old_digests[&node], &event.new_digest)
-            {
+            if let Err(failure) = self.change_member(
+                event,
+                member,
+                &event.old_digests[&node],
+                &event.new_digest,
+                false,
+            ) {
                 event.members[i].outcome = failure.outcome;
                 event.members[i].code = Some(failure.code);
                 if failure.outcome != Outcome::Unknown {
@@ -789,7 +819,7 @@ impl Run<'_> {
                 return;
             }
             let old = &event.old_digests[&row.member.node];
-            let result = self.change_member(event, &row.member, &event.new_digest, old);
+            let result = self.change_member(event, &row.member, &event.new_digest, old, true);
             let row = &mut event.members[index];
             match result {
                 Ok(()) => row.outcome = Outcome::Reverted,
@@ -801,6 +831,11 @@ impl Run<'_> {
             }
         }
     }
+}
+
+fn acknowledges(reply: &Value, event: &Event, action: Action) -> bool {
+    reply["connector"]["ack"]["id"] == event.id
+        && reply["connector"]["ack"]["action"] == json!(action)
 }
 
 fn change_with_connector(
@@ -825,6 +860,9 @@ fn change_with_connector(
         }
     }
 }
+
+#[cfg(test)]
+pub(in crate::group) mod integration;
 
 #[cfg(test)]
 mod tests {

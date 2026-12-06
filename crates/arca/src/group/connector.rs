@@ -1,10 +1,11 @@
 //! Group connector health and coordinator-directed lifecycle changes.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use super::*;
 pub(super) const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const FAIL_THRESHOLD: u8 = 3;
 const PASS_THRESHOLD: u8 = 2;
+const MAX_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,6 +103,10 @@ impl Gate {
         self.pending = None;
         if event.action != Action::None {
             self.drained = event.action == Action::Drain;
+            if self.drained {
+                self.passes = 0;
+                self.failures = 0;
+            }
             self.alert = self.drained && event.ack.is_none();
             self.ack = event.ack;
         }
@@ -136,6 +142,7 @@ struct Event {
 pub(super) struct Connectors {
     path: PathBuf,
     states: Mutex<BTreeMap<String, Gate>>,
+    operations: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
 }
 
 impl Connectors {
@@ -143,7 +150,23 @@ impl Connectors {
         Self {
             path: state_dir.join("group-connectors.jsonl"),
             states: Mutex::default(),
+            operations: Mutex::default(),
         }
+    }
+
+    fn states(&self) -> io::Result<MutexGuard<'_, BTreeMap<String, Gate>>> {
+        self.states.lock().map_err(|_| lock_unavailable())
+    }
+
+    pub(super) fn operation(&self, group: &str) -> io::Result<Arc<Mutex<()>>> {
+        let mut operations = self.operations.lock().map_err(|_| lock_unavailable())?;
+        operations.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = operations.get(group).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        operations.insert(group.into(), Arc::downgrade(&lock));
+        Ok(lock)
     }
 
     fn open(&self, create: bool) -> io::Result<File> {
@@ -166,7 +189,7 @@ impl Connectors {
     }
 
     pub(super) fn recover(&self) -> io::Result<()> {
-        let mut states = self.states.lock().expect("connector states");
+        let mut states = self.states()?;
         let file = match self.open(false) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -188,13 +211,91 @@ impl Connectors {
         }
         Ok(())
     }
+
+    fn record(
+        &self,
+        states: &mut BTreeMap<String, Gate>,
+        event: Event,
+        retained: impl FnOnce(&BTreeMap<String, Gate>) -> io::Result<BTreeSet<String>>,
+    ) -> io::Result<()> {
+        let mut file = self.open(true)?;
+        if file.metadata()?.len() > MAX_JOURNAL_BYTES {
+            let mut keys = retained(states)?;
+            keys.insert(event.key.clone());
+            self.rotate(states, &keys, event.at)?;
+            states.retain(|key, _| keys.contains(key));
+            file = self.open(false)?;
+        }
+        append(&mut file, &event)?;
+        states.entry(event.key.clone()).or_default().apply(event);
+        Ok(())
+    }
+
+    /// An update journal can discard old events. This journal must carry drains, acks and pending
+    /// operations across rotation, so replace it atomically with a checkpoint of the current gates.
+    fn rotate(
+        &self,
+        states: &BTreeMap<String, Gate>,
+        keys: &BTreeSet<String>,
+        at: u64,
+    ) -> io::Result<()> {
+        let nonce = fresh_nonce().map_err(|_| io::Error::other("connector journal nonce"))?;
+        let temp = self.path.with_extension(format!("jsonl.{nonce}.tmp"));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        let result = (|| {
+            for (key, gate) in keys.iter().filter_map(|key| Some((key, states.get(key)?))) {
+                let action = if gate.drained {
+                    Action::Drain
+                } else if gate.ack.is_some() {
+                    Action::Undrain
+                } else {
+                    Action::None
+                };
+                if action != Action::None || gate.suppressed.is_some() {
+                    write_row(
+                        &mut file,
+                        &Event {
+                            at,
+                            key: key.clone(),
+                            action,
+                            suppressed: gate.suppressed,
+                            ack: gate.ack.clone(),
+                            pending: false,
+                        },
+                    )?;
+                }
+                if let Some(pending) = &gate.pending {
+                    write_row(&mut file, pending)?;
+                }
+            }
+            file.sync_all()?;
+            fs::rename(&temp, &self.path)?;
+            File::open(self.path.parent().expect("journal has a parent"))?.sync_all()
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    }
+}
+
+fn lock_unavailable() -> io::Error {
+    io::Error::other("connector lock unavailable")
+}
+
+fn write_row(file: &mut File, event: &Event) -> io::Result<()> {
+    let mut row = serde_json::to_vec(event)?;
+    row.push(b'\n');
+    file.write_all(&row)
 }
 
 fn append(file: &mut File, event: &Event) -> io::Result<()> {
-    let mut row = serde_json::to_vec(event)?;
-    row.push(b'\n');
     let len = file.metadata()?.len();
-    if let Err(error) = file.write_all(&row).and_then(|()| file.sync_data()) {
+    if let Err(error) = write_row(file, event).and_then(|()| file.sync_data()) {
         let _ = file.set_len(len);
         return Err(error);
     }
@@ -210,6 +311,10 @@ pub(super) struct Local {
 impl Groups {
     pub(super) fn local_connector(&self, record: &Record) -> Option<Local> {
         let kernel = self.kernel.lock().ok()?;
+        self.connector_in(record, &kernel)
+    }
+
+    fn connector_in(&self, record: &Record, kernel: &Kernel) -> Option<Local> {
         let services = crate::handlers::service_entries(kernel.entries());
         let (_, edge) = crate::handlers::node_edge(&services)?;
         let edge_record = edge.edge.as_ref()?;
@@ -256,28 +361,82 @@ impl Groups {
     }
 
     pub(super) fn connector_view(&self, local: &Local) -> Value {
-        let (drained, alert, ack) = self
+        let (alert, ack) = self
             .connectors
-            .states
-            .lock()
+            .states()
             .ok()
             .and_then(|states| {
                 states
                     .get(&local.key)
-                    .map(|gate| (gate.drained, gate.alert, gate.ack.clone()))
+                    .map(|gate| (gate.alert, gate.ack.clone()))
             })
             .unwrap_or_default();
-        let active = !drained
+        // The readiness exec checks the live instance's running state and its tunnel connection.
+        let drain_ack = ack.as_ref().is_some_and(|ack| ack.action == Action::Drain);
+        let stopped = drain_ack && self.connector_stopped(local);
+        let active = !stopped
             && local
                 .target
                 .as_ref()
                 .is_some_and(|target| self.exec.cloudflare_ready(target));
         let mut view =
             json!({"tunnelId": local.tunnel.tunnel_id, "active": active, "alert": alert});
-        if let Some(ack) = ack {
+        if let Some(ack) = ack
+            && (!drain_ack || stopped)
+        {
             view["ack"] = json!(ack);
         }
         view
+    }
+
+    fn record_connector(
+        &self,
+        states: &mut BTreeMap<String, Gate>,
+        event: Event,
+    ) -> io::Result<()> {
+        self.connectors.record(states, event, |states| {
+            let kernel = self.kernel.lock().map_err(|_| lock_unavailable())?;
+            let keys: BTreeSet<_> = kernel
+                .entries()
+                .iter()
+                .filter_map(group_record)
+                .filter_map(|record| self.connector_in(&record, &kernel).map(|local| local.key))
+                .collect();
+            let operations = self
+                .connectors
+                .operations
+                .lock()
+                .map_err(|_| lock_unavailable())?;
+            Ok(states
+                .iter()
+                .filter(|(key, gate)| {
+                    let Some((group, _)) = key.split_once('/') else {
+                        return false;
+                    };
+                    keys.contains(*key)
+                        || (gate.pending.is_some()
+                            && operations
+                                .get(group)
+                                .is_some_and(|lock| lock.strong_count() > 0))
+                })
+                .map(|(key, _)| key.clone())
+                .collect())
+        })
+    }
+
+    pub(super) fn connector_acknowledged(&self, local: &Local, id: &str, action: Action) -> bool {
+        let acknowledged = self.connectors.states().is_ok_and(|states| {
+            states
+                .get(&local.key)
+                .and_then(|gate| gate.ack.as_ref())
+                .is_some_and(|ack| ack.id == id && ack.action == action)
+        });
+        acknowledged && (action != Action::Drain || self.connector_stopped(local))
+    }
+
+    fn connector_stopped(&self, local: &Local) -> bool {
+        self.connector_state(local.target.as_ref())
+            .is_ok_and(|(_, state)| state.is_stopped())
     }
 
     pub(super) fn apply_rollout_connector(
@@ -286,8 +445,15 @@ impl Groups {
         id: &str,
         action: Action,
     ) -> io::Result<()> {
+        let operation = self.connectors.operation(&record.id)?;
+        let _operation = operation.lock().map_err(|_| lock_unavailable())?;
+        let local = self
+            .local_connector(record)
+            .ok_or_else(|| io::Error::other("group connector settings changed"))?;
+        self.recover_pending(&local)?;
         self.transition_connector(
             record,
+            &local,
             action,
             None,
             Some(Ack {
@@ -297,9 +463,11 @@ impl Groups {
         )
     }
 
+    /// The caller holds this group's operation lock. Status and unrelated writers stay independent.
     fn transition_connector(
         &self,
         record: &Record,
+        local: &Local,
         action: Action,
         suppressed: Option<Suppressed>,
         ack: Option<Ack>,
@@ -307,45 +475,35 @@ impl Groups {
         if action == Action::None && suppressed.is_none() {
             return Ok(());
         }
-        let _writes = self
-            .writes
-            .lock()
-            .map_err(|_| io::Error::other("connector lock unavailable"))?;
-        if ack.is_none()
-            && self
-                .rollouts
-                .latest(&record.id)?
-                .is_some_and(|event| event.status()["state"] == "begin")
         {
-            return Ok(());
+            let _writes = self.writes.lock().map_err(|_| lock_unavailable())?;
+            if ack.is_none()
+                && self
+                    .rollouts
+                    .latest(&record.id)?
+                    .is_some_and(|event| event.status()["state"] == "begin")
+            {
+                return Ok(());
+            }
+            if self
+                .local_connector(record)
+                .is_none_or(|current| current.key != local.key)
+            {
+                return Err(io::Error::other("group connector settings changed"));
+            }
         }
-        let local = self
-            .local_connector(record)
-            .ok_or_else(|| io::Error::other("group connector settings changed"))?;
-        let mut states = self
+        let (drained, prior, previous_suppressed) = self
             .connectors
-            .states
-            .lock()
-            .map_err(|_| io::Error::other("connector lock unavailable"))?;
-        let gate = states.entry(local.key.clone()).or_default();
-        if ack.is_some() && gate.ack == ack {
+            .states()?
+            .get(&local.key)
+            .map(|gate| (gate.drained, gate.ack.clone(), gate.suppressed))
+            .unwrap_or_default();
+        if action == Action::None && previous_suppressed == suppressed {
             return Ok(());
         }
-        if let Some(ack) = &ack
-            && action == Action::Undrain
-            && (!gate.drained || gate.ack.as_ref().is_none_or(|prior| prior.id != ack.id))
-        {
-            return Err(io::Error::other(
-                "the rollout does not hold the connector drain",
-            ));
-        }
-        if action == Action::None && (suppressed.is_none() || gate.suppressed == suppressed) {
-            return Ok(());
-        }
-        let mut file = self.connectors.open(true)?;
         let mut event = Event {
             at: (self.clock)(),
-            key: local.key,
+            key: local.key.clone(),
             action,
             suppressed,
             ack,
@@ -353,9 +511,23 @@ impl Groups {
         };
         if action != Action::None {
             let (changer, seen) = self.connector_state(local.target.as_ref())?;
+            let acknowledged = event.ack.is_some() && event.ack == prior;
+            if acknowledged && reached(&seen, action) {
+                return Ok(());
+            }
+            if let Some(ack) = &event.ack
+                && action == Action::Undrain
+                && !acknowledged
+                && ((drained && prior.as_ref().is_none_or(|prior| prior.id != ack.id))
+                    || (!drained && !seen.is_running()))
+            {
+                return Err(io::Error::other(
+                    "the rollout does not hold the connector drain",
+                ));
+            }
             let desired = match action {
                 Action::Drain if seen.is_running() => Some(StateAction::Stop),
-                Action::Drain if seen.is_stopped() && gate.drained => None,
+                Action::Drain if seen.is_stopped() && drained => None,
                 Action::Undrain if seen.is_stopped() => Some(StateAction::Start),
                 Action::Undrain if seen.is_running() => None,
                 _ => {
@@ -366,8 +538,7 @@ impl Groups {
             };
             if let Some(desired) = desired {
                 event.pending = true;
-                append(&mut file, &event)?;
-                gate.apply(event.clone());
+                self.record_connector(&mut *self.connectors.states()?, event.clone())?;
                 let updated = changer
                     .change(&seen, desired)
                     .map_err(|_| io::Error::other("group connector state change failed"))?;
@@ -379,9 +550,7 @@ impl Groups {
                 event.pending = false;
             }
         }
-        append(&mut file, &event)?;
-        gate.apply(event);
-        Ok(())
+        self.record_connector(&mut *self.connectors.states()?, event)
     }
 
     fn connector_state(
@@ -404,15 +573,12 @@ impl Groups {
     }
 
     fn recover_pending(&self, local: &Local) -> io::Result<()> {
-        let mut states = self
+        let Some(mut event) = self
             .connectors
-            .states
-            .lock()
-            .map_err(|_| io::Error::other("connector lock unavailable"))?;
-        let Some(gate) = states.get_mut(&local.key) else {
-            return Ok(());
-        };
-        let Some(mut event) = gate.pending.clone() else {
+            .states()?
+            .get(&local.key)
+            .and_then(|gate| gate.pending.clone())
+        else {
             return Ok(());
         };
         let (_, seen) = self.connector_state(local.target.as_ref())?;
@@ -435,9 +601,7 @@ impl Groups {
         }
         event.pending = false;
         event.at = (self.clock)();
-        append(&mut self.connectors.open(true)?, &event)?;
-        gate.apply(event);
-        Ok(())
+        self.record_connector(&mut *self.connectors.states()?, event)
     }
 
     pub(crate) fn spawn_connector_monitor(self: &Arc<Self>) -> io::Result<()> {
@@ -478,7 +642,6 @@ impl Groups {
         let Some(member) = record.members.iter().find(|member| member.node == node) else {
             return Ok(());
         };
-        self.recover_pending(local)?;
         let digest = record.digest();
         let peers: Vec<_> = record
             .members
@@ -493,6 +656,11 @@ impl Groups {
                 .ok()
                 .filter(|value| value["id"] == record.id && value["digest"] == shared)
         };
+        let operation = self.connectors.operation(&record.id)?;
+        let Ok(_operation) = operation.try_lock() else {
+            return Ok(());
+        };
+        self.recover_pending(local)?;
         let local_rollout = if record.coordinator == node {
             self.rollouts
                 .latest(&record.id)?
@@ -517,23 +685,21 @@ impl Groups {
             && command.action != Action::None
             && let Some(id) = rollout["id"].as_str()
         {
-            return self.apply_rollout_connector(record, id, command.action);
+            return self.transition_connector(
+                record,
+                local,
+                command.action,
+                None,
+                Some(Ack {
+                    id: id.into(),
+                    action: command.action,
+                }),
+            );
         }
-        // Keep an outstanding rollout drain if its coordinator cannot be verified.
-        let Some(rollout) = rollout else {
-            if !self
-                .connectors
-                .states
-                .lock()
-                .map_err(|_| io::Error::other("connector lock unavailable"))?
-                .get(&local.key)
-                .is_some_and(|gate| gate.drained && gate.ack.is_some())
-            {
-                self.observe_connector(record, local, member, &digest, Peer::Unreachable, false)?;
-            }
-            return Ok(());
-        };
-        let peer = if peers.iter().enumerate().any(|(index, peer)| {
+        // Without verified coordinator state, permit local recovery and suppress new self-drains.
+        let peer = if rollout.is_none() {
+            Peer::Unreachable
+        } else if peers.iter().enumerate().any(|(index, peer)| {
             observed(index).is_some_and(|reply| active_peer(peer, reply, &local.tunnel.tunnel_id))
         }) {
             Peer::Active
@@ -542,14 +708,7 @@ impl Groups {
         } else {
             Peer::Inactive
         };
-        self.observe_connector(
-            record,
-            local,
-            member,
-            &digest,
-            peer,
-            rollout["state"] == "begin",
-        )
+        self.observe_connector(record, local, member, &digest, peer, active)
     }
 
     fn observe_connector(
@@ -567,15 +726,39 @@ impl Groups {
             .ok()
             .and_then(|kernel| local_service(&kernel, member));
         let view = self.observe(member, digest, service);
+        let healthy = view["healthy"].as_bool();
+        let changing = rollout_active || view["updating"] == true;
+        let running = if let Some(target) = &local.target {
+            self.connector_state(Some(target))?.1.is_running()
+        } else {
+            false
+        };
         let (action, suppressed) = {
-            let mut states = self
-                .connectors
-                .states
-                .lock()
-                .map_err(|_| io::Error::other("connector lock unavailable"))?;
+            let mut states = self.connectors.states()?;
             let gate = states.entry(local.key.clone()).or_default();
-            match view["healthy"].as_bool() {
-                Some(healthy) => gate.observe(healthy, peer, rollout_active),
+            if gate.drained && running {
+                if !changing && healthy == Some(false) && peer == Peer::Active {
+                    // Incus autostart or a manual start bypassed the drain.
+                    drop(states);
+                    return self.transition_connector(record, local, Action::Drain, None, None);
+                }
+                if healthy == Some(true) || peer != Peer::Active {
+                    // The connector already serves. Clear the stale drain without starting anything.
+                    return self.record_connector(
+                        &mut states,
+                        Event {
+                            at: (self.clock)(),
+                            key: local.key.clone(),
+                            action: Action::Undrain,
+                            suppressed: None,
+                            ack: None,
+                            pending: false,
+                        },
+                    );
+                }
+            }
+            match healthy {
+                Some(healthy) => gate.observe(healthy, peer, changing),
                 None => {
                     gate.passes = 0;
                     gate.failures = 0;
@@ -583,7 +766,7 @@ impl Groups {
                 }
             }
         };
-        self.transition_connector(record, action, suppressed, None)
+        self.transition_connector(record, local, action, suppressed, None)
     }
 }
 
@@ -608,6 +791,27 @@ pub(super) fn active_peer(member: &Member, reply: &Value, tunnel_id: &str) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::group::rollout::integration::{CONNECTOR, Rig};
+    use arca_netproject::PROJECT;
+    use std::sync::atomic::Ordering;
+
+    const ROLLOUT: &str = "rollout";
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(fresh_nonce().unwrap());
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn apply(gate: &mut Gate, action: Action) {
         gate.apply(Event {
@@ -684,16 +888,104 @@ mod tests {
     }
 
     #[test]
+    fn a_rollout_drained_member_recovers_after_two_healthy_probes_without_its_coordinator() {
+        let rig = Rig::new(false);
+        let local = rig.groups.local_connector(&rig.record).unwrap();
+        let probe = || {
+            rig.groups
+                .probe_connector(&rig.record, rig.local_node, &local)
+                .unwrap();
+        };
+        probe(); // A healthy observation before the drain cannot count toward its recovery.
+        rig.groups
+            .apply_rollout_connector(&rig.record, ROLLOUT, Action::Drain)
+            .unwrap();
+        assert!(
+            rig.groups
+                .connector_acknowledged(&local, ROLLOUT, Action::Drain)
+        );
+        rig.set_peer_reachable(false);
+        for _ in 1..PASS_THRESHOLD {
+            probe();
+            assert!(rig.groups.connector_stopped(&local));
+        }
+        probe();
+        rig.script_ready([0]);
+        assert_eq!(rig.groups.connector_view(&local)["active"], true);
+        assert!(!rig.groups.connectors.states().unwrap()[&local.key].drained);
+        assert_eq!(
+            rig.fake.state_actions(PROJECT, CONNECTOR),
+            ["stop", "start"]
+        );
+    }
+
+    #[test]
+    fn an_external_start_is_drained_again_when_the_member_is_unhealthy_and_a_peer_is_active() {
+        let rig = Rig::new(true);
+        let local = rig.groups.local_connector(&rig.record).unwrap();
+        rig.groups
+            .apply_rollout_connector(&rig.record, ROLLOUT, Action::Drain)
+            .unwrap();
+        rig.fake.set_instance_status(PROJECT, CONNECTOR, "Running");
+        rig.healthy.store(false, Ordering::Relaxed);
+        rig.groups
+            .probe_connector(&rig.record, rig.local_node, &local)
+            .unwrap();
+        assert!(rig.groups.connector_stopped(&local));
+        assert!(rig.groups.connectors.states().unwrap()[&local.key].drained);
+        assert_eq!(rig.fake.state_actions(PROJECT, CONNECTOR), ["stop", "stop"]);
+    }
+
+    #[test]
+    fn an_external_start_on_a_healthy_member_is_active_and_clears_the_stale_drain() {
+        let rig = Rig::new(true);
+        let local = rig.groups.local_connector(&rig.record).unwrap();
+        rig.groups
+            .apply_rollout_connector(&rig.record, ROLLOUT, Action::Drain)
+            .unwrap();
+        rig.fake.set_instance_status(PROJECT, CONNECTOR, "Running");
+        rig.script_ready([0, 0]);
+        let view = rig.groups.connector_view(&local);
+        assert_eq!(view["active"], true);
+        assert!(view.get("ack").is_none());
+        rig.groups
+            .probe_connector(&rig.record, rig.local_node, &local)
+            .unwrap();
+        assert!(!rig.groups.connectors.states().unwrap()[&local.key].drained);
+        assert_eq!(rig.groups.connector_view(&local)["active"], true);
+        assert_eq!(rig.fake.state_actions(PROJECT, CONNECTOR), ["stop"]);
+    }
+
+    #[test]
+    fn a_pending_connector_stop_leaves_writes_and_connector_status_available() {
+        let rig = Rig::new(true);
+        let operation = rig.fake.hold_state(PROJECT, CONNECTOR);
+        let groups = &rig.groups;
+        let local = groups.local_connector(&rig.record).unwrap();
+        thread::scope(|scope| {
+            let worker =
+                scope.spawn(|| groups.apply_rollout_connector(&rig.record, ROLLOUT, Action::Drain));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while rig.fake.state_actions(PROJECT, CONNECTOR).is_empty() && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let sent = !rig.fake.state_actions(PROJECT, CONNECTOR).is_empty();
+            let writes_free = groups.writes.try_lock().is_ok();
+            let states_free = groups.connectors.states.try_lock().is_ok();
+            let status = states_free.then(|| groups.connector_view(&local));
+            rig.fake.release_operation(&operation);
+            worker.join().unwrap().unwrap();
+
+            assert!(sent && writes_free && states_free);
+            assert_eq!(status.unwrap()["active"], false);
+        });
+    }
+
+    #[test]
     fn connector_journal_requires_a_regular_private_file_and_recovers_a_drain() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        struct Scratch(PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let scratch = Scratch(std::env::temp_dir().join(fresh_nonce().unwrap()));
-        std::fs::create_dir(&scratch.0).unwrap();
+        let scratch = Scratch::new();
         let journal = Connectors::new(&scratch.0);
         symlink(scratch.0.join("target"), &journal.path).unwrap();
         assert!(journal.open(true).is_err());
@@ -722,5 +1014,55 @@ mod tests {
         );
         std::fs::set_permissions(&journal.path, std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(journal.open(false).is_err());
+    }
+
+    #[test]
+    fn connector_journal_rotation_keeps_live_drains_and_pending_operations() {
+        let scratch = Scratch::new();
+        let journal = Connectors::new(&scratch.0);
+        let event = |key: &str, action, pending| Event {
+            at: 1,
+            key: key.into(),
+            action,
+            suppressed: None,
+            ack: Some(Ack {
+                id: ROLLOUT.into(),
+                action,
+            }),
+            pending,
+        };
+        {
+            let mut states = journal.states().unwrap();
+            let retain_all = |states: &BTreeMap<String, Gate>| Ok(states.keys().cloned().collect());
+            for prior in [
+                event("live", Action::Drain, false),
+                event("live", Action::Undrain, true),
+                event("retired", Action::Drain, false),
+            ] {
+                journal.record(&mut states, prior, retain_all).unwrap();
+            }
+            journal
+                .open(false)
+                .unwrap()
+                .set_len(MAX_JOURNAL_BYTES + 1)
+                .unwrap();
+            journal
+                .record(&mut states, event("new", Action::Drain, false), |_| {
+                    Ok(BTreeSet::from(["live".into()]))
+                })
+                .unwrap();
+        }
+        let recovered = Connectors::new(&scratch.0);
+        recovered.recover().unwrap();
+        let states = recovered.states().unwrap();
+        assert_eq!(
+            states.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["live", "new"]
+        );
+        let live = &states["live"];
+        assert!(live.drained);
+        assert_eq!(live.ack, event("live", Action::Drain, false).ack);
+        assert_eq!(live.pending.as_ref().unwrap().action, Action::Undrain);
+        assert!(recovered.open(false).unwrap().metadata().unwrap().len() < 1024);
     }
 }

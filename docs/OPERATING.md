@@ -6639,7 +6639,8 @@ Run `ingress_sync` on each member to link its connector to the isolated edge lis
 public routes targeting the local group service. The origin name must resolve to the local edge from
 each connector. Set `originHost` if the edge is reachable under a name other than the default `arca-edge`.
 Configure matching public hostnames on every member. Remove the public routes and synchronize DNS
-before replacing the tunnel or transferring its ownership.
+before replacing the tunnel or transferring its ownership. An explicit `groupTunnels: []` replaces
+the configured list with an empty list. Omitting `groupTunnels` keeps the existing list.
 
 For mesh retry, name each relevant `fabric.mesh.peers` entry with the peer's node ID and give it a
 `/32` address in `allowedIps`. Each member must serve or forward the route's backend port on its
@@ -6651,11 +6652,14 @@ Arca checks the declared workload health about every five seconds. Three consecu
 the local connector only when a peer reports a healthy workload and a ready connector on the same tunnel.
 The readiness check uses cloudflared's local metrics listener on port 20241. If Arca cannot verify an
 active peer, the local connector stays on. After two consecutive passes Arca restarts a connector it
-drained. `group_status` shows the local connector readiness and alert flag, and
-`group-connectors.jsonl` records transitions and suppressed drains. During a rollout the coordinator
+drained. This also applies to a rollout drain when the member cannot verify the coordinator's rollout
+state and its local update has finished. `group_status` shows the local connector readiness and alert
+flag. `group-connectors.jsonl` records transitions and suppressed drains. During a rollout the coordinator
 drains each connector before calling `service_update` and undrains it after the new or restored digest
-settles healthy. The linked members read and acknowledge those steps through `group_status`, and the
-coordinator records them in `group-rollouts.jsonl`.
+settles healthy. In `group_status`, `connector.ack` gives the rollout ID and the last acknowledged
+`connector_drain` or `connector_undrain` action. A drain acknowledgement requires Incus to confirm
+the connector is stopped. The coordinator waits for `connector.active` after undraining before moving
+on, and records the steps in `group-rollouts.jsonl`.
 
 ### `route_add`, `route_remove`, `route_list`
 

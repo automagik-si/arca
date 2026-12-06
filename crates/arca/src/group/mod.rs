@@ -454,8 +454,16 @@ impl Groups {
     }
 
     pub(crate) fn recover(&self) -> std::io::Result<()> {
-        self.rollouts.interrupt((self.clock)())?;
-        self.connectors.recover()
+        self.rollouts.interrupt((self.clock)()).map_err(|error| {
+            std::io::Error::other(format!(
+                "the group rollout journal could not be recovered: {error}"
+            ))
+        })?;
+        self.connectors.recover().map_err(|error| {
+            std::io::Error::other(format!(
+                "the group connector journal could not be recovered: {error}"
+            ))
+        })
     }
 }
 

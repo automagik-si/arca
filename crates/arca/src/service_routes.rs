@@ -357,8 +357,14 @@ impl ServiceHandler {
             }
             if let Some((group, owner)) = new_group {
                 record.cloudflare_removals.remove(hostname);
-                if let Some(removals) = record.group_cloudflare_removals.get_mut(&group) {
+                if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                    record.group_cloudflare_removals.entry(group)
+                {
+                    let removals = entry.get_mut();
                     removals.remove(hostname);
+                    if removals.is_empty() {
+                        entry.remove();
+                    }
                 }
                 sync |= owner;
             } else if record.cloudflare.is_some() {
@@ -371,6 +377,11 @@ impl ServiceHandler {
                     || is_public
                     || !record.cloudflare_removals.is_empty();
             }
+            sync |= self.verb == "route_remove"
+                && record
+                    .group_cloudflare_removals
+                    .values()
+                    .any(|removals| !removals.is_empty());
         }
         let old_route = hostname.as_deref().and_then(|name| before.find(name));
         let new_route = hostname.as_deref().and_then(|name| record.find(name));

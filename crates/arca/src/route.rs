@@ -571,6 +571,8 @@ fn render(
     routes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
     routes.dedup_by(|a, b| a.hostname == b.hostname);
     let node_tunnel = record.cloudflare.as_ref().filter(|config| config.ok());
+    let node_listener =
+        node_tunnel.map(|node| (node.tunnel_port, node.connector_address(incoming)));
     let needs_health_listener = !routes.is_empty()
         && !routes.iter().any(|route| match route.reach {
             Reach::Private | Reach::Lan => true,
@@ -631,27 +633,21 @@ fn render(
             route.port,
             route.reach.as_str()
         ));
-        let tunnel = record
-            .group_tunnel(route)
+        let group = record.group_tunnel(route);
+        let tunnel = group
             .map(|group| (group.tunnel_port, group.connector_address(incoming)))
-            .or_else(|| {
-                node_tunnel.map(|node| (node.tunnel_port, node.connector_address(incoming)))
-            });
+            .or(node_listener);
         if route.reach == Reach::Public
             && let Some((port, connector)) = tunnel
         {
-            writeln!(out, "http://{}:{port} {{", route.hostname).expect("writing to a String");
-            if let Some(edge) = edge {
-                writeln!(out, "\tbind {edge}").expect("writing to a String");
+            tunnel_proxy(&mut out, route, port, edge, connector);
+            // The old node CNAME can remain live until Cloudflare accepts the group DNS update.
+            if group.is_some_and(|group| group.owner)
+                && let Some((port, Some(connector))) = node_listener
+            {
+                out.push('\n');
+                tunnel_proxy(&mut out, route, port, edge, Some(connector));
             }
-            if let Some((_, address)) = edge.zip(connector) {
-                writeln!(out, "\t@not_tunnel not remote_ip {address}/32")
-                    .expect("writing to a String");
-                proxy(&mut out, route, Some("@not_tunnel"));
-            } else {
-                out.push_str("\trespond 403\n\theader -Server\n");
-            }
-            out.push_str("}\n");
             continue;
         }
         writeln!(out, "{} {{", route.hostname).expect("writing to a String");
@@ -680,6 +676,26 @@ fn render(
         out.push_str("}\n");
     }
     out
+}
+
+fn tunnel_proxy(
+    out: &mut String,
+    route: &Route,
+    port: u16,
+    edge: Option<Ipv4Addr>,
+    connector: Option<Ipv4Addr>,
+) {
+    writeln!(out, "http://{}:{port} {{", route.hostname).expect("writing to a String");
+    if let Some(edge) = edge {
+        writeln!(out, "\tbind {edge}").expect("writing to a String");
+    }
+    if let Some((_, address)) = edge.zip(connector) {
+        writeln!(out, "\t@not_tunnel not remote_ip {address}/32").expect("writing to a String");
+        proxy(out, route, Some("@not_tunnel"));
+    } else {
+        out.push_str("\trespond 403\n\theader -Server\n");
+    }
+    out.push_str("}\n");
 }
 
 fn proxy(out: &mut String, route: &Route, guard: Option<&str>) {
@@ -808,6 +824,54 @@ mod tests {
         assert!(!missing.contains("reverse_proxy"));
         record.group_tunnels[0].tunnel_port = 443;
         assert!(!service_caddyfile(&record, &[], "192.0.2.20").contains("app.example.com"));
+    }
+
+    #[test]
+    fn group_owner_can_serve_a_migrating_hostname_through_its_node_connector() {
+        let mut public = route("app.example.com", Reach::Public);
+        public.group = Some("web".into());
+        let mut group = group_tunnel();
+        group.owner = true;
+        let node = CloudflareIngress {
+            account_id: "a".repeat(32),
+            tunnel_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+            tunnel_service: "node-tunnel".into(),
+            tunnel_port: 8080,
+            node_tag: "node".into(),
+        };
+        let grants = [
+            ServiceGrant {
+                consumer: group.tunnel_service.clone(),
+                address: "192.0.2.15".into(),
+                port: group.tunnel_port,
+                uuid: String::new(),
+                provider_uuid: String::new(),
+            },
+            ServiceGrant {
+                consumer: node.tunnel_service.clone(),
+                address: "192.0.2.16".into(),
+                port: node.tunnel_port,
+                uuid: String::new(),
+                provider_uuid: String::new(),
+            },
+        ];
+        let mut record = EdgeRecord {
+            routes: vec![public],
+            group_tunnels: vec![group],
+            cloudflare: Some(node),
+            ..Default::default()
+        };
+        let text = service_caddyfile(&record, &grants, "192.0.2.20");
+        for (port, address) in [(9080, "192.0.2.15"), (8080, "192.0.2.16")] {
+            assert!(text.contains(&format!(
+                "http://app.example.com:{port} {{\n\tbind 192.0.2.20\n\t@not_tunnel not remote_ip {address}/32\n\trespond @not_tunnel 403\n\treverse_proxy"
+            )));
+        }
+        let unlinked = service_caddyfile(&record, &grants[..1], "192.0.2.20");
+        assert!(!unlinked.contains("app.example.com:8080"));
+        record.group_tunnels[0].owner = false;
+        let replica = service_caddyfile(&record, &grants, "192.0.2.20");
+        assert!(!replica.contains("app.example.com:8080"));
     }
 
     #[test]
