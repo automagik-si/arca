@@ -399,7 +399,14 @@ fn fabric_check_and_status_are_read_only_and_report_key_modes_and_probe_errors()
     }
     for mode in [0o600, 0o640, 0o400, 0o440] {
         fs::set_permissions(&storage_key, fs::Permissions::from_mode(mode)).unwrap();
-        assert_eq!(run(&["check"]).status.code(), Some(0), "mode {mode:04o}");
+        let output = run(&["check"]);
+        assert_eq!(output.status.code(), Some(0), "mode {mode:04o}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(&format!("key file mode {mode:04o}")));
+        assert!(stdout.contains("key file absent"));
+        if mode == 0o640 {
+            assert!(!stdout.contains("key file mode 0600"));
+        }
     }
     fs::set_permissions(&storage_key, fs::Permissions::from_mode(0o600)).unwrap();
 

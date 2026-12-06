@@ -37,14 +37,14 @@ pub fn fabric(args: &[String]) -> Result<Option<Value>, Failure> {
         let mesh_key = check_key(FabricPlane::Mesh, &fabric.mesh)?;
         let render = flags.switch("render");
         if flags.switch("json") {
-            let summary = |plane: &FabricPlaneConfig, key_present| {
+            let summary = |plane: &FabricPlaneConfig, key_mode: Option<u32>| {
                 let mut report = json!({
                     "interface": plane.interface,
                     "address": plane.address,
                     "mtu": plane.mtu,
                     "listenPort": plane.listen_port,
                     "peerCount": plane.peers.len(),
-                    "keyFilePresent": key_present,
+                    "keyFilePresent": key_mode.is_some(),
                 });
                 if render {
                     report["rendered"] = json!(render_plane_config(plane));
@@ -64,14 +64,13 @@ pub fn fabric(args: &[String]) -> Result<Option<Value>, Failure> {
                 render_plane_config(&fabric.mesh)
             );
         } else {
-            for (role, plane, key_present) in [
+            for (role, plane, key_mode) in [
                 (FabricPlane::Storage, &fabric.storage, storage_key),
                 (FabricPlane::Mesh, &fabric.mesh, mesh_key),
             ] {
-                let key = if key_present {
-                    "key file mode 0600"
-                } else {
-                    "key file absent"
+                let key = match key_mode {
+                    Some(mode) => format!("key file mode {mode:04o}"),
+                    None => "key file absent".to_owned(),
                 };
                 println!(
                     "{} {} {} MTU {} UDP {} · {} peers · {key}",
@@ -106,16 +105,20 @@ pub fn fabric(args: &[String]) -> Result<Option<Value>, Failure> {
     Ok(None)
 }
 
-fn check_key(role: FabricPlane, plane: &FabricPlaneConfig) -> Result<bool, Failure> {
+fn check_key(role: FabricPlane, plane: &FabricPlaneConfig) -> Result<Option<u32>, Failure> {
     match fs::metadata(&plane.private_key_file) {
-        Ok(metadata) if metadata.is_file() && metadata.permissions().mode() & 0o7027 == 0 => {
-            Ok(true)
+        Ok(metadata) => {
+            let mode = metadata.permissions().mode() & 0o7777;
+            if metadata.is_file() && mode & 0o7027 == 0 {
+                Ok(Some(mode))
+            } else {
+                Err(Failure::Config(format!(
+                    "fabric.{}.privateKeyFile must be a regular file without special bits, group-write or world permissions",
+                    role.label()
+                )))
+            }
         }
-        Ok(_) => Err(Failure::Config(format!(
-            "fabric.{}.privateKeyFile must be a regular file without special bits, group-write or world permissions",
-            role.label()
-        ))),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(Failure::Runtime(format!(
             "cannot inspect fabric.{}.privateKeyFile ({})",
             role.label(),
