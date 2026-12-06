@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.89.0 (2026-12-06)
+
+- feat(ingress): per-group Cloudflare tunnels, health-gated connectors, and Caddy mesh retry buffer (#477)
+
 ## 0.88.0 (2026-12-06)
 
 - feat(ha): declarative dual-10GbE WireGuard fabric, arca-link LAN hints, and witness client hardening (#475)
