@@ -1286,6 +1286,7 @@ fn source_template(kind: &str, image: &str, digest: Option<&str>) -> service::Te
         connector: None,
         update: None,
         app_update: None,
+        inference: false,
     }
 }
 

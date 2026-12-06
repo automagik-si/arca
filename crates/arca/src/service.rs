@@ -1896,6 +1896,11 @@ pub struct Template {
     /// kind sets it. Its own name, apart from `update`, which is a virtual machine's pinned version.
     #[serde(default)]
     pub app_update: Option<crate::app_formula::AppUpdate>,
+    /// Marks an inference-engine template: its replica may hold a KV cache. `replica_signals` reports
+    /// `kv_cache_usage_pct` not applicable only on a replica whose template does not say `true` and whose host config
+    /// attaches no GPU or other passthrough device; on any other it is missing, never filled in.
+    #[serde(default)]
+    pub inference: bool,
 }
 
 /// The port the node checks after starting a container during an image update.

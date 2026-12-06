@@ -43,6 +43,79 @@ fn group_status_is_a_linked_viewer_read_and_membership_writes_are_proposable() {
 }
 
 #[test]
+fn replica_signals_is_a_local_viewer_read_that_takes_only_filters() {
+    let read = verb("replica_signals").unwrap();
+    assert!(may_call(Scope::Viewer, read));
+    assert!(read.read_only_hint());
+    assert!(!read.writes && !read.destructive);
+    // Its rows are the answering node's own host readings: a linked node answers for its own replicas.
+    assert!(read.takes_node());
+    let params = (read.params)();
+    assert_eq!(params["additionalProperties"], false);
+    for ok in [
+        json!({}),
+        json!({"service": "web"}),
+        json!({"group": "web", "tenant": "abcdefgh"}),
+        json!({"service": "web", "group": "web", "tenant": "abcdefgh"}),
+    ] {
+        assert!(conforms(&params, &ok).is_ok(), "{ok}");
+    }
+    // No guest, engine or caller figure can be handed in: every metric name is an unknown field.
+    for metric in [
+        "kv_cache_usage_pct",
+        "prefix_cache_hit_ratio",
+        "cgroup_memory_psi_some_avg10",
+        "replica_rss_watermark_ratio",
+        "cgroup_cpu_throttled_ratio",
+        "replica_drain_state",
+        "signals",
+        "vramBytes",
+        "ttftMs",
+    ] {
+        let args = json!({ metric: 1 });
+        assert!(conforms(&params, &args).is_err(), "{metric}");
+    }
+    for bad in [
+        json!({"service": "Web"}),
+        json!({"group": ""}),
+        json!({"tenant": "tenant-1"}),
+        json!({"service": 1}),
+    ] {
+        assert!(conforms(&params, &bad).is_err(), "{bad}");
+    }
+    // The result never carries a KV or prefix-cache value: both are null by schema.
+    let result = (read.result)();
+    let row = json!({
+        "replica": "web", "service": "web", "project": "arcak-svc", "backend": "container",
+        "source": "node_cross_checked", "measuredAt": "2026-01-01T00:00:00.000Z",
+        "signals": {
+            "cgroup_memory_psi_some_avg10": {"status": "present", "value": 1.5, "source": "node_cross_checked", "measuredAt": "2026-01-01T00:00:00.000Z"},
+            "replica_rss_watermark_ratio": {"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": "2026-01-01T00:00:00.000Z", "reason": "unbounded_memory_max"},
+            "cgroup_cpu_throttled_ratio": {"status": "present", "value": 0.0, "source": "node_cross_checked", "measuredAt": "2026-01-01T00:00:00.000Z"},
+            "kv_cache_usage_pct": {"status": "not_applicable", "value": null, "source": "node_cross_checked", "measuredAt": "2026-01-01T00:00:00.000Z", "reason": "not_kv_capable"},
+            "prefix_cache_hit_ratio": {"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": "2026-01-01T00:00:00.000Z", "reason": "no_trusted_source"},
+            "replica_drain_state": {"status": "present", "value": "serving", "source": "node_cross_checked", "measuredAt": "2026-01-01T00:00:00.000Z"}
+        }
+    });
+    let answer = json!({"maxAgeSeconds": 15, "replicas": [row.clone()]});
+    assert!(conforms(&result, &answer).is_ok());
+    for (signal, value) in [
+        ("kv_cache_usage_pct", json!(42.0)),
+        ("prefix_cache_hit_ratio", json!(0.9)),
+    ] {
+        let mut forged = answer.clone();
+        forged["replicas"][0]["signals"][signal]["value"] = value;
+        assert!(conforms(&result, &forged).is_err(), "{signal}");
+    }
+    let mut present_prefix = answer.clone();
+    present_prefix["replicas"][0]["signals"]["prefix_cache_hit_ratio"]["status"] = json!("present");
+    assert!(conforms(&result, &present_prefix).is_err());
+    let mut guest = answer;
+    guest["replicas"][0]["source"] = json!("guest_self_reported");
+    assert!(conforms(&result, &guest).is_err());
+}
+
+#[test]
 fn edge_tailnet_configuration_schema_checks_names_and_clear_values() {
     let configure = verb("edge_tailnet_configure").unwrap();
     let params = (configure.params)();
@@ -109,6 +182,7 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "service_list",
             "service_status",
             "group_status",
+            "replica_signals",
             "group_update",
             "group_create",
             "group_remove",
@@ -239,6 +313,7 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
         ("service_list", VerbClass::L, Scope::Viewer, false, false),
         ("service_status", VerbClass::L, Scope::Viewer, false, false),
         ("group_status", VerbClass::L, Scope::Viewer, false, false),
+        ("replica_signals", VerbClass::L, Scope::Viewer, false, false),
         ("group_update", VerbClass::L, Scope::Doctor, true, false),
         ("group_create", VerbClass::L, Scope::Doctor, true, false),
         ("group_remove", VerbClass::L, Scope::Doctor, true, false),

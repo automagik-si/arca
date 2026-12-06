@@ -790,6 +790,11 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         ))
         .chain(service_handlers)
         .chain(groups.handlers())
+        // Each local replica's host-measured signals: a read of the node's records, cgroups and Incus.
+        .chain(std::iter::once(
+            crate::replica_signals::ReplicaSignals::new(kernel.clone(), &cfg, clock.clone())
+                .handler(),
+        ))
         .chain(crate::registry::registry_handlers(Arc::new(cfg.clone())))
         .chain(crate::handlers::tenant_handlers(
             kernel.clone(),

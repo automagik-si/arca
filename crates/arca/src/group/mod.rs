@@ -246,6 +246,23 @@ pub(crate) fn ingress_member(
     })
 }
 
+/// The service of this node's member of the group `name` in `tenant` (the node's own project when `None`), from the
+/// group record alone. `group_status`'s refusals when the node holds no such record, or is not a member in that tenant.
+pub(crate) fn local_member_service(
+    entries: &[Entry],
+    node: NodeId,
+    tenant: Option<&str>,
+    name: &str,
+) -> Result<String, CallError> {
+    let id = entry_id(tenant, name);
+    let record = entries
+        .iter()
+        .find(|entry| entry.id == id)
+        .and_then(group_record)
+        .ok_or_else(missing_group)?;
+    Ok(record.member(node, tenant)?.service.clone())
+}
+
 fn record_busy() -> CallError {
     refusal(
         GROUP_BUSY,

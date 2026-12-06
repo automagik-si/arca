@@ -67,6 +67,7 @@ mod passkey_change;
 pub mod peer_sync;
 pub(crate) mod reach;
 pub mod registry;
+pub mod replica_signals;
 pub mod route;
 pub mod runners;
 pub mod self_update;

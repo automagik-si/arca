@@ -8617,6 +8617,403 @@
       "x-arca-writes": false
     },
     {
+      "name": "replica_signals",
+      "params": [
+        {
+          "name": "group",
+          "required": false,
+          "schema": {
+            "description": "Only the local member of this redundancy group.",
+            "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "node",
+          "required": false,
+          "schema": {
+            "description": "Ask a linked node instead of this kernel: the name of one of its linked hosts (arca_status lists them under approval.linkedHosts). Your own access is checked here first; the call then runs on that node and its answer comes back as that node gave it, with linkedNode naming it (a proposal waits on that node, and this kernel's approval page shows it with the node named). A name that is not linked, or a node that does not answer, is an error, never this kernel's answer. Absent: this kernel.",
+            "maxLength": 253,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "service",
+          "required": false,
+          "schema": {
+            "description": "Only this service's replica.",
+            "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "tenant",
+          "required": false,
+          "schema": {
+            "description": "Optional. The tenant to act in: the verb then sees and changes only that tenant's project. Left out, it acts in the token's bound tenant, or in the node's own project when the token has no tenant binding. A node without kernel.tenants has no tenants.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "maxAgeSeconds": {
+              "description": "The staleness bound: a host reading older than this is reported missing as stale.",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "replicas": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "backend": {
+                    "enum": [
+                      "container",
+                      "virtual-machine",
+                      "firecracker"
+                    ],
+                    "type": "string"
+                  },
+                  "measuredAt": {
+                    "type": "string"
+                  },
+                  "project": {
+                    "type": "string"
+                  },
+                  "replica": {
+                    "description": "The replica's host instance: its Incus instance or Firecracker jail.",
+                    "type": "string"
+                  },
+                  "service": {
+                    "description": "The service the replica serves.",
+                    "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+                    "type": "string"
+                  },
+                  "signals": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "cgroup_cpu_throttled_ratio": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "measuredAt": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "enum": [
+                              "unreadable",
+                              "unbounded_memory_max",
+                              "malformed",
+                              "stale",
+                              "no_trusted_source",
+                              "not_kv_capable",
+                              "not_running"
+                            ],
+                            "type": "string"
+                          },
+                          "source": {
+                            "enum": [
+                              "node_cross_checked"
+                            ],
+                            "type": "string"
+                          },
+                          "status": {
+                            "enum": [
+                              "present",
+                              "missing"
+                            ],
+                            "type": "string"
+                          },
+                          "value": {
+                            "minimum": 0,
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "status",
+                          "value",
+                          "source",
+                          "measuredAt"
+                        ],
+                        "type": "object"
+                      },
+                      "cgroup_memory_psi_some_avg10": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "measuredAt": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "enum": [
+                              "unreadable",
+                              "unbounded_memory_max",
+                              "malformed",
+                              "stale",
+                              "no_trusted_source",
+                              "not_kv_capable",
+                              "not_running"
+                            ],
+                            "type": "string"
+                          },
+                          "source": {
+                            "enum": [
+                              "node_cross_checked"
+                            ],
+                            "type": "string"
+                          },
+                          "status": {
+                            "enum": [
+                              "present",
+                              "missing"
+                            ],
+                            "type": "string"
+                          },
+                          "value": {
+                            "minimum": 0,
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "status",
+                          "value",
+                          "source",
+                          "measuredAt"
+                        ],
+                        "type": "object"
+                      },
+                      "kv_cache_usage_pct": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "measuredAt": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "enum": [
+                              "no_trusted_source",
+                              "not_kv_capable"
+                            ],
+                            "type": "string"
+                          },
+                          "source": {
+                            "enum": [
+                              "node_cross_checked"
+                            ],
+                            "type": "string"
+                          },
+                          "status": {
+                            "enum": [
+                              "missing",
+                              "not_applicable"
+                            ],
+                            "type": "string"
+                          },
+                          "value": {
+                            "type": "null"
+                          }
+                        },
+                        "required": [
+                          "status",
+                          "value",
+                          "source",
+                          "measuredAt"
+                        ],
+                        "type": "object"
+                      },
+                      "prefix_cache_hit_ratio": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "measuredAt": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "enum": [
+                              "no_trusted_source"
+                            ],
+                            "type": "string"
+                          },
+                          "source": {
+                            "enum": [
+                              "node_cross_checked"
+                            ],
+                            "type": "string"
+                          },
+                          "status": {
+                            "enum": [
+                              "missing"
+                            ],
+                            "type": "string"
+                          },
+                          "value": {
+                            "type": "null"
+                          }
+                        },
+                        "required": [
+                          "status",
+                          "value",
+                          "source",
+                          "measuredAt"
+                        ],
+                        "type": "object"
+                      },
+                      "replica_drain_state": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "measuredAt": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "enum": [
+                              "unreadable",
+                              "unbounded_memory_max",
+                              "malformed",
+                              "stale",
+                              "no_trusted_source",
+                              "not_kv_capable",
+                              "not_running"
+                            ],
+                            "type": "string"
+                          },
+                          "source": {
+                            "enum": [
+                              "node_cross_checked"
+                            ],
+                            "type": "string"
+                          },
+                          "status": {
+                            "enum": [
+                              "present",
+                              "missing"
+                            ],
+                            "type": "string"
+                          },
+                          "value": {
+                            "enum": [
+                              "serving",
+                              null
+                            ],
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "status",
+                          "value",
+                          "source",
+                          "measuredAt"
+                        ],
+                        "type": "object"
+                      },
+                      "replica_rss_watermark_ratio": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "measuredAt": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "enum": [
+                              "unreadable",
+                              "unbounded_memory_max",
+                              "malformed",
+                              "stale",
+                              "no_trusted_source",
+                              "not_kv_capable",
+                              "not_running"
+                            ],
+                            "type": "string"
+                          },
+                          "source": {
+                            "enum": [
+                              "node_cross_checked"
+                            ],
+                            "type": "string"
+                          },
+                          "status": {
+                            "enum": [
+                              "present",
+                              "missing"
+                            ],
+                            "type": "string"
+                          },
+                          "value": {
+                            "minimum": 0,
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "status",
+                          "value",
+                          "source",
+                          "measuredAt"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "cgroup_memory_psi_some_avg10",
+                      "replica_rss_watermark_ratio",
+                      "cgroup_cpu_throttled_ratio",
+                      "kv_cache_usage_pct",
+                      "prefix_cache_hit_ratio",
+                      "replica_drain_state"
+                    ],
+                    "type": "object"
+                  },
+                  "source": {
+                    "enum": [
+                      "node_cross_checked"
+                    ],
+                    "type": "string"
+                  },
+                  "tenant": {
+                    "description": "Optional. The tenant to act in: the verb then sees and changes only that tenant's project. Left out, it acts in the token's bound tenant, or in the node's own project when the token has no tenant binding. A node without kernel.tenants has no tenants.",
+                    "pattern": "^[a-z2-7]{8}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "replica",
+                  "service",
+                  "project",
+                  "backend",
+                  "source",
+                  "measuredAt",
+                  "signals"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "replicas",
+            "maxAgeSeconds"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Each local replica's host-measured signals (node_cross_checked): cgroup memory pressure, working set over its memory limit, CPU throttling and drain state, each with its source and measurement time. A signal Arca cannot check on the host (KV cache use, prefix cache hits) is reported missing with its reason, never filled in. Filter by service, group or tenant.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": true,
+      "x-arca-scope": "viewer",
+      "x-arca-writes": false
+    },
+    {
       "name": "group_update",
       "params": [
         {

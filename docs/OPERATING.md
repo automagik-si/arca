@@ -743,7 +743,7 @@ default: omitted `tenant` means the node's own project. With `--tenant`, bare na
 `<id>/<service>` is also accepted for that same tenant. Names from another tenant and duplicate names after resolution
 are refused. The file and mint answer spell these service limits as `<id>/<service>`.
 
-The token reaches the tenant-aware service, instance and snapshot verbs, plus `deploy_confirm`, `deploy_rollback` and `deploy_remove`,
+The token reaches the tenant-aware service, instance and snapshot verbs, plus `replica_signals`, `deploy_confirm`, `deploy_rollback` and `deploy_remove`,
 within its scope, tool list and service list. Of the verbs without `tenant`, only `arca_status`, `tenant_list`, `tenant_status`, `tenant_usage` and
 `action_propose` are available. The tenant list contains only its own row; status and usage default an omitted `id` to its own and refuse another.
 A proposal resolves its inner arguments and checks the action's tenant, scope, tools and services before saving it.
@@ -2898,6 +2898,31 @@ shows the latest journal state and an alert on a halt or interruption. Arca also
 To remove membership, propose `group_remove {name, tenant?}` on each affected node and approve each card. The
 card binds the current group's id and shared digest. The action removes that node's group entry. Its member service,
 instance and data stay in place. Remove a tenant's group memberships before proposing `tenant_remove` on that node.
+
+## Replica signals: `replica_signals`
+
+`replica_signals {service?, group?, tenant?, node?}` is a viewer read of this node's own replicas: each service's host
+measurements, as the elastic-scaling supervisor will read them (`docs/rfcs/elastic-scaling-and-concurrency.md`). With
+`node`, a linked node answers for its own replicas. Left out, `tenant` means the node's own project; a tenant-bound token gets only its
+own tenant, and a token limited to services gets only those rows. `group` keeps this node's member of that group.
+
+Each row names the `replica` (its Incus instance or Firecracker jail), `service`, `project`, `backend`,
+`source: "node_cross_checked"` and `measuredAt`. Each signal is `{status, value, source, measuredAt, reason?}`:
+
+| Signal | Where the host reads it |
+|---|---|
+| `cgroup_memory_psi_some_avg10` | The replica cgroup's `memory.pressure`, `some` line, `avg10` |
+| `replica_rss_watermark_ratio` | `memory.current` less `memory.stat` `inactive_file`, over `memory.max` |
+| `cgroup_cpu_throttled_ratio` | `cpu.stat` `nr_throttled` over `nr_periods`, since the cgroup was made |
+| `replica_drain_state` | `serving` while Incus runs the instance, or the jail's `cgroup.events` says `populated 1` |
+| `kv_cache_usage_pct` | Never measured. `not_applicable` only when the instance has no GPU or other passthrough device and its template does not say `"inference": true`; otherwise `missing` |
+| `prefix_cache_hit_ratio` | Never measured: always `missing` with `no_trusted_source` |
+
+The cgroup is `lxc.payload.<project>_<instance>` for a container and `arca-fc/ws-<id>` for a Firecracker jail, under
+`/sys/fs/cgroup`. A virtual machine's three cgroup signals are `missing` with `no_trusted_source`. A missing signal
+says why: `unreadable`, `malformed`, `unbounded_memory_max` (`memory.max` is `max`), `not_running`, `stale` (the
+reading is more than `maxAgeSeconds`, 15 s, old when answered) or `no_trusted_source`. Arca never fills one in: no
+argument carries a figure, and nothing comes from a guest, an engine, VRAM bytes, routing or TTFT.
 
 ## Host metrics
 
