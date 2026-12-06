@@ -790,11 +790,23 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         ))
         .chain(service_handlers)
         .chain(groups.handlers())
-        // Each local replica's host-measured signals: a read of the node's records, cgroups and Incus.
-        .chain(std::iter::once(
-            crate::replica_signals::ReplicaSignals::new(kernel.clone(), &cfg, clock.clone())
-                .handler(),
-        ))
+        // Each local replica's host-measured signals: a read of the node's records, cgroups and Incus. The host's cgroup
+        // and process trees are read only while the metrics source is a settled local daemon, as for the GPU runtime.
+        .chain(std::iter::once({
+            let source = Arc::clone(&metrics_source);
+            crate::replica_signals::ReplicaSignals::new(
+                kernel.clone(),
+                &cfg,
+                clock.clone(),
+                Arc::new(move || {
+                    let choice = source
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    choice.is_local() && !choice.provisional
+                }),
+            )
+            .handler()
+        }))
         .chain(crate::registry::registry_handlers(Arc::new(cfg.clone())))
         .chain(crate::handlers::tenant_handlers(
             kernel.clone(),

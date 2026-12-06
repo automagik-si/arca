@@ -386,7 +386,19 @@ pub(super) fn plan(
         }
         changes.insert("entrypoint".into(), change);
     }
+    // Whether the replica may hold a KV cache, as the template says now. A record that already says the opposite shows
+    // it on the card; one that says nothing yet (an older record) takes it with whatever else the card applies.
+    if config
+        .inference
+        .is_some_and(|held| held != template.inference)
+    {
+        changes.insert(
+            "inference".into(),
+            json!({ "from": config.inference, "to": template.inference }),
+        );
+    }
     let mut next = config.clone();
+    next.inference = Some(template.inference);
     if matches!(doing, Doing::Reconfigure) {
         let mut limits = config.limits.clone().unwrap_or_default();
         let mut limit_changes = Map::new();
@@ -574,6 +586,7 @@ fn fields(record: &mut ServiceConfig, from: &ServiceConfig) {
     record.raw_lxc = from.raw_lxc.clone();
     record.no_new_privileges = from.no_new_privileges;
     record.run_tmpfs = from.run_tmpfs;
+    record.inference = from.inference;
     // An entrypoint is set, never taken off: putting back a record that named none leaves the one the
     // instance now carries in the record too, so the two stay alike.
     if from.entrypoint.is_some() {

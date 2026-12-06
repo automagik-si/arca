@@ -8698,269 +8698,397 @@
                     "additionalProperties": false,
                     "properties": {
                       "cgroup_cpu_throttled_ratio": {
-                        "additionalProperties": false,
-                        "properties": {
-                          "measuredAt": {
-                            "type": "string"
-                          },
-                          "reason": {
-                            "enum": [
-                              "unreadable",
-                              "unbounded_memory_max",
-                              "malformed",
-                              "stale",
-                              "no_trusted_source",
-                              "not_kv_capable",
-                              "not_running"
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "measuredAt": {
+                                "type": "string"
+                              },
+                              "source": {
+                                "enum": [
+                                  "node_cross_checked"
+                                ],
+                                "type": "string"
+                              },
+                              "status": {
+                                "enum": [
+                                  "present"
+                                ],
+                                "type": "string"
+                              },
+                              "value": {
+                                "minimum": 0,
+                                "type": "number"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "value",
+                              "source",
+                              "measuredAt"
                             ],
-                            "type": "string"
+                            "type": "object"
                           },
-                          "source": {
-                            "enum": [
-                              "node_cross_checked"
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "measuredAt": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "enum": [
+                                  "unreadable",
+                                  "unbounded_memory_max",
+                                  "malformed",
+                                  "stale",
+                                  "no_trusted_source",
+                                  "not_running"
+                                ],
+                                "type": "string"
+                              },
+                              "source": {
+                                "enum": [
+                                  "node_cross_checked"
+                                ],
+                                "type": "string"
+                              },
+                              "status": {
+                                "enum": [
+                                  "missing"
+                                ],
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "null"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "value",
+                              "source",
+                              "measuredAt",
+                              "reason"
                             ],
-                            "type": "string"
-                          },
-                          "status": {
-                            "enum": [
-                              "present",
-                              "missing"
-                            ],
-                            "type": "string"
-                          },
-                          "value": {
-                            "minimum": 0,
-                            "type": [
-                              "number",
-                              "null"
-                            ]
+                            "type": "object"
                           }
-                        },
-                        "required": [
-                          "status",
-                          "value",
-                          "source",
-                          "measuredAt"
-                        ],
-                        "type": "object"
+                        ]
                       },
                       "cgroup_memory_psi_some_avg10": {
-                        "additionalProperties": false,
-                        "properties": {
-                          "measuredAt": {
-                            "type": "string"
-                          },
-                          "reason": {
-                            "enum": [
-                              "unreadable",
-                              "unbounded_memory_max",
-                              "malformed",
-                              "stale",
-                              "no_trusted_source",
-                              "not_kv_capable",
-                              "not_running"
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "measuredAt": {
+                                "type": "string"
+                              },
+                              "source": {
+                                "enum": [
+                                  "node_cross_checked"
+                                ],
+                                "type": "string"
+                              },
+                              "status": {
+                                "enum": [
+                                  "present"
+                                ],
+                                "type": "string"
+                              },
+                              "value": {
+                                "minimum": 0,
+                                "type": "number"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "value",
+                              "source",
+                              "measuredAt"
                             ],
-                            "type": "string"
+                            "type": "object"
                           },
-                          "source": {
-                            "enum": [
-                              "node_cross_checked"
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "measuredAt": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "enum": [
+                                  "unreadable",
+                                  "unbounded_memory_max",
+                                  "malformed",
+                                  "stale",
+                                  "no_trusted_source",
+                                  "not_running"
+                                ],
+                                "type": "string"
+                              },
+                              "source": {
+                                "enum": [
+                                  "node_cross_checked"
+                                ],
+                                "type": "string"
+                              },
+                              "status": {
+                                "enum": [
+                                  "missing"
+                                ],
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "null"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "value",
+                              "source",
+                              "measuredAt",
+                              "reason"
                             ],
-                            "type": "string"
-                          },
-                          "status": {
-                            "enum": [
-                              "present",
-                              "missing"
-                            ],
-                            "type": "string"
-                          },
-                          "value": {
-                            "minimum": 0,
-                            "type": [
-                              "number",
-                              "null"
-                            ]
+                            "type": "object"
                           }
-                        },
-                        "required": [
-                          "status",
-                          "value",
-                          "source",
-                          "measuredAt"
-                        ],
-                        "type": "object"
+                        ]
                       },
                       "kv_cache_usage_pct": {
-                        "additionalProperties": false,
-                        "properties": {
-                          "measuredAt": {
-                            "type": "string"
-                          },
-                          "reason": {
-                            "enum": [
-                              "no_trusted_source",
-                              "not_kv_capable"
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "measuredAt": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "enum": [
+                                  "no_trusted_source",
+                                  "stale"
+                                ],
+                                "type": "string"
+                              },
+                              "source": {
+                                "enum": [
+                                  "node_cross_checked"
+                                ],
+                                "type": "string"
+                              },
+                              "status": {
+                                "enum": [
+                                  "missing"
+                                ],
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "null"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "value",
+                              "source",
+                              "measuredAt",
+                              "reason"
                             ],
-                            "type": "string"
+                            "type": "object"
                           },
-                          "source": {
-                            "enum": [
-                              "node_cross_checked"
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "measuredAt": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "enum": [
+                                  "not_kv_capable"
+                                ],
+                                "type": "string"
+                              },
+                              "source": {
+                                "enum": [
+                                  "node_cross_checked"
+                                ],
+                                "type": "string"
+                              },
+                              "status": {
+                                "enum": [
+                                  "not_applicable"
+                                ],
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "null"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "value",
+                              "source",
+                              "measuredAt",
+                              "reason"
                             ],
-                            "type": "string"
-                          },
-                          "status": {
-                            "enum": [
-                              "missing",
-                              "not_applicable"
-                            ],
-                            "type": "string"
-                          },
-                          "value": {
-                            "type": "null"
+                            "type": "object"
                           }
-                        },
-                        "required": [
-                          "status",
-                          "value",
-                          "source",
-                          "measuredAt"
-                        ],
-                        "type": "object"
+                        ]
                       },
                       "prefix_cache_hit_ratio": {
-                        "additionalProperties": false,
-                        "properties": {
-                          "measuredAt": {
-                            "type": "string"
-                          },
-                          "reason": {
-                            "enum": [
-                              "no_trusted_source"
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "measuredAt": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "enum": [
+                                  "no_trusted_source"
+                                ],
+                                "type": "string"
+                              },
+                              "source": {
+                                "enum": [
+                                  "node_cross_checked"
+                                ],
+                                "type": "string"
+                              },
+                              "status": {
+                                "enum": [
+                                  "missing"
+                                ],
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "null"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "value",
+                              "source",
+                              "measuredAt",
+                              "reason"
                             ],
-                            "type": "string"
-                          },
-                          "source": {
-                            "enum": [
-                              "node_cross_checked"
-                            ],
-                            "type": "string"
-                          },
-                          "status": {
-                            "enum": [
-                              "missing"
-                            ],
-                            "type": "string"
-                          },
-                          "value": {
-                            "type": "null"
+                            "type": "object"
                           }
-                        },
-                        "required": [
-                          "status",
-                          "value",
-                          "source",
-                          "measuredAt"
-                        ],
-                        "type": "object"
+                        ]
                       },
                       "replica_drain_state": {
-                        "additionalProperties": false,
-                        "properties": {
-                          "measuredAt": {
-                            "type": "string"
-                          },
-                          "reason": {
-                            "enum": [
-                              "unreadable",
-                              "unbounded_memory_max",
-                              "malformed",
-                              "stale",
-                              "no_trusted_source",
-                              "not_kv_capable",
-                              "not_running"
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "measuredAt": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "enum": [
+                                  "no_trusted_source",
+                                  "stale"
+                                ],
+                                "type": "string"
+                              },
+                              "source": {
+                                "enum": [
+                                  "node_cross_checked"
+                                ],
+                                "type": "string"
+                              },
+                              "status": {
+                                "enum": [
+                                  "missing"
+                                ],
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "null"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "value",
+                              "source",
+                              "measuredAt",
+                              "reason"
                             ],
-                            "type": "string"
-                          },
-                          "source": {
-                            "enum": [
-                              "node_cross_checked"
-                            ],
-                            "type": "string"
-                          },
-                          "status": {
-                            "enum": [
-                              "present",
-                              "missing"
-                            ],
-                            "type": "string"
-                          },
-                          "value": {
-                            "enum": [
-                              "serving",
-                              null
-                            ],
-                            "type": [
-                              "string",
-                              "null"
-                            ]
+                            "type": "object"
                           }
-                        },
-                        "required": [
-                          "status",
-                          "value",
-                          "source",
-                          "measuredAt"
-                        ],
-                        "type": "object"
+                        ]
                       },
                       "replica_rss_watermark_ratio": {
-                        "additionalProperties": false,
-                        "properties": {
-                          "measuredAt": {
-                            "type": "string"
-                          },
-                          "reason": {
-                            "enum": [
-                              "unreadable",
-                              "unbounded_memory_max",
-                              "malformed",
-                              "stale",
-                              "no_trusted_source",
-                              "not_kv_capable",
-                              "not_running"
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "measuredAt": {
+                                "type": "string"
+                              },
+                              "source": {
+                                "enum": [
+                                  "node_cross_checked"
+                                ],
+                                "type": "string"
+                              },
+                              "status": {
+                                "enum": [
+                                  "present"
+                                ],
+                                "type": "string"
+                              },
+                              "value": {
+                                "minimum": 0,
+                                "type": "number"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "value",
+                              "source",
+                              "measuredAt"
                             ],
-                            "type": "string"
+                            "type": "object"
                           },
-                          "source": {
-                            "enum": [
-                              "node_cross_checked"
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "measuredAt": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "enum": [
+                                  "unreadable",
+                                  "unbounded_memory_max",
+                                  "malformed",
+                                  "stale",
+                                  "no_trusted_source",
+                                  "not_running"
+                                ],
+                                "type": "string"
+                              },
+                              "source": {
+                                "enum": [
+                                  "node_cross_checked"
+                                ],
+                                "type": "string"
+                              },
+                              "status": {
+                                "enum": [
+                                  "missing"
+                                ],
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "null"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "value",
+                              "source",
+                              "measuredAt",
+                              "reason"
                             ],
-                            "type": "string"
-                          },
-                          "status": {
-                            "enum": [
-                              "present",
-                              "missing"
-                            ],
-                            "type": "string"
-                          },
-                          "value": {
-                            "minimum": 0,
-                            "type": [
-                              "number",
-                              "null"
-                            ]
+                            "type": "object"
                           }
-                        },
-                        "required": [
-                          "status",
-                          "value",
-                          "source",
-                          "measuredAt"
-                        ],
-                        "type": "object"
+                        ]
                       }
                     },
                     "required": [

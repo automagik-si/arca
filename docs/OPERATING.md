@@ -2907,22 +2907,45 @@ measurements, as the elastic-scaling supervisor will read them (`docs/rfcs/elast
 own tenant, and a token limited to services gets only those rows. `group` keeps this node's member of that group.
 
 Each row names the `replica` (its Incus instance or Firecracker jail), `service`, `project`, `backend`,
-`source: "node_cross_checked"` and `measuredAt`. Each signal is `{status, value, source, measuredAt, reason?}`:
+`source: "node_cross_checked"` and `measuredAt`. Each signal is either `{status: "present", value, source, measuredAt}`
+or `{status: "missing" | "not_applicable", value: null, source, measuredAt, reason}`:
 
 | Signal | Where the host reads it |
 |---|---|
 | `cgroup_memory_psi_some_avg10` | The replica cgroup's `memory.pressure`, `some` line, `avg10` |
 | `replica_rss_watermark_ratio` | `memory.current` less `memory.stat` `inactive_file`, over `memory.max` |
-| `cgroup_cpu_throttled_ratio` | `cpu.stat` `nr_throttled` over `nr_periods`, since the cgroup was made |
-| `replica_drain_state` | `serving` while Incus runs the instance, or the jail's `cgroup.events` says `populated 1` |
-| `kv_cache_usage_pct` | Never measured. `not_applicable` only when the instance has no GPU or other passthrough device and its template does not say `"inference": true`; otherwise `missing` |
+| `cgroup_cpu_throttled_ratio` | `cpu.stat` `nr_throttled` over `nr_periods`, since the cgroup was made (`unreadable` when the cgroup's cpu controller is off) |
+| `replica_drain_state` | Always `missing` with `no_trusted_source` for now. It comes from the kernel's lifecycle drain record, which Slice E5 of the elastic-scaling RFC adds; process liveness is not a drain state |
+| `kv_cache_usage_pct` | Never measured. `not_applicable` only when the service's record says its approved template is not `"inference": true` and the host verifies it holds no accelerator (below); otherwise `missing` |
 | `prefix_cache_hit_ratio` | Never measured: always `missing` with `no_trusted_source` |
 
-The cgroup is `lxc.payload.<project>_<instance>` for a container and `arca-fc/ws-<id>` for a Firecracker jail, under
-`/sys/fs/cgroup`. A virtual machine's three cgroup signals are `missing` with `no_trusted_source`. A missing signal
-says why: `unreadable`, `malformed`, `unbounded_memory_max` (`memory.max` is `max`), `not_running`, `stale` (the
-reading is more than `maxAgeSeconds`, 15 s, old when answered) or `no_trusted_source`. Arca never fills one in: no
-argument carries a figure, and nothing comes from a guest, an engine, VRAM bytes, routing or TTFT.
+The cgroup tree is this machine's `/sys/fs/cgroup`, read only while the node's metrics source is a settled local Incus
+daemon. With a remote Incus, or Arca running in a container, every cgroup signal is `missing` with `no_trusted_source`.
+An Incus instance counts only when it is the one Arca recorded: its type matches the service's backend, its
+`volatile.uuid` is the UUID of the kernel's own create, and it carries the kernel's entry mark. A recreated or foreign
+instance under the same name gets `no_trusted_source`. Incus reports a running instance as `Running` or `Ready`, and
+both are read alike.
+
+An Incus instance's cgroup comes from the host's `/proc/<pid>/cgroup` of its init or QEMU process. That path is kept
+only when it holds the instance's own `lxc.payload.<project>_<instance>` component. A process in the root, the daemon's
+cgroup or another instance's gets `no_trusted_source`. Without a process id, the top-level
+`lxc.payload.<project>_<instance>` is read. A Firecracker jail's cgroup is `arca-fc/ws-<id>`. A missing jail counts as ended (`not_running`) only when the
+root's `cgroup.controllers` reads. Every directory below `/sys/fs/cgroup` and every file in it is opened without
+following a link, and a link anywhere on the way is refused as `unreadable`.
+
+The host verifies that an Incus replica has no accelerator when its `devices` and `expanded_devices` are both present
+and agree. Each device must be a `disk`, `nic`, `proxy` or `none`, and each disk a managed storage volume (a `pool`, and
+a volume name as any `source`) or a drive Incus generates. A host path, `/dev` nodes included, never passes. Its config
+must have no `raw.*` key other than a `raw.lxc` holding only `lxc.no_new_privs=1`. A Firecracker replica passes only
+while its jail is verified live on the local cgroup tree. The `inference` marker is stored on the service's record at
+create and reconfigure. A template edited on disk later changes nothing. A record made before the marker existed gets
+`missing` until a reconfigure stores it.
+
+A missing signal says why: `unreadable`, `malformed`, `unbounded_memory_max` (`memory.max` is `max`), `not_running`,
+`stale` or `no_trusted_source`. Every row is read before one clock reading ages them all. A row read more than
+`maxAgeSeconds` (15 s) before that reading, or stamped after it, has its cgroup signals, `kv_cache_usage_pct` and
+`replica_drain_state` `missing` with `stale`. Arca never fills one in: no argument carries a figure, and nothing comes
+from a guest, an engine, VRAM bytes, routing or TTFT.
 
 ## Host metrics
 

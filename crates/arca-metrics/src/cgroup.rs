@@ -11,54 +11,32 @@
 //! - The throttled ratio: `cpu.stat`'s `nr_throttled` over `nr_periods`, counted since the cgroup was made. No period
 //!   and no throttle reads 0.
 //!
-//! Each file is opened read-only without following a link, must be a regular file, and is read up to [`READ_CAP`] bytes;
-//! a longer one is refused whole.
+//! This module never names a path. The caller opens each file beneath a directory handle it pinned, without following a
+//! link at any step, and hands the open file to [`read_capped`]: it must be a regular file on that handle, and is read up
+//! to [`READ_CAP`] bytes; a longer one is refused whole.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
 
 use crate::procfs::avg10;
 
 /// The most bytes read from one cgroup file. A file that holds more is refused, never cut.
 pub const READ_CAP: u64 = 64 * 1024;
 
-/// `O_NOFOLLOW` on Linux. Its value differs between architectures, so it is chosen per architecture.
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )
-))]
-const NOFOLLOW: i32 = 0o100_000;
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
-))]
-const NOFOLLOW: i32 = 0o400_000;
-#[cfg(not(target_os = "linux"))]
-const NOFOLLOW: i32 = 0;
-
-/// `O_NONBLOCK`: a FIFO planted in place of a cgroup file is opened without waiting for a writer, then refused as not a
-/// regular file.
-#[cfg(target_os = "linux")]
-const NONBLOCK: i32 = 0o4000;
-#[cfg(not(target_os = "linux"))]
-const NONBLOCK: i32 = 0;
+/// The files of a replica cgroup [`read_replica_with`] reads.
+pub const REPLICA_FILES: [&str; 5] = [
+    "memory.pressure",
+    "memory.current",
+    "memory.stat",
+    "memory.max",
+    "cpu.stat",
+];
 
 /// Why a signal is missing. A missing signal never stands for a value: a reader treats it as unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingReason {
-    /// The file or the cgroup could not be read: absent, a link, not a regular file, too long, or an I/O error.
+    /// The file or the cgroup could not be read: absent, a link, not a regular file, too long, or an I/O error. Also a
+    /// `cpu.stat` without the throttling counters: the cpu controller is not enabled on that cgroup.
     Unreadable,
     /// `memory.max` is `max` or 0, so there is no limit to measure the working set against.
     UnboundedMemoryMax,
@@ -158,18 +136,18 @@ impl CgroupReplicaReading {
     }
 }
 
-/// Reads the replica cgroup at `dir`, a directory of the host's cgroup v2 tree, stamped `measured_at_ms`. A `dir` that
-/// is not a directory (absent, or a link) gives every signal missing as unreadable.
-pub fn read_replica(dir: &Path, measured_at_ms: u64) -> CgroupReplicaReading {
-    if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
-        return CgroupReplicaReading::missing(measured_at_ms, MissingReason::Unreadable);
-    }
-    let cpu_stat = read_bounded(&dir.join("cpu.stat")).and_then(|text| parse_cpu_stat(&text));
+/// Reads a replica cgroup through `read`, which answers the text of one of [`REPLICA_FILES`] by name, stamped
+/// `measured_at_ms`.
+pub fn read_replica_with(
+    read: impl Fn(&str) -> Signal<String>,
+    measured_at_ms: u64,
+) -> CgroupReplicaReading {
+    let cpu_stat = read("cpu.stat").and_then(|text| parse_cpu_stat(&text));
     CgroupReplicaReading {
         measured_at_ms,
-        memory_psi_some_avg10: read_bounded(&dir.join("memory.pressure"))
+        memory_psi_some_avg10: read("memory.pressure")
             .and_then(|text| memory_psi_some_avg10(&text)),
-        rss_watermark_ratio: rss_watermark_ratio(dir),
+        rss_watermark_ratio: rss_watermark_ratio(&read),
         cpu_throttled_ratio: cpu_stat.and_then(|stat| stat.throttled_ratio()),
         cpu_stat,
     }
@@ -182,11 +160,11 @@ pub fn memory_psi_some_avg10(text: &str) -> Signal<f64> {
         .ok_or(MissingReason::Malformed)
 }
 
-/// The working set over the limit, from the cgroup directory's three memory files.
-fn rss_watermark_ratio(dir: &Path) -> Signal<f64> {
-    let max = read_bounded(&dir.join("memory.max")).and_then(|text| parse_memory_max(&text))?;
-    let current = read_bounded(&dir.join("memory.current")).and_then(|text| parse_u64(&text))?;
-    let stat = read_bounded(&dir.join("memory.stat"))?;
+/// The working set over the limit, from the cgroup's three memory files.
+fn rss_watermark_ratio(read: &impl Fn(&str) -> Signal<String>) -> Signal<f64> {
+    let max = read("memory.max").and_then(|text| parse_memory_max(&text))?;
+    let current = read("memory.current").and_then(|text| parse_u64(&text))?;
+    let stat = read("memory.stat")?;
     let inactive_file = stat_value(&stat, "inactive_file")?;
     working_set_ratio(current, inactive_file, max)
 }
@@ -210,19 +188,36 @@ pub fn parse_memory_max(text: &str) -> Signal<u64> {
     }
 }
 
-/// `cpu.stat`'s four counters. A missing or unparsable one is malformed.
+/// `cpu.stat`'s four counters. A missing `usage_usec`, or a counter that does not parse, is malformed. A `cpu.stat`
+/// with none of the three throttling counters belongs to a cgroup whose cpu controller is not enabled: the ratio cannot be
+/// read there, so it is unreadable; one with some of them only is malformed.
 pub fn parse_cpu_stat(text: &str) -> Signal<CpuStat> {
-    Ok(CpuStat {
-        usage_usec: stat_value(text, "usage_usec")?,
-        nr_periods: stat_value(text, "nr_periods")?,
-        nr_throttled: stat_value(text, "nr_throttled")?,
-        throttled_usec: stat_value(text, "throttled_usec")?,
-    })
+    let usage_usec = stat_field(text, "usage_usec")?.ok_or(MissingReason::Malformed)?;
+    let throttling = (
+        stat_field(text, "nr_periods")?,
+        stat_field(text, "nr_throttled")?,
+        stat_field(text, "throttled_usec")?,
+    );
+    match throttling {
+        (Some(nr_periods), Some(nr_throttled), Some(throttled_usec)) => Ok(CpuStat {
+            usage_usec,
+            nr_periods,
+            nr_throttled,
+            throttled_usec,
+        }),
+        (None, None, None) => Err(MissingReason::Unreadable),
+        _ => Err(MissingReason::Malformed),
+    }
 }
 
 /// The value of the `key value` line of a flat-keyed cgroup file (`memory.stat`, `cpu.stat`). A key on two lines is
 /// malformed, as is a line with more than one value.
 fn stat_value(text: &str, key: &str) -> Signal<u64> {
+    stat_field(text, key)?.ok_or(MissingReason::Malformed)
+}
+
+/// [`stat_value`], with `None` when no line has the key.
+fn stat_field(text: &str, key: &str) -> Signal<Option<u64>> {
     let mut found = None;
     for line in text.lines() {
         let mut fields = line.split_whitespace();
@@ -235,7 +230,7 @@ fn stat_value(text: &str, key: &str) -> Signal<u64> {
         }
         found = Some(parse_u64(value)?);
     }
-    found.ok_or(MissingReason::Malformed)
+    Ok(found)
 }
 
 fn parse_u64(text: &str) -> Signal<u64> {
@@ -246,14 +241,9 @@ fn parse_u64(text: &str) -> Signal<u64> {
     text.parse::<u64>().map_err(|_| MissingReason::Malformed)
 }
 
-/// The text of one cgroup file: opened read-only without following a link, a regular file on the open handle, at most
-/// [`READ_CAP`] bytes of UTF-8.
-pub fn read_bounded(path: &Path) -> Signal<String> {
-    let file: File = OpenOptions::new()
-        .read(true)
-        .custom_flags(NOFOLLOW | NONBLOCK)
-        .open(path)
-        .map_err(|_| MissingReason::Unreadable)?;
+/// The text of one cgroup file the caller opened (read-only, without following a link, beneath a pinned directory): a
+/// regular file on the open handle, at most [`READ_CAP`] bytes of UTF-8.
+pub fn read_capped(file: File) -> Signal<String> {
     if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return Err(MissingReason::Unreadable);
     }
@@ -272,6 +262,18 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+
+    /// The scratch directory's file `name`, opened as a test opener would. The containment of the real opener (no link at
+    /// any step beneath a pinned directory) is the caller's and is tested in `arca`'s `cgroup_tree`.
+    fn read_bounded(path: &std::path::Path) -> Signal<String> {
+        File::open(path)
+            .map_err(|_| MissingReason::Unreadable)
+            .and_then(read_capped)
+    }
+
+    fn read_replica(dir: &std::path::Path, measured_at_ms: u64) -> CgroupReplicaReading {
+        read_replica_with(|name| read_bounded(&dir.join(name)), measured_at_ms)
+    }
 
     struct Scratch(PathBuf);
 
@@ -313,12 +315,6 @@ mod tests {
         scratch.write("memory.max", "268435456\n");
         scratch.write("cpu.stat", CPU_STAT);
         scratch
-    }
-
-    #[test]
-    fn the_flag_is_the_platforms_o_nofollow() {
-        assert_eq!(NOFOLLOW, rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-        assert_eq!(NONBLOCK, rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
 
     #[test]
@@ -431,40 +427,6 @@ mod tests {
     }
 
     #[test]
-    fn a_symlinked_file_or_directory_is_refused() {
-        let scratch = replica("links");
-        let elsewhere = Scratch::new("links-target");
-        elsewhere.write("memory.pressure", PRESSURE);
-        fs::remove_file(scratch.0.join("memory.pressure")).unwrap();
-        std::os::unix::fs::symlink(
-            elsewhere.0.join("memory.pressure"),
-            scratch.0.join("memory.pressure"),
-        )
-        .unwrap();
-        assert_eq!(
-            read_bounded(&scratch.0.join("memory.pressure")),
-            Err(MissingReason::Unreadable)
-        );
-        let reading = read_replica(&scratch.0, 0);
-        assert_eq!(
-            reading.memory_psi_some_avg10,
-            Err(MissingReason::Unreadable)
-        );
-        assert_eq!(reading.cpu_throttled_ratio, Ok(0.25));
-
-        let linked_dir = elsewhere.0.join("linked-replica");
-        std::os::unix::fs::symlink(&scratch.0, &linked_dir).unwrap();
-        assert_eq!(
-            read_replica(&linked_dir, 7),
-            CgroupReplicaReading::missing(7, MissingReason::Unreadable)
-        );
-        assert_eq!(
-            read_replica(&scratch.0.join("absent"), 7),
-            CgroupReplicaReading::missing(7, MissingReason::Unreadable)
-        );
-    }
-
-    #[test]
     fn a_file_over_the_cap_or_not_regular_is_refused() {
         let scratch = replica("cap");
         scratch.write(
@@ -510,10 +472,25 @@ mod tests {
 
         let zero = "usage_usec 10\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\n";
         assert_eq!(parse_cpu_stat(zero).unwrap().throttled_ratio(), Ok(0.0));
-        // A cgroup without the cpu controller has only the usage lines.
+        // A cgroup without the cpu controller has only the usage lines: the ratio cannot be read there.
         assert_eq!(
             parse_cpu_stat("usage_usec 10\nuser_usec 5\nsystem_usec 5\n"),
+            Err(MissingReason::Unreadable)
+        );
+        // Some of the throttling counters only, or no usage line: not what the kernel writes.
+        assert_eq!(
+            parse_cpu_stat("usage_usec 10\nnr_periods 4\n"),
             Err(MissingReason::Malformed)
+        );
+        assert_eq!(
+            parse_cpu_stat("nr_periods 0\nnr_throttled 0\nthrottled_usec 0\n"),
+            Err(MissingReason::Malformed)
+        );
+        let scratch = replica("cpu-off");
+        scratch.write("cpu.stat", "usage_usec 10\nuser_usec 5\nsystem_usec 5\n");
+        assert_eq!(
+            read_replica(&scratch.0, 0).cpu_throttled_ratio,
+            Err(MissingReason::Unreadable)
         );
         assert_eq!(
             parse_cpu_stat("usage_usec 10\nnr_periods x\nnr_throttled 0\nthrottled_usec 0\n"),

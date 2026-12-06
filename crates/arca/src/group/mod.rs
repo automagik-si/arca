@@ -270,7 +270,7 @@ fn record_busy() -> CallError {
     )
 }
 
-fn missing_group() -> CallError {
+pub(crate) fn missing_group() -> CallError {
     refusal(
         GROUP_NOT_FORMED,
         "this node holds no group record under that name and tenant",

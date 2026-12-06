@@ -747,6 +747,29 @@ fn an_io_limited_create_does_not_claim_data_left_by_an_earlier_attempt() {
 }
 
 #[test]
+fn a_create_records_the_approved_templates_inference_marker_and_a_later_edit_leaves_it() {
+    let rig = Rig::new();
+    let mut engine = nats_template();
+    engine["name"] = json!("engine");
+    engine["inference"] = json!(true);
+    rig.template("engine", engine.clone());
+    rig.template("nats", nats_template());
+    rig.call(
+        "service_create",
+        json!({"name":"engine","template":"engine"}),
+    )
+    .expect("an inference create");
+    rig.call("service_create", json!({"name":"nats","template":"nats"}))
+        .expect("an ordinary create");
+    assert_eq!(rig.service_config("engine").inference, Some(true));
+    assert_eq!(rig.service_config("nats").inference, Some(false));
+    // The template file edited on disk after the deploy: the record keeps what was approved.
+    engine.as_object_mut().unwrap().remove("inference");
+    rig.template("engine", engine);
+    assert_eq!(rig.service_config("engine").inference, Some(true));
+}
+
+#[test]
 fn an_io_limited_create_reports_incomplete_cleanup_when_rollback_delete_is_refused() {
     let rig = Rig::new();
     let mut template = nats_template();

@@ -691,6 +691,7 @@ impl ServiceHandler {
             run_tmpfs: false,
             edge: None,
             connector: None,
+            inference: None,
         };
         let template = function::template(&config).ok_or_else(internal)?;
         config.source = crate::service::source(&template).map_err(service_template_error)?;

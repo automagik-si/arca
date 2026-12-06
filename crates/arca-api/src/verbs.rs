@@ -6949,37 +6949,48 @@ fn replica_signals_params() -> Value {
 /// The source every `replica_signals` reading carries: measured by this kernel on the host.
 pub const REPLICA_SIGNAL_SOURCE: &str = "node_cross_checked";
 
-/// The reasons a `replica_signals` reading may be missing.
-pub const REPLICA_SIGNAL_REASONS: [&str; 7] = [
+/// The reasons a measured `replica_signals` reading may be missing.
+pub const REPLICA_SIGNAL_REASONS: [&str; 6] = [
     "unreadable",
     "unbounded_memory_max",
     "malformed",
     "stale",
     "no_trusted_source",
-    "not_kv_capable",
     "not_running",
 ];
 
-/// One reading: its status, its value (`null` unless present), its source and measurement time, and why it is missing.
-fn replica_signal(statuses: &[&str], value: Value, reasons: &[&str]) -> Value {
-    object_of(
-        vec![
-            ("status", true, one_of(statuses)),
+/// One reading, as exactly one of its shapes: `present` with a value and no reason, or a status without a value
+/// (`missing`, `not_applicable`) with its reason. The shapes differ in `status`, so a reading matches one only.
+fn replica_signal(present: Option<Value>, absent: &[(&str, &[&str])]) -> Value {
+    let reading = |status: &str, value: Value, reason: Option<&[&str]>| {
+        let mut fields = vec![
+            ("status", true, one_of(&[status])),
             ("value", true, value),
             ("source", true, one_of(&[REPLICA_SIGNAL_SOURCE])),
             ("measuredAt", true, string()),
-            ("reason", false, one_of(reasons)),
-        ],
-        true,
-    )
+        ];
+        if let Some(reasons) = reason {
+            fields.push(("reason", true, one_of(reasons)));
+        }
+        object_of(fields, true)
+    };
+    let mut shapes: Vec<Value> = present
+        .map(|value| reading("present", value, None))
+        .into_iter()
+        .collect();
+    shapes.extend(
+        absent
+            .iter()
+            .map(|(status, reasons)| reading(status, json!({"type": "null"}), Some(reasons))),
+    );
+    json!({ "anyOf": shapes })
 }
 
 fn replica_signals_result() -> Value {
     let measured = || {
         replica_signal(
-            &["present", "missing"],
-            json!({"type": ["number", "null"], "minimum": 0}),
-            &REPLICA_SIGNAL_REASONS,
+            Some(json!({"type": "number", "minimum": 0})),
+            &[("missing", &REPLICA_SIGNAL_REASONS[..])],
         )
     };
     let signals = object_of(
@@ -6991,28 +7002,22 @@ fn replica_signals_result() -> Value {
                 "kv_cache_usage_pct",
                 true,
                 replica_signal(
-                    &["missing", "not_applicable"],
-                    json!({"type": "null"}),
-                    &["no_trusted_source", "not_kv_capable"],
+                    None,
+                    &[
+                        ("missing", &["no_trusted_source", "stale"][..]),
+                        ("not_applicable", &["not_kv_capable"][..]),
+                    ],
                 ),
             ),
             (
                 "prefix_cache_hit_ratio",
                 true,
-                replica_signal(
-                    &["missing"],
-                    json!({"type": "null"}),
-                    &["no_trusted_source"],
-                ),
+                replica_signal(None, &[("missing", &["no_trusted_source"][..])]),
             ),
             (
                 "replica_drain_state",
                 true,
-                replica_signal(
-                    &["present", "missing"],
-                    json!({"type": ["string", "null"], "enum": ["serving", null]}),
-                    &REPLICA_SIGNAL_REASONS,
-                ),
+                replica_signal(None, &[("missing", &["no_trusted_source", "stale"][..])]),
             ),
         ],
         true,

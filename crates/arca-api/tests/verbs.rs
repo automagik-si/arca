@@ -94,7 +94,7 @@ fn replica_signals_is_a_local_viewer_read_that_takes_only_filters() {
             "cgroup_cpu_throttled_ratio": {"status": "present", "value": 0.0, "source": "node_cross_checked", "measuredAt": "2026-01-01T00:00:00.000Z"},
             "kv_cache_usage_pct": {"status": "not_applicable", "value": null, "source": "node_cross_checked", "measuredAt": "2026-01-01T00:00:00.000Z", "reason": "not_kv_capable"},
             "prefix_cache_hit_ratio": {"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": "2026-01-01T00:00:00.000Z", "reason": "no_trusted_source"},
-            "replica_drain_state": {"status": "present", "value": "serving", "source": "node_cross_checked", "measuredAt": "2026-01-01T00:00:00.000Z"}
+            "replica_drain_state": {"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": "2026-01-01T00:00:00.000Z", "reason": "no_trusted_source"}
         }
     });
     let answer = json!({"maxAgeSeconds": 15, "replicas": [row.clone()]});
@@ -110,9 +110,84 @@ fn replica_signals_is_a_local_viewer_read_that_takes_only_filters() {
     let mut present_prefix = answer.clone();
     present_prefix["replicas"][0]["signals"]["prefix_cache_hit_ratio"]["status"] = json!("present");
     assert!(conforms(&result, &present_prefix).is_err());
-    let mut guest = answer;
+    let mut guest = answer.clone();
     guest["replicas"][0]["source"] = json!("guest_self_reported");
     assert!(conforms(&result, &guest).is_err());
+    // Each reading is exactly one shape: present with a value and no reason, or without a value and with its reason.
+    let at = "2026-01-01T00:00:00.000Z";
+    let with = |signal: &str, reading: Value| {
+        let mut changed = answer.clone();
+        changed["replicas"][0]["signals"][signal] = reading;
+        conforms(&result, &changed)
+    };
+    for (signal, reading) in [
+        // Present without a value, or with a reason.
+        (
+            "cgroup_memory_psi_some_avg10",
+            json!({"status": "present", "value": null, "source": "node_cross_checked", "measuredAt": at}),
+        ),
+        (
+            "cgroup_memory_psi_some_avg10",
+            json!({"status": "present", "value": 1.0, "source": "node_cross_checked", "measuredAt": at, "reason": "stale"}),
+        ),
+        // Missing with a value, or without its reason.
+        (
+            "replica_rss_watermark_ratio",
+            json!({"status": "missing", "value": 0.5, "source": "node_cross_checked", "measuredAt": at, "reason": "stale"}),
+        ),
+        (
+            "replica_rss_watermark_ratio",
+            json!({"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": at}),
+        ),
+        // A measured signal is never not applicable, and not_kv_capable is no measured signal's reason.
+        (
+            "cgroup_cpu_throttled_ratio",
+            json!({"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": at, "reason": "not_kv_capable"}),
+        ),
+        // Not applicable without its reason, or with another.
+        (
+            "kv_cache_usage_pct",
+            json!({"status": "not_applicable", "value": null, "source": "node_cross_checked", "measuredAt": at}),
+        ),
+        (
+            "kv_cache_usage_pct",
+            json!({"status": "not_applicable", "value": null, "source": "node_cross_checked", "measuredAt": at, "reason": "stale"}),
+        ),
+        (
+            "kv_cache_usage_pct",
+            json!({"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": at, "reason": "not_kv_capable"}),
+        ),
+        // The drain state is not served in this slice: its source is the kernel's drain record.
+        (
+            "replica_drain_state",
+            json!({"status": "present", "value": "serving", "source": "node_cross_checked", "measuredAt": at}),
+        ),
+    ] {
+        assert!(
+            with(signal, reading.clone()).is_err(),
+            "{signal}: {reading}"
+        );
+    }
+    for (signal, reading) in [
+        (
+            "kv_cache_usage_pct",
+            json!({"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": at, "reason": "stale"}),
+        ),
+        (
+            "kv_cache_usage_pct",
+            json!({"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": at, "reason": "no_trusted_source"}),
+        ),
+        (
+            "replica_drain_state",
+            json!({"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": at, "reason": "stale"}),
+        ),
+        (
+            "cgroup_cpu_throttled_ratio",
+            json!({"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": at, "reason": "unreadable"}),
+        ),
+    ] {
+        assert!(with(signal, reading.clone()).is_ok(), "{signal}: {reading}");
+    }
 }
 
 #[test]

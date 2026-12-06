@@ -18,7 +18,7 @@ mod sample;
 mod smart;
 pub mod usage;
 
-pub use cgroup::{CgroupReplicaReading, CpuStat, MissingReason, Signal, read_replica};
+pub use cgroup::{CgroupReplicaReading, CpuStat, MissingReason, Signal, read_replica_with};
 pub use gpu::{
     FakeNvidia, GpuCard, GpuCardSample, GpuInventory, GpuOwner, GpuProcess, GpuSection,
     GpuTelemetry, GpuUse, INVENTORY_REASON, InstanceKey, NO_READING_YET, NOT_MEASURABLE,
