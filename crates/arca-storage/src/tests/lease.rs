@@ -94,6 +94,72 @@ fn only_consecutive_self_authorized_epochs_can_skip_fencing() {
 }
 
 #[test]
+fn a_lost_epoch_one_requires_explicit_fenced_rebootstrap() {
+    let id = volume("vm");
+    let dir = TempDir::new();
+    let clock = Arc::new(FakeClock::new(NOW));
+    let open = || {
+        authority(
+            2,
+            clock.clone(),
+            Arc::new(FileEpochStore::open(dir.path()).unwrap()),
+        )
+    };
+    let before = open();
+    let current = lease(&id, 3, 2, None);
+    assert!(matches!(
+        before.authorize_promote(&id, &current),
+        Err(StorageError::FenceTargetRequired)
+    ));
+    assert!(
+        before
+            .prepare_rebootstrap(&id, &current, 4, || panic!("stale lease"))
+            .is_err()
+    );
+    let missing_fence = StorageError::FenceRequired {
+        epoch: 3,
+        target: node(3).to_string(),
+    };
+    assert!(matches!(
+        before.prepare_rebootstrap(&id, &current, 3, || Err(missing_fence)),
+        Err(StorageError::FenceRequired { .. })
+    ));
+    assert!(matches!(
+        before.authorize_promote(&id, &current),
+        Err(StorageError::FenceTargetRequired)
+    ));
+    before
+        .prepare_rebootstrap(&id, &current, 3, || Ok(()))
+        .unwrap();
+    assert_eq!(before.epoch_state(&id).unwrap().last_observed_epoch, 0);
+    drop(before);
+
+    let after = open();
+    assert!(matches!(
+        after.authorize_promote(&id, &lease(&id, 1, 2, None)),
+        Err(StorageError::StaleEpoch { .. })
+    ));
+    assert!(matches!(
+        after.authorize_promote(&id, &lease(&id, 4, 2, None)),
+        Err(StorageError::FenceTargetRequired)
+    ));
+    assert_eq!(after.authorize_promote(&id, &current).unwrap(), 3);
+    assert!(
+        after
+            .prepare_rebootstrap(&id, &lease(&id, 4, 2, None), 4, || panic!(
+                "already initialized"
+            ))
+            .is_err()
+    );
+    assert_eq!(
+        after
+            .authorize_promote(&id, &lease(&id, 4, 2, None))
+            .unwrap(),
+        4
+    );
+}
+
+#[test]
 fn signatures_identity_and_validity_window_are_checked_before_epoch_use() {
     let id = volume("vm");
     let clock = Arc::new(FakeClock::new(NOW));

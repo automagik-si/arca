@@ -2,9 +2,12 @@
 
 use super::*;
 use std::os::unix::fs::OpenOptionsExt as _;
+use std::time::SystemTime;
 
 const FILES: [&str; 3] = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY];
 const TAP_MARK: &str = "arca-snapshot-tap";
+// Allow ample time for template boot, capture and publication.
+const BUILD_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 // Bump when the workspace template or restore device layout changes.
 const DEVICE_SCHEMA: &str = "arca-workspace-devices/1";
 
@@ -145,6 +148,7 @@ pub(super) fn boot(
 ) -> Result<String, String> {
     let name = jail_name(key);
     let cgroups = Path::new(CGROUPS);
+    sweep_orphans(settings, cgroups, Path::new(NET_DEVICES), SystemTime::now())?;
     let (root, _lock) = new_build_jail(settings, cgroups, &name)?;
     let jail = settings.jail(&name);
     // The original workspace UID is reserved and is never used by a tenant jail.
@@ -182,6 +186,63 @@ pub(super) fn boot(
         );
     }
     Ok(json!({ "root": root, "tap": tap }).to_string())
+}
+
+fn sweep_orphans(
+    settings: &Settings,
+    cgroups: &Path,
+    net: &Path,
+    now: SystemTime,
+) -> Result<(), String> {
+    let parent = settings.jails.join(settings.exec_name());
+    let entries = match fs::read_dir(&parent) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result.map_err(|error| format!("{}: {error}", parent.display()))?,
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let file_name = entry.file_name();
+        let Some((name, key)) = file_name
+            .to_str()
+            .and_then(|name| name.strip_prefix("wsgolden").map(|key| (name, key)))
+        else {
+            continue;
+        };
+        if key_ok(key).is_err()
+            || !entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_dir()
+        {
+            continue;
+        }
+        let jail = entry.path();
+        let Some(_lock) =
+            lock_jail_with(&jail, rustix::fs::FlockOperation::NonBlockingLockExclusive)?
+        else {
+            continue;
+        };
+        // The marker is written under the jail lock before a build can start.
+        let marker = jail.join("arca-pool");
+        let metadata = match fs::symlink_metadata(&marker) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result.map_err(|error| format!("{}: {error}", marker.display()))?,
+        };
+        if !metadata.is_file()
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+            || !metadata.modified().is_ok_and(|modified| {
+                now.duration_since(modified)
+                    .is_ok_and(|age| age >= BUILD_MAX_AGE)
+            })
+            || marked(&jail).is_err()
+            || !processes(cgroups, &cgroup(cgroups, name))?.is_empty()
+        {
+            continue;
+        }
+        recover_legacy_tap_mark(settings, &jail, name, net)?;
+        end_locked(settings, cgroups, net, IP, MARK, name)?;
+    }
+    Ok(())
 }
 
 fn new_build_jail(
@@ -486,6 +547,58 @@ mod tests {
         assert_eq!(new_root, root);
         assert!(!new_root.join("stale-build").exists());
         marked(&settings.jail(&name)).unwrap();
+        fs::remove_dir_all(settings.jails.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn orphan_sweep_only_reaps_stale_unlocked_jails_without_processes() {
+        let settings = settings("orphan-sweep");
+        let cgroups = settings.jails.with_file_name("cgroups");
+        let net = settings.jails.with_file_name("net");
+        for dir in [&settings.jails, &cgroups, &net] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(cgroups.join("cgroup.controllers"), "memory").unwrap();
+        let keys = [
+            "0000000000000000",
+            "1111111111111111",
+            "2222222222222222",
+            "3333333333333333",
+        ];
+        let now = SystemTime::now();
+        let mut held = None;
+        for (index, key) in keys.iter().enumerate() {
+            let name = jail_name(key);
+            let (_, lock) = new_jail(&settings, MARK, &name).unwrap();
+            if index != 1 {
+                fs::File::open(settings.jail(&name).join("arca-pool"))
+                    .unwrap()
+                    .set_times(
+                        fs::FileTimes::new()
+                            .set_modified(now - BUILD_MAX_AGE - Duration::from_secs(1)),
+                    )
+                    .unwrap();
+            }
+            if index == 2 {
+                held = Some(lock);
+            }
+            if index == 3 {
+                let group = cgroup(&cgroups, &name);
+                fs::create_dir_all(&group).unwrap();
+                fs::write(group.join("cgroup.procs"), "42\n").unwrap();
+            }
+        }
+        let symlink = settings.jail(&jail_name("4444444444444444"));
+        std::os::unix::fs::symlink(&settings.jails, &symlink).unwrap();
+        sweep_orphans(&settings, &cgroups, &net, now).unwrap();
+        assert!(!settings.jail(&jail_name(keys[0])).exists());
+        assert!(
+            keys[1..]
+                .iter()
+                .all(|key| settings.jail(&jail_name(key)).is_dir())
+        );
+        assert!(symlink.symlink_metadata().unwrap().is_symlink());
+        drop(held);
         fs::remove_dir_all(settings.jails.parent().unwrap()).unwrap();
     }
 

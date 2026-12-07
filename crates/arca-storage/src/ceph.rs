@@ -409,6 +409,7 @@ fn device_path(value: &str) -> Result<PathBuf, StorageError> {
 
 #[derive(Deserialize)]
 struct MappedDevice {
+    // Ceph emits the unused mapping ID as a number or string. Ignore it.
     pool: String,
     #[serde(default)]
     namespace: String,
@@ -416,6 +417,21 @@ struct MappedDevice {
     #[serde(default)]
     snap: Option<String>,
     device: String,
+}
+
+#[cfg(test)]
+#[test]
+fn mapped_device_accepts_numeric_and_string_ids() {
+    for id in [serde_json::json!(0), serde_json::json!("0")] {
+        let device: MappedDevice = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "pool": "pool",
+            "name": "image",
+            "device": "/dev/rbd0",
+        }))
+        .unwrap();
+        assert_eq!(device.device, "/dev/rbd0");
+    }
 }
 
 #[derive(Deserialize)]

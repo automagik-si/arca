@@ -38,7 +38,7 @@ impl Group {
                 request_id: None,
             },
         );
-        let Response::Granted { lease } = response else {
+        let Response::Granted { lease, .. } = response else {
             panic!("expected a genuine lease, got {response:?}");
         };
         Self {

@@ -352,7 +352,7 @@ impl StorageBackend for DrbdLvmBackend {
                 && lease.fence_target_node_id.is_none()
                 && {
                     let state = self.authority.epoch_state(id)?;
-                    state.is_initial_epoch(lease.epoch)
+                    state.is_bootstrap_epoch(lease.epoch)
                         || binding.bootstrap_pending && state.is_consecutive_self_epoch(lease.epoch)
                 };
             live.check_promotion(bootstrap)?;

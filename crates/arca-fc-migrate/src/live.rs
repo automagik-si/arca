@@ -234,6 +234,18 @@ fn require_unused_snapshot_paths(paths: &[PathBuf; 2]) -> Result<(), String> {
     Ok(())
 }
 
+fn open_snapshot_file(path: &Path) -> Result<File, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(display)?;
+    if !file.metadata().map_err(display)?.is_file() {
+        return Err("migration snapshot is not a regular file".into());
+    }
+    Ok(file)
+}
+
 impl LiveFirecrackerClient for UnixLiveFirecracker {
     fn verify_dirty_tracking(&self) -> Result<(), String> {
         let config = api::call(&self.root.join(API_SOCKET), "GET", "/machine-config", None)
@@ -305,11 +317,9 @@ impl LiveFirecrackerClient for UnixLiveFirecracker {
                 "sync_snapshot_files": false,
             }),
         )?;
-        let mut options = OpenOptions::new();
-        options.read(true).custom_flags(libc::O_NOFOLLOW);
         Ok(SnapshotFiles {
-            memory: options.open(&cleanup.paths[0]).map_err(display)?,
-            state: options.open(&cleanup.paths[1]).map_err(display)?,
+            memory: open_snapshot_file(&cleanup.paths[0])?,
+            state: open_snapshot_file(&cleanup.paths[1])?,
             cleanup: Some(cleanup),
         })
     }
@@ -377,6 +387,29 @@ pub struct LiveTarget<'a> {
     pub volume: &'a VolumeId,
     pub target_lease: &'a dyn MigrationLease,
     pub io_timeout: Duration,
+    /// Time to wait for the source to release its drive, demote and release its lease.
+    pub activate_timeout: Duration,
+}
+
+impl<'a> LiveTarget<'a> {
+    pub fn new(
+        fc: Arc<dyn LiveFirecrackerClient>,
+        quiesce: Arc<dyn GuestQuiesce>,
+        storage: &'a dyn StorageBackend,
+        volume: &'a VolumeId,
+        target_lease: &'a dyn MigrationLease,
+        io_timeout: Duration,
+    ) -> Self {
+        Self {
+            fc,
+            quiesce,
+            storage,
+            volume,
+            target_lease,
+            io_timeout,
+            activate_timeout: Duration::from_secs(30).max(io_timeout.saturating_mul(4)),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -902,7 +935,7 @@ pub async fn receive_live_migration(
             }
         }
         send(stream, timeout, MigrateFrame::Ready).await?;
-        expect(stream, timeout, MigrateFrame::Activate).await?;
+        expect(stream, target.activate_timeout, MigrateFrame::Activate).await?;
         Ok(staging)
     }
     .await;

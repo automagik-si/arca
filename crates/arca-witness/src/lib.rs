@@ -67,11 +67,17 @@ fn default_ttl() -> u64 {
 pub enum Response {
     Granted {
         lease: SignedLease,
+        /// A recovered grant's conservative TTL budget. The signed lease is unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remaining_ms: Option<u64>,
     },
     Conflict {
         current_epoch: u64,
         current_lease: Option<SignedLease>,
         active: bool,
+        /// Remaining lifetime of the grant itself, excluding any older holdover.
+        #[serde(default)]
+        remaining_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
@@ -230,7 +236,7 @@ mod test_support {
 
     pub fn granted(response: Response) -> SignedLease {
         match response {
-            Response::Granted { lease } => lease,
+            Response::Granted { lease, .. } => lease,
             other => panic!("expected a grant, got {other:?}"),
         }
     }

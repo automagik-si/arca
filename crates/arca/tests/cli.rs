@@ -3393,7 +3393,7 @@ fn witness_is_standalone_and_status_and_verify_are_read_only() {
         .secret()
         .unwrap()
         .public();
-    let Response::Granted { lease } = store.handle(
+    let Response::Granted { lease, .. } = store.handle(
         caller,
         Request::Claim {
             cluster_id: "test".into(),

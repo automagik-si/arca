@@ -1101,8 +1101,11 @@ instance's last state when the key is unset, so a host restart never boots the s
 `instance_start`. Nothing writes the key later, so no instance is changed after its create for this. A create that the
 template alone stops keeps the template's `autostart` in its record and `boot.autostart` in its body, as before
 (tests in `crates/arca/tests/tenants/create_stopped.rs`).
-Every other failed create is settled as before: failed when the name answers 404, and otherwise left open. Before this
-rule the intent stayed open, which blocks every later effect until a restart.
+For Garage, the provider validates the resolved configuration before posting the create. If instance creation succeeds
+and staging `/garage.toml` then fails, the writer returns `CreatedButUnprepared` with the UUID it confirmed. The provider
+settles it as `Landed` with an `IncusDelete` inverse tied to that UUID, and reports the staging failure to the caller.
+A staging failure without a confirmed UUID leaves the intent open. Other failed creates are settled as failed when the
+name answers 404, or remain open when ownership is uncertain.
 Source: `IncusProvider::settle_create` in `crates/arca-providers/src/incus.rs`; `EffectRefusal::Landed` and `Ctx::effect`
 in `crates/arca-kernel/src/plugin.rs`; `ServiceHandler::settle_create` in `crates/arca/src/handlers.rs`; tests
 `a_failed_start_keeps_the_created_instance_record_and_secrets` in `crates/arca/tests/services.rs`,
@@ -1110,6 +1113,8 @@ in `crates/arca-kernel/src/plugin.rs`; `ServiceHandler::settle_create` in `crate
 `after_a_create_that_did_not_start_instance_start_retries_it_and_service_remove_removes_it` in
 `crates/arca/tests/services/mixed.rs` and, for the cases that stay open,
 `a_create_whose_read_back_finds_an_object_is_unresolved_not_failed` in `crates/arca-providers/tests/incus_provider.rs`.
+The same file covers Garage in `garage_create_refuses_an_invalid_stored_token_before_posting` and
+`garage_create_journals_the_instance_when_config_staging_detects_etag_drift`.
 
 **Rule 68.** A virtual-machine template may carry a first-boot script, settings and secrets, and may let a create replace
 some of its settings. The script and the settings are part of the machine's create and of nothing later; the secrets never

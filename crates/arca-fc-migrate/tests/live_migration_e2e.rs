@@ -5,8 +5,9 @@ mod support;
 use arca_fc_migrate::{
     ServingStatus,
     live::{
-        GuestQuiesceHook, LiveJail, LiveSource, LiveTarget, MigrateError, PagerListener,
-        UnixLiveFirecracker, execute_live_migration, receive_live_migration,
+        GuestQuiesceHook, LiveFirecrackerClient, LiveJail, LiveSource, LiveTarget, MigrateError,
+        PagerListener, SnapshotKind, UnixLiveFirecracker, execute_live_migration,
+        receive_live_migration,
     },
     transport::{FramedStream, MigrateFrame},
     uffd::{FakeUffdBackend, GuestRegionUffdMapping, Page, PageFaultEvent, UffdBackend},
@@ -132,6 +133,8 @@ enum Fault {
     None,
     Diff,
     SnapshotSymlink,
+    SnapshotFifo,
+    SlowActivate,
     Load,
     Stop,
     RetryAfterDemote,
@@ -194,6 +197,14 @@ fn serve(
                         let fixture = root.join("snapshot-fixture");
                         fs::write(&fixture, &memory).unwrap();
                         std::os::unix::fs::symlink(fixture, path).unwrap();
+                    } else if matches!(fault, Fault::SnapshotFifo) {
+                        assert!(
+                            std::process::Command::new("mkfifo")
+                                .arg(path)
+                                .status()
+                                .unwrap()
+                                .success()
+                        );
                     } else if kind == "Full" {
                         fs::write(path, &memory).unwrap();
                     } else {
@@ -346,10 +357,19 @@ async fn scenario(fault: Fault) {
         Fault::SourceDisconnected | Fault::RemoteAfterDisconnect
     );
     let slow_fill = source_disconnects || matches!(fault, Fault::SlowFill | Fault::ResumedLost);
-    let timeout = if slow_fill {
+    let slow_activate = matches!(fault, Fault::SlowActivate);
+    let timeout = if slow_activate {
+        Duration::from_millis(450)
+    } else if slow_fill {
         Duration::from_millis(150)
     } else {
         TIMEOUT
+    };
+    let release_source_lease = || {
+        if slow_activate {
+            std::thread::sleep(timeout * 2);
+        }
+        Ok(())
     };
     let target_quiesce = Arc::new(target_quiesce);
     let source_plan = || LiveSource {
@@ -358,7 +378,7 @@ async fn scenario(fault: Fault) {
         storage: &source_storage,
         volume: &id,
         source_lease: &source_lease,
-        release_source_lease: &|| Ok(()),
+        release_source_lease: &release_source_lease,
         max_precopy_bytes: if matches!(fault, Fault::SourceDisconnected | Fault::ResumedLost) {
             (PAGES * PAGE) as u64
         } else {
@@ -386,14 +406,14 @@ async fn scenario(fault: Fault) {
                     slow_fill,
                     patch_started: patch_started.clone(),
                 },
-                LiveTarget {
-                    fc: target_fc.clone(),
-                    quiesce: target_quiesce.clone(),
-                    storage: &target_storage,
-                    volume: &id,
-                    target_lease: &target_lease,
-                    io_timeout: timeout,
-                },
+                LiveTarget::new(
+                    target_fc.clone(),
+                    target_quiesce.clone(),
+                    &target_storage,
+                    &id,
+                    &target_lease,
+                    timeout,
+                ),
             )
             .await;
             drop(b);
@@ -413,6 +433,19 @@ async fn scenario(fault: Fault) {
                 _ => None,
             },
         ));
+        if slow_activate {
+            // The target's timeout must run while the synchronous source release is blocked.
+            return tokio::task::block_in_place(|| {
+                std::thread::scope(|scope| {
+                    let runtime = tokio::runtime::Handle::current();
+                    let source_runtime = runtime.clone();
+                    let source = scope.spawn(move || source_runtime.block_on(sender));
+                    let (target, ()) = runtime
+                        .block_on(async { tokio::join!(receiver, traffic.across_cutover()) });
+                    (source.join().unwrap(), target)
+                })
+            });
+        }
         if retrying
             || matches!(
                 fault,
@@ -522,6 +555,14 @@ async fn scenario(fault: Fault) {
             );
             assert_eq!(*target_log, ["load", "data", "Resumed", "fsthaw"]);
         }
+        Fault::SlowActivate => {
+            let stats = source.unwrap();
+            assert!(stats.switchover_pause > timeout, "{stats:?}");
+            assert_eq!(stats.status, ServingStatus::Acknowledged);
+            assert_eq!(target.unwrap().status, ServingStatus::Acknowledged);
+            assert_eq!(ownership.primary, Some("target"));
+        }
+        Fault::SnapshotFifo => unreachable!("covered by the snapshot-specific test"),
         Fault::Diff => {
             assert!(
                 matches!(source, Err(MigrateError::AbortedSourceResumed { .. })),
@@ -697,6 +738,39 @@ async fn live_unix_api_and_tcp_with_retry_traffic() {
     scenario(Fault::None).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_lease_release_can_outlast_the_frame_io_timeout() {
+    scenario(Fault::SlowActivate).await;
+}
+
+#[tokio::test]
+async fn snapshot_rejects_a_fifo_without_waiting_for_a_writer() {
+    let dir = Temp::new();
+    let log = Log::default();
+    let api = serve(
+        dir.0.clone(),
+        log.clone(),
+        Vec::new(),
+        Fault::SnapshotFifo,
+        Arc::new(Notify::new()),
+    );
+    let fc = client(&dir, log, None, false);
+    let (send, result) = tokio::sync::oneshot::channel();
+    let worker = std::thread::spawn(move || {
+        let _ = send.send(fc.snapshot(SnapshotKind::Full).err());
+    });
+    let error = tokio::time::timeout(Duration::from_secs(2), result)
+        .await
+        .expect("snapshot open blocked on a FIFO")
+        .unwrap();
+    assert_eq!(
+        error.as_deref(),
+        Some("migration snapshot is not a regular file")
+    );
+    worker.join().unwrap();
+    api.abort();
+    assert_no_snapshots(&dir.0);
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn final_snapshot_failure_restores_source_and_allows_retry() {
     scenario(Fault::Diff).await;

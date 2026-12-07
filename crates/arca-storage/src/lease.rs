@@ -54,12 +54,14 @@ pub struct EpochState {
     pub last_observed_epoch: u64,
     #[serde(default)]
     pub last_self_authorized_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebootstrap_epoch: Option<u64>,
     pub fenced_peers: BTreeMap<u64, BTreeSet<String>>,
 }
 
 impl EpochState {
-    pub(crate) fn is_initial_epoch(&self, epoch: u64) -> bool {
-        self.last_observed_epoch == 0 && epoch == 1
+    pub(crate) fn is_bootstrap_epoch(&self, epoch: u64) -> bool {
+        self.last_observed_epoch == 0 && (epoch == 1 || self.rebootstrap_epoch == Some(epoch))
     }
 
     pub(crate) fn is_consecutive_self_epoch(&self, epoch: u64) -> bool {
@@ -223,6 +225,55 @@ impl LeaseAuthority {
         self.store.read(id)
     }
 
+    /// Permit a later initial promotion after the epoch-1 lease was lost before
+    /// this ledger could authorize it. The caller must read the active epoch
+    /// from the authenticated witness and supply an independent fence check
+    /// that confirms all other possible writers stay isolated for this lease.
+    /// This only records permission for the supplied epoch. The backend still
+    /// checks disk health and authorizes promotion separately.
+    pub fn prepare_rebootstrap(
+        &self,
+        id: &VolumeId,
+        lease: &SignedLease,
+        verified_witness_epoch: u64,
+        confirm_fence: impl FnOnce() -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        self.verify_claims(id, lease)?;
+        self.check_time(lease)?;
+        if lease.epoch <= 1
+            || lease.epoch != verified_witness_epoch
+            || lease.fence_target_node_id.is_some()
+        {
+            return Err(StorageError::InvalidInput(
+                "re-bootstrap requires the current self-held witness epoch after epoch 1",
+            ));
+        }
+        let check_uninitialized = |state: &EpochState| {
+            if state.last_observed_epoch != 0 {
+                return Err(StorageError::InvalidInput(
+                    "re-bootstrap requires an uninitialized epoch ledger",
+                ));
+            }
+            if let Some(epoch) = state.rebootstrap_epoch
+                && epoch > lease.epoch
+            {
+                return Err(StorageError::StaleEpoch {
+                    epoch: lease.epoch,
+                    last_observed_epoch: epoch,
+                });
+            }
+            Ok(())
+        };
+        check_uninitialized(&self.store.read(id)?)?;
+        confirm_fence()?;
+        self.store.update(id, &mut |state| {
+            check_uninitialized(state)?;
+            self.check_time(lease)?;
+            state.rebootstrap_epoch = Some(lease.epoch);
+            Ok(())
+        })
+    }
+
     pub fn authorize_promote(
         &self,
         id: &VolumeId,
@@ -245,12 +296,13 @@ impl LeaseAuthority {
                         });
                     }
                 }
-                None if state.is_initial_epoch(lease.epoch)
+                None if state.is_bootstrap_epoch(lease.epoch)
                     || state.is_consecutive_self_epoch(lease.epoch) => {}
                 None => return Err(StorageError::FenceTargetRequired),
             }
             state.last_observed_epoch = lease.epoch;
             state.last_self_authorized_epoch = Some(lease.epoch);
+            state.rebootstrap_epoch = None;
             state.fenced_peers.retain(|epoch, _| *epoch > lease.epoch);
             Ok(())
         })?;
@@ -296,6 +348,14 @@ impl LeaseAuthority {
 }
 
 fn check_epoch(state: &EpochState, epoch: u64) -> Result<(), StorageError> {
+    if let Some(prepared) = state.rebootstrap_epoch
+        && epoch < prepared
+    {
+        return Err(StorageError::StaleEpoch {
+            epoch,
+            last_observed_epoch: prepared,
+        });
+    }
     if epoch <= state.last_observed_epoch {
         return Err(StorageError::StaleEpoch {
             epoch,

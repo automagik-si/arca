@@ -206,6 +206,9 @@ pub struct Response {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A workspace start refusal known to precede mounting the data disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_start_failure: Option<WorkspaceStartFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +225,18 @@ pub struct Response {
     /// `status`: the size of `runner.log`, 0 before the script wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkspaceStartFailure {
+    BeforeMount,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WorkspaceStartError {
+    BeforeMount(String),
+    Unclassified(String),
 }
 
 impl Response {
@@ -281,8 +296,10 @@ pub trait Guest: Send + Sync {
     fn logs(&self) -> Result<Option<Vec<u8>>, String>;
     /// The size of the runner's output so far.
     fn log_bytes(&self) -> u64;
-    fn workspace_start(&self, _: &WorkspaceStart) -> Result<(), String> {
-        Err("workspace start is unavailable".into())
+    fn workspace_start(&self, _: &WorkspaceStart) -> Result<(), WorkspaceStartError> {
+        Err(WorkspaceStartError::Unclassified(
+            "workspace start is unavailable".into(),
+        ))
     }
     fn workspace_ready(&self) -> bool {
         false
@@ -353,7 +370,11 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
         },
         Ok(Request::WorkspaceStart(start)) => match guest.workspace_start(&start) {
             Ok(()) => Response::done(),
-            Err(error) => Response::failed(error),
+            Err(WorkspaceStartError::BeforeMount(error)) => Response {
+                workspace_start_failure: Some(WorkspaceStartFailure::BeforeMount),
+                ..Response::failed(error)
+            },
+            Err(WorkspaceStartError::Unclassified(error)) => Response::failed(error),
         },
         Ok(Request::WorkspaceReady) => Response {
             ready: Some(guest.workspace_ready()),
