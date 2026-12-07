@@ -2956,6 +2956,62 @@ fn a_change_marked_in_the_durable_boot_record_keeps_kv_missing() {
     assert_eq!(kv()["status"], "not_applicable");
 }
 
+/// Round 12 (Astra MEDIUM #1): a reconfigure settled the boot while the root is still in doubt (its rebuild's end was
+/// not confirmed). The live replica's KV verdict reads both records, so it stays `missing` with `no_trusted_source`,
+/// never `not_applicable`; a stopped one says `not_running` as before, and settling the root brings the verdict back.
+#[test]
+fn a_root_in_doubt_keeps_kv_missing_after_the_boot_settled() {
+    use crate::boot_unsettled::{Mark, boot_or_image_unsettled, unsettled};
+    let scratch = Scratch::new("image-record");
+    scratch.template("web", false);
+    scratch.cgroup("lxc.payload.arcak-svc_web");
+    let state = scratch.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let cfg = node_config(&state);
+    let web = EntryId(crate::service::entry_id(None, "web"));
+    let entries = vec![service("web", "web", None, json!({}))];
+    // The recall as the node makes it: both durable records, by the service's entry.
+    let kv_of = |status: &str| {
+        let signals = handler(
+            &scratch,
+            entries.clone(),
+            FakeHost::default().with(
+                "arcak-svc",
+                "web",
+                with_status(running(plain_devices()), status),
+            ),
+            clock(&[AT]),
+        );
+        let recall = Arc::clone(&signals.recall);
+        let cfg = cfg.clone();
+        let signals = ReplicaSignals {
+            recall: Arc::new(move |entry: &EntryId, instance: &str| {
+                let mut recorded = recall(entry, instance)?;
+                recorded.unsettled |= boot_or_image_unsettled(&cfg, entry);
+                Ok(recorded)
+            }),
+            ..signals
+        };
+        let answer = signals.call(json!({}), &viewer()).unwrap();
+        conforming(&answer);
+        answer["replicas"][0]["signals"]["kv_cache_usage_pct"].clone()
+    };
+    assert_eq!(kv_of("Running")["status"], "not_applicable");
+    // A rebuild whose end was not confirmed marks the root; a reconfigure then settles the boot alone.
+    crate::boot_unsettled::set_image_unsettled(&cfg, &web, true).unwrap();
+    assert!(Mark::take(&cfg, &web).unwrap().settle());
+    assert!(!unsettled(&cfg, &web), "the boot is settled");
+    for status in ["Running", "Ready"] {
+        let kv = kv_of(status);
+        assert_eq!(kv["status"], "missing", "{status}: {kv}");
+        assert_eq!(kv["reason"], "no_trusted_source", "{status}: {kv}");
+    }
+    let stopped = kv_of("Stopped");
+    assert_eq!(stopped["reason"], "not_running", "{stopped}");
+    crate::boot_unsettled::set_image_unsettled(&cfg, &web, false).unwrap();
+    assert_eq!(kv_of("Running")["status"], "not_applicable");
+}
+
 #[test]
 fn kv_says_the_older_of_its_input_times() {
     let scratch = Scratch::new("kv-time");

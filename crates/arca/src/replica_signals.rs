@@ -505,8 +505,9 @@ pub struct Recorded {
     /// The UUID of its instance, from the kernel's own journaled create.
     pub uuid: Option<String>,
     /// An update or reconfigure of it is running, was interrupted or failed without putting the old version back (the
-    /// durable boot record, `service-boot-unsettled.json`, says so), or a plan for it is pending: the instance's config
-    /// may be ahead of what its running process booted with.
+    /// durable boot record, `service-boot-unsettled.json`, says so), its root may not be its record's image
+    /// (`service-image-unsettled.json`), or a plan for it is pending: what its running process booted is not known to
+    /// be its config.
     pub unsettled: bool,
     /// The service's record as the kernel holds it now (its entry's config), while the entry is an enabled
     /// `arca.service`; `None` once it is gone or disabled.
@@ -584,10 +585,11 @@ impl ReplicaSignals {
                     )
                 };
                 // The durable boot record outlives a restart of Arca, which loses the in-memory claim of an update
-                // under way, and is kept per entry, never rotated.
+                // under way, and is kept per entry, never rotated. The root's own record counts too: a reconfigure can
+                // settle the boot while the root is still not known to be the record's image.
                 let unsettled = pending
                     || crate::handlers::service_update::is_updating(&node, entry)
-                    || crate::boot_unsettled::unsettled(&node, entry);
+                    || crate::boot_unsettled::boot_or_image_unsettled(&node, entry);
                 Ok(Recorded {
                     uuid,
                     unsettled,

@@ -2014,7 +2014,11 @@ impl ToolHandler for ActionPropose {
             match &self.node {
                 Some(node) => {
                     let entries = lock(&self.kernel)?.entries().to_vec();
-                    service_update::check_proposal(node, &entries, &payload)?
+                    // The kernel's own open writes count as the run counts them: fail-closed when it cannot be read.
+                    let kernel_open = |entry: &EntryId| {
+                        lock(&self.kernel).map_or(true, |kernel| kernel.has_open_effect(entry))
+                    };
+                    service_update::check_proposal(node, &entries, &payload, &kernel_open)?
                 }
                 None if payload.get("settings").is_some() => {
                     return Err(service_refused(

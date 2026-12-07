@@ -248,6 +248,37 @@ pub(crate) fn target_key(object: &arca_kernel::ownership::ObjectRef) -> String {
     )
 }
 
+/// Whether a later converged write of the same object proves an earlier open write to `target` can no longer land.
+/// Only an instance's: Incus sends an instance PATCH under its `If-Match` and serializes it with the instance's other
+/// operations. Incus 7.6 checks a network ACL's ETag before it applies the update and writes the database without
+/// that ETag, so an earlier ACL PATCH that passed its check may still commit after a later one: an open ACL target, or
+/// one of any other kind, stays open.
+pub(crate) fn supersedable(target: &str) -> bool {
+    target.starts_with("instance/")
+}
+
+/// The objects left open at a call's end: each of `held` (what earlier calls left open) is kept unless the call's own
+/// converged write superseded it ([`supersedable`] and in `written`), [`ENTRY_WIDE`] only when `every` object of the
+/// entry was written anew (`every` says nothing of a named target), and every object of `open_now` is added.
+pub(crate) fn left_open(
+    held: &BTreeSet<String>,
+    written: &BTreeSet<String>,
+    every: bool,
+    open_now: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    held.iter()
+        .filter(|target| {
+            if target.as_str() == ENTRY_WIDE {
+                !every
+            } else {
+                !(supersedable(target) && written.contains(*target))
+            }
+        })
+        .chain(open_now.iter())
+        .cloned()
+        .collect()
+}
+
 /// The objects an earlier call left a write to `entry` open on. No file is none; a file that cannot be trusted is
 /// [`ENTRY_WIDE`] for every entry.
 pub(crate) fn open_targets(cfg: &NodeConfig, entry: &EntryId) -> BTreeSet<String> {
@@ -328,15 +359,74 @@ pub fn unsettled(cfg: &NodeConfig, entry: &EntryId) -> bool {
 /// rollback never claims the image from before was put back.
 pub const IMAGE_UNSETTLED_FILE: &str = "service-image-unsettled.json";
 
-/// The services whose forward start or rebuild Incus may still be running: one durable file in the state directory,
-/// kept the same way as [`BOOT_UNSETTLED_FILE`]. A forward start or rebuild whose answer was lost lists the service; a
-/// later direct update goes on only once Incus says no operation runs on the instance, and takes it off then.
+/// The services a start, stop or rebuild of which Incus may still be running: one durable file in the state directory,
+/// kept the same way as [`BOOT_UNSETTLED_FILE`], its entries [`PendingOp`]s
+/// (`{"version": 2, "entries": {"<entry id>": {"kind": "unacknowledged", "sinceMs": 0}}, "unlisted": false}`).
+/// An update lists the service before it sends each of them (the forward stop, rebuild and start, the rollback's
+/// rebuild and the old version's start), and sends nothing when the listing cannot be saved, so neither a crash nor a
+/// lost answer loses it. A definite end (done, never sent, or Incus's own refusal) takes it off at once. A later direct
+/// update goes on only once [`PendingOp::settled_by_empty_listing`] says Incus's empty listing proves it ended.
 pub const OP_PENDING_FILE: &str = "service-op-pending.json";
+
+/// The pending-operation record's version: a version-1 record, which held one flag per entry, is not trusted.
+const OP_PENDING_VERSION: u32 = 2;
+
+/// How long after a request whose answer was lost Incus's empty operations listing is believed: Incus does work
+/// (pulling an image, checking the instance) before it registers a rebuild or a start, so a listing read sooner may
+/// come before the operation is there.
+pub const UNACKED_SETTLE_MS: u64 = 30_000;
+
+/// What one service's entry in [`OP_PENDING_FILE`] says of an operation Incus may still run on its instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PendingOp {
+    /// Nothing sent is still open.
+    None,
+    /// Incus registered the operation (its id was read) and the wait on it stopped before its end: it has ended once
+    /// Incus lists no operation on the instance.
+    Registered,
+    /// The request was sent (or is about to be) and no answer naming an operation was read: Incus may not have
+    /// registered it yet. An empty listing proves its end only from [`UNACKED_SETTLE_MS`] after `since_ms`.
+    Unacknowledged {
+        #[serde(rename = "sinceMs")]
+        since_ms: u64,
+    },
+}
+
+impl PendingOp {
+    /// Whether Incus listing no operation on the instance at `now_ms` proves this one ended.
+    pub fn settled_by_empty_listing(self, now_ms: u64) -> bool {
+        match self {
+            PendingOp::None | PendingOp::Registered => true,
+            PendingOp::Unacknowledged { since_ms } => {
+                now_ms >= since_ms.saturating_add(UNACKED_SETTLE_MS)
+            }
+        }
+    }
+}
+
+/// A record that could not be trusted holds an operation of every entry, known to Incus: an empty listing ends it.
+impl Listed for PendingOp {
+    fn unlisted(unlisted: bool) -> PendingOp {
+        if unlisted {
+            PendingOp::Registered
+        } else {
+            PendingOp::None
+        }
+    }
+}
 
 /// Whether the service `entry` may run another root than its record's image. No file is `false`; a file that cannot be
 /// trusted is `true` for every entry.
 pub(crate) fn image_unsettled(cfg: &NodeConfig, entry: &EntryId) -> bool {
     read::<bool>(&cfg.state_dir.join(IMAGE_UNSETTLED_FILE), VERSION).of(&entry.0)
+}
+
+/// Whether the service `entry` may run a boot that is not its config ([`unsettled`]) or a root that is not its record's
+/// image ([`image_unsettled`]): what a live replica's KV verdict reads, so a root still in doubt after a reconfigure
+/// settled the boot never counts as verified.
+pub(crate) fn boot_or_image_unsettled(cfg: &NodeConfig, entry: &EntryId) -> bool {
+    unsettled(cfg, entry) || image_unsettled(cfg, entry)
 }
 
 /// Marks `entry`'s root unsettled (`true`) or takes the mark off. Returns what it read before.
@@ -345,23 +435,34 @@ pub(crate) fn set_image_unsettled(
     entry: &EntryId,
     unsettled: bool,
 ) -> std::io::Result<bool> {
-    set_in(&cfg.state_dir, IMAGE_UNSETTLED_FILE, &entry.0, unsettled)
+    set_in(
+        &cfg.state_dir,
+        IMAGE_UNSETTLED_FILE,
+        VERSION,
+        &entry.0,
+        unsettled,
+    )
 }
 
-/// Whether a forward start or rebuild of the service `entry` may still be running in Incus. No file is `false`; a file
-/// that cannot be trusted is `true` for every entry.
-pub(crate) fn op_pending(cfg: &NodeConfig, entry: &EntryId) -> bool {
-    read::<bool>(&cfg.state_dir.join(OP_PENDING_FILE), VERSION).of(&entry.0)
+/// What operation of the service `entry` Incus may still be running. No file is [`PendingOp::None`]; a file that cannot
+/// be trusted is [`PendingOp::Registered`] for every entry.
+pub(crate) fn op_pending(cfg: &NodeConfig, entry: &EntryId) -> PendingOp {
+    read::<PendingOp>(&cfg.state_dir.join(OP_PENDING_FILE), OP_PENDING_VERSION).of(&entry.0)
 }
 
-/// Lists `entry` as holding a forward operation Incus may still run (`true`), or takes it off. Returns what it read
-/// before.
+/// Lists `entry` as holding `pending`, or takes it off ([`PendingOp::None`]). Returns what it read before.
 pub(crate) fn set_op_pending(
     cfg: &NodeConfig,
     entry: &EntryId,
-    pending: bool,
-) -> std::io::Result<bool> {
-    set_in(&cfg.state_dir, OP_PENDING_FILE, &entry.0, pending)
+    pending: PendingOp,
+) -> std::io::Result<PendingOp> {
+    set_in(
+        &cfg.state_dir,
+        OP_PENDING_FILE,
+        OP_PENDING_VERSION,
+        &entry.0,
+        pending,
+    )
 }
 
 /// One writer at a time in this process: each write reads the file, changes one entry and replaces it whole.
@@ -373,17 +474,23 @@ fn gate() -> MutexGuard<'static, ()> {
 /// Sets `entry` to `unsettled`, keeping every other entry: replaced atomically (a private temporary file in the same
 /// directory, synced, renamed over the file, and the directory synced). Returns what `entry` read before.
 fn set(dir: &Path, entry: &str, unsettled: bool) -> std::io::Result<bool> {
-    set_in(dir, BOOT_UNSETTLED_FILE, entry, unsettled)
+    set_in(dir, BOOT_UNSETTLED_FILE, VERSION, entry, unsettled)
 }
 
-fn set_in(dir: &Path, file: &str, entry: &str, unsettled: bool) -> std::io::Result<bool> {
+fn set_in<V: Listed>(
+    dir: &Path,
+    file: &str,
+    version: u32,
+    entry: &str,
+    unsettled: V,
+) -> std::io::Result<V> {
     let _gate = gate();
     let path = dir.join(file);
-    let mut state = match read::<bool>(&path, VERSION) {
-        Read::Absent => State::empty(VERSION, false),
+    let mut state = match read::<V>(&path, version) {
+        Read::Absent => State::empty(version, false),
         Read::Trusted(state) => state,
         // Nothing listed in it can be told apart: every entry stays unsettled until it is settled on its own.
-        Read::Untrusted => State::empty(VERSION, true),
+        Read::Untrusted => State::empty(version, true),
     };
     let before = state.of(entry);
     state.set(entry, unsettled);
@@ -746,15 +853,86 @@ mod tests {
     fn the_image_and_pending_operation_records_are_kept_per_entry() {
         let (dir, cfg) = node("image-op");
         let a = id("service-a");
-        assert!(!image_unsettled(&cfg, &a) && !op_pending(&cfg, &a));
+        assert!(!image_unsettled(&cfg, &a));
+        assert_eq!(op_pending(&cfg, &a), PendingOp::None);
         assert!(!set_image_unsettled(&cfg, &a, true).unwrap());
-        assert!(set_op_pending(&cfg, &a, true).is_ok());
-        assert!(image_unsettled(&cfg, &a) && op_pending(&cfg, &a));
+        let lost = PendingOp::Unacknowledged { since_ms: 5 };
+        assert_eq!(set_op_pending(&cfg, &a, lost).unwrap(), PendingOp::None);
+        assert!(image_unsettled(&cfg, &a));
+        assert_eq!(op_pending(&cfg, &a), lost);
         assert!(!unsettled(&cfg, &a), "the boot's own record is apart");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &fs::read_to_string(dir.join(OP_PENDING_FILE)).unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({
+                "version": 2,
+                "entries": {"service-a": {"kind": "unacknowledged", "sinceMs": 5}},
+                "unlisted": false
+            })
+        );
         set_image_unsettled(&cfg, &a, false).unwrap();
-        set_op_pending(&cfg, &a, false).unwrap();
-        assert!(!image_unsettled(&cfg, &a) && !op_pending(&cfg, &a));
+        set_op_pending(&cfg, &a, PendingOp::None).unwrap();
+        assert!(!image_unsettled(&cfg, &a));
+        assert_eq!(op_pending(&cfg, &a), PendingOp::None);
+        // A version-1 record (one flag per entry) is not trusted: every entry holds an operation Incus registered.
+        let path = dir.join(OP_PENDING_FILE);
+        fs::write(
+            &path,
+            r#"{"version":1,"entries":{"service-a":true},"unlisted":false}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(op_pending(&cfg, &id("service-b")), PendingOp::Registered);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Round 12 (Astra HIGH #6): an empty listing ends a registered operation at once, a lost answer's only once the
+    /// settle window has passed since it was sent.
+    #[test]
+    fn an_unacknowledged_operation_outlives_an_instant_empty_listing() {
+        assert!(PendingOp::None.settled_by_empty_listing(0));
+        assert!(PendingOp::Registered.settled_by_empty_listing(0));
+        let lost = PendingOp::Unacknowledged { since_ms: 1_000 };
+        assert!(!lost.settled_by_empty_listing(1_000));
+        assert!(!lost.settled_by_empty_listing(1_000 + UNACKED_SETTLE_MS - 1));
+        assert!(lost.settled_by_empty_listing(1_000 + UNACKED_SETTLE_MS));
+        let late = PendingOp::Unacknowledged { since_ms: u64::MAX };
+        assert!(!late.settled_by_empty_listing(u64::MAX - 1));
+    }
+
+    /// Round 12 (Astra HIGH #1): only an instance's open write is superseded by a later converged write to it. An ACL's
+    /// stays open whatever was written, `every` takes `*` off and never a named target absent from `written`.
+    #[test]
+    fn only_an_instance_target_is_superseded_and_every_applies_to_the_entry_wide_target_alone() {
+        let set = |items: &[&str]| -> BTreeSet<String> {
+            items.iter().map(|item| item.to_string()).collect()
+        };
+        let acl = "acl/default//p-svc-a";
+        let instance = "instance/p//a";
+        let volume = "volume/p/pool/a";
+        let held = set(&[acl, instance, volume, ENTRY_WIDE]);
+        // The ACL written anew, every object covered: the ACL stays, the instance not written stays, `*` goes.
+        assert_eq!(
+            left_open(&held, &set(&[acl]), true, &BTreeSet::new()),
+            set(&[acl, instance, volume])
+        );
+        // The instance written anew: it goes, the ACL and the volume stay, `*` stays without `every`.
+        assert_eq!(
+            left_open(
+                &held,
+                &set(&[acl, instance, volume]),
+                false,
+                &BTreeSet::new()
+            ),
+            set(&[acl, volume, ENTRY_WIDE])
+        );
+        // What the kernel holds open now is always added.
+        assert_eq!(
+            left_open(&BTreeSet::new(), &set(&[instance]), true, &set(&[instance])),
+            set(&[instance])
+        );
     }
 
     #[test]

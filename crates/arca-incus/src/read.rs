@@ -946,7 +946,9 @@ fn parse_operation(body: &Value) -> Result<RunningOp, IncusError> {
 
 /// Every operation Incus is still working on, in every project, from one GET of [`OPERATIONS_PATH`]. An operation that has
 /// ended is left out. A listing that is not a map of lists of operations, or an operation that does not parse, is a decode
-/// error, so a caller that cannot read the listing learns nothing from it and holds what it was about to judge.
+/// error, so a caller that cannot read the listing learns nothing from it and holds what it was about to judge. An empty
+/// listing says only what Incus had registered when it was read: a request whose answer was lost may not be registered
+/// yet (Incus does work before it registers a rebuild or a start), so it proves no such request ended.
 pub fn running_operations(read: &dyn IncusRead) -> Result<Vec<RunningOp>, IncusError> {
     let listing = read.get(OPERATIONS_PATH)?;
     let groups = listing

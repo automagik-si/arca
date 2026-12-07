@@ -1129,3 +1129,109 @@ fn a_template_card_for_the_record_digest_is_made_while_the_root_is_in_doubt() {
     assert_eq!(done["updated"], true, "{done}");
     assert_eq!(rig.fake.rebuilds(PROJECT, "app").len(), rebuilt + 1);
 }
+
+/// Round 12 (Astra HIGH #4): an update with its template is rebuilt, started and healthy, and its record names the
+/// new image, but its final read finds another instance under the name. The root is not confirmed to be the new image:
+/// its mark stays with the boot's, and the answer never says the service runs the digest.
+#[test]
+fn an_update_with_its_template_whose_final_read_sees_a_replacement_keeps_both_marks() {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let reads = |rig: &Rig| {
+        rig.fake
+            .requests()
+            .iter()
+            .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+            .count()
+    };
+    let entry = EntryId("service-app".into());
+    // As it runs: how many times it reads the instance before its final read.
+    let key = common::SkKey::from_seed(97);
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = node(&up, &key, false);
+    rig.template("app", second());
+    let proposed = propose_update(&rig, with_template()).expect("proposed");
+    let before = reads(&rig);
+    let done = approve(&rig, &key, &proposed).expect("updated");
+    assert_eq!(done["imageConfirmed"], true, "{done}");
+    let count = super::super::reconfigure::reads_before_read_back(reads(&rig) - before, &done);
+
+    // The same update on a node of its own, its final read answered by a replacement.
+    let key = common::SkKey::from_seed(98);
+    let rig = node(&up, &key, false);
+    rig.template("app", second());
+    let proposed = propose_update(&rig, with_template()).expect("proposed");
+    let mut replacement = instance(&rig);
+    replacement["config"]["volatile.uuid"] = json!("00000000-0000-4000-8000-0000000beef1");
+    rig.fake.pass_reads(&path, count);
+    rig.fake.answer_reads(&path, 1, replacement);
+    let done = approve(&rig, &key, &proposed).expect("answered");
+    let message = done["message"].as_str().unwrap_or_default();
+    assert_eq!(done["imageConfirmed"], false, "{done}");
+    assert!(
+        !message.contains(&format!("runs {NEW}")),
+        "never claims the digest: {message}"
+    );
+    assert!(message.contains("not confirmed to run"), "{message}");
+    let image = fs::read_to_string(rig.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE))
+        .expect("the root's record");
+    assert_eq!(
+        serde_json::from_str::<Value>(&image).expect("JSON")["entries"]["service-app"],
+        true,
+        "the root stays in doubt: {image}"
+    );
+    assert!(
+        arca::boot_unsettled::unsettled(&rig.cfg, &entry),
+        "the boot stays in doubt"
+    );
+    let end = fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|line| line["step"] == "end")
+        .expect("an end");
+    assert_eq!(end["detail"]["imageSettled"], false, "{end}");
+    assert_eq!(end["detail"]["settled"], false, "{end}");
+    assert_eq!(end["detail"]["sameInstance"], false, "{end}");
+}
+
+/// Round 12 (Astra MEDIUM #2): the kernel holds a write of the service open (an ordinary reconcile failed and kept
+/// its inverse) while no durable record says so. The run would rebuild the record's image rather than take the
+/// shortcut, so the proposal agrees: a card `withTemplate` for the record's digest is made, not refused.
+#[test]
+fn a_template_card_for_the_record_digest_is_made_while_the_kernel_holds_a_write_open() {
+    let key = common::SkKey::from_seed(99);
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = node(&up, &key, false);
+    rig.template("app", second());
+    let same =
+        json!({ "name": "app", "digest": DIGEST, "withTemplate": true, "timeoutSeconds": 1 });
+    let refused = propose_update(&rig, same.clone()).expect_err("nothing to ride on");
+    assert!(
+        format!("{refused:?}").contains("already runs this digest"),
+        "{refused:?}"
+    );
+    // An ordinary write of the service's record, outside any update, whose instance PATCH lost its answer and did not
+    // land: the kernel keeps the entry open, and nothing is written to the durable records.
+    rig.fake.drop_patch_answer("/1.0/instances/app", false);
+    {
+        let mut kernel = rig.kernel.lock().expect("kernel");
+        let mut entry = kernel
+            .entries()
+            .iter()
+            .find(|entry| entry.id.0 == "service-app")
+            .expect("the record")
+            .clone();
+        entry.config["environment"]["MODE"] = json!("drifted");
+        let _ = kernel.propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW);
+    }
+    for file in [
+        arca::boot_unsettled::BOOT_UNSETTLED_FILE,
+        arca::boot_unsettled::IMAGE_UNSETTLED_FILE,
+        arca::boot_unsettled::WRITE_OPEN_FILE,
+    ] {
+        assert!(!rig.dir.join(file).exists(), "{file}: kernel-only");
+    }
+    let proposed = propose_update(&rig, same).expect("a card while the kernel holds a write open");
+    assert_eq!(proposed["args"]["withTemplate"], true, "{proposed}");
+}

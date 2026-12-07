@@ -886,12 +886,14 @@ impl ServiceHandler {
             .is_ok()
     }
 
-    /// The account at a call's end, its own writes made when the service's effects that counted were `before`: each
-    /// object an earlier call left open is taken off only when this call's own write to that same object landed and
-    /// converged with nothing of the entry open in the kernel (an Incus config PATCH is sent under that object's
-    /// `If-Match`, so a write to another object supersedes nothing; [`crate::boot_unsettled::ENTRY_WIDE`] goes only
-    /// when every object of the entry was written anew), and every object the kernel holds open is added. Whether
-    /// anything is left open; a record that could not be written is open, and said on the log.
+    /// The account at a call's end, its own writes made when the service's effects that counted were `before`: an
+    /// instance an earlier call left open is taken off only when this call's own write to that same instance landed
+    /// and converged with nothing of the entry open in the kernel (Incus sends it under the instance's `If-Match`, so a
+    /// write to another object supersedes nothing). An ACL, or any other kind, is never taken off
+    /// ([`crate::boot_unsettled::supersedable`]: Incus does not order an ACL's database writes by its ETag).
+    /// [`crate::boot_unsettled::ENTRY_WIDE`] goes only when every object of the entry was written anew and none of
+    /// them is an ACL. Every object the kernel holds open is added. Whether anything is left open; a record that could
+    /// not be written is open, and said on the log.
     pub(super) fn account_open(&self, entry_id: &str, before: Option<&BTreeSet<u64>>) -> bool {
         let entry = EntryId(entry_id.to_string());
         let (open_now, written, every) = match lock(&self.kernel) {
@@ -906,11 +908,7 @@ impl ServiceHandler {
             Err(_) => (entry_wide(), BTreeSet::new(), false),
         };
         let left = crate::boot_unsettled::change_open(&self.cfg, &entry, |held| {
-            held.iter()
-                .filter(|target| !every && !written.contains(*target))
-                .chain(open_now.iter())
-                .cloned()
-                .collect()
+            crate::boot_unsettled::left_open(held, &written, every, &open_now)
         });
         match left {
             Ok(left) => !left.is_empty(),
@@ -1001,6 +999,9 @@ impl ServiceHandler {
                 "message": "the only difference is a secret whose value is set separately (service_secret_set); nothing was changed and the service was not restarted",
             }));
         }
+        // A write an earlier call left open in the kernel is saved before this call proposes anything: a retry of the
+        // settings the kernel last applied would let it take the entry for converged and list nothing open.
+        self.open_saved_first(&entry.id.0, &said)?;
         let changer = state_changer_for(&self.cfg, &config)?;
         let seen = changer
             .read(&config.project, &config.instance)

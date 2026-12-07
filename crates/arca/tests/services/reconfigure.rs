@@ -2086,6 +2086,26 @@ fn app_target() -> String {
     format!("instance/{PROJECT}//app")
 }
 
+/// The service's network ACL as the provider names it in its effects: in the `default` project, named for the
+/// service's project and name.
+fn app_acl_target() -> String {
+    format!("acl/default//{PROJECT}-svc-app")
+}
+
+/// The PATCHes of the service's network ACL sent so far.
+fn acl_patches(rig: &Rig) -> usize {
+    rig.fake
+        .requests()
+        .iter()
+        .filter(|request| {
+            request.method == "PATCH"
+                && request
+                    .path
+                    .starts_with(&format!("/1.0/network-acls/{PROJECT}-svc-app"))
+        })
+        .count()
+}
+
 /// Round 11 (Astra HIGH #1 + Neon HIGH #2): an earlier call left the health port's ACL PATCH open. A later reconfigure
 /// that changes only the environment writes the instance alone: its PATCH, landed and converged under the instance's
 /// own `If-Match`, says nothing of the ACL, which may still land. The ACL stays open, the boot is not settled, and the
@@ -2095,7 +2115,7 @@ fn an_instance_only_reconfigure_never_settles_over_an_open_acl_write() {
     let key = common::SkKey::from_seed(131);
     let rig = node(&key);
     rig.fake.set_instance_status(PROJECT, "app", "Stopped");
-    let acl = format!("acl/{PROJECT}//app-health");
+    let acl = app_acl_target();
     carry(&rig, &[acl.as_str()]);
     let done = reconfigure_to(&rig, &key, mode_two()).expect("reconfigured");
     assert_eq!(instance(&rig, "app")["config"]["environment.MODE"], "two");
@@ -2125,7 +2145,7 @@ fn a_write_supersedes_only_the_open_write_of_its_own_object() {
     let key = common::SkKey::from_seed(132);
     let rig = node(&key);
     rig.fake.set_instance_status(PROJECT, "app", "Stopped");
-    let acl = format!("acl/{PROJECT}//app-health");
+    let acl = app_acl_target();
     carry(&rig, &[acl.as_str(), app_target().as_str()]);
     reconfigure_to(&rig, &key, mode_two()).expect("reconfigured");
     assert_eq!(
@@ -2147,6 +2167,52 @@ fn a_write_supersedes_only_the_open_write_of_its_own_object() {
     assert_eq!(read_back["detail"]["intentOpen"], false, "{read_back}");
     assert_eq!(read_back["detail"]["settled"], true, "{read_back}");
     assert!(!boot_unsettled(&rig));
+}
+
+/// Round 12 (Astra HIGH #1): an earlier call left the service's ACL PATCH open. A later reconfigure whose own write
+/// PATCHes that same ACL, landed and converged, still does not take it off: Incus 7.6 checks an ACL's ETag before it
+/// applies the update and writes the database without it, so the earlier PATCH may still commit after this one. The
+/// ACL stays open, the boot is not settled, and the answer says an earlier write is still open.
+#[test]
+fn a_later_acl_patch_never_settles_over_an_earlier_open_acl_patch() {
+    let key = common::SkKey::from_seed(138);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let acl = app_acl_target();
+    carry(&rig, &[acl.as_str()]);
+    // The ACL drifted from what the record says: the reconfigure's reconcile PATCHes it back.
+    let path = format!("/1.0/network-acls/{PROJECT}-svc-app?project=default");
+    let config = rig.get(&path).expect("the service's ACL")["config"].clone();
+    rig.edit(
+        "PATCH",
+        &path,
+        json!({
+            "config": config,
+            "ingress": [{ "action": "allow", "state": "enabled", "source": "198.51.100.9/32" }],
+            "egress": [{ "action": "allow", "state": "enabled", "destination": "198.51.100.9/32" }],
+        }),
+    );
+    let before = acl_patches(&rig);
+    let done = reconfigure_to(&rig, &key, mode_two()).expect("reconfigured");
+    assert!(
+        acl_patches(&rig) > before,
+        "the reconfigure PATCHed the ACL itself"
+    );
+    let read_back = journal_step(&rig, "read back");
+    assert_eq!(read_back["detail"]["intentOpen"], true, "{read_back}");
+    assert_eq!(read_back["detail"]["settled"], false, "{read_back}");
+    assert!(
+        done["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("an earlier write's outcome is still open"),
+        "{done}"
+    );
+    assert!(
+        boot_unsettled(&rig),
+        "a later ACL PATCH never settles the boot"
+    );
+    assert_eq!(open_targets(&rig), vec![acl]);
 }
 
 /// Round 11 (Astra HIGH #1): a record that cannot be trusted names every object of every entry open (`*`). A write to
@@ -2262,15 +2328,79 @@ fn a_refused_reconfigure_whose_open_record_cannot_be_saved_puts_nothing_back() {
     );
     assert!(boot_unsettled(&rig));
 
-    // The record still cannot be read: every entry's writes are open, and a later reconfigure settles nothing.
-    let done = reconfigure_to(&rig, &key, mode_two());
-    if let Ok(done) = &done {
-        assert_eq!(
-            journal_step(&rig, "read back")["detail"]["settled"],
-            false,
-            "{done}"
-        );
-    }
+    // The record still cannot be written: the kernel's open write is saved before anything is proposed, and since it
+    // cannot be, the later reconfigure is refused before it proposes anything, and settles nothing.
+    let refused = reconfigure_to(&rig, &key, mode_two()).expect_err("nothing is proposed");
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("could not save the record of that open write")
+            && message.contains("nothing was proposed over it"),
+        "{message}"
+    );
+    assert!(boot_unsettled(&rig));
+}
+
+/// Round 12 (Astra HIGH #2): as above, the refused reconfigure could not save its open write, so it put nothing back
+/// and the kernel keeps the entry unconverged. Once the record can be written again, a retry to the settings the kernel
+/// last applied would hit its converged state and send nothing, which would let the kernel list nothing open: the
+/// kernel's open objects are saved first, before that proposal, so the retry ends with the write still open and the
+/// boot unsettled.
+#[test]
+fn a_retry_to_the_converged_settings_saves_the_kernels_open_write_before_it_proposes() {
+    let key = common::SkKey::from_seed(139);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let mut template = first_template();
+    template["inference"] = json!(true);
+    template["env"]["MODE"] = json!("inference");
+    rig.template("app", template);
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    let record = rig.dir.join(arca::boot_unsettled::WRITE_OPEN_FILE);
+    fs::create_dir(&record).expect("a directory");
+    rig.fake.drop_patch_answer("/1.0/instances/app", false);
+    rig.fake.set_operations_unreadable(true);
+    approve_and_run(&rig, &key, &proposed).expect_err("the write is refused");
+    rig.fake.set_operations_unreadable(false);
+    assert_eq!(
+        journal_step(&rig, "apply")["detail"]["openRecordSaved"],
+        false
+    );
+    fs::remove_dir(&record).expect("writable again");
+    assert!(open_targets(&rig).is_empty(), "nothing was saved yet");
+
+    // The settings the kernel last applied: the retry's own write sends nothing, and settles nothing.
+    let patches = rig
+        .fake
+        .requests()
+        .iter()
+        .filter(|request| {
+            request.method == "PATCH" && request.path.starts_with("/1.0/instances/app")
+        })
+        .count();
+    let done = reconfigure_to(&rig, &key, first_template()).expect("the retry runs");
+    let after = rig
+        .fake
+        .requests()
+        .iter()
+        .filter(|request| {
+            request.method == "PATCH" && request.path.starts_with("/1.0/instances/app")
+        })
+        .count();
+    assert_eq!(
+        after, patches,
+        "the kernel's converged settings: nothing sent"
+    );
+    let saved = open_targets(&rig);
+    assert!(
+        saved.contains(&app_target()),
+        "the kernel's open write was saved first: {saved:?}"
+    );
+    let read_back = journal_step(&rig, "read back");
+    assert_eq!(read_back["detail"]["settled"], false, "{done} {read_back}");
+    assert_eq!(
+        read_back["detail"]["intentOpen"], true,
+        "{done} {read_back}"
+    );
     assert!(boot_unsettled(&rig));
 }
 

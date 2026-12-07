@@ -658,11 +658,13 @@ fn same_digest_with_template(name: &str) -> CallError {
 /// the node would refuse: one that mixes `follow` with what it does not go with, or that would erase the service's
 /// data without `eraseData`. Answers the arguments to record. A card that states `eraseData` for a service that has
 /// its data volume would say the data is erased when it is not, so the node leaves `eraseData` out of such a
-/// proposal. What cannot be read now (an instance, a record) is left to the run, which checks again.
+/// proposal. What cannot be read now (an instance, a record) is left to the run, which checks again. `kernel_open`
+/// is whether the kernel holds a write of an entry open ([`ServiceHandler::kernel_open`]).
 pub(super) fn check_proposal(
     cfg: &NodeConfig,
     entries: &[Entry],
     payload: &Value,
+    kernel_open: &dyn Fn(&EntryId) -> bool,
 ) -> Result<Value, CallError> {
     if payload.get("settings").is_some() {
         let mut bound = payload.clone();
@@ -701,8 +703,9 @@ pub(super) fn check_proposal(
         .and_then(|digest| next_source(cfg, &config, digest))
         .is_some_and(|source| !same_image(&source, &config.source));
     // A root, boot or write in doubt does not prove the service runs the image its record names: the run rebuilds it,
-    // so a template may go in with it.
-    let doubted = doubted_on_disk(cfg, &entry.id);
+    // so a template may go in with it. The kernel's own open writes count as the run counts them
+    // ([`ServiceHandler::image_doubted`]), so the card and the run agree.
+    let doubted = doubted_on_disk(cfg, &entry.id) || kernel_open(&entry.id);
     // With the template: the difference the run would apply, worked out now as `service_reconfigure` works it out,
     // so the card shows it and the approval binds it. No-new-privileges is among it, so the key's own path is not
     // taken.
@@ -863,6 +866,21 @@ impl ServiceHandler {
     /// The writer of the power state and of the root of this service's instance.
     pub(super) fn state_changer(&self, config: &ServiceConfig) -> Result<StateChanger, CallError> {
         state_changer_for(&self.cfg, config)
+    }
+
+    /// Saves every object the kernel holds a write of the service open on ([`crate::kernel::Kernel::open_targets`],
+    /// every object it has while it has not converged) to the open-write record, before a call's first proposal: a
+    /// proposal that lets the kernel take the entry for converged (a retry of the settings it last applied, after an
+    /// earlier call could not save its open write and so put nothing back) would otherwise hide a write that may still
+    /// land, since a converged kernel lists nothing open. A call's own writes after it are saved one by one, by the
+    /// objects each may land on ([`ServiceHandler::write_targets`]), and nothing is put back once one could not be.
+    /// An error means nothing may be proposed.
+    pub(super) fn save_open_before_proposal(&self, entry_id: &str) -> std::io::Result<()> {
+        let targets = lock(&self.kernel).map_or_else(
+            |_| super::service_reconfigure::entry_wide(),
+            |kernel| kernel.open_targets(&EntryId(entry_id.to_string()), None),
+        );
+        self.carry_open(entry_id, &targets)
     }
 
     /// Changes one service's record as the kernel holds it now, under the node's write gate: a change that came
@@ -1032,11 +1050,23 @@ impl ServiceHandler {
             })?
             .to_string();
         let seconds = health_seconds(args)?;
-        let Some((entry, config)) = service else {
+        let Some((seen_entry, _)) = service else {
             return Err(service_not_found(format!("service {name}: not found")));
         };
         let said =
             |why: &str| refused(format!("update service {name}: {why}. Nothing was changed"));
+        // The service's claim first, then its record read again under it: the entries the call was given were read
+        // before the claim, so an update that finished meanwhile may have moved the image. Every decision below (the
+        // "already runs" shortcut, the key's route, the image a rollback puts back) is made from the record as it is
+        // once no other update of it can run.
+        let claim = Claim::take(&claim_key(&self.cfg, &seen_entry.id))
+            .ok_or_else(|| said("another update of this service is running"))?;
+        let Some((entry, config)) = service_entries(lock(&self.kernel)?.entries())
+            .into_iter()
+            .find(|(held, config)| held.id == seen_entry.id && config.name == name)
+        else {
+            return Err(service_not_found(format!("service {name}: not found")));
+        };
         if config.adopted {
             return Err(service_wiring::adopted(&name));
         }
@@ -1082,7 +1112,7 @@ impl ServiceHandler {
                 ));
             }
             let key = KeyUpdate { health, seconds };
-            return self.change_no_new_privileges(&entry, &config, wanted, &digest, key);
+            return self.change_no_new_privileges(&claim, &entry, &config, wanted, &digest, key);
         }
         if args.get("noNewPrivileges").is_some() {
             return Err(said(
@@ -1104,32 +1134,9 @@ impl ServiceHandler {
                 "message": "the service already runs this digest; nothing was changed",
             }));
         }
-        let claim = Claim::take(&claim_key(&self.cfg, &entry.id))
-            .ok_or_else(|| said("another update of this service is running"))?;
         let changer = self.state_changer(&config)?;
-        // A start or rebuild an earlier update sent and lost the answer to may still be running in Incus: nothing is
-        // sent over it. Only Incus saying no operation runs on the instance lets an update go on after such a loss,
-        // and takes its record off.
-        let pending = crate::boot_unsettled::op_pending(&self.cfg, &entry.id);
-        match changer.operations_on(&config.project, &config.instance) {
-            Ok(running) if !running.is_empty() => {
-                return Err(said(
-                    "Incus is still running an operation on its instance (a start or rebuild sent earlier may not have ended), so nothing was sent over it: ask again once it has ended. Nothing was changed",
-                ));
-            }
-            Ok(_) => {
-                if pending {
-                    let _ = crate::boot_unsettled::set_op_pending(&self.cfg, &entry.id, false);
-                }
-            }
-            Err(error) if pending => {
-                return Err(said(&format!(
-                    "an earlier start or rebuild of it may still be running in Incus, and Incus's operations could not be read to tell ({}), so nothing was sent over it. Nothing was changed",
-                    incus_words(&error)
-                )));
-            }
-            Err(_) => {}
-        }
+        self.pending_gate(&changer, &config, &entry.id, &said)?;
+        self.open_saved_first(&entry.id.0, &said)?;
         // A local image is copied or built into the service project by hand: require its fingerprint in the store
         // before anything is stopped or rebuilt, since Incus's own answer to a rebuild names no reason.
         if let Some(fingerprint) = new_source["fingerprint"].as_str() {
@@ -1302,17 +1309,22 @@ impl ServiceHandler {
             template: template.as_ref(),
             target: &seen,
             settle: Cell::new(Settle::Keep),
+            mark: Cell::new(Some(mark)),
             image_was_unsettled: crate::boot_unsettled::image_unsettled(&self.cfg, &entry.id),
             before: self.effects_before(&entry.id.0),
             open: Cell::new(false),
+            open_saved: Cell::new(true),
         };
         let outcome = run.go(seen.clone());
-        match run.settle.get() {
-            Settle::Settled => {
-                mark.settle();
+        // A mark the run did not settle itself ([`Run::settle_mark`]) is undone or kept as its end says.
+        if let Some(mark) = run.mark.take() {
+            match run.settle.get() {
+                Settle::Settled => {
+                    mark.settle();
+                }
+                Settle::AsBefore => mark.undo(),
+                Settle::Keep => {}
             }
-            Settle::AsBefore => mark.undo(),
-            Settle::Keep => {}
         }
         drop(claim);
         outcome
@@ -1320,12 +1332,65 @@ impl ServiceHandler {
 }
 
 impl ServiceHandler {
-    /// Makes a service's no-new-privileges what its template says: the record, the instance's `raw.lxc` and a restart
-    /// when it runs, in that order, and nothing else. The image and the data volume are not touched. The project is
+    /// [`ServiceHandler::save_open_before_proposal`] before a call's first proposal, refused in the call's words when the
+    /// record cannot be saved.
+    pub(super) fn open_saved_first(
+        &self,
+        entry_id: &str,
+        said: &dyn Fn(&str) -> CallError,
+    ) -> Result<(), CallError> {
+        self.save_open_before_proposal(entry_id).map_err(|error| {
+            said(&format!(
+                "a write to it may still land, and Arca could not save the record of that open write ({error}), so nothing was proposed over it"
+            ))
+        })
+    }
+
+    /// A start, stop or rebuild an earlier update sent may still be running in Incus: nothing is sent over it. Made
+    /// under the service's claim, before the first write. Refused while Incus lists an operation that may change the
+    /// instance; while an operation is listed in [`crate::boot_unsettled::OP_PENDING_FILE`] and Incus's operations
+    /// cannot be read; and while it is listed as unacknowledged (its answer was lost, so Incus may not have registered
+    /// it yet) and less than [`crate::boot_unsettled::UNACKED_SETTLE_MS`] have passed since it was sent. Otherwise an
+    /// empty listing proves it ended, and takes it off.
+    fn pending_gate(
+        &self,
+        changer: &StateChanger,
+        config: &ServiceConfig,
+        entry: &EntryId,
+        said: &dyn Fn(&str) -> CallError,
+    ) -> Result<(), CallError> {
+        use crate::boot_unsettled::PendingOp;
+        let pending = crate::boot_unsettled::op_pending(&self.cfg, entry);
+        match changer.operations_on(&config.project, &config.instance) {
+            Ok(running) if !running.is_empty() => Err(said(
+                "Incus is still running an operation on its instance (a start, stop or rebuild sent earlier may not have ended), so nothing was sent over it: ask again once it has ended",
+            )),
+            Ok(_) if pending.settled_by_empty_listing((self.clock)()) => {
+                if pending != PendingOp::None {
+                    let _ =
+                        crate::boot_unsettled::set_op_pending(&self.cfg, entry, PendingOp::None);
+                }
+                Ok(())
+            }
+            Ok(_) => Err(said(&format!(
+                "an earlier start, stop or rebuild of it was sent and its answer was lost, so Incus may not have registered it yet: Incus lists no operation on its instance now, which is believed only {} s after it was sent, so nothing was sent over it: ask again then",
+                crate::boot_unsettled::UNACKED_SETTLE_MS / 1000
+            ))),
+            Err(error) if pending != PendingOp::None => Err(said(&format!(
+                "an earlier start, stop or rebuild of it may still be running in Incus, and Incus's operations could not be read to tell ({}), so nothing was sent over it",
+                incus_words(&error)
+            ))),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Makes a service's no-new-privileges what its template says, under the caller's claim of the service: the
+    /// record, the instance's `raw.lxc` and a restart when it runs, in that order, and nothing else. The image and the data volume are not touched. The project is
     /// checked first when the key is gained; a record the node saved and could not apply, or a restart that failed,
     /// is put back, so every answer says what is true.
     fn change_no_new_privileges(
         &self,
+        _claim: &Claim,
         entry: &Entry,
         config: &ServiceConfig,
         wanted: bool,
@@ -1334,10 +1399,12 @@ impl ServiceHandler {
     ) -> Result<Value, CallError> {
         let name = &config.name;
         let said = |why: &str| refused(format!("update service {name}: {why}"));
-        let _claim = Claim::take(&claim_key(&self.cfg, &entry.id)).ok_or_else(|| {
-            said("another update of this service is running. Nothing was changed")
-        })?;
         let changer = self.state_changer(config)?;
+        // A start, stop or rebuild an earlier update sent may still be running in Incus: the key's PATCH and restart
+        // are never sent over it, exactly as a digest's rebuild is not.
+        let unchanged = |why: &str| said(&format!("{why}. Nothing was changed"));
+        self.pending_gate(&changer, config, &entry.id, &unchanged)?;
+        self.open_saved_first(&entry.id.0, &unchanged)?;
         let seen = changer
             .read(&config.project, &config.instance)
             .map_err(|error| {
@@ -1566,9 +1633,11 @@ impl ServiceHandler {
                 template: None,
                 target: &seen,
                 settle: Cell::new(Settle::Keep),
+                mark: Cell::new(None),
                 image_was_unsettled: crate::boot_unsettled::image_unsettled(&self.cfg, &entry.id),
                 before: before.clone(),
                 open: Cell::new(false),
+                open_saved: Cell::new(true),
             };
             if let Err(failure) = run.healthy() {
                 journal.step("health", false, json!({ "why": failure.why }));
@@ -1825,6 +1894,16 @@ pub(crate) fn may_still_run(failure: &ChangeFailure) -> bool {
     failure.unfinished.is_some() || (failure.sent && outcome_unknown(&failure.error))
 }
 
+/// Whether the operation a state change that failed as `failure` was sent as may still be running in Incus: its wait
+/// stopped before its end, or its request was sent and no end of it was read ([`outcome_unknown`]). One Incus ended
+/// whose confirming read failed ([`IncusError::AppliedUnconfirmed`]) runs no more, whatever state it left.
+pub(crate) fn operation_may_run(failure: &ChangeFailure) -> bool {
+    failure.unfinished.is_some()
+        || (failure.sent
+            && outcome_unknown(&failure.error)
+            && !matches!(failure.error, IncusError::AppliedUnconfirmed(_)))
+}
+
 /// The keys of an instance's own config, Incus's `volatile.*` ones aside, whose value read `now` is not the one read
 /// `before`: by key, never by value. Arca's managed config (`environment.*`, `limits.*`, `raw.lxc`, the entrypoint and
 /// Arca's marks of them) is all there.
@@ -2017,6 +2096,9 @@ struct Run<'a> {
     target: &'a InstanceState,
     /// What the run's end says of the service's boot ([`crate::boot_unsettled`]).
     settle: Cell<Settle>,
+    /// The boot mark the update took, while the run has not settled it itself ([`Run::settle_mark`]): the caller
+    /// undoes or keeps what is left as [`Run::settle`] says. `None` for the key's health check.
+    mark: Cell<Option<Mark>>,
     /// Whether the service's root was marked unsettled when the run began ([`crate::boot_unsettled::image_unsettled`]):
     /// then the image its record named is not known to be what ran, and a rollback never rebuilds it as such.
     image_was_unsettled: bool,
@@ -2027,6 +2109,10 @@ struct Run<'a> {
     /// naming the new image, and each of their put-backs) may still land: then nothing read after it proves the old
     /// settings are there.
     open: Cell<bool>,
+    /// Whether every open write of the run was saved to the open-write record. Once one could not be, nothing is put
+    /// back: a put-back lets the kernel take the entry for converged and list nothing open, so the unconverged entry
+    /// is what keeps that write open.
+    open_saved: Cell<bool>,
 }
 
 /// What an update's end makes of the mark it took before its first write.
@@ -2047,9 +2133,10 @@ impl Run<'_> {
         let mut rebuild_attempted = false;
         let failure = match self.forward(&mut instance, &mut rebuild_attempted) {
             Ok(()) => {
-                // Rebuilt, started, healthy and recorded: the running root is the record's image.
-                self.image_settled();
                 let Some(template) = self.template else {
+                    // Rebuilt, started, healthy and recorded on the instance the run was for: the running root is the
+                    // record's image.
+                    self.image_settled();
                     // Started from stopped on the new root: no setting changed, none was read back. A write that may
                     // still land, this run's or an earlier call's, keeps the mark.
                     let open = self
@@ -2078,7 +2165,14 @@ impl Run<'_> {
                     }
                     return Ok(answer);
                 };
-                let differs = self.read_back(template);
+                let (differs, same) = self.read_back(template);
+                // The root is the record's image only once the final read found the instance the run was for under
+                // the name: another one there (or a read that failed) keeps the root's mark and the boot's, and the
+                // answer never says the service runs the digest.
+                let confirmed = same == Some(true);
+                if confirmed {
+                    self.image_settled();
+                }
                 // A write that may still land, this run's or an earlier call's, is never settled over. An earlier
                 // call's is taken off only when this run's own write landed and converged after it.
                 let open = self
@@ -2088,22 +2182,44 @@ impl Run<'_> {
                     || template.open.get();
                 // Started from stopped with the template's settings, read back as applied, nothing open: settled.
                 // Nothing written (a secret alone differed) was not read back: as before, unless a write is still
-                // open. A read back that failed or differs, or a write still open: kept.
+                // open. A read back that failed or differs, another instance, or a write still open: kept.
                 let settle = match (&template.ready, differs.is_empty()) {
+                    _ if !confirmed => Settle::Keep,
                     (Some(_), true) if !open => Settle::Settled,
                     (None, _) if !open => Settle::AsBefore,
                     _ => Settle::Keep,
                 };
+                // The settlement is written here, so the journal says whether it was, not only whether it was due.
+                let settled = settle == Settle::Settled && self.settle_mark();
                 self.settle.set(settle);
                 self.journal.step(
                     "end",
-                    differs.is_empty(),
+                    differs.is_empty() && confirmed,
                     json!({
                         "digest": self.digest,
                         "intentOpen": open,
-                        "settled": settle == Settle::Settled,
+                        "settled": settled,
+                        "sameInstance": same,
+                        "imageSettled": confirmed,
                     }),
                 );
+                let runs = if confirmed {
+                    format!(
+                        "service {name} runs {} and what its template says now, started once for both, and {}",
+                        self.digest,
+                        self.reach.success(self.seconds),
+                    )
+                } else {
+                    format!(
+                        "service {name} was rebuilt for the new image and its template's settings, started once for both, and {}, but {} afterwards, so it is not confirmed to run that image: it stays marked unsettled, and service_status shows what is there",
+                        self.reach.success(self.seconds),
+                        if same == Some(false) {
+                            "the instance under its name was another one"
+                        } else {
+                            "its instance could not be read"
+                        },
+                    )
+                };
                 let mut answer = json!({
                     "updated": true,
                     "service": name,
@@ -2111,10 +2227,9 @@ impl Run<'_> {
                     "snapshot": null,
                     "changes": template.changes,
                     "readBack": { "matches": differs.is_empty(), "differs": differs },
+                    "imageConfirmed": confirmed,
                     "message": format!(
-                        "service {name} runs {} and what its template says now, started once for both, and {}; {}",
-                        self.digest,
-                        self.reach.success(self.seconds),
+                        "{runs}; {}",
                         if differs.is_empty() {
                             "its config read back as applied".to_string()
                         } else {
@@ -2142,22 +2257,19 @@ impl Run<'_> {
         // A rebuild or a start that was sent and whose end is not known may have happened or may still be going on in
         // Incus: nothing is rolled back, so no rollback rebuild is sent under an outstanding rebuild or start, and the
         // new root is never taken for the old one.
-        if failure.unsettled && matches!(failure.step, "rebuild" | "start") {
-            // The operation may still be running in Incus: a later direct update waits until Incus says none runs on
-            // the instance ([`crate::boot_unsettled::op_pending`]).
-            let pending =
-                crate::boot_unsettled::set_op_pending(&self.handler.cfg, &self.entry.id, true)
-                    .is_ok();
-            self.journal.step(
-                "end",
-                false,
-                json!({
-                    "rolledBack": false,
-                    "unsettled": true,
-                    "rootKept": false,
-                    "opPending": pending,
-                }),
-            );
+        if failure.unsettled && matches!(failure.step, "stop" | "rebuild" | "start") {
+            // The operation may still be running in Incus: it was listed before it was sent, and a later direct update
+            // waits until Incus's listing proves it ended ([`crate::boot_unsettled::op_pending`]). A stop whose end is
+            // not known gets no start either: one sent under it would be a second operation on the instance.
+            let pending = self.pending_now();
+            let mut end = json!({
+                "rolledBack": false,
+                "unsettled": true,
+                "rootKept": false,
+                "opPending": pending,
+            });
+            self.say_open_saved(&mut end);
+            self.journal.step("end", false, end);
             return Err(CallError::Refused {
                 code: "update_unsettled".into(),
                 message: format!(
@@ -2168,8 +2280,12 @@ impl Run<'_> {
         }
         if !rebuild_attempted {
             // Nothing was changed but the power state: the old version is started again when it ran, and its root is
-            // as doubted as it was before.
-            self.settle.set(Settle::AsBefore);
+            // as doubted as it was before. A write still open (an earlier call's, or the kernel's) keeps the mark.
+            self.settle.set(if self.intent_open_now() {
+                Settle::Keep
+            } else {
+                Settle::AsBefore
+            });
             if !self.image_was_unsettled {
                 self.image_settled();
             }
@@ -2233,6 +2349,7 @@ impl Run<'_> {
                 if back.source_kept {
                     end["sourceKept"] = json!(true);
                 }
+                self.say_open_saved(&mut end);
                 self.journal.step("end", false, end);
                 let old = match back.same {
                     Some(true) => format!(
@@ -2323,6 +2440,10 @@ impl Run<'_> {
                 if names_new {
                     end["sourceKept"] = json!(true);
                 }
+                if second.unsettled {
+                    end["opPending"] = json!(self.pending_now());
+                }
+                self.say_open_saved(&mut end);
                 self.journal.step("end", false, end);
                 Err(CallError::Refused {
                     code: "rollback_failed".into(),
@@ -2416,14 +2537,101 @@ impl Run<'_> {
     /// broke off, or it was sent and failed as anything but Incus's own refusal, a lost reply among them) is unsettled
     /// ([`may_still_run`]), and a start refused before it was sent is not.
     fn started(&self, instance: &mut InstanceState) -> Result<(), Failure> {
-        self.changer
-            .change_tracked(instance, StateAction::Start)
-            .map(|state| *instance = state)
-            .map_err(|failure| Failure {
-                step: "start",
-                why: incus_words(&failure.error),
-                unsettled: may_still_run(&failure),
-            })
+        self.tracked(instance, StateAction::Start, "start")
+    }
+
+    /// Sends one state change of the instance, listed as pending before it is sent ([`Run::pending_before`]) and as
+    /// its answer says after ([`Run::pending_after`]).
+    fn tracked(
+        &self,
+        instance: &mut InstanceState,
+        action: StateAction,
+        step: &'static str,
+    ) -> Result<(), Failure> {
+        self.pending_before(step)?;
+        match self.changer.change_tracked(instance, action) {
+            Ok(state) => {
+                *instance = state;
+                self.pending_after(crate::boot_unsettled::PendingOp::None);
+                Ok(())
+            }
+            Err(failure) => {
+                self.pending_after(self.change_pending(&failure));
+                // A stop Incus finished, only its confirming read failed, has ended: the recovery's own fresh read
+                // decides whether to start the old version. A start's unconfirmed end may have booted the new root.
+                let unsettled = if action == StateAction::Stop {
+                    operation_may_run(&failure)
+                } else {
+                    may_still_run(&failure)
+                };
+                Err(Failure {
+                    step,
+                    why: incus_words(&failure.error),
+                    unsettled,
+                })
+            }
+        }
+    }
+
+    /// Lists the service's operation as sent and unacknowledged before it is sent, so neither an answer lost after it
+    /// nor a crash loses it. Nothing is sent when the listing cannot be saved.
+    fn pending_before(&self, step: &'static str) -> Result<(), Failure> {
+        let since_ms = (self.handler.clock)();
+        crate::boot_unsettled::set_op_pending(
+            &self.handler.cfg,
+            &self.entry.id,
+            crate::boot_unsettled::PendingOp::Unacknowledged { since_ms },
+        )
+        .map(|_| ())
+        .map_err(|_| {
+            Failure::said(
+                step,
+                "Arca could not record that an operation is being sent to Incus, so nothing was sent".to_string(),
+            )
+        })
+    }
+
+    /// The listing once the operation's answer is in: taken off on a definite end, [`PendingOp::Registered`] for an
+    /// operation Incus registered and the wait stopped on, unacknowledged from now for a lost answer. A listing that
+    /// cannot be changed keeps what was saved before the send.
+    ///
+    /// [`PendingOp::Registered`]: crate::boot_unsettled::PendingOp::Registered
+    fn pending_after(&self, pending: crate::boot_unsettled::PendingOp) {
+        let _ = crate::boot_unsettled::set_op_pending(&self.handler.cfg, &self.entry.id, pending);
+    }
+
+    /// What a failed state change leaves pending: one Incus registered and the wait stopped on is registered; one sent
+    /// whose answer was lost is unacknowledged; one never sent, or refused by Incus itself, has ended.
+    fn change_pending(&self, failure: &ChangeFailure) -> crate::boot_unsettled::PendingOp {
+        use crate::boot_unsettled::PendingOp;
+        if failure.unfinished.is_some() {
+            PendingOp::Registered
+        } else if operation_may_run(failure) {
+            PendingOp::Unacknowledged {
+                since_ms: (self.handler.clock)(),
+            }
+        } else {
+            PendingOp::None
+        }
+    }
+
+    /// Whether an operation of the service is listed as pending now.
+    fn pending_now(&self) -> bool {
+        crate::boot_unsettled::op_pending(&self.handler.cfg, &self.entry.id)
+            != crate::boot_unsettled::PendingOp::None
+    }
+
+    /// Says in a journal line that an open write of the run could not be saved, when one could not.
+    fn say_open_saved(&self, detail: &mut Value) {
+        if !self.open_saved.get() {
+            detail["openRecordSaved"] = json!(false);
+        }
+    }
+
+    /// Settles the boot mark the update took, now: whether the settlement was written. A mark already given up, or a
+    /// run with none, settles nothing.
+    fn settle_mark(&self) -> bool {
+        self.mark.take().is_some_and(Mark::settle)
     }
 
     /// Starts the old version again when it ran before the update. The cached state is not trusted: a stop Incus
@@ -2460,13 +2668,11 @@ impl Run<'_> {
         self.started(instance)
     }
 
-    /// Stops the instance, or finds it stopped. Either way it runs nothing now, so its hung mark goes (Rule 82).
+    /// Stops the instance, or finds it stopped. Either way it runs nothing now, so its hung mark goes (Rule 82). The
+    /// stop is tracked like a start: one Incus may still run is unsettled, listed pending, and gets no start after it.
     fn stopped(&self, instance: &mut InstanceState) -> Result<(), Failure> {
         if !instance.is_stopped() {
-            self.changer
-                .change(instance, StateAction::Stop)
-                .map(|state| *instance = state)
-                .map_err(|error| Failure::of("stop", &error))?;
+            self.tracked(instance, StateAction::Stop, "stop")?;
         }
         self.handler
             .exec
@@ -2643,7 +2849,7 @@ impl Run<'_> {
         let targets = kernel.open_targets(&self.entry.id, Some(&before));
         if !targets.is_empty() {
             self.open.set(true);
-            let _ = self.carry_targets(&targets);
+            self.carry_targets(&targets);
         }
         let outcomes = proposed.map_err(|_| failed("the node could not save the change"))?;
         if service_wiring::failed_for(&outcomes, &ids) {
@@ -2656,18 +2862,41 @@ impl Run<'_> {
     }
 
     /// Gives the stopped instance the root of `source`: a local image's from the project's own store, by its
-    /// fingerprint, or an OCI image's from its registry.
+    /// fingerprint, or an OCI image's from its registry. Listed as pending before its POST, and not sent when that
+    /// listing cannot be saved.
     fn rebuild_from(
         &self,
         instance: &mut InstanceState,
         source: &Value,
     ) -> Result<(), RebuildFailure> {
-        if source.get("fingerprint").is_some() {
+        use crate::boot_unsettled::PendingOp;
+        if let Err(failure) = self.pending_before("rebuild") {
+            return Err(RebuildFailure {
+                error: IncusError::Refused(failure.why),
+                sent: false,
+            });
+        }
+        let rebuilt = if source.get("fingerprint").is_some() {
             self.changer.rebuild_from_local_tracked(instance, source)
         } else {
             self.changer
                 .rebuild_from_registry_tracked(instance, source, self.registry)
-        }
+        };
+        // A rebuild names no operation it was registered as: one sent whose end was not read is unacknowledged. One
+        // Incus ended whose confirming read failed runs no more.
+        self.pending_after(match &rebuilt {
+            Err(failure)
+                if failure.sent
+                    && outcome_unknown(&failure.error)
+                    && !matches!(failure.error, IncusError::AppliedUnconfirmed(_)) =>
+            {
+                PendingOp::Unacknowledged {
+                    since_ms: (self.handler.clock)(),
+                }
+            }
+            _ => PendingOp::None,
+        });
+        rebuilt
     }
 
     /// Puts the old version back, and starts it when it ran before the update. The run gets here only once the
@@ -2891,7 +3120,7 @@ impl Run<'_> {
                 step.open.set(open);
                 if open {
                     self.open.set(true);
-                    let _ = self.carry_targets(&targets);
+                    self.carry_targets(&targets);
                 }
                 Err(Failure::said(
                     "apply",
@@ -2930,6 +3159,9 @@ impl Run<'_> {
         if !self.health_written.get() {
             return None;
         }
+        if !self.may_put_back("put health back") {
+            return Some(false);
+        }
         let before = self.handler.effects_before(&self.entry.id.0);
         let restored = self
             .handler
@@ -2958,6 +3190,10 @@ impl Run<'_> {
     /// it worked.
     fn put_template_back(&self) -> Option<bool> {
         let step = self.template.filter(|step| step.written.get())?;
+        if !self.may_put_back("put back") {
+            step.open.set(true);
+            return Some(false);
+        }
         let before = self.handler.effects_before(&self.entry.id.0);
         let restored = self.handler.writes.lock().is_ok_and(|_write| {
             self.handler
@@ -2988,21 +3224,42 @@ impl Run<'_> {
             return false;
         }
         self.open.set(true);
-        let _ = self.carry_targets(&targets);
+        self.carry_targets(&targets);
         true
     }
 
-    /// Carries `targets` to later calls; a record that could not be written is said on the log, and the run's writes
-    /// are open either way. Whether it was written.
+    /// Carries `targets` to later calls; a record that could not be written is said on the log and in
+    /// [`Run::open_saved`], so nothing is put back after it, and the run's writes are open either way. Whether it was
+    /// written.
     fn carry_targets(&self, targets: &BTreeSet<String>) -> bool {
-        self.handler
+        let saved = self
+            .handler
             .carry_open(&self.entry.id.0, targets)
             .inspect_err(|error| {
                 eprintln!(
                     "arca: the record of a service's open writes could not be written: {error}"
                 );
             })
-            .is_ok()
+            .is_ok();
+        if !saved {
+            self.open_saved.set(false);
+        }
+        saved
+    }
+
+    /// Whether a put-back may be proposed: not once an open write of the run could not be saved. A put-back skipped
+    /// so is journalled under `step` and is `Some(false)`: the record was not put back.
+    fn may_put_back(&self, step: &str) -> bool {
+        if self.open_saved.get() {
+            return true;
+        }
+        self.open.set(true);
+        self.journal.step(
+            step,
+            false,
+            json!({ "skipped": true, "openRecordSaved": false, "intentOpen": true }),
+        );
+        false
     }
 
     /// Whether any write to the service may still land, so nothing read now proves it ended: one of the run's own
@@ -3041,6 +3298,9 @@ impl Run<'_> {
         };
         if !names_new {
             return None;
+        }
+        if !self.may_put_back("put source back") {
+            return Some(false);
         }
         let before = self.handler.effects_before(&self.entry.id.0);
         let restored = self
@@ -3109,31 +3369,34 @@ impl Run<'_> {
         })
     }
 
-    /// The config read back after the start, against the template's settings that were applied: the keys that differ,
-    /// never a value. Journalled.
-    fn read_back(&self, template: &TemplateStep) -> Vec<String> {
-        let Some(ready) = &template.ready else {
-            return Vec::new();
-        };
-        let differs = match self
+    /// The final read after the start: the config against the template's settings that were applied (the keys that
+    /// differ, never a value), and whether the instance under the name is the one the run was for (`None` when it
+    /// could not be read). Made even when the template wrote nothing, so the image is never claimed without it.
+    /// Journalled.
+    fn read_back(&self, template: &TemplateStep) -> (Vec<String>, Option<bool>) {
+        let read = self
             .changer
-            .read(&self.config.project, &self.config.instance)
-        {
-            Ok(state) if self.is_target(&state) => service_reconfigure::read_back_differs(
-                &state,
-                &ready.applied,
-                self.config,
-                &ready.next,
-            ),
-            Ok(_) => vec!["(the instance under the name is another one)".to_string()],
-            Err(_) => vec!["(the instance could not be read)".to_string()],
+            .read(&self.config.project, &self.config.instance);
+        let same = read.as_ref().ok().map(|state| self.is_target(state));
+        let differs = match (&read, &template.ready) {
+            (Ok(state), Some(ready)) if self.is_target(state) => {
+                service_reconfigure::read_back_differs(
+                    state,
+                    &ready.applied,
+                    self.config,
+                    &ready.next,
+                )
+            }
+            (Ok(state), None) if self.is_target(state) => Vec::new(),
+            (Ok(_), _) => vec!["(the instance under the name is another one)".to_string()],
+            (Err(_), _) => vec!["(the instance could not be read)".to_string()],
         };
         self.journal.step(
             "read back",
             differs.is_empty(),
-            json!({ "differs": differs }),
+            json!({ "differs": differs, "sameInstance": same }),
         );
-        differs
+        (differs, same)
     }
 }
 

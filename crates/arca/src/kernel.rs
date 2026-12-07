@@ -322,8 +322,9 @@ impl Kernel {
 
     /// What a call's own writes to `entry`, made when its effects that counted were `before`, superseded of a write an
     /// earlier call left open: the objects it wrote anew, each landed and converged with nothing of the entry open in
-    /// the kernel (none while anything is open), and whether it rewrote every object of the entry that counts (only
-    /// then does an [`crate::boot_unsettled::ENTRY_WIDE`] doubt go).
+    /// the kernel (none while anything is open), and whether it rewrote every object of the entry that counts, each one
+    /// a later write supersedes ([`crate::boot_unsettled::supersedable`]: never an ACL). Only then does an
+    /// [`crate::boot_unsettled::ENTRY_WIDE`] doubt go.
     pub(crate) fn superseded_targets(
         &self,
         entry: &EntryId,
@@ -338,10 +339,12 @@ impl Kernel {
             .filter(|record| !before.contains(&record.id))
             .map(|record| crate::boot_unsettled::target_key(&record.target))
             .collect();
+        // An entry with an ACL never has every object superseded: an ACL's earlier PATCH may commit after a later one.
         let every = !written.is_empty()
-            && live
-                .iter()
-                .all(|record| written.contains(&crate::boot_unsettled::target_key(&record.target)));
+            && live.iter().all(|record| {
+                let key = crate::boot_unsettled::target_key(&record.target);
+                crate::boot_unsettled::supersedable(&key) && written.contains(&key)
+            });
         (written, every)
     }
 

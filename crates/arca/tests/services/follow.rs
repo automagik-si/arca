@@ -923,3 +923,119 @@ fn the_follower_clears_marks_on_the_exec_handle_of_the_handlers_it_is_given() {
         ));
     });
 }
+
+/// The follower whose verify edge first runs `meanwhile`, once: another update of the service that lands after the
+/// follower read its records and decided to move it, before its own update takes the service's claim.
+fn follower_racing(
+    rig: &Rig,
+    up: &Arc<AtomicBool>,
+    source: &Source,
+    meanwhile: impl Fn() + Send + Sync + 'static,
+) -> Follower {
+    let mut edges = source.edges();
+    let verify = Arc::clone(&edges.verify);
+    let once = AtomicBool::new(false);
+    edges.verify = Arc::new(move |digest| {
+        if !once.swap(true, Ordering::SeqCst) {
+            meanwhile();
+        }
+        verify(digest)
+    });
+    Follower::new(
+        rig.kernel.clone(),
+        Arc::new(|| NOW),
+        rig.cfg.clone(),
+        update_options(Arc::clone(up)),
+        edges,
+        &arca::handlers::service_handlers(rig.kernel.clone(), Arc::new(|| NOW), rig.cfg.clone()),
+    )
+    .with_health_seconds(1)
+    .with_pins(vec![(DIGEST.to_string(), "3.136.4".to_string())])
+}
+
+/// A direct update of `automagik` to `digest` through the node's own handler, as another caller makes it.
+fn update_elsewhere(rig: &Rig, digest: &'static str) -> impl Fn() + Send + Sync + 'static {
+    let update = Arc::clone(&rig.handlers["service_update"]);
+    move || {
+        update
+            .call(
+                json!({ "name": "automagik", "digest": digest }),
+                &Caller {
+                    token_id: "doctor".into(),
+                    scope: Scope::Doctor,
+                    tools: None,
+                    limits: Default::default(),
+                },
+            )
+            .expect("the other update moves the service");
+    }
+}
+
+/// Round 12 (Astra HIGH #3): the follower read the service's record naming A and decided to move it to B; meanwhile
+/// another update installed and recorded B. Its update takes the service's claim and reads the record again under it:
+/// the service already runs B, so nothing is rebuilt a second time.
+#[test]
+fn a_follower_move_decided_on_a_stale_record_takes_the_shortcut_the_record_says_now() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    let source = Source::new();
+    history(&source);
+    source.set(LANE, &record("3.137.0", D_NEW));
+    let follower = follower_racing(&rig, &up, &source, update_elsewhere(&rig, D_NEW));
+    let done = follower.tick();
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0].outcome, Ok(()), "{done:?}");
+    assert_eq!(
+        rig.fake.rebuilds(PROJECT, "automagik").len(),
+        1,
+        "the other update's rebuild alone: the record read under the claim already names B"
+    );
+    assert_eq!(
+        alias(&rig, "automagik"),
+        format!("automagik-si/automagik-server@{D_NEW}")
+    );
+}
+
+/// Round 12 (Astra HIGH #3): as above, but the follower moves to C, whose health check fails. Its rollback rebuilds the
+/// image the record names under the claim (B, which the other update installed), never the A of its stale read: the
+/// record names B again and the root, rebuilt healthy from it, is not left in doubt.
+#[test]
+fn a_follower_rollback_decided_on_a_stale_record_puts_back_the_image_recorded_under_the_claim() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    let source = Source::new();
+    history(&source);
+    source.set(LANE, &record("3.138.0", D_NEWER));
+    let elsewhere = update_elsewhere(&rig, D_NEW);
+    let health = Arc::clone(&up);
+    let follower = follower_racing(&rig, &up, &source, move || {
+        elsewhere();
+        // The new version will not answer: the follower's own update rolls back.
+        health.store(false, Ordering::SeqCst);
+    });
+    let done = follower.tick();
+    assert_eq!(done.len(), 1, "{done:?}");
+    let failed = done[0].outcome.clone().expect_err("rolled back");
+    assert!(
+        failed.contains("rolled_back") || failed.contains("rolled back"),
+        "{failed}"
+    );
+    assert_eq!(
+        alias(&rig, "automagik"),
+        format!("automagik-si/automagik-server@{D_NEW}"),
+        "the record names B, the image it ran when the claim was taken"
+    );
+    // The run's own account of the image it moved from, and so rebuilt back: the record read under the claim (B).
+    let begin = journal(&rig)
+        .into_iter()
+        .rev()
+        .find(|row| row["step"] == "begin" && row["detail"]["to"] == D_NEWER)
+        .expect("the follower's update began");
+    assert_eq!(
+        begin["detail"]["from"],
+        format!("automagik-si/automagik-server@{D_NEW}"),
+        "{begin}"
+    );
+    let steps = steps(&rig);
+    assert!(steps.contains(&"rebuild back".to_string()), "{steps:?}");
+}
