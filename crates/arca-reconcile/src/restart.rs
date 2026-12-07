@@ -15,9 +15,10 @@
 //! Nothing here sends a provider write. A read that cannot be answered leaves its intent open: opening the reconciler or
 //! the next write call then refuses. Runtime recovery never waits on operations and shares a 5 s Incus I/O budget for all intents.
 //! At runtime, an absent synchronous create stays open, and a patch showing its pre-image is recorded as may-have-landed
-//! with its original inverse. The restart path keeps its existing absence and pre-image rules.
+//! with its original inverse, marked uncertain, so the kernel still carries its target once it has an outcome. The restart
+//! path keeps its existing absence and pre-image rules. An intent of an entry the caller skips is left as it is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use arca_kernel::KernelError;
@@ -72,18 +73,29 @@ impl<S: JournalStore> Reconciler<S> {
     /// Returns [`KernelError::Unresolved`] with the ids of the intents it could not settle, because a read could not be answered.
     /// Those intents stay open and keep writes blocked. Calling it again settles nothing that is already settled.
     pub fn resolve(&mut self, now_ms: u64) -> Result<Resolution, KernelError> {
-        self.resolve_with(now_ms, None)
+        self.resolve_with(now_ms, None, &BTreeSet::new())
     }
 
     /// Polls open intents without waiting on operations. One daemon I/O budget covers the whole batch, not each object.
-    pub(crate) fn resolve_runtime(&mut self, now_ms: u64) -> Result<Resolution, KernelError> {
-        self.resolve_with(now_ms, Some(Instant::now() + RUNTIME_RESOLUTION_BUDGET))
+    pub(crate) fn resolve_runtime(
+        &mut self,
+        now_ms: u64,
+        skip: &BTreeSet<EntryId>,
+    ) -> Result<Resolution, KernelError> {
+        self.resolve_with(
+            now_ms,
+            Some(Instant::now() + RUNTIME_RESOLUTION_BUDGET),
+            skip,
+        )
     }
 
-    fn resolve_with(
+    /// Settles every open intent but those of an entry in `skip`, which stay open and untouched: the caller could not keep a
+    /// record of their writes elsewhere, so the intent is their only trace.
+    pub(crate) fn resolve_with(
         &mut self,
         now_ms: u64,
         until: Option<Instant>,
+        skip: &BTreeSet<EntryId>,
     ) -> Result<Resolution, KernelError> {
         let mut resolution = Resolution {
             at_ms: now_ms,
@@ -91,6 +103,9 @@ impl<S: JournalStore> Reconciler<S> {
         };
         let mut open = Vec::new();
         for record in self.journal.unresolved() {
+            if skip.contains(&record.entry) {
+                continue;
+            }
             if let Step::Open = self.settle(&record, &mut resolution, until)? {
                 open.push(record.id);
             }
@@ -240,11 +255,17 @@ impl<S: JournalStore> Reconciler<S> {
                     self.journal.failed(record.id, NOT_LANDED)?;
                 } else {
                     // The patch may have landed. Its inverse is the pre-image, the values it replaced, so the removal restores them.
+                    // One still showing its pre-image (at runtime only) may land after this read: it stays marked uncertain.
                     let inverse = Inverse::IncusRestoreConfig {
                         object: object.clone(),
                         config: pre_image.clone(),
                     };
-                    self.journal.applied(record.id, object.clone(), inverse)?;
+                    if holds_pre_image {
+                        self.journal
+                            .applied_uncertain(record.id, object.clone(), inverse)?;
+                    } else {
+                        self.journal.applied(record.id, object.clone(), inverse)?;
+                    }
                     out.drift.push(object);
                 }
             }
@@ -281,15 +302,17 @@ impl<S: JournalStore> Reconciler<S> {
                 owned: true,
                 holds_pre_image,
             } if !holds_pre_image || until.is_some() => {
-                self.journal.applied(
-                    record.id,
-                    object.clone(),
-                    Inverse::IncusRestoreAclField {
-                        object,
-                        field: patch.field,
-                        rules: patch.previous.clone(),
-                    },
-                )?;
+                let inverse = Inverse::IncusRestoreAclField {
+                    object: object.clone(),
+                    field: patch.field,
+                    rules: patch.previous.clone(),
+                };
+                // Still showing the old rules at runtime, the patch may land after this read: it stays marked uncertain.
+                if holds_pre_image {
+                    self.journal.applied_uncertain(record.id, object, inverse)?;
+                } else {
+                    self.journal.applied(record.id, object, inverse)?;
+                }
                 out.adopted.push(record.target.clone());
             }
             ReadBack::Present {

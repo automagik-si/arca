@@ -290,6 +290,32 @@ impl<S: JournalStore> Reconciler<S> {
         converged: Vec<Entry>,
         now_ms: u64,
     ) -> Result<Self, KernelError> {
+        Self::open_resuming_skipping(
+            gate,
+            journal,
+            plugins,
+            provider,
+            retained,
+            converged,
+            now_ms,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// [`Reconciler::open_resuming`], leaving every intent of an entry in `skip` open and untouched: the caller holds a write
+    /// of it that may still land and could not keep a record of it elsewhere, so the intent is its only trace. Writes stay
+    /// blocked while it is open.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_resuming_skipping(
+        gate: DesiredStateGate,
+        journal: Journal<S>,
+        plugins: PluginSet,
+        provider: Box<dyn Provider + Send>,
+        retained: RetainedSet,
+        converged: Vec<Entry>,
+        now_ms: u64,
+        skip: &BTreeSet<EntryId>,
+    ) -> Result<Self, KernelError> {
         if let Some(error) = journal.poisoned() {
             return Err(error.clone());
         }
@@ -316,7 +342,7 @@ impl<S: JournalStore> Reconciler<S> {
             resolution: Resolution::default(),
         };
         reconciler.rebuild_applied_by();
-        reconciler.resolve(now_ms)?;
+        reconciler.resolve_with(now_ms, None, skip)?;
         Ok(reconciler)
     }
 
@@ -405,7 +431,8 @@ impl<S: JournalStore> Reconciler<S> {
             Ok(Target::Hold { stale, .. }) => return vec![Outcome::Held { stale }],
             Err(refusal) => return vec![Outcome::Refused(refusal)],
         }
-        self.settle_open_intents(now_ms);
+        // An intent of a skipped entry is its write's only trace: it is left open, untouched.
+        self.settle_open_intents(now_ms, skip);
         let carried: BTreeSet<EntryId> = doc
             .document
             .entries
@@ -498,7 +525,7 @@ impl<S: JournalStore> Reconciler<S> {
         if now_ms.saturating_sub(delete_plan.created_ms) > PLAN_TTL_MS {
             return Err(ApprovalRefusal::Expired);
         }
-        self.settle_open_intents(now_ms);
+        self.settle_open_intents(now_ms, &BTreeSet::new());
         if self.blocked() {
             return Err(ApprovalRefusal::Unresolved);
         }
@@ -728,9 +755,9 @@ impl<S: JournalStore> Reconciler<S> {
 
     /// Retry read-only provider resolution before a new reconcile or approved write. A failed read leaves the intent open;
     /// a journal failure leaves the journal poisoned, so the existing blocked checks still stop every effect.
-    fn settle_open_intents(&mut self, now_ms: u64) {
+    fn settle_open_intents(&mut self, now_ms: u64, skip: &BTreeSet<EntryId>) {
         if self.journal.poisoned().is_none() && !self.journal.unresolved().is_empty() {
-            let _ = self.resolve_runtime(now_ms);
+            let _ = self.resolve_runtime(now_ms, skip);
         }
     }
 

@@ -54,6 +54,12 @@ const VERSION: u32 = 1;
 trait Listed: Sized + Clone + PartialEq + Serialize + serde::de::DeserializeOwned {
     /// What an entry that is not listed reads, given the record's `unlisted`.
     fn unlisted(unlisted: bool) -> Self;
+
+    /// The state a whole file `text` of an older version this record replaced reads as: none but the pending-operation
+    /// record's.
+    fn legacy(_text: &str) -> Option<State<Self>> {
+        None
+    }
 }
 
 impl Listed for bool {
@@ -351,7 +357,7 @@ fn read<V: Listed>(path: &Path, version: u32) -> Read<V> {
     }
     match serde_json::from_str::<State<V>>(&text) {
         Ok(state) if state.version == version => Read::Trusted(state),
-        _ => Read::Untrusted,
+        _ => V::legacy(&text).map_or(Read::Untrusted, Read::Trusted),
     }
 }
 
@@ -424,14 +430,33 @@ impl PendingOp {
     }
 }
 
-/// A record that could not be trusted holds an operation of every entry, known to Incus: an empty listing ends it.
+/// A record that could not be read or trusted (an I/O error, a damaged file) may have held an operation of any entry in
+/// flight, whose send no time is known of: no empty listing ends it ([`PendingOp::InFlight`]).
 impl Listed for PendingOp {
     fn unlisted(unlisted: bool) -> PendingOp {
         if unlisted {
-            PendingOp::Registered
+            PendingOp::InFlight
         } else {
             PendingOp::None
         }
+    }
+
+    /// A whole version-1 record, which held one flag per entry for an operation Incus registered: each flagged entry is
+    /// [`PendingOp::Registered`], which an empty listing ends.
+    fn legacy(text: &str) -> Option<State<PendingOp>> {
+        let old = serde_json::from_str::<State<bool>>(text)
+            .ok()
+            .filter(|old| old.version == VERSION)?;
+        Some(State {
+            version: OP_PENDING_VERSION,
+            entries: old
+                .entries
+                .into_iter()
+                .filter(|(_, held)| *held)
+                .map(|(entry, _)| (entry, PendingOp::Registered))
+                .collect(),
+            unlisted: old.unlisted,
+        })
     }
 }
 
@@ -464,7 +489,8 @@ pub(crate) fn set_image_unsettled(
 }
 
 /// What operation of the service `entry` Incus may still be running. No file is [`PendingOp::None`]; a file that cannot
-/// be trusted is [`PendingOp::Registered`] for every entry.
+/// be read or trusted is [`PendingOp::InFlight`] for every entry, and a version-1 record [`PendingOp::Registered`] for
+/// each entry it flags.
 pub(crate) fn op_pending(cfg: &NodeConfig, entry: &EntryId) -> PendingOp {
     read::<PendingOp>(&cfg.state_dir.join(OP_PENDING_FILE), OP_PENDING_VERSION).of(&entry.0)
 }
@@ -895,7 +921,8 @@ mod tests {
         set_op_pending(&cfg, &a, PendingOp::None).unwrap();
         assert!(!image_unsettled(&cfg, &a));
         assert_eq!(op_pending(&cfg, &a), PendingOp::None);
-        // A version-1 record (one flag per entry) is not trusted: every entry holds an operation Incus registered.
+        // A version-1 record (one flag per entry) holds an operation Incus registered for each entry it flags, which an
+        // empty listing ends, and a write over it keeps them so.
         let path = dir.join(OP_PENDING_FILE);
         fs::write(
             &path,
@@ -903,7 +930,18 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(op_pending(&cfg, &id("service-b")), PendingOp::Registered);
+        assert_eq!(op_pending(&cfg, &a), PendingOp::Registered);
+        assert_eq!(op_pending(&cfg, &id("service-b")), PendingOp::None);
+        set_op_pending(&cfg, &id("service-b"), PendingOp::InFlight).unwrap();
+        assert_eq!(op_pending(&cfg, &a), PendingOp::Registered);
+        // Round 14 (Astra HIGH #5): a record that cannot be read or trusted (damaged, or not a private regular file) may
+        // have held an operation in flight: every entry reads in flight, which no empty listing ends.
+        fs::write(&path, "{").unwrap();
+        assert_eq!(op_pending(&cfg, &a), PendingOp::InFlight);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(op_pending(&cfg, &id("service-b")), PendingOp::InFlight);
+        assert!(!op_pending(&cfg, &a).settled_by_empty_listing(u64::MAX));
         fs::remove_dir_all(dir).unwrap();
     }
 

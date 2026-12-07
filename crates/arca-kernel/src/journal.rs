@@ -961,8 +961,8 @@ fn inverse_names_other_object(record: &EffectRecord) -> Option<&'static str> {
     (!same_place).then_some("has an inverse for another object")
 }
 
-/// Only an intent, a failure, and a revert of an intent that never applied carry no outcome. Every other state carries the
-/// object and its inverse together.
+/// Only an intent, a failure, and a revert of an intent that never applied carry no outcome, and none of them is marked
+/// uncertain: only an applied outcome can be. Every other state carries the object and its inverse together.
 fn check_outcome(record: &EffectRecord) -> Result<(), KernelError> {
     if matches!(record.inverse, Some(Inverse::IncusRestoreAclField { .. }))
         && record.acl_patch.is_none()
@@ -999,7 +999,7 @@ fn check_outcome(record: &EffectRecord) -> Result<(), KernelError> {
             }
         }
     }
-    let bare = record.object.is_none() && record.inverse.is_none();
+    let bare = record.object.is_none() && record.inverse.is_none() && !record.uncertain;
     let whole = record.object.is_some() && record.inverse.is_some();
     let fits = match record.state {
         EffectState::Intent | EffectState::Failed => bare,

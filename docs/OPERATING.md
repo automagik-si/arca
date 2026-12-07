@@ -1239,9 +1239,14 @@ answer says it may run the setting from before until it is restarted. When the r
 the instance neither live nor `Stopped`, the mark stays too, and the answer and the journal (`stateUnknown: true`, not
 `startedMeanwhile`) say its state could not be told rather than that it was started. The image and the data volume are not
 touched and nothing is rebuilt. After the restart the call runs the same health check as a digest update and honours
-`timeoutSeconds`. If the write is refused, the restart fails or the service does not come back healthy, the old setting
-is put back in the record and in the instance's config. The service is restarted again, and the answer says so
-(`rolled_back` for the health check). That rollback reads the whole managed config back against the instance as it was
+`timeoutSeconds`. If the write is refused, Incus refuses the restart or the service does not come back healthy, the old
+setting is put back in the record and in the instance's config. The service is restarted again, and the answer says so
+(`rolled_back` for the health check). A restart whose end is not known (its answer lost, or the wait on it broken) gets
+nothing put back and no start: the record keeps the new setting, the boot stays marked unsettled and the call ends
+`update_unsettled`. So does a failed health check whose restart back on the old setting is not known to have ended: no
+start is advised while it may still run. Once Incus is idle, the same update asked for again (the record and the
+template now agree) restarts the service, checks its health and settles its boot when it reads back live with nothing
+open, without rebuilding its root disk: a root not marked in doubt is never rebuilt for the image it already holds. That rollback reads the whole managed config back against the instance as it was
 before the update and names any key that differs (an operator's own `raw.lxc`, which the key's value replaced, is not
 brought back), and it keeps the boot marked unsettled until a later change settles it. The answer says
 `noNewPrivileges` and `restarted`. A proposal for it (`action_propose`) gets a card of its own: it says it turns
@@ -2324,14 +2329,17 @@ restarted one read `Starting` included) keeps it as well, and is journalled `sta
 `read back` journal line's `settled` says whether the settlement was written to the boot record, not only whether it
 was due. The answer carries `reconfigured`, the `changes` it applied, `restarted`, `running`, and
 `readBack: {matches, differs}`, where `differs` names the keys (or `raw.lxc`) whose value Incus holds is not what was
-applied, never a value. A write the node refuses, or a restart that fails, puts the old record back and starts the
-service again, and the answer says so. A restart Incus may still be running (Arca's wait on its operation ran out or
-broke off, or its request was sent and failed as anything but Incus's own refusal: no answer in time, a reply lost or
-cut before its operation's id was read, a read-back that did not confirm it) gets no start: Incus reports a restarting
-instance stopped between its halves, and a start then would be a second one, so the power is told as unknown
-(`power: "unknown"`, `unfinished: true` in the journal). Only a restart refused before it was sent, or refused by
+applied, never a value. A write the node refuses, or a restart that surely ended in failure, puts the old record back
+and starts the service again, and the answer says so. A restart Incus may still be running (Arca's wait on its operation
+ran out or broke off, or its request was sent and failed as anything but Incus's own refusal: no answer in time, a reply
+lost or cut before its operation's id was read, a read-back that did not confirm it) gets nothing put back and no
+start: Incus reports a restarting instance stopped between its halves, and a start then would be a second one. The call
+ends `update_unsettled` (`unfinished: true` in the journal, with no `power`), the record keeps the change and the boot
+stays marked unsettled. Only a restart refused before it was sent, or refused by
 Incus itself with an error status, is recovered with a start. A start Incus took whose confirming read fails is unknown too, never stopped. Each step is a line in `service-updates.jsonl` with key and secret names only.
-An approved card with no changes returns a refusal without writing or restarting. A card whose only difference is a
+An approved card with no changes returns a refusal without writing or restarting, unless the service's boot is marked
+unsettled (a restart whose end was not known): then it restarts the service once, writes nothing and rebuilds nothing,
+and settles the boot when the same instance reads back live with nothing open. A card whose only difference is a
 secret whose value is set separately writes
 nothing and restarts nothing. The card and the answer mark generated secrets as such. The first approval applies them. The
 record is read again under the node's write gate right before it is written: when a link, a secret, a port or the
@@ -2363,18 +2371,22 @@ to go by. The move is the whole of `service_update`
 above: snapshot, rebuild, start, port check, and a rollback on failure. A move that failed is not tried again for the
 same digest; the next newer record is tried.
 
-For a service in an active redundancy group, only the coordinator's follower starts an update. It calls
+For a service in an active redundancy group, only the coordinator's follower starts an update; what follows about
+moves withdrawn under the claim holds for the local follower of a single service, and the group rollout coordinator
+decides for each member on its own. It calls
 `group_update` with the new digest after the usual provenance check. Each other member logs `follow held: group <name>`
 once per new digest it sees and leaves its own service to the coordinator. When a rollout halts or is interrupted, the
 coordinator's follower holds that digest even after restart.
 
 The follower does not start a service its owner stopped: it skips a service that is not running, says so once in the
 journal (`follow skipped`), and moves it the next time it runs and a newer release is out. Its decision is made from a
-read before the service's claim, so its update makes it again under the claim, before the first write: from the record
-read there (following still on, and the version it names still older than the new record's; one whose version is not
-known has no order to move by) and from the instance read then (still running). When it no longer holds (another
-update installed a newer version meanwhile, its owner stopped it or turned following off), the move is withdrawn with
-nothing changed, the journal says so (`follow withdrawn`), and the next look decides again. It starts no move while Incus
+read before the service's claim, so its update makes it again under the claim, before any route (a key change, the
+"already runs" shortcut or a rebuild): from the record read there (following still on, and the version it names still
+older than the new record's; one whose version is not known has no order to move by; one already at the target whose
+root or boot is in doubt is not taken as running it) and from the instance read then (the one Arca made, still
+running). Turning following off takes the same claim, so it is refused while a move holds it. When the decision no
+longer holds (another update installed a newer version meanwhile, its owner stopped it or turned following off), the
+move is withdrawn with nothing changed and nothing recorded, the journal says so (`follow withdrawn`), and the next look decides again. It starts no move while Incus
 shows an operation that may write on the service's instance (an earlier rebuild that did not settle, for one): the
 journal says so once (`follow held`), and the move goes ahead when Incus is idle. After a move it deletes the image the
 service left from the image store when no instance is made from it, so a release a day does not fill the disk
@@ -3146,7 +3158,8 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
   it off. An operation Incus registered (its id was read, a rebuild's among them) and the wait stopped on is listed
   `registered`; one whose answer was lost, so Incus may not have registered it yet, is listed `unacknowledged` with
   `sinceMs`, the clock read after the send returned, so its 30 s are measured from after the lost answer. When that
-  second save fails, or the node stops between the two, `inFlight` stays. A stop whose end is not known ends the update
+  second save fails, or the node stops between the two, `inFlight` stays (a save whose directory sync failed after its
+rename may already show the post-reply listing instead, timed after the reply all the same). A stop whose end is not known ends the update
   `update_unsettled`, with no start sent after it; a `noNewPrivileges` restart or a reconfigure's restart whose end is
   not known ends `update_unsettled` too, with nothing put back over it (the record keeps the change, the boot stays
   marked unsettled), since a put-back would write the instance while the restart may still boot it. A later direct
@@ -3158,7 +3171,9 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
   instance to be ready and loads it, or checks the rebuild), so an empty listing read sooner may come before the
   operation is there. An empty listing establishes only what Incus had registered at the instant it was read. Once
   Incus lists none (and, for `unacknowledged`, the 30 s have passed) a `registered` or `unacknowledged` listing goes.
-  A record that cannot be trusted, a version-1 one among them, reads `registered` for every service. An operator who
+  A record that cannot be read or trusted reads `inFlight` for every service, and is refused as such; a version-1
+  record reads `registered` for each service it lists. A listing an empty one ends that cannot be taken off refuses the
+  call too. An operator who
   knows the operation ended (an `inFlight` entry is taken off only so, once Incus is confirmed idle) may remove the
   service's entry from the file. A request the socket refused before writing a byte (a connect that failed) is not sent: a
   rebuild or start refused so changed nothing. A later change that writes nothing to the instance (a record-only difference such as the

@@ -482,6 +482,8 @@ fn runtime_uncertain_acl_pre_image_preserves_its_original_rules() {
         .map(|line| serde_json::from_str::<arca_kernel::journal::EffectRecord>(line).unwrap())
         .find(|record| record.id == 2 && record.state == EffectState::Applied)
         .unwrap();
+    // Still showing the old rules at runtime, it may land after the read: marked uncertain (Round 14, Neon HIGH #1).
+    assert!(record.uncertain, "{record:?}");
     assert!(
         matches!(record.inverse, Some(Inverse::IncusRestoreAclField { rules, .. }) if rules.is_empty())
     );

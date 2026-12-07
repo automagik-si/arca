@@ -48,7 +48,10 @@ fn unchanged(rig: &Rig, journal: usize, writes: usize) {
     assert_eq!(rig.fake.writes().len(), writes);
 }
 
-fn reopen(rig: &Rig, snapshot: &std::path::Path) -> Result<Kernel, arca_kernel::KernelError> {
+pub(crate) fn reopen(
+    rig: &Rig,
+    snapshot: &std::path::Path,
+) -> Result<Kernel, arca_kernel::KernelError> {
     let mut plugins = PluginSet::new();
     plugins.add::<arca_netproject::NetProject>().unwrap();
     plugins.add::<Service>().unwrap();
@@ -739,7 +742,7 @@ fn next_copy(rig: &Rig) {
         json!({"type":"disk","path":"/data","pool":"pool2","source":"copied-c"}),
     );
 }
-fn copy_saved_state(rig: &Rig) -> PathBuf {
+pub(crate) fn copy_saved_state(rig: &Rig) -> PathBuf {
     let snapshot = rig.dir.join("reopen");
     fs::create_dir(&snapshot).unwrap();
     fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o700)).unwrap();

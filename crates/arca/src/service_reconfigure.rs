@@ -988,6 +988,20 @@ impl ServiceHandler {
             ));
         }
         if first.changes.as_object().is_some_and(Map::is_empty) {
+            // Nothing is left to write, but its boot is in doubt (a restart whose end was not known): it is restarted and
+            // its boot verified, never left as it is.
+            if crate::boot_unsettled::unsettled(&self.cfg, &entry.id) {
+                let (restarted, running, message) =
+                    self.restart_to_settle(&_claim, &entry, &config, "reconfigure", None)?;
+                return Ok(json!({
+                    "reconfigured": false,
+                    "service": name,
+                    "changes": first.changes,
+                    "restarted": restarted,
+                    "running": running,
+                    "message": message,
+                }));
+            }
             return Err(said("the service already is what its template says"));
         }
         if !first.writes {
@@ -1245,7 +1259,7 @@ impl ServiceHandler {
                 return Err(CallError::Refused {
                     code: "update_unsettled".into(),
                     message: format!(
-                        "reconfigure service {name}: Incus did not finish the restart in time, or its end is not known ({}), and it may still be going on. Nothing was put back over it, so as not to write the instance while it may still boot: the service's record keeps the change, it stays marked unsettled, service_status shows what is there, and the same change may be proposed again once Incus is idle.{kept}",
+                        "reconfigure service {name}: Incus did not finish the restart in time, or its end is not known ({}), and it may still be going on. Nothing was put back over it, so as not to write the instance while it may still boot: the service's record keeps the change, it stays marked unsettled, and service_status shows what is there. Once Incus is idle, a reconfigure proposed again finds nothing left to write: it restarts the service and verifies its boot, without rebuilding its root disk.{kept}",
                         failure.error
                     ),
                 });

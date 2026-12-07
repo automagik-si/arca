@@ -1787,7 +1787,7 @@ fn a_refused_reconfigure_whose_write_is_still_open_keeps_its_boot_unsettled() {
 #[test]
 fn a_reconfigure_restart_whose_reply_is_lost_is_sent_no_start() {
     let key = common::SkKey::from_seed(129);
-    let rig = node(&key);
+    let mut rig = node(&key);
     rig.template("app", mode_two());
     let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
     let before = rig.fake.state_actions(PROJECT, "app").len();
@@ -1799,6 +1799,10 @@ fn a_reconfigure_restart_whose_reply_is_lost_is_sent_no_start() {
     };
     assert_eq!(code, "update_unsettled", "{message}");
     assert!(message.contains("Nothing was put back"), "{message}");
+    assert!(
+        message.contains("without rebuilding its root disk"),
+        "{message}"
+    );
     assert!(
         rig.fake.state_actions(PROJECT, "app")[before..].is_empty(),
         "the lost restart is the only state request: no start"
@@ -1818,6 +1822,28 @@ fn a_reconfigure_restart_whose_reply_is_lost_is_sent_no_start() {
     );
     assert!(rig.fake.state_actions(PROJECT, "app")[before..].is_empty());
     assert_eq!(instance_patches(&rig), patches + 1, "nothing sent over it");
+
+    // Round 14 (Astra HIGH #3): once Incus is idle (the restart done, the settle window passed), the same change
+    // proposed again has nothing left to write: it restarts the service, reads it back and settles its boot.
+    rig.fake.set_instance_status(PROJECT, "app", "Running");
+    rig.handlers = arca::handlers::service_handlers(
+        rig.kernel.clone(),
+        Arc::new(|| NOW + arca::boot_unsettled::UNACKED_SETTLE_MS),
+        rig.cfg.clone(),
+    )
+    .into_iter()
+    .collect();
+    let done = reconfigure_to(&rig, &key, mode_two()).expect("restarted and verified");
+    assert_eq!(done["changes"], json!({}), "{done}");
+    assert_eq!(done["restarted"], true, "{done}");
+    assert_eq!(done["running"], true, "{done}");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string()]
+    );
+    assert_eq!(instance_patches(&rig), patches + 1, "nothing written");
+    assert!(!boot_unsettled(&rig), "{done}");
+    assert_eq!(op_pending_kind(&rig), None);
 }
 
 /// The PATCHes sent to `app`'s instance so far.

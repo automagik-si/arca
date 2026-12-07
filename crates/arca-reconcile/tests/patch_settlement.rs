@@ -151,6 +151,9 @@ fn lost_answer(apply: bool, read_fails: bool, late: bool) {
         .find(|record| record.id == 1 && record.state != EffectState::Intent)
         .unwrap();
     assert_eq!(first_outcome.state, EffectState::Applied);
+    // A patch still showing its pre-image may land later, whether the provider or a runtime settlement found it so: it is
+    // marked uncertain. One read back with its value landed (Round 14, Neon HIGH #1).
+    assert_eq!(first_outcome.uncertain, !apply, "{first_outcome:?}");
     assert_eq!(live, 2);
     let Some(arca_kernel::journal::Inverse::IncusRestoreConfig { config, .. }) =
         &first_outcome.inverse

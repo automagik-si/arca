@@ -2876,7 +2876,7 @@ fn a_refused_key_write_whose_outcome_is_still_open_keeps_its_boot_unsettled() {
 #[test]
 fn a_key_restart_whose_reply_is_lost_is_sent_no_start() {
     let up = Arc::new(AtomicBool::new(true));
-    let rig = bare_rig(&up);
+    let mut rig = bare_rig(&up);
     rig.template("app", strict_app());
     rig.allow_low_level();
     let before = rig.fake.state_actions(PROJECT, "app").len();
@@ -2885,6 +2885,10 @@ fn a_key_restart_whose_reply_is_lost_is_sent_no_start() {
     let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": DIGEST })));
     assert_eq!(code, "update_unsettled", "{message}");
     assert!(message.contains("Nothing was put back"), "{message}");
+    assert!(
+        message.contains("without rebuilding its root disk"),
+        "{message}"
+    );
     assert!(!message.contains("The service is stopped"), "{message}");
     assert!(
         rig.fake.state_actions(PROJECT, "app")[before..].is_empty(),
@@ -2918,6 +2922,61 @@ fn a_key_restart_whose_reply_is_lost_is_sent_no_start() {
     );
     assert!(rig.fake.state_actions(PROJECT, "app")[before..].is_empty());
     assert_eq!(instance_patches(&rig), patches + 1, "nothing sent over it");
+
+    // Round 14 (Astra HIGH #3): once Incus is idle (the restart done, the settle window passed), the same update asked
+    // for again restarts the service and verifies its boot: its root disk is never rebuilt for the image it holds.
+    rig.template("app", strict_app());
+    rig.fake.set_instance_status(PROJECT, "app", "Running");
+    after_settle_window(&mut rig);
+    let done = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect("verified");
+    assert_eq!(done["restarted"], true, "{done}");
+    assert!(
+        done["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("its boot is settled"),
+        "{done}"
+    );
+    assert!(rig.fake.rebuilds(PROJECT, "app").is_empty(), "no rebuild");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string()]
+    );
+    assert_eq!(instance_patches(&rig), patches + 1, "nothing written");
+    assert!(!unsettled(&rig));
+    assert!(!op_pending(&rig));
+}
+
+/// Round 14 (Astra HIGH #4): the key's restart succeeds and the service does not come back healthy; the restart that
+/// brings it back on the old setting loses its answer. It may still be going on: the update ends unsettled with it
+/// listed as pending, never as rolled back, and advises no start.
+#[test]
+fn a_key_rollback_restart_whose_reply_is_lost_ends_unsettled() {
+    let armed = AtomicBool::new(false);
+    let rig = keyed_health_rig(move |fake, _| {
+        if !armed.swap(true, Ordering::SeqCst) {
+            fake.drop_state_answer(PROJECT, "app", "Stopped");
+        }
+        false
+    });
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert!(message.contains("may still be going on"), "{message}");
+    assert!(!message.contains("instance_start"), "{message}");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string()],
+        "the key's restart; the lost one is not answered, and nothing follows it"
+    );
+    let end = journal_step(&rig, "end");
+    assert_eq!(end["detail"]["unfinished"], true, "{end}");
+    assert_eq!(end["detail"]["opPending"], true, "{end}");
+    assert_eq!(pending_of(&rig).expect("listed")["kind"], "unacknowledged");
+    assert!(unsettled(&rig));
 }
 
 /// A node whose service `app` runs and whose installed template sets no-new-privileges and names a health port, 9090,
@@ -3734,7 +3793,8 @@ fn a_key_restart_failures_put_back_whose_answer_is_lost_is_carried_open() {
 
 /// Round 12 (Astra HIGH #6): the pending-operation record cannot be written (a directory where the file goes). Each
 /// operation is listed before it is sent, so nothing is: no stop and no rebuild POST for a running service, no rebuild
-/// POST for a stopped one, and the answer says nothing was changed.
+/// POST for a stopped one, and the answer says nothing was changed. Round 14 (Astra HIGH #5): such a record cannot be
+/// read either, so it may hold an operation in flight: the call is refused before anything, naming the record.
 #[test]
 fn an_operation_whose_pending_listing_cannot_be_saved_is_never_sent() {
     for status in ["Running", "Stopped"] {
@@ -3745,8 +3805,7 @@ fn an_operation_whose_pending_listing_cannot_be_saved_is_never_sent() {
         let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
         assert_eq!(code, "refused", "{status}: {message}");
         assert!(
-            message.contains("could not record that an operation is being sent")
-                && message.contains("Nothing was changed"),
+            message.contains("service-op-pending.json") && message.contains("Nothing was changed"),
             "{status}: {message}"
         );
         let sent: Vec<_> = rig.fake.requests()[from..]
@@ -4009,6 +4068,178 @@ fn another_services_proposal_never_converges_over_an_unsaved_uncertain_acl_write
     another_service(&rig, "worker2").expect("the other service is made");
     let text = fs::read_to_string(&record).unwrap_or_default();
     assert!(!text.contains("service-app"), "{text}");
+
+    // Round 14 (Astra HIGH #2): nor does a change of app itself: an update back to its first digest proposes app's own
+    // record, which never lists the ACL write the operator accounted for again. Nothing is open, so the same update
+    // asked for again restarts app and settles its boot.
+    let done = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect("it runs");
+    assert_eq!(done["updated"], true, "{done}");
+    let text = fs::read_to_string(&record).unwrap_or_default();
+    assert!(!text.contains("service-app"), "{text}");
+    assert_eq!(journal_step(&rig, "end")["detail"]["intentOpen"], false);
+    let done = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect("verified");
+    assert!(
+        done["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("its boot is settled"),
+        "{done}"
+    );
+    let text = fs::read_to_string(&record).unwrap_or_default();
+    assert!(!text.contains("service-app"), "{text}");
+    assert!(!unsettled(&rig), "settled: nothing is open");
+}
+
+/// `app` made without a health port, its template now naming one (9090), and its health check failing.
+fn app_gaining_a_health_port() -> Rig {
+    let mut rig = bare_node(&Arc::new(AtomicBool::new(false)), None);
+    let mut template = app_template();
+    template.as_object_mut().unwrap().remove("lan");
+    rig.template("app", template.clone());
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("create without a health port");
+    template["health"] = json!({ "port": 9090 });
+    rig.template("app", template);
+    handlers_with(&mut rig, Arc::new(|| NOW), Arc::new(|_, _, _, _, _| false));
+    rig
+}
+
+/// Round 14 (Astra HIGH #1, Neon HIGH #1): [`app_gaining_a_health_port`] with the open-write record unwritable (a
+/// directory there, whose path is returned). The digest update's host-only ACL rule is a PATCH whose answer Incus
+/// drops before it applies, and the read right after it fails: the provider leaves the PATCH's intent open with no
+/// outcome (`Unresolved`), the only trace of a write that may still land.
+fn unresolved_acl_write() -> (Rig, std::path::PathBuf) {
+    let acls = "/1.0/network-acls/";
+    let run = |rig: &Rig| {
+        rig.fake.drop_patch_answer(acls, false);
+        let _ = update(
+            rig,
+            json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+        );
+    };
+    // The reads of ACLs the same update makes before its PATCH, on a node of its own.
+    let probe = app_gaining_a_health_port();
+    fs::create_dir(probe.dir.join(arca::boot_unsettled::WRITE_OPEN_FILE)).expect("a directory");
+    let from = probe.fake.requests().len();
+    run(&probe);
+    let requests = probe.fake.requests()[from..].to_vec();
+    let patch = requests
+        .iter()
+        .position(|request| request.method == "PATCH" && request.path.starts_with(acls))
+        .expect("the ACL PATCH");
+    let reads = requests[..patch]
+        .iter()
+        .filter(|request| request.method == "GET" && request.path.starts_with(acls))
+        .count();
+    let rig = app_gaining_a_health_port();
+    let record = rig.dir.join(arca::boot_unsettled::WRITE_OPEN_FILE);
+    fs::create_dir(&record).expect("a directory");
+    rig.fake
+        .pass_reads(acls, u32::try_from(reads).expect("a count"));
+    rig.fake.fail_reads(acls, 1, 500);
+    run(&rig);
+    assert_eq!(open_acl_intents(&rig.dir), 1, "the PATCH's intent is open");
+    (rig, record)
+}
+
+/// The intents with no outcome in the journal of the state directory `dir` that name `app`'s ACL.
+fn open_acl_intents(dir: &std::path::Path) -> usize {
+    let (records, _) =
+        arca_kernel::journal::read_journal(&dir.join("journal.jsonl")).expect("the journal");
+    let mut latest = std::collections::BTreeMap::new();
+    for record in records {
+        latest.insert(record.id, record);
+    }
+    latest
+        .values()
+        .filter(|record| {
+            record.state == arca_kernel::journal::EffectState::Intent
+                && record.target.kind == IncusKind::Acl
+                && record.target.name == format!("{PROJECT}-svc-app")
+        })
+        .count()
+}
+
+/// Round 14 (Astra HIGH #1, Neon HIGH #1): an unresolved ACL PATCH of `app` whose open-write record cannot be saved. A
+/// proposal for another service leaves app's intent open and untouched (not even read); once the record is writable,
+/// the next one saves app's ACL target before the intent is settled, and a retry of app never settles over it.
+#[test]
+fn an_unresolved_acl_write_is_carried_before_any_proposal_settles_it() {
+    let (mut rig, record) = unresolved_acl_write();
+    let acl = format!("/1.0/network-acls/{PROJECT}-svc-app");
+    let acl_target = format!("acl/default//{PROJECT}-svc-app");
+
+    // Still unwritable: app's intent is its write's only trace, so it is left as it is.
+    let from = rig.fake.requests().len();
+    let _ = another_service(&rig, "web");
+    assert!(
+        rig.fake.requests()[from..]
+            .iter()
+            .all(|request| !request.path.starts_with(&acl)),
+        "app's ACL is neither read nor written"
+    );
+    assert_eq!(open_acl_intents(&rig.dir), 1, "left open");
+
+    // Writable again: app's ACL target is saved before its intent is settled.
+    fs::remove_dir(&record).expect("writable again");
+    another_service(&rig, "api").expect("the other service is made");
+    let open: Value =
+        serde_json::from_str(&fs::read_to_string(&record).expect("saved")).expect("the record");
+    assert!(
+        open["entries"]["service-app"]
+            .as_array()
+            .is_some_and(|targets| targets.contains(&json!(acl_target))),
+        "{open}"
+    );
+    assert_eq!(open_acl_intents(&rig.dir), 0, "settled once carried");
+
+    // A retry of app never settles its boot over the ACL write.
+    handlers_with(&mut rig, Arc::new(|| NOW), Arc::new(|_, _, _, _, _| true));
+    if let Ok(done) = update(&rig, json!({ "name": "app", "digest": NEW })) {
+        assert!(
+            !done["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("its boot is settled"),
+            "{done}"
+        );
+    }
+    let open: Value =
+        serde_json::from_str(&fs::read_to_string(&record).expect("saved")).expect("the record");
+    assert!(
+        open["entries"]["service-app"]
+            .as_array()
+            .is_some_and(|targets| targets.contains(&json!(acl_target))),
+        "{open}"
+    );
+    assert!(unsettled(&rig), "never settled over the open ACL write");
+}
+
+/// Round 14 (Astra HIGH #1): a node starts with an unresolved ACL PATCH of `app` in its journal, which Incus shows
+/// still holding the old rules. While the open-write record cannot be written, the start leaves the intent open and
+/// untouched; once it can, the start saves the ACL target first, and only then settles the intent.
+#[test]
+fn a_start_carries_an_unresolved_acl_write_before_it_settles_it() {
+    let (rig, _) = unresolved_acl_write();
+    let snapshot = crate::rebind::copy_saved_state(&rig);
+    let record = snapshot.join(arca::boot_unsettled::WRITE_OPEN_FILE);
+    fs::create_dir(&record).expect("a directory");
+    drop(crate::rebind::reopen(&rig, &snapshot).expect("it starts"));
+    assert_eq!(open_acl_intents(&snapshot), 1, "left open and untouched");
+    fs::remove_dir(&record).expect("writable again");
+    drop(crate::rebind::reopen(&rig, &snapshot).expect("it starts"));
+    let open: Value =
+        serde_json::from_str(&fs::read_to_string(&record).expect("saved")).expect("the record");
+    assert!(
+        open["entries"]["service-app"].as_array().is_some_and(
+            |targets| targets.contains(&json!(format!("acl/default//{PROJECT}-svc-app")))
+        ),
+        "{open}"
+    );
+    assert_eq!(open_acl_intents(&snapshot), 0, "settled once carried");
 }
 
 /// Whether a state change of `app` reached the fake after its first `from` requests: the send has happened.
@@ -4133,4 +4364,52 @@ fn a_rebuild_whose_wait_breaks_off_is_listed_registered() {
     let done = update(&rig, json!({ "name": "app", "digest": NEW })).expect("it runs");
     assert_eq!(done["updated"], true, "{done}");
     assert!(!op_pending(&rig));
+}
+
+/// Round 14 (Astra HIGH #5): the forward start was listed in flight before it was sent, and the record cannot be read
+/// now (it is not a private file to this reader, as a read that fails): it may hold that operation, so the update is
+/// held even with Incus listing nothing, and the listing is kept. A registered operation an empty listing ends, whose
+/// entry cannot be taken off (the state directory takes no write), refuses the call too.
+#[test]
+fn a_pending_listing_that_cannot_be_read_or_cleared_holds_admission() {
+    use std::os::unix::fs::MetadataExt;
+    let rig = bare_rig(&Arc::new(AtomicBool::new(true)));
+    let path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    let listed = |kind: &str| {
+        fs::write(
+            &path,
+            json!({ "version": 2, "entries": { "service-app": { "kind": kind } }, "unlisted": false })
+                .to_string(),
+        )
+        .expect("listed");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private");
+    };
+    listed("inFlight");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("unreadable to Arca");
+    let (_, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    assert!(
+        message.contains("no answer to it was recorded"),
+        "{message}"
+    );
+    assert!(rig.fake.rebuilds(PROJECT, "app").is_empty(), "no rebuild");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private");
+    assert_eq!(
+        pending_of(&rig),
+        Some(json!({ "kind": "inFlight" })),
+        "kept"
+    );
+    if fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0) {
+        // Root writes in a read-only directory: the failed clear cannot be made here.
+        return;
+    }
+    listed("registered");
+    let mode = fs::metadata(&rig.dir)
+        .expect("the state directory")
+        .permissions();
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o500)).expect("read-only");
+    let outcome = update(&rig, json!({ "name": "app", "digest": NEW }));
+    fs::set_permissions(&rig.dir, mode).expect("writable again");
+    let (_, message) = refusal_words(outcome);
+    assert!(message.contains("could not take it off"), "{message}");
+    assert!(rig.fake.rebuilds(PROJECT, "app").is_empty(), "no rebuild");
 }

@@ -945,11 +945,15 @@ fn an_update_with_its_template_settles_the_boot_only_when_its_config_reads_back(
     rig.fake.pass_reads(&path, count);
     rig.fake.fail_reads(&path, 1, 500);
     let done = approve(&rig, &key, &proposed).expect("updated");
+    // Round 14 (Astra HIGH #7): a final read that failed is told as such, never as config drift at a pseudo-key.
     assert_eq!(
         done["readBack"],
-        json!({ "matches": false, "differs": ["(the instance could not be read)"] }),
+        json!({ "matches": false, "differs": [] }),
         "{done}"
     );
+    let message = done["message"].as_str().unwrap_or_default();
+    assert!(message.contains("could not be read"), "{message}");
+    assert!(!message.contains("differs"), "{message}");
     assert!(unsettled(&rig), "an unverified read back never settles");
 }
 
@@ -1348,4 +1352,36 @@ fn an_update_with_its_template_whose_final_read_differs_reports_the_drift() {
     );
     assert!(arca::boot_unsettled::unsettled(&rig.cfg, &entry));
     assert_eq!(last_end(&rig)["detail"]["settled"], false);
+}
+
+/// Round 14 (Astra HIGH #7): the guest says it is ready, so the final read finds the same instance `Ready`, its config
+/// as the template says. `Ready` is live, as the start's confirmation and the health check take it: the update runs the
+/// digest, its config read back as applied, and the boot settles.
+#[test]
+fn an_update_with_its_template_whose_final_read_is_ready_runs_and_settles() {
+    let entry = EntryId("service-app".into());
+    let key = common::SkKey::from_seed(105);
+    let up = Arc::new(AtomicBool::new(true));
+    let mut rig = node(&up, &key, false);
+    rig.template("app", second());
+    let proposed = propose_update(&rig, with_template()).expect("proposed");
+    // The guest reports `Ready` from its health check on.
+    let fake = Arc::clone(&rig.fake);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| {
+            fake.set_instance_status(PROJECT, "app", "Ready");
+            true
+        }),
+    );
+    let done = approve(&rig, &key, &proposed).expect("updated");
+    assert_eq!(instance(&rig)["status"], "Ready");
+    assert_eq!(done["imageConfirmed"], true, "{done}");
+    assert_eq!(done["running"], true, "{done}");
+    assert_eq!(done["readBack"]["matches"], true, "{done}");
+    let message = done["message"].as_str().unwrap_or_default();
+    assert!(message.contains(&format!("runs {NEW}")), "{message}");
+    assert!(!arca::boot_unsettled::unsettled(&rig.cfg, &entry));
+    assert_eq!(last_end(&rig)["detail"]["settled"], true);
 }

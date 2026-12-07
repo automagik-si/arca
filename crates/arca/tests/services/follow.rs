@@ -1132,3 +1132,120 @@ fn a_follower_move_after_a_stop_or_an_opt_out_is_withdrawn_under_the_claim() {
         );
     }
 }
+
+/// Round 14 (Astra HIGH #6): the follower decided to move the service to B; meanwhile another update installed B, the
+/// owner stopped the service, and its template turned no-new-privileges on. Under the claim the follower's gate sees
+/// the service stopped before any route: no "already runs" success, no version recorded, no image removed, and no key
+/// PATCH of the stopped service.
+#[test]
+fn a_follower_move_onto_a_stopped_service_already_at_its_target_is_withdrawn_before_any_route() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    rig.allow_low_level();
+    let source = Source::new();
+    history(&source);
+    source.set(LANE, &record("3.137.0", D_NEW));
+    let elsewhere = update_elsewhere(&rig, D_NEW);
+    let fake = Arc::clone(&rig.fake);
+    let template = rig.dir.join("templates").join("automagik-server.json");
+    let follower = follower_racing(&rig, &up, &source, move || {
+        elsewhere();
+        fake.set_instance_status(PROJECT, "automagik", "Stopped");
+        let mut strict: Value =
+            serde_json::from_str(&fs::read_to_string(&template).expect("the template"))
+                .expect("a template");
+        strict["noNewPrivileges"] = json!(true);
+        fs::write(&template, strict.to_string()).expect("written");
+    });
+    let version =
+        serde_json::to_value(rig.service_config("automagik").follow_version).expect("the version");
+    let done = follower.tick();
+    assert!(done.is_empty(), "nothing moved: {done:?}");
+    let steps = steps(&rig);
+    assert!(steps.contains(&"follow withdrawn".to_string()), "{steps:?}");
+    assert!(!steps.contains(&"follow end".to_string()), "{steps:?}");
+    assert!(!steps.contains(&"follow image".to_string()), "{steps:?}");
+    assert_eq!(
+        serde_json::to_value(rig.service_config("automagik").follow_version).expect("the version"),
+        version,
+        "no version recorded"
+    );
+    let instance = rig
+        .get(&format!("/1.0/instances/automagik?project={PROJECT}"))
+        .expect("the instance");
+    assert!(
+        instance["config"].get("raw.lxc").is_none(),
+        "no key PATCH: {instance}"
+    );
+    assert!(!rig.service_config("automagik").no_new_privileges);
+    assert_eq!(instance["status"], "Stopped");
+}
+
+/// Round 14 (Astra HIGH #6, Neon note 3): turning following off takes the service's claim, as every update of it does.
+/// While the follower's move holds it (its health check runs under it), the opt-out is refused with nothing changed;
+/// once the move ended, it is taken.
+#[test]
+fn an_opt_out_while_a_follower_move_holds_the_claim_is_refused() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    let source = Source::new();
+    history(&source);
+    source.set(LANE, &record("3.137.0", D_NEW));
+    let opt_out = |update: &Arc<dyn ToolHandler>| {
+        update.call(
+            json!({ "name": "automagik", "follow": false }),
+            &Caller {
+                token_id: "doctor".into(),
+                scope: Scope::Doctor,
+                tools: None,
+                limits: Default::default(),
+            },
+        )
+    };
+    let update = Arc::clone(&rig.handlers["service_update"]);
+    let during: Arc<Mutex<Option<String>>> = Arc::default();
+    let seen = Arc::clone(&during);
+    let follower = Follower::new(
+        rig.kernel.clone(),
+        Arc::new(|| NOW),
+        rig.cfg.clone(),
+        UpdateOptions {
+            probe: Arc::new(move |_, _, _, _, _| {
+                let mut seen = seen.lock().expect("the answer");
+                if seen.is_none() {
+                    *seen = Some(match opt_out(&update) {
+                        Ok(done) => format!("taken: {done}"),
+                        Err(error) => format!("{error:?}"),
+                    });
+                }
+                true
+            }),
+            pace: Duration::from_millis(10),
+        },
+        source.edges(),
+        &arca::handlers::service_handlers(rig.kernel.clone(), Arc::new(|| NOW), rig.cfg.clone()),
+    )
+    .with_health_seconds(1)
+    .with_pins(vec![
+        (DIGEST.to_string(), "3.136.4".to_string()),
+        (D_NEW.to_string(), "3.137.0".to_string()),
+    ]);
+    let done = follower.tick();
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0].outcome, Ok(()), "{done:?}");
+    let during = during
+        .lock()
+        .expect("the answer")
+        .clone()
+        .expect("asked during the move");
+    assert!(
+        during.contains("another update of this service is running"),
+        "{during}"
+    );
+    assert!(
+        rig.service_config("automagik").follows_automagik(),
+        "nothing changed"
+    );
+    opt_out(&rig.handlers["service_update"]).expect("taken once the move ended");
+    assert!(!rig.service_config("automagik").follows_automagik());
+}

@@ -207,7 +207,18 @@ impl Kernel {
             tenants.set(&held);
         }
         let gate = DesiredStateGate::new(store.signer(), store.applied().cloned());
-        let mut reconciler = Reconciler::open_resuming(
+        // A write that may still land is carried to the open-write record before the journal's intents are settled: a
+        // settlement that finds the old value records the intent as failed. An entry whose record cannot be written keeps
+        // its intent open and untouched, and is not applied.
+        let skip = store.current().map_or_else(BTreeSet::new, |signed| {
+            keep_uncertain_open(
+                state_dir,
+                &journal,
+                store.converged(),
+                &signed.document.entries,
+            )
+        });
+        let mut reconciler = Reconciler::open_resuming_skipping(
             gate,
             journal,
             plugins,
@@ -215,10 +226,10 @@ impl Kernel {
             retained.clone(),
             store.converged().to_vec(),
             now_ms,
+            &skip,
         )?;
         if let Some(signed) = store.current().cloned() {
             // The outcomes of a start are not reported to a caller. A plan the current document implies is listed again.
-            let skip = keep_uncertain_open(state_dir, &reconciler, &signed.document.entries);
             let outcomes = reconciler.reconcile_skipping(&signed, now_ms, &skip);
             for outcome in outcomes {
                 if let Outcome::Failed { entry, why } = outcome {
@@ -1171,14 +1182,20 @@ impl Kernel {
                     Digest::of(arca_kernel::canon::canonical_json(&entry.config)?.as_bytes());
             }
         }
+        // A write of an entry that may still land is carried to the open-write record before that entry can be applied
+        // again and converge over it; an entry whose record cannot be written is left as it is. The entries are read as
+        // they stand before this proposal, so one that converged is never listed again by a change of its own.
+        let skip = keep_uncertain_open(
+            &self.state_dir,
+            self.reconciler.journal(),
+            &self.reconciler.converged(),
+            self.entries(),
+        );
         let signed = self.store.propose(changes, now_ms)?;
         self.applied_seq.publish(Some(signed.document.seq));
         // A tenant the document adds is in the family before its entry applies; one it removes stays until its removal
         // has left nothing in the journal.
         self.refresh_tenants();
-        // A write of another entry that may still land is carried to the open-write record before that entry can be
-        // applied again and converge over it; an entry whose record cannot be written is left as it is.
-        let skip = keep_uncertain_open(&self.state_dir, &self.reconciler, &signed.document.entries);
         let outcomes = self.reconciler.reconcile_skipping(&signed, now_ms, &skip);
         self.refresh_tenants();
         self.save()?;
@@ -1567,19 +1584,23 @@ impl Kernel {
 /// journal has stopped) are added to [`crate::boot_unsettled::WRITE_OPEN_FILE`]. Applying such an entry again may
 /// converge it, and a converged entry lists no open object, so that record is then the only trace of the write: a later
 /// call never settles its boot over it. Returns the entries whose record could not be written, which the reconciler must
-/// leave as they are. An entry that converged lists nothing here, so a record an operator cleared is never written again.
+/// leave as they are. An entry that converged (`converged`, the entries as they last applied) lists nothing here, so a
+/// record an operator cleared is never written again; one with an intent the journal holds unresolved has not converged,
+/// whatever was saved. `entries` are the ones as they stand before the change that reconciles them: a proposal changing
+/// a converged entry never makes it list an effect that was accounted for again. At a start it runs before the
+/// journal's intents are settled, so an intent that the settlement would close is carried first.
 fn keep_uncertain_open(
     state_dir: &Path,
-    reconciler: &Reconciler<FileJournal>,
+    journal: &Journal<FileJournal>,
+    converged: &[arca_kernel::desired::Entry],
     entries: &[arca_kernel::desired::Entry],
 ) -> BTreeSet<EntryId> {
-    let journal = reconciler.journal();
-    let converged = reconciler.converged();
     let poisoned = journal.poisoned().is_some();
     let unresolved = journal.unresolved();
     let mut skip = BTreeSet::new();
     for entry in entries {
-        if entry.disabled || converged.contains(entry) {
+        let open = unresolved.iter().any(|record| record.entry == entry.id);
+        if entry.disabled || (converged.contains(entry) && !open) {
             continue;
         }
         let targets: BTreeSet<String> = if poisoned {

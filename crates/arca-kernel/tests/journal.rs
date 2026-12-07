@@ -339,6 +339,29 @@ fn an_uncertain_outcome_is_marked_kept_on_later_records_and_absent_from_ordinary
     assert!(!journal.live(&entry("b"))[0].uncertain);
 }
 
+/// Round 14 (Astra, Neon note 1): only an applied outcome is marked uncertain. A journal whose first record of an effect
+/// is a bare intent carrying the mark is refused when it is opened, as a failure or a revert carrying it is.
+#[test]
+fn a_bare_intent_marked_uncertain_is_refused_on_open() {
+    let scratch = Scratch::new("uncertain-intent");
+    let path = scratch.path("journal.jsonl");
+    {
+        let mut journal =
+            Journal::open(FileJournal::open(&path).expect("the file opens")).expect("opens");
+        journal
+            .intend(&entry("a"), EffectClass::A, digest("a"), target(), None, 1)
+            .expect("the intent is journalled");
+    }
+    let mut line: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&path).expect("read").trim()).expect("a line");
+    line["uncertain"] = json!(true);
+    fs::write(&path, format!("{line}\n")).expect("written");
+    let Err(refused) = Journal::open(FileJournal::open(&path).expect("the file opens")) else {
+        panic!("a bare intent marked uncertain is refused");
+    };
+    assert!(refused.to_string().contains("wrong outcome"), "{refused}");
+}
+
 #[test]
 fn an_intent_with_no_outcome_is_unresolved_and_live_for_its_entry_only() {
     let mut journal = Journal::open(MemJournal::new()).expect("opens");
