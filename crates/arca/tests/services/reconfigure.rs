@@ -1575,7 +1575,8 @@ fn a_refused_reconfigure_that_leaves_a_new_entrypoint_on_the_instance_keeps_its_
     let message = format!("{refused:?}");
     assert!(
         message.contains("the change was not applied")
-            && message.contains("entrypoint was not put back as it was")
+            && message.contains("config was not put back as it was")
+            && message.contains("oci.entrypoint")
             && message.contains("stays marked unsettled")
             && !message.contains("the service was not changed"),
         "{message}"
@@ -1598,7 +1599,14 @@ fn a_refused_reconfigure_that_leaves_a_new_entrypoint_on_the_instance_keeps_its_
         .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
         .find(|line| line["step"] == "apply")
         .expect("an apply step");
-    assert_eq!(apply["detail"]["entrypointAsBefore"], false, "{apply}");
+    assert_eq!(apply["detail"]["configAsBefore"], false, "{apply}");
+    assert!(
+        apply["detail"]["configDiffers"]
+            .as_array()
+            .expect("the keys")
+            .contains(&json!("oci.entrypoint")),
+        "{apply}"
+    );
     assert_eq!(apply["detail"]["bootAsBefore"], false, "{apply}");
 }
 
@@ -1678,6 +1686,251 @@ fn a_reconfigure_restart_refused_for_a_recreated_instance_starts_nothing() {
         .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
         .find(|line| line["step"] == "restart")
         .expect("a restart step");
+    assert_eq!(restart["detail"]["power"], "unknown", "{restart}");
+    assert!(boot_unsettled(&rig));
+}
+
+/// Round 8 (Neon #1): a stopped service reconfigured to a change of its environment alone (the inference marker and
+/// `MODE`, no entrypoint). The node's write reaches Incus and its outcome is not known, so the write is refused; the
+/// record put back to what the node last applied writes nothing to the instance, which keeps the new environment. The
+/// whole managed config is read back, not only the entrypoint: the mark stays and the answer names the key that differs.
+#[test]
+fn a_refused_environment_only_reconfigure_left_on_the_instance_keeps_its_boot_unsettled() {
+    let key = common::SkKey::from_seed(120);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    assert_eq!(instance(&rig, "app")["config"]["environment.MODE"], "one");
+    let mut template = first_template();
+    template["inference"] = json!(true);
+    template["env"]["MODE"] = json!("inference");
+    rig.template("app", template);
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake.drop_patch_answer("/1.0/instances/app", true);
+    rig.fake.set_operations_unreadable(true);
+    let refused = approve_and_run(&rig, &key, &proposed).expect_err("the write is refused");
+    rig.fake.set_operations_unreadable(false);
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("the change was not applied")
+            && message.contains("config was not put back as it was")
+            && message.contains("environment.MODE")
+            && message.contains("stays marked unsettled")
+            && !message.contains("the service was not changed"),
+        "{message}"
+    );
+    assert_ne!(rig.service_config("app").inference, Some(true));
+    assert_eq!(
+        instance(&rig, "app")["config"]["environment.MODE"],
+        "inference",
+        "the instance keeps the environment the refused write put there"
+    );
+    assert!(
+        boot_unsettled(&rig),
+        "never undone while the config differs"
+    );
+    let apply = journal_step(&rig, "apply");
+    assert_eq!(apply["detail"]["configAsBefore"], false, "{apply}");
+    assert_eq!(apply["detail"]["bootAsBefore"], false, "{apply}");
+    assert!(
+        apply["detail"]["configDiffers"]
+            .as_array()
+            .expect("the keys")
+            .contains(&json!("environment.MODE")),
+        "{apply}"
+    );
+}
+
+/// The last journal line of `step`.
+fn journal_step(rig: &Rig, step: &str) -> Value {
+    fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|line| line["step"] == step)
+        .unwrap_or_else(|| panic!("a {step} step"))
+}
+
+/// The template `app` with `MODE` moved to `two`: a change of one environment key.
+fn mode_two() -> Value {
+    let mut template = first_template();
+    template["env"]["MODE"] = json!("two");
+    template
+}
+
+/// On a node of its own (its instance stopped first when `stopped`), an approved reconfigure to [`mode_two`]: how many
+/// reads of `app` it makes from its approval on before its final read back, and how many follow that read (the answer's
+/// `/run` read).
+fn reads_before_the_read_back(seed: u8, stopped: bool) -> (u32, u32) {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let key = common::SkKey::from_seed(seed);
+    let probe = node(&key);
+    if stopped {
+        probe.fake.set_instance_status(PROJECT, "app", "Stopped");
+    }
+    probe.template("app", mode_two());
+    let proposed = propose(&probe, json!({ "name": "app" })).expect("proposed");
+    let from = probe.fake.requests().len();
+    let done = approve_and_run(&probe, &key, &proposed).expect("runs");
+    assert_eq!(done["readBack"]["matches"], true, "{done}");
+    let reads = probe.fake.requests()[from..]
+        .iter()
+        .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+        .count();
+    // The answer of a service that keeps `/run` in memory reads the instance twice more to say where `/run` is.
+    let after = if done.get("run").is_some() { 2 } else { 0 };
+    let reads = u32::try_from(reads).expect("a count");
+    (reads - 1 - after, after)
+}
+
+/// Round 8 (Astra #3): a stopped service reconfigured while another instance is made under its name, stopped too,
+/// before the final read back. The read back is bound to the instance the change was made on: the other one tells no
+/// power and no config of it, so the reconfigure does not settle and the boot mark stays.
+#[test]
+fn a_stopped_reconfigure_whose_final_read_finds_another_instance_never_settles() {
+    let (before, after) = reads_before_the_read_back(121, true);
+    let key = common::SkKey::from_seed(122);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    rig.template("app", mode_two());
+    let mut replacement = instance(&rig, "app");
+    replacement["config"]["volatile.uuid"] = json!("00000000-0000-4000-8000-0000000beef1");
+    replacement["config"]["environment.MODE"] = json!("two");
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    rig.fake.pass_reads(&path, before);
+    rig.fake.answer_reads(&path, 1 + after, replacement);
+    let done = approve_and_run(&rig, &key, &proposed).expect("the record is written");
+    assert_eq!(done["reconfigured"], true, "{done}");
+    assert_eq!(done["readBack"]["matches"], false, "{done}");
+    assert!(
+        done["readBack"]["differs"]
+            .as_array()
+            .expect("differs")
+            .contains(&json!("(the instance under the name is another one)")),
+        "{done}"
+    );
+    assert!(
+        boot_unsettled(&rig),
+        "another instance never settles the mark"
+    );
+    let read_back = journal_step(&rig, "read back");
+    assert_eq!(read_back["detail"]["settled"], false, "{read_back}");
+    assert_eq!(read_back["detail"]["stateUnknown"], true, "{read_back}");
+}
+
+/// Round 8 (Neon M1): a running service reconfigured and restarted, whose final read finds it `Starting` with its config
+/// as applied. Its power after the restart is not the one claimed: the state is told as unknown, and the reconfigure
+/// does not settle, so the boot mark stays.
+#[test]
+fn a_restarted_reconfigure_whose_final_read_is_starting_never_settles() {
+    let (before, after) = reads_before_the_read_back(123, false);
+    let key = common::SkKey::from_seed(124);
+    let rig = node(&key);
+    rig.template("app", mode_two());
+    let mut starting = instance(&rig, "app");
+    starting["status"] = json!("Starting");
+    starting["config"]["environment.MODE"] = json!("two");
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    rig.fake.pass_reads(&path, before);
+    rig.fake.answer_reads(&path, 1 + after, starting);
+    let done = approve_and_run(&rig, &key, &proposed).expect("restarted");
+    assert_eq!(done["restarted"], true, "{done}");
+    assert_eq!(done["running"], false, "{done}");
+    assert_eq!(done["readBack"]["matches"], true, "{done}");
+    assert!(
+        done["message"]
+            .as_str()
+            .expect("a message")
+            .contains("not read back running after the restart"),
+        "{done}"
+    );
+    assert!(boot_unsettled(&rig), "a power not confirmed never settles");
+    let read_back = journal_step(&rig, "read back");
+    assert_eq!(read_back["detail"]["stateUnknown"], true, "{read_back}");
+    assert_eq!(read_back["detail"]["settled"], false, "{read_back}");
+}
+
+/// Round 8 (Astra #4): the reconfigure's restart is still running in Incus when Arca's wait on it breaks off, and Incus
+/// reports the instance stopped between the restart's halves. A start sent then would be a second one: nothing more is
+/// sent, and the power is told as unknown.
+#[test]
+fn an_unfinished_reconfigure_restart_is_sent_no_start() {
+    let key = common::SkKey::from_seed(125);
+    let rig = node(&key);
+    rig.template("app", mode_two());
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let held = rig.fake.hold_state(PROJECT, "app");
+    rig.fake
+        .fail_reads(&format!("/1.0/operations/{}", held.as_str()), 1, 500);
+    let failed = approve_and_run(&rig, &key, &proposed).expect_err("the restart is not confirmed");
+    let message = format!("{failed:?}");
+    assert!(message.contains("the restart failed"), "{message}");
+    assert!(message.contains("could not be told"), "{message}");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string()],
+        "no start after the restart"
+    );
+    assert_eq!(rig.fake.joined_starts(PROJECT, "app"), 0);
+    let restart = journal_step(&rig, "restart");
+    assert_eq!(restart["detail"]["power"], "unknown", "{restart}");
+    assert_eq!(restart["detail"]["unfinished"], true, "{restart}");
+    assert!(boot_unsettled(&rig));
+    rig.fake.release_operation(&held);
+}
+
+/// Round 8 (Astra #4, Neon L3): the reconfigure's restart fails at its start half and leaves the service stopped.
+/// Recovery starts it: Incus takes the start, and the read that would confirm it answers 500. That says nothing of the
+/// start, so the power is told as unknown, never as stopped.
+#[test]
+fn a_recovery_start_whose_confirming_read_fails_is_unknown_and_never_stopped() {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let reads = |rig: &Rig, from: usize| {
+        rig.fake.requests()[from..]
+            .iter()
+            .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+            .count()
+    };
+    // A probe of the same reconfigure: its restart is refused at its start half and recovery starts it.
+    let key = common::SkKey::from_seed(126);
+    let probe = node(&key);
+    probe.template("app", mode_two());
+    let proposed = propose(&probe, json!({ "name": "app" })).expect("proposed");
+    probe.fake.refuse_start_once(PROJECT, "app");
+    let from = probe.fake.requests().len();
+    let failed = approve_and_run(&probe, &key, &proposed).expect_err("the restart fails");
+    assert!(
+        format!("{failed:?}").contains("The service is running."),
+        "{failed:?}"
+    );
+    assert_eq!(
+        journal_step(&probe, "restart")["detail"]["power"],
+        "running"
+    );
+    // Recovery's start is the last state change, and the read confirming it the last read.
+    let all = u32::try_from(reads(&probe, from)).expect("a count");
+
+    let key = common::SkKey::from_seed(127);
+    let rig = node(&key);
+    rig.template("app", mode_two());
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake.refuse_start_once(PROJECT, "app");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    rig.fake.pass_reads(&path, all - 1);
+    rig.fake.fail_reads(&path, 1, 500);
+    let failed = approve_and_run(&rig, &key, &proposed).expect_err("the restart fails");
+    let message = format!("{failed:?}");
+    assert!(message.contains("could not be told"), "{message}");
+    assert!(!message.contains("The service is stopped"), "{message}");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string(), "start".to_string()],
+        "one recovery start, taken by Incus"
+    );
+    let restart = journal_step(&rig, "restart");
     assert_eq!(restart["detail"]["power"], "unknown", "{restart}");
     assert!(boot_unsettled(&rig));
 }

@@ -274,7 +274,9 @@ impl StateChanger {
     /// Sends one state change for the instance `seen` was read from, waits for its operation and reads the instance back.
     /// A stop and a restart are graceful: Incus gives the instance [`GRACE_SECONDS`] to shut down and fails the operation
     /// after that, leaving it running. The instance is read again first, and one that was recreated since `seen` is refused
-    /// before any write. Returns the instance as the read-back shows it.
+    /// before any write. Returns the instance as the read-back shows it. [`IncusError::Status`] is Incus's own refusal or
+    /// failure of the change (its answer to the request, or its operation's end); a read-back after Incus took the change
+    /// that fails, or does not show it, is [`IncusError::AppliedUnconfirmed`].
     pub fn change(
         &self,
         seen: &InstanceState,
@@ -333,7 +335,32 @@ impl StateChanger {
                 other => return Err(sent(other.into_result().unwrap_err())),
             }
         }
-        let after = self.read(&seen.project, &seen.name).map_err(sent)?;
+        let unconfirmed = |uuid: Option<String>, reason: String| {
+            IncusError::AppliedUnconfirmed(Box::new(crate::read::Unconfirmed {
+                target: crate::read::Target {
+                    kind: arca_kernel::ownership::IncusKind::Instance,
+                    project: seen.project.clone(),
+                    parent: None,
+                    name: seen.name.clone(),
+                    uuid: seen.uuid.clone(),
+                },
+                uuid,
+                owner: None,
+                reason,
+            }))
+        };
+        // Incus took the change by now (its answer, and its operation's end when it named one): an error answer to the
+        // read that confirms it says nothing of whether the change happened, so it is never told as a refusal of it.
+        let after = self
+            .read(&seen.project, &seen.name)
+            .map_err(|error| match error {
+                IncusError::Status { code, message } => unconfirmed(
+                    None,
+                    format!("the read after the change answered {code}: {message}"),
+                ),
+                other => other,
+            })
+            .map_err(sent)?;
         // Only the instance the change was sent to confirms it: a recreated one under the name says nothing of it.
         let same = after.uuid == seen.uuid && after.kind == seen.kind;
         let wanted = same
@@ -343,25 +370,15 @@ impl StateChanger {
                 StateAction::Stop => after.is_stopped(),
             };
         if !wanted {
-            return Err(sent(IncusError::AppliedUnconfirmed(Box::new(
-                crate::read::Unconfirmed {
-                    target: crate::read::Target {
-                        kind: arca_kernel::ownership::IncusKind::Instance,
-                        project: seen.project.clone(),
-                        parent: None,
-                        name: seen.name.clone(),
-                        uuid: seen.uuid.clone(),
-                    },
-                    uuid: after.uuid.clone(),
-                    owner: None,
-                    reason: if same {
-                        "the read-back does not show the state the change asked for"
-                    } else {
-                        "the instance under the name is not the one the change was sent to"
-                    }
-                    .to_string(),
-                },
-            ))));
+            return Err(sent(unconfirmed(
+                after.uuid.clone(),
+                if same {
+                    "the read-back does not show the state the change asked for"
+                } else {
+                    "the instance under the name is not the one the change was sent to"
+                }
+                .to_string(),
+            )));
         }
         Ok(after)
     }

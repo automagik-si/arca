@@ -2286,16 +2286,22 @@ environment, `limits.cpu`, `limits.memory`, `raw.lxc`, `user.arca.ports` and the
 it runs (`Running` or `Ready`), and reads the instance's config back. An instance that is neither stopped nor running
 (`Frozen`, `Starting`, `Stopping`, `Error`) is refused before anything is written. Its boot is marked unsettled in
 `service-boot-unsettled.json` before the first write and before any secret is made (a mark that cannot be written
-refuses the call with no secret file left behind), and settled only by a restart confirmed live, or by an instance
-found `Stopped` before the write and still `Stopped` after it, whose config reads back as applied (see **Replica
-signals**). An instance an `instance_start` started between the two keeps the mark, and the answer says it may run its
-config from before until it is restarted; one the final read cannot tell (a failed read, or a status that is neither
-live nor `Stopped`) keeps it as well, and is journalled `stateUnknown: true` rather than `startedMeanwhile`. The
+refuses the call with no secret file left behind), and settled only by a restart confirmed live and read back live, or
+by an instance found `Stopped` before the write and still `Stopped` after it, whose config reads back as applied (see
+**Replica signals**). The final read is bound to the instance the change was made on: another instance under the name
+(another uuid or kind) tells no power and no config, and reads back as differing. An instance an `instance_start`
+started between the two keeps the mark, and the answer says it may run its config from before until it is restarted;
+one the final read cannot tell (a failed read, another instance, or a status that is neither live nor `Stopped`, a
+restarted one read `Starting` included) keeps it as well, and is journalled `stateUnknown: true` rather than
+`startedMeanwhile`. The
 `read back` journal line's `settled` says whether the settlement was written to the boot record, not only whether it
 was due. The answer carries `reconfigured`, the `changes` it applied, `restarted`, `running`, and
 `readBack: {matches, differs}`, where `differs` names the keys (or `raw.lxc`) whose value Incus holds is not what was
 applied, never a value. A write the node refuses, or a restart that fails, puts the old record back and starts the
-service again, and the answer says so. Each step is a line in `service-updates.jsonl` with key and secret names only.
+service again, and the answer says so. A restart Incus may still be running (Arca's wait on its operation ran out or
+broke off, or its request was not answered in time) gets no start: Incus reports a restarting instance stopped between
+its halves, and a start then would be a second one, so the power is told as unknown (`power: "unknown"`,
+`unfinished: true` in the journal). A start Incus took whose confirming read fails is unknown too, never stopped. Each step is a line in `service-updates.jsonl` with key and secret names only.
 An approved card with no changes returns a refusal without writing or restarting. A card whose only difference is a
 secret whose value is set separately writes
 nothing and restarts nothing. The card and the answer mark generated secrets as such. The first approval applies them. The
@@ -3055,19 +3061,31 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
     left;
   - or when nothing of the change reached the boot (a stale record; a write the node refused and put back exactly, an
     entrypoint the old record did not name taken off again, on an instance found positively `Stopped` before the write
-    and again, as the same instance with its entrypoint as it was, after the record was put back), it was put back whole and restarted on the old config (or left stopped), or it ended well without a whole read back (an update
+    and again, as the same instance with its whole managed config as it was, after the record was put back), it was
+    put back whole and restarted on the old config (or left stopped) on the instance the update was for, with the
+    entrypoint it had before the update, or it ended well without a whole read back (an update
     to a digest alone, a `noNewPrivileges` change restarted and healthy or still `Stopped` after the write, a virtual
     machine's pin or settings): the entry is then as it was before the change, settled only if it was settled then.
 
   Everything else keeps it: an instance found `Stopped` that is not positively `Stopped` after the write (an ordinary
   `instance_start` in between boots the config from before, and a status that cannot be read proves nothing); a write
   the node reported refused on an instance that was live, or that is not positively `Stopped` after the record was put
-  back, or whose entrypoint is not as it was then (journalled `entrypointAsBefore: false`; the node reconciles Incus
-  before its save can fail, so a reported refusal may still have reached the instance);
+  back, or whose managed config is not as it was then: every key of its own config but Incus's `volatile.*` ones
+  (`environment.*`, `limits.*`, `raw.lxc`, `oci.entrypoint`, `user.arca.entrypoint` and the rest) is compared with the
+  read before the write, and the answer names the keys that differ (journalled `configAsBefore: false` with
+  `configDiffers`; the node reconciles Incus before its save can fail, so a reported refusal may still have reached the
+  instance, and a record put back to what the node last applied writes nothing to it); this holds for
+  `service_reconfigure` and for the `noNewPrivileges` change alike; a digest rollback that, at its end, finds another
+  instance under the name (seen while the old version was watched or probed on its port, or on the last read), cannot
+  read it, or finds an `oci.entrypoint` or `user.arca.entrypoint` that is not the one the instance had before the
+  update (an operator's own entrypoint on a record that named none, which the template's took the place of; journalled
+  `sameInstance` and `entrypointAsBefore`), whose answer then says so and never that the old version is back;
   a
   restart that failed, even one Incus finished before the read after it failed (the record
   and config put back, but the process may have booted the new config); a final `read back` that failed or differs
-  (`readBack.matches: false`); a rollback whose restart failed (`restarted: false` in the journal's `end`), whose
+  (`readBack.matches: false`), a final read of another instance, or a final power that is not the one claimed (a
+  restarted service read `Starting`, or a `noNewPrivileges` change on a stopped one whose last read finds another
+  instance); a rollback whose restart failed (`restarted: false` in the journal's `end`), whose
   record could not be put back, or that did not finish; and an Arca that stopped in the middle, since the mark was
   synced to disk before the first write. It stays until a later change settles it. A record file that is there and is
   not a private (`0600`) regular file, is a link, a directory or a FIFO, cannot be read, is larger than 4 MiB, does

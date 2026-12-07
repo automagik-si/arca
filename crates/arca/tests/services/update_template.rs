@@ -997,3 +997,47 @@ fn an_update_with_its_template_whose_boot_mark_cannot_be_written_makes_no_secret
     );
     assert_eq!(instance(&rig)["status"], "Running");
 }
+
+/// Round 8 (Astra #2): a service whose record names no entrypoint runs one its operator set on the instance. An update
+/// with the template that names one fails its health check, and the rollback puts the record back exactly, which takes
+/// the template's marked entrypoint off the instance but cannot give back the operator's. The entrypoint is read back
+/// against the one the instance had before the update: it differs, so the boot mark stays and the answer says so, never
+/// that the old entrypoint is back.
+#[test]
+fn a_rollback_that_cannot_give_back_an_operators_entrypoint_keeps_the_boot_unsettled() {
+    let key = common::SkKey::from_seed(130);
+    let up = Arc::new(AtomicBool::new(false));
+    let rig = node(&up, &key, false);
+    assert_eq!(rig.service_config("app").entrypoint, None);
+    patch_instance(&rig, json!({ "oci.entrypoint": "/opt/own serve" }));
+    rig.template("app", second());
+    let proposed = propose_update(&rig, with_template()).expect("proposed");
+    let (code, message) = refusal_words(approve(&rig, &key, &proposed));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(
+        message.contains("entrypoint is not the one it had before the update")
+            && message.contains("oci.entrypoint")
+            && message.contains("stays marked unsettled")
+            && !message.contains("its entrypoint among them"),
+        "{message}"
+    );
+    assert_eq!(rig.service_config("app").entrypoint, None);
+    assert_ne!(
+        config(&rig).get("oci.entrypoint"),
+        Some(&json!("/opt/own serve")),
+        "the operator's entrypoint is not back"
+    );
+    assert!(
+        arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-app".into())),
+        "never undone while the entrypoint differs"
+    );
+    let end = fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|line| line["step"] == "end")
+        .expect("an end");
+    assert_eq!(end["detail"]["entrypointAsBefore"], false, "{end}");
+    assert_eq!(end["detail"]["sameInstance"], true, "{end}");
+}

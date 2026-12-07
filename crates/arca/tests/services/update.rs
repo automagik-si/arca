@@ -2519,3 +2519,253 @@ fn a_recovery_start_incus_did_not_confirm_is_told_as_unknown_never_stopped() {
     );
     assert_eq!(journal_detail(&rig, "restart")["power"], "unknown");
 }
+
+/// The last journal line of `step`.
+fn journal_step(rig: &Rig, step: &str) -> Value {
+    fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|line| line["step"] == step)
+        .unwrap_or_else(|| panic!("a {step} step"))
+}
+
+fn unsettled(rig: &Rig) -> bool {
+    arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-app".into()))
+}
+
+/// Round 8 (Neon #1, Neon M2): a stopped service's key write reaches Incus and its outcome is not known, so the node
+/// reports it refused. The record put back to what the node last applied writes nothing to the instance, which keeps
+/// the key's `raw.lxc`. The managed config is read back: the mark stays and the answer names the key that differs.
+#[test]
+fn a_refused_key_write_left_on_a_stopped_instance_keeps_its_boot_unsettled() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = bare_rig(&up);
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    assert!(instance(&rig)["config"].get("raw.lxc").is_none());
+    rig.fake.drop_patch_answer("/1.0/instances/app", true);
+    rig.fake.set_operations_unreadable(true);
+    let refused = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect_err("refused");
+    rig.fake.set_operations_unreadable(false);
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("not applied")
+            && message.contains("record is as it was")
+            && message.contains("config was not put back as it was")
+            && message.contains("raw.lxc")
+            && message.contains("stays marked unsettled")
+            && !message.contains("Nothing was changed"),
+        "{message}"
+    );
+    assert!(!record_flag(&rig));
+    assert_eq!(
+        instance(&rig)["config"]["raw.lxc"],
+        "lxc.no_new_privs=1",
+        "the instance keeps what the refused write put there"
+    );
+    assert!(unsettled(&rig), "never undone while the config differs");
+    let apply = journal_step(&rig, "apply");
+    assert_eq!(apply["detail"]["configAsBefore"], false, "{apply}");
+    assert_eq!(apply["detail"]["bootAsBefore"], false, "{apply}");
+    assert!(
+        apply["detail"]["configDiffers"]
+            .as_array()
+            .expect("the keys")
+            .contains(&json!("raw.lxc")),
+        "{apply}"
+    );
+}
+
+/// Round 8 (Astra #3): a stopped service takes the key, and another instance is made under its name before the final
+/// read. That instance's power says nothing of the one the key was written on: the mark stays.
+#[test]
+fn a_stopped_key_change_whose_final_read_finds_another_instance_keeps_its_boot_unsettled() {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let reads = |rig: &Rig, from: usize| {
+        rig.fake.requests()[from..]
+            .iter()
+            .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+            .count()
+    };
+    let up = Arc::new(AtomicBool::new(true));
+    // A probe of the same change: its final power read is its last read.
+    let probe = bare_rig(&up);
+    probe.template("app", strict_app());
+    probe.allow_low_level();
+    probe.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let from = probe.fake.requests().len();
+    update(&probe, json!({ "name": "app", "digest": DIGEST })).expect("applied");
+    assert!(!unsettled(&probe), "stopped before and after: settled");
+    let all = u32::try_from(reads(&probe, from)).expect("a count");
+
+    let rig = bare_rig(&up);
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let mut replacement = instance(&rig);
+    replacement["config"]["volatile.uuid"] = json!("00000000-0000-4000-8000-0000000beef2");
+    replacement["config"]["raw.lxc"] = json!("lxc.no_new_privs=1");
+    rig.fake.pass_reads(&path, all - 1);
+    rig.fake.answer_reads(&path, 1, replacement);
+    let done = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect("applied");
+    assert_eq!(done["updated"], true, "{done}");
+    assert!(
+        done["message"]
+            .as_str()
+            .expect("a message")
+            .contains("could not be told"),
+        "{done}"
+    );
+    assert!(unsettled(&rig), "another instance never undoes the mark");
+    assert_eq!(journal_step(&rig, "end")["detail"]["stateUnknown"], true);
+}
+
+/// Round 8 (Astra #4): the key change's restart is still running in Incus when Arca's wait on it breaks off, and Incus
+/// reports the instance stopped between the restart's halves. Nothing more is sent, and the power is told as unknown.
+#[test]
+fn an_unfinished_key_restart_is_sent_no_start() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = bare_rig(&up);
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let held = rig.fake.hold_state(PROJECT, "app");
+    rig.fake
+        .fail_reads(&format!("/1.0/operations/{}", held.as_str()), 1, 500);
+    let failed = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect_err("unfinished");
+    let message = format!("{failed:?}");
+    assert!(
+        message.contains("the restart failed") && message.contains("could not be told"),
+        "{message}"
+    );
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string()],
+        "no start after the restart"
+    );
+    assert_eq!(rig.fake.joined_starts(PROJECT, "app"), 0);
+    let restart = journal_step(&rig, "restart");
+    assert_eq!(restart["detail"]["power"], "unknown", "{restart}");
+    assert_eq!(restart["detail"]["unfinished"], true, "{restart}");
+    assert!(unsettled(&rig));
+    rig.fake.release_operation(&held);
+}
+
+/// A node whose service `app` has no port the node reaches (its old version's health is that it keeps running) and
+/// whose installed template names a health port, 9090, that `probe` answers for.
+fn liveness_rig(probe: arca::handlers::UpdateProbe) -> Rig {
+    let mut rig = bare_node(&Arc::new(AtomicBool::new(false)), None);
+    let mut template = app_template();
+    template.as_object_mut().unwrap().remove("lan");
+    rig.template("app", template.clone());
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("create");
+    template["health"] = json!({ "port": 9090 });
+    rig.template("app", template);
+    handlers_with(&mut rig, Arc::new(|| NOW), probe);
+    rig
+}
+
+/// Round 8 (Astra #1): the new version never answers on its port, and the update is rolled back. While the old version
+/// is watched to keep running, another instance is under the service's name. It is never taken for the old version:
+/// the rollback does not say the old version is back, and the boot mark stays.
+#[test]
+fn a_replacement_seen_while_a_rollback_watches_the_old_version_run_is_not_the_old_version() {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let state = "/1.0/instances/app/state";
+    let args = json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 });
+    // A probe of the same rollback: the reads before its watch of the old version are those up to its last state
+    // change, the old version's start, and the read that confirms that start.
+    let probe = liveness_rig(Arc::new(|_, _, _, _, _| false));
+    let from = probe.fake.requests().len();
+    let (code, message) = refusal_words(update(&probe, args.clone()));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(
+        !unsettled(&probe),
+        "the old version back on the same instance"
+    );
+    let all = probe.fake.requests();
+    let start = all[from..]
+        .iter()
+        .rposition(|request| request.method == "PUT" && request.path.starts_with(state))
+        .expect("the old version's start");
+    let before = all[from..from + start]
+        .iter()
+        .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+        .count()
+        + 1;
+
+    let rig = liveness_rig(Arc::new(|_, _, _, _, _| false));
+    let mut replacement = instance(&rig);
+    replacement["config"]["volatile.uuid"] = json!("00000000-0000-4000-8000-0000000beef3");
+    replacement["status"] = json!("Running");
+    rig.fake
+        .pass_reads(&path, u32::try_from(before).expect("a count"));
+    rig.fake.answer_reads(&path, 1000, replacement);
+    let (code, message) = refusal_words(update(&rig, args));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(
+        message.contains("is another one now")
+            && !message.contains("the old version is back")
+            && !message.contains("running again"),
+        "{message}"
+    );
+    assert!(unsettled(&rig), "a replacement never undoes the mark");
+    assert_eq!(
+        journal_step(&rig, "old answers")["detail"]["replaced"],
+        true
+    );
+    let end = journal_step(&rig, "end");
+    assert_eq!(end["detail"]["sameInstance"], false, "{end}");
+}
+
+/// Round 8 (Astra #1): the new version never answers on its health port, and the update is rolled back. When the old
+/// version's port is probed, another instance is under the service's name and answers there. The answer is never
+/// taken for the old version: the rollback does not say it runs again, and the boot mark stays.
+#[test]
+fn a_replacement_answering_on_the_old_port_during_a_rollback_is_not_the_old_version() {
+    let up = Arc::new(AtomicBool::new(false));
+    let mut rig = bare_rig(&up);
+    let mut template = app_template();
+    template["health"] = json!({ "port": 9090 });
+    rig.template("app", template);
+    let fake = Arc::clone(&rig.fake);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, port, _, _, _| {
+            if port == 9090 {
+                return false;
+            }
+            // The old version's port: another instance is made under the name, and answers there.
+            fake.set_instance_config(
+                PROJECT,
+                "app",
+                "volatile.uuid",
+                "00000000-0000-4000-8000-0000000beef4",
+            );
+            true
+        }),
+    );
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(
+        message.contains("is another one now") && !message.contains("running again"),
+        "{message}"
+    );
+    assert!(unsettled(&rig), "a replacement never undoes the mark");
+    assert_eq!(
+        journal_step(&rig, "old answers")["detail"]["replaced"],
+        true
+    );
+    assert_eq!(journal_step(&rig, "end")["detail"]["sameInstance"], false);
+}

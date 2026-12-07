@@ -21,7 +21,6 @@ use super::service_update::{self, Claim, Journal, SERVICE_UPDATES_FILE, state_ch
 use super::*;
 use crate::boot_unsettled::Mark;
 use crate::service::{ServiceConfig, Template};
-use arca_incus::IncusError;
 use arca_incus::StateAction;
 use arca_kernel::desired::Entry;
 use serde_json::Map;
@@ -594,16 +593,6 @@ fn fields(record: &mut ServiceConfig, from: &ServiceConfig) {
     }
 }
 
-/// Whether the instance read `now` carries the entrypoint, and Arca's mark of it, that it carried when read `before`.
-fn entrypoint_as_before(
-    before: &arca_incus::InstanceState,
-    now: &arca_incus::InstanceState,
-) -> bool {
-    ["oci.entrypoint", crate::service::ENTRYPOINT_KEY]
-        .iter()
-        .all(|key| now.own_config.get(*key) == before.own_config.get(*key))
-}
-
 /// What of a record a plan was made from: a record that differs here changed since.
 fn planned(record: &ServiceConfig) -> Option<Value> {
     serde_json::to_value((
@@ -964,32 +953,21 @@ impl ServiceHandler {
                 // this write put on the instance off it, so nothing of the change is left for its next start.
                 let restored = self.put_plan_back(&entry.id.0, &config, true);
                 // A write that reports an error may still have reached Incus (the node reconciles the instance before
-                // its save can fail), and an instance started meanwhile booted what was there then. Only a record put
-                // back on the same instance, found stopped before and positively `Stopped` after, with its entrypoint
-                // read back as it was before, left nothing in a boot: a live one, one not read, or one that keeps an
-                // entrypoint the change put there keeps the mark until a later change settles it.
-                let now = changer.read(&seen.project, &seen.name).ok().filter(|now| {
-                    seen.is_stopped()
-                        && now.is_stopped()
-                        && now.uuid == seen.uuid
-                        && now.kind == seen.kind
-                });
-                let entrypoint_back = now
-                    .as_ref()
-                    .is_some_and(|now| entrypoint_as_before(&seen, now));
-                let undone = restored && entrypoint_back;
+                // its save can fail), a record put back to what the node last applied writes nothing to the instance,
+                // and an instance started meanwhile booted what was there then. So the instance is read: only a record
+                // put back on the same instance, found stopped before and positively `Stopped` after, with its whole
+                // managed config (environment, limits, `raw.lxc`, the entrypoint and Arca's marks) read back as it
+                // was before, left nothing in a boot. A live one, one not read, or one whose config differs keeps the
+                // mark until a later change settles it, and the answer names the keys that differ.
+                let back = service_update::Back::read(&changer, &seen);
+                let undone = restored && back == service_update::Back::AsBefore;
                 if undone {
                     mark.undo();
                 }
-                journal.step(
-                    "apply",
-                    false,
-                    json!({
-                        "restored": restored,
-                        "bootAsBefore": undone,
-                        "entrypointAsBefore": now.as_ref().map(|now| entrypoint_as_before(&seen, now)),
-                    }),
-                );
+                let mut detail = back.detail();
+                detail["restored"] = json!(restored);
+                detail["bootAsBefore"] = json!(undone);
+                journal.step("apply", false, detail);
                 journal.step("end", false, json!({ "restored": restored }));
                 return Err(service_refused(format!(
                     "reconfigure service {name}: the change was not applied: {why}. {}",
@@ -997,9 +975,10 @@ impl ServiceHandler {
                         format!(
                             "The service's record is as it was, and the service was not changed.{kept}"
                         )
-                    } else if restored && now.as_ref().is_some() {
+                    } else if let (true, service_update::Back::Differs(keys)) = (restored, &back) {
                         format!(
-                            "The service's record is as it was, but its instance's entrypoint was not put back as it was, so its next start may run part of the change that was not applied: it stays marked unsettled until a later change settles it.{kept}"
+                            "The service's record is as it was, but its instance's config was not put back as it was (it differs at {}), so its next start may run part of the change that was not applied: it stays marked unsettled until a later change settles it.{kept}",
+                            keys.join(", ")
                         )
                     } else if restored {
                         format!(
@@ -1020,12 +999,15 @@ impl ServiceHandler {
         // place of the restart; a stopped one has it from its next start. A removal Incus does not take leaves `/run`
         // on the disk, and the answer says so.
         let to_memory = next.run_tmpfs && !config.run_tmpfs;
-        let restart = |seen: &arca_incus::InstanceState| -> Result<(), IncusError> {
+        // Each state change is tracked, so a failure Incus may still be working on is known as such and gets no start.
+        let restart = |seen: &arca_incus::InstanceState| -> Result<(), arca_incus::ChangeFailure> {
             if !to_memory {
-                return changer.change(seen, StateAction::Restart).map(|_| ());
+                return changer
+                    .change_tracked(seen, StateAction::Restart)
+                    .map(|_| ());
             }
             let stopped = if seen.is_live() {
-                changer.change(seen, StateAction::Stop)?
+                changer.change_tracked(seen, StateAction::Stop)?
             } else {
                 seen.clone()
             };
@@ -1039,7 +1021,7 @@ impl ServiceHandler {
                 },
             );
             if seen.is_live() {
-                changer.change(&stopped, StateAction::Start)?;
+                changer.change_tracked(&stopped, StateAction::Start)?;
             }
             Ok(())
         };
@@ -1049,16 +1031,24 @@ impl ServiceHandler {
         }
         // A restart that failed may still have started the new config (Incus restarted it, and the read after did
         // not answer): whatever is put back, the mark stays until a later change settles it.
-        if was_running && let Err(error) = restart(&seen) {
+        if was_running && let Err(failure) = restart(&seen) {
             let restored = put_back();
-            // One read decides: live is running, and only a positively `Stopped` instance is started.
-            let after = service_update::Power::recovered(&changer, &seen);
+            // A change Incus may still be running gets nothing more: a start sent between a restart's halves would be
+            // a second one. Otherwise one read decides: live is running, and only a positively `Stopped` instance is
+            // started.
+            let after = service_update::Power::after_failed(&changer, &seen, &failure);
             journal.step(
                 "restart",
                 false,
-                json!({ "restored": restored, "running": after == service_update::Power::Live, "power": after.word() }),
+                json!({
+                    "restored": restored,
+                    "running": after == service_update::Power::Live,
+                    "power": after.word(),
+                    "unfinished": service_update::may_still_run(&failure),
+                }),
             );
             journal.step("end", false, json!({ "restored": restored }));
+            let error = failure.error;
             return Err(service_refused(format!(
                 "reconfigure service {name}: the restart failed ({error}). {} {}",
                 if restored
@@ -1081,9 +1071,15 @@ impl ServiceHandler {
             self.exec
                 .clear_hung_seen_stopped(&seen.name, seen.uuid.as_deref());
         }
-        // The config read back, against what was applied: by key, never by value.
+        // The config read back, against what was applied: by key, never by value. Only the instance the change was
+        // made on tells it: another under the name (recreated meanwhile) tells no power and no config of the service.
         let read = changer.read(&config.project, &config.instance);
         let (running, stopped, differs) = match &read {
+            Ok(state) if state.uuid != seen.uuid || state.kind != seen.kind => (
+                false,
+                false,
+                vec!["(the instance under the name is another one)".to_string()],
+            ),
             Ok(state) => (
                 state.is_live(),
                 state.is_stopped(),
@@ -1104,10 +1100,12 @@ impl ServiceHandler {
         let unknown_meanwhile = !was_running && !running && !stopped;
         // Whatever it was before: a final read that failed, or a status neither live nor stopped, tells no power.
         let state_unknown = !running && !stopped;
-        // Restarted and confirmed live, or positively stopped before and after the write, with its config read back as
-        // applied: the boot is the config. A read back that failed or differs, or a start meanwhile, keeps the mark.
-        // The journal says whether the settlement was written, not only whether it was due.
-        let settles = differs.is_empty() && !started_meanwhile && !unknown_meanwhile;
+        // Restarted and read back live, or positively stopped before and after the write, with its config read back as
+        // applied: the boot is the config. A read back that failed or differs, another instance under the name, a start
+        // meanwhile, or a final power that is not the one claimed (a restarted one read `Starting`, `Stopped` or
+        // `Frozen`) keeps the mark. The journal says whether the settlement was written, not only whether it was due.
+        let power_as_claimed = if was_running { running } else { stopped };
+        let settles = differs.is_empty() && power_as_claimed;
         let settled = settles && mark.settle();
         journal.step(
             "read back",
@@ -1140,6 +1138,8 @@ impl ServiceHandler {
                     "; it was started while it was changed, so it may run its config from before until it is restarted"
                 } else if unknown_meanwhile && read.is_ok() {
                     "; its state after the change could not be told, so it may run its config from before if it was started meanwhile: service_status shows how it is"
+                } else if was_running && !running && read.is_ok() {
+                    "; it was not read back running after the restart, so its boot is not confirmed: service_status shows how it is"
                 } else {
                     ""
                 }

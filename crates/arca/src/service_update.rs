@@ -32,7 +32,7 @@ use super::service_reconfigure::{self, Doing, Ready, Written};
 use super::*;
 use crate::boot_unsettled::Mark;
 use crate::service::{PortHealth, ServiceConfig};
-use arca_incus::{IncusError, InstanceState, StateAction, StateChanger};
+use arca_incus::{ChangeFailure, IncusError, InstanceState, StateAction, StateChanger};
 use arca_kernel::desired::Entry;
 use std::cell::Cell;
 use std::fs::{self, OpenOptions};
@@ -1355,47 +1355,57 @@ impl ServiceHandler {
             };
             let restored = put_back();
             // A write that reports an error may still have reached Incus (the node reconciles the instance before its
-            // save can fail), and an instance started meanwhile booted what was there then. Only a record put back on
-            // the same instance, found stopped before and positively `Stopped` after, left nothing in a boot: a live
-            // one, or one not read, keeps the mark until a later change settles it.
-            let undone = restored && still_stopped(&changer, &seen);
+            // save can fail), and a record put back to what the node last applied writes nothing to the instance, so
+            // the instance is read: only a record put back on the same instance, found stopped before and positively
+            // `Stopped` after, with its managed config (`raw.lxc` among it) read back as it was, left nothing in a
+            // boot. A live one, one not read, or one whose config differs keeps the mark until a later change
+            // settles it.
+            let back = Back::read(&changer, &seen);
+            let undone = restored && back == Back::AsBefore;
             if undone {
                 mark.undo();
             }
-            journal.step(
-                "apply",
-                false,
-                json!({ "restored": restored, "bootAsBefore": undone }),
-            );
+            let mut detail = back.detail();
+            detail["restored"] = json!(restored);
+            detail["bootAsBefore"] = json!(undone);
+            journal.step("apply", false, detail);
             journal.step("end", false, json!({ "restored": restored }));
             return Err(refused(format!(
                 "update service {name}: noNewPrivileges was not applied: {said_so}. {}",
-                if undone {
-                    "The service's record is as it was. Nothing was changed"
-                } else if restored {
-                    "The service's record is as it was, but its running boot may hold the setting that was not applied: it stays marked unsettled until a later change settles it"
-                } else {
-                    "The service's record could not be put back: service_status shows what it says"
+                match (&back, restored) {
+                    _ if undone => "The service's record is as it was. Nothing was changed".to_string(),
+                    (Back::Differs(keys), true) => format!(
+                        "The service's record is as it was, but its instance's config was not put back as it was (it differs at {}), so its next start may take the setting that was not applied: it stays marked unsettled until a later change settles it",
+                        keys.join(", ")
+                    ),
+                    (_, true) => "The service's record is as it was, but its running boot may hold the setting that was not applied: it stays marked unsettled until a later change settles it".to_string(),
+                    (_, false) => "The service's record could not be put back: service_status shows what it says".to_string(),
                 }
             )));
         }
         journal.step("apply", true, json!({}));
         // A failed restart may have booted the new setting before the read after it failed: the mark stays.
-        if was_running && let Err(error) = changer.change(&seen, StateAction::Restart) {
+        if was_running && let Err(failure) = changer.change_tracked(&seen, StateAction::Restart) {
             let restored = put_back();
-            // One read decides: live is running, and only a positively `Stopped` instance is started. Any other
-            // status, or a read that fails, is not told as either.
-            let after = Power::recovered(&changer, &seen);
+            // A restart Incus may still be running gets nothing more: a start sent between its halves would be a
+            // second one. Otherwise one read decides: live is running, and only a positively `Stopped` instance is
+            // started. Any other status, or a read that fails, is not told as either.
+            let after = Power::after_failed(&changer, &seen, &failure);
             let started = after == Power::Live;
             journal.step(
                 "restart",
                 false,
-                json!({ "restored": restored, "running": started, "power": after.word() }),
+                json!({
+                    "restored": restored,
+                    "running": started,
+                    "power": after.word(),
+                    "unfinished": may_still_run(&failure),
+                }),
             );
             journal.step("end", false, json!({ "restored": restored }));
             return Err(refused(format!(
                 "update service {name}: the restart failed ({}). {} {}",
-                incus_words(&error),
+                incus_words(&failure.error),
                 if restored {
                     "The service's record and its instance's config are as they were."
                 } else {
@@ -1462,7 +1472,8 @@ impl ServiceHandler {
                 }
                 let old_reach = run.old_reach();
                 let old_seconds = key.seconds.min(OLD_ANSWERS_SECONDS);
-                let answers = restarted && run.answers_within(old_reach, old_seconds);
+                let answers =
+                    restarted && run.answer_within(old_reach, old_seconds) == Answer::Answers;
                 journal.step(
                     "end",
                     false,
@@ -1502,7 +1513,8 @@ impl ServiceHandler {
         // next start. Started meanwhile, or not read, it keeps the mark until a later change settles it.
         // A read that fails, or a status that is neither (`Frozen`, `Starting`, `Stopping`), keeps the mark too, but
         // is told as not known, never as a start.
-        let after = (!was_running).then(|| Power::of(&changer, &config.project, &config.instance));
+        // Only the instance the key was written on tells it: another under the name (recreated meanwhile) is not known.
+        let after = (!was_running).then(|| Power::of(&changer, &seen));
         let started_meanwhile = after == Some(Power::Live);
         let unknown_meanwhile = after == Some(Power::Unknown);
         journal.step(
@@ -1555,11 +1567,30 @@ pub(crate) enum Power {
 }
 
 impl Power {
-    pub(crate) fn of(changer: &StateChanger, project: &str, instance: &str) -> Power {
-        match changer.read(project, instance) {
+    /// The power of the instance `seen` was verified as, read now. Another instance under the name (another uuid or
+    /// kind) is [`Power::Unknown`]: its power says nothing of the one the change was made on.
+    pub(crate) fn of(changer: &StateChanger, seen: &InstanceState) -> Power {
+        match changer.read(&seen.project, &seen.name) {
+            Ok(state) if state.uuid != seen.uuid || state.kind != seen.kind => Power::Unknown,
             Ok(state) if state.is_live() => Power::Live,
             Ok(state) if state.is_stopped() => Power::Stopped,
             _ => Power::Unknown,
+        }
+    }
+
+    /// After a state change of the instance `seen` failed as `failure`: one Incus may still be running (its wait ran
+    /// out or broke off, or its request was not answered in time) is [`Power::Unknown`] and gets nothing, since Incus
+    /// reports a restarting instance stopped until its start half comes up and a start sent then would be a second one;
+    /// any other is [`Power::recovered`].
+    pub(crate) fn after_failed(
+        changer: &StateChanger,
+        seen: &InstanceState,
+        failure: &ChangeFailure,
+    ) -> Power {
+        if may_still_run(failure) {
+            Power::Unknown
+        } else {
+            Power::recovered(changer, seen)
         }
     }
 
@@ -1567,7 +1598,8 @@ impl Power {
     /// positively `Stopped`, is started. Another instance under the name (another uuid or kind: the one restarted was
     /// recreated) is [`Power::Unknown`] and gets nothing. Answers the power it ends at: [`Power::Live`] once a start is
     /// confirmed, [`Power::Stopped`] only when Incus refused or failed the start, so the instance did not start, and
-    /// [`Power::Unknown`] when the start's end is not known (a read-back that did not confirm it, a wait that ran out).
+    /// [`Power::Unknown`] when the start's end is not known (a read-back that failed or did not confirm it once Incus
+    /// took the start, a wait that ran out).
     pub(crate) fn recovered(changer: &StateChanger, seen: &InstanceState) -> Power {
         match changer.read(&seen.project, &seen.name) {
             Ok(now) if now.uuid != seen.uuid || now.kind != seen.kind => Power::Unknown,
@@ -1600,14 +1632,68 @@ impl Power {
     }
 }
 
-/// Whether the instance found as `seen` was positively `Stopped` then and is, read now, the same instance and still
-/// positively `Stopped`: then nothing booted since a write that may have reached it. A read that fails, another
-/// instance under the name, or any other status is not.
-pub(crate) fn still_stopped(changer: &StateChanger, seen: &InstanceState) -> bool {
-    seen.is_stopped()
-        && changer
-            .read(&seen.project, &seen.name)
-            .is_ok_and(|now| now.is_stopped() && now.uuid == seen.uuid && now.kind == seen.kind)
+/// Whether a state change that failed as `failure` may still be running in Incus: its operation's wait ran out or broke
+/// off, or its request was sent and not answered in time.
+pub(crate) fn may_still_run(failure: &ChangeFailure) -> bool {
+    failure.unfinished.is_some() || (failure.sent && matches!(failure.error, IncusError::Timeout))
+}
+
+/// The keys of an instance's own config, Incus's `volatile.*` ones aside, whose value read `now` is not the one read
+/// `before`: by key, never by value. Arca's managed config (`environment.*`, `limits.*`, `raw.lxc`, the entrypoint and
+/// Arca's marks of them) is all there.
+pub(crate) fn config_differs(before: &InstanceState, now: &InstanceState) -> Vec<String> {
+    let managed = |key: &&String| !key.starts_with("volatile.");
+    let keys: BTreeSet<&String> = before
+        .own_config
+        .keys()
+        .filter(managed)
+        .chain(now.own_config.keys().filter(managed))
+        .collect();
+    keys.into_iter()
+        .filter(|key| before.own_config.get(*key) != now.own_config.get(*key))
+        .cloned()
+        .collect()
+}
+
+/// How an instance found positively `Stopped` as `seen` is read after a refused write was put back.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Back {
+    /// The same instance, still positively `Stopped`, with its managed config as it was: nothing of the write is left
+    /// for its next start.
+    AsBefore,
+    /// The same instance, still positively `Stopped`, whose managed config differs at these keys.
+    Differs(Vec<String>),
+    /// Found live before, or read now as another instance, as anything but `Stopped`, or not read at all.
+    Unknown,
+}
+
+impl Back {
+    /// One read decides, against the instance as it was read before the write.
+    pub(crate) fn read(changer: &StateChanger, seen: &InstanceState) -> Back {
+        if !seen.is_stopped() {
+            return Back::Unknown;
+        }
+        match changer.read(&seen.project, &seen.name) {
+            Ok(now) if now.is_stopped() && now.uuid == seen.uuid && now.kind == seen.kind => {
+                let differs = config_differs(seen, &now);
+                if differs.is_empty() {
+                    Back::AsBefore
+                } else {
+                    Back::Differs(differs)
+                }
+            }
+            _ => Back::Unknown,
+        }
+    }
+
+    /// The journal's account of it.
+    pub(crate) fn detail(&self) -> Value {
+        match self {
+            Back::AsBefore => json!({ "configAsBefore": true, "configDiffers": [] }),
+            Back::Differs(keys) => json!({ "configAsBefore": false, "configDiffers": keys }),
+            Back::Unknown => json!({ "configAsBefore": null }),
+        }
+    }
 }
 
 struct KeyUpdate<'a> {
@@ -1850,31 +1936,28 @@ impl Run<'_> {
         }
         match self.roll_back(&mut instance, failure.step) {
             Ok(back) => {
-                // The old root and settings are back, and the old version was started on them from stopped when it
-                // ran: as before. A record that could not be put back keeps the mark.
-                if back.record != Some(false) {
+                // The old root and settings are back on the instance the update was for, with the entrypoint it had
+                // before, and the old version was started on them from stopped when it ran: as before. A record that
+                // could not be put back, another instance under the name (or one not read) at the end, or an
+                // entrypoint that is not the one from before keeps the mark.
+                let entrypoint_back = back.entrypoint_differs.is_empty();
+                if back.record != Some(false) && back.same == Some(true) && entrypoint_back {
                     self.settle.set(Settle::AsBefore);
                 }
-                let mut end = json!({ "rolledBack": true, "rootKept": back.root_kept, "oldAnswers": back.answers });
+                let mut end = json!({
+                    "rolledBack": true,
+                    "rootKept": back.root_kept,
+                    "oldAnswers": back.answers,
+                    "sameInstance": back.same,
+                    "entrypointAsBefore": entrypoint_back,
+                });
                 if let Some(restored) = back.record {
                     end["recordRestored"] = json!(restored);
                 }
                 self.journal.step("end", false, end);
-                Err(CallError::Refused {
-                    code: "rolled_back".into(),
-                    message: format!(
-                        "update service {name} to {}: {} failed: {}. The update was rolled back: {}{}the old version is {}{}",
-                        self.digest,
-                        failure.step,
-                        failure.why,
-                        if back.root_kept {
-                            "Incus could not fetch the image again, so the old root was left as it was, and "
-                        } else {
-                            ""
-                        },
-                        self.record_words(back.record)
-                            .map(|words| format!("{words}; "))
-                            .unwrap_or_default(),
+                let old = match back.same {
+                    Some(true) => format!(
+                        "the old version is {}{}",
                         if self.was_running && back.answers {
                             "running again"
                         } else if self.was_running {
@@ -1891,6 +1974,33 @@ impl Run<'_> {
                         } else {
                             String::new()
                         },
+                    ),
+                    Some(false) => "the instance under the service's name is another one now, made since, so the old version is not known to be back or running: service_status shows what is there, and the service stays marked unsettled until a later change settles it".to_string(),
+                    None => "its instance could not be read after it, so the old version is not confirmed back: service_status shows how it is, and the service stays marked unsettled until a later change settles it".to_string(),
+                };
+                let entrypoint = if entrypoint_back {
+                    String::new()
+                } else {
+                    format!(
+                        ". Its instance's entrypoint is not the one it had before the update (it differs at {}), so its next start may not run what it ran before: the service stays marked unsettled until a later change settles it",
+                        back.entrypoint_differs.join(", ")
+                    )
+                };
+                Err(CallError::Refused {
+                    code: "rolled_back".into(),
+                    message: format!(
+                        "update service {name} to {}: {} failed: {}. The update was rolled back: {}{}{old}{entrypoint}",
+                        self.digest,
+                        failure.step,
+                        failure.why,
+                        if back.root_kept {
+                            "Incus could not fetch the image again, so the old root was left as it was, and "
+                        } else {
+                            ""
+                        },
+                        self.record_words(back.record, entrypoint_back)
+                            .map(|words| format!("{words}; "))
+                            .unwrap_or_default(),
                     ),
                 })
             }
@@ -1909,7 +2019,7 @@ impl Run<'_> {
                         failure.why,
                         second.step,
                         second.why,
-                        self.record_words(record)
+                        self.record_words(record, true)
                             .map(|words| format!("{}. ", sentence(words)))
                             .unwrap_or_default(),
                     ),
@@ -2055,13 +2165,13 @@ impl Run<'_> {
 
     /// The service answers within the timeout, as its reach lets the node tell.
     fn healthy(&self) -> Result<(), Failure> {
-        if self.answers_within(self.reach, self.seconds) {
-            Ok(())
-        } else {
-            Err(Failure::said(
+        match self.answer_within(self.reach, self.seconds) {
+            Answer::Answers => Ok(()),
+            Answer::Silent => Err(Failure::said(
                 "health check",
                 self.reach.failure(self.seconds),
-            ))
+            )),
+            Answer::Replaced => Err(Failure::said("health check", RECREATED.to_string())),
         }
     }
 
@@ -2069,7 +2179,10 @@ impl Run<'_> {
         Reach::of(self.config, self.config.health.as_ref())
     }
 
-    fn answers_within(&self, reach: Reach<'_>, seconds: u64) -> bool {
+    /// Whether the instance the run is for answers within `seconds`, as `reach` lets the node tell. Another instance
+    /// under the name, read while it is looked at, is [`Answer::Replaced`] on either path: a replacement that stays
+    /// running, or that answers on the same address and port, is never taken for the service.
+    fn answer_within(&self, reach: Reach<'_>, seconds: u64) -> Answer {
         let options = &self.handler.update;
         let Reach::Port {
             address,
@@ -2078,20 +2191,47 @@ impl Run<'_> {
             http_path,
         } = reach
         else {
-            return stays_running(seconds, options.pace, || {
-                self.changer
+            let replaced = Cell::new(false);
+            let stays = stays_running(seconds, options.pace, || {
+                match self
+                    .changer
                     .read(&self.config.project, &self.config.instance)
-                    .is_ok_and(|state| state.is_live() && self.is_target(&state))
+                {
+                    Ok(state) if !self.is_target(&state) => {
+                        replaced.set(true);
+                        false
+                    }
+                    Ok(state) => state.is_live(),
+                    Err(_) => false,
+                }
             });
+            return if replaced.get() {
+                Answer::Replaced
+            } else if stays {
+                Answer::Answers
+            } else {
+                Answer::Silent
+            };
         };
         let deadline = Instant::now() + Duration::from_secs(seconds);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return false;
+                return Answer::Silent;
             }
             if (options.probe)(address, port, forwarded, http_path, remaining) {
-                return Instant::now() <= deadline;
+                if Instant::now() > deadline {
+                    return Answer::Silent;
+                }
+                // The probe reached an address, not an instance: the instance under the name is read, and another one
+                // there answered in place of the service.
+                return match self
+                    .changer
+                    .read(&self.config.project, &self.config.instance)
+                {
+                    Ok(state) if !self.is_target(&state) => Answer::Replaced,
+                    _ => Answer::Answers,
+                };
             }
             std::thread::sleep(
                 options
@@ -2208,15 +2348,44 @@ impl Run<'_> {
         *instance = now;
         self.start_again(instance)?;
         let mut answers = true;
+        let mut replaced = false;
         if self.was_running {
             self.journal.step("start", true, json!({ "old": true }));
-            answers = self.answers_within(self.old_reach(), self.seconds.min(OLD_ANSWERS_SECONDS));
-            self.journal.step("old answers", answers, json!({}));
+            let answer =
+                self.answer_within(self.old_reach(), self.seconds.min(OLD_ANSWERS_SECONDS));
+            answers = answer == Answer::Answers;
+            replaced = answer == Answer::Replaced;
+            self.journal
+                .step("old answers", answers, json!({ "replaced": replaced }));
         }
+        // Read once more at the rollback's end: only the instance the run was for, carrying the entrypoint (and Arca's
+        // mark of it) it carried before the update, is the old version back. A replacement seen at any point, a read
+        // that fails, or an entrypoint that is not the one from before is never told as the old version.
+        let end = self.changer.read(&instance.project, &instance.name);
+        let same = match &end {
+            Ok(now) => Some(!replaced && self.is_target(now)),
+            Err(_) if replaced => Some(false),
+            Err(_) => None,
+        };
+        let entrypoint_differs = match &end {
+            Ok(now) if same == Some(true) => ENTRYPOINT_KEYS
+                .iter()
+                .filter(|key| now.own_config.get(**key) != self.target.own_config.get(**key))
+                .map(|key| (*key).to_string())
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.journal.step(
+            "rolled back",
+            same == Some(true) && entrypoint_differs.is_empty(),
+            json!({ "sameInstance": same, "entrypointDiffers": entrypoint_differs }),
+        );
         Ok(Rolled {
             root_kept,
             answers,
             record,
+            same,
+            entrypoint_differs,
         })
     }
 
@@ -2310,11 +2479,16 @@ impl Run<'_> {
     }
 
     /// What a refusal says of the record a rollback put back, or `None` when there was nothing to put back.
-    fn record_words(&self, record: Option<bool>) -> Option<&'static str> {
+    /// `entrypoint_back` is whether the instance's entrypoint was read back as it was before the update.
+    fn record_words(&self, record: Option<bool>, entrypoint_back: bool) -> Option<&'static str> {
         record.map(|restored| {
             if restored {
                 if self.template.is_some_and(|step| step.written.get()) {
-                    "its old settings are back in its record and its instance's config, its entrypoint among them"
+                    if entrypoint_back {
+                        "its old settings are back in its record and its instance's config, its entrypoint among them"
+                    } else {
+                        "its old settings are back in its record"
+                    }
                 } else {
                     "its old health check is back"
                 }
@@ -2369,7 +2543,29 @@ struct Rolled {
     answers: bool,
     /// Whether the old template settings or health check were put back, if either was written.
     record: Option<bool>,
+    /// Whether the instance under the name at the rollback's end is the one the update was for: `None` when it could not
+    /// be read then.
+    same: Option<bool>,
+    /// The entrypoint keys whose value at the rollback's end is not the one the instance carried before the update.
+    entrypoint_differs: Vec<String>,
 }
+
+/// What a health check found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Answer {
+    /// The instance the run is for answered (stayed live, or the probe reached it).
+    Answers,
+    /// Nothing answered in time.
+    Silent,
+    /// Another instance is under the name (recreated meanwhile): whatever answered is not the service.
+    Replaced,
+}
+
+/// Why a step found another instance under the service's name.
+const RECREATED: &str = "the instance under the service's name is not the one the update was for: it was recreated meanwhile";
+
+/// The instance's entrypoint and Arca's mark of it.
+const ENTRYPOINT_KEYS: [&str; 2] = ["oci.entrypoint", crate::service::ENTRYPOINT_KEY];
 
 #[cfg(test)]
 mod health_tests {
