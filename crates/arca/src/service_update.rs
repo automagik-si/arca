@@ -32,7 +32,9 @@ use super::service_reconfigure::{self, Doing, Ready, Written};
 use super::*;
 use crate::boot_unsettled::Mark;
 use crate::service::{PortHealth, ServiceConfig};
-use arca_incus::{ChangeFailure, IncusError, InstanceState, StateAction, StateChanger};
+use arca_incus::{
+    ChangeFailure, IncusError, InstanceState, RebuildFailure, StateAction, StateChanger,
+};
 use arca_kernel::desired::Entry;
 use std::cell::Cell;
 use std::fs::{self, OpenOptions};
@@ -1070,7 +1072,12 @@ impl ServiceHandler {
         if with && same_image(&new_source, &config.source) {
             return Err(same_digest_with_template(&name));
         }
-        if same_image(&new_source, &config.source) {
+        // The record names the image, but a boot in doubt (a rollback that could not put the old image back in the
+        // record, a write whose outcome is still open) does not prove the instance runs it: the update runs, never the
+        // shortcut.
+        let doubted =
+            crate::boot_unsettled::unsettled(&self.cfg, &entry.id) || self.open_effect(&entry.id.0);
+        if same_image(&new_source, &config.source) && !doubted {
             return Ok(json!({
                 "updated": false,
                 "service": name,
@@ -1253,6 +1260,8 @@ impl ServiceHandler {
             template: template.as_ref(),
             target: &seen,
             settle: Cell::new(Settle::Keep),
+            before: self.effects_before(&entry.id.0),
+            open: Cell::new(false),
         };
         let outcome = run.go(seen.clone());
         match run.settle.get() {
@@ -1381,6 +1390,9 @@ impl ServiceHandler {
             if undone {
                 mark.undo();
             }
+            if open {
+                self.carry_open(&entry.id.0, true);
+            }
             let mut detail = back.detail();
             detail["restored"] = json!(restored);
             detail["bootAsBefore"] = json!(undone);
@@ -1466,6 +1478,8 @@ impl ServiceHandler {
                 template: None,
                 target: &seen,
                 settle: Cell::new(Settle::Keep),
+                before: before.clone(),
+                open: Cell::new(false),
             };
             if let Err(failure) = run.healthy() {
                 journal.step("health", false, json!({ "why": failure.why }));
@@ -1501,17 +1515,34 @@ impl ServiceHandler {
                 };
                 let answers = answer == Answer::Answers;
                 let replaced = answer == Answer::Replaced;
+                let end = changer.read(&config.project, &config.instance);
                 let same = !replaced
-                    && changer
-                        .read(&config.project, &config.instance)
+                    && end
+                        .as_ref()
                         .is_ok_and(|now| now.uuid == seen.uuid && now.kind == seen.kind);
-                // Only then: the old setting is back in the record and the config, and the same instance was restarted
-                // on it, so the boot is what it was, healthy or not (an original that is merely unhealthy is its own
-                // old boot). A rollback that was not put back, not restarted, or whose instance is not known to be the
-                // same one keeps the mark.
-                let undone = restored && restarted && same;
-                if undone {
-                    mark.undo();
+                // The whole managed config (`raw.lxc` among it: the key's write replaces an operator's own value, and
+                // putting the old record back does not bring that value back) is read back against the instance as it
+                // was before the update. Observed drift is false whatever else is known; a write that may still land,
+                // a replacement or a read that failed is not known; only no drift, nothing open and the same instance
+                // is true.
+                let open = self.write_open(&entry.id.0, before.as_ref())
+                    || run.open.get()
+                    || self.open_effect(&entry.id.0);
+                let differs = match &end {
+                    Ok(now) if same => config_differs(&seen, now),
+                    _ => Vec::new(),
+                };
+                let config_as_before = if !differs.is_empty() {
+                    Some(false)
+                } else if same && !open {
+                    Some(true)
+                } else {
+                    None
+                };
+                // A rollback never undoes the mark, whatever it read back: a negative cannot be proven across every way
+                // Incus can fail. The boot stays marked unsettled until a later change settles it.
+                if open {
+                    self.carry_open(&entry.id.0, true);
                 }
                 journal.step(
                     "end",
@@ -1522,7 +1553,10 @@ impl ServiceHandler {
                         "answers": answers,
                         "replaced": replaced,
                         "sameInstance": same,
-                        "bootAsBefore": undone,
+                        "configAsBefore": config_as_before,
+                        "configDiffers": differs,
+                        "intentOpen": open,
+                        "bootAsBefore": false,
                     }),
                 );
                 return Err(CallError::Refused {
@@ -1531,25 +1565,30 @@ impl ServiceHandler {
                         "update service {name}: it did not come back healthy with no-new-privileges {}: {}. {} {}",
                         if wanted { "on" } else { "off" },
                         failure.why,
-                        if restored {
-                            "The old setting is back, in its record and in its instance's config."
-                        } else {
-                            "The old setting could not be put back in its record: service_status shows what it says."
+                        match (restored, config_as_before) {
+                            (true, Some(true)) => "The old setting is back, in its record and in its instance's config.".to_string(),
+                            (true, Some(false)) => format!(
+                                "The old setting is back in its record, but its instance's config is not the one it had before the update (it differs at {}), so it may not run what it ran before.",
+                                differs.join(", ")
+                            ),
+                            (true, None) if open => "The old setting is back in its record, but a write's outcome is still open (Incus may still apply it after the read), so its instance's config is not confirmed as it was.".to_string(),
+                            (true, None) => "The old setting is back in its record, but its instance's config could not be read back as the same instance's, so it is not confirmed as it was.".to_string(),
+                            (false, _) => "The old setting could not be put back in its record: service_status shows what it says.".to_string(),
                         },
                         if !restarted {
-                            "It could not be restarted again: instance_start starts it.".to_string()
+                            "It could not be restarted again: instance_start starts it, and the service stays marked unsettled until a later change settles it.".to_string()
                         } else if replaced {
                             "It was restarted again, but the instance under the service's name is another one now, made since, so the old setting is not known to be running: service_status shows what is there, and the service stays marked unsettled until a later change settles it.".to_string()
                         } else if !same {
                             "It was restarted again, but its instance could not be read as the same one after it, so the old setting is not confirmed running: service_status shows how it is, and the service stays marked unsettled until a later change settles it.".to_string()
                         } else if answers {
                             format!(
-                                "It was restarted again and {}.",
+                                "It was restarted again and {}; the service stays marked unsettled until a later change settles it.",
                                 old_reach.success(old_seconds)
                             )
                         } else {
                             format!(
-                                "It was restarted again, but {}: service_status and service_logs show how it is.",
+                                "It was restarted again, but {}: service_status and service_logs show how it is, and the service stays marked unsettled until a later change settles it.",
                                 old_reach.failure(old_seconds)
                             )
                         },
@@ -1578,7 +1617,7 @@ impl ServiceHandler {
         );
         // Restarted on it and healthy, or positively stopped before and after the write: the key is the boot's. Nothing
         // else of the config was read back, so an earlier change's doubt stays.
-        if !started_meanwhile && !unknown_meanwhile {
+        if !started_meanwhile && !unknown_meanwhile && !self.open_effect(&entry.id.0) {
             mark.undo();
         }
         Ok(json!({
@@ -1882,6 +1921,13 @@ struct Run<'a> {
     target: &'a InstanceState,
     /// What the run's end says of the service's boot ([`crate::boot_unsettled`]).
     settle: Cell<Settle>,
+    /// The service's effects that counted before the run's first write (`None` when the kernel could not be read):
+    /// what each write of the run is told against.
+    before: Option<BTreeSet<u64>>,
+    /// Whether a write of the run (the template's record, the health check and its host-only ACL rule, the record
+    /// naming the new image, and each of their put-backs) may still land: then nothing read after it proves the old
+    /// settings are there.
+    open: Cell<bool>,
 }
 
 /// What an update's end makes of the mark it took before its first write.
@@ -1923,13 +1969,30 @@ impl Run<'_> {
                     return Ok(answer);
                 };
                 let differs = self.read_back(template);
-                // Started from stopped with the template's settings, read back as applied: settled. Nothing written
-                // (a secret alone differed) was not read back: as before. A read back that failed or differs: kept.
+                // A write that may still land, this run's or an earlier call's, is never settled over. An earlier
+                // call's is taken off only when this run's own write landed and converged after it.
+                let carried =
+                    crate::boot_unsettled::carried_open(&self.handler.cfg, &self.entry.id);
+                let open = self.open.get()
+                    || template.open.get()
+                    || self.handler.kernel_open(&self.entry.id.0)
+                    || (carried
+                        && !self
+                            .handler
+                            .superseded(&self.entry.id.0, self.before.as_ref()));
+                if open {
+                    self.handler.carry_open(&self.entry.id.0, true);
+                } else if carried {
+                    self.handler.carry_open(&self.entry.id.0, false);
+                }
+                // Started from stopped with the template's settings, read back as applied, nothing open: settled.
+                // Nothing written (a secret alone differed) was not read back: as before. A read back that failed or
+                // differs, or a write still open: kept.
                 self.settle
                     .set(match (&template.ready, differs.is_empty()) {
-                        (Some(_), true) => Settle::Settled,
+                        (Some(_), true) if !open => Settle::Settled,
                         (None, _) => Settle::AsBefore,
-                        (Some(_), false) => Settle::Keep,
+                        _ => Settle::Keep,
                     });
                 self.journal
                     .step("end", differs.is_empty(), json!({ "digest": self.digest }));
@@ -1964,17 +2027,20 @@ impl Run<'_> {
         };
         self.journal
             .step(failure.step, false, json!({ "why": failure.why }));
-        if failure.unsettled && failure.step == "rebuild" {
+        // A rebuild or a start that was sent and whose end is not known may have happened or may still be going on in
+        // Incus: nothing is rolled back, so no rollback rebuild is sent under an outstanding rebuild or start, and the
+        // new root is never taken for the old one.
+        if failure.unsettled && matches!(failure.step, "rebuild" | "start") {
             self.journal.step(
                 "end",
                 false,
-                json!({ "rolledBack": false, "unsettled": true }),
+                json!({ "rolledBack": false, "unsettled": true, "rootKept": false }),
             );
             return Err(CallError::Refused {
                 code: "update_unsettled".into(),
                 message: format!(
-                    "update service {name} to {}: Incus did not finish the rebuild in time, or its end is not known ({}), and it may have happened or still be going on. Nothing was rolled back, so as not to rebuild twice at once or take the new root for the old one: service_status shows what is there, the service stays marked unsettled, and the same update may be asked for again once Incus is idle",
-                    self.digest, failure.why,
+                    "update service {name} to {}: Incus did not finish the {} in time, or its end is not known ({}), and it may have happened or still be going on. Nothing was rolled back, so as not to send a rebuild under it or take the new root for the old one: service_status shows what is there, the service stays marked unsettled, and the same update may be asked for again once Incus is idle",
+                    self.digest, failure.step, failure.why,
                 ),
             });
         }
@@ -1998,21 +2064,14 @@ impl Run<'_> {
                 },
             )));
         }
-        match self.roll_back(&mut instance, &failure) {
+        match self.roll_back(&mut instance) {
             Ok(back) => {
-                // The old root, record and settings are back on the instance the update was for, its whole managed
-                // config read back as it was before (the entrypoint among it), with no write left open, and the old
-                // version was started on them from stopped when it ran: as before. A record that could not be put
-                // back, another instance under the name (or one not read) at the end, a config that differs or is not
-                // known, or a write whose outcome is still open keeps the mark.
+                // A rollback never undoes the mark, whatever it read back: the boot stays marked unsettled until a
+                // later change settles it, so no negative has to be proven across every way Incus can fail. What it
+                // read back is journalled and told.
                 let config_back = back.config_as_before == Some(true);
-                if back.record != Some(false)
-                    && back.source != Some(false)
-                    && back.same == Some(true)
-                    && config_back
-                    && !back.intent_open
-                {
-                    self.settle.set(Settle::AsBefore);
+                if back.intent_open {
+                    self.handler.carry_open(&self.entry.id.0, true);
                 }
                 // The entrypoint keys tell for themselves: drift there is false, an unknown comparison is never true.
                 let entrypoint_as_before = if back.same != Some(true) {
@@ -2030,8 +2089,9 @@ impl Run<'_> {
                 };
                 let mut end = json!({
                     "rolledBack": true,
-                    "rootKept": back.root_kept,
+                    "rootKept": false,
                     "oldAnswers": back.answers,
+                    "power": back.power.word(),
                     "sameInstance": back.same,
                     "configAsBefore": back.config_as_before,
                     "configDiffers": back.config_differs,
@@ -2048,16 +2108,22 @@ impl Run<'_> {
                 let old = match back.same {
                     Some(true) => format!(
                         "the old version is {}{}",
-                        // Running again only when its config is the one it ran before: a config that differs, or is not
-                        // known, is never told as the old version running.
-                        if self.was_running && back.answers && config_back {
-                            "running again"
-                        } else if self.was_running {
-                            "back and was started again"
-                        } else {
-                            "in place, and the service is stopped as it was"
+                        // Told from the power the rollback's last read of the same instance found, never from an
+                        // earlier read: running again only when that read is live, it answered, and its config is the
+                        // one it ran before. A config that differs, or is not known, is never the old version running.
+                        match back.power {
+                            Power::Live if self.was_running && back.answers && config_back => {
+                                "running again"
+                            }
+                            Power::Live if self.was_running => "back and was started again",
+                            Power::Stopped if !self.was_running => {
+                                "in place, and the service is stopped as it was"
+                            }
+                            Power::Live => "in place, and the service is running, though it was stopped before the update",
+                            Power::Stopped => "in place, but the service is stopped: instance_start starts it",
+                            Power::Unknown => "in place, but its power state at the end could not be told: service_status shows how it is",
                         },
-                        if self.was_running && !back.answers {
+                        if self.was_running && back.power == Power::Live && !back.answers {
                             format!(
                                 ", but {}: service_status and service_logs show how it is",
                                 self.old_reach()
@@ -2067,14 +2133,14 @@ impl Run<'_> {
                             String::new()
                         },
                     ),
-                    Some(false) => "the instance under the service's name is another one now, made since, so the old version is not known to be back or running: service_status shows what is there, and the service stays marked unsettled until a later change settles it".to_string(),
-                    None => "its instance could not be read after it, so the old version is not confirmed back: service_status shows how it is, and the service stays marked unsettled until a later change settles it".to_string(),
+                    Some(false) => "the instance under the service's name is another one now, made since, so the old version is not known to be back or running: service_status shows what is there".to_string(),
+                    None => "its instance could not be read after it, so the old version is not confirmed back: service_status shows how it is".to_string(),
                 };
                 let config = match back.config_as_before {
                     _ if back.same != Some(true) => String::new(),
                     Some(true) => String::new(),
                     Some(false) => format!(
-                        ". Its instance's config is not the one it had before the update (it differs at {}){}, so it may not run what it ran before: the service stays marked unsettled until a later change settles it",
+                        ". Its instance's config is not the one it had before the update (it differs at {}){}, so it may not run what it ran before",
                         back.config_differs.join(", "),
                         if entrypoint_as_before == Some(false) {
                             ": its entrypoint is not the one it had before the update"
@@ -2082,21 +2148,16 @@ impl Run<'_> {
                             ""
                         },
                     ),
-                    None => ". The template's write to its instance may still land (its outcome is still open), so its config is not confirmed as it was before the update: the service stays marked unsettled until a later change settles it".to_string(),
+                    None => ". A write of the update may still land (its outcome is still open), so its config is not confirmed as it was before the update".to_string(),
                 };
                 Err(CallError::Refused {
                     code: "rolled_back".into(),
                     message: format!(
-                        "update service {name} to {}: {} failed: {}. The update was rolled back: {}{}{}{old}{config}",
+                        "update service {name} to {}: {} failed: {}. The update was rolled back: {}{}{old}{config}. The service stays marked unsettled until a later change settles it",
                         self.digest,
                         failure.step,
                         failure.why,
-                        if back.root_kept {
-                            "Incus could not fetch the image again, so the old root was left as it was, and "
-                        } else {
-                            ""
-                        },
-                        self.record_words(back.record, config_back)
+                        self.record_words(back.record, config_back, back.intent_open)
                             .map(|words| format!("{words}; "))
                             .unwrap_or_default(),
                         self.source_words(back.source)
@@ -2105,7 +2166,7 @@ impl Run<'_> {
                     ),
                 })
             }
-            Err((second, record, source)) => {
+            Err((second, record)) => {
                 // Power as observed, never assumed: a start whose end is not known is unknown, and otherwise one read
                 // of the instance the run was for tells it.
                 let power = if second.step == "start" && second.unsettled {
@@ -2113,13 +2174,25 @@ impl Run<'_> {
                 } else {
                     Power::of(self.changer, self.target)
                 };
-                let mut end =
-                    json!({ "rolledBack": false, "why": second.why, "power": power.word() });
+                let intent_open = self.intent_open_now();
+                if intent_open {
+                    self.handler.carry_open(&self.entry.id.0, true);
+                }
+                // The record is never put back to the old image here: the new root may still be in place.
+                let names_new = self.stored_source().as_ref() == Some(self.new_source)
+                    && !same_image(self.new_source, &self.config.source);
+                let mut end = json!({
+                    "rolledBack": false,
+                    "why": second.why,
+                    "power": power.word(),
+                    "rootKept": false,
+                    "intentOpen": intent_open,
+                });
                 if let Some(restored) = record {
                     end["recordRestored"] = json!(restored);
                 }
-                if let Some(restored) = source {
-                    end["sourceRestored"] = json!(restored);
+                if names_new {
+                    end["sourceKept"] = json!(true);
                 }
                 self.journal.step("end", false, end);
                 Err(CallError::Refused {
@@ -2132,12 +2205,17 @@ impl Run<'_> {
                         second.step,
                         second.why,
                         // Its instance's config was not read back: the record alone is told.
-                        self.record_words(record, false)
+                        self.record_words(record, false, intent_open)
                             .map(|words| format!("{}. ", sentence(words)))
                             .unwrap_or_default(),
-                        self.source_words(source)
-                            .map(|words| format!("{}. ", sentence(&words)))
-                            .unwrap_or_default(),
+                        if names_new {
+                            format!(
+                                "Its record names {} as the update left it: the old image was not put back in it while the new root may still be in place, and the service stays marked unsettled. ",
+                                self.digest
+                            )
+                        } else {
+                            String::new()
+                        },
                         match power {
                             Power::Live =>
                                 "The service is running; service_status shows what is there",
@@ -2204,11 +2282,18 @@ impl Run<'_> {
         state.uuid == self.target.uuid && state.kind == self.target.kind
     }
 
+    /// Starts the instance, tracking the start's send stage: a start Incus may still be running (its wait ran out or
+    /// broke off, or it was sent and failed as anything but Incus's own refusal, a lost reply among them) is unsettled
+    /// ([`may_still_run`]), and a start refused before it was sent is not.
     fn started(&self, instance: &mut InstanceState) -> Result<(), Failure> {
         self.changer
-            .change(instance, StateAction::Start)
+            .change_tracked(instance, StateAction::Start)
             .map(|state| *instance = state)
-            .map_err(|error| Failure::of("start", &error))
+            .map_err(|failure| Failure {
+                step: "start",
+                why: incus_words(&failure.error),
+                unsettled: may_still_run(&failure),
+            })
     }
 
     /// Starts the old version again when it ran before the update. The cached state is not trusted: a stop Incus
@@ -2267,9 +2352,18 @@ impl Run<'_> {
     ) -> Result<(), Failure> {
         self.stopped(instance)?;
         self.journal.step("stop", true, json!({}));
-        *rebuild_attempted = true;
+        // Only a rebuild whose POST was sent may have touched the root: a failure before it (the read of the instance
+        // again, its checks) leaves the old root as it was, and the run recovers the old version's power.
         self.rebuild_from(instance, self.new_source)
-            .map_err(|error| Failure::of("rebuild", &error))?;
+            .inspect(|()| *rebuild_attempted = true)
+            .map_err(|failure| {
+                *rebuild_attempted = failure.sent;
+                Failure {
+                    step: "rebuild",
+                    why: incus_words(&failure.error),
+                    unsettled: failure.sent && outcome_unknown(&failure.error),
+                }
+            })?;
         self.journal
             .step("rebuild", true, json!({ "digest": self.digest }));
         self.edge_root();
@@ -2350,11 +2444,17 @@ impl Run<'_> {
                 }
                 // The probe reached an address, not an instance: the instance under the name is read, and only the one
                 // the run is for, read live, answered. Another one there answered in place of the service; one that is
-                // not live, or a read that fails, confirms nothing, and the check goes on until its deadline.
-                match self
-                    .changer
-                    .read(&self.config.project, &self.config.instance)
-                {
+                // not live, or a read that fails, confirms nothing, and the check goes on until its deadline. The read
+                // gets what is left of the deadline and no more, and one that ends after it confirms nothing.
+                let read = self.changer.read_within(
+                    &self.config.project,
+                    &self.config.instance,
+                    deadline.saturating_duration_since(Instant::now()),
+                );
+                if Instant::now() > deadline {
+                    return Answer::Silent;
+                }
+                match read {
                     Ok(state) if !self.is_target(&state) => return Answer::Replaced,
                     Ok(state) if state.is_live() => return Answer::Answers,
                     _ => {}
@@ -2394,9 +2494,14 @@ impl Run<'_> {
         let change =
             service_wiring::change(&next).map_err(|_| failed("the record could not be made"))?;
         let ids = [self.entry.id.0.as_str()];
-        let outcomes = kernel
-            .propose(vec![change], (self.handler.clock)())
-            .map_err(|_| failed("the node could not save the change"))?;
+        let before = kernel.effect_ids(&self.entry.id);
+        let proposed = kernel.propose(vec![change], (self.handler.clock)());
+        // The record's apply can reconcile a drifted managed key of the instance: a write of it whose outcome is not
+        // known stays open, whatever the call reads after it.
+        if kernel.write_open(&self.entry.id, &before) {
+            self.open.set(true);
+        }
+        let outcomes = proposed.map_err(|_| failed("the node could not save the change"))?;
         if service_wiring::failed_for(&outcomes, &ids) {
             return Err(failed(
                 &service_wiring::failure_reason(&outcomes, &ids)
@@ -2408,24 +2513,25 @@ impl Run<'_> {
 
     /// Gives the stopped instance the root of `source`: a local image's from the project's own store, by its
     /// fingerprint, or an OCI image's from its registry.
-    fn rebuild_from(&self, instance: &mut InstanceState, source: &Value) -> Result<(), IncusError> {
+    fn rebuild_from(
+        &self,
+        instance: &mut InstanceState,
+        source: &Value,
+    ) -> Result<(), RebuildFailure> {
         if source.get("fingerprint").is_some() {
-            self.changer.rebuild_from_local(instance, source)
+            self.changer.rebuild_from_local_tracked(instance, source)
         } else {
             self.changer
-                .rebuild_from_registry(instance, source, self.registry)
+                .rebuild_from_registry_tracked(instance, source, self.registry)
         }
     }
 
-    /// Puts the old version back, and starts it when it ran before the update. The record still names the old
-    /// image. A failed rebuild from the old image after a failed
-    /// rebuild from the new one leaves the old root as it was (Incus resolves the image before it takes the root
-    /// away), so the old version is simply started.
-    fn roll_back(
-        &self,
-        instance: &mut InstanceState,
-        failed: &Failure,
-    ) -> Result<Rolled, (Failure, Option<bool>, Option<bool>)> {
+    /// Puts the old version back, and starts it when it ran before the update. The run gets here only once the
+    /// forward rebuild's POST was sent, and Incus may have put the new root in place even when that rebuild's operation
+    /// failed (it deletes the old volume, makes the new one, and then updates its database, which can still fail). So
+    /// the old root is back only once a rebuild from the old image is confirmed: one that fails is a rollback that
+    /// failed, and nothing is started as the old version.
+    fn roll_back(&self, instance: &mut InstanceState) -> Result<Rolled, (Failure, Option<bool>)> {
         // The template's settings go back first, whatever happens to the root after: the node writes the old config
         // while the instance is still stopped (or running, which takes it at its next start).
         let template = self.put_template_back();
@@ -2433,47 +2539,48 @@ impl Run<'_> {
         let record = template
             .or(health)
             .map(|_| template != Some(false) && health != Some(false));
-        let rolled = self.root_back(instance, failed, record);
-        // The record names the old image again once the root was put back: a record step whose save failed after the
-        // node saved the document leaves the new digest recorded, and a later update to it would be told it runs
-        // already.
-        let source = self.put_source_back();
-        match rolled {
+        match self.root_back(instance, record) {
+            // The record names the old image again only once the old root is confirmed back: a record step whose save
+            // failed after the node saved the document leaves the new digest recorded, and a later update to it would
+            // be told it runs already. A rollback that did not confirm the old root leaves the record as it is, since
+            // the new root may still be the one in place.
             Ok(mut back) => {
-                back.source = source;
+                back.source = self.put_source_back();
+                // The put-back of the source is a write too: one whose outcome is not known is open.
+                back.intent_open = back.intent_open || self.intent_open_now();
+                if back.intent_open && back.config_as_before == Some(true) {
+                    back.config_as_before = None;
+                }
                 Ok(back)
             }
-            Err(failure) => Err((failure, record, source)),
+            Err(failure) => Err((failure, record)),
         }
     }
 
     fn root_back(
         &self,
         instance: &mut InstanceState,
-        failed: &Failure,
         record: Option<bool>,
     ) -> Result<Rolled, Failure> {
         self.stopped(instance)?;
-        let mut root_kept = false;
         match self.rebuild_from(instance, &self.config.source) {
             Ok(()) => {
                 self.journal.step("rebuild back", true, json!({}));
                 self.edge_root();
                 self.run_emptied(instance, self.config.run_tmpfs);
             }
-            // Incus refused the forward rebuild itself, and now refuses this one: it resolves the image before it takes
-            // a root away, so the old root is still there. A forward rebuild whose end is not known may have put the new
-            // root in place, and a refusal of this one whose end is not known proves nothing: never told as the old root.
-            Err(error)
-                if failed.step == "rebuild"
-                    && !failed.unsettled
-                    && matches!(error, IncusError::Status { .. }) =>
-            {
-                root_kept = true;
-                self.journal
-                    .step("rebuild back", false, json!({ "why": incus_words(&error) }));
+            Err(failure) => {
+                self.journal.step(
+                    "rebuild back",
+                    false,
+                    json!({ "why": incus_words(&failure.error), "sent": failure.sent }),
+                );
+                return Err(Failure {
+                    step: "rebuild back",
+                    why: incus_words(&failure.error),
+                    unsettled: failure.sent && outcome_unknown(&failure.error),
+                });
             }
-            Err(error) => return Err(Failure::of("rebuild back", &error)),
         }
         // Read again, the instance must still be the one the run was authorized for: a rebuild refused because the
         // instance was recreated, or a replacement made after it, is a rollback that failed. The replacement is never
@@ -2513,7 +2620,13 @@ impl Run<'_> {
             Err(_) if replaced => Some(false),
             Err(_) => None,
         };
-        let intent_open = self.intent_open();
+        // The power that last read found, of the same instance only: what the answer tells, never an earlier read.
+        let power = match &end {
+            Ok(now) if same == Some(true) && now.is_live() => Power::Live,
+            Ok(now) if same == Some(true) && now.is_stopped() => Power::Stopped,
+            _ => Power::Unknown,
+        };
+        let intent_open = self.intent_open_now();
         let config_differs = match &end {
             Ok(now) if same == Some(true) => rollback_differs(self.target, now),
             _ => Vec::new(),
@@ -2530,13 +2643,14 @@ impl Run<'_> {
             config_as_before == Some(true),
             json!({
                 "sameInstance": same,
+                "power": power.word(),
                 "configAsBefore": config_as_before,
                 "configDiffers": config_differs,
                 "intentOpen": intent_open,
             }),
         );
         Ok(Rolled {
-            root_kept,
+            power,
             answers,
             record,
             source: None,
@@ -2574,6 +2688,9 @@ impl Run<'_> {
             Written::Refused { why, open, .. } => {
                 step.written.set(true);
                 step.open.set(open);
+                if open {
+                    self.open.set(true);
+                }
                 Err(Failure::said(
                     "apply",
                     format!("the node did not apply the template's settings: {why}"),
@@ -2589,16 +2706,20 @@ impl Run<'_> {
         }
         // The record is saved before its effects are applied. Restore it even if an effect is refused.
         self.health_written.set(true);
-        self.handler
+        let before = self.handler.effects_before(&self.entry.id.0);
+        let applied = self
+            .handler
             .amend(&self.entry.id.0, &self.config.name, |record| {
                 record.health = self.health.cloned();
-            })
-            .map_err(|_| {
-                Failure::said(
-                    "apply health",
-                    "the node did not apply its template's health check".into(),
-                )
-            })?;
+            });
+        // The host-only ACL rule of a changed direct port is a synchronous PATCH that may land after a refusal.
+        self.note_open(before.as_ref());
+        applied.map_err(|_| {
+            Failure::said(
+                "apply health",
+                "the node did not apply its template's health check".into(),
+            )
+        })?;
         self.journal.step("apply health", true, json!({}));
         Ok(())
     }
@@ -2607,13 +2728,19 @@ impl Run<'_> {
         if !self.health_written.get() {
             return None;
         }
+        let before = self.handler.effects_before(&self.entry.id.0);
         let restored = self
             .handler
             .amend(&self.entry.id.0, &self.config.name, |record| {
                 record.health.clone_from(&self.config.health);
             })
             .is_ok();
-        self.journal.step("put health back", restored, json!({}));
+        self.note_open(before.as_ref());
+        self.journal.step(
+            "put health back",
+            restored,
+            json!({ "intentOpen": self.open.get() }),
+        );
         Some(restored)
     }
 
@@ -2638,6 +2765,9 @@ impl Run<'_> {
         // not known stays open, and so does a put-back that leaves its own write open.
         step.open
             .set(step.open.get() || self.handler.write_open(&self.entry.id.0, before.as_ref()));
+        if step.open.get() {
+            self.open.set(true);
+        }
         self.journal.step(
             "put back",
             restored,
@@ -2646,9 +2776,30 @@ impl Run<'_> {
         Some(restored)
     }
 
-    /// Whether a write of the template may still land on the instance, so nothing read after it proves it ended.
-    fn intent_open(&self) -> bool {
-        self.template.is_some_and(|step| step.open.get())
+    /// Notes a write of the run, made when the service's effects that counted were `before`, whose outcome is not
+    /// known ([`ServiceHandler::write_open`]).
+    fn note_open(&self, before: Option<&BTreeSet<u64>>) {
+        if self.handler.write_open(&self.entry.id.0, before) {
+            self.open.set(true);
+        }
+    }
+
+    /// Whether any write to the service may still land, so nothing read now proves it ended: one of the run's own
+    /// (the template's record, the health check and its ACL rule, the record naming the new image, their put-backs),
+    /// any the kernel holds open for the entry, or one an earlier call left open.
+    fn intent_open_now(&self) -> bool {
+        self.open.get()
+            || self.template.is_some_and(|step| step.open.get())
+            || self.handler.open_effect(&self.entry.id.0)
+    }
+
+    /// The image the service's record names now, as the kernel holds it: `None` when it cannot be read.
+    fn stored_source(&self) -> Option<Value> {
+        let kernel = self.handler.kernel.lock().ok()?;
+        service_entries(kernel.entries())
+            .into_iter()
+            .find(|(entry, _)| entry.id == self.entry.id)
+            .map(|(_, config)| config.source)
     }
 
     /// Puts the old image back in the service's record when the record names the new one: the node saves a record
@@ -2656,6 +2807,10 @@ impl Run<'_> {
     /// while the old root is put back. `None` when the record does not name the new image (it was never written, or
     /// changed since), else whether it was put back. A kernel that cannot be read is not put back.
     fn put_source_back(&self) -> Option<bool> {
+        // An update to the image the record already named (a retry of a boot in doubt) has nothing to put back.
+        if same_image(self.new_source, &self.config.source) {
+            return None;
+        }
         let names_new = match self.handler.kernel.lock() {
             Ok(kernel) => service_entries(kernel.entries())
                 .into_iter()
@@ -2666,6 +2821,7 @@ impl Run<'_> {
         if !names_new {
             return None;
         }
+        let before = self.handler.effects_before(&self.entry.id.0);
         let restored = self
             .handler
             .amend(&self.entry.id.0, &self.config.name, |record| {
@@ -2674,6 +2830,7 @@ impl Run<'_> {
                 }
             })
             .is_ok_and(|(_, after)| after.source == self.config.source);
+        self.note_open(before.as_ref());
         self.journal.step(
             "put source back",
             restored,
@@ -2685,17 +2842,27 @@ impl Run<'_> {
     /// What a refusal says of the record a rollback put back, or `None` when there was nothing to put back.
     /// `config_back` is whether the instance's whole managed config was read back as it was before the update, with
     /// no write left open: only then is the instance's config told as back.
-    fn record_words(&self, record: Option<bool>, config_back: bool) -> Option<&'static str> {
+    fn record_words(
+        &self,
+        record: Option<bool>,
+        config_back: bool,
+        open: bool,
+    ) -> Option<&'static str> {
         record.map(|restored| {
             if restored {
-                if self.template.is_some_and(|step| step.written.get()) {
-                    if config_back {
+                let template = self.template.is_some_and(|step| step.written.get());
+                match (template, open, config_back) {
+                    (true, false, true) => {
                         "its old settings are back in its record and its instance's config, its entrypoint among them"
-                    } else {
-                        "its old settings are back in its record"
                     }
-                } else {
-                    "its old health check is back"
+                    (true, false, false) => "its old settings are back in its record",
+                    (true, true, _) => {
+                        "its old settings were put back in its record, but a write's outcome is still open, so they are not confirmed in place"
+                    }
+                    (false, false, _) => "its old health check is back",
+                    (false, true, _) => {
+                        "its old health check was put back in its record, but a write's outcome is still open (its host-only rule may still change after it), so it is not confirmed in place"
+                    }
                 }
             } else {
                 "its old settings could not be put back in its record (service_status shows what it says)"
@@ -2709,11 +2876,14 @@ impl Run<'_> {
         source.map(|restored| {
             if restored {
                 "its record names the old image again".to_string()
-            } else {
+            } else if self.stored_source().as_ref() == Some(self.new_source) {
+                // Read back: the record says the new image now.
                 format!(
                     "its record still names {}, which could not be put back (service_status shows what it says), so the service stays marked unsettled",
                     self.digest
                 )
+            } else {
+                "putting the old image back in its record was not confirmed (service_status shows what it says), so the service stays marked unsettled".to_string()
             }
         })
     }
@@ -2757,8 +2927,9 @@ fn sentence(words: &str) -> String {
 
 /// What a rollback did.
 struct Rolled {
-    /// The old root was never taken away.
-    root_kept: bool,
+    /// The power the rollback's last read found the same instance at: [`Power::Unknown`] for another instance, or a
+    /// read that failed.
+    power: Power,
     /// The old version answered after it was started.
     answers: bool,
     /// Whether the old template settings or health check were put back, if either was written.
@@ -2773,7 +2944,8 @@ struct Rolled {
     config_as_before: Option<bool>,
     /// The managed keys whose value at the rollback's end is not the one the instance carried before the update.
     config_differs: Vec<String>,
-    /// Whether a write of the template may still land on the instance.
+    /// Whether a write of the update (the template's record, the health check and its ACL rule, the record naming the
+    /// new image, or a put-back of one) may still land.
     intent_open: bool,
 }
 

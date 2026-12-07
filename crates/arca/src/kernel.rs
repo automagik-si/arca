@@ -301,6 +301,28 @@ impl Kernel {
                 .any(|record| !before.contains(&record.id))
     }
 
+    /// Whether any write to `entry` may still change its objects, whichever call made it: the journal has stopped, an
+    /// intent of the entry has no outcome, or the entry has an effect that counts while it has not converged on its
+    /// desired record (a refused apply that kept the inverse of a write that may land later). A write an earlier call
+    /// left open after its entry converged again is carried by [`crate::boot_unsettled::carried_open`].
+    pub(crate) fn has_open_effect(&self, entry: &EntryId) -> bool {
+        let journal = self.reconciler.journal();
+        if journal.poisoned().is_some()
+            || journal
+                .unresolved()
+                .iter()
+                .any(|record| &record.entry == entry)
+        {
+            return true;
+        }
+        let converged = self
+            .entries()
+            .iter()
+            .find(|held| &held.id == entry)
+            .is_some_and(|held| self.reconciler.converged().contains(held));
+        !converged && !journal.live(entry).is_empty()
+    }
+
     /// Identity from the newest live class-B instance effect, never from the desired record or a fresh Incus listing.
     pub fn service_uuid(&self, entry: &EntryId, instance: &str) -> Option<String> {
         self.service_object(entry, instance)

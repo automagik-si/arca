@@ -66,8 +66,8 @@ pub use import::{ImportRead, ImportTarget, ImportWriter, import_allowance};
 #[cfg(feature = "write")]
 pub use lifecycle::{
     CALL_BUDGET, ChangeFailure, FetchedImage, GRACE_SECONDS, InstanceSnapshot, InstanceState,
-    NotTaken, OperationEnd, PartFailure, SnapshotPart, StateAction, StateChanger, TakenPart,
-    Unfinished,
+    NotTaken, OperationEnd, PartFailure, RebuildFailure, SnapshotPart, StateAction, StateChanger,
+    TakenPart, Unfinished,
 };
 #[cfg(feature = "write")]
 pub use migrate::{MOVE_SNAPSHOT_PREFIX, MoveWriter, OpState, PushTarget, Receive, Snapshot};

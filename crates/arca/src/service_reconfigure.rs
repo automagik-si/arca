@@ -831,6 +831,49 @@ impl ServiceHandler {
         })
     }
 
+    /// Whether any write to the service may still change its objects, whichever call made it: the kernel's own
+    /// account ([`crate::kernel::Kernel::has_open_effect`]) or a write an earlier call left open
+    /// ([`crate::boot_unsettled::carried_open`]). Fail-closed: a kernel that cannot be read is open.
+    pub(super) fn open_effect(&self, entry_id: &str) -> bool {
+        self.kernel_open(entry_id)
+            || crate::boot_unsettled::carried_open(&self.cfg, &EntryId(entry_id.to_string()))
+    }
+
+    /// Whether the kernel holds a write to the service open ([`crate::kernel::Kernel::has_open_effect`]), an earlier
+    /// call's carried record aside. Fail-closed: a kernel that cannot be read is open.
+    pub(super) fn kernel_open(&self, entry_id: &str) -> bool {
+        lock(&self.kernel).map_or(true, |kernel| {
+            kernel.has_open_effect(&EntryId(entry_id.to_string()))
+        })
+    }
+
+    /// Carries a write whose outcome is not known to later calls (`open`), or takes it off. A record that cannot be
+    /// written is said on the log: the boot mark the call keeps stays either way.
+    pub(super) fn carry_open(&self, entry_id: &str, open: bool) {
+        if let Err(error) =
+            crate::boot_unsettled::carry_open(&self.cfg, &EntryId(entry_id.to_string()), open)
+        {
+            eprintln!("arca: the record of a service's open writes could not be written: {error}");
+        }
+    }
+
+    /// Whether the call's own write, made when the service's effects that counted were `before`, landed and converged
+    /// with nothing of the entry open in the kernel: a later config write under its own `If-Match`, so a write an
+    /// earlier call left open can no longer land.
+    pub(super) fn superseded(&self, entry_id: &str, before: Option<&BTreeSet<u64>>) -> bool {
+        let Some(before) = before else {
+            return false;
+        };
+        let entry = EntryId(entry_id.to_string());
+        lock(&self.kernel).is_ok_and(|kernel| {
+            !kernel.has_open_effect(&entry)
+                && kernel
+                    .effect_ids(&entry)
+                    .iter()
+                    .any(|id| !before.contains(id))
+        })
+    }
+
     /// Puts the planned fields of `old` back into the service's record; its environment applies whole. Whether that
     /// worked. A record that named no entrypoint keeps the one the plan set, unless `exactly`: then it names none
     /// again, and the node takes the entrypoint it wrote off the instance ([`crate::service::ENTRYPOINT_KEY`]).
@@ -962,6 +1005,8 @@ impl ServiceHandler {
         // The node saves the record before it writes the instance, so a refused write leaves the new record saved:
         // it is put back, and the answer says whether that worked. The old record's environment applies whole.
         let put_back = || self.put_plan_back(&entry.id.0, &config, false);
+        // The service's effects before the call's own write: one it adds, converged, supersedes an earlier open write.
+        let before_write = self.effects_before(&entry.id.0);
         match self.write_plan(&entry.id.0, &config, &next) {
             Written::Done => {}
             // A stale record was left as it is, so it is never put back, even when the node refused to save it:
@@ -995,6 +1040,9 @@ impl ServiceHandler {
                 let undone = !open && restored && back == service_update::Back::AsBefore;
                 if undone {
                     mark.undo();
+                }
+                if open {
+                    self.carry_open(&entry.id.0, true);
                 }
                 let mut detail = back.detail();
                 detail["restored"] = json!(restored);
@@ -1149,7 +1197,18 @@ impl ServiceHandler {
         // meanwhile, or a final power that is not the one claimed (a restarted one read `Starting`, `Stopped` or
         // `Frozen`) keeps the mark. The journal says whether the settlement was written, not only whether it was due.
         let power_as_claimed = if was_running { running } else { stopped };
-        let settles = differs.is_empty() && power_as_claimed;
+        // A write that may still land, this call's or an earlier one's, is never settled over: a read back made before
+        // it lands proves nothing of the next boot. An earlier call's open write is taken off only when this call's own
+        // write landed and converged after it, under its own `If-Match`.
+        let carried = crate::boot_unsettled::carried_open(&self.cfg, &entry.id);
+        let kernel_open = self.kernel_open(&entry.id.0);
+        let open = kernel_open || (carried && !self.superseded(&entry.id.0, before_write.as_ref()));
+        if open {
+            self.carry_open(&entry.id.0, true);
+        } else if carried {
+            self.carry_open(&entry.id.0, false);
+        }
+        let settles = differs.is_empty() && power_as_claimed && !open;
         let settled = settles && mark.settle();
         journal.step(
             "read back",
@@ -1159,6 +1218,7 @@ impl ServiceHandler {
                 "running": running,
                 "startedMeanwhile": started_meanwhile,
                 "stateUnknown": state_unknown,
+                "intentOpen": open,
                 "settled": settled,
             }),
         );
@@ -1184,6 +1244,8 @@ impl ServiceHandler {
                     "; its state after the change could not be told, so it may run its config from before if it was started meanwhile: service_status shows how it is"
                 } else if was_running && !running && read.is_ok() {
                     "; it was not read back running after the restart, so its boot is not confirmed: service_status shows how it is"
+                } else if open {
+                    "; an earlier write's outcome is still open (Incus may still apply it to its instance after this read), so its boot stays marked unsettled until a later change settles it"
                 } else {
                     ""
                 }

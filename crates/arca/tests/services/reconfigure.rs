@@ -1806,6 +1806,48 @@ fn a_reconfigure_restart_whose_reply_is_lost_is_sent_no_start() {
     assert!(boot_unsettled(&rig));
 }
 
+/// Round 10 (Astra #3): a stopped service's first reconfigure changes its environment, and the node's write reaches
+/// Incus, which neither answers nor applies it yet: the provider keeps its inverse because it may land later, and the
+/// record is put back. A second approved reconfigure then changes only the record's inference marker, which writes
+/// nothing to the instance, and its read back still shows the environment from before. The first write may still land,
+/// so the second one never settles the boot: the journal says the write is open and the mark stays.
+#[test]
+fn a_later_reconfigure_that_writes_nothing_never_settles_over_an_earlier_open_write() {
+    let key = common::SkKey::from_seed(130);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    rig.template("app", mode_two());
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake.drop_patch_answer("/1.0/instances/app", false);
+    let refused = approve_and_run(&rig, &key, &proposed).expect_err("the write is refused");
+    assert!(
+        format!("{refused:?}").contains("outcome is still open"),
+        "{refused:?}"
+    );
+    assert_eq!(journal_step(&rig, "apply")["detail"]["intentOpen"], true);
+    assert!(boot_unsettled(&rig));
+
+    let mut template = first_template();
+    template["inference"] = json!(true);
+    let done = reconfigure_to(&rig, &key, template).expect("the marker is recorded");
+    assert_eq!(done["reconfigured"], true, "{done}");
+    assert_eq!(rig.service_config("app").inference, Some(true));
+    assert!(
+        done["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("an earlier write's outcome is still open"),
+        "{done}"
+    );
+    let read_back = journal_step(&rig, "read back");
+    assert_eq!(read_back["detail"]["intentOpen"], true, "{read_back}");
+    assert_eq!(read_back["detail"]["settled"], false, "{read_back}");
+    assert!(
+        boot_unsettled(&rig),
+        "never settled while an earlier write may still land"
+    );
+}
+
 /// The last journal line of `step`.
 fn journal_step(rig: &Rig, step: &str) -> Value {
     fs::read_to_string(rig.dir.join("service-updates.jsonl"))

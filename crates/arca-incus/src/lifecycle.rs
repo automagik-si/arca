@@ -114,6 +114,26 @@ pub struct ChangeFailure {
     pub sent: bool,
 }
 
+/// A rebuild that did not end as asked: why, and whether its POST was sent. Before the POST (the instance read again
+/// and checked, the source checked) nothing of the root was touched. From the POST on, Incus may have taken the old
+/// root away even when its operation ends in its own failure: it deletes the old volume, makes the new one, and then
+/// updates its database, which can still fail.
+#[derive(Debug)]
+pub struct RebuildFailure {
+    pub error: IncusError,
+    pub sent: bool,
+}
+
+impl RebuildFailure {
+    fn before(error: IncusError) -> Self {
+        RebuildFailure { error, sent: false }
+    }
+
+    fn after(error: IncusError) -> Self {
+        RebuildFailure { error, sent: true }
+    }
+}
+
 /// An operation a state change was sent as, which the writer stopped waiting on before it ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unfinished {
@@ -218,15 +238,41 @@ impl StateChanger {
         Ok(self.read_with(project, name)?.0)
     }
 
+    /// [`StateChanger::read`] within `within` at most: a read that has not been answered by then is
+    /// [`IncusError::Timeout`], however long this writer's own timeout is. A caller with a deadline of its own (a health
+    /// check) passes what is left of it.
+    pub fn read_within(
+        &self,
+        project: &str,
+        name: &str,
+        within: Duration,
+    ) -> Result<InstanceState, IncusError> {
+        Ok(self
+            .read_bounded(project, name, within.min(self.timeout))?
+            .0)
+    }
+
     /// The same read, with the instance's whole document.
     pub fn read_with(
         &self,
         project: &str,
         name: &str,
     ) -> Result<(InstanceState, Value), IncusError> {
+        self.read_bounded(project, name, self.timeout)
+    }
+
+    fn read_bounded(
+        &self,
+        project: &str,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<(InstanceState, Value), IncusError> {
         self.allow(project)?;
         let url = object_url(project, name)?;
-        let metadata = checked_metadata(self.send("GET", &url, None)?)?;
+        if timeout.is_zero() {
+            return Err(IncusError::Timeout);
+        }
+        let metadata = checked_metadata(self.send_within("GET", &url, None, timeout)?)?;
         let kind = metadata
             .get("type")
             .and_then(Value::as_str)
@@ -423,13 +469,31 @@ impl StateChanger {
         name: &str,
         body: &Value,
     ) -> Result<(), IncusError> {
-        self.allow(project)?;
+        self.rebuild_tracked(project, name, body)
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`StateChanger::rebuild`], telling whether its POST was sent: everything before it (the project and the names
+    /// checked) is `sent: false`, and the POST and the wait on its operation are `sent: true`, since Incus may have
+    /// taken the root away by then even when its operation ends in a failure.
+    fn rebuild_tracked(
+        &self,
+        project: &str,
+        name: &str,
+        body: &Value,
+    ) -> Result<(), RebuildFailure> {
+        self.allow(project).map_err(RebuildFailure::before)?;
         if !plain_name(project) || !plain_name(name) {
-            return Err(refused("the project or instance name is not plain"));
+            return Err(RebuildFailure::before(refused(
+                "the project or instance name is not plain",
+            )));
         }
         let url = format!("/1.0/instances/{name}/rebuild?project={project}");
-        let envelope = checked_envelope(self.send("POST", &url, Some(body))?)?;
-        self.wait_for(&envelope)
+        let envelope = self
+            .send("POST", &url, Some(body))
+            .and_then(checked_envelope)
+            .map_err(RebuildFailure::after)?;
+        self.wait_for(&envelope).map_err(RebuildFailure::after)
     }
 
     /// Empties `/run` on the root disk of one stopped container, so Incus mounts a memory `/run` at its next start
@@ -861,17 +925,35 @@ impl StateChanger {
         source: &Value,
         registry: Option<&crate::write::RegistryCredential>,
     ) -> Result<(), IncusError> {
-        let fresh = self.read(&seen.project, &seen.name)?;
+        self.rebuild_from_registry_tracked(seen, source, registry)
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`StateChanger::rebuild_from_registry`], telling whether the rebuild's POST was sent ([`RebuildFailure`]): the
+    /// read and the checks before it, a read that fails among them, are never a rebuild.
+    pub fn rebuild_from_registry_tracked(
+        &self,
+        seen: &InstanceState,
+        source: &Value,
+        registry: Option<&crate::write::RegistryCredential>,
+    ) -> Result<(), RebuildFailure> {
+        let fresh = self
+            .read(&seen.project, &seen.name)
+            .map_err(RebuildFailure::before)?;
         if fresh.uuid != seen.uuid || fresh.kind != seen.kind {
-            return Err(refused("the instance was recreated since it was read"));
+            return Err(RebuildFailure::before(refused(
+                "the instance was recreated since it was read",
+            )));
         }
         if !fresh.is_stopped() {
-            return Err(refused("the instance is not stopped"));
+            return Err(RebuildFailure::before(refused(
+                "the instance is not stopped",
+            )));
         }
         if !crate::function_run::registry_source(source) {
-            return Err(refused(
+            return Err(RebuildFailure::before(refused(
                 "the source is not an image by digest on a registry",
-            ));
+            )));
         }
         let mut sent = source.clone();
         let address = registry
@@ -880,7 +962,7 @@ impl StateChanger {
         if let Some(address) = address {
             sent["server"] = json!(address);
         }
-        let rebuilt = self.rebuild(&fresh.project, &fresh.name, &json!({ "source": sent }));
+        let rebuilt = self.rebuild_tracked(&fresh.project, &fresh.name, &json!({ "source": sent }));
         if with_credential {
             let settled = self.fetched_with_credential(&fresh.project).map(|images| {
                 images
@@ -911,19 +993,35 @@ impl StateChanger {
         seen: &InstanceState,
         source: &Value,
     ) -> Result<(), IncusError> {
-        let fresh = self.read(&seen.project, &seen.name)?;
+        self.rebuild_from_local_tracked(seen, source)
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`StateChanger::rebuild_from_local`], telling whether the rebuild's POST was sent ([`RebuildFailure`]).
+    pub fn rebuild_from_local_tracked(
+        &self,
+        seen: &InstanceState,
+        source: &Value,
+    ) -> Result<(), RebuildFailure> {
+        let fresh = self
+            .read(&seen.project, &seen.name)
+            .map_err(RebuildFailure::before)?;
         if fresh.uuid != seen.uuid || fresh.kind != seen.kind {
-            return Err(refused("the instance was recreated since it was read"));
+            return Err(RebuildFailure::before(refused(
+                "the instance was recreated since it was read",
+            )));
         }
         if !fresh.is_stopped() {
-            return Err(refused("the instance is not stopped"));
+            return Err(RebuildFailure::before(refused(
+                "the instance is not stopped",
+            )));
         }
         if !local_source(source) {
-            return Err(refused(
+            return Err(RebuildFailure::before(refused(
                 "the source is not a local image pinned by fingerprint",
-            ));
+            )));
         }
-        self.rebuild(&fresh.project, &fresh.name, &json!({ "source": source }))
+        self.rebuild_tracked(&fresh.project, &fresh.name, &json!({ "source": source }))
     }
 
     /// Whether the store the project reads holds an image with this fingerprint. For [`crate::function_run`] and

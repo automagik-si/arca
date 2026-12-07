@@ -1241,7 +1241,9 @@ the instance neither live nor `Stopped`, the mark stays too, and the answer and 
 touched and nothing is rebuilt. After the restart the call runs the same health check as a digest update and honours
 `timeoutSeconds`. If the write is refused, the restart fails or the service does not come back healthy, the old setting
 is put back in the record and in the instance's config. The service is restarted again, and the answer says so
-(`rolled_back` for the health check). The answer says
+(`rolled_back` for the health check). That rollback reads the whole managed config back against the instance as it was
+before the update and names any key that differs (an operator's own `raw.lxc`, which the key's value replaced, is not
+brought back), and it keeps the boot marked unsettled until a later change settles it. The answer says
 `noNewPrivileges` and `restarted`. A proposal for it (`action_propose`) gets a card of its own: it says it turns
 no-new-privileges on or off, restarts the service, puts the old setting back if the service does not come back healthy,
 and erases nothing; it states no `eraseData`. A call, and a proposal, that also moves the digest are refused while the
@@ -2105,24 +2107,43 @@ A template that omits `health` keeps the previous check. The node tries the `lan
 or the droidd port when it is the first port. Other services with declared ports must stay running for 10 seconds
 or for `timeoutSeconds`, whichever is shorter. A successful running check says, for example, “kept running for 10 s”.
 
-A failure at any step puts the old version back: the root is rebuilt from the old image, and the old version is started
-if it was running before and given up to 30 seconds, bounded by `timeoutSeconds`, for its own health check. The call is
-refused with code `rolled_back` and the failing step's words (and a note when the old version fails its check).
-When Incus itself refused the new image's rebuild (an error status, such as a fetch it could not make), the old root
-was never taken away: if Incus refuses to fetch the old one too, the old version is started as it is, and the refusal
-says so. A rebuild whose end is not known (Incus did not finish it in time, the wait on its operation answered an
-error status, or its answer was lost or cut short) may have put the new root in place: nothing is rolled back, so as
-not to rebuild twice at once or take the new root for the old one, the refusal is `update_unsettled`, the boot stays
-marked unsettled, and the same update may be asked for again once Incus is idle. If the old version cannot be put
-back, the refusal is `rollback_failed` and says so; the power it tells is read, never assumed (running, stopped, or
-not known when the old version's start was not confirmed). A record step that fails after the node saved the
+A failure at any step after the rebuild's request was sent puts the old version back: the root is rebuilt from the old
+image, and the old version is started if it was running before and given up to 30 seconds, bounded by
+`timeoutSeconds`, for its own health check. The call is refused with code `rolled_back` and the failing step's words
+(and a note when the old version fails its check). **A rollback never takes the boot mark off**, whatever it reads
+back: the service stays marked unsettled until a later `service_update` or `service_reconfigure` settles it (see
+**Replica signals**), and every rollback answer says so. A failure before the rebuild's request was sent (the stop,
+or the rebuild's own read of the instance and its checks, a read cut short among them) touched no root: the old
+version is started again when it ran, and the refusal says "Nothing was changed". Once the rebuild's request was
+sent, Incus may have put the new root in place even when its operation fails with its own error status (Incus 7.6.0
+deletes the old volume, makes the new one and then updates its database, which can still fail), so the old root is
+never assumed left as it was: if the rebuild from the old image fails too, the refusal is `rollback_failed`, nothing
+is started as the old version, and the journal's `end` says `rootKept: false`. A rebuild or a start whose end is not
+known (Incus did not finish it in time, the wait on its operation answered an error status, its answer was lost or
+cut short, or the read that would confirm it did not) may have happened or may still be going on: nothing is rolled
+back, so no rollback rebuild is sent under it and the new root is never taken for the old one, the refusal is
+`update_unsettled`, the boot stays marked unsettled, and the same update may be asked for again once Incus is idle.
+If the old version cannot be put back, the refusal is `rollback_failed` and says so; the power it tells is read,
+never assumed (running, stopped, or not known when the old version's start was not confirmed). A rollback that put
+the old root back tells the old version's power from its last read of the same instance ("running again" only when
+that read is live, the old version answered and its whole managed config read back as before; "stopped as it was"
+only when that read is `Stopped` and it was stopped before). A record step that fails after the node saved the
 document naming the new digest (its apply or its save failed) gets the old image put back in the record by the
-rollback (`sourceRestored` in the journal's `end`), so the same update asked for again runs; a record that cannot be
-put back still names the new digest, the answer says so, and the boot stays marked unsettled. A failure before anything is changed (the digest is malformed, the service is not made
+rollback (`sourceRestored` in the journal's `end`) once the old root is confirmed back, so the same update asked for
+again runs; a rollback that did not confirm the old root never puts the old image back in the record, since the new
+root may still be in place (`sourceKept: true`, and the answer says the record names the new digest). A record that
+cannot be put back is read again: the answer says it still names the new digest only when it does, and otherwise
+that putting the old image back was not confirmed. Every write of the update (the template's settings, the health
+check and its host-only ACL rule for a changed direct port, the record naming the new image, and each of their
+put-backs) is followed: one whose outcome is not known (an intent with no outcome, or a synchronous PATCH whose inverse
+the node kept because it may land later) is journalled `intentOpen: true`, and the answer never says the old health
+check or the old settings are back. A failure before anything is changed (the digest is malformed, the service is not made
 from an image by digest or a local image pinned by fingerprint, the image a local update names is not in the service
 project's image store, its instance is not the one Arca created, it has never been started, it holds snapshots or Arca
 could not read the snapshot list) says "Nothing was changed". A call for the digest the service
-already runs changes nothing and answers `updated: false`. A service being updated refuses a second update until
+already runs changes nothing and answers `updated: false`, unless the service's boot is marked unsettled or a write to
+it may still land: the record alone then does not prove the instance runs that image, and the update runs and
+rebuilds (the Automagik follower likewise never records the version of an image it does not know the service runs). A service being updated refuses a second update until
 the first ends. The call is synchronous and can take several minutes: the journal keeps what it did.
 
 A local image is moved by fingerprint: the call's `digest` is the new image's fingerprint (`sha256:` and 64 lower-case
@@ -3061,8 +3082,18 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
   change, the Automagik follower's moves through it, a virtual machine's pin and settings) marks the service there
   before its first write and before any secret it generates; when the mark cannot be written, the change is refused
   with nothing written, not even a secret, and when the record would be larger than a reader accepts (4 MiB) it is not
-  written either. A refusal after the mark and before the first write (a plan that moved) undoes it. The mark comes
-  off only:
+  written either. A refusal after the mark and before the first write (a plan that moved) undoes it. **No rollback
+  takes the mark off**: a digest rollback, a template rollback, a `noNewPrivileges` health rollback and a rollback
+  that failed all keep it, whatever they read back, until a later change settles it. A change never settles the mark,
+  and never takes it off, while a write to the service may still land, whichever call made it: the journal has
+  stopped, an intent of the entry has no outcome, the entry has an effect that counts while it has not converged on its
+  record, or an earlier call ended with a write whose outcome is not known. That last one is carried in
+  `service-write-open.json` in the state directory (the same form, mode and atomic replacement as the boot record) and
+  taken off only when a later change's own config write landed and converged after it: Incus sends a config PATCH
+  under the `If-Match` of the read it was checked against, so an earlier one that has not landed can no longer land
+  once the object changed. A later change that writes nothing to the instance (a record-only difference such as the
+  inference marker) keeps the mark, journals `intentOpen: true` and says an earlier write's outcome is still open. The
+  mark comes off only:
   - when the change was applied, the instance was restarted and confirmed live (`Running` or `Ready`) or was found
     positively `Stopped` before the write and again after it, and its config read back exactly as applied (a
     reconfigure, or an update `withTemplate` that wrote the template's settings): settled, whatever an earlier change
@@ -3071,9 +3102,7 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
     entrypoint the old record did not name taken off again, on an instance found positively `Stopped` before the write
     and again, as the same instance with its whole managed config as it was, after the record was put back, and only
     when the write has ended: an intent with no outcome, or a write whose inverse the node kept because it may land
-    later, is open, and nothing read after it proves it ended), it was put back whole and restarted on the old config
-    (or left stopped) on the instance the update was for, with its whole managed config read back as it was before the
-    update and no write left open, or it ended well without a whole read back (an update
+    later, is open, and nothing read after it proves it ended), or it ended well without a whole read back (an update
     to a digest alone, a `noNewPrivileges` change restarted and healthy or still `Stopped` after the write, a virtual
     machine's pin or settings): the entry is then as it was before the change, settled only if it was settled then.
 
@@ -3088,21 +3117,28 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
   `service_reconfigure` and for the `noNewPrivileges` change alike; a refused write whose outcome is still open (an
   intent with no outcome, or a write whose inverse was kept because it may land later: journalled `intentOpen: true`
   and `configAsBefore: null`), whose answer says the outcome is open and never that nothing was changed, even when
-  the read after the put-back shows the config from before, since the write may land after it; a digest rollback
-  that, at its end, finds another instance under the name (seen while the old version was watched or probed on its
+  the read after the put-back shows the config from before, since the write may land after it; every rollback,
+  whatever it reads back; a digest rollback that, at its end, finds another instance under the name (seen while the old version was watched or probed on its
   port, or on the last read), cannot read it, finds its managed config differs from the read before the update
   (every key but Incus's `volatile.*` and `image.*` ones, which a rebuild writes: `environment.*`, `limits.*`,
   `raw.lxc`, `oci.entrypoint`, `user.arca.entrypoint` and the rest; a template's environment left on the instance by
   a refused write, or an operator's own entrypoint on a record that named none, which the template's took the place
-  of), or whose template write is still open (journalled `sameInstance`, `configAsBefore`, `configDiffers`,
-  `entrypointAsBefore` and `intentOpen`; `configAsBefore` and `entrypointAsBefore` are `null`, never `true`, when
-  another instance or no read tells them), whose answer names the keys that differ and never says the old settings
-  are back on the instance or that the old version runs again; a health check whose port answered while the instance
+  of), or whose writes (the template's, the health check's ACL rule, the record's, or a put-back of one) are still
+  open (journalled `sameInstance`, `configAsBefore`, `configDiffers`, `entrypointAsBefore` and `intentOpen`), whose
+  answer names the keys that differ and never says the old settings are back on the instance or that the old version
+  runs again. The journal's `configAsBefore` means the same in every answer (a digest or template rollback, a
+  `noNewPrivileges` rollback, and a refused write of a reconfigure or of `noNewPrivileges`): `false` whenever the read
+  observed a key that differs, open write or not, with those keys in `configDiffers`; `null` when nothing differing was
+  observed but a write is still open (`intentOpen: true`), the instance under the name is another one, or it could not
+  be read; and `true` only when the same instance was read, nothing differs and no write is open. `entrypointAsBefore`
+  follows the same rule for the entrypoint keys; a health check whose port answered while the instance
   under the name was not read as the one the change was made on, live (a read that fails or a `Stopped` instance
-  confirms nothing: the check goes on until its deadline); a `noNewPrivileges` rollback after a failed health check
-  whose old version is checked first, and that finds another instance under the name, or cannot read the same one
-  after it (journalled `replaced`, `sameInstance` and `bootAsBefore`), while an original that is merely unhealthy is
-  still its own old boot;
+  confirms nothing: the check goes on until its deadline, and the read that confirms it gets only what is left of the
+  deadline, so one that ends after it confirms nothing); a `noNewPrivileges` rollback after a failed health check,
+  which compares the whole managed config of the same instance with the read before the update (putting the old record
+  back takes Arca's `raw.lxc` value off without bringing an operator's own value back, so `raw.lxc` differs and is named
+  in the answer instead of the old setting being told as restored; journalled `replaced`, `sameInstance`,
+  `configAsBefore`, `configDiffers`, `intentOpen` and `bootAsBefore: false`);
   a
   restart that failed, even one Incus finished before the read after it failed (the record
   and config put back, but the process may have booted the new config); a final `read back` that failed or differs

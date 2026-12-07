@@ -179,6 +179,29 @@ fn path_in(dir: &Path) -> PathBuf {
     dir.join(BOOT_UNSETTLED_FILE)
 }
 
+/// The services a write of which may still land on their objects, whichever call made it and whatever later calls found:
+/// one durable file in the state directory, in the same form and kept the same way as [`BOOT_UNSETTLED_FILE`]. A call
+/// that ends with a write whose outcome is not known lists its entry here, so a later call that writes nothing of its
+/// own never takes that write for ended ([`carried_open`]).
+pub const WRITE_OPEN_FILE: &str = "service-write-open.json";
+
+/// Whether an earlier call left a write to `entry` whose outcome is not known. No file is `false`; a file that cannot be
+/// trusted is `true` for every entry.
+pub(crate) fn carried_open(cfg: &NodeConfig, entry: &EntryId) -> bool {
+    match read(&cfg.state_dir.join(WRITE_OPEN_FILE)) {
+        Read::Absent => false,
+        Read::Trusted(state) => state.of(&entry.0),
+        Read::Untrusted => true,
+    }
+}
+
+/// Lists `entry` as holding a write whose outcome is not known (`open`), or takes it off once a later write of the
+/// call's own superseded it: an Incus config PATCH is sent under the `If-Match` of the read it was checked against, so
+/// one that has not landed can no longer land once a later write changed the object.
+pub(crate) fn carry_open(cfg: &NodeConfig, entry: &EntryId, open: bool) -> std::io::Result<bool> {
+    set_in(&cfg.state_dir, WRITE_OPEN_FILE, &entry.0, open)
+}
+
 /// Reads the file without following a link or blocking on a FIFO, and judges it by the descriptor it opened: a regular
 /// file, mode `0600`, at most [`MAX_BYTES`], whose whole text is the state.
 fn read(path: &Path) -> Read {
@@ -228,8 +251,12 @@ fn gate() -> MutexGuard<'static, ()> {
 /// Sets `entry` to `unsettled`, keeping every other entry: replaced atomically (a private temporary file in the same
 /// directory, synced, renamed over the file, and the directory synced). Returns what `entry` read before.
 fn set(dir: &Path, entry: &str, unsettled: bool) -> std::io::Result<bool> {
+    set_in(dir, BOOT_UNSETTLED_FILE, entry, unsettled)
+}
+
+fn set_in(dir: &Path, file: &str, entry: &str, unsettled: bool) -> std::io::Result<bool> {
     let _gate = gate();
-    let path = path_in(dir);
+    let path = dir.join(file);
     let mut state = match read(&path) {
         Read::Absent => State::empty(false),
         Read::Trusted(state) => state,
@@ -238,11 +265,11 @@ fn set(dir: &Path, entry: &str, unsettled: bool) -> std::io::Result<bool> {
     };
     let before = state.of(entry);
     state.set(entry, unsettled);
-    write(dir, &path, &state)?;
+    write(dir, file, &path, &state)?;
     Ok(before)
 }
 
-fn write(dir: &Path, path: &Path, state: &State) -> std::io::Result<()> {
+fn write(dir: &Path, file: &str, path: &Path, state: &State) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
     // A file the reader would refuse as too large is never published: the change that needed it does not go on.
@@ -252,7 +279,7 @@ fn write(dir: &Path, path: &Path, state: &State) -> std::io::Result<()> {
         ));
     }
     let temporary = dir.join(format!(
-        ".{BOOT_UNSETTLED_FILE}.{}.{}",
+        ".{file}.{}.{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
