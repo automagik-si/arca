@@ -358,16 +358,27 @@ test('retrying the first Doctor turn resends the same turnId and streams with th
   const f = await fixture(t, {
     doctorStream(res) {
       if (++streams > 1) return false;
-      res.end(frame('error', {}));
+      // The first attempt draws a greeting and a card, then drops before done.
+      res.end(frame('text', { text: 'Olá! ' }) +
+        frame('card', card('FamilyMenuCard', { items: ['Automagik', 'Omni', 'Mykes', 'Lembr'] })));
       return true;
     },
   });
+  const bubbles = f.page.locator('.bubble-doctor');
+  const families = f.page.locator('[data-card-type="FamilyMenuCard"]');
   await f.open();
   await button(f.page, 'Começar').click();
   await visible(f.page.getByText('A resposta do Doctor foi interrompida. Tente novamente.'));
+  assert.deepEqual(await bubbles.allTextContents(), ['Olá! ']);
+  assert.equal(await families.count(), 1);
   await button(f.page, 'Tentar novamente').click();
+  await visible(f.page.getByText('Olá! Posso te ajudar a escolher.', { exact: true }));
   await visible(heading(f.page, 'Família Automagik'));
   assert.equal(await button(f.page, 'Tentar novamente').isHidden(), true);
+  // The replay starts at cursor 0, so it replaces the partial turn instead of adding to it.
+  assert.deepEqual(await bubbles.allTextContents(), ['Olá! Posso te ajudar a escolher.']);
+  assert.equal(await families.count(), 1);
+  await visible(button(f.page, 'Instalar Automagik'));
   await f.page.getByRole('textbox', { name: 'Mensagem para o Doctor' }).fill('Quero ajuda.');
   await f.page.getByRole('textbox', { name: 'Mensagem para o Doctor' }).press('Enter');
   await visible(f.page.getByText('Olá! Posso te ajudar a escolher.', { exact: true }).nth(1));
@@ -379,6 +390,29 @@ test('retrying the first Doctor turn resends the same turnId and streams with th
   ]);
   assert.notEqual(ids[2], ids[0]);
   assert.deepEqual(doctorTurns(f).streams, [ids[0], ids[0], ids[2]].map(streamRoute));
+  f.clean();
+});
+
+test('mints a hex turnId when the view lacks randomUUID but has getRandomValues', async (t) => {
+  const f = await fixture(t);
+  await f.page.addInitScript(() => {
+    delete Crypto.prototype.randomUUID;
+  });
+  await openChat(f);
+  assert.equal(await f.page.evaluate(() => typeof crypto.randomUUID), 'undefined');
+  await f.page.getByRole('textbox', { name: 'Mensagem para o Doctor' }).fill('Quero ajuda.');
+  await f.page.getByRole('textbox', { name: 'Mensagem para o Doctor' }).press('Enter');
+  await visible(f.page.getByText('Olá! Posso te ajudar a escolher.', { exact: true }).nth(1));
+  const messages = f.calls.filter(({ route }) => route === '/v1/doctor/message').map(({ body }) => body);
+  const ids = messages.map(({ turnId }) => turnId);
+  for (const id of ids) assert.match(id, /^turn-[0-9a-f]{32}$/);
+  assert.notEqual(ids[0], ids[1]);
+  assert.deepEqual(messages, [
+    { inviteCode: 'valid', turnId: ids[0] },
+    { inviteCode: 'valid', turnId: ids[1], message: 'Quero ajuda.' },
+  ]);
+  assert.deepEqual(f.calls.filter(({ route }) => route.startsWith('/v1/doctor/stream')).map(({ route }) => route),
+    ids.map(streamRoute));
   f.clean();
 });
 

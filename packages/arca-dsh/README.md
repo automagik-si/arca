@@ -65,7 +65,9 @@ both modes. In direct mode it sends no heartbeat. With a router configured, it
 uses the same bearer to post its health to the router’s `/internal/heartbeat`
 once per second.
 
-`POST /v1/doctor/message` takes `{turnId, message?}`. Explicit user actions use
+`POST /v1/doctor/message` takes `{turnId, message?}`. When the body omits its own
+`turnId`, the replica mints `turn-` and 32 hex digits and returns it as `{turnId}`.
+Only the body's own fields count. Explicit user actions use
 `{turnId, action}` with `install`, `retry` or `notify`. Notifications also take a
 `product` of `genie`, `omni` or `mykes`. The proxy must reuse the same `turnId`
 when submitting again. Read `GET /v1/doctor/history` or stream a turn with

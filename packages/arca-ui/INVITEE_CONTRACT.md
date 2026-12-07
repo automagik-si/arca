@@ -46,13 +46,17 @@ on the server. Derive credit balances, product availability and destinations the
 
 ## Doctor
 
-- `POST /v1/doctor/message` accepts `{inviteCode}` to open the conversation. Later
+- `POST /v1/doctor/message` accepts `{inviteCode, turnId}` to open the conversation. Later
   turns carry `message` (up to 4,000 characters), `audio`, or both. The UI records
   at most 30 seconds with permission and sends it only after the invitee presses
   **Enviar**. Audio is `{mimeType, data}` with the browser recorder's MIME type and
   Base64 bytes (max 512 KiB decoded). The server validates the bytes and handles
   transcription. The response is `{turnId}`.
-- `GET /v1/doctor/stream?turn={turnId}` emits `text` with `{"text":"..."}` incremental
+- The UI mints a fresh `turnId` (`turn-` and a random UUID, or 32 hex digits where
+  the browser lacks `randomUUID`) for each turn. **Tentar novamente** resends the
+  opening turn with the same `turnId`, so the Doctor treats it as the same turn and
+  the UI replaces what the interrupted attempt had drawn.
+- `GET /v1/doctor/stream?turn={turnId}&inviteCode={inviteCode}` emits `text` with `{"text":"..."}` incremental
   chunks (max 32,000 characters per reply), `card` with a json-render spec (max 32 per reply), and
   `done` with `{}`. A terminal `error` stops the turn. The initial turn offers
   the family card. Keep safe user-facing copy in Brazilian Portuguese.

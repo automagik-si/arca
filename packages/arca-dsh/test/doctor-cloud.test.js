@@ -134,6 +134,32 @@ test('an omitted turnId is minted, a provided one stays idempotent, and a malfor
   assert.deepEqual(await store.read(thread), before)
 })
 
+test('an omitted turnId ignores inherited properties and is minted fresh', async () => {
+  const { client, store } = setup({ cloud: () => new Response(null, { status: 404 }) })
+  const guest = client()
+  // Inherited fields must not stand in for the body's own: a leaked action would need a session,
+  // a leaked message would be refused, and a leaked turnId would be reused or refused.
+  for (const turnId of ['inherited-turn', 'bad/id']) {
+    const inherited = { turnId, action: 'install', message: 123 }
+    for (const [name, value] of Object.entries(inherited)) {
+      Object.defineProperty(Object.prototype, name, { value, configurable: true, writable: true })
+    }
+    let response
+    try {
+      assert.equal(({}).turnId, turnId)
+      response = await guest.send('/v1/doctor/message', '{}')
+    } finally {
+      for (const name of Object.keys(inherited)) delete Object.prototype[name]
+    }
+    assert.equal(response.status, 200)
+    const minted = (await response.json()).turnId
+    assert.match(minted, /^turn-[0-9a-f]{32}$/)
+    const turn = (await store.read(thread)).state.turns.at(-1)
+    assert.deepEqual([turn.id, turn.action, turn.message], [minted, 'chat', ''])
+    assert.equal((await guest.stream(minted)).at(-1).event, 'done')
+  }
+})
+
 test('a signed-in install streamed as a guest finishes without checkpointing progress', async () => {
   const { client, store } = setup()
   assert.equal((await client({ session: 'valid' }).submit('install', { action: 'install' })).status, 200)
