@@ -2873,6 +2873,7 @@ fn the_shipped_templates_and_nothing_else_load_and_are_pinned() {
             "automagik-server",
             "automagik-workspace",
             "cloudflare-tunnel",
+            "garage",
             "github-runner-pool",
             "gitlab",
             "gitlab-runner-pool",
@@ -4242,6 +4243,8 @@ mod external;
 mod follow;
 #[path = "services/formula_exec.rs"]
 mod formula_exec;
+#[path = "services/garage.rs"]
+mod garage;
 #[path = "services/golden.rs"]
 mod golden;
 #[path = "services/hung_mark.rs"]
@@ -4867,6 +4870,7 @@ fn every_shipped_entrypoint_reaches_init_as_its_own_words_on_either_liblxc() {
             "arca-edge",
             "automagik-server",
             "cloudflare-tunnel",
+            "garage",
             "gitlab",
             "nats",
             "nats-cluster",
@@ -5427,7 +5431,7 @@ fn templates_install_puts_every_shipped_template_and_its_script_in_place_in_one_
         service::entrypoint(&loaded, &dir).expect("its entrypoint script is installed with it");
         service::first_boot(&loaded, &dir).expect("its first-boot script is installed with it");
     }
-    assert_eq!(templates, 18);
+    assert_eq!(templates, 19);
     assert!(installed.contains(&"gitlab.sh"));
     assert!(installed.contains(&"postgres-autopg.sh"));
     // One script serves nats and nats-primary; the replica has its own.

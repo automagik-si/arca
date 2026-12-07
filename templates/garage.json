@@ -1,0 +1,32 @@
+{
+  "name": "garage",
+  "description": "A Garage v2.6.0 S3 member with durable object storage and a private mesh RPC listener. A link gives S3_ENDPOINT.",
+  "kind": "oci",
+  "image": "docker.io/dxflrs/garage",
+  "digest": "sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013",
+  "entrypoint": ["/garage", "server"],
+  "ports": [3900, 3901, 3903],
+  "health": { "port": 3900 },
+  "data": { "path": "/data", "uid": 0, "gid": 0, "size": "50GiB" },
+  "env": {
+    "GARAGE_CONFIG_FILE": "/garage.toml",
+    "GARAGE_DB_ENGINE": "lmdb",
+    "GARAGE_METADATA_DIR": "/data/meta",
+    "GARAGE_DATA_DIR": "/data/data",
+    "GARAGE_RPC_BIND_ADDR": "0.0.0.0:3901",
+    "GARAGE_S3_API_BIND_ADDR": "0.0.0.0:3900",
+    "GARAGE_ADMIN_API_BIND_ADDR": "0.0.0.0:3903",
+    "GARAGE_CONSISTENCY_MODE": "consistent",
+    "GARAGE_REPLICATION_FACTOR": "2",
+    "GARAGE_S3_API_S3_REGION": "garage",
+    "GARAGE_RPC_PUBLIC_ADDR": "{{secret:GARAGE_RPC_PUBLIC_ADDR}}",
+    "GARAGE_RPC_SECRET": "{{secret:GARAGE_RPC_SECRET}}",
+    "GARAGE_ADMIN_TOKEN": "{{secret:GARAGE_ADMIN_TOKEN}}",
+    "GARAGE_BOOTSTRAP_PEERS": "{{secret:GARAGE_BOOTSTRAP_PEERS}}"
+  },
+  "secrets": ["GARAGE_RPC_SECRET", "GARAGE_ADMIN_TOKEN", "GARAGE_RPC_PUBLIC_ADDR", "GARAGE_BOOTSTRAP_PEERS"],
+  "optionalSecrets": ["GARAGE_BOOTSTRAP_PEERS"],
+  "provides": { "env": { "S3_ENDPOINT": "http://{{host}}:{{port}}" } },
+  "privatePort": { "port": 3901 },
+  "publishable": false
+}
