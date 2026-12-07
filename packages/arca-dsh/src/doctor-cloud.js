@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { changeCheckpoint, doctorKey } from './doctor-failover.js'
 import { doctorCopy as copy, FAMILY, errorRecoveryCard, familyMenuCard, installProgressCard, openProductCard } from './doctor-tools.js'
@@ -148,8 +149,15 @@ async function* deployUpdates(cloud, { projectId, deployId }, signal, idleMs) {
   }
 }
 
+// A caller that omits turnId gets a fresh one; a provided turnId must be valid.
+// Only the body's own fields count, so an inherited property never stands in for one.
 function turnInput(body) {
-  const { turnId, action = 'chat', product, message } = body ?? {}
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new DoctorError(400, 'invalid_turn', copy.invalidTurn)
+  const own = (name, fallback) => Object.hasOwn(body, name) ? body[name] : fallback
+  const turnId = Object.hasOwn(body, 'turnId') ? body.turnId : 'turn-' + randomBytes(16).toString('hex')
+  const action = own('action', 'chat')
+  const product = own('product')
+  const message = own('message')
   if (!token(turnId) || !['chat', 'install', 'retry', 'notify'].includes(action)
     || (message !== undefined && (typeof message !== 'string' || message.length > 4000))
     || (action === 'notify' ? !products.has(product) : product !== undefined)

@@ -310,10 +310,17 @@ function mountInvitee(document) {
   const chatError = byId('chat-error');
   const notified = new Set();
   const notifying = new Set();
+  // A retry resends the same turnId, so the Doctor treats it as the same turn.
+  // Views without randomUUID still have getRandomValues: 16 bytes as 32 hex digits.
+  const newTurnId = () => 'turn-' + (typeof view.crypto?.randomUUID === 'function'
+    ? view.crypto.randomUUID()
+    : Array.from(view.crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join(''));
   let invite;
   let challengeId;
   let familyCard;
   let startTurn;
+  // What a failed opening turn already drew; its replay starts at cursor 0, so it is cleared first.
+  let partialTurn = [];
   let doctorPending = false;
   let deployBusy = false;
   let projectId;
@@ -577,7 +584,7 @@ function mountInvitee(document) {
 
   function doctorCard(spec) {
     const card = inviteeCard(spec);
-    if (!card) return;
+    if (!card) return null;
     if (card.dataset.cardType === 'FamilyMenuCard') {
       familyActions(card);
       if (familyCard) familyCard.replaceWith(card);
@@ -588,6 +595,7 @@ function mountInvitee(document) {
       conversation.append(card);
     }
     scrollThread();
+    return card;
   }
 
   function openChat(welcome) {
@@ -601,7 +609,7 @@ function mountInvitee(document) {
       ({ projectId, deployId } = welcome.deployment);
       void startInstall();
     }
-    startTurn = { inviteCode };
+    startTurn = { inviteCode, turnId: newTurnId() };
     void askDoctor(startTurn);
   }
 
@@ -620,24 +628,33 @@ function mountInvitee(document) {
     chatStatus.textContent = 'Doctor está respondendo…';
     byId('retry-doctor').hidden = true;
     setComposer();
+    if (body === startTurn) {
+      for (const drawn of partialTurn) {
+        if (drawn === familyCard) familyCard = undefined;
+        drawn.remove();
+      }
+    }
+    partialTurn = [];
+    const drawn = [];
     let bubble;
     let text = '';
     let cards = 0;
     try {
       const { turnId } = await jsonRequest('/v1/doctor/message', signal, body);
       if (!isToken(turnId)) throw new Error('Invalid Doctor turn');
-      await readEvents('/v1/doctor/stream?turn=' + turnId, signal, (event, value) => {
+      await readEvents('/v1/doctor/stream?' + new URLSearchParams({ turn: turnId, inviteCode }), signal, (event, value) => {
         if (event === 'done') return true;
         if (event === 'error') throw new Error('Doctor stream error');
         if (event === 'text' && typeof value?.text === 'string') {
           if (text.length + value.text.length > 32_000) throw new Error('Doctor text limit');
           text += value.text;
-          if (!bubble) bubble = appendMessage('doctor', '');
+          if (!bubble) drawn.push(bubble = appendMessage('doctor', ''));
           bubble.textContent = text;
           scrollThread();
         } else if (event === 'card') {
           if (++cards > 32) throw new Error('Doctor card limit');
-          doctorCard(value);
+          const card = doctorCard(value);
+          if (card) drawn.push(card);
         }
         return false;
       });
@@ -646,6 +663,7 @@ function mountInvitee(document) {
       if (!signal.aborted) {
         chatError.textContent = 'A resposta do Doctor foi interrompida. Tente novamente.';
         byId('retry-doctor').hidden = body !== startTurn;
+        if (body === startTurn) partialTurn = drawn;
       }
     } finally {
       doctorPending = false;
@@ -670,7 +688,7 @@ function mountInvitee(document) {
     const message = messageInput.value.trim();
     const attachment = audio;
     if (!message && !attachment) return;
-    const body = { inviteCode };
+    const body = { inviteCode, turnId: newTurnId() };
     if (message) body.message = message;
     if (attachment) {
       // Preparing audio must also hold the composer lock.
