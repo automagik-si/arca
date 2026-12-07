@@ -1891,6 +1891,43 @@ password. The NATS behaviour above is read from the source of nats-server 2.14.1
 remote, its URL and `ignore_discovered_servers`, `server/leafnode.go` for the domains across a leaf link and the
 addresses a primary tells of, `server/stream.go` for promotion) and of natscli 0.5.1, not run.
 
+### A JetStream cluster across three nodes
+
+Create one `nats-cluster` service per host with its private route listener on port 6222. Use the
+mesh address in the host's `kernel.serviceListenAddresses` and allow each peer's route endpoint in
+`kernel.serviceDestinations`. Follow the approved private-port create flow above. The client link
+gives a single member's `NATS_URL` on port 4222. For reconnects across hosts, configure clients
+with reachable client endpoints for all storage members, local first when available.
+
+Before starting each member, use `service_secret_set` to set the same `NATS_CLUSTER_PASSWORD`
+on all three, plus `NATS_CLUSTER_ROUTES` with the other members' comma-separated
+`HOST:PORT` endpoints. Use brackets for IPv6 addresses. Set the same `NATS_CLUSTER_NAME` and
+a unique `NATS_SERVER_NAME` on each host. `NATS_JETSTREAM_DOMAIN` defaults to the cluster name
+and must agree across members. Set `NATS_CLUSTER_ADVERTISE` to explicitly advertise that
+member's reachable mesh endpoint for cluster routes. When it is unset, the template sets
+`cluster.no_advertise` to suppress gossip of client connect URLs to other servers and their
+announcement to clients.
+
+- Three bare-metal hosts can all use the default `storage` role. Create streams with three
+  replicas for stream quorum after one server loss.
+- With two storage hosts and an eco-witness, set `NATS_NODE_ROLE` to `witness` on the third host.
+  It votes in the metadata group and has a 64 MiB JetStream file budget. Use two stream replicas.
+  Both storage replicas are needed for a stream write quorum in this topology.
+
+In both layouts, include the `role:storage` stream placement tag (for example, `nats stream add
+--replicas 2 --tag role:storage` on the two-storage layout). Set `NATS_CELL` to add a cell tag
+to a server. Use all three members' `/varz`, `/jsz` and `/routez` responses to check cluster
+identity, metadata leader agreement and peer connectivity. Check individual stream replicas
+with `nats stream info`.
+
+Active-active cell placement assigns tenant home cells deterministically within each cluster.
+Two compute hosts split tenants across Cells A and B and cap steady-state CPU and memory at 60%
+per host. Three or more compute hosts use Cells A, B, C and any additional cells with a 65% cap.
+A third compute host can act as the tiebreaker when there is no dedicated witness. Failover plans
+use current survivor capacity and reject assignments that would exceed 100% of CPU or memory.
+The steady-state caps are admission targets. A failover still needs enough headroom for the
+failed host's tenants.
+
 ### A service that may talk to the kernel
 
 A service's NIC ACL rejects the bridge gateway, so a service cannot reach the kernel's MCP over the network, and the

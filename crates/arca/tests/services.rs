@@ -2878,6 +2878,7 @@ fn the_shipped_templates_and_nothing_else_load_and_are_pinned() {
             "gitlab-runner-pool",
             "gitlab-runner-pool-large",
             "nats",
+            "nats-cluster",
             "nats-primary",
             "nats-replica",
             "omni-api",
@@ -4251,6 +4252,8 @@ mod ingress;
 mod kernel_access;
 #[path = "services/nats.rs"]
 mod nats;
+#[path = "services/nats_cluster.rs"]
+mod nats_cluster;
 #[path = "services/nats_replica.rs"]
 mod nats_replica;
 #[path = "services/omni.rs"]
@@ -4866,6 +4869,7 @@ fn every_shipped_entrypoint_reaches_init_as_its_own_words_on_either_liblxc() {
             "cloudflare-tunnel",
             "gitlab",
             "nats",
+            "nats-cluster",
             "nats-primary",
             "nats-replica",
             "postgres-autopg",
@@ -5423,12 +5427,13 @@ fn templates_install_puts_every_shipped_template_and_its_script_in_place_in_one_
         service::entrypoint(&loaded, &dir).expect("its entrypoint script is installed with it");
         service::first_boot(&loaded, &dir).expect("its first-boot script is installed with it");
     }
-    assert_eq!(templates, 17);
+    assert_eq!(templates, 18);
     assert!(installed.contains(&"gitlab.sh"));
     assert!(installed.contains(&"postgres-autopg.sh"));
     // One script serves nats and nats-primary; the replica has its own.
     assert!(installed.contains(&"nats.sh"));
     assert!(installed.contains(&"nats-replica.sh"));
+    assert!(installed.contains(&"nats-cluster.sh"));
     assert!(installed.contains(&"github-runner-pool.sh"));
     // One script serves both sizes of the GitLab pool.
     assert!(installed.contains(&"gitlab-runner-pool.sh"));
