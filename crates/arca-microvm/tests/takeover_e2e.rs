@@ -179,7 +179,7 @@ impl Witness {
                 request_id: None,
             },
         ) {
-            WitnessResponse::Granted { lease } => lease,
+            WitnessResponse::Granted { lease, .. } => lease,
             answer => panic!("expected a witness lease, got {answer:?}"),
         }
     }
@@ -481,10 +481,24 @@ fn guest_socket(
     events: Events,
     on_last: impl FnOnce() + Send + 'static,
 ) -> JoinHandle<()> {
-    let listener = UnixListener::bind(root.join(VSOCK_SOCKET)).unwrap();
     let answer_count = requests.len();
+    let mut on_last = Some(on_last);
+    guest_socket_with(root, requests, events, move |idx| {
+        if idx + 1 == answer_count {
+            on_last.take().unwrap()();
+        }
+        b"{\"ok\":true,\"ready\":true}\n"
+    })
+}
+
+fn guest_socket_with(
+    root: &Path,
+    requests: Vec<Request>,
+    events: Events,
+    mut reply: impl FnMut(usize) -> &'static [u8] + Send + 'static,
+) -> JoinHandle<()> {
+    let listener = UnixListener::bind(root.join(VSOCK_SOCKET)).unwrap();
     tokio::spawn(async move {
-        let mut on_last = Some(on_last);
         for (idx, expected) in requests.into_iter().enumerate() {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -503,14 +517,7 @@ fn guest_socket(
                 Request::WorkspaceReady => "workspace ready",
                 _ => panic!("unexpected request"),
             });
-            if idx + 1 == answer_count {
-                on_last.take().unwrap()();
-            }
-            stream
-                .get_mut()
-                .write_all(b"{\"ok\":true,\"ready\":true}\n")
-                .await
-                .unwrap();
+            stream.get_mut().write_all(reply(idx)).await.unwrap();
         }
     })
 }
@@ -690,6 +697,7 @@ async fn crash_takeover_fences_the_old_writer_and_retries_without_a_502() {
     .await
     .unwrap();
     assert!(outcome.timing.used_snapshot);
+    assert_eq!(outcome.timing.snapshot_fallback, None);
     assert!(outcome.timing.total_ms < 500, "{:?}", outcome.timing);
     eprintln!("crash takeover: {:?}", outcome.timing);
     assert_eq!(outcome.device, Path::new(DEVICE));
@@ -837,7 +845,7 @@ async fn golden_boot_only_sends_hello_and_a_missing_snapshot_cold_boots_with_rol
                     |_, request| {
                         assert_eq!(Some(request), expected.next().as_ref());
                         if request == &Request::WorkspaceReady {
-                            Err(LaunchError("readiness refused".into()))
+                            Err(LaunchError("readiness refused".into()).into())
                         } else {
                             Ok(())
                         }
@@ -863,7 +871,12 @@ async fn golden_boot_only_sends_hello_and_a_missing_snapshot_cold_boots_with_rol
         ];
         match expected_epoch {
             0 => {
-                assert!(!result.unwrap().timing.used_snapshot);
+                let timing = result.unwrap().timing;
+                assert!(!timing.used_snapshot);
+                assert_eq!(
+                    timing.snapshot_fallback.as_deref(),
+                    Some("the requested snapshot is unavailable")
+                );
                 expected.extend(["hello", "identity", "workspace start", "workspace ready"]);
             }
             1 => {
@@ -955,10 +968,80 @@ async fn snapshot_errors_fall_back_to_the_already_attached_device() {
         .await
         .unwrap();
         assert!(!outcome.timing.used_snapshot);
+        let reason = outcome.timing.snapshot_fallback.unwrap();
+        if helper_failure == Some("ready") {
+            assert!(
+                reason.starts_with("snapshot readiness check failed:"),
+                "{reason}"
+            );
+        } else {
+            assert!(reason.starts_with("snapshot restore failed:"), "{reason}");
+        }
         assert_eq!(outcome.device, Path::new(DEVICE));
         fc.await.unwrap();
         guest.await.unwrap();
         assert_eq!(events.take(), expected);
+    }
+}
+
+#[tokio::test]
+async fn snapshot_agent_fallback_requires_a_definite_pre_mount_failure() {
+    for (requests_before_failure, pre_mount, refused) in [
+        (2, true, b"{\"ok\":false,\"error\":\"identity refused\"}\n".as_slice()),
+        (3, true, b"{\"ok\":false,\"error\":\"data preparation failed\",\"workspaceStartFailure\":\"beforeMount\"}\n"),
+        (3, false, b"{\"ok\":false,\"error\":\"data preparation failed\"}\n"),
+    ] {
+        let dir = TestDir::new();
+        let events = Events::default();
+        let witness = Witness::new(&dir.0);
+        let node = SecretKey::generate().public();
+        let lease = witness.claim(node, 0, None, 10_000);
+        let clock = Arc::new(FakeClock::new(lease.issued_at_ms));
+        let storage = witness.storage(node, clock, events.clone());
+        let helper = JailHelper {
+            root: dir.0.clone(),
+            events: events.clone(),
+            ready: true,
+            fail: None,
+        };
+        let mut api_calls = restore_calls();
+        let mut requests = agent_requests();
+        requests.truncate(requests_before_failure);
+        if pre_mount {
+            requests.extend(agent_requests());
+            api_calls.extend(boot_calls(&workspace_tap(ID), true));
+        }
+        let fc = firecracker_socket(&dir.0, api_calls, events.clone());
+        let guest = guest_socket_with(&dir.0, requests, events.clone(), move |index| {
+            if index + 1 == requests_before_failure {
+                refused
+            } else {
+                b"{\"ok\":true,\"ready\":true}\n"
+            }
+        });
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            execute_takeover(&storage, &helper, plan(lease, None))
+        }).await.unwrap();
+        if pre_mount {
+            let timing = outcome.unwrap().timing;
+            assert!(!timing.used_snapshot);
+            let reason = timing.snapshot_fallback.unwrap();
+            assert!(reason.starts_with("snapshot agent failed before mounting data: "), "{reason}");
+        } else {
+            assert!(matches!(outcome, Err(TakeoverError::Launch(error)) if error.0 == "the guest agent refused: data preparation failed"));
+        }
+        tokio::time::timeout(Duration::from_secs(2), fc).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), guest).await.unwrap().unwrap();
+        let events = events.take();
+        assert_eq!(events.iter().filter(|event| *event == "attach").count(), 1);
+        assert!(events.windows(3).any(|window| window == if pre_mount {
+            ["kill", "clean", "boot device"]
+        } else {
+            ["kill", "clean", "demote"]
+        }));
+        assert_eq!(events.iter().any(|event| event == "demote"), !pre_mount);
+        assert_eq!(events.iter().any(|event| event == "boot device"), pre_mount);
     }
 }
 

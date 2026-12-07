@@ -68,10 +68,7 @@ pub fn fabric(args: &[String]) -> Result<Option<Value>, Failure> {
                 (FabricPlane::Storage, &fabric.storage, storage_key),
                 (FabricPlane::Mesh, &fabric.mesh, mesh_key),
             ] {
-                let key = match key_mode {
-                    Some(mode) => format!("key file mode {mode:04o}"),
-                    None => "key file absent".to_owned(),
-                };
+                let key = key_file_summary(key_mode);
                 println!(
                     "{} {} {} MTU {} UDP {} · {} peers · {key}",
                     role.label(),
@@ -103,6 +100,22 @@ pub fn fabric(args: &[String]) -> Result<Option<Value>, Failure> {
         println!(" · {}", peer.recommendation);
     }
     Ok(None)
+}
+
+fn key_file_summary(mode: Option<u32>) -> String {
+    match mode {
+        Some(mode) => format!("key file mode {mode:04o}"),
+        None => "key file absent".to_owned(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fabric_check_labels_nondefault_key_modes() {
+    assert_eq!(key_file_summary(Some(0o640)), "key file mode 0640");
+    assert_eq!(key_file_summary(Some(0o400)), "key file mode 0400");
+    assert_eq!(key_file_summary(Some(0o440)), "key file mode 0440");
+    assert_eq!(key_file_summary(None), "key file absent");
 }
 
 fn check_key(role: FabricPlane, plane: &FabricPlaneConfig) -> Result<Option<u32>, Failure> {

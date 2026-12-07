@@ -3,12 +3,14 @@
 use std::{
     fmt,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use arca_fc_agent::{Identity, Request, WorkspaceStart};
+use arca_fc_agent::{Identity, Request, WorkspaceStart, WorkspaceStartFailure};
+use arca_runners::firecracker::api;
 use arca_runners::firecracker::helper::{
-    Command, Helper, WorkspaceCommand, WorkspaceNetwork, workspace::validate_block_device_path,
+    Command, Helper, VSOCK_SOCKET, WorkspaceCommand, WorkspaceNetwork,
+    workspace::validate_block_device_path,
 };
 use arca_runners::launcher::LaunchError;
 use arca_storage::{NodeId, StorageBackend, StorageError, VolumeId};
@@ -40,6 +42,7 @@ pub struct TakeoverTiming {
     pub agent_ready_ms: u64,
     pub total_ms: u64,
     pub used_snapshot: bool,
+    pub snapshot_fallback: Option<String>,
 }
 
 #[derive(Debug)]
@@ -88,6 +91,57 @@ impl From<LaunchError> for TakeoverError {
     fn from(error: LaunchError) -> Self {
         Self::Launch(error)
     }
+}
+
+pub enum TakeoverAgentError {
+    BeforeMount(LaunchError),
+    Unclassified(LaunchError),
+}
+
+impl From<LaunchError> for TakeoverAgentError {
+    fn from(error: LaunchError) -> Self {
+        Self::Unclassified(error)
+    }
+}
+
+impl TakeoverAgentError {
+    fn into_launch(self) -> LaunchError {
+        match self {
+            Self::BeforeMount(error) | Self::Unclassified(error) => error,
+        }
+    }
+}
+
+fn takeover_guest(root: &Path, request: &Request) -> Result<(), TakeoverAgentError> {
+    if !matches!(request, Request::WorkspaceStart(_)) {
+        return crate::start::guest(root, request).map_err(Into::into);
+    }
+    let (answer, _) = api::agent_reply(&root.join(VSOCK_SOCKET), request, Duration::from_secs(30))?;
+    if answer.ok {
+        return Ok(());
+    }
+    let error = LaunchError(format!(
+        "the guest agent refused: {}",
+        answer.error.unwrap_or_default()
+    ));
+    match answer.workspace_start_failure {
+        Some(WorkspaceStartFailure::BeforeMount) => Err(TakeoverAgentError::BeforeMount(error)),
+        None => Err(error.into()),
+    }
+}
+
+fn start_agent(
+    guest: &mut impl FnMut(&Path, &Request) -> Result<(), TakeoverAgentError>,
+    root: &Path,
+    identity: &Identity,
+    settings: &WorkspaceStart,
+) -> Result<(), TakeoverAgentError> {
+    for request in [Request::Hello, Request::Identity(identity.clone())] {
+        guest(root, &request)
+            .map_err(|error| TakeoverAgentError::BeforeMount(error.into_launch()))?;
+    }
+    guest(root, &Request::WorkspaceStart(settings.clone()))?;
+    guest(root, &Request::WorkspaceReady).map_err(|error| error.into_launch().into())
 }
 
 impl fmt::Display for TakeoverError {
@@ -140,7 +194,7 @@ pub fn execute_takeover(
     helper: &dyn Helper,
     plan: TakeoverPlan,
 ) -> Result<TakeoverOutcome, TakeoverError> {
-    execute_takeover_with(storage, helper, plan, &UnixFirecracker, crate::start::guest)
+    execute_takeover_with(storage, helper, plan, &UnixFirecracker, takeover_guest)
 }
 
 pub fn execute_takeover_with(
@@ -148,7 +202,7 @@ pub fn execute_takeover_with(
     helper: &dyn Helper,
     plan: TakeoverPlan,
     vm: &dyn FirecrackerApi,
-    mut guest: impl FnMut(&Path, &Request) -> Result<(), LaunchError>,
+    mut guest: impl FnMut(&Path, &Request) -> Result<(), TakeoverAgentError>,
 ) -> Result<TakeoverOutcome, TakeoverError> {
     let started = Instant::now();
     if plan.lease.fence_target_node_id.as_deref() != plan.dead_node.as_ref().map(NodeId::as_str) {
@@ -170,13 +224,16 @@ pub fn execute_takeover_with(
     let id = plan.workspace_id;
     let command = |command| helper.run(&Command::Workspace(command));
     let launch = (|| -> Result<_, TakeoverError> {
-        let vm_started = Instant::now();
         validate_block_device_path(&device).map_err(LaunchError)?;
-        let snapshot = plan
-            .snapshot_key
-            .filter(|key| snapshot_ready(helper, key).unwrap_or(false));
-        let restored = snapshot
-            .map(|key| {
+        let mut launch_agent = |root: PathBuf, vm_started| {
+            let vm_launch_ms = elapsed_ms(vm_started);
+            let agent_started = Instant::now();
+            start_agent(&mut guest, &root, &plan.identity, &plan.settings)?;
+            Ok::<_, TakeoverAgentError>((root, vm_launch_ms, elapsed_ms(agent_started)))
+        };
+        let mut restore = |key| {
+            let vm_started = Instant::now();
+            let root = (|| {
                 let answer = command(WorkspaceCommand::Restore {
                     id: id.clone(),
                     key,
@@ -186,9 +243,46 @@ pub fn execute_takeover_with(
                 let root = helper_response::<Inspection>(&answer)?.root;
                 restore_from_snapshot_with(vm, &root, &id)?;
                 Ok::<_, LaunchError>(root)
+            })()
+            .map_err(|cause| {
+                TakeoverAgentError::BeforeMount(LaunchError(format!(
+                    "snapshot restore failed: {cause}"
+                )))
+            })?;
+            launch_agent(root, vm_started).map_err(|error| match error {
+                TakeoverAgentError::BeforeMount(cause) => {
+                    TakeoverAgentError::BeforeMount(LaunchError(format!(
+                        "snapshot agent failed before mounting data: {cause}"
+                    )))
+                }
+                other => other,
             })
-            .transpose();
-        let cold_boot = || {
+        };
+        let snapshot_fallback = match plan.snapshot_key {
+            Some(key) => match snapshot_ready(helper, &key) {
+                Ok(true) => match restore(key) {
+                    Ok((root, vm_launch_ms, agent_ready_ms)) => {
+                        return Ok((root, vm_launch_ms, agent_ready_ms, None));
+                    }
+                    Err(TakeoverAgentError::Unclassified(error)) => return Err(error.into()),
+                    Err(TakeoverAgentError::BeforeMount(cause)) => {
+                        let rollback = TakeoverRollback::stop_jail(&command, &id);
+                        if rollback.jail_cleanup_failed() {
+                            return Err(TakeoverError::RollbackFailed {
+                                cause: Box::new(cause.into()),
+                                rollback,
+                            });
+                        }
+                        cause.0
+                    }
+                },
+                Ok(false) => "the requested snapshot is unavailable".into(),
+                Err(error) => format!("snapshot readiness check failed: {error}"),
+            },
+            None => "no snapshot was requested".into(),
+        };
+        let vm_started = Instant::now();
+        let cold_boot = (|| {
             let answer = command(WorkspaceCommand::BootDevice {
                 id: id.clone(),
                 kernel: plan.kernel,
@@ -199,53 +293,25 @@ pub fn execute_takeover_with(
             let root = helper_response::<Inspection>(&answer)?.root;
             crate::boot::boot_with(vm, &root, &id, &plan.identity)?;
             Ok::<_, LaunchError>(root)
-        };
-        let (root, used_snapshot) = match restored {
-            Ok(Some(root)) => (root, true),
-            Ok(None) => (cold_boot()?, false),
-            Err(cause) => {
-                let rollback = TakeoverRollback::stop_jail(&command, &id);
-                if rollback.jail_cleanup_failed() {
-                    return Err(TakeoverError::RollbackFailed {
-                        cause: Box::new(cause.into()),
-                        rollback,
-                    });
-                }
-                let root = cold_boot().map_err(|cold_error| {
-                    LaunchError(format!(
-                        "snapshot restore failed: {cause}; cold boot failed: {cold_error}"
-                    ))
-                })?;
-                (root, false)
-            }
-        };
-        let vm_launch_ms = elapsed_ms(vm_started);
-        let agent_started = Instant::now();
-        for request in [
-            Request::Hello,
-            Request::Identity(plan.identity),
-            Request::WorkspaceStart(plan.settings),
-            Request::WorkspaceReady,
-        ] {
-            guest(&root, &request)?;
-        }
-        Ok((
+        })()
+        .map_err(|error| LaunchError(format!("{snapshot_fallback}; cold boot failed: {error}")))?;
+        let (root, vm_launch_ms, agent_ready_ms) =
+            launch_agent(cold_boot, vm_started).map_err(TakeoverAgentError::into_launch)?;
+        Ok((root, vm_launch_ms, agent_ready_ms, Some(snapshot_fallback)))
+    })();
+    match launch {
+        Ok((root, vm_launch_ms, agent_ready_ms, snapshot_fallback)) => Ok(TakeoverOutcome {
             root,
-            TakeoverTiming {
+            device,
+            timing: TakeoverTiming {
                 fence_ms,
                 storage_attach_ms,
                 vm_launch_ms,
-                agent_ready_ms: elapsed_ms(agent_started),
+                agent_ready_ms,
                 total_ms: elapsed_ms(started),
-                used_snapshot,
+                used_snapshot: snapshot_fallback.is_none(),
+                snapshot_fallback,
             },
-        ))
-    })();
-    match launch {
-        Ok((root, timing)) => Ok(TakeoverOutcome {
-            root,
-            device,
-            timing,
         }),
         Err(error @ TakeoverError::RollbackFailed { .. }) => Err(error),
         Err(cause) => {

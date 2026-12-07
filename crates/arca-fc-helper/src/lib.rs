@@ -1336,6 +1336,13 @@ fn procs(group: &Path) -> Result<Vec<u32>, String> {
 /// making the folder ([`new_jail`]) until its jail's placement is verified, an end throughout, so the two never
 /// interleave. `None` when the folder is not there (any more): an end that had the lock first removed it.
 pub fn lock_jail(jail: &Path) -> Result<Option<rustix::fd::OwnedFd>, String> {
+    lock_jail_with(jail, rustix::fs::FlockOperation::LockExclusive)
+}
+
+fn lock_jail_with(
+    jail: &Path,
+    operation: rustix::fs::FlockOperation,
+) -> Result<Option<rustix::fd::OwnedFd>, String> {
     use rustix::fs::{FlockOperation, Mode, OFlags};
     use rustix::io::Errno;
     let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", jail.display());
@@ -1349,8 +1356,15 @@ pub fn lock_jail(jail: &Path) -> Result<Option<rustix::fd::OwnedFd>, String> {
             Err(Errno::NOENT) => return Ok(None),
             Err(error) => return Err(failed(&error)),
         };
-        rustix::fs::flock(&folder, FlockOperation::LockExclusive)
-            .map_err(|error| failed(&error))?;
+        match rustix::fs::flock(&folder, operation) {
+            Ok(()) => {}
+            Err(Errno::WOULDBLOCK)
+                if matches!(operation, FlockOperation::NonBlockingLockExclusive) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(failed(&error)),
+        }
         // The folder locked is the one at the path still: an end may have removed it, and a start made another,
         // while this waited.
         let held = rustix::fs::fstat(&folder).map_err(|error| failed(&error))?;

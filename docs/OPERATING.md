@@ -9527,6 +9527,16 @@ App change supplies that metadata. The App is created and installed by the owner
 of template delivery. An Arca outage longer than the credential lifetime interrupts Git operations until refresh
 resumes; it does not shut down the workspace.
 
+## Recovering a missed workspace bootstrap
+
+If the initial witness lease is lost before the storage ledger authorizes
+epoch 1, ordinary bootstrap refuses a later lease. For an uninitialized
+ledger, use `LeaseAuthority::prepare_rebootstrap` with a signed lease for the
+current epoch confirmed by the authenticated witness. The fence check must
+confirm that all other possible writers for the volume are isolated for
+that lease window. This permits the one epoch. Normal backend health
+checks and promotion still apply.
+
 ## Planned workspace migration
 
 `arca-fc-migrate` provides the source and destination routines for planned
@@ -9542,6 +9552,9 @@ first and fills cold pages in the background, sending keepalives during
 local fills. Deploy matching migration code on both hosts. Use matching
 `io_timeout` values on both hosts so keepalives sent every `io_timeout / 3`
 arrive before the source read timeout, and bound all `GuestQuiesce` hooks.
+`LiveTarget::new` sets the receiver's `activate_timeout` to 30 seconds or
+four times `io_timeout`, whichever is greater. Increase it if the source
+needs more time to release its data drive, demote storage, and release its lease.
 Source snapshots are removed after a pre-demotion abort or confirmed post-copy
 completion.
 
@@ -9550,9 +9563,22 @@ Measure the initial snapshot pause separately. The reported final pause
 includes the destination's resume acknowledgment. Dirty memory volume,
 storage promotion time, and network latency affect the result.
 If the final reply is lost after confirmed post-copy completion,
-`ServingUnacknowledged` means the destination is serving. If contact is lost
-after activation but before post-copy completion is confirmed, verify ownership
-and service health before taking recovery action.
+`ServingUnacknowledged` means the destination is serving. A failed destination
+thaw can also return `ServingUnacknowledged`, with `/data` still frozen.
+Keep the source demoted and verify that the destination owns the volume.
+If the thaw hook failed, run `fsfreeze -u /data` inside the destination guest
+through its console or authenticated guest execution. Verify that a write to
+`/data` completes and the service is healthy before restoring traffic.
+If contact is lost after activation but before post-copy completion is
+confirmed, verify ownership and service health before taking recovery action.
+
+Post-demotion failures and a SIGKILL can leave `migrate-full.mem`,
+`migrate-full.state`, `migrate-diff.mem`, and `migrate-diff.state` in the
+source Firecracker jail root. Existing snapshot files block a retry. Verify
+which host owns the volume and confirm the previous migration and pager have
+stopped using the files. Preserve them while ownership or post-copy completion
+is uncertain. Once recovery is settled, remove only those files from the
+source jail root and verify that the paths are clear before retrying.
 
 For a cross-cluster `cluster_move`, use the same framed transfer over a trusted
 storage TCP link or the paired `arca-link` Iroh QUIC protocol

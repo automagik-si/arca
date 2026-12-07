@@ -21,6 +21,7 @@ use tokio::time::Instant;
 const LEASES: &str = "witness-leases.json";
 const TEMP: &str = ".witness-leases.tmp";
 const LOCK: &str = ".witness-leases.lock";
+const SERVE_GATE: &str = ".witness-serve-gate.lock";
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 
 type Resource = (String, String);
@@ -272,6 +273,13 @@ impl LeaseStore {
                     return Err(Refusal::InvalidFenceTarget);
                 }
                 if expected_epoch != epoch {
+                    let remaining_ms = entry.filter(|_| active).map_or(0, |entry| {
+                        // Round down so the reply never promises a fractional millisecond.
+                        entry
+                            .lease_deadline
+                            .saturating_duration_since(now.monotonic)
+                            .as_millis() as u64
+                    });
                     let request_id = entry
                         .filter(|entry| active && entry.record.lease.holder_node_id == caller)
                         .and_then(|entry| entry.record.request_id.as_ref())
@@ -281,6 +289,7 @@ impl LeaseStore {
                         current_epoch: epoch,
                         current_lease: current.cloned(),
                         active,
+                        remaining_ms,
                         request_id,
                     });
                 }
@@ -332,7 +341,10 @@ impl LeaseStore {
                             .map_or(lease_deadline, |old| old.exclusion_deadline),
                     },
                 )?;
-                Ok(Response::Granted { lease })
+                Ok(Response::Granted {
+                    lease,
+                    remaining_ms: None,
+                })
             }
             Request::Release {
                 epoch: requested, ..
@@ -408,10 +420,18 @@ fn remove_temp(dir: &Path) -> io::Result<()> {
     }
 }
 
-// Serialize the brief status lock and serve's exclusive try-lock. Using the
-// state directory as the gate lets status work without creating a file.
+// Serialize the brief status lock and serve's exclusive try-lock.
 fn serve_gate(dir: &Path) -> io::Result<File> {
-    let gate = File::open(dir)?;
+    let gate = match File::open(dir.join(SERVE_GATE)) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join(SERVE_GATE))?,
+        result => result?,
+    };
     gate.lock()?;
     Ok(gate)
 }
@@ -490,18 +510,18 @@ impl LeaseStatus {
             .collect())
     }
 
-    /// Read the existing judge lock without creating any status files.
+    /// Probe the existing judge lock, initializing the gate for legacy state if needed.
     pub fn running(state: &State) -> Result<bool, Error> {
         Self::running_with(state, || {})
     }
 
     fn running_with(state: &State, on_idle_lock: impl FnOnce()) -> Result<bool, Error> {
+        let path = state.dir().join(LOCK);
+        if !path.try_exists()? {
+            return Ok(false);
+        }
         let _gate = serve_gate(state.dir())?;
-        let lock = match File::open(state.dir().join(LOCK)) {
-            Ok(lock) => lock,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err.into()),
-        };
+        let lock = File::open(path)?;
         match lock.try_lock_shared() {
             Ok(()) => {
                 on_idle_lock();

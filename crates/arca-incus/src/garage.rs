@@ -53,7 +53,7 @@ pub(crate) fn render(config: &BTreeMap<String, String>) -> Result<String, IncusE
                 .ok_or_else(|| invalid(key))
         })
     };
-    if get("GARAGE_CONFIG_FILE").is_some_and(|path| path != ServiceFile::GarageConfig.path()) {
+    if required("GARAGE_CONFIG_FILE")? != ServiceFile::GarageConfig.path() {
         return Err(invalid("GARAGE_CONFIG_FILE"));
     }
     let rpc_secret = required("GARAGE_RPC_SECRET")?;
@@ -213,7 +213,7 @@ api_bind_addr = \"127.0.0.1:3903\"
         }
         let mut config = config();
         config.remove("environment.GARAGE_CONFIG_FILE");
-        assert!(render(&config).is_ok(), "only path overrides are validated");
+        assert_eq!(render(&config), Err(invalid("GARAGE_CONFIG_FILE")));
     }
 
     #[test]

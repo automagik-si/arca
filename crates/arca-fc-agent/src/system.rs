@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::{
-    Guest, Identity, Release, Role, RunningRelease, Start, WorkspaceStart, is_digest, unhex,
+    Guest, Identity, Release, Role, RunningRelease, Start, WorkspaceStart, WorkspaceStartError,
+    is_digest, unhex,
 };
 
 pub const SCRIPT_PATH: &str = "/usr/local/sbin/arca-job";
@@ -316,26 +317,36 @@ impl Guest for SystemGuest {
         ready
     }
 
-    fn workspace_start(&self, start: &WorkspaceStart) -> Result<(), String> {
+    fn workspace_start(&self, start: &WorkspaceStart) -> Result<(), WorkspaceStartError> {
+        use WorkspaceStartError::{BeforeMount, Unclassified};
         if self.template
             && !*self
                 .identified
                 .lock()
-                .map_err(|_| "workspace identity lock")?
+                .map_err(|_| BeforeMount("workspace identity lock".into()))?
         {
-            return Err("a restored workspace must receive its identity before start".into());
+            return Err(BeforeMount(
+                "a restored workspace must receive its identity before start".into(),
+            ));
         }
         if self.template {
-            self.refresh_restored_data()?;
+            self.refresh_restored_data().map_err(BeforeMount)?;
         }
         let machine = self.machine.as_ref();
-        machine.create_dir("/run/arca", 0o700)?;
-        machine.write(
-            "/run/arca/workspace.json",
-            &serde_json::to_vec(start).map_err(|error| error.to_string())?,
-            0o600,
-        )?;
-        machine.run("/usr/lib/arca/workspace", &["start"])
+        machine
+            .create_dir("/run/arca", 0o700)
+            .map_err(Unclassified)?;
+        machine
+            .write(
+                "/run/arca/workspace.json",
+                &serde_json::to_vec(start).map_err(|error| Unclassified(error.to_string()))?,
+                0o600,
+            )
+            .map_err(Unclassified)?;
+        // The script can fail after mounting /data.
+        machine
+            .run("/usr/lib/arca/workspace", &["start"])
+            .map_err(Unclassified)
     }
 
     fn workspace_ready(&self) -> bool {
@@ -940,12 +951,18 @@ mod tests {
             );
             guest.resize_wait = Duration::ZERO;
             *guest.identified.get_mut().unwrap() = true;
-            assert_eq!(
-                guest.workspace_start(&WorkspaceStart {
+            let reply = round(
+                &guest,
+                &Request::WorkspaceStart(WorkspaceStart {
                     settings: serde_json::json!({}),
                     secrets: Default::default(),
                 }),
-                Err(error.into())
+            );
+            assert!(!reply.ok);
+            assert_eq!(reply.error.as_deref(), Some(error));
+            assert_eq!(
+                reply.workspace_start_failure,
+                Some(crate::WorkspaceStartFailure::BeforeMount)
             );
             let mut expected = vec!["read /sys/block/vdb/size"];
             if fail_flush {

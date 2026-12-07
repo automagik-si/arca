@@ -799,10 +799,19 @@ impl CommandRunner for BootstrapRunner {
 
 #[test]
 fn bootstrap_initializes_fresh_thin_replicas_once_and_promotes_without_force() {
+    bootstrap_fresh_thin_replicas(1);
+}
+
+#[test]
+fn bootstrap_after_a_lost_epoch_one_uses_the_explicit_rebootstrap_permit() {
+    bootstrap_fresh_thin_replicas(3);
+}
+
+fn bootstrap_fresh_thin_replicas(epoch: u64) {
     let dir = TempDir::new();
     let config = config(dir.path());
     let id = volume("vm");
-    let witness = lease(&id, 1, 2, None);
+    let witness = lease(&id, epoch, 2, None);
     let authority = memory_authority(2);
     let transport = FakeNetlinkTransport::new(KernelState {
         disk: 5,
@@ -825,7 +834,7 @@ fn bootstrap_initializes_fresh_thin_replicas_once_and_promotes_without_force() {
             runner: runner.clone(),
             transport: transport.clone(),
             authority,
-            expected_epoch: 1,
+            expected_epoch: epoch,
         }),
         transport.clone(),
         Arc::new(FakeFence::default()),
@@ -833,6 +842,16 @@ fn bootstrap_initializes_fresh_thin_replicas_once_and_promotes_without_force() {
     .unwrap();
     backend.create_volume(&id, &spec(Some("vg_nvme0"))).unwrap();
     assert!(!backend.volume_binding(&id).unwrap().initialized);
+    if epoch > 1 {
+        assert!(matches!(
+            backend.attach_primary(&id, &witness),
+            Err(StorageError::DiskNotUpToDate(DiskState::Inconsistent))
+        ));
+        backend
+            .authority
+            .prepare_rebootstrap(&id, &witness, epoch, || Ok(()))
+            .unwrap();
+    }
     assert_eq!(
         backend.attach_primary(&id, &witness).unwrap(),
         Path::new("/dev/drbd10")

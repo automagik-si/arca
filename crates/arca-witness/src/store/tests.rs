@@ -29,7 +29,7 @@ fn status_releases_its_shared_lock_before_startup_can_try_the_exclusive_lock() {
         let status_state = state.clone();
         let status = scope.spawn(move || {
             LeaseStatus::running_with(&status_state, || {
-                let gate = File::open(status_state.dir()).unwrap();
+                let gate = File::open(status_state.dir().join(SERVE_GATE)).unwrap();
                 idle_locked.send(gate.try_lock()).unwrap();
                 wait_for_open.recv().unwrap();
             })
@@ -86,6 +86,7 @@ async fn restart_preserves_cas_and_holds_full_ttl_despite_backward_wall_jump() {
             current_epoch: 1,
             current_lease: Some(first.clone()),
             active: true,
+            remaining_ms: 10_000,
             request_id: None,
         },
     );

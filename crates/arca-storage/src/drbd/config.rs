@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn lvm_internal_cache_and_integrity_names_are_reserved() {
-        for name in ["volume_cpool", "volume_cvol", "volume_imeta"] {
+        for name in ["volume_cpool-a", "volume_cvol-a", "volume_imeta-a"] {
             assert!(!valid_lv_name(name, 63), "{name}");
         }
     }
@@ -374,6 +374,8 @@ mod tests {
             "/",
             "/./x",
             "/usr//bin/fence",
+            "//usr/bin/fence",
+            "/usr/./bin/fence",
             "/usr/../bin/fence",
             "/usr/bin/fence/",
         ] {

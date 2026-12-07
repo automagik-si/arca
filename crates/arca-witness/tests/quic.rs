@@ -187,7 +187,7 @@ async fn exercise_quic() {
     );
     let (lease, winner, loser) = match (ra.unwrap(), rb.unwrap()) {
         (
-            Response::Granted { lease },
+            Response::Granted { lease, .. },
             Response::Conflict {
                 current_epoch: 1, ..
             },
@@ -196,7 +196,7 @@ async fn exercise_quic() {
             Response::Conflict {
                 current_epoch: 1, ..
             },
-            Response::Granted { lease },
+            Response::Granted { lease, .. },
         ) => (lease, &client_b, &client_a),
         responses => panic!("expected exactly one epoch 1 grant: {responses:?}"),
     };
@@ -228,7 +228,7 @@ async fn exercise_quic() {
             reason: Refusal::FenceTargetRequired
         }
     );
-    let Response::Granted { lease: next } = loser
+    let Response::Granted { lease: next, .. } = loser
         .request(claim(1, Some(lease.holder_node_id)))
         .await
         .unwrap()
@@ -239,7 +239,7 @@ async fn exercise_quic() {
     verify_lease(&witness_id, &next).unwrap();
     assert!(matches!(
         send_frame(&a, &json_claim(serde_json::json!({"resourceId": "tenant/default"}))).await,
-        Response::Granted { lease } if lease.ttl_ms == DEFAULT_TTL_MS && lease.holder_node_id == a_id
+        Response::Granted { lease, .. } if lease.ttl_ms == DEFAULT_TTL_MS && lease.holder_node_id == a_id
     ));
     let release_a = Request::Release {
         cluster_id: "cluster".into(),
@@ -260,7 +260,7 @@ async fn exercise_quic() {
         request_id: None,
     };
     assert!(matches!(client_b.request(takeover_b).await.unwrap(),
-        Response::Granted { lease } if lease.holder_node_id == b_id && lease.epoch == 2
+        Response::Granted { lease, .. } if lease.holder_node_id == b_id && lease.epoch == 2
     ));
     a.shutdown().await;
     b.shutdown().await;

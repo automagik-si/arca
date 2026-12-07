@@ -11,7 +11,7 @@ use iroh::{
 use std::{io::Read, sync::Arc, time::Duration};
 use tokio::{
     sync::Mutex,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 const ATTEMPTS: u8 = 8;
@@ -98,7 +98,8 @@ impl<'a> WitnessClient<'a> {
         }
     }
 
-    /// A holder timing a grant must start its TTL budget before calling this method.
+    /// Start timing before calling this method. Use a recovered grant's `remaining_ms`
+    /// when present, or the signed lease's `ttl_ms` for a fresh grant.
     pub async fn request(&self, request: Request) -> Result<Response, Error> {
         request_with(self.link.endpoint().id(), request, async |bytes| {
             self.exchange(bytes).await
@@ -147,12 +148,20 @@ async fn request_with(
     request: Request,
     mut exchange: impl AsyncFnMut(&[u8]) -> Result<(EndpointId, Response), Error>,
 ) -> Result<Response, Error> {
+    let started = Instant::now();
     let request = prepare_request(request);
     let bytes = encode(&request)?;
     for attempt in 0..ATTEMPTS {
         match timeout(ATTEMPT_TIMEOUT, exchange(&bytes)).await {
             Ok(Ok((remote, response))) => {
-                return accept_reply(caller, remote, &request, response, attempt > 0);
+                return accept_reply(
+                    caller,
+                    remote,
+                    &request,
+                    response,
+                    attempt > 0,
+                    started.elapsed(),
+                );
             }
             Ok(Err(Error::Unreachable)) | Err(_) => {}
             Ok(Err(err)) => return Err(err),
@@ -171,6 +180,7 @@ fn accept_reply(
     request: &Request,
     response: Response,
     retried: bool,
+    elapsed: Duration,
 ) -> Result<Response, Error> {
     let witness = remote.to_string();
     let valid = |lease: &SignedLease, cluster: &str, resource: &str| {
@@ -198,22 +208,28 @@ fn accept_reply(
                     && lease.ttl_ms == *ttl_ms
             };
             match response {
-                Response::Granted { ref lease }
-                    if valid(lease, cluster_id, resource_id) && matches(lease) => {}
+                Response::Granted {
+                    ref lease,
+                    remaining_ms: None,
+                } if valid(lease, cluster_id, resource_id) && matches(lease) => {}
                 Response::Conflict {
                     current_epoch,
                     current_lease: Some(ref lease),
                     active,
+                    remaining_ms,
                     request_id: ref committed_request_id,
                 } if current_epoch == lease.epoch && valid(lease, cluster_id, resource_id) => {
+                    let budget = remaining_ms.min(lease.ttl_ms);
                     if active
                         && retried
                         && request_id.is_some()
                         && request_id == committed_request_id
                         && matches(lease)
+                        && elapsed < Duration::from_millis(budget)
                     {
                         return Ok(Response::Granted {
                             lease: lease.clone(),
+                            remaining_ms: Some(budget),
                         });
                     }
                 }
@@ -221,6 +237,7 @@ fn accept_reply(
                     current_epoch: 0,
                     current_lease: None,
                     active: false,
+                    remaining_ms: 0,
                     request_id: None,
                 } => {}
                 Response::LeaseHeld {
