@@ -1182,6 +1182,55 @@ fn a_boot_only_retry_card_needs_no_erase_data_and_refuses_it() {
     );
 }
 
+/// Round 16 (Astra execution parity): an eraseData card made at the digest the service runs while its root was in doubt,
+/// run once that root has settled. No rebuild happens then, so the card no longer says what would be done: it is
+/// refused, and nothing is restarted, rebuilt or erased.
+#[test]
+fn an_erase_data_card_for_a_root_in_doubt_run_after_it_settled_is_refused() {
+    let key = common::SkKey::from_seed(142);
+    let template = shipped_shapes().remove(1);
+    let old = old_style_rig(&template, "old-nats", Some(&key));
+    let image = old.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE);
+    fs::write(
+        &image,
+        json!({ "version": 1, "entries": { "service-old-nats": true }, "unlisted": false })
+            .to_string(),
+    )
+    .expect("the record");
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).expect("private");
+    let proposed = propose_update(
+        &old,
+        json!({ "name": "old-nats", "digest": DIGEST, "eraseData": true }),
+    )
+    .expect("a card that erases the data for the rebuild");
+    assert_eq!(proposed["args"]["eraseData"], true, "{proposed}");
+    // The root settles before the card runs.
+    fs::write(
+        &image,
+        json!({ "version": 1, "entries": {}, "unlisted": false }).to_string(),
+    )
+    .expect("the record");
+    let before = old.fake.state_actions(PROJECT, "old-nats").len();
+    let writes = old.fake.writes().len();
+    let id = proposed["id"].as_str().expect("an id");
+    let digest = proposed["argsDigest"].as_str().expect("a digest");
+    let refused =
+        approve_and_run(&old, &key, id, digest).expect_err("no longer what the card says");
+    assert!(
+        format!("{refused:?}").contains("the card no longer says what would be done"),
+        "{refused:?}"
+    );
+    assert!(
+        old.fake.rebuilds(PROJECT, "old-nats").is_empty(),
+        "no rebuild"
+    );
+    assert!(
+        old.fake.state_actions(PROJECT, "old-nats")[before..].is_empty(),
+        "no restart"
+    );
+    assert_eq!(old.fake.writes().len(), writes, "nothing written");
+}
+
 #[test]
 fn a_card_says_the_data_is_erased_only_when_erase_data_is_set_and_the_service_has_no_volume() {
     let template = shipped_shapes().remove(1);
@@ -3085,6 +3134,40 @@ fn a_boot_only_retry_whose_recovery_start_reply_is_lost_ends_unsettled() {
     assert!(unsettled(&rig));
 }
 
+/// Round 16 (Astra HIGH #4, Neon HIGH #1): the key change's restart fails for sure (Incus fails its start half, so it
+/// ends stopped), and the start that brings it back loses its answer. That start may still be running: the update ends
+/// unsettled, journals it unfinished and pending on its restart and end, and advises no second start.
+#[test]
+fn a_key_change_whose_recovery_start_reply_is_lost_ends_unsettled() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = bare_rig(&up);
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    rig.fake.refuse_start_once(PROJECT, "app");
+    rig.fake
+        .drop_state_answer_after(PROJECT, "app", "Stopped", 1);
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": DIGEST })));
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert!(message.contains("the restart failed"), "{message}");
+    assert!(message.contains("may still be going on"), "{message}");
+    assert!(!message.contains("instance_start"), "{message}");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string()],
+        "the restart Incus failed; the lost start is not answered, and nothing follows it"
+    );
+    let restart = journal_step(&rig, "restart");
+    assert_eq!(restart["detail"]["unfinished"], true, "{restart}");
+    assert_eq!(restart["detail"]["opPending"], true, "{restart}");
+    let end = journal_step(&rig, "end");
+    assert_eq!(end["detail"]["unsettled"], true, "{end}");
+    assert_eq!(end["detail"]["unfinished"], true, "{end}");
+    assert_eq!(end["detail"]["opPending"], true, "{end}");
+    assert_eq!(pending_of(&rig).expect("listed")["kind"], "unacknowledged");
+    assert!(unsettled(&rig));
+}
+
 /// A node whose service `app` runs and whose installed template sets no-new-privileges and names a health port, 9090,
 /// that `probe` answers for: a key-only update checks 9090, and its rollback checks the old version's port, 8080.
 fn keyed_health_rig(probe: impl Fn(&FakeIncus, u16) -> bool + Send + Sync + 'static) -> Rig {
@@ -4228,6 +4311,40 @@ fn another_services_proposal_never_converges_over_an_unsaved_uncertain_acl_write
     let text = fs::read_to_string(snapshot.join(arca::boot_unsettled::WRITE_OPEN_FILE))
         .unwrap_or_default();
     assert!(!text.contains("service-app"), "{text}");
+
+    // Round 16 (Astra HIGH #6): such an edit saved on this node whose apply fails before app converges (its instance
+    // cannot be read), as a start whose reconciliation failed leaves it: app's entry is unlike the one it converged on.
+    // Once reads work again, an update of app saves no write the operator accounted for back to the record.
+    let instance_path = format!("/1.0/instances/app?project={PROJECT}");
+    let mut edited = rig
+        .kernel
+        .lock()
+        .expect("kernel")
+        .entries()
+        .iter()
+        .find(|entry| entry.id.0 == "service-app")
+        .expect("app")
+        .clone();
+    edited.config["environment"]["MODE"] = json!("edited again");
+    edited.digest = Digest::of(
+        arca_kernel::canon::canonical_json(&edited.config)
+            .expect("canonical")
+            .as_bytes(),
+    );
+    rig.fake.fail_reads(&instance_path, 1, 500);
+    let outcomes = rig
+        .kernel
+        .lock()
+        .expect("kernel")
+        .propose(vec![arca::desired_store::EntryChange::Put(edited)], NOW)
+        .expect("saved");
+    assert!(
+        format!("{outcomes:?}").contains("Failed"),
+        "app did not converge: {outcomes:?}"
+    );
+    let _ = update(&rig, json!({ "name": "app", "digest": DIGEST }));
+    let text = fs::read_to_string(&record).unwrap_or_default();
+    assert!(!text.contains("service-app"), "{text}");
 }
 
 /// `app` made without a health port, its template now naming one (9090), and its health check failing.
@@ -4454,6 +4571,85 @@ fn a_removal_never_sends_an_inverse_over_an_unsaved_uncertain_acl_write() {
         "{open}"
     );
     assert_eq!(open_acl_intents(&snapshot), 0, "settled once carried");
+}
+
+/// The applied effects in the journal of the state directory `dir` that name `app`'s ACL and that the provider answered
+/// may still land: no intent is left to find them by.
+fn uncertain_acl_effects(dir: &std::path::Path) -> usize {
+    let (records, _) =
+        arca_kernel::journal::read_journal(&dir.join("journal.jsonl")).expect("the journal");
+    let mut latest = std::collections::BTreeMap::new();
+    for record in records {
+        latest.insert(record.id, record);
+    }
+    latest
+        .values()
+        .filter(|record| {
+            record.state == arca_kernel::journal::EffectState::Applied
+                && record.uncertain
+                && record.target.kind == IncusKind::Acl
+                && record.target.name == format!("{PROJECT}-svc-app")
+        })
+        .count()
+}
+
+/// Round 16 (Astra HIGH #5): the digest update's ACL PATCH loses its answer, and the provider records it applied but
+/// uncertain (it may still land), with the open-write record unwritable: no intent is left of it. A node that starts
+/// with app's removal saved (app omitted from its document) finds app from that effect alone: while the record is
+/// unwritable it sends nothing to app's ACL and removes nothing; once it is writable it carries the ACL target first.
+#[test]
+fn a_removal_never_sends_an_inverse_over_an_applied_uncertain_acl_write() {
+    let rig = app_gaining_a_health_port();
+    let record = rig.dir.join(arca::boot_unsettled::WRITE_OPEN_FILE);
+    fs::create_dir(&record).expect("a directory");
+    rig.fake.drop_patch_answer("/1.0/network-acls/", false);
+    let _ = update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    );
+    assert_eq!(open_acl_intents(&rig.dir), 0, "no intent is left of it");
+    assert_eq!(
+        uncertain_acl_effects(&rig.dir),
+        1,
+        "applied, and may still land"
+    );
+
+    let snapshot = crate::rebind::copy_saved_state(&rig);
+    {
+        let mut store = arca::desired_store::DesiredStore::open(
+            &snapshot,
+            NodeKey::load_or_create(&rig.dir.join("node.key")).expect("the key"),
+        )
+        .expect("the store");
+        store
+            .propose(
+                vec![arca::desired_store::EntryChange::Remove(EntryId(
+                    "service-app".into(),
+                ))],
+                NOW,
+            )
+            .expect("saved, not reconciled");
+    }
+    let record = snapshot.join(arca::boot_unsettled::WRITE_OPEN_FILE);
+    fs::create_dir(&record).expect("a directory");
+    let from = rig.fake.requests().len();
+    drop(crate::rebind::reopen(&rig, &snapshot).expect("it starts"));
+    assert_eq!(acl_writes(&rig, from), 0, "no inverse ACL PATCH");
+    assert!(
+        rig.fake.holds("instance", PROJECT, "app"),
+        "app is not removed"
+    );
+    assert_eq!(uncertain_acl_effects(&snapshot), 1, "left as it is");
+    fs::remove_dir(&record).expect("writable again");
+    drop(crate::rebind::reopen(&rig, &snapshot).expect("it starts"));
+    let open: Value =
+        serde_json::from_str(&fs::read_to_string(&record).expect("saved")).expect("the record");
+    assert!(
+        open["entries"]["service-app"].as_array().is_some_and(
+            |targets| targets.contains(&json!(format!("acl/default//{PROJECT}-svc-app")))
+        ),
+        "{open}"
+    );
 }
 
 /// Whether a state change of `app` reached the fake after its first `from` requests: the send has happened.

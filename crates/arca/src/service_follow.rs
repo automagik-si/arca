@@ -605,7 +605,7 @@ impl Follower {
                     format!("unsettled|{}|{running}", entry.id.0),
                     "follow skipped",
                     json!({
-                        "why": "the record names this image, but the service's root, boot or a write is in doubt, so it is not known to run it: service_update with this digest rebuilds a root in doubt, and restarts the service to verify its boot (never rebuilding it) when only its boot or a write is",
+                        "why": "the record names this image, but the service's root, boot or a write is in doubt, so it is not known to run it: service_update with this digest rebuilds a root in doubt, and when only its boot or a write is, restarts the service to verify its boot if it is live, or checks it as it is if it is stopped (never rebuilding it)",
                         "digest": running,
                         "version": newest.version_text,
                     }),

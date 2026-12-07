@@ -10020,6 +10020,10 @@
               "description": "Present when the call set whether the service follows Automagik's releases: what it set.",
               "type": "boolean"
             },
+            "imageConfirmed": {
+              "description": "Present with withTemplate once the root was rebuilt: whether the final read of the same instance confirmed its root is the new image.",
+              "type": "boolean"
+            },
             "message": {
               "type": "string"
             },
@@ -10064,6 +10068,13 @@
               "description": "Present with run: disk: that /run stays on the container's disk, and why.",
               "maxLength": 1024,
               "type": "string"
+            },
+            "running": {
+              "description": "Present with withTemplate once the root was rebuilt: whether the same instance was live on the final read. Null when its power could not be told (the read failed, or found another instance under the name).",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "scheduled": {
               "description": "True when a Firecracker workspace release check was queued.",

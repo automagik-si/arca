@@ -638,7 +638,7 @@ pub(super) fn read_back_differs(
             differs.push(key.clone());
         }
     }
-    if state.own_config.get("raw.lxc").cloned() != crate::service::raw_lxc_value(next) {
+    if raw_lxc_differs(state, next) {
         differs.push("raw.lxc".to_string());
     }
     if next.entrypoint.is_some()
@@ -665,9 +665,27 @@ pub(super) fn read_back_differs(
     differs
 }
 
+/// Whether `raw.lxc` read back as `state` is not what the service's writer leaves for the record `cfg`
+/// ([`crate::service`]'s reconcile): the record's value while it names one; while it names none, a value Arca wrote
+/// (`lxc.no_new_privs=1` alone, or the value its mark says it wrote) is one the writer takes off, and any other is the
+/// operator's, which the writer leaves and which is not drift.
+fn raw_lxc_differs(state: &arca_incus::InstanceState, cfg: &ServiceConfig) -> bool {
+    let raw = state.own_config.get("raw.lxc");
+    match crate::service::raw_lxc_value(cfg) {
+        Some(wanted) => raw != Some(&wanted),
+        None => raw.is_some_and(|raw| {
+            raw == crate::service::NO_NEW_PRIVS_RAW_LXC
+                || state.own_config.get(crate::service::RAW_LXC_KEY) == Some(raw)
+        }),
+    }
+}
+
 /// The keys of the managed config Arca writes from the record `config` (each `environment.*` value as its reference
 /// reads now, `raw.lxc`, the entrypoint, `limits.cpu` and `limits.memory`) whose value read back as `state` is not the
-/// record's: by key, never by value. A reference that cannot be read cannot be verified, and counts as one.
+/// record's: by key, never by value. A reference that cannot be read cannot be verified, and counts as one. What the
+/// writer would take off counts too, by its own ownership rules: an `environment.*` key the instance's mark
+/// ([`crate::service::ENVKEYS_KEY`]) lists as Arca's that the record no longer names, and an entrypoint the record
+/// does not name that is still the one the mark ([`crate::service::ENTRYPOINT_KEY`]) says Arca wrote.
 pub(super) fn boot_differs(
     node: &NodeConfig,
     state: &arca_incus::InstanceState,
@@ -685,6 +703,28 @@ pub(super) fn boot_differs(
         }
     }
     differs.extend(read_back_differs(state, &applied, config, config));
+    let marked = state
+        .own_config
+        .get(crate::service::ENVKEYS_KEY)
+        .map(String::as_str)
+        .unwrap_or_default();
+    for key in marked.split(',').filter(|key| !key.is_empty()) {
+        if config
+            .environment_patch
+            .as_ref()
+            .is_none_or(|keys| keys.contains(key))
+            && !config.environment.contains_key(key)
+            && state.own_config.contains_key(&format!("environment.{key}"))
+        {
+            differs.push(key.to_string());
+        }
+    }
+    if config.entrypoint.is_none()
+        && let Some(mark) = state.own_config.get(crate::service::ENTRYPOINT_KEY)
+        && state.own_config.get("oci.entrypoint") == Some(mark)
+    {
+        differs.push("oci.entrypoint".to_string());
+    }
     let (cpu, memory) = config
         .limits
         .as_ref()
@@ -1309,9 +1349,16 @@ impl ServiceHandler {
             // A change Incus may still be running gets nothing more: a start sent between a restart's halves would be
             // a second one. Otherwise one read decides: live is running, and only a positively `Stopped` instance is
             // started.
-            let after = service_update::Power::after_failed(&changer, &seen, &failure, |now| {
+            // The recovery's start may itself lose its answer: then a start may still be running, and the answer says
+            // so instead of advising one over it.
+            let service_update::AfterFailed {
+                power: after,
+                unfinished,
+            } = service_update::Power::after_failed(&changer, &seen, &failure, |now| {
                 change(now, StateAction::Start)
             });
+            let pending = crate::boot_unsettled::op_pending(&self.cfg, &entry.id)
+                != crate::boot_unsettled::PendingOp::None;
             journal.step(
                 "restart",
                 false,
@@ -1319,20 +1366,33 @@ impl ServiceHandler {
                     "restored": restored,
                     "running": after == service_update::Power::Live,
                     "power": after.word(),
-                    "unfinished": service_update::may_still_run(&failure),
+                    "unfinished": service_update::may_still_run(&failure) || unfinished,
                     "intentOpen": open,
                     "openRecordSaved": saved,
-                    "opPending": crate::boot_unsettled::op_pending(&self.cfg, &entry.id)
-                        != crate::boot_unsettled::PendingOp::None,
+                    "opPending": pending,
                 }),
             );
             journal.step(
                 "end",
                 false,
-                json!({ "restored": restored, "intentOpen": open }),
+                if unfinished {
+                    json!({ "restored": restored, "intentOpen": open, "unsettled": true, "unfinished": true, "opPending": pending })
+                } else {
+                    json!({ "restored": restored, "intentOpen": open })
+                },
             );
             let error = failure.error;
-            return Err(service_refused(format!(
+            let refusal = |message: String| {
+                if unfinished {
+                    CallError::Refused {
+                        code: "update_unsettled".into(),
+                        message,
+                    }
+                } else {
+                    service_refused(message)
+                }
+            };
+            return Err(refusal(format!(
                 "reconfigure service {name}: the restart failed ({error}). {} {}",
                 if restored
                     && !open
@@ -1347,7 +1407,11 @@ impl ServiceHandler {
                 } else {
                     "The service's record could not be put back: service_status shows what it says."
                 },
-                after.sentence(),
+                if unfinished {
+                    service_update::UNFINISHED_START
+                } else {
+                    after.sentence()
+                },
             )));
         }
         journal.step("restart", true, json!({ "restarted": was_running }));

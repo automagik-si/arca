@@ -1245,11 +1245,18 @@ setting is put back in the record and in the instance's config. The service is r
 nothing put back and no start: the record keeps the new setting, the boot stays marked unsettled and the call ends
 `update_unsettled`. So does a failed health check whose restart back on the old setting is not known to have ended: no
 start is advised while it may still run. Once Incus is idle, the same update asked for again (the record and the
-template now agree) restarts the service, checks its health and settles its boot when it reads back live with its whole
+template now agree; without `noNewPrivileges` when the first call named it, since the template now says what the
+service already has and a call naming it is refused) restarts the service, checks its health and settles its boot when it reads back live with its whole
 managed config (environment, `raw.lxc`, entrypoint, CPU and memory limits) as its record says and nothing open, without
 rebuilding its root disk: a root not marked in doubt is never rebuilt for the image it already holds. A memory `/run` its
 record names that this node has not seen emptied is emptied first (the service is stopped, its `/run` emptied and it is
-started, in place of the restart); one that cannot be emptied keeps the boot marked. A key that differs is named and
+started, in place of the restart): its record and config are not written, but the files its image keeps in `/run` are
+removed from its root disk, and an emptying that fails may have removed some of them; the answer says which, and the
+journal's `end` says `run` (`disk`, `memory`, `emptied` or `notEmptied`) and `runEmptied` (true only when an emptying
+was done). One that cannot be emptied keeps the boot marked. The start it owes is recorded (`resume` in the boot
+record) before the stop: if Arca stops between the stop and the start, or the start fails, the next retry finds the
+service stopped, starts it and checks its health before it settles, never settling a service that ran as stopped. An
+owner's `instance_stop` takes that record off first. A key that differs is named and
 keeps the boot marked too. A restart, or the start that brings it back after a restart Incus failed, whose end is not
 known ends the call `update_unsettled` with no start advised. That rollback reads the whole managed config back against the instance as it was
 before the update and names any key that differs (an operator's own `raw.lxc`, which the key's value replaced, is not
@@ -2347,8 +2354,12 @@ stays marked unsettled. Only a restart refused before it was sent, or refused by
 Incus itself with an error status, is recovered with a start. A start Incus took whose confirming read fails is unknown too, never stopped. Each step is a line in `service-updates.jsonl` with key and secret names only.
 An approved card with no changes returns a refusal without writing or restarting, unless the service's boot is marked
 unsettled (a restart whose end was not known): then it restarts a running service once (a stopped one is not
-started), writes nothing and rebuilds nothing, and settles the boot only when the same instance reads back live (or
-still stopped) with its whole managed config as its record says and nothing open. A card whose only difference is a
+started, unless such a retry stopped it to empty `/run` and did not start it again), writes nothing to its record or
+config and rebuilds nothing (a memory `/run` not proven emptied is emptied on its root disk, as for a retried update
+above, and the answer says so), and settles the boot only when the same instance reads back live (or still stopped)
+with its whole managed config as its record says and nothing open: an `environment.*` key the instance's mark lists as
+Arca's that the record no longer names, or an entrypoint still the one Arca marked, counts as drift, and a `raw.lxc` the
+operator set on a service whose record names none does not. A card whose only difference is a
 secret whose value is set separately writes
 nothing and restarts nothing. The card and the answer mark generated secrets as such. The first approval applies them. The
 record is read again under the node's write gate right before it is written: when a link, a secret, a port or the
@@ -2393,8 +2404,10 @@ read before the service's claim, so its update makes it again under the claim, b
 "already runs" shortcut or a rebuild): from the record read there (following still on, and the version it names still
 older than the new record's; one whose version is not known has no order to move by; one already at the target whose
 root or boot is in doubt is not taken as running it) and from the instance read then (the one Arca made, still
-live: `Running` or `Ready`). A no-new-privileges change it is routed to reads the instance once more before it writes,
-and withdraws the move if the service was stopped since. A skipped service whose root, boot or a write is in doubt
+live: `Running` or `Ready`). A no-new-privileges change it is routed to reads the instance again under the service's
+claim, and once more under the write gate right before it writes, and withdraws the move with nothing written if the
+service is not live then; it restarts the service for the key only because it was read live. An owner's `instance_stop`
+of the service waits for that read, write and restart to end, or lands before them and the move is withdrawn. A skipped service whose root, boot or a write is in doubt
 is told to take `service_update` at its digest: a root in doubt is rebuilt, a boot or write in doubt alone is restarted
 and verified, never rebuilt. Turning following off takes the same claim, so it is refused while a move holds it. When the decision no
 longer holds (another update installed a newer version meanwhile, its owner stopped it or turned following off), the
@@ -3192,7 +3205,9 @@ rename may already show the post-reply listing instead, timed after the reply al
   registered the operation), keeps a service it lists as `false` cleared, and reads every other as its `unlisted` says. A listing an empty one ends that cannot be taken off refuses the
   call too. An operator who
   knows the operation ended (an `inFlight` entry is taken off only so, once Incus is confirmed idle) may remove the
-  service's entry from the file. A request the socket refused before writing a byte (a connect that failed) is not sent: a
+  service's entry from the file while its `unlisted` is `false`. While `unlisted` is `true`, an entry the file does not
+  list reads `inFlight`, so removing it clears nothing: set it to `{"kind": "none"}` instead (in a version-1 record,
+  `false`). A request the socket refused before writing a byte (a connect that failed) is not sent: a
   rebuild or start refused so changed nothing. A later change that writes nothing to the instance (a record-only difference such as the
   inference marker) keeps the mark, journals `intentOpen: true` and says an earlier write's outcome is still open. The
   mark comes off only:

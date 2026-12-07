@@ -505,6 +505,8 @@ impl StateChanger {
             )));
         }
         let url = format!("/1.0/instances/{name}/rebuild?project={project}");
+        // The rebuilt root keeps the uuid: what an emptying of the root before it found says nothing of it.
+        crate::run_dir::forget_emptied(&self.socket, project, name);
         // A POST that never left (the socket refused the connect) touched nothing of the root.
         let envelope = self
             .send_tracked("POST", &url, Some(body))
@@ -534,6 +536,9 @@ impl StateChanger {
     /// container and one that is not stopped are refused before any removal. Returns how many entries were removed.
     pub fn empty_run(&self, seen: &InstanceState) -> Result<usize, IncusError> {
         self.allow(&seen.project)?;
+        // An emptying that stops early (its read fails, the instance is not a stopped container) notes nothing: an
+        // earlier outcome is forgotten first, so it is never read as this one's.
+        crate::run_dir::forget_emptied(&self.socket, &seen.project, &seen.name);
         let fresh = self.read(&seen.project, &seen.name)?;
         if fresh.uuid != seen.uuid || fresh.kind != seen.kind {
             return Err(refused("the instance was recreated since it was read"));
@@ -625,6 +630,8 @@ impl StateChanger {
             return Err(refused("the snapshot name is not plain"));
         }
         let url = object_url(&seen.project, &seen.name)?;
+        // The restored root keeps the uuid: what an emptying of the root before it found says nothing of it.
+        crate::run_dir::forget_emptied(&self.socket, &seen.project, &seen.name);
         let envelope =
             checked_envelope(self.send("PUT", &url, Some(&json!({ "restore": snapshot })))?)?;
         self.wait_for(&envelope)

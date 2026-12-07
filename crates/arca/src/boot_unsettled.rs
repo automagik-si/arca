@@ -23,6 +23,10 @@
 //! service's entry id, never its name, so two tenants' services of one name never settle each other. It is never
 //! rotated, so other services' activity cannot age a mark out, and reading it costs one small file per call.
 //!
+//! The boot record may also hold `"resume": ["<entry id>"]`, the services a boot-only retry stopped to empty `/run`
+//! and has not started again yet ([`resume_live`]). An older file has no such field and holds none; a node of an older
+//! version does not trust a file that has it, so it keeps every entry unsettled.
+//!
 //! A file that is there and is not a private (`0600`) regular file, cannot be read, is too large, does not parse, is not
 //! one object (a positional array is refused), lacks a field, names one twice or lists an entry twice says nothing that
 //! can be trusted: every entry reads unsettled. The next write over it keeps that doubt (`unlisted: true`,
@@ -92,6 +96,9 @@ struct State<V> {
     /// What an entry that is not listed reads: `false`, unless the file was replaced after it could not be trusted.
     /// Required: a file without it cannot say whether the entries it does not list were in doubt.
     unlisted: bool,
+    /// The boot record's entries to be started again ([`resume_live`]). Optional, and written only when there is one.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    resume: BTreeSet<String>,
 }
 
 /// A map only: every field named, each once, none other. An array, a missing field, a field twice or an unknown one is
@@ -118,16 +125,19 @@ impl<'de, V: Listed> Deserialize<'de> for State<V> {
                 mut map: A,
             ) -> Result<State<V>, A::Error> {
                 use serde::de::Error as _;
-                let (mut version, mut entries, mut unlisted) = (None, None, None);
+                let (mut version, mut entries, mut unlisted, mut resume) = (None, None, None, None);
                 while let Some(key) = map.next_key::<String>()? {
                     let twice = match key.as_str() {
                         "version" => version.replace(map.next_value::<u32>()?).is_some(),
                         "entries" => entries.replace(map.next_value::<Entries<V>>()?.0).is_some(),
                         "unlisted" => unlisted.replace(map.next_value::<bool>()?).is_some(),
+                        "resume" => resume
+                            .replace(map.next_value::<BTreeSet<String>>()?)
+                            .is_some(),
                         _ => {
                             return Err(A::Error::unknown_field(
                                 &key,
-                                &["version", "entries", "unlisted"],
+                                &["version", "entries", "unlisted", "resume"],
                             ));
                         }
                     };
@@ -139,6 +149,7 @@ impl<'de, V: Listed> Deserialize<'de> for State<V> {
                     version: version.ok_or_else(|| A::Error::missing_field("version"))?,
                     entries: entries.ok_or_else(|| A::Error::missing_field("entries"))?,
                     unlisted: unlisted.ok_or_else(|| A::Error::missing_field("unlisted"))?,
+                    resume: resume.unwrap_or_default(),
                 })
             }
         }
@@ -181,6 +192,7 @@ impl<V: Listed> State<V> {
             version,
             entries: BTreeMap::new(),
             unlisted,
+            resume: BTreeSet::new(),
         }
     }
 
@@ -367,6 +379,42 @@ pub fn unsettled(cfg: &NodeConfig, entry: &EntryId) -> bool {
     read::<bool>(&path_in(&cfg.state_dir), VERSION).of(&entry.0)
 }
 
+/// Whether the service `entry` was stopped by a boot-only retry to empty its `/run` and not started again since (Arca
+/// stopped in between, or the start failed): a later retry that finds the same instance stopped starts it and checks its
+/// health before it settles, and an owner's stop takes it off. A file that is absent or cannot be trusted holds none:
+/// a service is never started on a record that cannot be read.
+pub(crate) fn resume_live(cfg: &NodeConfig, entry: &EntryId) -> bool {
+    match read::<bool>(&path_in(&cfg.state_dir), VERSION) {
+        Read::Trusted(state) => state.resume.contains(&entry.0),
+        Read::Absent | Read::Untrusted => false,
+    }
+}
+
+/// Lists `entry` as one to be started again ([`resume_live`]), or takes it off, keeping every other entry and mark. A
+/// file that cannot be trusted is replaced as [`Mark::take`] replaces it, keeping its doubt.
+pub(crate) fn set_resume_live(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    resume: bool,
+) -> std::io::Result<()> {
+    let _gate = gate();
+    let path = path_in(&cfg.state_dir);
+    let mut state = match read::<bool>(&path, VERSION) {
+        Read::Absent => State::empty(VERSION, false),
+        Read::Trusted(state) => state,
+        Read::Untrusted => State::empty(VERSION, true),
+    };
+    let changed = if resume {
+        state.resume.insert(entry.0.clone())
+    } else {
+        state.resume.remove(&entry.0)
+    };
+    if changed {
+        write(&cfg.state_dir, BOOT_UNSETTLED_FILE, &path, &state)?;
+    }
+    Ok(())
+}
+
 /// The services whose running root may not be the image their record names: one durable file in the state directory,
 /// kept the same way as [`BOOT_UNSETTLED_FILE`] and in its form. A digest rebuild marks it before its first write, and
 /// only a rebuild confirmed done and healthy (or one that never reached the instance) takes it off; a config change
@@ -464,6 +512,7 @@ impl Listed for PendingOp {
                 })
                 .collect(),
             unlisted: old.unlisted,
+            resume: BTreeSet::new(),
         })
     }
 }
@@ -1029,6 +1078,38 @@ mod tests {
             left_open(&BTreeSet::new(), &set(&[instance]), true, &set(&[instance])),
             set(&[instance])
         );
+    }
+
+    /// Round 16 (Astra HIGH #3): the boot record's `resume` list is optional, so an older file reads as before, and a
+    /// mark's settlement keeps it.
+    #[test]
+    fn the_resume_list_is_optional_and_outlives_a_settlement() {
+        let (dir, cfg) = node("resume");
+        let path = path_in(&dir);
+        fs::write(
+            &path,
+            r#"{"version": 1, "entries": {"service-a": true}, "unlisted": false}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(unsettled(&cfg, &id("service-a")));
+        assert!(!resume_live(&cfg, &id("service-a")));
+        set_resume_live(&cfg, &id("service-a"), true).unwrap();
+        assert!(resume_live(&cfg, &id("service-a")));
+        assert!(!resume_live(&cfg, &id("service-b")));
+        Mark::take(&cfg, &id("service-a")).unwrap().settle();
+        assert!(!unsettled(&cfg, &id("service-a")));
+        assert!(resume_live(&cfg, &id("service-a")), "a settlement keeps it");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).unwrap(),
+            serde_json::json!({"version": 1, "entries": {}, "unlisted": false, "resume": ["service-a"]})
+        );
+        set_resume_live(&cfg, &id("service-a"), false).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).unwrap(),
+            serde_json::json!({"version": 1, "entries": {}, "unlisted": false})
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -293,8 +293,9 @@ impl Kernel {
     /// has stopped; the target of each intent of the entry with no outcome (a write whose answer is not known may
     /// still land); and, while the entry has not converged on its desired record, the target of each effect that counts
     /// the write left (a refused apply that kept the inverse of a write that may land later). With `before` `None`,
-    /// every effect that counts is the write's: any write to the entry, whichever call made it. Only an apply that
-    /// converged, or a refusal that left nothing, has ended: none.
+    /// every effect that counts is the write's: any write to the entry, whichever call made it. Either way, an effect
+    /// at or below the entry's watermark ([`DesiredStore::accounted`]) was accounted for when the entry converged, and
+    /// is never open again. Only an apply that converged, or a refusal that left nothing, has ended: none.
     pub(crate) fn open_targets(
         &self,
         entry: &EntryId,
@@ -316,10 +317,14 @@ impl Kernel {
             .find(|held| &held.id == entry)
             .is_some_and(|held| self.reconciler.converged().contains(held));
         if !converged {
+            // An effect at or below the entry's watermark was accounted for when it converged ([`accounted`]): never
+            // open again, so an object an operator cleared from the open-write record is not written back.
+            let through = self.store.accounted().get(entry).copied().unwrap_or(0);
             open.extend(
                 journal
                     .live(entry)
                     .iter()
+                    .filter(|record| record.id > through)
                     .filter(|record| before.is_none_or(|before| !before.contains(&record.id)))
                     .map(|record| crate::boot_unsettled::target_key(&record.target)),
             );
@@ -1651,6 +1656,24 @@ fn keep_uncertain_open(
     for entry in entries {
         if !entry.disabled && !converged.contains(entry) {
             ids.insert(entry.id.clone());
+        }
+    }
+    // And every entry the journal holds an applied effect of that may still land, not yet accounted for (above its
+    // watermark), that has not converged on a record the document holds: an entry the document no longer holds (a
+    // removal saved by a node that stopped before it reconciled, or an inverse whose answer was lost) has no intent
+    // left to find it by, and the removal pass would otherwise call its inverse while that write may still land.
+    for id in journal.live_entries() {
+        let through = accounted.get(&id).copied().unwrap_or(0);
+        let held = entries
+            .iter()
+            .any(|entry| entry.id == id && converged.contains(entry));
+        if !held
+            && journal
+                .live(&id)
+                .iter()
+                .any(|record| record.uncertain && record.id > through)
+        {
+            ids.insert(id);
         }
     }
     let mut skip = BTreeSet::new();

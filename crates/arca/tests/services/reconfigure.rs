@@ -2112,6 +2112,42 @@ fn an_unfinished_reconfigure_restart_is_sent_no_start() {
     rig.fake.release_operation(&held);
 }
 
+/// Round 16 (Astra HIGH #4, Neon HIGH #1): the reconfigure's restart fails for sure (Incus fails its start half, so it
+/// ends stopped), and the start that brings it back loses its answer. That start may still be running: the reconfigure
+/// ends unsettled, journals it unfinished and pending on its restart and end, and advises no second start.
+#[test]
+fn a_reconfigure_whose_recovery_start_reply_is_lost_ends_unsettled() {
+    let key = common::SkKey::from_seed(141);
+    let rig = node(&key);
+    rig.template("app", mode_two());
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    rig.fake.refuse_start_once(PROJECT, "app");
+    rig.fake
+        .drop_state_answer_after(PROJECT, "app", "Stopped", 1);
+    let failed = approve_and_run(&rig, &key, &proposed).expect_err("the restart fails");
+    let CallError::Refused { code, message } = failed else {
+        panic!("a refusal was expected, got {failed:?}");
+    };
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert!(message.contains("may still be going on"), "{message}");
+    assert!(!message.contains("instance_start"), "{message}");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string()],
+        "the restart Incus failed; the lost start is not answered, and nothing follows it"
+    );
+    let restart = journal_step(&rig, "restart");
+    assert_eq!(restart["detail"]["unfinished"], true, "{restart}");
+    assert_eq!(restart["detail"]["opPending"], true, "{restart}");
+    let end = journal_step(&rig, "end");
+    assert_eq!(end["detail"]["unsettled"], true, "{end}");
+    assert_eq!(end["detail"]["unfinished"], true, "{end}");
+    assert_eq!(end["detail"]["opPending"], true, "{end}");
+    assert_eq!(op_pending_kind(&rig), Some("unacknowledged".to_string()));
+    assert!(boot_unsettled(&rig));
+}
+
 /// Round 8 (Astra #4, Neon L3): the reconfigure's restart fails at its start half and leaves the service stopped.
 /// Recovery starts it: Incus takes the start, and the read that would confirm it answers 500. That says nothing of the
 /// start, so the power is told as unknown, never as stopped.

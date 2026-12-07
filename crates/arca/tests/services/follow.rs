@@ -1327,3 +1327,88 @@ fn a_follower_key_change_onto_a_service_stopped_after_its_gate_is_withdrawn() {
     assert!(!rig.service_config("automagik").no_new_privileges);
     assert_eq!(instance["status"], "Stopped");
 }
+
+/// Round 16 (Astra HIGH #7): as above, but the owner stops the service after the key route's own read found it live,
+/// right before the key's write. The follower reads it once more under the write gate before it writes: the move is
+/// withdrawn there, with no key PATCH and no restart, and its boot is as before.
+#[test]
+fn a_follower_key_change_onto_a_service_stopped_before_its_write_is_withdrawn() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    rig.allow_low_level();
+    let source = Source::new();
+    history(&source);
+    source.set(LANE, &record("3.137.0", D_NEW));
+    let elsewhere = update_elsewhere(&rig, D_NEW);
+    let fake = Arc::clone(&rig.fake);
+    let template = rig.dir.join("templates").join("automagik-server.json");
+    let path = format!("/1.0/instances/automagik?project={PROJECT}");
+    let read = path.clone();
+    let states = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&states);
+    let follower = follower_racing(&rig, &up, &source, move || {
+        elsewhere();
+        counted.store(
+            fake.state_actions(PROJECT, "automagik").len(),
+            Ordering::SeqCst,
+        );
+        let mut strict: Value =
+            serde_json::from_str(&fs::read_to_string(&template).expect("the template"))
+                .expect("a template");
+        strict["noNewPrivileges"] = json!(true);
+        fs::write(&template, strict.to_string()).expect("written");
+        // The gate's read and the key route's own read answer the service live; it is stopped for every read after.
+        let mut live = UnixIncus::new(fake.socket().to_path_buf())
+            .get(&read)
+            .expect("the instance");
+        live["status"] = json!("Running");
+        live["status_code"] = json!(103);
+        fake.answer_reads(&read, 2, live);
+        fake.set_instance_status(PROJECT, "automagik", "Stopped");
+    });
+    let patches = |rig: &Rig| {
+        rig.fake
+            .requests()
+            .iter()
+            .filter(|request| {
+                request.method == "PATCH" && request.path.starts_with("/1.0/instances/automagik")
+            })
+            .count()
+    };
+    let before = patches(&rig);
+    let done = follower.tick();
+    assert!(done.is_empty(), "nothing moved: {done:?}");
+    let journal: Vec<Value> = fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON line"))
+        .collect();
+    assert!(
+        journal
+            .iter()
+            .any(|line| line["step"] == "begin" && line["detail"]["noNewPrivileges"] == true),
+        "the key route read it live and began: {journal:?}"
+    );
+    assert!(
+        journal
+            .iter()
+            .any(|line| line["step"] == "end" && line["detail"]["withdrawn"] == true),
+        "{journal:?}"
+    );
+    let steps = steps(&rig);
+    assert!(steps.contains(&"follow withdrawn".to_string()), "{steps:?}");
+    assert!(!steps.contains(&"follow end".to_string()), "{steps:?}");
+    assert_eq!(patches(&rig), before, "no key PATCH");
+    assert!(
+        rig.fake.state_actions(PROJECT, "automagik")[states.load(Ordering::SeqCst)..].is_empty(),
+        "no restart"
+    );
+    let instance = rig.get(&path).expect("the instance");
+    assert!(instance["config"].get("raw.lxc").is_none(), "{instance}");
+    assert!(!rig.service_config("automagik").no_new_privileges);
+    assert_eq!(instance["status"], "Stopped");
+    assert!(
+        !arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-automagik".into())),
+        "nothing was written, so its boot is as before"
+    );
+}

@@ -7720,6 +7720,10 @@ fn service_update_result() -> Value {
                 "description": "Present when the call set whether the service follows Automagik's releases: what it set.",
                 "type": "boolean"
             },
+            "imageConfirmed": {
+                "description": "Present with withTemplate once the root was rebuilt: whether the final read of the same instance confirmed its root is the new image.",
+                "type": "boolean"
+            },
             "message": { "type": "string" },
             "noNewPrivileges": {
                 "description": "Present when the call changed whether the service runs with no-new-privileges, to match its template: what it set. The service was restarted when it ran, and its image and data were not touched.",
@@ -7729,6 +7733,10 @@ fn service_update_result() -> Value {
             "restarted": {
                 "description": "Present with VM settings, a VM digest, or noNewPrivileges. True when the change restarted a running service.",
                 "type": "boolean"
+            },
+            "running": {
+                "description": "Present with withTemplate once the root was rebuilt: whether the same instance was live on the final read. Null when its power could not be told (the read failed, or found another instance under the name).",
+                "type": ["boolean", "null"]
             },
             "scheduled": {
                 "description": "True when a Firecracker workspace release check was queued.",

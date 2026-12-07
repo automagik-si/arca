@@ -229,6 +229,18 @@ pub(crate) fn note_emptied(socket: &Path, project: &str, name: &str, uuid: &str,
     }
 }
 
+/// Forgets every outcome kept for the container `name` in `project` on `socket`, whatever its uuid. A rebuild or a
+/// restore keeps the uuid and replaces the root, and an emptying may stop before it notes anything: an outcome kept
+/// from before either says nothing of the root after it, so it is forgotten before the root is touched.
+pub(crate) fn forget_emptied(socket: &Path, project: &str, name: &str) {
+    let Ok(mut kept) = EMPTIED.lock() else {
+        return;
+    };
+    kept.retain(|(kept_socket, kept_project, kept_name, _), _| {
+        !(kept_socket == socket && kept_project == project && kept_name == name)
+    });
+}
+
 /// The outcome of the last emptying this process made of the container `name` (uuid `uuid`) in `project` on `socket`:
 /// `Some(true)` when its `/run` was left empty, so every start since mounted a memory one, `Some(false)` when it was
 /// not, `None` when this process has not emptied it.

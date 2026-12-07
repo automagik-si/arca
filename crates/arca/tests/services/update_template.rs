@@ -1137,6 +1137,13 @@ fn a_template_card_for_the_record_digest_is_made_while_the_root_is_in_doubt() {
 /// Round 12 (Astra HIGH #4): an update with its template is rebuilt, started and healthy, and its record names the
 /// new image, but its final read finds another instance under the name. The root is not confirmed to be the new image:
 /// its mark stays with the boot's, and the answer never says the service runs the digest.
+/// Fails unless `done` is a `service_update` result as the published schema says it.
+fn conforms_to_the_update_result(done: &Value) {
+    let verb = arca_api::verb("service_update").expect("a published verb");
+    arca_api::conforms(&(verb.result)(), done)
+        .unwrap_or_else(|why| panic!("the service_update result does not conform: {why}: {done}"));
+}
+
 #[test]
 fn an_update_with_its_template_whose_final_read_sees_a_replacement_keeps_both_marks() {
     let path = format!("/1.0/instances/app?project={PROJECT}");
@@ -1157,6 +1164,8 @@ fn an_update_with_its_template_whose_final_read_sees_a_replacement_keeps_both_ma
     let before = reads(&rig);
     let done = approve(&rig, &key, &proposed).expect("updated");
     assert_eq!(done["imageConfirmed"], true, "{done}");
+    // Round 16 (Astra HIGH #8): the answer is the published result, whose properties are closed.
+    conforms_to_the_update_result(&done);
     let count = super::super::reconfigure::reads_before_read_back(reads(&rig) - before, &done);
 
     // The same update on a node of its own, its final read answered by a replacement.
@@ -1178,6 +1187,7 @@ fn an_update_with_its_template_whose_final_read_sees_a_replacement_keeps_both_ma
     assert!(message.contains("not confirmed to run"), "{message}");
     // Round 15 (Astra H7 note): the replacement's power is not the service's.
     assert_eq!(done["running"], Value::Null, "{done}");
+    conforms_to_the_update_result(&done);
     let image = fs::read_to_string(rig.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE))
         .expect("the root's record");
     assert_eq!(
@@ -1431,6 +1441,116 @@ fn an_update_with_its_template_whose_final_read_differs_reports_the_drift() {
     assert!(!message.contains("its boot is settled"), "{message}");
     assert!(arca::boot_unsettled::unsettled(&rig.cfg, &entry));
     assert_eq!(last_end(&rig)["detail"]["settled"], false);
+}
+
+/// Marks `app`'s boot in doubt and nothing else: its root holds its record's image.
+fn boot_marked(rig: &Rig) {
+    let path = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &path,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("the boot record");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private");
+}
+
+/// Round 16 (Astra HIGH #1, Neon MEDIUM #2): a setting the record no longer names survives on the instance where the
+/// writer would take it off: an `environment.*` key the instance's mark lists as Arca's, or an entrypoint that is still
+/// the one Arca marked as written. A plain retry at the same digest and an empty-diff reconfigure both restart the
+/// service to verify its boot, and neither settles it over that residue.
+#[test]
+fn a_boot_only_retry_never_settles_over_a_removed_setting_the_writer_would_take_off() {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let residues = [
+        (
+            "OLD",
+            json!({ "environment.OLD": "x", arca::service::ENVKEYS_KEY: "MODE,OLD" }),
+        ),
+        (
+            "oci.entrypoint",
+            json!({ "oci.entrypoint": "/bin/old", arca::service::ENTRYPOINT_KEY: "/bin/old" }),
+        ),
+    ];
+    let mut seed = 143;
+    for (key_name, residue) in residues {
+        for verb in ["service_update", "service_reconfigure"] {
+            let key = common::SkKey::from_seed(seed);
+            seed += 1;
+            let up = Arc::new(AtomicBool::new(true));
+            let rig = node(&up, &key, false);
+            rig.edit("PATCH", &path, json!({ "config": residue.clone() }));
+            boot_marked(&rig);
+            let answer = if verb == "service_update" {
+                rig.call("service_update", json!({ "name": "app", "digest": DIGEST }))
+                    .expect("restarted to verify its boot")
+            } else {
+                let proposed = super::super::reconfigure::propose(&rig, json!({ "name": "app" }))
+                    .expect("an empty-diff card");
+                let done = super::super::reconfigure::approve_and_run(&rig, &key, &proposed)
+                    .expect("restarted to verify its boot");
+                assert_eq!(done["changes"], json!({}), "{verb} {key_name}: {done}");
+                done
+            };
+            let message = answer["message"].as_str().unwrap_or_default();
+            assert_eq!(answer["restarted"], true, "{verb} {key_name}: {answer}");
+            assert!(
+                !message.contains("its boot is settled"),
+                "{verb} {key_name}: {message}"
+            );
+            assert!(
+                arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-app".into())),
+                "{verb} {key_name}"
+            );
+            let end = last_end(&rig);
+            assert_eq!(end["detail"]["settled"], false, "{verb} {key_name}: {end}");
+            assert!(
+                end["detail"]["configDiffers"]
+                    .as_array()
+                    .is_some_and(|keys| keys.contains(&json!(key_name))),
+                "{verb} {key_name}: {end}"
+            );
+        }
+    }
+}
+
+/// Round 16 (Astra HIGH #1): a `raw.lxc` the operator set, on a service whose record names none, is the operator's: the
+/// writer leaves it, so a boot-only retry does not count it as drift, and the boot settles.
+#[test]
+fn an_operators_raw_lxc_does_not_keep_a_boot_only_retry_unsettled() {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    for (seed, verb) in [(147, "service_update"), (148, "service_reconfigure")] {
+        let key = common::SkKey::from_seed(seed);
+        let up = Arc::new(AtomicBool::new(true));
+        let rig = node(&up, &key, false);
+        assert!(!rig.service_config("app").no_new_privileges);
+        rig.allow_low_level();
+        rig.edit(
+            "PATCH",
+            &path,
+            json!({ "config": { "raw.lxc": "lxc.apparmor.profile=unconfined" } }),
+        );
+        boot_marked(&rig);
+        let answer = if verb == "service_update" {
+            rig.call("service_update", json!({ "name": "app", "digest": DIGEST }))
+                .expect("restarted to verify its boot")
+        } else {
+            let proposed = super::super::reconfigure::propose(&rig, json!({ "name": "app" }))
+                .expect("an empty-diff card");
+            super::super::reconfigure::approve_and_run(&rig, &key, &proposed)
+                .expect("restarted to verify its boot")
+        };
+        let message = answer["message"].as_str().unwrap_or_default();
+        assert!(message.contains("its boot is settled"), "{verb}: {message}");
+        assert!(
+            !arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-app".into())),
+            "{verb}"
+        );
+        assert_eq!(
+            config(&rig)["raw.lxc"],
+            "lxc.apparmor.profile=unconfined",
+            "the operator's raw.lxc is left as it is"
+        );
+    }
 }
 
 /// Round 14 (Astra HIGH #7): the guest says it is ready, so the final read finds the same instance `Ready`, its config

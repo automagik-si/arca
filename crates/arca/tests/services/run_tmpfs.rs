@@ -320,3 +320,201 @@ fn a_boot_only_retry_whose_run_cannot_be_emptied_keeps_the_boot_marked() {
     assert!(arca::boot_unsettled::unsettled(&rig.cfg, &entry));
     assert_eq!(instance(&rig, "app")["status"], "Running");
 }
+
+/// The digest the root is rebuilt for in [`a_rebuilt_root_never_reads_the_run_emptied_for_the_root_before_it`].
+const REBUILT: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+
+/// `app` made with a memory `/run` (its image's `/run` emptied at its create), then moved to [`REBUILT`]. Answers the
+/// node, and how many reads of the instance the update makes up to the one its emptying of the rebuilt root starts
+/// with.
+fn emptied_then_rebuilt(fail_the_emptying_read: Option<u32>) -> (Rig, u32) {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let rig = Rig::new();
+    rig.fake.set_image_run(&IMAGE_RUN);
+    rig.template("app", template("app"));
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("created");
+    assert!(rig.fake.run_in_memory(PROJECT, "app"));
+    // The new image keeps more in `/run` than Arca removes, so no emptying of the rebuilt root can succeed.
+    let many: Vec<String> = (0..300).map(|n| format!("/run/f{n:03}")).collect();
+    rig.fake
+        .set_image_run(&many.iter().map(String::as_str).collect::<Vec<_>>());
+    if let Some(reads) = fail_the_emptying_read {
+        rig.fake.pass_reads(&path, reads - 1);
+        rig.fake.fail_reads(&path, 1, 500);
+    }
+    let from = rig.fake.requests().len();
+    rig.call(
+        "service_update",
+        json!({ "name": "app", "digest": REBUILT }),
+    )
+    .expect("rebuilt and started");
+    let requests = rig.fake.requests()[from..].to_vec();
+    let rebuilt = requests
+        .iter()
+        .position(|request| request.method == "POST" && request.path.contains("/rebuild?"))
+        .expect("a rebuild");
+    let files = rebuilt
+        + requests[rebuilt..]
+            .iter()
+            .position(|request| request.path.contains("/files?"))
+            .unwrap_or(requests.len() - rebuilt);
+    let reads = requests[..files]
+        .iter()
+        .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+        .count();
+    (rig, u32::try_from(reads).expect("a count"))
+}
+
+/// Round 16 (Astra HIGH #2): the rebuild keeps the instance's uuid. Its `/run` was emptied at its create; the rebuilt
+/// root holds more of its image's files in `/run` than Arca removes, and the emptying of it stops at its first read. What the emptying of the
+/// root before found is not the new root's: a boot-only retry does not take `/run` as memory from it, tries to empty
+/// it, and keeps the boot marked when that fails.
+#[test]
+fn a_rebuilt_root_never_reads_the_run_emptied_for_the_root_before_it() {
+    let (_, reads) = emptied_then_rebuilt(None);
+    let (rig, _) = emptied_then_rebuilt(Some(reads));
+    let emptying = fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .rfind(|line| line["step"] == "empty /run")
+        .expect("the rebuild's emptying");
+    assert_eq!(emptying["ok"], false, "{emptying}");
+    assert!(
+        !rig.fake.run_on_disk(PROJECT, "app").is_empty(),
+        "the rebuilt root keeps its image's /run"
+    );
+    let entry = EntryId("service-app".into());
+    assert!(
+        fs::read_to_string(rig.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE))
+            .map_or(true, |text| !text.contains("service-app")),
+        "the rebuilt root is settled"
+    );
+    let path = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &path,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("the boot record");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let done = rig
+        .call(
+            "service_update",
+            json!({ "name": "app", "digest": REBUILT }),
+        )
+        .expect("stopped and started to verify its boot");
+    let message = done["message"].as_str().unwrap_or_default();
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["stop".to_string(), "start".to_string()],
+        "stopped and emptied, never a plain restart on a cached outcome"
+    );
+    assert!(
+        message.contains("its /run could not be emptied"),
+        "{message}"
+    );
+    assert!(arca::boot_unsettled::unsettled(&rig.cfg, &entry));
+    let end = fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .rfind(|line| line["step"] == "end")
+        .expect("an end");
+    assert_eq!(end["detail"]["runEmptied"], false, "{end}");
+    assert_eq!(end["detail"]["run"], "notEmptied", "{end}");
+    assert_eq!(end["detail"]["settled"], false, "{end}");
+}
+
+/// Round 16 (Astra HIGH #3): a running service whose memory `/run` is not proven (this node has not emptied it since it
+/// began) and whose boot is in doubt. A plain retry stops it, empties `/run`, and the start after loses its answer with
+/// the service left stopped, as when Arca stops between the stop and the start. The start it owes is recorded before
+/// the stop, so the next retry, once Incus is idle, finds it stopped, starts it and checks it before it settles,
+/// never settling a service that ran as stopped.
+#[test]
+fn a_boot_only_retry_interrupted_after_its_stop_starts_the_service_again() {
+    let rig = Rig::new();
+    rig.fake.set_image_run(&IMAGE_RUN);
+    rig.template("app", template("app"));
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("created");
+    // As a node that began since: what this process saw of its `/run` is not known (an emptying refused for a running
+    // instance forgets it).
+    let family = arca_incus::ProjectFamily::new([PROJECT], ["other"]).expect("the family");
+    let changer = arca_incus::StateChanger::new(rig.fake.socket().to_path_buf(), family);
+    let running = changer.read(PROJECT, "app").expect("the instance");
+    assert!(changer.empty_run(&running).is_err(), "never while it runs");
+    assert!(changer.run_in_memory(&running).is_err(), "not known");
+    let entry = EntryId("service-app".into());
+    let boot = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("the boot record");
+    fs::set_permissions(&boot, fs::Permissions::from_mode(0o600)).expect("private");
+    // The stop is answered; the start after the emptying loses its answer and leaves the instance stopped.
+    rig.fake
+        .drop_state_answer_after(PROJECT, "app", "Stopped", 1);
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let failed = rig
+        .call("service_update", json!({ "name": "app", "digest": DIGEST }))
+        .expect_err("the start's end is not known");
+    assert!(
+        format!("{failed:?}").contains("update_unsettled"),
+        "{failed:?}"
+    );
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["stop".to_string()],
+        "the stop; the lost start is not answered"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+    assert!(arca::boot_unsettled::unsettled(&rig.cfg, &entry));
+    let record: Value =
+        serde_json::from_str(&fs::read_to_string(&boot).expect("the boot record")).expect("JSON");
+    assert_eq!(record["resume"], json!(["service-app"]), "{record}");
+
+    // Incus is confirmed idle, and the operator takes the pending entry off as docs/OPERATING.md says.
+    let pending = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    fs::write(
+        &pending,
+        json!({ "version": 2, "entries": {}, "unlisted": false }).to_string(),
+    )
+    .expect("the pending record");
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).expect("private");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let done = rig
+        .call("service_update", json!({ "name": "app", "digest": DIGEST }))
+        .expect("started to verify its boot");
+    let message = done["message"].as_str().unwrap_or_default();
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["start".to_string()],
+        "started again, never left stopped"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+    assert!(
+        message.contains("so it was started to verify its boot"),
+        "{message}"
+    );
+    assert!(message.contains("its boot is settled"), "{message}");
+    assert!(!arca::boot_unsettled::unsettled(&rig.cfg, &entry));
+    let record: Value =
+        serde_json::from_str(&fs::read_to_string(&boot).expect("the boot record")).expect("JSON");
+    assert!(record.get("resume").is_none(), "{record}");
+    let health = fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .rfind(|line| line["step"] == "health")
+        .expect("a health check");
+    assert_eq!(health["ok"], true, "{health}");
+}

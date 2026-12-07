@@ -382,6 +382,30 @@ impl InstanceLifecycle {
             }))
     }
 
+    /// The node's config and the entry of the service whose instance is `instance` in `project`, when it is one.
+    fn service_entry(
+        &self,
+        project: &str,
+        instance: &str,
+    ) -> Result<
+        Option<(
+            Arc<crate::config::NodeConfig>,
+            arca_kernel::desired::EntryId,
+        )>,
+        CallError,
+    > {
+        let Some((node, kernel)) = &self.workspace else {
+            return Ok(None);
+        };
+        let kernel = kernel
+            .lock()
+            .map_err(|_| refused("InstanceUnknown", "could not read the service record"))?;
+        Ok(crate::handlers::service_entries(kernel.entries())
+            .into_iter()
+            .find(|(_, config)| config.project == project && config.instance == instance)
+            .map(|(entry, _)| (Arc::clone(node), entry.id.clone())))
+    }
+
     pub(crate) fn workspace_import(
         &self,
         tenant: &str,
@@ -603,6 +627,29 @@ impl InstanceLifecycle {
         proposal: Option<&str>,
         now_ms: u64,
     ) -> Result<Value, CallError> {
+        // An owner's stop of one of the node's services waits for the follower's key change on it to end its write and
+        // restart ([`crate::handlers::service_update::power_lock`]), and takes off any start a boot-only retry left to
+        // make ([`crate::boot_unsettled::resume_live`]), so no retry starts it again. Other actions take no lock: a
+        // start's readiness wait never holds one.
+        let service = if action == StateAction::Stop {
+            self.service_entry(project, instance)?
+        } else {
+            None
+        };
+        let power = service
+            .as_ref()
+            .map(|(node, id)| crate::handlers::service_update::power_lock(node, id));
+        let _power = power
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Some((node, id)) = &service
+            && crate::boot_unsettled::set_resume_live(node, id, false).is_err()
+        {
+            return Err(refused(
+                "InstanceStateUnavailable",
+                "Arca could not record that this service is stopped by its owner (a recovery left to start it again could not be taken off), so nothing was sent",
+            ));
+        }
         let writes = if self.workspace_record(project, instance)?.is_some() {
             let (_, kernel) = self.workspace.as_ref().expect("workspace record");
             Some(
@@ -1502,6 +1549,42 @@ mod tests {
             )
             .unwrap();
         (incus, node, kernel, record)
+    }
+
+    /// Round 16 (Astra HIGH #3): an owner's stop of a service takes off a start a boot-only retry left to make (it
+    /// stopped the service to empty `/run` and did not start it again), so no later retry starts a service its owner
+    /// stopped. It is taken off before the stop is sent, whatever the stop's end.
+    #[test]
+    fn an_owners_stop_takes_off_a_start_a_boot_only_retry_left_to_make() {
+        let dir = std::env::temp_dir().join(format!("arca-resume-stop-{}", std::process::id()));
+        let (incus, node, kernel, record) = workspace_fixture(&dir, "exit 1");
+        let node = Arc::new(node);
+        let entry = arca_kernel::desired::EntryId(record.entry_id());
+        let other = arca_kernel::desired::EntryId("service-other".into());
+        crate::boot_unsettled::set_resume_live(&node, &entry, true).unwrap();
+        crate::boot_unsettled::set_resume_live(&node, &other, true).unwrap();
+        assert!(crate::boot_unsettled::resume_live(&node, &entry));
+        let lifecycle = InstanceLifecycle::new(
+            incus.socket().into(),
+            ProjectFamily::new(["arcak-svc"], []).unwrap(),
+            || Ok(Default::default()),
+            &dir,
+        )
+        .with_workspace(Arc::clone(&node), Arc::new(Mutex::new(kernel)));
+        let _ = lifecycle.run(
+            StateAction::Stop,
+            &record.project,
+            &record.instance,
+            "operator",
+            None,
+            now_ms(),
+        );
+        let cleared = !crate::boot_unsettled::resume_live(&node, &entry);
+        let kept = crate::boot_unsettled::resume_live(&node, &other);
+        drop(incus);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(cleared, "the owner's stop takes it off");
+        assert!(kept, "another service's is kept");
     }
 
     #[test]
