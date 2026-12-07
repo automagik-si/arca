@@ -365,6 +365,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "arca-storage"
+version = "0.89.0"
+dependencies = [
+ "arca-witness",
+ "base64 0.23.1",
+ "ed25519-dalek 2.2.0",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "arca-store"
 version = "0.89.0"
 dependencies = [

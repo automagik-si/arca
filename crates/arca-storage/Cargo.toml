@@ -1,0 +1,19 @@
+[package]
+name = "arca-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+arca-witness.workspace = true
+rustix = { workspace = true, features = ["fs", "net"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+
+[lints]
+workspace = true

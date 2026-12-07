@@ -1,0 +1,294 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{NodeId, StorageError, VolumeId, VolumeSpec};
+
+const MAX_MINOR: u32 = (1 << 20) - 1;
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct NvmeThinPool {
+    pub vg: String,
+    pub thin_pool: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct DrbdNodeSpec {
+    pub node_id: NodeId,
+    pub drbd_node_id: u32,
+    pub hostname: String,
+    pub stor_addr: IpAddr,
+    pub mesh_addr: Option<IpAddr>,
+    pub diskless_tiebreaker: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DrbdLvmConfig {
+    pub thin_pools: Vec<NvmeThinPool>,
+    pub nodes: Vec<DrbdNodeSpec>,
+    pub state_dir: PathBuf,
+    pub res_dir: PathBuf,
+    pub base_minor: u32,
+    pub max_minor: u32,
+    pub base_port: u16,
+    pub max_port: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrbdVolumeBinding {
+    pub vg: String,
+    pub thin_pool: String,
+    pub lv: String,
+    pub minor: u32,
+    pub port: u16,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RegistryEntry {
+    pub(super) binding: DrbdVolumeBinding,
+    pub(super) ready: bool,
+}
+
+pub(super) type Registry = BTreeMap<VolumeId, RegistryEntry>;
+
+impl DrbdLvmConfig {
+    pub(super) fn validate(&self, local: &NodeId) -> Result<usize, StorageError> {
+        if self.base_minor > self.max_minor
+            || self.max_minor > MAX_MINOR
+            || self.base_port == 0
+            || self.base_port > self.max_port
+        {
+            return Err(StorageError::InvalidInput("DRBD allocation ranges"));
+        }
+        let mut vgs = BTreeSet::new();
+        if self.thin_pools.is_empty()
+            || self.thin_pools.iter().any(|pool| {
+                !valid_lvm_name(&pool.vg, 63)
+                    || !valid_lvm_name(&pool.thin_pool, 63)
+                    || !vgs.insert(&pool.vg)
+            })
+        {
+            return Err(StorageError::InvalidInput("per-NVMe LVM thin pools"));
+        }
+        if self
+            .nodes
+            .iter()
+            .filter(|node| !node.diskless_tiebreaker)
+            .count()
+            < 2
+        {
+            return Err(StorageError::InvalidInput(
+                "DRBD topology needs at least two data nodes",
+            ));
+        }
+        let mut ids = BTreeSet::new();
+        let mut drbd_ids = BTreeSet::new();
+        let mut hostnames = BTreeSet::new();
+        let mut ips = BTreeSet::new();
+        let storage_v4 = self.nodes[0].stor_addr.is_ipv4();
+        let mesh_family = self
+            .nodes
+            .iter()
+            .find_map(|node| node.mesh_addr.map(|ip| ip.is_ipv4()));
+        for node in &self.nodes {
+            if !valid_hostname(&node.hostname)
+                || node.drbd_node_id > 31
+                || !ids.insert(&node.node_id)
+                || !drbd_ids.insert(node.drbd_node_id)
+                || !hostnames.insert(node.hostname.to_ascii_lowercase())
+                || node.stor_addr.is_ipv4() != storage_v4
+                || !valid_unicast(node.stor_addr)
+                || !ips.insert(node.stor_addr.to_canonical())
+                || node.mesh_addr.is_some_and(|ip| {
+                    !valid_unicast(ip)
+                        || Some(ip.is_ipv4()) != mesh_family
+                        || !ips.insert(ip.to_canonical())
+                })
+            {
+                return Err(StorageError::InvalidInput(
+                    "invalid or duplicate DRBD node topology",
+                ));
+            }
+        }
+        self.nodes
+            .iter()
+            .position(|node| &node.node_id == local)
+            .ok_or(StorageError::InvalidInput(
+                "local node missing from DRBD topology",
+            ))
+    }
+
+    pub(super) fn validate_registry(&self, registry: &Registry) -> Result<(), StorageError> {
+        let mut minors = BTreeSet::new();
+        let mut ports = BTreeSet::new();
+        for (id, entry) in registry {
+            let binding = &entry.binding;
+            if binding.lv != lv_name(id)
+                || !self
+                    .thin_pools
+                    .iter()
+                    .any(|pool| pool.vg == binding.vg && pool.thin_pool == binding.thin_pool)
+                || !(self.base_minor..=self.max_minor).contains(&binding.minor)
+                || !(self.base_port..=self.max_port).contains(&binding.port)
+                || !minors.insert(binding.minor)
+                || !ports.insert(binding.port)
+            {
+                return Err(StorageError::Persistence(
+                    "invalid or conflicting DRBD binding",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn allocate(
+        &self,
+        registry: &Registry,
+        id: &VolumeId,
+        spec: &VolumeSpec,
+    ) -> Result<DrbdVolumeBinding, StorageError> {
+        let pool = if let Some(hint) = &spec.pool_hint {
+            self.thin_pools
+                .iter()
+                .find(|pool| *hint == pool.vg || *hint == format!("{}/{}", pool.vg, pool.thin_pool))
+                .ok_or(StorageError::InvalidInput("unknown LVM thin pool hint"))?
+        } else {
+            let mut pools: Vec<_> = self.thin_pools.iter().collect();
+            pools.sort_unstable();
+            // Stable FNV-1a routing keeps unhinted placement independent of list order.
+            let hash = id
+                .as_str()
+                .bytes()
+                .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+                });
+            pools[(hash % pools.len() as u64) as usize]
+        };
+        let minors: BTreeSet<_> = registry.values().map(|entry| entry.binding.minor).collect();
+        let ports: BTreeSet<_> = registry.values().map(|entry| entry.binding.port).collect();
+        let minor = (self.base_minor..=self.max_minor)
+            .find(|minor| !minors.contains(minor))
+            .ok_or(StorageError::AllocationExhausted)?;
+        let port = (self.base_port..=self.max_port)
+            .find(|port| !ports.contains(port))
+            .ok_or(StorageError::AllocationExhausted)?;
+        Ok(DrbdVolumeBinding {
+            vg: pool.vg.clone(),
+            thin_pool: pool.thin_pool.clone(),
+            lv: lv_name(id),
+            minor,
+            port,
+        })
+    }
+
+    pub(super) fn render(&self, resource: &str, binding: &DrbdVolumeBinding) -> String {
+        let mut config = format!(
+            "resource {resource} {{\n  protocol C;\n  options {{ quorum majority; on-no-quorum io-error; auto-promote no; }}\n  net {{ fencing resource-and-stonith; allow-two-primaries no; }}\n"
+        );
+        let mut nodes: Vec<_> = self.nodes.iter().collect();
+        nodes.sort_unstable_by_key(|node| node.drbd_node_id);
+        for node in &nodes {
+            writeln!(config, "  on {} {{", node.hostname).unwrap();
+            writeln!(config, "    device /dev/drbd{};", binding.minor).unwrap();
+            if node.diskless_tiebreaker {
+                config.push_str("    disk none;\n");
+            } else {
+                writeln!(
+                    config,
+                    "    disk /dev/{}/{};\n    meta-disk internal;",
+                    binding.vg, binding.lv
+                )
+                .unwrap();
+            }
+            writeln!(config, "    node-id {};\n  }}", node.drbd_node_id).unwrap();
+        }
+        for (index, left) in nodes.iter().enumerate() {
+            for right in &nodes[index + 1..] {
+                config.push_str("  connection {\n");
+                render_path(
+                    &mut config,
+                    left,
+                    left.stor_addr,
+                    right,
+                    right.stor_addr,
+                    binding.port,
+                );
+                if let (Some(left_ip), Some(right_ip)) = (left.mesh_addr, right.mesh_addr) {
+                    render_path(&mut config, left, left_ip, right, right_ip, binding.port);
+                }
+                config.push_str("  }\n");
+            }
+        }
+        config.push_str("}\n");
+        config
+    }
+}
+
+pub(super) fn resource_name(id: &VolumeId) -> String {
+    // drbdadm treats the unqualified resource name "all" as a wildcard.
+    format!("arca-{id}")
+}
+
+fn lv_name(id: &VolumeId) -> String {
+    format!("ws-{id}")
+}
+
+pub(super) fn valid_lvm_name(name: &str, max_len: usize) -> bool {
+    (1..=max_len).contains(&name.len())
+        && !name.starts_with('-')
+        && !matches!(name, "." | "..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+_.-".contains(&b))
+}
+
+fn valid_hostname(name: &str) -> bool {
+    name.len() <= 63
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn valid_unicast(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_loopback()
+        && ip != IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
+}
+
+fn render_path(
+    config: &mut String,
+    left: &DrbdNodeSpec,
+    left_ip: IpAddr,
+    right: &DrbdNodeSpec,
+    right_ip: IpAddr,
+    port: u16,
+) {
+    config.push_str("    path {\n");
+    for (node, addr) in [(left, left_ip), (right, right_ip)] {
+        let family = if addr.is_ipv6() { "ipv6" } else { "ipv4" };
+        writeln!(
+            config,
+            "      host {} address {} {};",
+            node.hostname,
+            family,
+            SocketAddr::new(addr, port)
+        )
+        .unwrap();
+    }
+    config.push_str("    }\n");
+}

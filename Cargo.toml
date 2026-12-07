@@ -31,6 +31,7 @@ arca-postgres = { path = "crates/arca-postgres" }
 arca-providers = { path = "crates/arca-providers" }
 arca-reconcile = { path = "crates/arca-reconcile" }
 arca-runners = { path = "crates/arca-runners" }
+arca-storage = { path = "crates/arca-storage" }
 arca-store = { path = "crates/arca-store" }
 arca-vm = { path = "crates/arca-vm" }
 arca-vmimport = { path = "crates/arca-vmimport" }
