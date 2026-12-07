@@ -285,7 +285,7 @@ fn valid_lvm_name(name: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"+_.-".contains(&b))
 }
 
-pub(super) fn valid_lv_name(name: &str, max_len: usize) -> bool {
+pub fn valid_lv_name(name: &str, max_len: usize) -> bool {
     const LVM_RESERVED_SUBSTRINGS: &[&str] = &[
         "_tmeta", "_tdata", "_rimage", "_mlog", "_cdata", "_cmeta", "_pmspare", "_vorigin",
         "_corig", "_iorig", "_mimage", "_rmeta", "_vdata", "_wcorig", "_cpool", "_cvol", "_imeta",

@@ -91,7 +91,7 @@ impl SnapshotName {
     }
 }
 
-pub(crate) fn valid_identifier(s: &str) -> bool {
+pub fn valid_identifier(s: &str) -> bool {
     s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
