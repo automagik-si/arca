@@ -1409,6 +1409,56 @@ fn a_stopped_instance_started_while_it_is_reconfigured_keeps_its_boot_unsettled(
     assert!(!boot_unsettled(&rig));
 }
 
+/// Astra round 6 #1: a write the node reports refused may still have reached Incus, and a stopped instance an ordinary
+/// `instance_start` starts meanwhile boots what was there then. The record is put back, but the boot is in doubt: the
+/// mark stays. One still positively stopped after the record was put back is as it was before.
+#[test]
+fn a_refused_reconfigure_of_an_instance_started_meanwhile_keeps_its_boot_unsettled() {
+    let key = common::SkKey::from_seed(75);
+    let rig = node(&key);
+    let mut template = first_template();
+    template["env"]["MODE"] = json!("two");
+    rig.template("app", template.clone());
+    let power_read = reads_to_power_read(&rig, &key);
+    // Stopped at that read; every read after it (the node's write, the put back, the read after it) finds it started.
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake.set_reject_patch("/1.0/instances/app");
+    rig.fake.started_after_reads(PROJECT, "app", power_read);
+    let refused = approve_and_run(&rig, &key, &proposed).expect_err("the write is refused");
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("the change was not applied")
+            && message.contains("record is as it was")
+            && message.contains("stays marked unsettled"),
+        "{message}"
+    );
+    assert_eq!(
+        instance(&rig, "app")["config"]["environment.MODE"],
+        "one",
+        "the record and the config are as they were"
+    );
+    assert!(
+        boot_unsettled(&rig),
+        "a start between the power read and the put back never undoes the mark"
+    );
+
+    // On a node of its own, positively stopped before the write and after the record was put back: as it was.
+    let key = common::SkKey::from_seed(76);
+    let rig = node(&key);
+    rig.template("app", template);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake.set_reject_patch("/1.0/instances/app");
+    let refused = approve_and_run(&rig, &key, &proposed).expect_err("the write is refused");
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("the service was not changed") && !message.contains("stays marked"),
+        "{message}"
+    );
+    assert!(!boot_unsettled(&rig));
+}
+
 /// Astra round 5 #2: a guest that says it is ready reads `Ready` right after its restart. That restart is confirmed:
 /// no rollback, no second start, and the boot settles.
 #[test]

@@ -1244,7 +1244,9 @@ impl ServiceHandler {
         };
         let outcome = run.go(seen);
         match run.settle.get() {
-            Settle::Settled => mark.settle(),
+            Settle::Settled => {
+                mark.settle();
+            }
             Settle::AsBefore => mark.undo(),
             Settle::Keep => {}
         }
@@ -1351,16 +1353,26 @@ impl ServiceHandler {
                 _ => "the node did not apply it".to_string(),
             };
             let restored = put_back();
-            // Nothing was restarted: put back, the boot and the config are what they were.
-            if restored {
+            // A write that reports an error may still have reached Incus (the node reconciles the instance before its
+            // save can fail), and an instance started meanwhile booted what was there then. Only a record put back on
+            // the same instance, found stopped before and positively `Stopped` after, left nothing in a boot: a live
+            // one, or one not read, keeps the mark until a later change settles it.
+            let undone = restored && still_stopped(&changer, &seen);
+            if undone {
                 mark.undo();
             }
-            journal.step("apply", false, json!({ "restored": restored }));
+            journal.step(
+                "apply",
+                false,
+                json!({ "restored": restored, "bootAsBefore": undone }),
+            );
             journal.step("end", false, json!({ "restored": restored }));
             return Err(refused(format!(
                 "update service {name}: noNewPrivileges was not applied: {said_so}. {}",
-                if restored {
+                if undone {
                     "The service's record is as it was. Nothing was changed"
+                } else if restored {
+                    "The service's record is as it was, but its running boot may hold the setting that was not applied: it stays marked unsettled until a later change settles it"
                 } else {
                     "The service's record could not be put back: service_status shows what it says"
                 }
@@ -1370,19 +1382,14 @@ impl ServiceHandler {
         // A failed restart may have booted the new setting before the read after it failed: the mark stays.
         if was_running && let Err(error) = changer.change(&seen, StateAction::Restart) {
             let restored = put_back();
-            let running = changer
-                .read(&config.project, &config.instance)
-                .map(|state| state.is_live())
-                .unwrap_or(false);
-            let started = running
-                || changer
-                    .read(&config.project, &config.instance)
-                    .and_then(|state| changer.change(&state, StateAction::Start))
-                    .is_ok();
+            // One read decides: live is running, and only a positively `Stopped` instance is started. Any other
+            // status, or a read that fails, is not told as either.
+            let after = Power::recovered(&changer, &config.project, &config.instance);
+            let started = after == Power::Live;
             journal.step(
                 "restart",
                 false,
-                json!({ "restored": restored, "running": started }),
+                json!({ "restored": restored, "running": started, "power": after.word() }),
             );
             journal.step("end", false, json!({ "restored": restored }));
             return Err(refused(format!(
@@ -1393,11 +1400,7 @@ impl ServiceHandler {
                 } else {
                     "The service's record could not be put back: service_status shows what it says."
                 },
-                if started {
-                    "The service is running."
-                } else {
-                    "The service is stopped: instance_start starts it."
-                },
+                after.sentence(),
             )));
         }
         journal.step("restart", true, json!({ "restarted": was_running }));
@@ -1489,18 +1492,23 @@ impl ServiceHandler {
         // Found stopped, it was not restarted: an ordinary start between the first read and the write would have booted
         // the setting from before, so only an instance still positively stopped after the write takes the key at its
         // next start. Started meanwhile, or not read, it keeps the mark until a later change settles it.
-        let started_meanwhile = !was_running
-            && !changer
-                .read(&config.project, &config.instance)
-                .is_ok_and(|state| state.is_stopped());
+        // A read that fails, or a status that is neither (`Frozen`, `Starting`, `Stopping`), keeps the mark too, but
+        // is told as not known, never as a start.
+        let after = (!was_running).then(|| Power::of(&changer, &config.project, &config.instance));
+        let started_meanwhile = after == Some(Power::Live);
+        let unknown_meanwhile = after == Some(Power::Unknown);
         journal.step(
             "end",
             true,
-            json!({ "noNewPrivileges": wanted, "startedMeanwhile": started_meanwhile }),
+            json!({
+                "noNewPrivileges": wanted,
+                "startedMeanwhile": started_meanwhile,
+                "stateUnknown": unknown_meanwhile,
+            }),
         );
         // Restarted on it and healthy, or positively stopped before and after the write: the key is the boot's. Nothing
         // else of the config was read back, so an earlier change's doubt stays.
-        if !started_meanwhile {
+        if !started_meanwhile && !unknown_meanwhile {
             mark.undo();
         }
         Ok(json!({
@@ -1519,12 +1527,77 @@ impl ServiceHandler {
                 },
                 if started_meanwhile {
                     "; it was started while it was changed, so it may run the setting from before until it is restarted"
+                } else if unknown_meanwhile {
+                    "; its state after the change could not be told, so it may run the setting from before if it was started meanwhile: service_status shows how it is"
                 } else {
                     ""
                 },
             ),
         }))
     }
+}
+
+/// An instance's power as one read tells it: live (`Running` or `Ready`), positively `Stopped`, or not known (a read
+/// that failed, or any other status).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Power {
+    Live,
+    Stopped,
+    Unknown,
+}
+
+impl Power {
+    pub(crate) fn of(changer: &StateChanger, project: &str, instance: &str) -> Power {
+        match changer.read(project, instance) {
+            Ok(state) if state.is_live() => Power::Live,
+            Ok(state) if state.is_stopped() => Power::Stopped,
+            _ => Power::Unknown,
+        }
+    }
+
+    /// After a failed restart: one read decides, and only a positively `Stopped` instance is started. Answers the power
+    /// it ends at: [`Power::Live`] once a start is confirmed, [`Power::Stopped`] when the start failed.
+    pub(crate) fn recovered(changer: &StateChanger, project: &str, instance: &str) -> Power {
+        match changer.read(project, instance) {
+            Ok(state) if state.is_live() => Power::Live,
+            Ok(state) if state.is_stopped() => {
+                if changer.change(&state, StateAction::Start).is_ok() {
+                    Power::Live
+                } else {
+                    Power::Stopped
+                }
+            }
+            _ => Power::Unknown,
+        }
+    }
+
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Power::Live => "running",
+            Power::Stopped => "stopped",
+            Power::Unknown => "unknown",
+        }
+    }
+
+    pub(crate) fn sentence(self) -> &'static str {
+        match self {
+            Power::Live => "The service is running.",
+            Power::Stopped => "The service is stopped: instance_start starts it.",
+            Power::Unknown => {
+                "Its power state could not be told: service_status shows how it is, and instance_start starts it if it is stopped."
+            }
+        }
+    }
+}
+
+/// Whether the instance found as `seen` was positively `Stopped` then and is, read now, the same instance and still
+/// positively `Stopped`: then nothing booted since a write that may have reached it. A read that fails, another
+/// instance under the name, or any other status is not.
+pub(crate) fn still_stopped(changer: &StateChanger, seen: &InstanceState) -> bool {
+    seen.is_stopped()
+        && changer
+            .read(&seen.project, &seen.name)
+            .is_ok_and(|now| now.is_stopped() && now.uuid == seen.uuid && now.kind == seen.kind)
 }
 
 struct KeyUpdate<'a> {
@@ -1885,11 +1958,38 @@ impl Run<'_> {
             .map_err(|error| Failure::of("start", &error))
     }
 
+    /// Starts the old version again when it ran before the update. The cached state is not trusted: a stop Incus
+    /// finished whose confirmation read failed leaves it saying live, so the instance is read now, and only the same
+    /// instance found live counts as running again. Found positively `Stopped`, it is started; anything else, a read
+    /// that fails or another instance under the name included, is a failure the answer reports.
     fn start_again(&self, instance: &mut InstanceState) -> Result<(), Failure> {
-        if self.was_running && !instance.is_live() {
-            self.started(instance)?;
+        if !self.was_running {
+            return Ok(());
         }
-        Ok(())
+        let now = self
+            .changer
+            .read(&instance.project, &instance.name)
+            .map_err(|error| Failure::of("start", &error))?;
+        if now.uuid != instance.uuid || now.kind != instance.kind {
+            return Err(Failure::said(
+                "start",
+                "the instance was recreated since it was read".to_string(),
+            ));
+        }
+        *instance = now;
+        if instance.is_live() {
+            return Ok(());
+        }
+        if !instance.is_stopped() {
+            return Err(Failure::said(
+                "start",
+                format!(
+                    "its instance is {}, neither running nor stopped",
+                    instance.status.to_lowercase()
+                ),
+            ));
+        }
+        self.started(instance)
     }
 
     /// Stops the instance, or finds it stopped. Either way it runs nothing now, so its hung mark goes (Rule 82).

@@ -1229,6 +1229,52 @@ fn vm_pin_update_rejects_malformed_digest_without_writing() {
     assert!(!rig.dir.join("service-updates.jsonl").exists());
 }
 
+/// Astra round 6 #5: a VM whose guest says it is ready reads `Ready` after each restart. The pin's health window takes
+/// it as running: the update goes through with no rollback, and a rollback's own health window takes it too.
+#[test]
+fn vm_pin_update_takes_a_ready_vm_as_running_in_both_health_windows() {
+    let rig = pin_update_rig(true, true);
+    rig.fake.ready_after_start(PROJECT, "p1");
+    let actions = rig.fake.state_actions(PROJECT, "p1").len();
+    let digest = format!("registry.example/runner@sha256:{}", "2".repeat(64));
+    let result = vm_pin_update(&rig, &digest).expect("a Ready VM is healthy");
+    assert_eq!(result["updated"], true);
+    assert_eq!(result["restarted"], true);
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "p1")[actions..],
+        ["restart"]
+    );
+    assert_eq!(instance(&rig, "p1")["status"], "Ready");
+    assert!(!arca::boot_unsettled::unsettled(
+        &rig.cfg,
+        &arca_kernel::desired::EntryId("service-p1".into())
+    ));
+
+    // The next pin's boot exits during its health window: the rollback restarts it on the old settings, where it reads
+    // `Ready` again, and that is a confirmed rollback.
+    let record = entry(&rig, "service-p1").config;
+    let old = vm_settings_file(&rig);
+    let actions = rig.fake.state_actions(PROJECT, "p1").len();
+    rig.fake.exit_after_next_start(PROJECT, "p1", 2, "exited");
+    let next = format!("registry.example/runner@sha256:{}", "3".repeat(64));
+    let error = vm_pin_update(&rig, &next).unwrap_err();
+    let (code, message) = error.refusal().expect("update refusal");
+    assert_eq!(code, "rolled_back", "{message}");
+    assert_eq!(entry(&rig, "service-p1").config, record);
+    assert_eq!(vm_settings_file(&rig), old);
+    assert_eq!(instance(&rig, "p1")["status"], "Ready");
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "p1")[actions..],
+        ["restart", "start", "restart"]
+    );
+    let rows = vm_pin_journal(&rig.dir.join("service-updates.jsonl"));
+    assert!(
+        rows.iter()
+            .any(|row| row["step"] == "restore health" && row["ok"] == true),
+        "{rows:?}"
+    );
+}
+
 #[test]
 fn vm_pin_update_rolls_back_a_vm_that_stops_during_health_check() {
     let rig = pin_update_rig(true, true);

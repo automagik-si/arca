@@ -332,7 +332,7 @@ impl GuestSecrets {
                 "the workspace UUID changed; nothing was written",
             ));
         }
-        if !power.is_running() {
+        if !power.is_live() {
             return Ok(Vec::new());
         }
         if repository_only

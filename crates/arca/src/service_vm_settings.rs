@@ -260,7 +260,7 @@ impl<'a> Guest<'a> {
     fn check_health(&self, seconds: u64, pace: Duration) -> Result<(), CallError> {
         stays_running(seconds, pace, || {
             self.power().is_ok_and(|state| {
-                state.is_running()
+                state.is_live()
                     && state.uuid == self.initial.uuid
                     && state.kind == self.initial.kind
             })

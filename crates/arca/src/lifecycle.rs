@@ -736,7 +736,8 @@ impl InstanceLifecycle {
         };
         if workspace.is_none()
             && action != StateAction::Stop
-            && done.state.status == "Running"
+            // A guest that says it is ready (`Ready`) runs: its secrets are written as for one `Running`.
+            && done.state.is_live()
             && let Some(after_start) = &self.after_start
         {
             let followed = after_start(project, instance);
@@ -802,8 +803,9 @@ impl InstanceLifecycle {
             was: None,
         })?;
         let named = format!("the instance {instance} in project {project}");
+        // `Ready` is a running guest that says it is ready: it is taken as `Running` throughout.
         let (send, changed_words, outcome) = match (action, seen.status.as_str()) {
-            (StateAction::Start, "Running") => {
+            (StateAction::Start, "Running" | "Ready") => {
                 return Ok(Done {
                     message: format!("{named} is already running; nothing was started"),
                     state: seen,
@@ -822,10 +824,10 @@ impl InstanceLifecycle {
             (StateAction::Start, "Stopped") => {
                 (StateAction::Start, format!("started {named}"), "started")
             }
-            (StateAction::Stop, "Running") => {
+            (StateAction::Stop, "Running" | "Ready") => {
                 (StateAction::Stop, format!("stopped {named}"), "stopped")
             }
-            (StateAction::Restart, "Running") => (
+            (StateAction::Restart, "Running" | "Ready") => (
                 StateAction::Restart,
                 format!("restarted {named}"),
                 "restarted",
@@ -949,7 +951,7 @@ impl InstanceLifecycle {
                             .read(&seen.project, &seen.name)
                             .or_else(|_| changer.read(&seen.project, &seen.name));
                         match now {
-                            Ok(state) if state.is_running() => {
+                            Ok(state) if state.is_live() => {
                                 return Ok(Done {
                                     state,
                                     changed: true,
@@ -1077,7 +1079,7 @@ impl InstanceLifecycle {
         let now = changer.read(&seen.project, &seen.name);
         // Something else started it meanwhile: it runs, which is what the owner asked for.
         if let Ok(state) = now.as_ref()
-            && state.is_running()
+            && state.is_live()
             && state.uuid == seen.uuid
         {
             return Ok(Done {

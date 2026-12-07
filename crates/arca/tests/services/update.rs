@@ -1535,6 +1535,111 @@ fn a_stopped_service_started_while_its_key_changes_keeps_its_boot_unsettled() {
     assert!(!unsettled(&rig));
 }
 
+/// Astra round 6 #1: a key write the node reports refused may still have reached Incus, and a stopped service an
+/// ordinary `instance_start` starts meanwhile boots what was there then. The record is put back, but the boot is in
+/// doubt: the mark stays. A service still positively stopped after the record was put back is as it was.
+#[test]
+fn a_refused_key_write_on_a_service_started_meanwhile_keeps_its_boot_unsettled() {
+    let unsettled =
+        |rig: &Rig| arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-app".into()));
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let reads = |rig: &Rig| {
+        rig.fake
+            .requests()
+            .iter()
+            .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+            .count()
+    };
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = bare_rig(&up);
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    // A frozen instance is refused at the key change's power read, so that call's reads end there.
+    rig.fake.set_instance_status(PROJECT, "app", "Frozen");
+    let before = reads(&rig);
+    update(&rig, json!({ "name": "app", "digest": DIGEST })).expect_err("frozen");
+    let power_read = u32::try_from(reads(&rig) - before).expect("a count");
+    // Stopped at that read; every read after it finds it started. Incus refuses the instance's config write.
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    rig.fake.set_reject_patch("/1.0/instances/app");
+    rig.fake.started_after_reads(PROJECT, "app", power_read);
+    let refused = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect_err("refused");
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("not applied")
+            && message.contains("record is as it was")
+            && message.contains("stays marked unsettled"),
+        "{message}"
+    );
+    assert!(!record_flag(&rig));
+    assert!(
+        unsettled(&rig),
+        "a start between the power read and the put back never undoes the mark"
+    );
+
+    // On a node of its own, positively stopped before the write and after the put back: as it was, settled.
+    let rig = bare_rig(&up);
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    rig.fake.set_reject_patch("/1.0/instances/app");
+    let refused = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect_err("refused");
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("Nothing was changed") && !message.contains("stays marked"),
+        "{message}"
+    );
+    assert!(!record_flag(&rig));
+    assert!(!unsettled(&rig));
+}
+
+/// Astra round 6 #4: an update of a `Ready` service whose stop Incus finished, but whose read after the stop failed,
+/// holds a cached `Ready` that is no longer true. Its recovery reads the instance again: found stopped, it is started,
+/// so the service is not left stopped behind an answer that says nothing changed.
+#[test]
+fn a_ready_service_whose_stop_was_not_confirmed_is_started_again() {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let state = "/1.0/instances/app/state";
+    // The instance reads an update makes from `from` on, up to its first state change: the stop.
+    let reads_to_stop = |rig: &Rig, from: usize| {
+        rig.fake.requests()[from..]
+            .iter()
+            .take_while(|request| !(request.method == "PUT" && request.path.starts_with(state)))
+            .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+            .count()
+    };
+    let up = Arc::new(AtomicBool::new(true));
+    let probe = bare_rig(&up);
+    probe.fake.ready_after_start(PROJECT, "app");
+    probe.fake.set_instance_status(PROJECT, "app", "Ready");
+    let from = probe.fake.requests().len();
+    update(&probe, json!({ "name": "app", "digest": NEW })).expect("the update runs");
+    let reads = u32::try_from(reads_to_stop(&probe, from)).expect("a count");
+
+    // On a node of its own: the same reads, then the stop, whose read after it fails once.
+    let rig = bare_rig(&up);
+    rig.fake.ready_after_start(PROJECT, "app");
+    rig.fake.set_instance_status(PROJECT, "app", "Ready");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    rig.fake.pass_reads(&path, reads);
+    rig.fake.fail_reads(&path, 1, 500);
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    assert_eq!(code, "refused", "{message}");
+    assert!(
+        message.contains("stop failed")
+            && message.contains("Nothing was changed")
+            && !message.contains("could not be started again"),
+        "{message}"
+    );
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["stop".to_string(), "start".to_string()],
+        "the stopped service is started again"
+    );
+    assert_eq!(instance(&rig)["status"], "Ready");
+    assert!(rig.fake.rebuilds(PROJECT, "app").is_empty(), "no rebuild");
+}
+
 /// Astra round 5 #2 and Neon N2: a guest that says it is ready reads `Ready` after each start. The key's restart is
 /// confirmed on it, and the rollback after a failed health check restarts it (Incus refuses to start a live instance),
 /// so the old setting is booted and the boot is as it was.

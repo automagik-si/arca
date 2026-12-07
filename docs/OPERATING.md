@@ -1235,7 +1235,9 @@ the service already runs. When the template and the service differ, that call ch
 record, writes `raw.lxc` into the instance and **restarts it if it runs, which interrupts it**. The setting takes effect
 at the next start, so a stopped service has it from then and is not restarted; one an `instance_start` started while
 the key was written may run the old setting, so its boot stays marked unsettled (see **Replica signals**) and the
-answer says it may run the setting from before until it is restarted. The image and the data volume are not
+answer says it may run the setting from before until it is restarted. When the read after the write fails, or finds
+the instance neither live nor `Stopped`, the mark stays too, and the answer and the journal (`stateUnknown: true`, not
+`startedMeanwhile`) say its state could not be told rather than that it was started. The image and the data volume are not
 touched and nothing is rebuilt. After the restart the call runs the same health check as a digest update and honours
 `timeoutSeconds`. If the write is refused, the restart fails or the service does not come back healthy, the old setting
 is put back in the record and in the instance's config. The service is restarted again, and the answer says so
@@ -2287,7 +2289,10 @@ it runs (`Running` or `Ready`), and reads the instance's config back. An instanc
 refuses the call with no secret file left behind), and settled only by a restart confirmed live, or by an instance
 found `Stopped` before the write and still `Stopped` after it, whose config reads back as applied (see **Replica
 signals**). An instance an `instance_start` started between the two keeps the mark, and the answer says it may run its
-config from before until it is restarted. The answer carries `reconfigured`, the `changes` it applied, `restarted`, `running`, and
+config from before until it is restarted; one the final read cannot tell (a failed read, or a status that is neither
+live nor `Stopped`) keeps it as well, and is journalled `stateUnknown: true` rather than `startedMeanwhile`. The
+`read back` journal line's `settled` says whether the settlement was written to the boot record, not only whether it
+was due. The answer carries `reconfigured`, the `changes` it applied, `restarted`, `running`, and
 `readBack: {matches, differs}`, where `differs` names the keys (or `raw.lxc`) whose value Incus holds is not what was
 applied, never a value. A write the node refuses, or a restart that fails, puts the old record back and starts the
 service again, and the answer says so. Each step is a line in `service-updates.jsonl` with key and secret names only.
@@ -3048,25 +3053,35 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
     positively `Stopped` before the write and again after it, and its config read back exactly as applied (a
     reconfigure, or an update `withTemplate` that wrote the template's settings): settled, whatever an earlier change
     left;
-  - or when nothing of the change reached the boot (a write the node refused and put back, a stale record), it was put
-    back whole and restarted on the old config (or left stopped), or it ended well without a whole read back (an update
+  - or when nothing of the change reached the boot (a stale record; a write the node refused and put back on an
+    instance found positively `Stopped` before the write and again, as the same instance, after the record was put
+    back), it was put back whole and restarted on the old config (or left stopped), or it ended well without a whole read back (an update
     to a digest alone, a `noNewPrivileges` change restarted and healthy or still `Stopped` after the write, a virtual
     machine's pin or settings): the entry is then as it was before the change, settled only if it was settled then.
 
   Everything else keeps it: an instance found `Stopped` that is not positively `Stopped` after the write (an ordinary
-  `instance_start` in between boots the config from before, and a status that cannot be read proves nothing); a
+  `instance_start` in between boots the config from before, and a status that cannot be read proves nothing); a write
+  the node reported refused on an instance that was live, or that is not positively `Stopped` after the record was put
+  back (the node reconciles Incus before its save can fail, so a reported refusal may still have reached the instance);
+  a
   restart that failed, even one Incus finished before the read after it failed (the record
   and config put back, but the process may have booted the new config); a final `read back` that failed or differs
   (`readBack.matches: false`); a rollback whose restart failed (`restarted: false` in the journal's `end`), whose
   record could not be put back, or that did not finish; and an Arca that stopped in the middle, since the mark was
   synced to disk before the first write. It stays until a later change settles it. A record file that is there and is
   not a private (`0600`) regular file, is a link, a directory or a FIFO, cannot be read, is larger than 4 MiB, does
-  not parse, lacks one of its three fields or lists one entry id twice counts every service as unsettled; the next change written over it keeps that doubt for every service
+  not parse, is not one JSON object (a positional array of the three values is refused), lacks one of its three
+  fields, names one of them twice or lists one entry id twice counts every service as unsettled; the next change written over it keeps that doubt for every service
   (`"unlisted": true`) and lists each one settled since as `false`. Reading it costs one small file per check.
   A reconfigure refuses an instance that is neither `Stopped` nor live (`Running` or `Ready`), such as `Frozen`,
   `Starting`, `Stopping` or `Error`, before it writes anything, and restarts a `Ready` one as it does a `Running` one;
   a start or restart that ends at `Ready` is confirmed as one that ends at `Running`, and a rollback restarts (never
-  starts) a `Ready` instance.
+  starts) a `Ready` instance. The public `instance_start`, `instance_stop` and `instance_restart` take a `Ready`
+  instance as running too: a start that ends at `Ready` writes a virtual machine's stored secrets, a start of one
+  already `Ready` changes nothing and writes them again, and a virtual machine's pin update counts `Ready` as running
+  in its health windows. An update whose recovery starts the old version again reads the instance first and starts it
+  only when it is the same instance and positively `Stopped`; a recovery after a failed restart decides from one read
+  and starts only a `Stopped` instance, saying so when its state cannot be told.
 - The bound Incus instance's `devices` and `expanded_devices` are both present and agree. Each device is a `disk`,
   `nic`, `proxy` or `none`.
 - Each NIC is software alone and has no `acceleration` other than `none`. `sriov`, `vdpa`, an empty or unknown value,

@@ -23,8 +23,9 @@
 //! service's entry id, never its name, so two tenants' services of one name never settle each other. It is never
 //! rotated, so other services' activity cannot age a mark out, and reading it costs one small file per call.
 //!
-//! A file that is there and is not a private (`0600`) regular file, cannot be read, is too large, does not parse, lacks
-//! a field or lists an entry twice says nothing that can be trusted: every entry reads unsettled. The next write over it keeps that doubt (`unlisted: true`,
+//! A file that is there and is not a private (`0600`) regular file, cannot be read, is too large, does not parse, is not
+//! one object (a positional array is refused), lacks a field, names one twice or lists an entry twice says nothing that
+//! can be trusted: every entry reads unsettled. The next write over it keeps that doubt (`unlisted: true`,
 //! which every entry not listed takes) and lists each entry settled since with `false`.
 
 use std::collections::BTreeMap;
@@ -49,17 +50,69 @@ const MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// The only version this node reads and writes.
 const VERSION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Read only from a JSON object with exactly these three named fields, each once (see its [`Deserialize`]); serde's
+/// derived reader would also take a positional array such as `[1, {}, false]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct State {
     version: u32,
     /// Each listed entry: `true` while its boot may not be its config, `false` when it was settled after a file that
     /// could not be trusted (only while `unlisted` is true). An entry listed twice makes the whole file untrusted.
-    #[serde(deserialize_with = "entries_once")]
     entries: BTreeMap<String, bool>,
     /// What an entry that is not listed reads: `false`, unless the file was replaced after it could not be trusted.
     /// Required: a file without it cannot say whether the entries it does not list were in doubt.
     unlisted: bool,
+}
+
+/// A map only: every field named, each once, none other. An array, a missing field, a field twice or an unknown one is
+/// an error, so the file is not trusted.
+impl<'de> Deserialize<'de> for State {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<State, D::Error> {
+        struct Entries(BTreeMap<String, bool>);
+        impl<'de> Deserialize<'de> for Entries {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Entries, D::Error> {
+                entries_once(deserializer).map(Entries)
+            }
+        }
+
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = State;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an object with version, entries and unlisted, each once")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<State, A::Error> {
+                use serde::de::Error as _;
+                let (mut version, mut entries, mut unlisted) = (None, None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    let twice = match key.as_str() {
+                        "version" => version.replace(map.next_value::<u32>()?).is_some(),
+                        "entries" => entries.replace(map.next_value::<Entries>()?.0).is_some(),
+                        "unlisted" => unlisted.replace(map.next_value::<bool>()?).is_some(),
+                        _ => {
+                            return Err(A::Error::unknown_field(
+                                &key,
+                                &["version", "entries", "unlisted"],
+                            ));
+                        }
+                    };
+                    if twice {
+                        return Err(A::Error::custom(format!("the field {key} is there twice")));
+                    }
+                }
+                Ok(State {
+                    version: version.ok_or_else(|| A::Error::missing_field("version"))?,
+                    entries: entries.ok_or_else(|| A::Error::missing_field("entries"))?,
+                    unlisted: unlisted.ok_or_else(|| A::Error::missing_field("unlisted"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
 }
 
 /// The `entries` map, refusing an entry id that comes twice: serde's own map keeps the last value, so two contradicting
@@ -245,9 +298,9 @@ impl Mark {
     }
 
     /// The instance boots the config, which read back as applied: settled, whatever an earlier change left. A write
-    /// that fails leaves it marked.
-    pub(crate) fn settle(self) {
-        let _ = set(&self.dir, &self.entry, false);
+    /// that fails leaves it marked. Returns whether the settlement was written.
+    pub(crate) fn settle(self) -> bool {
+        set(&self.dir, &self.entry, false).is_ok()
     }
 
     /// Nothing of the change is in the running boot or the config: the entry is as it was before the mark. A write that
@@ -318,7 +371,10 @@ mod tests {
         again.undo();
         assert!(unsettled(&cfg, &a));
         // One that settles takes it off; one that undoes itself from a settled entry leaves it settled.
-        Mark::take(&cfg, &a).unwrap().settle();
+        assert!(
+            Mark::take(&cfg, &a).unwrap().settle(),
+            "the settlement was written"
+        );
         assert!(!unsettled(&cfg, &a));
         Mark::take(&cfg, &b).unwrap().undo();
         assert!(!unsettled(&cfg, &b));
@@ -423,6 +479,17 @@ mod tests {
             r#"{"version":1,"entries":{"service-a":false}}"#,
             // One entry twice, the last saying settled.
             r#"{"version":1,"entries":{"service-a":true,"service-a":false},"unlisted":false}"#,
+            // Astra round 6 #2: the three fields by position, not by name.
+            r#"[1,{},false]"#,
+            r#"[1,{"service-a":false},false]"#,
+            // A field twice, the last saying nothing is in doubt.
+            r#"{"version":1,"entries":{},"unlisted":true,"unlisted":false}"#,
+            r#"{"version":1,"entries":{"service-a":true},"entries":{},"unlisted":false}"#,
+            r#"{"version":1,"version":1,"entries":{},"unlisted":false}"#,
+            // Not an object at all.
+            "1",
+            "null",
+            r#""version""#,
         ] {
             let _ = fs::remove_file(&path);
             fs::write(&path, text).unwrap();
@@ -457,6 +524,21 @@ mod tests {
         assert!(Mark::take(&cfg, &id(&long)).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
         assert!(!unsettled(&cfg, &id("service-a")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Astra round 6 M2: a settlement that could not be written says so, and the entry stays marked.
+    #[test]
+    fn a_settlement_that_cannot_be_written_says_so() {
+        let (dir, cfg) = node("settle-fails");
+        let path = dir.join(BOOT_UNSETTLED_FILE);
+        let a = id("service-a");
+        let mark = Mark::take(&cfg, &a).unwrap();
+        // A directory where the file goes: the rename over it fails.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(!mark.settle());
+        assert!(unsettled(&cfg, &a));
         fs::remove_dir_all(dir).unwrap();
     }
 

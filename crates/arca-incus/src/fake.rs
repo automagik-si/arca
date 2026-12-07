@@ -5505,7 +5505,11 @@ fn service_response(shared: &Shared, request: &Request) -> Option<(u16, Vec<u8>)
         if matches!(request.method.as_str(), "POST" | "GET")
             && store.objects[index].body["type"] == "virtual-machine"
         {
-            if store.objects[index].body["status"] != "Running" {
+            // A guest that says it is ready (`Ready`) runs, and its agent answers.
+            if !matches!(
+                text_of(&store.objects[index].body, "status").as_str(),
+                "Running" | "Ready"
+            ) {
                 return Some(encoded(500, "Instance is not running"));
             }
             if service.agent_unready > 0 {
@@ -5585,7 +5589,10 @@ fn service_response(shared: &Shared, request: &Request) -> Option<(u16, Vec<u8>)
     if request.method != "POST" {
         return Some(encoded(405, "method"));
     }
-    if store.objects[index].body["status"] != "Running" {
+    if !matches!(
+        text_of(&store.objects[index].body, "status").as_str(),
+        "Running" | "Ready"
+    ) {
         return Some(encoded(400, "instance is stopped"));
     }
     let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);

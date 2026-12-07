@@ -495,6 +495,53 @@ fn a_secret_set_on_a_running_vm_applies_at_its_next_start_which_never_restarts_i
     no_open_intent(&rig);
 }
 
+/// Astra round 6 #3: a guest that says it is ready reads `Ready` once it started. A public start that ends there is a
+/// start: the stored secrets are written. A start of the machine while it is `Ready` changes nothing and writes them
+/// again.
+#[test]
+fn a_vm_whose_start_ends_at_ready_gets_its_secrets_and_a_second_start_changes_nothing() {
+    let rig = pool_rig();
+    rig.call("service_create", json!({"name":"p1","template":"pool"}))
+        .expect("create");
+    rig.call(
+        "service_secret_set",
+        json!({"name":"p1","key":"API_TOKEN","value":TOKEN}),
+    )
+    .expect("set");
+    rig.fake.ready_after_start(PROJECT, "p1");
+    let life = life(&rig, Duration::from_secs(5));
+    let done = start(&life, "p1").expect("start");
+    assert_eq!(done["status"], "Ready");
+    assert_eq!(done["changed"], true);
+    assert_eq!(
+        done["message"],
+        "started the instance p1 in project arcak-svc. Its secret (API_TOKEN) was written into the guest, in /etc/arca-secrets."
+    );
+    assert_eq!(guest_file(&rig, "p1", "API_TOKEN").as_deref(), Some(TOKEN));
+
+    let rotated = "synthetic-token-rotated-9876543210";
+    rig.call(
+        "service_secret_set",
+        json!({"name":"p1","key":"API_TOKEN","value":rotated}),
+    )
+    .expect("set again");
+    let actions = rig.fake.state_actions(PROJECT, "p1").len();
+    let again = start(&life, "p1").expect("a start of a Ready machine");
+    assert_eq!(again["changed"], false);
+    assert_eq!(again["status"], "Ready");
+    assert_eq!(
+        again["message"],
+        "the instance p1 in project arcak-svc is already running; nothing was started. Its secret (API_TOKEN) was written into the guest, in /etc/arca-secrets."
+    );
+    assert_eq!(
+        guest_file(&rig, "p1", "API_TOKEN").as_deref(),
+        Some(rotated)
+    );
+    assert_eq!(rig.fake.state_actions(PROJECT, "p1").len(), actions);
+
+    no_open_intent(&rig);
+}
+
 #[test]
 fn a_guest_agent_that_is_not_up_yet_is_waited_for_and_one_that_never_answers_is_said_in_words() {
     let rig = pool_rig();

@@ -951,17 +951,29 @@ impl ServiceHandler {
             }
             Written::Refused(why) => {
                 let restored = put_back();
-                // Put back, the instance's config is the old one and nothing was restarted. Not put back, it stays marked.
-                if restored {
+                // A write that reports an error may still have reached Incus (the node reconciles the instance before
+                // its save can fail), and an instance started meanwhile booted what was there then. Only a record put
+                // back on the same instance, found stopped before and positively `Stopped` after, left nothing in a
+                // boot: a live one, or one not read, keeps the mark until a later change settles it.
+                let undone = restored && service_update::still_stopped(&changer, &seen);
+                if undone {
                     mark.undo();
                 }
-                journal.step("apply", false, json!({ "restored": restored }));
+                journal.step(
+                    "apply",
+                    false,
+                    json!({ "restored": restored, "bootAsBefore": undone }),
+                );
                 journal.step("end", false, json!({ "restored": restored }));
                 return Err(service_refused(format!(
                     "reconfigure service {name}: the change was not applied: {why}. {}",
-                    if restored {
+                    if undone {
                         format!(
                             "The service's record is as it was, and the service was not changed.{kept}"
+                        )
+                    } else if restored {
+                        format!(
+                            "The service's record is as it was, but its running boot may hold the change that was not applied: it stays marked unsettled until a later change settles it.{kept}"
                         )
                     } else {
                         "The service's record could not be put back: service_status shows what it says"
@@ -1009,15 +1021,13 @@ impl ServiceHandler {
         // not answer): whatever is put back, the mark stays until a later change settles it.
         if was_running && let Err(error) = restart(&seen) {
             let restored = put_back();
-            let started = changer
-                .read(&config.project, &config.instance)
-                .is_ok_and(|state| {
-                    state.is_live() || changer.change(&state, StateAction::Start).is_ok()
-                });
+            // One read decides: live is running, and only a positively `Stopped` instance is started.
+            let after =
+                service_update::Power::recovered(&changer, &config.project, &config.instance);
             journal.step(
                 "restart",
                 false,
-                json!({ "restored": restored, "running": started }),
+                json!({ "restored": restored, "running": after == service_update::Power::Live, "power": after.word() }),
             );
             journal.step("end", false, json!({ "restored": restored }));
             return Err(service_refused(format!(
@@ -1032,11 +1042,7 @@ impl ServiceHandler {
                 } else {
                     "The service's record could not be put back: service_status shows what it says."
                 },
-                if started {
-                    "The service is running."
-                } else {
-                    "The service is stopped: instance_start starts it."
-                },
+                after.sentence(),
             )));
         }
         journal.step("restart", true, json!({ "restarted": was_running }));
@@ -1063,19 +1069,27 @@ impl ServiceHandler {
         // Found stopped, it was never restarted: an ordinary start between the first read and the write would have
         // booted the config from before, so only an instance still positively stopped after the write boots this one
         // next. Started meanwhile (or read as anything else), it keeps the mark until a later change settles it.
-        let started_meanwhile = !was_running && !stopped;
-        let settled = differs.is_empty() && !started_meanwhile;
+        // A status that is neither live nor stopped, or a read that failed, keeps the mark too, but is told as not known,
+        // never as a start.
+        let started_meanwhile = !was_running && running;
+        let unknown_meanwhile = !was_running && !running && !stopped;
+        // Restarted and confirmed live, or positively stopped before and after the write, with its config read back as
+        // applied: the boot is the config. A read back that failed or differs, or a start meanwhile, keeps the mark.
+        // The journal says whether the settlement was written, not only whether it was due.
+        let settles = differs.is_empty() && !started_meanwhile && !unknown_meanwhile;
+        let settled = settles && mark.settle();
         journal.step(
             "read back",
             differs.is_empty(),
-            json!({ "differs": differs, "running": running, "settled": settled }),
+            json!({
+                "differs": differs,
+                "running": running,
+                "startedMeanwhile": started_meanwhile,
+                "stateUnknown": unknown_meanwhile,
+                "settled": settled,
+            }),
         );
         journal.step("end", differs.is_empty(), json!({}));
-        // Restarted and confirmed live, or positively stopped before and after the write, with its config read back as
-        // applied: the boot is the config. A read back that failed or differs, or a start meanwhile, keeps the mark.
-        if settled {
-            mark.settle();
-        }
         let mut answer = json!({
             "reconfigured": true,
             "service": name,
@@ -1091,8 +1105,10 @@ impl ServiceHandler {
                 } else {
                     format!("its config read back differs at {}: service_status shows how it is", differs.join(", "))
                 },
-                if started_meanwhile && read.is_ok() {
+                if started_meanwhile {
                     "; it was started while it was changed, so it may run its config from before until it is restarted"
+                } else if unknown_meanwhile && read.is_ok() {
+                    "; its state after the change could not be told, so it may run its config from before if it was started meanwhile: service_status shows how it is"
                 } else {
                     ""
                 }
