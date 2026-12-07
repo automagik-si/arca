@@ -48,6 +48,20 @@ pub trait TickStore {
         points: &[Point],
         events: &[AlertEvent],
     ) -> Result<Vec<u64>, StoreError>;
+
+    /// Commits a tick and reports the elapsed monotonic time, including on failure.
+    /// Test stores can supply a deterministic duration.
+    fn timed_commit_tick(
+        &mut self,
+        at: u64,
+        points: &[Point],
+        events: &[AlertEvent],
+    ) -> (Result<Vec<u64>, StoreError>, Duration) {
+        let started = Instant::now();
+        let result = self.commit_tick(at, points, events);
+        (result, started.elapsed())
+    }
+
     fn firing(&self) -> Result<Vec<AlertEvent>, StoreError>;
     fn rollup(&mut self, now_ms: u64) -> Result<RollupReport, StoreError>;
 }
@@ -261,9 +275,7 @@ impl<S: TickStore> Engine<S> {
         let mut batch: Vec<AlertEvent> = self.queue.drain(..).collect();
         batch.extend(events);
         self.dropped += prune_orphans(&mut batch);
-        let started = Instant::now();
-        let result = self.store.commit_tick(now_ms, points, &batch);
-        let elapsed = started.elapsed();
+        let (result, elapsed) = self.store.timed_commit_tick(now_ms, points, &batch);
         let commit_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         match result {
             Ok(seqs) => {

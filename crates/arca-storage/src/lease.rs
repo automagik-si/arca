@@ -61,7 +61,7 @@ pub struct EpochState {
 
 impl EpochState {
     pub(crate) fn is_bootstrap_epoch(&self, epoch: u64) -> bool {
-        self.last_observed_epoch == 0 && (epoch == 1 || self.rebootstrap_epoch == Some(epoch))
+        self.last_observed_epoch == 0 && self.rebootstrap_epoch.unwrap_or(1) == epoch
     }
 
     pub(crate) fn is_consecutive_self_epoch(&self, epoch: u64) -> bool {

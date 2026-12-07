@@ -76,7 +76,7 @@ pub enum Response {
         current_lease: Option<SignedLease>,
         active: bool,
         /// Remaining lifetime of the grant itself, excluding any older holdover.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_zero")]
         remaining_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
@@ -101,6 +101,43 @@ pub enum Response {
     Refused {
         reason: Refusal,
     },
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Response;
+    use serde_json::json;
+
+    #[test]
+    fn conflict_omits_zero_remaining_ms_but_preserves_a_positive_budget() {
+        let mut wire = json!({
+            "outcome": "conflict",
+            "currentEpoch": 3,
+            "currentLease": null,
+            "active": false
+        });
+        for remaining_ms in [0, 1_500] {
+            let conflict = Response::Conflict {
+                current_epoch: 3,
+                current_lease: None,
+                active: false,
+                remaining_ms,
+                request_id: None,
+            };
+            if remaining_ms > 0 {
+                wire["remainingMs"] = json!(remaining_ms);
+            }
+            assert_eq!(serde_json::to_value(&conflict).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<Response>(wire.clone()).unwrap(),
+                conflict
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
