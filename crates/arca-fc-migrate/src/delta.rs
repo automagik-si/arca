@@ -1,6 +1,7 @@
 //! Snapshot-backed extent discovery and positioned staging I/O.
 #![forbid(unsafe_code)]
 
+use arca_runners::firecracker::helper::workspace::validate_block_device_path;
 use arca_storage::{
     CephRbdConfig, CommandRunner, SnapshotName, StorageError, VolumeId, drbd::valid_lv_name,
     valid_identifier,
@@ -14,7 +15,7 @@ use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{self, Seek, SeekFrom},
-    os::unix::fs::{FileExt, FileTypeExt},
+    os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -61,6 +62,10 @@ pub trait BlockDeltaTarget: Send {
     fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()>;
     fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()>;
     fn sync(&mut self) -> io::Result<()>;
+    /// The exact path that cutover must attach when staging directly on a device.
+    fn staged_device(&self) -> Option<&Path> {
+        None
+    }
     /// Close the writer and release mappings owned by the staging adapter.
     fn finish(&mut self) -> io::Result<()> {
         Ok(())
@@ -345,6 +350,9 @@ struct ThinSnapshot {
     file: Option<File>,
 }
 
+/// Snapshot a plain thin LV, or an external-metadata LV whose full contents
+/// equal the guest payload. An internal-metadata DRBD backing LV includes
+/// DRBD metadata and must never be read through this adapter.
 pub struct LvmThinDeltaSource {
     // Snapshots are private to one move and identified independently of their device paths.
     vg: String,
@@ -552,6 +560,7 @@ pub fn parse_thin_delta(
                 state = 1;
             }
             Event::Start(tag) if state == 1 && tag.name().as_ref() == "diff" => state = 2,
+            Event::Empty(tag) if state == 1 && tag.name().as_ref() == "diff" => state = 3,
             Event::Empty(tag) if state == 2 => {
                 let kind = match tag.name().as_ref() {
                     "different" | "right_only" => Some(ExtentKind::Data),
@@ -580,6 +589,7 @@ pub fn parse_thin_delta(
             Event::End(tag) if state == 2 && tag.name().as_ref() == "diff" => state = 3,
             Event::End(tag) if state == 3 && tag.name().as_ref() == "superblock" => state = 4,
             Event::Decl(_) if state == 0 => {}
+            Event::Comment(_) => {}
             Event::Eof if state == 4 => return Ok(extents),
             _ => return Err(invalid("invalid thin_delta XML structure")),
         }
@@ -589,6 +599,10 @@ pub fn parse_thin_delta(
 // Opening a staging device is deliberately separate from witness promotion.
 fn open_device(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new().read(true).write(true).open(path)?;
+    require_block_device(file)
+}
+
+fn require_block_device(file: File) -> io::Result<File> {
     if !file.metadata()?.file_type().is_block_device() {
         return Err(invalid("staging target is not a block device"));
     }
@@ -664,16 +678,23 @@ impl Drop for CephRbdDeltaTarget {
     }
 }
 
-pub struct LvmThinDeltaTarget(Option<File>);
+/// Stage into an isolated plain thin LV, or an external-metadata LV whose full
+/// size is the guest payload. Active DRBD resources must receive writes through
+/// [`BlockDeviceTarget`]. Internal-metadata DRBD backing LVs are unsuitable for
+/// raw staging even while offline.
+pub struct LvmThinDeltaTarget {
+    path: PathBuf,
+    file: Option<File>,
+}
 
 impl LvmThinDeltaTarget {
-    /// Use an isolated, active destination LV. Never write behind active DRBD.
+    /// Use an isolated, active destination LV.
     pub fn open(vg: &str, lv: &str) -> io::Result<Self> {
         lvm_name(vg)?;
         lvm_name(lv)?;
-        Ok(Self(Some(open_device(Path::new(&format!(
-            "/dev/{vg}/{lv}"
-        )))?)))
+        let path = PathBuf::from(format!("/dev/{vg}/{lv}"));
+        let file = Some(open_device(&path)?);
+        Ok(Self { path, file })
     }
 
     /// Verify the intended pool and activate the staging LV before opening it.
@@ -696,15 +717,46 @@ impl LvmThinDeltaTarget {
     }
 
     fn file(&mut self) -> io::Result<&mut File> {
-        self.0
+        self.file
             .as_mut()
             .ok_or_else(|| invalid("LVM staging device closed"))
     }
 }
 
+/// Stage through a provisioned kernel DRBD or RBD device. For DRBD, the caller
+/// must hold the destination lease and isolate the active Protocol C primary
+/// from guest I/O. The exposed capacity excludes internal metadata.
+pub struct BlockDeviceTarget {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl BlockDeviceTarget {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        validate_block_device_path(path)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        Ok(Self {
+            path: path.to_owned(),
+            file: Some(require_block_device(file)?),
+        })
+    }
+
+    fn file(&mut self) -> io::Result<&mut File> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| invalid("staging device closed"))
+    }
+}
+
 macro_rules! device_target {
-    ($target:ty, $self:ident, $finish:block) => {
+    ($target:ty, $self:ident, $finish:block $(, $path:ident)?) => {
         impl BlockDeltaTarget for $target {
+            $(fn staged_device(&self) -> Option<&Path> { Some(&self.$path) })?
             fn total_bytes(&mut self) -> io::Result<u64> { self.file()?.seek(SeekFrom::End(0)) }
             fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> { self.file()?.read_exact_at(bytes, offset) }
             fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> { self.file()?.write_all_at(bytes, offset) }
@@ -730,11 +782,81 @@ device_target!(CephRbdDeltaTarget, self, {
     }
     Ok(())
 });
-device_target!(LvmThinDeltaTarget, self, {
-    self.0 = None;
-    Ok(())
-});
+device_target!(
+    LvmThinDeltaTarget,
+    self,
+    {
+        self.file = None;
+        Ok(())
+    },
+    path
+);
+device_target!(
+    BlockDeviceTarget,
+    self,
+    {
+        self.file = None;
+        Ok(())
+    },
+    path
+);
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thin_delta_accepts_comments_and_empty_diff() {
+        let xml = r#"<!-- begin --><superblock data_block_size="8">
+            <!-- no changes --><diff left="1" right="2"/><!-- done -->
+            </superblock><!-- end -->"#;
+        assert!(parse_thin_delta(xml, 4096, false).unwrap().is_empty());
+        let xml = r#"<superblock data_block_size="8"><diff>
+            <!-- changed --><different begin="0" length="1"/><!-- done -->
+            </diff></superblock>"#;
+        assert_eq!(
+            parse_thin_delta(xml, 4096, false).unwrap(),
+            [BlockExtent {
+                offset: 0,
+                len: 4096,
+                kind: ExtentKind::Data
+            }]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drbd_target_uses_the_device_payload_and_releases_the_writer() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+
+        for path in ["/dev/vg/lv", "/dev/drbd01", "/dev/drbd1/extra"] {
+            assert!(matches!(
+                BlockDeviceTarget::open(Path::new(path)),
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput
+            ));
+        }
+        let file = File::from(memfd_create("block-device-payload", MemfdFlags::CLOEXEC).unwrap());
+        assert!(require_block_device(file.try_clone().unwrap()).is_err());
+        file.set_len(8192).unwrap();
+        let path = PathBuf::from("/dev/drbd1");
+        let mut target = BlockDeviceTarget {
+            path: path.clone(),
+            file: Some(file),
+        };
+        assert_eq!(target.staged_device(), Some(path.as_path()));
+        assert_eq!(target.total_bytes().unwrap(), 8192);
+        target.write_all_at(0, &[73; 8192]).unwrap();
+        target.zero(4096, 4096).unwrap();
+        target.sync().unwrap();
+        let mut bytes = [0; 8192];
+        target.read_exact_at(0, &mut bytes).unwrap();
+        assert_eq!(&bytes[..4096], &[73; 4096]);
+        assert_eq!(&bytes[4096..], &[0; 4096]);
+        target.finish().unwrap();
+        assert!(target.total_bytes().is_err());
+    }
 }

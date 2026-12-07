@@ -11,6 +11,13 @@ pub mod uffd;
 #[allow(unsafe_code)]
 mod uffd_sys;
 
+/// Final acknowledgment status for a target known to be serving.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServingStatus {
+    Acknowledged,
+    ServingUnacknowledged { cause: String },
+}
+
 /// Obtain a current witness-signed lease at switchover or rollback. A lease
 /// acquired before pre-copy can expire while data is still in flight.
 pub trait MigrationLease: Sync {

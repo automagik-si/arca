@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    MigrationLease,
+    MigrationLease, ServingStatus,
     cluster_move::{display, expect, recv, send},
     transport::{Chunk, MAX_CHUNK_BYTES, MigrateFrame, MigrationStream},
     uffd::{
@@ -17,13 +17,13 @@ use arca_runners::firecracker::{
 };
 use arca_storage::{StorageBackend, VolumeId};
 use rustix::{
-    fs::{SeekFrom, seek},
+    fs::{FlockOperation, SeekFrom, flock, seek},
     io::Errno,
 };
 use serde_json::{Value, json};
 use std::{
     fmt,
-    fs::{File, OpenOptions},
+    fs::{File, OpenOptions, remove_file},
     future::Future,
     io::{self, Read, Write},
     ops::Range,
@@ -36,6 +36,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 const COPY_CHUNK: u64 = 1024 * 1024;
 const UFFD_SOCKET: &str = "migrate-uffd.sock";
@@ -69,10 +70,58 @@ pub enum SnapshotKind {
 pub struct SnapshotFiles {
     pub memory: File,
     pub state: File,
+    cleanup: Option<SnapshotCleanup>,
+}
+
+impl SnapshotFiles {
+    pub fn new(memory: File, state: File) -> Self {
+        Self {
+            memory,
+            state,
+            cleanup: None,
+        }
+    }
+}
+
+struct SnapshotCleanup {
+    paths: [PathBuf; 2],
+    armed: bool,
+}
+
+impl SnapshotCleanup {
+    fn remove(&mut self) -> Result<(), String> {
+        let errors: Vec<_> = self
+            .paths
+            .iter()
+            .filter_map(|path| match remove_file(path) {
+                Ok(()) => None,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => Some(format!("removing {}: {error}", path.display())),
+            })
+            .collect();
+        self.armed = !errors.is_empty();
+        if self.armed {
+            Err(errors.join("; "))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for SnapshotCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.remove();
+        }
+    }
 }
 
 pub trait LiveFirecrackerClient: Send + Sync {
     fn verify_dirty_tracking(&self) -> Result<(), String>;
+    /// Hold a per-jail guard while the source owns the fixed snapshot paths.
+    fn lock_source_snapshots(&self) -> Result<Option<File>, String> {
+        Ok(None)
+    }
     fn pause(&self) -> Result<(), String>;
     fn resume(&self) -> Result<(), String>;
     fn snapshot(&self, kind: SnapshotKind) -> Result<SnapshotFiles, String>;
@@ -168,7 +217,39 @@ impl LiveFirecrackerClient for UnixLiveFirecracker {
         if config.get("track_dirty_pages").and_then(Value::as_bool) != Some(true) {
             return Err("source Firecracker dirty page tracking is disabled".into());
         }
-        Ok(())
+        match api::call(&self.root.join(API_SOCKET), "GET", "/balloon", None) {
+            Ok(_) => {
+                Err("source Firecracker balloon devices are unsupported for live migration".into())
+            }
+            Err(error) => {
+                let absence = error.0
+                    .strip_prefix("Firecracker GET /balloon answered ")
+                    .and_then(|response| response.split_once(": "))
+                    .is_some_and(|(code, body)| {
+                        if code == "404" {
+                            return true;
+                        }
+                        if code != "400" {
+                            return false;
+                        }
+                        let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                        matches!(
+                            body.get("fault_message").and_then(Value::as_str),
+                            Some("Internal VMM error: Failed perform action on device: Device not found"
+                                | "Balloon config error: No balloon device found."
+                                | "No balloon device found.")
+                        )
+                    });
+                if absence { Ok(()) } else { Err(display(error)) }
+            }
+        }
+    }
+
+    fn lock_source_snapshots(&self) -> Result<Option<File>, String> {
+        let jail = File::open(&self.root).map_err(display)?;
+        flock(&jail, FlockOperation::NonBlockingLockExclusive)
+            .map_err(|error| format!("locking source migration snapshots: {error}"))?;
+        Ok(Some(jail))
     }
 
     fn pause(&self) -> Result<(), String> {
@@ -184,11 +265,15 @@ impl LiveFirecrackerClient for UnixLiveFirecracker {
             SnapshotKind::Full => ("Full", "migrate-full.mem", "migrate-full.state"),
             SnapshotKind::Diff => ("Diff", "migrate-diff.mem", "migrate-diff.state"),
         };
-        if self.root.join(mem).try_exists().map_err(display)?
-            || self.root.join(state).try_exists().map_err(display)?
-        {
-            return Err("migration snapshot paths already exist".into());
+        let paths = [self.root.join(mem), self.root.join(state)];
+        for path in &paths {
+            match path.symlink_metadata() {
+                Ok(_) => return Err("migration snapshot paths already exist".into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(display(error)),
+            }
         }
+        let cleanup = SnapshotCleanup { paths, armed: true };
         self.call(
             "PUT",
             "/snapshot/create",
@@ -198,8 +283,9 @@ impl LiveFirecrackerClient for UnixLiveFirecracker {
             }),
         )?;
         Ok(SnapshotFiles {
-            memory: File::open(self.root.join(mem)).map_err(display)?,
-            state: File::open(self.root.join(state)).map_err(display)?,
+            memory: File::open(&cleanup.paths[0]).map_err(display)?,
+            state: File::open(&cleanup.paths[1]).map_err(display)?,
+            cleanup: Some(cleanup),
         })
     }
 
@@ -271,9 +357,21 @@ pub struct LiveTarget<'a> {
 #[derive(Debug)]
 pub enum MigrateError {
     Preparation(String),
-    AbortedSourceResumed { cause: String },
-    SourceRollbackFailed { cause: String, cleanup: Vec<String> },
-    TargetFailedAfterDemote { cause: String, cleanup: Vec<String> },
+    AbortedSourceResumed {
+        cause: String,
+    },
+    SourceRollbackFailed {
+        cause: String,
+        cleanup: Vec<String>,
+    },
+    TargetFailedAfterDemote {
+        cause: String,
+        cleanup: Vec<String>,
+    },
+    /// Activation was attempted, but the target's serving state is unknown.
+    TargetStatusUnknownAfterActivate {
+        cause: String,
+    },
     SourceCleanupFailed(String),
 }
 
@@ -289,12 +387,23 @@ pub struct LiveMigrationStats {
     pub initial_snapshot_pause: Duration,
     pub switchover_pause: Duration,
     pub switchover_pause_ms: u64,
+    pub status: ServingStatus,
+}
+
+#[derive(Debug)]
+pub struct TargetLiveOutcome {
+    pub stats: UffdStats,
+    pub status: ServingStatus,
 }
 
 pub async fn execute_live_migration(
     stream: &mut impl MigrationStream,
     source: LiveSource<'_>,
 ) -> Result<LiveMigrationStats, MigrateError> {
+    let _snapshot_lock = source
+        .fc
+        .lock_source_snapshots()
+        .map_err(MigrateError::Preparation)?;
     source
         .fc
         .verify_dirty_tracking()
@@ -306,7 +415,7 @@ pub async fn execute_live_migration(
         .and_then(|()| source.fc.snapshot(SnapshotKind::Full));
     let resumed = source.fc.resume();
     let initial_snapshot_pause = started.elapsed();
-    let full = match (full, resumed) {
+    let mut full = match (full, resumed) {
         (Ok(files), Ok(())) => files,
         (Err(cause), Ok(())) => return Err(MigrateError::AbortedSourceResumed { cause }),
         (result, Err(error)) => {
@@ -352,12 +461,16 @@ pub async fn execute_live_migration(
     let mut rollback = SourceRollback {
         source: &source,
         armed: true,
+        frozen: false,
+        pause_attempted: false,
         drive_release_attempted: false,
     };
     let mut pause_started = None;
     let switchover: Result<_, String> = async {
         source.quiesce.fsfreeze()?;
+        rollback.frozen = true;
         pause_started = Some(Instant::now());
+        rollback.pause_attempted = true;
         source.fc.pause()?;
         let diff = source.fc.snapshot(SnapshotKind::Diff)?;
         if diff.memory.metadata().map_err(display)?.len() != bytes {
@@ -399,10 +512,10 @@ pub async fn execute_live_migration(
             .storage
             .demote_secondary(source.volume)
             .map_err(display)?;
-        Ok((diff.memory, ranges))
+        Ok((diff.memory, ranges, diff.cleanup))
     }
     .await;
-    let (diff, ranges) = match switchover {
+    let (diff, ranges, mut diff_cleanup) = match switchover {
         Ok(captured) => {
             rollback.armed = false;
             captured
@@ -416,14 +529,26 @@ pub async fn execute_live_migration(
             });
         }
     };
+    // Preserve the snapshots while the post-demote outcome is uncertain.
+    for cleanup in [&mut full.cleanup, &mut diff_cleanup].into_iter().flatten() {
+        cleanup.armed = false;
+    }
 
+    let mut resumed = None;
+    let mut post_copy_complete = false;
+    let mut activation_attempted = false;
+    let mut reported_failure = false;
     let result: Result<_, String> = async {
         (source.release_source_lease)()?;
+        activation_attempted = true;
         send(stream, timeout, MigrateFrame::Activate).await?;
-        let mut resumed = None;
         loop {
-            match recv(stream, timeout).await? {
-                MigrateFrame::FetchPageRequest { offset, len } => {
+            let frame = tokio::time::timeout(timeout, stream.recv())
+                .await
+                .map_err(display)?
+                .map_err(display)?;
+            match frame {
+                MigrateFrame::FetchPageRequest { offset, len } if !post_copy_complete => {
                     let len = u64::from(len);
                     if !(MIN_PAGE_BYTES..=MAX_CHUNK_BYTES as u64).contains(&len)
                         || !len.is_power_of_two()
@@ -454,32 +579,61 @@ pub async fn execute_live_migration(
                 MigrateFrame::Resumed if resumed.is_none() => {
                     resumed = Some(pause_started.expect("source paused").elapsed())
                 }
-                MigrateFrame::MigrationDone => {
-                    return resumed.ok_or_else(|| "target did not acknowledge resume".into());
+                MigrateFrame::KeepAlive if !post_copy_complete => {}
+                MigrateFrame::PostCopyComplete if resumed.is_some() && !post_copy_complete => {
+                    post_copy_complete = true;
+                }
+                MigrateFrame::MigrationDone if post_copy_complete => {
+                    return Ok(ServingStatus::Acknowledged);
+                }
+                MigrateFrame::Failed { message } if !post_copy_complete => {
+                    reported_failure = true;
+                    return Err(message);
                 }
                 _ => return Err("unexpected post-copy frame".into()),
             }
         }
     }
     .await;
-    let switchover_pause = result.map_err(|cause| MigrateError::TargetFailedAfterDemote {
-        cause,
-        cleanup: Vec::new(),
-    })?;
-    source
-        .fc
-        .stop_and_clean()
-        .map_err(MigrateError::SourceCleanupFailed)?;
+    let status = match result {
+        Ok(status) => status,
+        Err(cause) if post_copy_complete => ServingStatus::ServingUnacknowledged { cause },
+        Err(cause) if activation_attempted && !reported_failure => {
+            return Err(MigrateError::TargetStatusUnknownAfterActivate { cause });
+        }
+        Err(cause) => {
+            return Err(MigrateError::TargetFailedAfterDemote {
+                cause,
+                cleanup: Vec::new(),
+            });
+        }
+    };
+    let switchover_pause = resumed.expect("post-copy completed after resume");
+    let mut cleanup_errors = Vec::new();
+    for cleanup in [&mut full.cleanup, &mut diff_cleanup].into_iter().flatten() {
+        if let Err(error) = cleanup.remove() {
+            cleanup_errors.push(error);
+        }
+    }
+    if let Err(error) = source.fc.stop_and_clean() {
+        cleanup_errors.push(error);
+    }
+    if !cleanup_errors.is_empty() {
+        return Err(MigrateError::SourceCleanupFailed(cleanup_errors.join("; ")));
+    }
     Ok(LiveMigrationStats {
         initial_snapshot_pause,
         switchover_pause,
         switchover_pause_ms: u64::try_from(switchover_pause.as_millis()).unwrap_or(u64::MAX),
+        status,
     })
 }
 
 struct SourceRollback<'a> {
     source: &'a LiveSource<'a>,
     armed: bool,
+    frozen: bool,
+    pause_attempted: bool,
     drive_release_attempted: bool,
 }
 
@@ -501,10 +655,14 @@ impl SourceRollback<'_> {
             }
         }
         let mut cleanup = Vec::new();
-        if let Err(error) = source.fc.resume() {
+        if self.pause_attempted
+            && let Err(error) = source.fc.resume()
+        {
             cleanup.push(format!("resuming source: {error}"));
         }
-        if let Err(error) = source.quiesce.fsthaw() {
+        if self.frozen
+            && let Err(error) = source.quiesce.fsthaw()
+        {
             cleanup.push(format!("thawing source: {error}"));
         }
         cleanup
@@ -667,13 +825,15 @@ pub async fn receive_live_migration(
     cache: File,
     mut listener: impl PagerListener,
     target: LiveTarget<'_>,
-) -> Result<UffdStats, MigrateError> {
+) -> Result<TargetLiveOutcome, MigrateError> {
     let timeout = target.io_timeout;
     let mut rollback = TargetRollback {
         target: &target,
         cancelled: Arc::new(AtomicBool::new(false)),
         armed: true,
         attach_attempted: false,
+        vm: None,
+        vm_finished: None,
     };
     let staged: Result<_, String> = async {
         let MigrateFrame::MemoryHeader { bytes } = recv(stream, timeout).await? else {
@@ -717,7 +877,7 @@ pub async fn receive_live_migration(
     let staging = match staged {
         Ok(staging) => staging,
         Err(cause) => {
-            let cleanup = rollback.clean();
+            let cleanup = rollback.clean().await;
             let cause = if cleanup.is_empty() {
                 cause
             } else {
@@ -743,20 +903,25 @@ pub async fn receive_live_migration(
         let cancel = rollback.cancelled.clone();
         let background = Arc::new(AtomicBool::new(false));
         let resumed_vm = background.clone();
-        let vm = tokio::task::spawn_blocking(move || -> Result<(), String> {
-            fc.load_snapshot_uffd()?;
-            if cancel.load(Ordering::Acquire) {
-                return Err("target load cancelled".into());
-            }
-            fc.patch_data_drive(&device)?;
-            if cancel.load(Ordering::Acquire) {
-                return Err("target resume cancelled".into());
-            }
-            fc.resume()?;
-            resumed_vm.store(true, Ordering::Release);
-            let _ = resumed.send(());
-            quiesce.fsthaw()
-        });
+        let (finished, vm_finished) = std::sync::mpsc::channel();
+        rollback.vm_finished = Some(vm_finished);
+        rollback.vm = Some(tokio::task::spawn_blocking(
+            move || -> Result<(), String> {
+                let _finished = finished;
+                fc.load_snapshot_uffd()?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err("target load cancelled".into());
+                }
+                fc.patch_data_drive(&device)?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err("target resume cancelled".into());
+                }
+                fc.resume()?;
+                resumed_vm.store(true, Ordering::Release);
+                let _ = resumed.send(());
+                quiesce.fsthaw()
+            },
+        ));
         let pager = async {
             let (backend, mappings) = tokio::time::timeout(timeout, listener.accept())
                 .await
@@ -780,7 +945,7 @@ pub async fn receive_live_migration(
         };
         let ((stats, _pager), ()) = tokio::try_join!(
             pager,
-            service_target(stream, timeout, request_rx, resume_ack, vm),
+            service_target(stream, timeout, request_rx, resume_ack, &mut rollback.vm),
         )?;
         Ok(stats)
     }
@@ -789,16 +954,19 @@ pub async fn receive_live_migration(
     match activated {
         Ok(stats) => {
             rollback.armed = false;
-            send(stream, timeout, MigrateFrame::MigrationDone)
-                .await
-                .map_err(|cause| MigrateError::TargetFailedAfterDemote {
-                    cause,
-                    cleanup: Vec::new(),
-                })?;
-            Ok(stats)
+            let result = async {
+                send(stream, timeout, MigrateFrame::PostCopyComplete).await?;
+                send(stream, timeout, MigrateFrame::MigrationDone).await
+            }
+            .await;
+            let status = match result {
+                Ok(()) => ServingStatus::Acknowledged,
+                Err(cause) => ServingStatus::ServingUnacknowledged { cause },
+            };
+            Ok(TargetLiveOutcome { stats, status })
         }
         Err(cause) => {
-            let cleanup = rollback.clean();
+            let cleanup = rollback.clean().await;
             send_failure(stream, timeout, &format!("{cause} {cleanup:?}")).await;
             Err(MigrateError::TargetFailedAfterDemote { cause, cleanup })
         }
@@ -810,12 +978,22 @@ struct TargetRollback<'a> {
     cancelled: Arc<AtomicBool>,
     armed: bool,
     attach_attempted: bool,
+    vm: Option<JoinHandle<Result<(), String>>>,
+    vm_finished: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 impl TargetRollback<'_> {
-    fn clean(&mut self) -> Vec<String> {
-        self.armed = false;
+    async fn clean(&mut self) -> Vec<String> {
         self.cancelled.store(true, Ordering::Release);
+        if let Some(vm) = &mut self.vm {
+            let _ = vm.await;
+            self.vm = None;
+        }
+        self.stop()
+    }
+
+    fn stop(&mut self) -> Vec<String> {
+        self.armed = false;
         let target = self.target;
         let result = target
             .fc
@@ -840,7 +1018,13 @@ impl TargetRollback<'_> {
 impl Drop for TargetRollback<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.clean();
+            self.cancelled.store(true, Ordering::Release);
+            // Drop cannot await. Wait for the blocking task to leave the jail
+            // before removing it, including when the caller cancels clean().
+            if let Some(finished) = self.vm_finished.take() {
+                let _ = finished.recv();
+            }
+            self.stop();
         }
     }
 }
@@ -855,24 +1039,28 @@ async fn service_target(
     timeout: Duration,
     mut requests: mpsc::Receiver<FetchRequest>,
     mut resumed: oneshot::Receiver<()>,
-    mut vm: tokio::task::JoinHandle<Result<(), String>>,
+    vm: &mut Option<JoinHandle<Result<(), String>>>,
 ) -> Result<(), String> {
-    let (mut acknowledged, mut vm_done, mut fetches_done) = (false, false, false);
-    while !(acknowledged && vm_done && fetches_done) {
+    let (mut acknowledged, mut fetches_done) = (false, false);
+    let keepalive_interval = (timeout / 3).max(Duration::from_millis(1));
+    let mut next_keepalive = tokio::time::Instant::now() + keepalive_interval;
+    while !(acknowledged && vm.is_none() && fetches_done) {
         tokio::select! {
             biased;
-            result = &mut vm, if !vm_done => {
+            result = async { vm.as_mut().expect("pending VM task").await }, if vm.is_some() => {
+                *vm = None;
                 result.map_err(display)??;
-                vm_done = true;
             }
             result = &mut resumed, if !acknowledged => {
                 result.map_err(display)?;
                 send(stream, timeout, MigrateFrame::Resumed).await?;
+                next_keepalive = tokio::time::Instant::now() + keepalive_interval;
                 acknowledged = true;
             }
             request = requests.recv(), if !fetches_done => {
                 if let Some(FetchRequest { page, reply }) = request {
                     send(stream, timeout, MigrateFrame::FetchPageRequest { offset: page.file_offset, len: page.len as u32 }).await?;
+                    next_keepalive = tokio::time::Instant::now() + keepalive_interval;
                     match recv(stream, timeout).await? {
                         MigrateFrame::FetchPageResponse { offset, chunk } if offset == page.file_offset && u64::from(chunk.raw_len) == page.len => {
                             reply.send(chunk.decode().map_err(display)?).map_err(|_| "page request cancelled")?;
@@ -882,6 +1070,10 @@ async fn service_target(
                 } else {
                     fetches_done = true;
                 }
+            }
+            _ = tokio::time::sleep_until(next_keepalive) => {
+                send(stream, timeout, MigrateFrame::KeepAlive).await?;
+                next_keepalive = tokio::time::Instant::now() + keepalive_interval;
             }
         }
     }

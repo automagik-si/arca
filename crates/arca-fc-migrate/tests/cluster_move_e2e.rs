@@ -3,9 +3,10 @@
 mod support;
 
 use arca_fc_migrate::{
+    ServingStatus,
     cluster_move::{
-        ClusterMovePlan, ClusterMoveSource, ClusterMoveTarget, ClusterTarget, SourceFenceError,
-        execute_cluster_move, receive_cluster_move,
+        ClusterMoveConfig, ClusterMovePlan, ClusterMoveSource, ClusterMoveTarget, ClusterTarget,
+        SourceFenceError, execute_cluster_move, receive_cluster_move,
     },
     delta::{
         BlockDeltaSource, BlockDeltaTarget, BlockExtent, LvmThinDeltaSource, parse_rbd_diff,
@@ -31,7 +32,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use support::{Ownership, Storage, TIMEOUT, Temp, Traffic, lease, tcp_pair};
+use support::{FinalAckStream, Ownership, Storage, TIMEOUT, Temp, Traffic, lease, tcp_pair};
 
 const BLOCK: usize = 4096;
 const SIZE: usize = BLOCK * 8;
@@ -108,19 +109,29 @@ impl BlockDeltaSource for MockVolume {
     }
 }
 
-struct Staging(Image);
+struct Staging {
+    image: Image,
+    device: Option<&'static str>,
+    checksum_delay: Duration,
+}
 impl BlockDeltaTarget for Staging {
+    fn staged_device(&self) -> Option<&Path> {
+        self.device.map(Path::new)
+    }
     fn total_bytes(&mut self) -> io::Result<u64> {
-        Ok(self.0.lock().unwrap().len() as u64)
+        Ok(self.image.lock().unwrap().len() as u64)
     }
     fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        if !self.checksum_delay.is_zero() {
+            std::thread::sleep(self.checksum_delay);
+        }
         let start = offset as usize;
-        bytes.copy_from_slice(&self.0.lock().unwrap()[start..start + bytes.len()]);
+        bytes.copy_from_slice(&self.image.lock().unwrap()[start..start + bytes.len()]);
         Ok(())
     }
     fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         let start = offset as usize;
-        self.0.lock().unwrap()[start..start + bytes.len()].copy_from_slice(bytes);
+        self.image.lock().unwrap()[start..start + bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
     fn sync(&mut self) -> io::Result<()> {
@@ -132,7 +143,7 @@ struct ChangeDuringTransfer<S> {
     inner: S,
     image: Image,
     round: Option<u32>,
-    corrupt_checksum: bool,
+    fault: Fault,
 }
 impl<S: MigrationStream> MigrationStream for ChangeDuringTransfer<S> {
     async fn send(&mut self, mut frame: MigrateFrame) -> Result<(), TransportError> {
@@ -143,7 +154,9 @@ impl<S: MigrationStream> MigrationStream for ChangeDuringTransfer<S> {
                 Some(1) => self.image.lock().unwrap()[2 * BLOCK..3 * BLOCK].fill(91),
                 _ => {}
             },
-            MigrateFrame::VolumeChecksum { sha256, .. } if self.corrupt_checksum => sha256[0] ^= 1,
+            MigrateFrame::VolumeChecksum { sha256, .. } if self.fault == Fault::Checksum => {
+                sha256[0] ^= 1
+            }
             _ => {}
         }
         self.inner.send(frame).await
@@ -157,14 +170,19 @@ struct SourceCutover {
     live: Image,
     route: Arc<AtomicUsize>,
     ownership: Arc<Mutex<Ownership>>,
+    fail_freeze: bool,
 }
 impl GuestQuiesce for SourceCutover {
     fn fsfreeze(&self) -> Result<(), String> {
+        if self.fail_freeze {
+            return Err("injected freeze failure".into());
+        }
         self.route.store(0, Ordering::Release);
         self.live.lock().unwrap()[0..BLOCK].fill(0);
         Ok(())
     }
     fn fsthaw(&self) -> Result<(), String> {
+        assert!(!self.fail_freeze, "thaw after failed freeze");
         self.route.store(1, Ordering::Release);
         Ok(())
     }
@@ -179,10 +197,14 @@ struct TargetCutover {
     route: Arc<AtomicUsize>,
     retries: Arc<AtomicUsize>,
     device: &'static str,
+    boot_delay: Duration,
 }
 impl ClusterMoveTarget for TargetCutover {
     fn launch(&self, device: &Path) -> Result<(), String> {
         assert_eq!(device, Path::new(self.device));
+        if !self.boot_delay.is_zero() {
+            std::thread::sleep(self.boot_delay);
+        }
         Ok(())
     }
     fn drain_retry_proxy(&self) -> Result<(), String> {
@@ -196,16 +218,36 @@ impl ClusterMoveTarget for TargetCutover {
         Ok(())
     }
     fn stop(&self) -> Result<(), String> {
+        assert_ne!(
+            self.route.load(Ordering::Acquire),
+            2,
+            "stopped a serving target"
+        );
         Ok(())
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    Checksum,
+    Freeze,
+    AckLost,
+    SlowCutover,
+    DrbdDirect,
+    DrbdBackingLv,
+}
+
 async fn move_image(
     kind: Backend,
-    corrupt_checksum: bool,
+    fault: Fault,
     a: impl MigrationStream,
-    mut b: impl MigrationStream,
+    b: impl MigrationStream + 'static,
 ) {
+    let mut b = FinalAckStream::new(
+        b,
+        (fault == Fault::AckLost).then_some(MigrateFrame::MigrationDone),
+    );
     let mut initial = vec![0; SIZE];
     initial[..BLOCK].fill(42);
     let live = Arc::new(Mutex::new(initial));
@@ -215,14 +257,29 @@ async fn move_image(
         kind,
     };
     let result = Arc::new(Mutex::new(vec![0xff; SIZE]));
-    let target = Staging(result.clone());
     let ownership = Arc::new(Mutex::new(Ownership {
         primary: Some("source"),
         ..Ownership::default()
     }));
-    let device = match kind {
-        Backend::Ceph => "/dev/drbd9",
-        Backend::Thin => "/dev/rbd9",
+    let (device, expected_device) = match (kind, fault) {
+        (_, Fault::DrbdDirect | Fault::DrbdBackingLv) => ("/dev/drbd9", Some("/dev/drbd9")),
+        (Backend::Ceph, _) => ("/dev/vg/workspace", Some("/dev/vg/workspace")),
+        (Backend::Thin, _) => ("/dev/rbd9", None),
+    };
+    let staging_device = if fault == Fault::DrbdBackingLv {
+        Some("/dev/vg/workspace")
+    } else {
+        expected_device
+    };
+    let slow_delay = if fault == Fault::SlowCutover {
+        Duration::from_millis(300)
+    } else {
+        Duration::ZERO
+    };
+    let target = Staging {
+        image: result.clone(),
+        device: staging_device,
+        checksum_delay: slow_delay,
     };
     let storage = Storage {
         owner: ownership.clone(),
@@ -234,11 +291,13 @@ async fn move_image(
         live: live.clone(),
         route: traffic.route.clone(),
         ownership: ownership.clone(),
+        fail_freeze: fault == Fault::Freeze,
     };
     let target_cutover = TargetCutover {
         route: traffic.route.clone(),
         retries: traffic.retries.clone(),
         device,
+        boot_delay: slow_delay,
     };
     let id = VolumeId::new("workspace").unwrap();
     let witness = || Ok(lease("target"));
@@ -246,8 +305,12 @@ async fn move_image(
         inner: a,
         image: live.clone(),
         round: None,
-        corrupt_checksum,
+        fault,
     };
+    let mut config = ClusterMoveConfig::default();
+    if fault == Fault::SlowCutover {
+        config.io_timeout = Duration::from_millis(150);
+    }
     let sending = async {
         let result = execute_cluster_move(
             &mut a,
@@ -257,15 +320,15 @@ async fn move_image(
                 snapshot_prefix: "test",
                 max_catchup_rounds: 5,
                 convergence_threshold_bytes: 0,
-                io_timeout: TIMEOUT,
+                config,
             },
         )
         .await;
         drop(a);
         result
     };
-    let receiving = async {
-        let result = receive_cluster_move(
+    let receiving = tokio::spawn(async move {
+        receive_cluster_move(
             &mut b,
             target,
             ClusterTarget {
@@ -273,23 +336,39 @@ async fn move_image(
                 volume: &id,
                 lease: &witness,
                 cutover: &target_cutover,
-                io_timeout: TIMEOUT,
+                config,
+                expected_device: expected_device.map(Path::new),
             },
         )
-        .await;
-        drop(b);
-        result
-    };
-    let (sent, received) = if corrupt_checksum {
+        .await
+    });
+    let (sent, received) = if matches!(
+        fault,
+        Fault::Checksum | Fault::Freeze | Fault::DrbdBackingLv
+    ) {
         tokio::join!(sending, receiving)
     } else {
         traffic.request().await;
         let (s, r, ()) = tokio::join!(sending, receiving, traffic.across_cutover());
         (s, r)
     };
+    let received = received.unwrap();
     assert!(source.snapshots.is_empty());
     let ownership = ownership.lock().unwrap();
-    if corrupt_checksum {
+    if fault == Fault::DrbdBackingLv {
+        assert!(
+            received
+                .unwrap_err()
+                .cause
+                .contains("staging device differs")
+        );
+        assert!(!sent.unwrap_err().source_may_be_fenced);
+        assert_eq!(*result.lock().unwrap(), vec![0xff; SIZE]);
+        assert_eq!(ownership.primary, Some("source"));
+        assert_eq!(ownership.target_attaches, 0);
+        return;
+    }
+    if fault == Fault::Checksum {
         assert!(received.unwrap_err().cause.contains("checksum mismatch"));
         assert!(!sent.unwrap_err().source_may_be_fenced);
         assert_eq!(ownership.primary, Some("source"));
@@ -297,15 +376,39 @@ async fn move_image(
         assert_eq!(traffic.route.load(Ordering::Acquire), 1);
         return;
     }
-    let stats = sent.unwrap();
-    received.unwrap();
-    assert_eq!(stats.catchup_rounds, 3);
-    assert_eq!(stats.data_bytes, (3 * BLOCK) as u64);
-    assert_eq!(stats.zero_bytes, SIZE as u64);
-    assert!(stats.cutover_duration < Duration::from_secs(1), "{stats:?}");
+    if fault == Fault::Freeze {
+        let error = sent.unwrap_err();
+        assert_eq!(error.cause, "injected freeze failure");
+        assert!(!error.source_may_be_fenced);
+        assert!(error.cleanup.is_empty());
+        assert!(received.is_err());
+        assert_eq!(ownership.primary, Some("source"));
+        assert_eq!(ownership.target_attaches, 0);
+        return;
+    }
+    if fault == Fault::AckLost {
+        assert!(sent.unwrap_err().source_may_be_fenced);
+        assert!(matches!(
+            received.unwrap(),
+            ServingStatus::ServingUnacknowledged { .. }
+        ));
+    } else {
+        let stats = sent.unwrap();
+        assert_eq!(received.unwrap(), ServingStatus::Acknowledged);
+        assert_eq!(stats.catchup_rounds, 3);
+        assert_eq!(stats.data_bytes, (3 * BLOCK) as u64);
+        assert_eq!(stats.zero_bytes, SIZE as u64);
+        if fault == Fault::SlowCutover {
+            assert!(
+                stats.cutover_duration >= Duration::from_millis(600),
+                "{stats:?}"
+            );
+        }
+    }
     assert_eq!(*result.lock().unwrap(), *live.lock().unwrap());
     assert_eq!(ownership.primary, Some("target"));
     assert_eq!(ownership.target_attaches, 1);
+    assert_eq!(ownership.target_demotes, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -313,7 +416,7 @@ async fn ceph_to_thin_over_tcp() {
     let (a, b) = tcp_pair().await;
     move_image(
         Backend::Ceph,
-        false,
+        Fault::None,
         FramedStream::new(a),
         FramedStream::new(b),
     )
@@ -366,7 +469,7 @@ async fn thin_to_ceph_over_arca_link_quic() {
         .unwrap()
         .unwrap();
     assert_eq!(b.recv().await.unwrap(), MigrateFrame::Ready);
-    move_image(Backend::Thin, false, a, b).await;
+    move_image(Backend::Thin, Fault::None, a, b).await;
     completed.notify_one();
     client.shutdown().await;
     server.shutdown().await;
@@ -377,11 +480,61 @@ async fn bad_checksum_keeps_source_primary() {
     let (a, b) = tcp_pair().await;
     move_image(
         Backend::Ceph,
-        true,
+        Fault::Checksum,
         FramedStream::new(a),
         FramedStream::new(b),
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_the_final_ack_preserves_the_cluster_target() {
+    let (a, b) = tcp_pair().await;
+    move_image(
+        Backend::Thin,
+        Fault::AckLost,
+        FramedStream::new(a),
+        FramedStream::new(b),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checksum_and_boot_each_outlast_the_frame_timeout() {
+    let (a, b) = tcp_pair().await;
+    move_image(
+        Backend::Ceph,
+        Fault::SlowCutover,
+        FramedStream::new(a),
+        FramedStream::new(b),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_freeze_leaves_source_primary_without_thawing() {
+    let (a, b) = tcp_pair().await;
+    move_image(
+        Backend::Ceph,
+        Fault::Freeze,
+        FramedStream::new(a),
+        FramedStream::new(b),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drbd_cutover_requires_staging_on_the_active_device() {
+    for fault in [Fault::DrbdDirect, Fault::DrbdBackingLv] {
+        let (a, b) = tcp_pair().await;
+        move_image(
+            Backend::Ceph,
+            fault,
+            FramedStream::new(a),
+            FramedStream::new(b),
+        )
+        .await;
+    }
 }
 
 #[derive(Default)]

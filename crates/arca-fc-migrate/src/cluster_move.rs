@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    MigrationLease,
+    MigrationLease, ServingStatus,
     delta::{
         BlockDeltaSource, BlockDeltaTarget, BlockExtent, ExtentKind, checked_end, validate_extents,
     },
@@ -46,7 +46,7 @@ pub struct ClusterMovePlan<'a> {
     pub snapshot_prefix: &'a str,
     pub max_catchup_rounds: u32,
     pub convergence_threshold_bytes: u64,
-    pub io_timeout: Duration,
+    pub config: ClusterMoveConfig,
 }
 
 pub struct ClusterTarget<'a> {
@@ -54,7 +54,29 @@ pub struct ClusterTarget<'a> {
     pub volume: &'a VolumeId,
     pub lease: &'a dyn MigrationLease,
     pub cutover: &'a dyn ClusterMoveTarget,
+    pub config: ClusterMoveConfig,
+    /// The device to attach for direct DRBD, RBD, or LV staging. Use `None`
+    /// for a Ceph image whose kernel device may change when it is remapped.
+    pub expected_device: Option<&'a Path>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClusterMoveConfig {
     pub io_timeout: Duration,
+    /// Allow for both peers to read and hash the entire volume.
+    pub checksum_timeout: Duration,
+    /// Allow the destination to cold boot and finish routing cutover.
+    pub cutover_boot_timeout: Duration,
+}
+
+impl Default for ClusterMoveConfig {
+    fn default() -> Self {
+        Self {
+            io_timeout: Duration::from_secs(15),
+            checksum_timeout: Duration::from_secs(3600),
+            cutover_boot_timeout: Duration::from_secs(300),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -133,14 +155,14 @@ impl<S: BlockDeltaSource> Drop for SourceSnapshots<'_, S> {
 
 struct SourceQuiesce<'a> {
     source: &'a dyn ClusterMoveSource,
-    freeze_attempted: bool,
+    frozen: bool,
     fenced: bool,
 }
 
 impl SourceQuiesce<'_> {
     fn thaw(&mut self) -> Result<(), String> {
-        if self.freeze_attempted && !self.fenced {
-            self.freeze_attempted = false;
+        if self.frozen && !self.fenced {
+            self.frozen = false;
             self.source.fsthaw()?;
         }
         Ok(())
@@ -175,7 +197,7 @@ pub async fn execute_cluster_move(
     let mut stats = ClusterMoveStats::default();
     let mut quiesce = SourceQuiesce {
         source: cutover,
-        freeze_attempted: false,
+        frozen: false,
         fenced: false,
     };
     let result: Result<(), String> = async {
@@ -183,7 +205,7 @@ pub async fn execute_cluster_move(
         source.create(&previous).map_err(display)?;
         let mut round = RoundSender {
             stream,
-            timeout: plan.io_timeout,
+            timeout: plan.config.io_timeout,
             bytes,
             stats: &mut stats,
         };
@@ -204,8 +226,8 @@ pub async fn execute_cluster_move(
         }
 
         let started = Instant::now();
-        quiesce.freeze_attempted = true;
         cutover.fsfreeze()?;
+        quiesce.frozen = true;
         let name = format!("{}-final", plan.snapshot_prefix);
         source.create(&name).map_err(display)?;
         round
@@ -224,14 +246,19 @@ pub async fn execute_cluster_move(
         .map_err(display)?;
         send(
             round.stream,
-            plan.io_timeout,
+            plan.config.io_timeout,
             MigrateFrame::VolumeChecksum {
                 total_bytes: bytes,
                 sha256: digest,
             },
         )
         .await?;
-        expect(round.stream, plan.io_timeout, MigrateFrame::Ready).await?;
+        expect(
+            round.stream,
+            plan.config.checksum_timeout,
+            MigrateFrame::Ready,
+        )
+        .await?;
         match cutover.fence_source() {
             Ok(()) => quiesce.fenced = true,
             Err(SourceFenceError::StillPrimary(error)) => return Err(error),
@@ -240,8 +267,13 @@ pub async fn execute_cluster_move(
                 return Err(error);
             }
         }
-        send(round.stream, plan.io_timeout, MigrateFrame::Activate).await?;
-        expect(round.stream, plan.io_timeout, MigrateFrame::MigrationDone).await?;
+        send(round.stream, plan.config.io_timeout, MigrateFrame::Activate).await?;
+        expect(
+            round.stream,
+            plan.config.cutover_boot_timeout,
+            MigrateFrame::MigrationDone,
+        )
+        .await?;
         stats.cutover_duration = started.elapsed();
         Ok(())
     }
@@ -356,18 +388,24 @@ pub async fn receive_cluster_move(
     stream: &mut impl MigrationStream,
     mut staging: impl BlockDeltaTarget,
     target: ClusterTarget<'_>,
-) -> Result<(), ClusterMoveError> {
-    stage(stream, &mut staging, target.io_timeout)
+) -> Result<ServingStatus, ClusterMoveError> {
+    if staging.staged_device() != target.expected_device {
+        return Err(ClusterMoveError::new(
+            "staging device differs from the planned cutover device",
+            false,
+        ));
+    }
+    stage(stream, &mut staging, target.config)
         .await
         .map_err(|cause| ClusterMoveError::new(cause, false))?;
     staging
         .finish()
         .map_err(|cause| ClusterMoveError::new(cause, false))?;
     drop(staging);
-    send(stream, target.io_timeout, MigrateFrame::Ready)
+    send(stream, target.config.io_timeout, MigrateFrame::Ready)
         .await
         .map_err(|cause| ClusterMoveError::new(cause, false))?;
-    expect(stream, target.io_timeout, MigrateFrame::Activate)
+    expect(stream, target.config.io_timeout, MigrateFrame::Activate)
         .await
         .map_err(|cause| ClusterMoveError::new(cause, false))?;
 
@@ -376,7 +414,20 @@ pub async fn receive_cluster_move(
             .storage
             .attach_primary(target.volume, &target.lease.current()?)
             .map_err(display)?;
-        arca_runners::firecracker::helper::workspace::validate_block_device_path(&device)?;
+        if let Some(staged_device) = target.expected_device {
+            if device != staged_device {
+                return Err("attached device differs from the verified staging device".into());
+            }
+        } else {
+            arca_runners::firecracker::helper::workspace::validate_block_device_path(&device)?;
+            if device
+                .as_os_str()
+                .as_encoded_bytes()
+                .starts_with(b"/dev/drbd")
+            {
+                return Err("DRBD requires staging through the active DRBD device".into());
+            }
+        }
         target.cutover.launch(&device)?;
         target.cutover.drain_retry_proxy()
     })();
@@ -393,16 +444,26 @@ pub async fn receive_cluster_move(
         return Err(error);
     }
     // Once routing has moved, a disconnected source must not stop the healthy target.
-    send(stream, target.io_timeout, MigrateFrame::MigrationDone)
+    Ok(
+        match send(
+            stream,
+            target.config.io_timeout,
+            MigrateFrame::MigrationDone,
+        )
         .await
-        .map_err(|cause| ClusterMoveError::new(cause, true))
+        {
+            Ok(()) => ServingStatus::Acknowledged,
+            Err(cause) => ServingStatus::ServingUnacknowledged { cause },
+        },
+    )
 }
 
 async fn stage(
     stream: &mut impl MigrationStream,
     target: &mut impl BlockDeltaTarget,
-    timeout: Duration,
+    config: ClusterMoveConfig,
 ) -> Result<(), String> {
+    let timeout = config.io_timeout;
     let bytes = target.total_bytes().map_err(display)?;
     if !(1..=MAX_VOLUME_BYTES).contains(&bytes) {
         return Err("invalid destination size".into());
@@ -461,7 +522,7 @@ async fn stage(
     let MigrateFrame::VolumeChecksum {
         total_bytes,
         sha256,
-    } = recv(stream, timeout).await?
+    } = recv(stream, config.checksum_timeout).await?
     else {
         return Err("expected final volume checksum".into());
     };

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
+use arca_fc_migrate::transport::{MigrateFrame, MigrationStream, TransportError};
 use arca_storage::{
     NodeId, ReplicationHealth, SignedLease, StorageBackend, StorageError, VolumeHandle, VolumeId,
     VolumeSpec,
@@ -21,6 +22,34 @@ use tokio::{
 };
 
 pub const TIMEOUT: Duration = Duration::from_secs(15);
+
+pub struct FinalAckStream<S> {
+    inner: Option<S>,
+    drop_on: Option<MigrateFrame>,
+}
+
+impl<S> FinalAckStream<S> {
+    pub fn new(inner: S, drop_on: Option<MigrateFrame>) -> Self {
+        Self {
+            inner: Some(inner),
+            drop_on,
+        }
+    }
+}
+
+impl<S: MigrationStream> MigrationStream for FinalAckStream<S> {
+    async fn send(&mut self, frame: MigrateFrame) -> Result<(), TransportError> {
+        if self.drop_on.as_ref() == Some(&frame) {
+            self.inner.take();
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+        }
+        self.inner.as_mut().unwrap().send(frame).await
+    }
+
+    async fn recv(&mut self) -> Result<MigrateFrame, TransportError> {
+        self.inner.as_mut().unwrap().recv().await
+    }
+}
 pub struct Temp(pub PathBuf);
 
 impl Temp {

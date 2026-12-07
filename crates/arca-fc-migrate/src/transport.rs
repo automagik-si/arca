@@ -109,6 +109,8 @@ pub enum MigrateFrame {
     Ready,
     Activate,
     Resumed,
+    KeepAlive,
+    PostCopyComplete,
     MigrationDone,
     Failed {
         message: String,
@@ -151,6 +153,8 @@ pub trait MigrationStream: Send {
         &mut self,
         frame: MigrateFrame,
     ) -> impl Future<Output = Result<(), TransportError>> + Send;
+    /// Consumers must call `Chunk::decode` before using chunk bytes. The frame
+    /// digest covers the compressed wire data, and decoding verifies the raw data.
     fn recv(&mut self) -> impl Future<Output = Result<MigrateFrame, TransportError>> + Send;
 }
 
@@ -219,7 +223,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MigrationStream for FramedStream<
         match frame.chunk_mut() {
             Some(chunk) => {
                 chunk.lz4_payload = payload;
-                chunk.decode()?;
             }
             None if !payload.is_empty() => {
                 return Err(TransportError::InvalidFrame("unexpected frame payload"));

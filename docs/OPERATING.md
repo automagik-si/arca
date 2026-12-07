@@ -9448,27 +9448,52 @@ Firecracker briefly pauses for the initial full snapshot and resumes during
 the memory transfer. The final switchover freezes `/data`, sends the dirty
 memory pages and VM state, demotes source storage, and attaches storage at the
 destination with a witness-signed lease. The UFFD pager serves demand faults
-first and fills cold pages in the background. Keep the source snapshot files
-available until the destination confirms that all pages are resident.
+first and fills cold pages in the background, sending keepalives during
+local fills. Deploy matching migration code on both hosts. Source snapshots
+are removed after a pre-demotion abort or confirmed post-copy completion.
 
 The final switchover targets a pause below 80 ms on the storage fabric.
 Measure the initial snapshot pause separately. The reported final pause
 includes the destination's resume acknowledgment. Dirty memory volume,
 storage promotion time, and network latency affect the result.
+If the final reply is lost after confirmed post-copy completion,
+`ServingUnacknowledged` means the destination is serving. If contact is lost
+after activation but before post-copy completion is confirmed, verify ownership
+and service health before taking recovery action.
 
 For a cross-cluster `cluster_move`, use the same framed transfer over a trusted
 storage TCP link or the paired `arca-link` Iroh QUIC protocol
 `arca/fc-migrate/1`. Bind the receiving handler to the expected source peer and
-serialize moves for each volume. The source takes an online Ceph RBD or LVM-Thin snapshot,
-pre-seeds an isolated destination of equal capacity, and sends successive
-dirty extents while the guest runs. For LVM-Thin, access the metadata snapshot
-under `reserve_metadata_snap` and release it after each delta query. Prepare
-the target LV before DRBD gains access to its backing storage.
+serialize moves for each volume. The source takes online snapshots, pre-seeds
+an isolated destination of equal guest capacity, and sends successive dirty
+extents while the guest runs.
+
+- For Ceph RBD ↔ plain LVM-Thin, use the Ceph and LVM-Thin delta adapters.
+  The LVM-Thin adapters also support external-metadata LVs whose full contents
+  equal the guest payload. Keep a staging LV isolated from DRBD I/O.
+  A plain LV destination needs a cutover backend that
+  attaches the verified LV and can launch from it. Thin delta queries reserve
+  and release the thin pool metadata snapshot for each query.
+- For a DRBD destination with internal metadata, provision the resource first.
+  Use an isolated, up-to-date Protocol C primary under the destination
+  cluster's witness lease. Stage through `BlockDeviceTarget` on its active
+  `/dev/drbd<N>` device. Its usable capacity must match the source's guest
+  capacity exactly. This path writes through DRBD, which protects internal
+  metadata and synchronously replicates to connected data peers. Supply a
+  fresh destination lease and set `expected_device` to the staged device
+  for cutover attachment.
+  Keep the resource isolated from guests until activation. Never read or
+  stage guest bytes via an internal-metadata DRBD backing LV or run
+  `create-md` over staged bytes. For an internal-metadata DRBD source,
+  supply a snapshot adapter that exposes only guest payload bytes.
 
 At cutover, buffer eligible HTTP requests in the retry proxy, freeze source
 writes, and send the final delta. The destination verifies the exact volume
 size and full SHA-256 before it accepts activation. Fence the source before
 the destination attaches under its witness lease. Drain buffered traffic
-after the destination is ready. The checksum reads both complete volumes, so
-include that time when measuring the cutover. If an error leaves source
+after the destination is ready. The checksum reads both complete volumes.
+Set `checksum_timeout` for the volume size and throughput, and
+`cutover_boot_timeout` for the destination's cold boot and routing handoff.
+If the destination reports `ServingUnacknowledged`, keep it serving and
+verify ownership before further action. If an error leaves source
 ownership uncertain, keep it quiesced until ownership is verified.
