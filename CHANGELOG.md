@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.97.0 (2026-12-07)
+
+- fix: deflake CI and harden HA recovery (#496)
+
 ## 0.96.0 (2026-12-07)
 
 - fix(ha): harden witness, storage, takeover, migrate, garage, and fabric (#494)
