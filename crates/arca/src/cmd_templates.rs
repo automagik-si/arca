@@ -36,6 +36,7 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
     "automagik-workspace.sh",
     "automagik.json",
     "cloudflare-tunnel.json",
+    "garage.json",
     "github-runner-pool.json",
     "github-runner-pool.sh",
     "gitlab-runner-pool-large.json",

@@ -365,8 +365,14 @@ impl UnixIncusWriter {
         // then started as the body asked: Incus mounts a memory `/run` at a start only when the root holds nothing there.
         let memory_run =
             target.kind == IncusKind::Instance && crate::run_dir::body_wants_memory_run(&sent);
-        let start_after = memory_run && sent.get("start") != Some(&json!(false));
-        if memory_run {
+        let garage = target.kind == IncusKind::Instance
+            && crate::garage::is_member(&target.project, &config);
+        let prepare_start = memory_run || garage;
+        let start_after = prepare_start && sent.get("start") != Some(&json!(false));
+        if garage && start_after {
+            crate::garage::render(&config)?;
+        }
+        if prepare_start {
             sent.insert("start".to_string(), json!(false));
         }
         if target.kind == IncusKind::Forward {
@@ -398,9 +404,33 @@ impl UnixIncusWriter {
         }
         posted?;
         let owned = self.confirm(target, |_| Ok(()))?;
-        if !memory_run {
+        if memory_run {
+            self.prepare_memory_run(target, &owned);
+        }
+        if !start_after {
             return Ok(owned);
         }
+        if garage {
+            crate::garage::prepare(self, &owned).map_err(|error| {
+                IncusError::CreatedButUnprepared {
+                    uuid: owned.uuid().map(str::to_string),
+                    reason: match error {
+                        IncusError::Refused(reason) => reason,
+                        error => error.to_string(),
+                    },
+                }
+            })?;
+        }
+        let state = format!(
+            "/1.0/instances/{}/state?project={}",
+            segment(&target.name)?,
+            segment(&target.project)?
+        );
+        self.mutate("PUT", &state, None, Some(&json!({ "action": "start" })))?;
+        self.confirm(target, |_| Ok(()))
+    }
+
+    fn prepare_memory_run(&self, target: &Target, owned: &Owned) {
         // A `/run` that could not be emptied stays on the container's disk, as before: the create goes on, the outcome
         // is kept, and the service's answer says where `/run` is.
         let emptied = crate::run_dir::empty_run(
@@ -423,16 +453,6 @@ impl UnixIncusWriter {
                 target.name
             );
         }
-        if !start_after {
-            return Ok(owned);
-        }
-        let state = format!(
-            "/1.0/instances/{}/state?project={}",
-            segment(&target.name)?,
-            segment(&target.project)?
-        );
-        self.mutate("PUT", &state, None, Some(&json!({ "action": "start" })))?;
-        self.confirm(target, |_| Ok(()))
     }
 
     /// Turns `auto_update` off on every cached image of `project` whose record says it was fetched with a

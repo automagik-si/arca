@@ -3,6 +3,7 @@
 //!
 #![forbid(unsafe_code)]
 
+pub mod active_active;
 pub mod boot;
 pub mod drain;
 pub mod journal;

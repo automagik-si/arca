@@ -1419,6 +1419,153 @@ fn instance_meta(config: Value) -> Value {
     json!({"name": "c1", "project": "svc", "config": config})
 }
 
+const GARAGE_COLLECTION: &str = "/1.0/instances?project=arcak-svc";
+const GARAGE_INSTANCE: &str = "/1.0/instances/objects?project=arcak-svc";
+const GARAGE_ENTRY: &str = "service-objects";
+
+fn garage_create(secrets: &Path, token: &str) -> (EffectOp, Value) {
+    let template: Value =
+        serde_json::from_str(include_str!("../../../templates/garage.json")).unwrap();
+    let mut config = serde_json::Map::from_iter([("user.arca.template".into(), json!("garage"))]);
+    for (key, value) in template["env"].as_object().unwrap() {
+        if !value.as_str().unwrap().starts_with("{{secret:") {
+            config.insert(format!("environment.{key}"), value.clone());
+        }
+    }
+    let mut resolved = config.clone();
+    for (key, file, value) in [
+        ("GARAGE_RPC_SECRET", "rpc", "ab".repeat(32)),
+        ("GARAGE_ADMIN_TOKEN", "admin", token.into()),
+        ("GARAGE_RPC_PUBLIC_ADDR", "public", "192.0.2.8:3901".into()),
+    ] {
+        write_secret(secrets, file, &value);
+        let key = format!("environment.{key}");
+        config.insert(key.clone(), json!(format!("{SECRET_PREFIX}{file}")));
+        resolved.insert(key, json!(value));
+    }
+    resolved.insert(MARK.into(), json!(GARAGE_ENTRY));
+    resolved.insert("volatile.uuid".into(), json!(READ_UUID));
+    (
+        create(
+            IncusKind::Instance,
+            arca_incus::exec::SERVICE_PROJECT,
+            None,
+            "objects",
+            json!({"start": true, "config": config}),
+        ),
+        json!({"status": "Stopped", "config": resolved}),
+    )
+}
+
+fn garage_provider(script: &Script, secrets: &Path) -> IncusProvider {
+    let mut family = family();
+    family
+        .projects
+        .push(arca_incus::exec::SERVICE_PROJECT.into());
+    IncusProvider::new(
+        script.socket.clone(),
+        family,
+        secrets.into(),
+        RetainedSet::empty(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn garage_create_refuses_an_invalid_stored_token_before_posting() {
+    let scratch = Scratch::new("garage-invalid-config");
+    let secrets = secrets_dir(&scratch);
+    let (op, instance) = garage_create(&secrets, "invalid+/=");
+    let mut created = false;
+    let script = Script::start("garage-invalid", move |method, target| {
+        match (method, target) {
+            ("POST", GARAGE_COLLECTION) => {
+                created = true;
+                ok_reply()
+            }
+            ("GET", GARAGE_INSTANCE) if created => object_reply(&instance, "\"created\""),
+            _ => not_found(),
+        }
+    });
+    let mut provider = garage_provider(&script, &secrets);
+    let entry = entry(GARAGE_ENTRY);
+    let plan = provider.plan(&entry, &op).unwrap();
+    let result = provider.effect(&entry, &op, &plan);
+    assert_eq!(
+        script.count("POST"),
+        0,
+        "invalid config must prevent create"
+    );
+    assert!(matches!(
+        result,
+        Err(EffectRefusal::Provider(reason)) if reason.contains("GARAGE_ADMIN_TOKEN")
+    ));
+    let reader = UnixIncus::new(script.socket.clone());
+    assert!(matches!(
+        reader.get(GARAGE_INSTANCE),
+        Err(arca_incus::IncusError::Status { code: 404, .. })
+    ));
+}
+
+#[test]
+fn garage_create_journals_the_instance_when_config_staging_detects_etag_drift() {
+    let scratch = Scratch::new("garage-drift-config");
+    let secrets = secrets_dir(&scratch);
+    let (op, instance) = garage_create(&secrets, "fixture-admin");
+    let mut etags = ["\"created\"", "\"changed\""].into_iter();
+    let mut created = false;
+    let script = Script::start("garage-drift", move |method, target| {
+        match (method, target) {
+            ("POST", GARAGE_COLLECTION) => {
+                created = true;
+                ok_reply()
+            }
+            ("GET", GARAGE_INSTANCE) if created => {
+                object_reply(&instance, etags.next().unwrap_or("\"changed\""))
+            }
+            _ => not_found(),
+        }
+    });
+    let mut provider = garage_provider(&script, &secrets);
+    let mut manifest = manifest();
+    manifest
+        .projects
+        .push(arca_incus::exec::SERVICE_PROJECT.into());
+    let mut journal = Journal::open(MemJournal::new()).unwrap();
+    let entry = entry(GARAGE_ENTRY);
+    let result = Ctx::new(entry.clone(), &manifest, &mut provider, &mut journal, 1).effect(op);
+    assert!(matches!(result, Err(EffectRefusal::Provider(_))));
+    assert_eq!(
+        script
+            .seen()
+            .iter()
+            .filter(|(method, target)| method == "GET" && target == GARAGE_INSTANCE)
+            .count(),
+        3,
+        "the free check, create confirmation and staging ownership check each read the instance"
+    );
+    assert_eq!(script.count("POST"), 1, "only the instance was created");
+    assert_eq!(script.count("PUT"), 0, "no start after staging failed");
+    let live = journal.live(&entry);
+    assert_eq!(live.len(), 1, "the create must be journalled as applied");
+    let target = ObjectRef {
+        uuid: Some(READ_UUID.into()),
+        ..object(
+            IncusKind::Instance,
+            arca_incus::exec::SERVICE_PROJECT,
+            None,
+            "objects",
+        )
+    };
+    assert_eq!(live[0].state, EffectState::Applied);
+    assert_eq!(live[0].object.as_ref(), Some(&target));
+    assert_eq!(
+        live[0].inverse,
+        Some(Inverse::IncusDelete { object: target })
+    );
+    assert!(journal.unresolved().is_empty());
+}
+
 #[test]
 fn a_create_whose_answer_is_an_error_and_whose_read_back_finds_nothing_is_a_failed_effect() {
     let script = Script::start("create-failed", move |method, _| {

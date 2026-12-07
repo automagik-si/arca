@@ -1928,6 +1928,59 @@ use current survivor capacity and reject assignments that would exceed 100% of C
 The steady-state caps are admission targets. A failover still needs enough headroom for the
 failed host's tenants.
 
+### Garage S3 across three nodes
+
+Create one `garage` service per host. The template pins `dxflrs/garage:v2.6.0` and runs
+`/garage server` directly. Arca writes `/garage.toml` before starting the container. Garage
+reads its RPC secret and admin token from the environment and stores LMDB metadata and objects
+on the service's 50 GiB `/data` volume. An S3 service link gives `S3_ENDPOINT` on port 3900.
+Keep the admin listener on port 3903 internal.
+
+1. Approve each create with port 3901 on that host's `wg-arca-mesh` address from
+   `kernel.serviceListenAddresses`. Allow the other members' RPC endpoints in
+   `kernel.serviceDestinations`. Port 3901 is the only host proxy that the template declares.
+2. Set `GARAGE_RPC_SECRET` to the same 32-byte hex-encoded key on all members. Set
+   `GARAGE_ADMIN_TOKEN` to a URL-safe token and `GARAGE_RPC_PUBLIC_ADDR` to that member's mesh
+   `HOST:3901`. Use brackets for IPv6. Set these with `service_secret_set` before starting.
+3. Start the seed with `GARAGE_BOOTSTRAP_PEERS` unset. Obtain the full node IDs with
+   `/garage node id` in the containers. Use `/garage node connect` to join the initial members,
+   or use the optional `GARAGE_BOOTSTRAP_PEERS` setting with comma-separated
+   `NODE_ID@HOST:3901` entries for known peers. Omit the local node from its own list.
+4. Use `/garage layout assign -z ZONE -c CAPACITY NODE_ID` for each member in its own failure
+   domain. Set capacity within the provisioned volume budget and apply the staged layout
+   with `/garage layout apply --version VERSION`. Create the bucket and a scoped S3 access key
+   before sending workloads. Configure S3 clients for path-style access and region `garage`.
+
+After changing `GARAGE_RPC_PUBLIC_ADDR` or `GARAGE_BOOTSTRAP_PEERS`, run `instance_restart`
+through Arca to re-stage `/garage.toml` before any host reboot or Incus autostart.
+
+The template uses two replicas (`R=2`) with consistent quorum. Both replicas of a partition
+must be available for a write. Use `R=3` across three zones to retain write availability
+after losing one node. Check the layout and partition quorum from every member via
+`/v2/GetClusterStatus` and `/v2/GetClusterHealth` on the internal Admin API. The topology evaluator
+also takes the replication factor from the member's running configuration.
+See the [Garage layout and bucket bootstrap guide](https://github.com/deuxfleurs-org/garage/blob/v2.6.0/doc/book/quick-start/_index.md).
+
+### Single-tenant active-active Firecracker replicas
+
+Plan one warm replica of the same service on each of two or three bare-metal nodes with
+`arca_microvm::active_active`. Each plan uses the same read-only root image and its own
+ephemeral scratch disk. Shared writable primary block devices, including RBD and DRBD,
+are forbidden. Keep durable state in PostgreSQL, JetStream, or Garage. Replicas use the
+shared `DATABASE_URL` for writes and a local `DATABASE_READ_URL` when configured. Supply the
+JetStream seed list as `NATS_URL` and a node-local Garage `S3_ENDPOINT` for each replica.
+
+Feed each ingress the planner's live upstreams, with the local replica first and reachable
+peers over `wg-arca-mesh`. For a Caddy `first` load-balancing policy, enable health checks
+so failed upstreams are skipped. Use `lb_try_duration 3s` and `lb_try_interval 100ms`.
+In the HTTP transport, apply the plan's `dial_timeout 1s` and
+`response_header_timeout 3s` to bound connection attempts and waits for response headers.
+Refuse routing below the configured healthy replica floor. The hot peers need 0 ms of VM
+takeover time. Individual requests can still spend time connecting or retrying. The
+loopback test exercises in-flight GET retries with three HTTP replica stand-ins. Production
+Firecracker provisioning and Caddy deployment require a caller to apply the plans.
+See the [Caddy load-balancing and retry directives](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy).
+
 ### A service that may talk to the kernel
 
 A service's NIC ACL rejects the bridge gateway, so a service cannot reach the kernel's MCP over the network, and the

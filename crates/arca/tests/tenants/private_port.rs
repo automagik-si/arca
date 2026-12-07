@@ -431,18 +431,77 @@ fn an_ordinary_template_cannot_ask_for_a_private_port() {
     assert!(proxies(&instance(&rig, "web").expect("web")).is_empty());
     assert!(rig.entry("service-web").get("privatePort").is_none());
 
-    // Only the NATS peer listeners and the edge declare a private host port.
+    // Only the NATS and Garage peer listeners and the edge declare a private host port.
     let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
     for (file, _) in arca::cmd_templates::SHIPPED {
         if let Some(name) = file.strip_suffix(".json") {
             let template = arca::service::load_template(&shipped, name).expect("it loads");
             assert_eq!(
                 template.private_port.is_some(),
-                matches!(name, "nats-primary" | "nats-cluster" | "arca-edge"),
+                matches!(
+                    name,
+                    "nats-primary" | "nats-cluster" | "garage" | "arca-edge"
+                ),
                 "{name}"
             );
         }
     }
+}
+
+#[test]
+fn garage_exposes_mesh_rpc_and_gets_native_config_before_start() {
+    let rig = node(json!([LINK]));
+    let template = serde_json::from_str(include_str!("../../../../templates/garage.json")).unwrap();
+    rig.template("garage", template);
+    let made = rig
+        .approved(
+            "service_create",
+            json!({
+                "name": "objects", "template": "garage",
+                "privatePort": {"address": LINK, "port": 3901}
+            }),
+        )
+        .unwrap();
+    assert_eq!(made["state"], "stopped");
+    let held = instance(&rig, "objects").unwrap();
+    assert_eq!(proxies(&held), ["private"]);
+    assert_eq!(
+        held["devices"]["private"]["listen"],
+        format!("tcp:{LINK}:3901")
+    );
+    assert_eq!(held["config"]["oci.entrypoint"], "/garage server");
+
+    let start = || {
+        rig.call(
+            "instance_start",
+            json!({ "project": PROJECT, "instance": "objects" }),
+        )
+    };
+    let file_key = format!("{PROJECT}/objects:/garage.toml");
+    assert!(start().is_err());
+    assert!(!rig.fake().service_files().contains_key(&file_key));
+
+    let rpc_secret = "ab".repeat(32);
+    let token = ["fixture", "garage", "admin"].join("-");
+    for (key, value) in [
+        ("GARAGE_RPC_SECRET", rpc_secret.as_str()),
+        ("GARAGE_ADMIN_TOKEN", token.as_str()),
+        ("GARAGE_RPC_PUBLIC_ADDR", &format!("{LINK}:3901")),
+    ] {
+        rig.call(
+            "service_secret_set",
+            json!({ "name": "objects", "key": key, "value": value }),
+        )
+        .unwrap();
+    }
+    assert_eq!(start().unwrap()["status"], "Running");
+    let bytes = &rig.fake().service_files()[&file_key];
+    let config = std::str::from_utf8(bytes).unwrap();
+    assert!(config.contains(&format!("rpc_public_addr = \"{LINK}:3901\"")));
+    assert!(config.contains("replication_factor = 2"));
+    assert!(config.contains("bootstrap_peers = []"));
+    assert!(config.contains("[s3_api]\napi_bind_addr = \"0.0.0.0:3900\""));
+    assert!(!config.contains(&rpc_secret) && !config.contains(&token));
 }
 
 #[test]

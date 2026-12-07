@@ -39,6 +39,7 @@ pub mod external;
 pub mod fabric;
 pub mod function;
 pub mod function_run;
+pub mod garage_ha;
 pub mod github_api;
 pub mod github_app;
 pub mod github_handlers;

@@ -2,7 +2,8 @@
 //!
 //! An instance's power state is not a desired-state entry: it is a live change to one existing instance. The kernel's own
 //! writer is entry-scoped, so this module is a separate, deliberately narrow path, as the device assigner is. It reads one
-//! instance and writes only its `state`: a `start`, a graceful `stop` or a graceful `restart`. It never creates, deletes,
+//! instance and writes its `state`: a `start`, a graceful `stop` or a graceful `restart`. A Garage start also stages its
+//! native config file on the owned instance. It never creates, deletes,
 //! renames or reconfigures an instance, never forces a stop, and refuses a project outside the kernel family it was built
 //! with before any request. Whether the instance is the kernel's own is the caller's check, made on the row this module
 //! read. The one exception is a service's snapshots ([`StateChanger::snapshot_with_volumes`] and the writes beside it):
@@ -16,12 +17,14 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arca_kernel::ownership::{KERNEL_ENTRY_KEY, KERNEL_RETIRING_KEY};
+use arca_kernel::desired::EntryId;
+use arca_kernel::ownership::{IncusKind, KERNEL_ENTRY_KEY, KERNEL_RETIRING_KEY};
 
 use serde_json::{Value, json};
 
+use crate::Target;
 use crate::read::{Framed, IncusError, TIMEOUT, exchange};
-use crate::write::ProjectFamily;
+use crate::write::{ProjectFamily, UnixIncusWriter};
 
 /// How long Incus lets an instance shut down by itself before the stop, or the stop half of a restart, fails.
 pub const GRACE_SECONDS: u64 = 60;
@@ -302,6 +305,16 @@ impl StateChanger {
                 "the instance was recreated since it was read",
             )));
         }
+        if action != StateAction::Stop
+            && crate::garage::is_member(&fresh.project, &fresh.own_config)
+        {
+            if fresh.own_config.get(KERNEL_ENTRY_KEY) != seen.own_config.get(KERNEL_ENTRY_KEY) {
+                return Err(failed(refused(
+                    "the Garage service owner changed before start",
+                )));
+            }
+            self.prepare_garage(&fresh).map_err(failed)?;
+        }
         let url = state_url(&seen.project, &seen.name).map_err(failed)?;
         let body = match action {
             StateAction::Start => json!({ "action": "start" }),
@@ -350,6 +363,31 @@ impl StateChanger {
             ))));
         }
         Ok(after)
+    }
+
+    fn prepare_garage(&self, state: &InstanceState) -> Result<(), IncusError> {
+        let entry = format!("service-{}", state.name);
+        if state.own_config.get(KERNEL_ENTRY_KEY) != Some(&entry) || state.kind != "container" {
+            return Err(refused("Garage is not an owned container service"));
+        }
+        let writer = UnixIncusWriter::new(
+            self.socket.clone(),
+            EntryId(entry),
+            BTreeMap::new(),
+            self.family.clone(),
+        );
+        let target = Target {
+            kind: IncusKind::Instance,
+            project: state.project.clone(),
+            parent: None,
+            name: state.name.clone(),
+            uuid: state.uuid.clone(),
+        };
+        let owned = writer.read_owned(&target)?;
+        if !crate::garage::is_member(&state.project, owned.config()) {
+            return Err(refused("the Garage service changed before start"));
+        }
+        crate::garage::prepare(&writer, &owned)
     }
 
     /// Waits at most `within` more on an operation a change left unfinished, and says how it was found.

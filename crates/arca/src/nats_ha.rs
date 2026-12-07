@@ -4,7 +4,8 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+
+use arca_kernel::net::canonical_routable_endpoint;
 
 mod health;
 mod placement;
@@ -43,44 +44,10 @@ impl std::str::FromStr for HostPort {
     type Err = NatsClusterError;
 
     fn from_str(endpoint: &str) -> Result<Self, Self::Err> {
-        let invalid = NatsClusterError::InvalidEndpoint;
-        let (host, port) = endpoint.rsplit_once(':').ok_or(invalid)?;
-        if port.starts_with('0') || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(invalid);
-        }
-        let port = port.parse::<u16>().map_err(|_| invalid)?;
-        let host = if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-            let ip = ip.parse::<Ipv6Addr>().map_err(|_| invalid)?;
-            match ip.to_ipv4_mapped() {
-                Some(ip) => routable_ipv4(ip)?,
-                None if ip.is_unspecified() || ip.is_loopback() => return Err(invalid),
-                None => format!("[{ip}]"),
-            }
-        } else if host
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-        {
-            routable_ipv4(host.parse().map_err(|_| invalid)?)?
-        } else {
-            let host = host.to_ascii_lowercase();
-            let valid_dns = host.len() <= 253
-                && host
-                    .split('.')
-                    .all(|label| valid_label(label, 63) && !label.ends_with('-'));
-            if !valid_dns || host == "localhost" || host.ends_with(".localhost") {
-                return Err(invalid);
-            }
-            host
-        };
-        Ok(Self(format!("{host}:{port}")))
+        canonical_routable_endpoint(endpoint)
+            .map(Self)
+            .ok_or(NatsClusterError::InvalidEndpoint)
     }
-}
-
-fn routable_ipv4(ip: Ipv4Addr) -> Result<String, NatsClusterError> {
-    if ip.is_unspecified() || ip.is_loopback() {
-        return Err(NatsClusterError::InvalidEndpoint);
-    }
-    Ok(ip.to_string())
 }
 
 fn valid_label(value: &str, max: usize) -> bool {

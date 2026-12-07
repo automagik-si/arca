@@ -404,6 +404,8 @@ pub enum ServiceFile {
     GuestSecret(SecretName),
     /// The Caddyfile of an edge service ([`EDGE_CONFIG`]), which Arca renders whole from the node's routes.
     EdgeConfig,
+    /// Garage reads this TOML before it opens its listeners.
+    GarageConfig,
     /// The copy of that Caddyfile an edge keeps on its data volume ([`EDGE_CONFIG_KEPT`]), written only while it runs. The
     /// template's entrypoint puts it back in place when an update or a re-create left the image's own file there.
     EdgeConfigKept,
@@ -438,6 +440,7 @@ impl ServiceFile {
             Self::GuestSecretsDir => GUEST_SECRETS_DIR.into(),
             Self::GuestSecret(key) => format!("{GUEST_SECRETS_DIR}/{}", key.0),
             Self::EdgeConfig => EDGE_CONFIG.into(),
+            Self::GarageConfig => "/garage.toml".into(),
             Self::EdgeConfigKept => EDGE_CONFIG_KEPT.into(),
         }
     }
@@ -743,6 +746,7 @@ impl UnixIncusWriter {
             ServiceFile::TailnetKey
             | ServiceFile::Secret(_)
             | ServiceFile::EdgeConfig
+            | ServiceFile::GarageConfig
             | ServiceFile::EdgeConfigKept => (target(owned)?, SERVICE_PROJECT),
         };
         let (kind, mode) = file.kind();
@@ -754,6 +758,11 @@ impl UnixIncusWriter {
         }
         let fresh = self.read_owned(owned.target())?;
         if fresh.uuid() != owned.uuid() || fresh.tombstone().is_some() {
+            return Err(refused());
+        }
+        if matches!(file, ServiceFile::GarageConfig)
+            && (!crate::garage::is_member(project, fresh.config()) || owned.etag() != fresh.etag())
+        {
             return Err(refused());
         }
         let path = format!("{path}/files?project={project}&path={}", file.path());
