@@ -1,0 +1,26 @@
+{
+  "name": "postgres-autopg-replica",
+  "description": "PostgreSQL 18 hot standby. Set the primary host, replication password and the same app password as the primary. A link gives DATABASE_READ_URL on port 5433.",
+  "kind": "oci",
+  "image": "ghcr.io/automagik-si/autopg",
+  "digest": "sha256:62ea0404001b8b04b61173031e86a4577b3d589419ed853895775a7a7a45f377",
+  "entrypoint": ["/bin/sh", "-ec", {"file": "postgres-autopg.sh"}, "postgres-autopg-replica"],
+  "ports": [5433],
+  "health": { "port": 5433 },
+  "data": { "path": "/var/lib/autopg/data", "uid": 1000, "gid": 1000, "size": "20GiB" },
+  "env": {
+    "POSTGRES_ROLE": "replica",
+    "POSTGRES_PORT": "5433",
+    "POSTGRES_PASSWORD": "{{secret:POSTGRES_PASSWORD}}",
+    "POSTGRES_PRIMARY_HOST": "{{secret:POSTGRES_PRIMARY_HOST}}",
+    "POSTGRES_REPLICATION_PASSWORD": "{{secret:POSTGRES_REPLICATION_PASSWORD}}",
+    "POSTGRES_PRIMARY_PORT": "{{secret:POSTGRES_PRIMARY_PORT}}",
+    "POSTGRES_APP_NAME": "{{secret:POSTGRES_APP_NAME}}",
+    "POSTGRES_SLOT_NAME": "{{secret:POSTGRES_SLOT_NAME}}"
+  },
+  "secrets": ["POSTGRES_PASSWORD", "POSTGRES_PRIMARY_HOST", "POSTGRES_REPLICATION_PASSWORD", "POSTGRES_PRIMARY_PORT", "POSTGRES_APP_NAME", "POSTGRES_SLOT_NAME"],
+  "optionalSecrets": ["POSTGRES_PRIMARY_PORT", "POSTGRES_APP_NAME", "POSTGRES_SLOT_NAME"],
+  "provides": { "env": { "DATABASE_READ_URL": "postgresql://app:{{secret:POSTGRES_PASSWORD}}@{{host}}:{{port}}/app" } },
+  "publishable": false,
+  "runTmpfs": false
+}

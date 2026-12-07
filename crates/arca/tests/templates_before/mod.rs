@@ -11,7 +11,13 @@ pub fn postgres_file_of_0_12_0(name: &str) -> String {
         .map(|(_, text)| *text)
         .expect("a shipped file");
     let before = match name {
-        "postgres-autopg.json" => now
+        "postgres-autopg.json" => {
+            let secrets =
+                &now[now.find("  \"env\":").unwrap()..now.find("  \"generate\":").unwrap()];
+            now.replace(
+                secrets,
+                "  \"env\": { \"POSTGRES_PASSWORD\": \"{{secret:POSTGRES_PASSWORD}}\" },\n  \"secrets\": [\"POSTGRES_PASSWORD\"],\n",
+            )
             .replace("  \"health\": { \"port\": 5432 },\n", "")
             .replace(",\n  \"runTmpfs\": false", "")
             .replace(", which Arca makes at create and never shows", "")
@@ -19,11 +25,74 @@ pub fn postgres_file_of_0_12_0(name: &str) -> String {
             .replace(
                 "  \"data\": { \"path\": \"/var/lib/autopg/data\", \"uid\": 1000, \"gid\": 1000, \"size\": \"20GiB\" },\n",
                 "",
-            ),
-        "postgres-autopg.sh" => now.replace(
-            "is not set: this service was created from a template that did not make it (arca templates install, then create it again; or service_secret_set)",
-            "is not set (service_secret_set)",
-        ),
+            )
+        }
+        "postgres-autopg.sh" => {
+            let header = now.split_once("set -eu\n").unwrap().0;
+            let setup = &now[now.find("SETTINGS=").unwrap()..now.find("\nprovision() {").unwrap()];
+            let app_sql = &now[now.find("  # Local provisioning").unwrap()
+                ..now.find("SET log_statement = 'none';").unwrap()];
+            let hba = &now[now
+                .find("  if [ \"$SUBNET\" ]; then\n    # Suppress errors")
+                .unwrap()
+                ..now
+                    .find("  echo \"postgres-autopg: database app and role app ready")
+                    .unwrap()];
+            let launch = &now[now.find("# $$ is the service process.").unwrap()
+                ..now.rfind("\nexec autopg postmaster").unwrap()];
+
+            now.replace(
+                header,
+                r#"# The postgres-autopg service's entrypoint (templates/postgres-autopg.json reads it in, put on one line by services.ts
+# `scriptArg`, as `sh -ec <it> postgres-autopg`; arca-demo-automagik-omni Group 5, coordinator rulings 1 and 3). It runs
+# as the image's own user (autopg) in ghcr.io/automagik-si/autopg, whose `autopg postmaster` alone listens on loopback
+# only, with initdb's loopback-only pg_hba.conf and no database but postgres. So it:
+# - writes $AUTOPG_CONFIG_DIR/settings.json so postgres listens on every address (postgres._extra.listen_addresses:
+#   autopg reads it from that file only, no variable);
+# - starts the provisioner in the background, then execs the image's own command, `autopg postmaster`, as the service;
+# - the provisioner waits for the Unix socket, then makes role `app` (LOGIN, no other right, password POSTGRES_PASSWORD,
+#   the service's write-only secret) and database `app` owned by it, with schema public its own, without logging the
+#   statement; appends one pg_hba.conf rule, `host app app samenet scram-sha-256` (the service subnet: the NIC ACL decides
+#   which consumer reaches 5432), and reloads. The superuser keeps initdb's loopback-only rules (autopg's own admin pool
+#   uses it with its built-in password). It runs again at every start: the role's password follows the secret.
+# One database and role per postgres service (ruling 3). A provisioning failure stops the postmaster, so the service
+# stops and its log (service_logs) says why. Every name here is fixed; only the password comes from the environment.
+"#,
+            )
+            .replace(
+                setup,
+                r#"PORT=5432
+RULE='host app app samenet scram-sha-256'
+
+: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set (service_secret_set)}"
+case "$POSTGRES_PASSWORD" in
+  *[!A-Za-z0-9._~-]*)
+    echo 'postgres-autopg: POSTGRES_PASSWORD must be letters, digits and . _ ~ - only: it goes into DATABASE_URL as it is' >&2
+    exit 64
+    ;;
+esac
+printf '{"postgres":{"_extra":{"listen_addresses":"*"}}}\n' > "${AUTOPG_CONFIG_DIR:-/var/lib/autopg}/settings.json"
+"#,
+            )
+            .replace(
+                app_sql,
+                "  psql -X -q -v ON_ERROR_STOP=1 -h \"$SOCK\" -p \"$PORT\" -U postgres -d postgres -v pw=\"$POSTGRES_PASSWORD\" <<'SQL'\n",
+            )
+            .replace(
+                hba,
+                r#"  if ! grep -qxF "$RULE" "$DATA/pg_hba.conf"; then
+    printf '# postgres-autopg (templates/postgres-autopg.sh): the app role from the service subnet\n%s\n' "$RULE" >> "$DATA/pg_hba.conf"
+  fi
+  psql -X -q -v ON_ERROR_STOP=1 -h "$SOCK" -p "$PORT" -U postgres -d postgres -c 'SELECT pg_reload_conf()' > /dev/null
+"#,
+            )
+            .replace(
+                launch,
+                r#"# $$ is this shell, which the exec below turns into the postmaster.
+main=$$
+(provision || { echo 'postgres-autopg: provisioning failed; stopping the postmaster' >&2; kill -TERM "$main"; }) &"#,
+            )
+        }
         other => panic!("{other} did not change since 0.12.0"),
     };
     let digest = arca_kernel::canon::Digest::of(before.as_bytes()).to_hex();
