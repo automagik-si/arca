@@ -122,15 +122,26 @@ pub struct ChangeFailure {
 pub struct RebuildFailure {
     pub error: IncusError,
     pub sent: bool,
+    /// Whether Incus registered the rebuild's operation (its id was read from the answer) and the wait on it stopped
+    /// before the operation's own end: it ran out or broke off, so the operation may still run, and Incus lists it.
+    pub registered: bool,
 }
 
 impl RebuildFailure {
     fn before(error: IncusError) -> Self {
-        RebuildFailure { error, sent: false }
+        RebuildFailure {
+            error,
+            sent: false,
+            registered: false,
+        }
     }
 
     fn after(error: IncusError) -> Self {
-        RebuildFailure { error, sent: true }
+        RebuildFailure {
+            error,
+            sent: true,
+            registered: false,
+        }
     }
 }
 
@@ -500,9 +511,22 @@ impl StateChanger {
             .map_err(|failed| RebuildFailure {
                 error: failed.error,
                 sent: failed.sent,
+                registered: false,
             })
             .and_then(|framed| checked_envelope(framed).map_err(RebuildFailure::after))?;
-        self.wait_for(&envelope).map_err(RebuildFailure::after)
+        // Only the operation's own end says it ended: a wait that ran out or broke off leaves the registered operation
+        // running as far as the caller knows.
+        match operation_of(&envelope).map_err(RebuildFailure::after)? {
+            None => Ok(()),
+            Some(id) => match self.wait_operation(&id, self.deadline) {
+                Waited::Error(error) => Err(RebuildFailure {
+                    error,
+                    sent: true,
+                    registered: true,
+                }),
+                other => other.into_result().map_err(RebuildFailure::after),
+            },
+        }
     }
 
     /// Empties `/run` on the root disk of one stopped container, so Incus mounts a memory `/run` at its next start
@@ -1702,6 +1726,80 @@ mod tests {
             .rebuild_tracked("arca-svc", "app", &json!({ "source": {} }))
             .expect_err("no answer");
         assert!(rebuilt.sent, "{rebuilt:?}");
+        assert!(!rebuilt.registered, "no operation was named: {rebuilt:?}");
+        server.join().expect("the server");
+        std::fs::remove_dir_all(dir).expect("cleaned");
+    }
+
+    /// Round 13 (Astra MEDIUM): Incus answers the rebuild's POST with its operation, and the wait on that operation
+    /// breaks off (the connection closes before any answer). The rebuild is sent and registered: Incus holds the
+    /// operation, so the caller lists it as registered, never as a lost answer.
+    #[test]
+    fn a_rebuild_whose_wait_breaks_off_after_its_operation_was_read_is_registered() {
+        use std::io::{Read as _, Write as _};
+        let dir = scratch("registered");
+        let socket = dir.join("incus.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a listener");
+        let server = thread::spawn(move || {
+            let read_request = |stream: &mut std::os::unix::net::UnixStream| {
+                let mut seen = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => seen.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&seen).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                let body_start = seen
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map_or(seen.len(), |at| at + 4);
+                let mut body = seen.len() - body_start;
+                while body < length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => body += read,
+                    }
+                }
+                head
+            };
+            let (mut post, _) = listener.accept().expect("the POST");
+            let head = read_request(&mut post);
+            assert!(
+                head.starts_with("POST /1.0/instances/app/rebuild"),
+                "{head}"
+            );
+            let answer = json!({
+                "type": "async", "status": "Operation created", "status_code": 100,
+                "operation": "/1.0/operations/0b4f6b0e-7a1c-4f4e-9d52-1d6b1e2f3a4b",
+                "error_code": 0, "error": "", "metadata": {},
+            })
+            .to_string();
+            let _ = write!(
+                post,
+                "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+            drop(post);
+            // The wait: read, and closed with no answer.
+            let (mut wait, _) = listener.accept().expect("the wait");
+            let head = read_request(&mut wait);
+            assert!(head.starts_with("GET /1.0/operations/"), "{head}");
+        });
+        let changer = changer(socket);
+        let rebuilt = changer
+            .rebuild_tracked("arca-svc", "app", &json!({ "source": {} }))
+            .expect_err("the wait broke off");
+        assert!(rebuilt.sent && rebuilt.registered, "{rebuilt:?}");
         server.join().expect("the server");
         std::fs::remove_dir_all(dir).expect("cleaned");
     }

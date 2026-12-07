@@ -2653,8 +2653,10 @@ fn a_stopped_key_change_whose_final_read_finds_another_instance_keeps_its_boot_u
     assert_eq!(journal_step(&rig, "end")["detail"]["stateUnknown"], true);
 }
 
-/// Round 8 (Astra #4): the key change's restart is still running in Incus when Arca's wait on it breaks off, and Incus
-/// reports the instance stopped between the restart's halves. Nothing more is sent, and the power is told as unknown.
+/// Round 8 (Astra #4), Round 13 (Astra HIGH #2): the key change's restart is still running in Incus when Arca's wait
+/// on it breaks off, and Incus reports the instance stopped between the restart's halves. Nothing more is sent: no
+/// start and no put-back of the record, whose write would reconcile the instance under the restart. The restart is
+/// listed as registered, and a retry is refused while Incus still runs it.
 #[test]
 fn an_unfinished_key_restart_is_sent_no_start() {
     let up = Arc::new(AtomicBool::new(true));
@@ -2665,23 +2667,51 @@ fn an_unfinished_key_restart_is_sent_no_start() {
     let held = rig.fake.hold_state(PROJECT, "app");
     rig.fake
         .fail_reads(&format!("/1.0/operations/{}", held.as_str()), 1, 500);
-    let failed = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect_err("unfinished");
-    let message = format!("{failed:?}");
-    assert!(
-        message.contains("the restart failed") && message.contains("could not be told"),
-        "{message}"
-    );
+    let patches = instance_patches(&rig);
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": DIGEST })));
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert!(message.contains("Nothing was put back"), "{message}");
     assert_eq!(
         rig.fake.state_actions(PROJECT, "app")[before..],
         ["restart".to_string()],
         "no start after the restart"
     );
     assert_eq!(rig.fake.joined_starts(PROJECT, "app"), 0);
+    assert_eq!(
+        instance_patches(&rig),
+        patches + 1,
+        "the key's own PATCH only: no put-back"
+    );
+    assert!(record_flag(&rig), "the record keeps the setting");
     let restart = journal_step(&rig, "restart");
-    assert_eq!(restart["detail"]["power"], "unknown", "{restart}");
     assert_eq!(restart["detail"]["unfinished"], true, "{restart}");
+    assert_eq!(restart["detail"]["opPending"], true, "{restart}");
+    assert_eq!(pending_of(&rig).expect("listed")["kind"], "registered");
     assert!(unsettled(&rig));
+    // While Incus still runs it, neither a digest retry nor a key retry is sent over it.
+    let (_, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": DIGEST })));
+    assert!(message.contains("still running an operation"), "{message}");
+    rig.template("app", app_template());
+    let (_, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": DIGEST })));
+    assert!(message.contains("still running an operation"), "{message}");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string()],
+        "nothing sent over it"
+    );
+    assert_eq!(instance_patches(&rig), patches + 1);
     rig.fake.release_operation(&held);
+}
+
+/// The PATCHes sent to `app`'s instance so far.
+fn instance_patches(rig: &Rig) -> usize {
+    rig.fake
+        .requests()
+        .iter()
+        .filter(|request| {
+            request.method == "PATCH" && request.path.starts_with("/1.0/instances/app")
+        })
+        .count()
 }
 
 /// A node whose service `app` has no port the node reaches (its old version's health is that it keeps running) and
@@ -2838,9 +2868,11 @@ fn a_refused_key_write_whose_outcome_is_still_open_keeps_its_boot_unsettled() {
     assert_eq!(apply["detail"]["configAsBefore"], Value::Null, "{apply}");
 }
 
-/// Round 9 (Astra #3): the key change's restart is taken by Incus, which closes the connection before its answer's head:
-/// the reply and the operation's id in it are lost, and Incus shows the instance stopped between the restart's halves.
-/// The restart may still be running: no start is sent, and the power is told as unknown.
+/// Round 9 (Astra #3), Round 13 (Astra HIGH #2): the key change's restart is taken by Incus, which closes the
+/// connection before its answer's head: the reply and the operation's id in it are lost, and Incus shows the instance
+/// stopped between the restart's halves. The restart may still be running: no start and no put-back are sent, the
+/// restart is listed as unacknowledged, and a key or digest retry is refused inside the settle window and while
+/// Incus's operations cannot be read.
 #[test]
 fn a_key_restart_whose_reply_is_lost_is_sent_no_start() {
     let up = Arc::new(AtomicBool::new(true));
@@ -2849,21 +2881,43 @@ fn a_key_restart_whose_reply_is_lost_is_sent_no_start() {
     rig.allow_low_level();
     let before = rig.fake.state_actions(PROJECT, "app").len();
     rig.fake.drop_state_answer(PROJECT, "app", "Stopped");
-    let failed = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect_err("lost");
-    let message = format!("{failed:?}");
-    assert!(
-        message.contains("the restart failed") && message.contains("could not be told"),
-        "{message}"
-    );
+    let patches = instance_patches(&rig);
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": DIGEST })));
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert!(message.contains("Nothing was put back"), "{message}");
     assert!(!message.contains("The service is stopped"), "{message}");
     assert!(
         rig.fake.state_actions(PROJECT, "app")[before..].is_empty(),
         "the lost restart is the only state request: no start"
     );
+    assert_eq!(
+        instance_patches(&rig),
+        patches + 1,
+        "the key's own PATCH only: no put-back"
+    );
+    assert!(record_flag(&rig), "the record keeps the setting");
     let restart = journal_step(&rig, "restart");
-    assert_eq!(restart["detail"]["power"], "unknown", "{restart}");
     assert_eq!(restart["detail"]["unfinished"], true, "{restart}");
+    assert_eq!(restart["detail"]["opPending"], true, "{restart}");
+    assert_eq!(journal_step(&rig, "end")["detail"]["unsettled"], true);
+    assert_eq!(pending_of(&rig).expect("listed")["kind"], "unacknowledged");
     assert!(unsettled(&rig));
+    // The digest retry (the record names the digest, and the boot is in doubt) and a key retry (the template turned
+    // the key back off) are both refused inside the settle window, and while the listing cannot be read.
+    let (_, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": DIGEST })));
+    assert!(message.contains("its answer was lost"), "{message}");
+    rig.template("app", app_template());
+    let (_, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": DIGEST })));
+    assert!(message.contains("its answer was lost"), "{message}");
+    rig.fake.set_operations_unreadable(true);
+    let (_, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": DIGEST })));
+    rig.fake.set_operations_unreadable(false);
+    assert!(
+        message.contains("operations could not be read"),
+        "{message}"
+    );
+    assert!(rig.fake.state_actions(PROJECT, "app")[before..].is_empty());
+    assert_eq!(instance_patches(&rig), patches + 1, "nothing sent over it");
 }
 
 /// A node whose service `app` runs and whose installed template sets no-new-privileges and names a health port, 9090,
@@ -3649,7 +3703,14 @@ fn a_key_restart_failures_put_back_whose_answer_is_lost_is_carried_open() {
     let rig = bare_rig(&Arc::new(AtomicBool::new(true)));
     rig.template("app", strict_app());
     rig.allow_low_level();
-    rig.fake.drop_state_answer(PROJECT, "app", "Stopped");
+    // The restart ends in Incus's own failure: it runs no more, so the record is put back (a restart that may still
+    // run gets no put-back at all).
+    rig.fake.hold_state_ending(
+        PROJECT,
+        "app",
+        Duration::from_millis(20),
+        Some("the restart failed"),
+    );
     rig.fake
         .drop_patch_answer_after("/1.0/instances/app", false, 1);
     rig.fake.set_operations_unreadable(true);
@@ -3849,4 +3910,227 @@ fn an_open_acl_write_that_could_not_be_saved_is_never_put_back_or_settled_over()
         );
     }
     assert!(unsettled(&rig), "never settled over the open ACL write");
+}
+
+/// A service `name` beside `app`, made from a template of its own: a proposal for another entry of the same node.
+fn another_service(rig: &Rig, name: &str) -> Result<Value, CallError> {
+    let mut template = app_template();
+    template["name"] = json!(name);
+    template.as_object_mut().unwrap().remove("lan");
+    rig.template(name, template);
+    rig.call("service_create", json!({ "name": name, "template": name }))
+}
+
+/// The requests a call sent that write `app`'s ACL.
+fn acl_writes(rig: &Rig, from: usize) -> usize {
+    let acl = format!("/1.0/network-acls/{PROJECT}-svc-app");
+    rig.fake.requests()[from..]
+        .iter()
+        .filter(|request| request.method != "GET" && request.path.starts_with(&acl))
+        .count()
+}
+
+/// Round 13 (Astra HIGH #1): the digest update's host-only ACL rule is a PATCH whose answer Incus drops, while the
+/// open-write record cannot be saved: the run puts nothing back, and the kernel holds `app` unconverged with that ACL
+/// write marked uncertain. A proposal for another service reconciles every entry: while the record is still
+/// unwritable it leaves `app` as it is (no write to its ACL, not converged) and the other service is made. Once the
+/// record is writable, the next proposal for another service saves `app`'s ACL target first and only then converges
+/// `app`, so a later update of `app` never settles its boot over the earlier ACL write. Once an operator took the
+/// record away, a later proposal never writes the converged entry's target back.
+#[test]
+fn another_services_proposal_never_converges_over_an_unsaved_uncertain_acl_write() {
+    let mut rig = bare_node(&Arc::new(AtomicBool::new(false)), None);
+    let mut template = app_template();
+    template.as_object_mut().unwrap().remove("lan");
+    rig.template("app", template.clone());
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("create without a health port");
+    template["health"] = json!({ "port": 9090 });
+    rig.template("app", template);
+    handlers_with(&mut rig, Arc::new(|| NOW), Arc::new(|_, _, _, _, _| false));
+    let record = rig.dir.join(arca::boot_unsettled::WRITE_OPEN_FILE);
+    fs::create_dir(&record).expect("a directory");
+    rig.fake.drop_patch_answer("/1.0/network-acls/", false);
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    ));
+    assert!(
+        matches!(code.as_str(), "rolled_back" | "rollback_failed"),
+        "{code}: {message}"
+    );
+    assert_eq!(
+        journal_step(&rig, "put health back")["detail"]["skipped"],
+        true
+    );
+    let acl_target = format!("acl/default//{PROJECT}-svc-app");
+
+    // Still unwritable: another service's create runs, and `app` is left as it is.
+    let from = rig.fake.requests().len();
+    another_service(&rig, "web").expect("the other service is made");
+    assert_eq!(acl_writes(&rig, from), 0, "nothing written to app's ACL");
+    assert_eq!(
+        rig.service_config("app").health.map(|health| health.port),
+        Some(9090),
+        "app's record is as the run left it"
+    );
+    assert!(unsettled(&rig));
+
+    // Writable again: the next proposal for another service saves app's ACL target before app is applied again.
+    fs::remove_dir(&record).expect("writable again");
+    let from = rig.fake.requests().len();
+    another_service(&rig, "api").expect("the other service is made");
+    assert!(
+        acl_writes(&rig, from) > 0,
+        "app applied again, and converged"
+    );
+    let open: Value =
+        serde_json::from_str(&fs::read_to_string(&record).expect("saved")).expect("the record");
+    assert!(
+        open["entries"]["service-app"]
+            .as_array()
+            .is_some_and(|targets| targets.contains(&json!(acl_target))),
+        "{open}"
+    );
+
+    // An update of app now: the ACL write may still land, so its boot is never settled over it.
+    handlers_with(&mut rig, Arc::new(|| NOW), Arc::new(|_, _, _, _, _| true));
+    let done = update(&rig, json!({ "name": "app", "digest": NEW })).expect("it runs");
+    assert_eq!(done["updated"], true, "{done}");
+    assert_eq!(journal_step(&rig, "end")["detail"]["intentOpen"], true);
+    assert!(unsettled(&rig), "never settled over the open ACL write");
+
+    // An operator takes the record away once Incus is known idle: a later proposal never writes the converged app's
+    // target back.
+    fs::remove_file(&record).expect("cleared");
+    another_service(&rig, "worker2").expect("the other service is made");
+    let text = fs::read_to_string(&record).unwrap_or_default();
+    assert!(!text.contains("service-app"), "{text}");
+}
+
+/// Whether a state change of `app` reached the fake after its first `from` requests: the send has happened.
+fn state_put_since(fake: &FakeIncus, from: usize) -> bool {
+    fake.requests()[from..].iter().any(|request| {
+        request.method == "PUT" && request.path.starts_with("/1.0/instances/app/state")
+    })
+}
+
+/// Round 13 (Astra HIGH #3): the forward start is listed as in flight before it is sent. Its answer is lost while the
+/// clock moves on during the send: the unacknowledged listing that replaces it once the answer is in is timed from
+/// then, the post-send clock, so its settle window is measured from after the lost answer.
+#[test]
+fn a_lost_answer_is_timed_from_after_the_send() {
+    let mut rig = bare_rig(&Arc::new(AtomicBool::new(true)));
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    rig.fake.drop_state_answer(PROJECT, "app", "Running");
+    let fake = Arc::clone(&rig.fake);
+    let baseline = fake.requests().len();
+    handlers_with(
+        &mut rig,
+        Arc::new(move || {
+            if state_put_since(&fake, baseline) {
+                NOW + 25_000
+            } else {
+                NOW
+            }
+        }),
+        Arc::new(|_, _, _, _, _| true),
+    );
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert_eq!(
+        pending_of(&rig).expect("listed"),
+        json!({ "kind": "unacknowledged", "sinceMs": NOW + 25_000 })
+    );
+}
+
+/// Round 13 (Astra HIGH #3): the forward start is listed as in flight before it is sent, its answer is lost, and the
+/// listing cannot be changed once the answer is in (the state directory turned read-only meanwhile). The in-flight
+/// listing stays: no empty operations listing ends it, however much later, so a retry long after the settle window is
+/// still refused with nothing sent.
+#[test]
+fn an_in_flight_listing_that_could_not_be_replaced_never_expires() {
+    use std::os::unix::fs::MetadataExt;
+    if fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0) {
+        // Root writes in a read-only directory: the failed save cannot be made here.
+        return;
+    }
+    let mut rig = bare_rig(&Arc::new(AtomicBool::new(true)));
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    rig.fake.drop_state_answer(PROJECT, "app", "Running");
+    let fake = Arc::clone(&rig.fake);
+    let baseline = fake.requests().len();
+    let dir = rig.dir.clone();
+    let mode = fs::metadata(&dir)
+        .expect("the state directory")
+        .permissions();
+    let locked = Arc::new(AtomicBool::new(false));
+    let lock = Arc::clone(&locked);
+    handlers_with(
+        &mut rig,
+        Arc::new(move || {
+            if !state_put_since(&fake, baseline) {
+                return NOW;
+            }
+            // The first clock read once the start was sent: the listing's save after the answer fails.
+            if !lock.swap(true, Ordering::SeqCst) {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).expect("read-only");
+            }
+            NOW + 25_000
+        }),
+        Arc::new(|_, _, _, _, _| true),
+    );
+    let outcome = update(&rig, json!({ "name": "app", "digest": NEW }));
+    fs::set_permissions(&rig.dir, mode).expect("writable again");
+    assert!(
+        locked.load(Ordering::SeqCst),
+        "the save after the send failed"
+    );
+    let (code, message) = refusal_words(outcome);
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert_eq!(
+        pending_of(&rig).expect("listed"),
+        json!({ "kind": "inFlight" })
+    );
+    let rebuilt = rig.fake.rebuilds(PROJECT, "app").len();
+    let sent = rig.fake.state_actions(PROJECT, "app").len();
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW + 10 * arca::boot_unsettled::UNACKED_SETTLE_MS),
+        Arc::new(|_, _, _, _, _| true),
+    );
+    let (_, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    assert!(
+        message.contains("no answer to it was recorded"),
+        "{message}"
+    );
+    assert_eq!(
+        rig.fake.rebuilds(PROJECT, "app").len(),
+        rebuilt,
+        "no rebuild"
+    );
+    assert_eq!(rig.fake.state_actions(PROJECT, "app").len(), sent);
+    assert!(op_pending(&rig));
+}
+
+/// Round 13 (Astra MEDIUM): a stopped service's rebuild is answered with its operation, and the wait on that
+/// operation breaks off (the connection closes). Incus registered it: the update ends unsettled with the rebuild
+/// listed as registered, never as a lost answer, so a retry is not held for the settle window once Incus lists no
+/// operation on the instance.
+#[test]
+fn a_rebuild_whose_wait_breaks_off_is_listed_registered() {
+    let rig = bare_rig(&Arc::new(AtomicBool::new(true)));
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    rig.fake.drop_reads("/1.0/operations/", 1);
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert!(message.contains("rebuild"), "{message}");
+    assert_eq!(rig.fake.rebuilds(PROJECT, "app").len(), 1);
+    assert_eq!(pending_of(&rig).expect("listed")["kind"], "registered");
+    let done = update(&rig, json!({ "name": "app", "digest": NEW })).expect("it runs");
+    assert_eq!(done["updated"], true, "{done}");
+    assert!(!op_pending(&rig));
 }

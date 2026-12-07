@@ -41,6 +41,9 @@ pub const PLAN_TTL_MS: u64 = 15 * 60 * 1000;
 /// Why a step does not run while an earlier effect is unresolved. The text names the rule and no value.
 const BLOCKED_WHY: &str = "an earlier effect is unresolved; the step does not run";
 
+/// Why an entry the caller asked to leave as it is was not applied. The text names the rule and no value.
+pub const SKIPPED_WHY: &str = "a write to the entry may still land and its record could not be kept; the entry is not applied";
+
 /// Why a lapsed plan is not made again while an earlier effect is unresolved.
 const RENEW_BLOCKED_WHY: &str =
     "an earlier effect is unresolved; no plan is made again until it is settled";
@@ -233,6 +236,15 @@ impl<S: JournalStore> JournalSink for Gate<'_, S> {
         self.journal.applied(id, object, inverse)
     }
 
+    fn applied_uncertain(
+        &mut self,
+        id: u64,
+        object: ObjectRef,
+        inverse: Inverse,
+    ) -> Result<(), KernelError> {
+        self.journal.applied_uncertain(id, object, inverse)
+    }
+
     fn failed(&mut self, id: u64, why: &str) -> Result<(), KernelError> {
         self.journal.failed(id, why)
     }
@@ -375,6 +387,19 @@ impl<S: JournalStore> Reconciler<S> {
 
     /// Accepts `doc` at `now_ms` and reconciles toward it. Returns one outcome per applied entry, removal step or refusal.
     pub fn reconcile(&mut self, doc: &SignedDocument, now_ms: u64) -> Vec<Outcome> {
+        self.reconcile_skipping(doc, now_ms, &BTreeSet::new())
+    }
+
+    /// [`Reconciler::reconcile`], leaving every entry of `skip` as it is: it is neither applied nor marked converged, no
+    /// provider write is made for it, and it gets [`Outcome::Failed`]. The caller holds a write of such an entry that may
+    /// still land and could not keep a record of it elsewhere: applying the entry again could converge it and take away
+    /// the journal's only trace of that write. Every other entry is reconciled as usual.
+    pub fn reconcile_skipping(
+        &mut self,
+        doc: &SignedDocument,
+        now_ms: u64,
+        skip: &BTreeSet<EntryId>,
+    ) -> Vec<Outcome> {
         match self.gate.accept(doc, now_ms) {
             Ok(Target::Apply(_)) => {}
             Ok(Target::Hold { stale, .. }) => return vec![Outcome::Held { stale }],
@@ -395,6 +420,13 @@ impl<S: JournalStore> Reconciler<S> {
         for entry in &doc.document.entries {
             // A suspended entry keeps its objects: it is neither applied nor removed.
             if entry.disabled {
+                continue;
+            }
+            if skip.contains(&entry.id) {
+                outcomes.push(Outcome::Failed {
+                    entry: entry.id.clone(),
+                    why: SKIPPED_WHY.to_string(),
+                });
                 continue;
             }
             self.apply_entry(entry, now_ms, &mut outcomes);

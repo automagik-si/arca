@@ -209,6 +209,15 @@ pub struct EffectRecord {
     pub inverse: Option<Inverse>,
     pub state: EffectState,
     pub at_ms: u64,
+    /// Set when the provider answered [`crate::plugin::EffectRefusal::Landed`]: a write that may still land, whose inverse
+    /// was kept. Set on the applied record and repeated on every later record of the effect. Omitted when false, so a
+    /// record of any other outcome keeps the bytes it always had.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uncertain: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Durable storage for journal records. `append` returns only once the record is durable.
@@ -255,6 +264,17 @@ pub trait JournalSink {
     }
     /// Records that the effect applied, with the object it touched and the inverse that undoes it.
     fn applied(&mut self, id: u64, object: ObjectRef, inverse: Inverse) -> Result<(), KernelError>;
+    /// Records that the effect may have applied: the provider answered that its write may still land
+    /// ([`crate::plugin::EffectRefusal::Landed`]) and kept the inverse that undoes it. The record is
+    /// [`EffectRecord::uncertain`]. A sink that cannot mark it records it as [`JournalSink::applied`].
+    fn applied_uncertain(
+        &mut self,
+        id: u64,
+        object: ObjectRef,
+        inverse: Inverse,
+    ) -> Result<(), KernelError> {
+        self.applied(id, object, inverse)
+    }
     /// Records that the effect was refused. The reason is returned to the caller and is not journalled: a record carries no
     /// free text, because provider messages can echo an Incus response body.
     fn failed(&mut self, id: u64, why: &str) -> Result<(), KernelError>;
@@ -552,16 +572,16 @@ impl<S: JournalStore> Journal<S> {
         &mut self,
         id: u64,
         to: EffectState,
-        outcome: Option<(ObjectRef, Inverse)>,
+        outcome: Option<(ObjectRef, Inverse, bool)>,
     ) -> Result<(), KernelError> {
         let prev = self
             .latest
             .get(&id)
             .ok_or_else(|| corrupt(id, "is not in the journal"))?
             .clone();
-        let (object, inverse) = match outcome {
-            Some((object, inverse)) => (Some(object), Some(inverse)),
-            None => (prev.object.clone(), prev.inverse.clone()),
+        let (object, inverse, uncertain) = match outcome {
+            Some((object, inverse, uncertain)) => (Some(object), Some(inverse), uncertain),
+            None => (prev.object.clone(), prev.inverse.clone(), prev.uncertain),
         };
         let next = EffectRecord {
             id,
@@ -577,6 +597,7 @@ impl<S: JournalStore> Journal<S> {
             inverse,
             state: to,
             at_ms: prev.at_ms,
+            uncertain,
         };
         if let Some(why) = refusal_to_follow(&prev, &next) {
             return Err(corrupt(id, why));
@@ -692,6 +713,7 @@ impl<S: JournalStore> Journal<S> {
             inverse: None,
             state: EffectState::Intent,
             at_ms: now_ms,
+            uncertain: false,
         })?;
         self.next_id = following;
         Ok(id)
@@ -751,7 +773,16 @@ impl<S: JournalStore> JournalSink for Journal<S> {
     }
 
     fn applied(&mut self, id: u64, object: ObjectRef, inverse: Inverse) -> Result<(), KernelError> {
-        self.advance(id, EffectState::Applied, Some((object, inverse)))
+        self.advance(id, EffectState::Applied, Some((object, inverse, false)))
+    }
+
+    fn applied_uncertain(
+        &mut self,
+        id: u64,
+        object: ObjectRef,
+        inverse: Inverse,
+    ) -> Result<(), KernelError> {
+        self.advance(id, EffectState::Applied, Some((object, inverse, true)))
     }
 
     fn failed(&mut self, id: u64, _why: &str) -> Result<(), KernelError> {
@@ -874,13 +905,17 @@ fn refusal_to_follow(prev: &EffectRecord, next: &EffectRecord) -> Option<&'stati
         return Some("moves to a state its last record does not allow");
     }
     if prev.state != EffectState::Intent {
-        if next.object != prev.object || next.inverse != prev.inverse {
+        if next.object != prev.object
+            || next.inverse != prev.inverse
+            || next.uncertain != prev.uncertain
+        {
             return Some("changes the outcome it applied");
         }
         return None;
     }
     match next.state {
         EffectState::Applied => applied_names_intent_target(next),
+        _ if next.uncertain => Some("carries an outcome its intent never had"),
         EffectState::Failed | EffectState::Reverted
             if next.object.is_some() || next.inverse.is_some() =>
         {

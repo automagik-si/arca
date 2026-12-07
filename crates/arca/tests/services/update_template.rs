@@ -1235,3 +1235,117 @@ fn a_template_card_for_the_record_digest_is_made_while_the_kernel_holds_a_write_
     let proposed = propose_update(&rig, same).expect("a card while the kernel holds a write open");
     assert_eq!(proposed["args"]["withTemplate"], true, "{proposed}");
 }
+
+/// How a template update of `app` reads its instance, measured on a node of its own: the reads before its final read
+/// (for [`FakeIncus::pass_reads`]), and which read after its start the final one is.
+fn final_read_at(seed: u8) -> (u32, u32) {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let key = common::SkKey::from_seed(seed);
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = node(&up, &key, false);
+    rig.template("app", second());
+    let proposed = propose_update(&rig, with_template()).expect("proposed");
+    let from = rig.fake.requests().len();
+    let done = approve(&rig, &key, &proposed).expect("updated");
+    assert_eq!(done["imageConfirmed"], true, "{done}");
+    assert_eq!(done["running"], true, "{done}");
+    let requests = rig.fake.requests()[from..].to_vec();
+    let reads = |from: usize| {
+        requests[from..]
+            .iter()
+            .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+            .count()
+    };
+    let before = super::super::reconfigure::reads_before_read_back(reads(0), &done);
+    let start = requests
+        .iter()
+        .rposition(|request| {
+            request.method == "PUT" && request.path.starts_with("/1.0/instances/app/state")
+        })
+        .expect("the start");
+    let after = reads(start) - 2 * usize::from(done.get("run").is_some());
+    (before, u32::try_from(after).expect("a count"))
+}
+
+/// The `end` line of the last update in `rig`'s journal.
+fn last_end(rig: &Rig) -> Value {
+    fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|line| line["step"] == "end")
+        .expect("an end")
+}
+
+/// Round 13 (Astra HIGH #5): an update with its template is rebuilt, started and healthy, and the service exits
+/// before the final read, which finds the same instance, its config as applied, stopped. The image on disk is confirmed
+/// and its mark taken off, but the boot stays unsettled and the answer never says the service runs the digest.
+#[test]
+fn an_update_with_its_template_whose_service_stopped_before_the_final_read_keeps_the_boot_mark() {
+    let (_, after_start) = final_read_at(101);
+    let entry = EntryId("service-app".into());
+    let key = common::SkKey::from_seed(102);
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = node(&up, &key, false);
+    rig.template("app", second());
+    let proposed = propose_update(&rig, with_template()).expect("proposed");
+    // Running for every read after the start but the final one.
+    rig.fake
+        .exit_after_next_start(PROJECT, "app", after_start - 1, "exited");
+    let done = approve(&rig, &key, &proposed).expect("answered");
+    let message = done["message"].as_str().unwrap_or_default();
+    assert_eq!(done["imageConfirmed"], true, "{done}");
+    assert_eq!(done["running"], false, "{done}");
+    assert_eq!(done["readBack"]["matches"], true, "{done}");
+    assert!(
+        !message.contains(&format!("runs {NEW}")),
+        "never claims the digest runs: {message}"
+    );
+    assert!(
+        message.contains("not running on the final read"),
+        "{message}"
+    );
+    assert!(
+        arca::boot_unsettled::unsettled(&rig.cfg, &entry),
+        "the boot stays in doubt"
+    );
+    let end = last_end(&rig);
+    assert_eq!(end["detail"]["imageConfirmed"], true, "{end}");
+    assert_eq!(end["detail"]["imageSettled"], true, "{end}");
+    assert_eq!(end["detail"]["running"], false, "{end}");
+    assert_eq!(end["detail"]["settled"], false, "{end}");
+}
+
+/// Round 13 (Astra HIGH #5): the final read finds the same instance running, but its config differs from what the
+/// template says. The answer reports that drift as observed, and never says the service runs what its template says.
+#[test]
+fn an_update_with_its_template_whose_final_read_differs_reports_the_drift() {
+    let (before_final, _) = final_read_at(103);
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let entry = EntryId("service-app".into());
+    let key = common::SkKey::from_seed(104);
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = node(&up, &key, false);
+    rig.template("app", second());
+    let proposed = propose_update(&rig, with_template()).expect("proposed");
+    // The same instance, running, with its config from before the template's write.
+    let drifted = instance(&rig);
+    rig.fake.pass_reads(&path, before_final);
+    rig.fake.answer_reads(&path, 1, drifted);
+    let done = approve(&rig, &key, &proposed).expect("answered");
+    let message = done["message"].as_str().unwrap_or_default();
+    assert_eq!(done["imageConfirmed"], true, "{done}");
+    assert_eq!(done["running"], true, "{done}");
+    assert_eq!(done["readBack"]["matches"], false, "{done}");
+    assert!(
+        !message.contains("and what its template says now"),
+        "{message}"
+    );
+    assert!(
+        message.contains("differs from what its template says"),
+        "{message}"
+    );
+    assert!(arca::boot_unsettled::unsettled(&rig.cfg, &entry));
+    assert_eq!(last_end(&rig)["detail"]["settled"], false);
+}

@@ -300,8 +300,17 @@ pub(crate) fn change_open(
     entry: &EntryId,
     change: impl FnOnce(&BTreeSet<String>) -> BTreeSet<String>,
 ) -> std::io::Result<BTreeSet<String>> {
+    change_open_in(&cfg.state_dir, entry, change)
+}
+
+/// [`change_open`] in the state directory `state_dir`: what the kernel uses, which holds no node config.
+pub(crate) fn change_open_in(
+    state_dir: &Path,
+    entry: &EntryId,
+    change: impl FnOnce(&BTreeSet<String>) -> BTreeSet<String>,
+) -> std::io::Result<BTreeSet<String>> {
     let _gate = gate();
-    let path = cfg.state_dir.join(WRITE_OPEN_FILE);
+    let path = state_dir.join(WRITE_OPEN_FILE);
     let mut state = match read::<BTreeSet<String>>(&path, WRITE_OPEN_VERSION) {
         Read::Absent => State::empty(WRITE_OPEN_VERSION, false),
         Read::Trusted(state) => state,
@@ -311,7 +320,7 @@ pub(crate) fn change_open(
     let after = change(&before);
     if after != before || !path.exists() && !after.is_empty() {
         state.set(&entry.0, after.clone());
-        write(&cfg.state_dir, WRITE_OPEN_FILE, &path, &state)?;
+        write(state_dir, WRITE_OPEN_FILE, &path, &state)?;
     }
     Ok(after)
 }
@@ -359,13 +368,16 @@ pub fn unsettled(cfg: &NodeConfig, entry: &EntryId) -> bool {
 /// rollback never claims the image from before was put back.
 pub const IMAGE_UNSETTLED_FILE: &str = "service-image-unsettled.json";
 
-/// The services a start, stop or rebuild of which Incus may still be running: one durable file in the state directory,
-/// kept the same way as [`BOOT_UNSETTLED_FILE`], its entries [`PendingOp`]s
+/// The services a start, stop, restart or rebuild of which Incus may still be running: one durable file in the state
+/// directory, kept the same way as [`BOOT_UNSETTLED_FILE`], its entries [`PendingOp`]s
 /// (`{"version": 2, "entries": {"<entry id>": {"kind": "unacknowledged", "sinceMs": 0}}, "unlisted": false}`).
-/// An update lists the service before it sends each of them (the forward stop, rebuild and start, the rollback's
-/// rebuild and the old version's start), and sends nothing when the listing cannot be saved, so neither a crash nor a
-/// lost answer loses it. A definite end (done, never sent, or Incus's own refusal) takes it off at once. A later direct
-/// update goes on only once [`PendingOp::settled_by_empty_listing`] says Incus's empty listing proves it ended.
+/// An update or a reconfigure lists the service as [`PendingOp::InFlight`] before it sends each of them (the forward
+/// stop, rebuild and start, the rollback's rebuild and the old version's start, a key's or a reconfigure's restart, and
+/// each recovery start), and sends nothing when the listing cannot be saved, so neither a crash nor a lost answer loses
+/// it. Once the answer is in, a definite end (done, never sent, or Incus's own refusal) takes it off, an operation Incus
+/// registered is [`PendingOp::Registered`], and a lost answer is [`PendingOp::Unacknowledged`] from then. A later
+/// direct update or reconfigure goes on only once [`PendingOp::settled_by_empty_listing`] says Incus's empty listing
+/// proves it ended.
 pub const OP_PENDING_FILE: &str = "service-op-pending.json";
 
 /// The pending-operation record's version: a version-1 record, which held one flag per entry, is not trusted.
@@ -385,8 +397,13 @@ pub enum PendingOp {
     /// Incus registered the operation (its id was read) and the wait on it stopped before its end: it has ended once
     /// Incus lists no operation on the instance.
     Registered,
-    /// The request was sent (or is about to be) and no answer naming an operation was read: Incus may not have
-    /// registered it yet. An empty listing proves its end only from [`UNACKED_SETTLE_MS`] after `since_ms`.
+    /// Saved before the request is sent, and kept until its answer is in: a crash, or a listing that could not be
+    /// changed once the answer was in, leaves it. No time of the send is known, so no empty listing ever proves its
+    /// end: a later update waits until an operator, once Incus is confirmed idle, takes it off.
+    InFlight,
+    /// The request was sent, its answer was lost, and no answer naming an operation was read: Incus may not have
+    /// registered it yet. `since_ms` is read once the send returned, so the window is measured from after the lost
+    /// answer. An empty listing proves its end only from [`UNACKED_SETTLE_MS`] after `since_ms`.
     Unacknowledged {
         #[serde(rename = "sinceMs")]
         since_ms: u64,
@@ -394,10 +411,12 @@ pub enum PendingOp {
 }
 
 impl PendingOp {
-    /// Whether Incus listing no operation on the instance at `now_ms` proves this one ended.
+    /// Whether Incus listing no operation on the instance at `now_ms` proves this one ended. An empty listing says what
+    /// Incus had registered at the instant it was read: an operation in flight never ends by it.
     pub fn settled_by_empty_listing(self, now_ms: u64) -> bool {
         match self {
             PendingOp::None | PendingOp::Registered => true,
+            PendingOp::InFlight => false,
             PendingOp::Unacknowledged { since_ms } => {
                 now_ms >= since_ms.saturating_add(UNACKED_SETTLE_MS)
             }
@@ -900,6 +919,26 @@ mod tests {
         assert!(lost.settled_by_empty_listing(1_000 + UNACKED_SETTLE_MS));
         let late = PendingOp::Unacknowledged { since_ms: u64::MAX };
         assert!(!late.settled_by_empty_listing(u64::MAX - 1));
+    }
+
+    /// Round 13 (Astra HIGH #3): an operation saved before its send and never given its answer is in flight, and no empty
+    /// listing ends it, however late; a lost answer's window is measured from the `since_ms` read after the send.
+    #[test]
+    fn an_operation_in_flight_never_ends_by_an_empty_listing() {
+        assert!(!PendingOp::InFlight.settled_by_empty_listing(0));
+        assert!(!PendingOp::InFlight.settled_by_empty_listing(u64::MAX));
+        let sent_at = 1_000;
+        let answered_at = sent_at + 25_000;
+        let lost = PendingOp::Unacknowledged {
+            since_ms: answered_at,
+        };
+        assert!(!lost.settled_by_empty_listing(sent_at + UNACKED_SETTLE_MS));
+        assert!(!lost.settled_by_empty_listing(answered_at + UNACKED_SETTLE_MS - 1));
+        assert!(lost.settled_by_empty_listing(answered_at + UNACKED_SETTLE_MS));
+        assert_eq!(
+            serde_json::to_value(PendingOp::InFlight).unwrap(),
+            serde_json::json!({ "kind": "inFlight" })
+        );
     }
 
     /// Round 12 (Astra HIGH #1): only an instance's open write is superseded by a later converged write to it. An ACL's

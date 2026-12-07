@@ -116,3 +116,54 @@ fn a_failed_apply_is_applied_again_on_the_next_reconcile_with_the_same_config() 
     assert!(get(&fake, &acl_path("toy-acl-t1")).is_some());
     assert!(get(&fake, &instance_path("toy-box-t1")).is_some());
 }
+
+/// Round 13 (Astra HIGH #1): an entry the caller asks to leave as it is (a write of it may still land, and its record
+/// could not be kept) gets no provider write, no journal effect and no convergence, and fails closed, while the other
+/// entry of the same document applies and converges. The next pass that does not skip it applies it as usual.
+#[test]
+fn a_skipped_entry_is_neither_written_nor_converged_while_another_entry_applies() {
+    use std::collections::BTreeSet;
+    let scratch = Scratch::new("skip");
+    let fake = start_fake(&scratch);
+    let key = node_key();
+    let retained = RetainedSet::empty();
+    let mut r = reconciler(&scratch, &fake, &key, &retained);
+    let a = entry("toy-a", "toy.scratch", json!({ "tag": "a" }));
+    let b = entry("toy-b", "toy.scratch", json!({ "tag": "b" }));
+    let first = signed(&key, 1, None, vec![a.clone(), b.clone()]);
+    let outcomes = r.reconcile_skipping(&first, NOW, &BTreeSet::from([a.id.clone()]));
+    assert_eq!(
+        outcomes,
+        vec![
+            Outcome::Failed {
+                entry: a.id.clone(),
+                why: arca_reconcile::SKIPPED_WHY.to_string(),
+            },
+            Outcome::Applied {
+                entry: b.id.clone()
+            },
+        ]
+    );
+    assert!(get(&fake, &acl_path("toy-acl-a")).is_none(), "nothing of a");
+    assert!(get(&fake, &instance_path("toy-box-a")).is_none());
+    assert!(r.journal().live(&a.id).is_empty(), "no effect of a");
+    assert!(!r.converged().contains(&a));
+    assert!(r.converged().contains(&b));
+    assert!(get(&fake, &acl_path("toy-acl-b")).is_some());
+
+    let second = signed(
+        &key,
+        2,
+        Some(first.document.digest()),
+        vec![a.clone(), b.clone()],
+    );
+    let outcomes = r.reconcile(&second, NOW);
+    assert!(
+        outcomes.contains(&Outcome::Applied {
+            entry: a.id.clone()
+        }),
+        "{outcomes:?}"
+    );
+    assert!(r.converged().contains(&a));
+    assert!(get(&fake, &acl_path("toy-acl-a")).is_some());
+}

@@ -129,6 +129,7 @@ fn record(
         inverse,
         state,
         at_ms: 1_000,
+        uncertain: false,
     }
 }
 
@@ -262,6 +263,80 @@ fn an_applied_then_confirmed_effect_is_one_live_record_with_its_inverse() {
     assert_eq!(live[0].inverse, Some(inverse));
     assert!(journal.unresolved().is_empty());
     assert!(journal.poisoned().is_none());
+}
+
+/// Round 13 (Astra HIGH #1): a write the provider answered may still land is applied and marked uncertain, the mark is
+/// repeated on every later record of the effect and survives a reopen, and an ordinary outcome keeps the bytes it always
+/// had (no `uncertain` key).
+#[test]
+fn an_uncertain_outcome_is_marked_kept_on_later_records_and_absent_from_ordinary_ones() {
+    let scratch = Scratch::new("uncertain");
+    let path = scratch.path("journal.jsonl");
+    let acl = ObjectRef {
+        parent: None,
+        kind: IncusKind::Instance,
+        project: "p".to_string(),
+        name: "acl".to_string(),
+        uuid: None,
+    };
+    let inverse = restore(&acl, &[("k", None)]);
+    let (uncertain, plain) = {
+        let mut journal =
+            Journal::open(FileJournal::open(&path).expect("the file opens")).expect("opens");
+        let uncertain = journal
+            .intend(
+                &entry("a"),
+                EffectClass::A,
+                digest("a"),
+                acl.clone(),
+                Some(BTreeMap::from([("k".to_string(), None)])),
+                1_000,
+            )
+            .expect("the intent is journalled");
+        journal
+            .applied_uncertain(uncertain, acl.clone(), inverse.clone())
+            .expect("the uncertain outcome is journalled");
+        journal.confirmed(uncertain);
+        let plain = apply_one(
+            &mut journal,
+            "b",
+            EffectClass::A,
+            acl.clone(),
+            inverse.clone(),
+        );
+        assert!(journal.poisoned().is_none());
+        (uncertain, plain)
+    };
+    let text = fs::read_to_string(&path).expect("the journal is read");
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON line"))
+        .collect();
+    let of = |id: u64| -> Vec<&serde_json::Value> {
+        lines
+            .iter()
+            .filter(|line| line["id"] == json!(id))
+            .collect()
+    };
+    let marks: Vec<_> = of(uncertain)
+        .iter()
+        .map(|line| line.get("uncertain").cloned())
+        .collect();
+    assert_eq!(
+        marks,
+        vec![None, Some(json!(true)), Some(json!(true))],
+        "{text}"
+    );
+    assert!(
+        of(plain).iter().all(|line| line.get("uncertain").is_none()),
+        "{text}"
+    );
+    let journal = Journal::open(FileJournal::open(&path).expect("reopens")).expect("opens");
+    let live = journal.live(&entry("a"));
+    assert_eq!(live.len(), 1);
+    assert!(live[0].uncertain);
+    assert_eq!(live[0].state, EffectState::Confirmed);
+    assert!(!journal.live(&entry("b"))[0].uncertain);
 }
 
 #[test]

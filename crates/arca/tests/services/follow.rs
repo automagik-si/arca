@@ -950,7 +950,11 @@ fn follower_racing(
         &arca::handlers::service_handlers(rig.kernel.clone(), Arc::new(|| NOW), rig.cfg.clone()),
     )
     .with_health_seconds(1)
-    .with_pins(vec![(DIGEST.to_string(), "3.136.4".to_string())])
+    .with_pins(vec![
+        (DIGEST.to_string(), "3.136.4".to_string()),
+        (D_NEW.to_string(), "3.137.0".to_string()),
+        (D_NEWER.to_string(), "3.138.0".to_string()),
+    ])
 }
 
 /// A direct update of `automagik` to `digest` through the node's own handler, as another caller makes it.
@@ -1038,4 +1042,93 @@ fn a_follower_rollback_decided_on_a_stale_record_puts_back_the_image_recorded_un
     );
     let steps = steps(&rig);
     assert!(steps.contains(&"rebuild back".to_string()), "{steps:?}");
+}
+
+/// The state changes `automagik`'s instance took, and its rebuilds.
+fn writes_of(rig: &Rig) -> (usize, usize) {
+    (
+        rig.fake.state_actions(PROJECT, "automagik").len(),
+        rig.fake.rebuilds(PROJECT, "automagik").len(),
+    )
+}
+
+/// Round 13 (Astra HIGH #4): the follower read the service's record naming A and decided to move it to B; meanwhile
+/// another update installed the newer C. Under the claim the follower's update reads C, which is not older than B: the
+/// move is withdrawn with nothing sent, so C is never downgraded to B.
+#[test]
+fn a_follower_move_overtaken_by_a_newer_update_is_withdrawn_under_the_claim() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    let source = Source::new();
+    history(&source);
+    source.set(LANE, &record("3.137.0", D_NEW));
+    let follower = follower_racing(&rig, &up, &source, update_elsewhere(&rig, D_NEWER));
+    let done = follower.tick();
+    assert!(done.is_empty(), "nothing moved: {done:?}");
+    assert_eq!(
+        rig.fake.rebuilds(PROJECT, "automagik").len(),
+        1,
+        "the other update's rebuild alone"
+    );
+    assert_eq!(
+        alias(&rig, "automagik"),
+        format!("automagik-si/automagik-server@{D_NEWER}"),
+        "C is kept"
+    );
+    assert!(
+        steps(&rig).contains(&"follow withdrawn".to_string()),
+        "{:?}",
+        steps(&rig)
+    );
+}
+
+/// Round 13 (Astra HIGH #4): the follower decided to move the service while it ran and followed Automagik; meanwhile
+/// its owner stopped it, or turned following off. Under the claim the follower's update sees that, and the move is
+/// withdrawn: no rebuild and no start.
+#[test]
+fn a_follower_move_after_a_stop_or_an_opt_out_is_withdrawn_under_the_claim() {
+    for stop in [true, false] {
+        let up = Arc::new(AtomicBool::new(true));
+        let rig = rig(&up);
+        let source = Source::new();
+        history(&source);
+        source.set(LANE, &record("3.137.0", D_NEW));
+        let fake = Arc::clone(&rig.fake);
+        let update = Arc::clone(&rig.handlers["service_update"]);
+        let follower = follower_racing(&rig, &up, &source, move || {
+            if stop {
+                fake.set_instance_status(PROJECT, "automagik", "Stopped");
+            } else {
+                update
+                    .call(
+                        json!({ "name": "automagik", "follow": false }),
+                        &Caller {
+                            token_id: "doctor".into(),
+                            scope: Scope::Doctor,
+                            tools: None,
+                            limits: Default::default(),
+                        },
+                    )
+                    .expect("following turned off");
+            }
+        });
+        let before = writes_of(&rig);
+        let done = follower.tick();
+        assert!(done.is_empty(), "stop {stop}: nothing moved: {done:?}");
+        assert_eq!(
+            writes_of(&rig),
+            before,
+            "stop {stop}: no rebuild and no start"
+        );
+        assert_eq!(
+            alias(&rig, "automagik"),
+            format!("automagik-si/automagik-server@{DIGEST}"),
+            "stop {stop}"
+        );
+        assert!(
+            steps(&rig).contains(&"follow withdrawn".to_string()),
+            "stop {stop}: {:?}",
+            steps(&rig)
+        );
+    }
 }

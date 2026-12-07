@@ -517,6 +517,35 @@ pub struct Recorded {
 /// [`Recorded`] of the service entry and its instance name, asked only for the services a call answers for.
 pub type Recall = Arc<dyn Fn(&EntryId, &str) -> Result<Recorded, CallError> + Send + Sync>;
 
+/// What the kernel holds of one service, for [`node_recall`]: its instance's uuid from the journaled create, whether a
+/// removal plan waits for its entry, and its record while the entry is an enabled service.
+pub struct KernelHeld {
+    pub uuid: Option<String>,
+    pub pending: bool,
+    pub config: Option<Value>,
+}
+
+/// What the kernel holds of one service by its entry and instance name.
+pub type KernelView = Arc<dyn Fn(&EntryId, &str) -> Result<KernelHeld, CallError> + Send + Sync>;
+
+/// The node's recall: what `view` reads from the kernel, unsettled also while the node's durable records under
+/// `node`'s state directory say so. The durable boot record outlives a restart of Arca, which loses the in-memory claim
+/// of an update under way, and is kept per entry, never rotated. The root's own record counts too: a reconfigure can
+/// settle the boot while the root is still not known to be the record's image.
+pub fn node_recall(node: NodeConfig, view: KernelView) -> Recall {
+    Arc::new(move |entry: &EntryId, instance: &str| {
+        let held = view(entry, instance)?;
+        let unsettled = held.pending
+            || crate::handlers::service_update::is_updating(&node, entry)
+            || crate::boot_unsettled::boot_or_image_unsettled(&node, entry);
+        Ok(Recorded {
+            uuid: held.uuid,
+            unsettled,
+            config: held.config,
+        })
+    })
+}
+
 /// This host's own cgroup and process trees, or `None` when they are not the replicas' host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalRoots {
@@ -562,41 +591,26 @@ impl ReplicaSignals {
                 })
             })
         };
-        let recall: Recall = {
-            let node = cfg.clone();
+        let recall = node_recall(
+            cfg.clone(),
             Arc::new(move |entry: &EntryId, instance: &str| {
-                let (uuid, pending, config) = {
-                    let kernel = crate::handlers::lock(&kernel)?;
-                    (
-                        kernel.service_uuid(entry, instance),
-                        kernel
-                            .pending_plans()
-                            .iter()
-                            .any(|plan| &plan.entry == entry),
-                        kernel
-                            .entries()
-                            .iter()
-                            .find(|live| {
-                                &live.id == entry
-                                    && live.plugin.0 == "arca.service"
-                                    && !live.disabled
-                            })
-                            .map(|live| live.config.clone()),
-                    )
-                };
-                // The durable boot record outlives a restart of Arca, which loses the in-memory claim of an update
-                // under way, and is kept per entry, never rotated. The root's own record counts too: a reconfigure can
-                // settle the boot while the root is still not known to be the record's image.
-                let unsettled = pending
-                    || crate::handlers::service_update::is_updating(&node, entry)
-                    || crate::boot_unsettled::boot_or_image_unsettled(&node, entry);
-                Ok(Recorded {
-                    uuid,
-                    unsettled,
-                    config,
+                let kernel = crate::handlers::lock(&kernel)?;
+                Ok(KernelHeld {
+                    uuid: kernel.service_uuid(entry, instance),
+                    pending: kernel
+                        .pending_plans()
+                        .iter()
+                        .any(|plan| &plan.entry == entry),
+                    config: kernel
+                        .entries()
+                        .iter()
+                        .find(|live| {
+                            &live.id == entry && live.plugin.0 == "arca.service" && !live.disabled
+                        })
+                        .map(|live| live.config.clone()),
                 })
-            })
-        };
+            }),
+        );
         let locality: Locality = Arc::new(move || {
             local().then(|| LocalRoots {
                 cgroup: PathBuf::from(CGROUP_ROOT),

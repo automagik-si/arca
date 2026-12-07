@@ -2369,7 +2369,12 @@ once per new digest it sees and leaves its own service to the coordinator. When 
 coordinator's follower holds that digest even after restart.
 
 The follower does not start a service its owner stopped: it skips a service that is not running, says so once in the
-journal (`follow skipped`), and moves it the next time it runs and a newer release is out. It starts no move while Incus
+journal (`follow skipped`), and moves it the next time it runs and a newer release is out. Its decision is made from a
+read before the service's claim, so its update makes it again under the claim, before the first write: from the record
+read there (following still on, and the version it names still older than the new record's; one whose version is not
+known has no order to move by) and from the instance read then (still running). When it no longer holds (another
+update installed a newer version meanwhile, its owner stopped it or turned following off), the move is withdrawn with
+nothing changed, the journal says so (`follow withdrawn`), and the next look decides again. It starts no move while Incus
 shows an operation that may write on the service's instance (an earlier rebuild that did not settle, for one): the
 journal says so once (`follow held`), and the move goes ahead when Incus is idle. After a move it deletes the image the
 service left from the image store when no instance is made from it, so a release a day does not fill the disk
@@ -3108,13 +3113,21 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
   stays marked until an operator who knows it ended removes the ACL from the entry. An entry whose objects could not
   be told (a journal that stopped, a kernel not read, a file that cannot be trusted) holds `*`, every object, which
   goes only when a later change rewrote every object of the entry and none of them is an ACL. A failed restart's
-  put-back is a write too, and is carried the same way. Apart from the boot,
+  put-back is a write too, and is carried the same way. The kernel's journal marks a write the provider answered may
+  still land (`"uncertain": true` on its applied record). Before any proposal reconciles the node's entries (another
+  service's change, an adoption, a start of Arca), the targets of each entry that has not converged and holds such a
+  write, or an intent with no outcome, are added to `service-write-open.json`; an entry whose record cannot be written
+  then is not applied in that pass (nothing is written to it and it does not converge), while the other entries are.
+  An entry that converged adds nothing, so a record an operator removed is not written back. Apart from the boot,
   `service-image-unsettled.json` marks a service whose root may not be the image its record names: a digest rebuild
   marks it before its POST, and only a rebuild confirmed done and healthy (or a rollback that rebuilt the old image on
   the same instance, healthy, with the record naming it again) takes it off; a reconfigure never does. An update
   `withTemplate` takes it off only once its final read finds the instance the update was for under the name: another
   one there, or a read that fails, keeps both marks (journalled `imageSettled: false`), and its answer
-  (`imageConfirmed: false`) says the service is not confirmed to run the new image. While a service
+  (`imageConfirmed: false`) says the service is not confirmed to run the new image. The same instance found not
+  running on that read has its image confirmed (`imageConfirmed: true`, and `imageSettled` journals whether the mark was
+  taken off on disk) but its boot stays marked, and the answer (`running: false`) never says it runs the digest; one
+  running whose config read back differs says where it differs from what its template says. While a service
   is so marked, or its boot is, or a write is open, no "already runs this digest" shortcut is taken (a direct update,
   a proposal or run `withTemplate`, the Automagik follower), and an update that began so marked never rolls back by
   rebuilding the image its record named: it ends `rollback_failed`, saying the image that ran before is not known. A
@@ -3122,22 +3135,32 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
   was for (journalled `sourceKept: true` otherwise), and reads identity, config and power again after that put-back.
   A direct update takes the service's claim first and reads its record again under it, so its "already runs"
   shortcut, its route and the image a rollback rebuilds come from the record as it is once no other update of it can
-  run, never from a read made before the claim (the Automagik follower's, say). An update lists the service in
-  `service-op-pending.json` (version 2: `{"version": 2, "entries": {"<entry id>": {"kind": "unacknowledged",
-  "sinceMs": <ms>}}, "unlisted": false}`, kept like the boot record) before it sends each operation of the instance:
-  the forward stop, rebuild and start, the rollback's stop and rebuild, and the old version's start. When that cannot
-  be written, nothing is sent and the answer says nothing was changed. A definite end (done, never sent, Incus's own
-  refusal, or an operation Incus ended whose confirming read failed) takes it off at once. An operation Incus
-  registered and the wait stopped on stays as `registered`; one whose answer was lost, so Incus may not have
-  registered it yet, stays `unacknowledged` (a stop whose end is not known ends the update `update_unsettled`, with no
-  start sent after it). A later direct update, on the digest route and on the `noNewPrivileges` route alike, checks it
-  under the claim before its first write: it is refused while Incus lists an operation that may change the instance;
-  while the service is listed and Incus's operations cannot be read; and while it is listed `unacknowledged` and less
-  than 30 s have passed since the answer was lost, since Incus does work before it registers a rebuild or a start, so
-  an empty listing read sooner may come before the operation is there. Once Incus lists none (and, for
-  `unacknowledged`, the 30 s have passed) the listing goes. A record that cannot be trusted, a version-1 one among
-  them, reads `registered` for every service. An operator who knows the operation ended may remove the service's
-  entry from the file. A request the socket refused before writing a byte (a connect that failed) is not sent: a
+  run, never from a read made before the claim (the Automagik follower's, say). An update, a `noNewPrivileges`
+  change and a reconfigure list the service in `service-op-pending.json` (version 2: `{"version": 2, "entries":
+  {"<entry id>": {"kind": "inFlight"}}, "unlisted": false}`, kept like the boot record) as `inFlight` before they send
+  each operation of the instance: an update's forward stop, rebuild and start, its rollback's stop and rebuild, and
+  the old version's start; a `noNewPrivileges` change's restart, its recovery start and the restart or start after a
+  failed health check; a reconfigure's restart (or its stop and start for a memory `/run`) and its recovery start.
+  When that cannot be written, nothing is sent and the answer says nothing was changed. Once the answer is in, a
+  definite end (done, never sent, Incus's own refusal, or an operation Incus ended whose confirming read failed) takes
+  it off. An operation Incus registered (its id was read, a rebuild's among them) and the wait stopped on is listed
+  `registered`; one whose answer was lost, so Incus may not have registered it yet, is listed `unacknowledged` with
+  `sinceMs`, the clock read after the send returned, so its 30 s are measured from after the lost answer. When that
+  second save fails, or the node stops between the two, `inFlight` stays. A stop whose end is not known ends the update
+  `update_unsettled`, with no start sent after it; a `noNewPrivileges` restart or a reconfigure's restart whose end is
+  not known ends `update_unsettled` too, with nothing put back over it (the record keeps the change, the boot stays
+  marked unsettled), since a put-back would write the instance while the restart may still boot it. A later direct
+  update (the digest route and the `noNewPrivileges` route alike) and an approved reconfigure check the listing under
+  the service's claim before their first write: refused while Incus lists an operation that may change the instance;
+  while the service is listed and Incus's operations cannot be read; while it is listed `inFlight`, whatever Incus
+  lists, since no time of the send is known; and while it is listed `unacknowledged` and less than 30 s have passed
+  since the answer was lost, since Incus does work before it registers a rebuild or a start (it waits for the
+  instance to be ready and loads it, or checks the rebuild), so an empty listing read sooner may come before the
+  operation is there. An empty listing establishes only what Incus had registered at the instant it was read. Once
+  Incus lists none (and, for `unacknowledged`, the 30 s have passed) a `registered` or `unacknowledged` listing goes.
+  A record that cannot be trusted, a version-1 one among them, reads `registered` for every service. An operator who
+  knows the operation ended (an `inFlight` entry is taken off only so, once Incus is confirmed idle) may remove the
+  service's entry from the file. A request the socket refused before writing a byte (a connect that failed) is not sent: a
   rebuild or start refused so changed nothing. A later change that writes nothing to the instance (a record-only difference such as the
   inference marker) keeps the mark, journals `intentOpen: true` and says an earlier write's outcome is still open. The
   mark comes off only:

@@ -66,6 +66,7 @@ fn record(id: u64) -> EffectRecord {
         inverse: Some(Inverse::Emission),
         state: EffectState::Applied,
         at_ms: 1_000,
+        uncertain: false,
     }
 }
 

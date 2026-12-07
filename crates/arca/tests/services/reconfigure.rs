@@ -1780,9 +1780,10 @@ fn a_refused_reconfigure_whose_write_is_still_open_keeps_its_boot_unsettled() {
     assert_eq!(journal_step(&rig, "end")["detail"]["intentOpen"], true);
 }
 
-/// Round 9 (Astra #3): the reconfigure's restart is taken by Incus, which closes the connection before its answer's
-/// head: the reply and the operation's id in it are lost, and Incus shows the instance stopped between the restart's
-/// halves. The restart may still be running, so no start is sent and the power is told as unknown.
+/// Round 9 (Astra #3), Round 13 (Astra HIGH #2): the reconfigure's restart is taken by Incus, which closes the
+/// connection before its answer's head: the reply and the operation's id in it are lost, and Incus shows the instance
+/// stopped between the restart's halves. The restart may still be running: no start and no put-back are sent, and the
+/// restart is listed as unacknowledged, so the next reconfigure is refused inside the settle window with nothing sent.
 #[test]
 fn a_reconfigure_restart_whose_reply_is_lost_is_sent_no_start() {
     let key = common::SkKey::from_seed(129);
@@ -1791,19 +1792,107 @@ fn a_reconfigure_restart_whose_reply_is_lost_is_sent_no_start() {
     let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
     let before = rig.fake.state_actions(PROJECT, "app").len();
     rig.fake.drop_state_answer(PROJECT, "app", "Stopped");
+    let patches = instance_patches(&rig);
     let failed = approve_and_run(&rig, &key, &proposed).expect_err("the restart is not confirmed");
-    let message = format!("{failed:?}");
-    assert!(message.contains("the restart failed"), "{message}");
-    assert!(message.contains("could not be told"), "{message}");
-    assert!(!message.contains("The service is stopped"), "{message}");
+    let CallError::Refused { code, message } = &failed else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert!(message.contains("Nothing was put back"), "{message}");
     assert!(
         rig.fake.state_actions(PROJECT, "app")[before..].is_empty(),
         "the lost restart is the only state request: no start"
     );
+    assert_eq!(instance_patches(&rig), patches + 1, "no put-back");
     let restart = journal_step(&rig, "restart");
-    assert_eq!(restart["detail"]["power"], "unknown", "{restart}");
     assert_eq!(restart["detail"]["unfinished"], true, "{restart}");
+    assert_eq!(restart["detail"]["opPending"], true, "{restart}");
+    assert_eq!(op_pending_kind(&rig), Some("unacknowledged".to_string()));
     assert!(boot_unsettled(&rig));
+    let mut again = mode_two();
+    again["env"]["MODE"] = json!("three");
+    let refused = reconfigure_to(&rig, &key, again).expect_err("refused");
+    assert!(
+        format!("{refused:?}").contains("its answer was lost"),
+        "{refused:?}"
+    );
+    assert!(rig.fake.state_actions(PROJECT, "app")[before..].is_empty());
+    assert_eq!(instance_patches(&rig), patches + 1, "nothing sent over it");
+}
+
+/// The PATCHes sent to `app`'s instance so far.
+fn instance_patches(rig: &Rig) -> usize {
+    rig.fake
+        .requests()
+        .iter()
+        .filter(|request| {
+            request.method == "PATCH" && request.path.starts_with("/1.0/instances/app")
+        })
+        .count()
+}
+
+/// The kind of `app`'s entry in the pending-operation record, when it has one.
+fn op_pending_kind(rig: &Rig) -> Option<String> {
+    let text = fs::read_to_string(rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE)).ok()?;
+    let record: Value = serde_json::from_str(&text).expect("the record");
+    record["entries"]["service-app"]["kind"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Round 13 (Astra HIGH #2): an operation an update sent to `app` may still be running: it is listed in the pending
+/// record (a lost answer, saved now), and later Incus runs an operation on the instance. A standalone reconfigure,
+/// approved, is refused under the claim before its first write, in both cases: no PATCH, no restart.
+#[test]
+fn a_reconfigure_is_refused_over_an_operation_an_update_may_still_run() {
+    let key = common::SkKey::from_seed(140);
+    let rig = node(&key);
+    let path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    fs::write(
+        &path,
+        json!({
+            "version": 2,
+            "entries": { "service-app": { "kind": "unacknowledged", "sinceMs": NOW } },
+            "unlisted": false
+        })
+        .to_string(),
+    )
+    .expect("the pending record");
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).expect("0600");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let patches = instance_patches(&rig);
+    let record = serde_json::to_value(rig.service_config("app")).expect("the record");
+    let refused = reconfigure_to(&rig, &key, mode_two()).expect_err("refused");
+    assert!(
+        format!("{refused:?}").contains("its answer was lost"),
+        "{refused:?}"
+    );
+    assert!(
+        format!("{refused:?}").contains("Nothing was changed"),
+        "{refused:?}"
+    );
+
+    fs::remove_file(&path).expect("no pending record");
+    let operation = rig.fake.hold_operation(&arca_kernel::ownership::ObjectRef {
+        kind: arca_kernel::ownership::IncusKind::Instance,
+        project: PROJECT.to_string(),
+        parent: None,
+        name: "app".to_string(),
+        uuid: None,
+    });
+    let refused = reconfigure_to(&rig, &key, mode_two()).expect_err("refused");
+    rig.fake.release_operation(&operation);
+    assert!(
+        format!("{refused:?}").contains("still running an operation"),
+        "{refused:?}"
+    );
+    assert!(rig.fake.state_actions(PROJECT, "app")[before..].is_empty());
+    assert_eq!(instance_patches(&rig), patches, "no PATCH");
+    assert_eq!(
+        serde_json::to_value(rig.service_config("app")).expect("the record"),
+        record,
+        "the record is as it was"
+    );
 }
 
 /// Round 10 (Astra #3): a stopped service's first reconfigure changes its environment, and the node's write reaches
@@ -1960,9 +2049,10 @@ fn a_restarted_reconfigure_whose_final_read_is_starting_never_settles() {
     assert_eq!(read_back["detail"]["settled"], false, "{read_back}");
 }
 
-/// Round 8 (Astra #4): the reconfigure's restart is still running in Incus when Arca's wait on it breaks off, and Incus
-/// reports the instance stopped between the restart's halves. A start sent then would be a second one: nothing more is
-/// sent, and the power is told as unknown.
+/// Round 8 (Astra #4), Round 13 (Astra HIGH #2): the reconfigure's restart is still running in Incus when Arca's wait
+/// on it breaks off, and Incus reports the instance stopped between the restart's halves. A start sent then would be a
+/// second one, and a put-back would write the instance under it: nothing more is sent, and the restart is listed as
+/// registered.
 #[test]
 fn an_unfinished_reconfigure_restart_is_sent_no_start() {
     let key = common::SkKey::from_seed(125);
@@ -1973,19 +2063,21 @@ fn an_unfinished_reconfigure_restart_is_sent_no_start() {
     let held = rig.fake.hold_state(PROJECT, "app");
     rig.fake
         .fail_reads(&format!("/1.0/operations/{}", held.as_str()), 1, 500);
+    let patches = instance_patches(&rig);
     let failed = approve_and_run(&rig, &key, &proposed).expect_err("the restart is not confirmed");
     let message = format!("{failed:?}");
-    assert!(message.contains("the restart failed"), "{message}");
-    assert!(message.contains("could not be told"), "{message}");
+    assert!(message.contains("update_unsettled"), "{message}");
+    assert!(message.contains("Nothing was put back"), "{message}");
     assert_eq!(
         rig.fake.state_actions(PROJECT, "app")[before..],
         ["restart".to_string()],
         "no start after the restart"
     );
     assert_eq!(rig.fake.joined_starts(PROJECT, "app"), 0);
+    assert_eq!(instance_patches(&rig), patches + 1, "no put-back");
     let restart = journal_step(&rig, "restart");
-    assert_eq!(restart["detail"]["power"], "unknown", "{restart}");
     assert_eq!(restart["detail"]["unfinished"], true, "{restart}");
+    assert_eq!(op_pending_kind(&rig), Some("registered".to_string()));
     assert!(boot_unsettled(&rig));
     rig.fake.release_operation(&held);
 }
@@ -2242,7 +2334,14 @@ fn a_failed_restarts_put_back_whose_answer_is_lost_is_carried_open() {
     let rig = node(&key);
     rig.template("app", mode_two());
     let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
-    rig.fake.drop_state_answer(PROJECT, "app", "Stopped");
+    // The restart ends in Incus's own failure: it runs no more, so the record is put back (a restart that may still
+    // run gets no put-back at all).
+    rig.fake.hold_state_ending(
+        PROJECT,
+        "app",
+        std::time::Duration::from_millis(20),
+        Some("the restart failed"),
+    );
     rig.fake
         .drop_patch_answer_after("/1.0/instances/app", false, 1);
     rig.fake.set_operations_unreadable(true);

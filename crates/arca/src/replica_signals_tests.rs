@@ -2996,7 +2996,40 @@ fn a_root_in_doubt_keeps_kv_missing_after_the_boot_settled() {
         conforming(&answer);
         answer["replicas"][0]["signals"]["kv_cache_usage_pct"].clone()
     };
+    // The same verdict through the node's own recall adapter ([`node_recall`]), wired from the node config's state
+    // directory: only what the kernel holds is the test's.
+    let production_kv_of = |status: &str| {
+        let signals = handler(
+            &scratch,
+            entries.clone(),
+            FakeHost::default().with(
+                "arcak-svc",
+                "web",
+                with_status(running(plain_devices()), status),
+            ),
+            clock(&[AT]),
+        );
+        let held = Arc::clone(&signals.recall);
+        let signals = ReplicaSignals {
+            recall: node_recall(
+                cfg.clone(),
+                Arc::new(move |entry: &EntryId, instance: &str| {
+                    let recorded = held(entry, instance)?;
+                    Ok(KernelHeld {
+                        uuid: recorded.uuid,
+                        pending: false,
+                        config: recorded.config,
+                    })
+                }),
+            ),
+            ..signals
+        };
+        let answer = signals.call(json!({}), &viewer()).unwrap();
+        conforming(&answer);
+        answer["replicas"][0]["signals"]["kv_cache_usage_pct"].clone()
+    };
     assert_eq!(kv_of("Running")["status"], "not_applicable");
+    assert_eq!(production_kv_of("Running")["status"], "not_applicable");
     // A rebuild whose end was not confirmed marks the root; a reconfigure then settles the boot alone.
     crate::boot_unsettled::set_image_unsettled(&cfg, &web, true).unwrap();
     assert!(Mark::take(&cfg, &web).unwrap().settle());
@@ -3005,11 +3038,20 @@ fn a_root_in_doubt_keeps_kv_missing_after_the_boot_settled() {
         let kv = kv_of(status);
         assert_eq!(kv["status"], "missing", "{status}: {kv}");
         assert_eq!(kv["reason"], "no_trusted_source", "{status}: {kv}");
+        let kv = production_kv_of(status);
+        assert_eq!(kv["status"], "missing", "production {status}: {kv}");
+        assert_eq!(
+            kv["reason"], "no_trusted_source",
+            "production {status}: {kv}"
+        );
     }
     let stopped = kv_of("Stopped");
     assert_eq!(stopped["reason"], "not_running", "{stopped}");
+    let stopped = production_kv_of("Stopped");
+    assert_eq!(stopped["reason"], "not_running", "production {stopped}");
     crate::boot_unsettled::set_image_unsettled(&cfg, &web, false).unwrap();
     assert_eq!(kv_of("Running")["status"], "not_applicable");
+    assert_eq!(production_kv_of("Running")["status"], "not_applicable");
 }
 
 #[test]

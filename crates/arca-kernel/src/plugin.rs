@@ -444,8 +444,9 @@ impl<'a> Ctx<'a> {
             )
         }
         .map_err(journal_refusal)?;
-        // Journals an effect that landed. An answer for another object, or with another inverse, leaves the intent open.
-        let mut landed = |object: &ObjectRef, inverse: Inverse| {
+        // Journals an effect that landed, or may still land (`uncertain`). An answer for another object, or with another
+        // inverse, leaves the intent open.
+        let mut landed = |object: &ObjectRef, inverse: Inverse, uncertain: bool| {
             if !same_place(object, &target) {
                 return Err(EffectRefusal::Provider(
                     "the provider answered for another object; the intent stays open".to_string(),
@@ -457,19 +458,26 @@ impl<'a> Ctx<'a> {
                         .to_string(),
                 ));
             }
-            self.journal
-                .applied(id, object.clone(), inverse)
-                .map_err(journal_refusal)
+            if uncertain {
+                self.journal
+                    .applied_uncertain(id, object.clone(), inverse)
+                    .map_err(journal_refusal)
+            } else {
+                self.journal
+                    .applied(id, object.clone(), inverse)
+                    .map_err(journal_refusal)
+            }
         };
         match self.provider.effect(&self.entry, &op, &planned) {
             Ok((object, inverse)) => {
-                landed(&object, inverse)?;
+                landed(&object, inverse, false)?;
                 Ok(object)
             }
             // Preserve the known owned object's inverse, including a PATCH that may still land. The plugin is told
-            // why it could not finish, so the entry is not marked converged.
+            // why it could not finish, so the entry is not marked converged. The record says the write may still land
+            // ([`crate::journal::EffectRecord::uncertain`]), so whatever reconciles the entry later can carry it.
             Err(EffectRefusal::Landed(unfinished)) => {
-                landed(&unfinished.object, unfinished.inverse)?;
+                landed(&unfinished.object, unfinished.inverse, true)?;
                 Err(EffectRefusal::Provider(unfinished.why))
             }
             Err(refusal) => {

@@ -999,10 +999,13 @@ impl ServiceHandler {
                 "message": "the only difference is a secret whose value is set separately (service_secret_set); nothing was changed and the service was not restarted",
             }));
         }
+        let changer = state_changer_for(&self.cfg, &config)?;
+        // A start, stop, restart or rebuild an update or an earlier reconfigure sent may still be running in Incus: the
+        // reconfigure's PATCH and restart are never sent over it ([`ServiceHandler::pending_gate`]), under the claim.
+        self.pending_gate(&changer, &config, &entry.id, &said)?;
         // A write an earlier call left open in the kernel is saved before this call proposes anything: a retry of the
         // settings the kernel last applied would let it take the entry for converged and list nothing open.
         self.open_saved_first(&entry.id.0, &said)?;
-        let changer = state_changer_for(&self.cfg, &config)?;
         let seen = changer
             .read(&config.project, &config.instance)
             .map_err(|_| said("its instance was not read"))?;
@@ -1182,15 +1185,18 @@ impl ServiceHandler {
         // place of the restart; a stopped one has it from its next start. A removal Incus does not take leaves `/run`
         // on the disk, and the answer says so.
         let to_memory = next.run_tmpfs && !config.run_tmpfs;
-        // Each state change is tracked, so a failure Incus may still be working on is known as such and gets no start.
+        // Each state change is tracked, so a failure Incus may still be working on is known as such and gets no start,
+        // and listed as in flight before it is sent and as its answer says after, so a later update or reconfigure
+        // waits on one Incus may still run ([`ServiceHandler::change_listed`]).
+        let change = |seen: &arca_incus::InstanceState, action| {
+            self.change_listed(&entry.id, &changer, seen, action)
+        };
         let restart = |seen: &arca_incus::InstanceState| -> Result<(), arca_incus::ChangeFailure> {
             if !to_memory {
-                return changer
-                    .change_tracked(seen, StateAction::Restart)
-                    .map(|_| ());
+                return change(seen, StateAction::Restart).map(|_| ());
             }
             let stopped = if seen.is_live() {
-                changer.change_tracked(seen, StateAction::Stop)?
+                change(seen, StateAction::Stop)?
             } else {
                 seen.clone()
             };
@@ -1204,7 +1210,7 @@ impl ServiceHandler {
                 },
             );
             if seen.is_live() {
-                changer.change_tracked(&stopped, StateAction::Start)?;
+                change(&stopped, StateAction::Start)?;
             }
             Ok(())
         };
@@ -1215,6 +1221,35 @@ impl ServiceHandler {
         // A restart that failed may still have started the new config (Incus restarted it, and the read after did
         // not answer): whatever is put back, the mark stays until a later change settles it.
         if was_running && let Err(failure) = restart(&seen) {
+            // A restart, stop or start Incus may still be running (its answer was lost, or the wait on its operation
+            // stopped before its end) gets nothing over it: no put-back, whose write would reconcile the instance while
+            // it may still boot the change, and no start. Its listing stays, the record keeps the change, the mark stays.
+            if service_update::operation_may_run(&failure) {
+                let pending = crate::boot_unsettled::op_pending(&self.cfg, &entry.id)
+                    != crate::boot_unsettled::PendingOp::None;
+                journal.step(
+                    "restart",
+                    false,
+                    json!({
+                        "restored": false,
+                        "unfinished": true,
+                        "opPending": pending,
+                        "why": failure.error.to_string(),
+                    }),
+                );
+                journal.step(
+                    "end",
+                    false,
+                    json!({ "restored": false, "unsettled": true, "opPending": pending }),
+                );
+                return Err(CallError::Refused {
+                    code: "update_unsettled".into(),
+                    message: format!(
+                        "reconfigure service {name}: Incus did not finish the restart in time, or its end is not known ({}), and it may still be going on. Nothing was put back over it, so as not to write the instance while it may still boot: the service's record keeps the change, it stays marked unsettled, service_status shows what is there, and the same change may be proposed again once Incus is idle.{kept}",
+                        failure.error
+                    ),
+                });
+            }
             // The put-back is a write of its own: one whose answer is lost may still land, so it is carried to later
             // calls, which never settle over it.
             let before_back = self.effects_before(&entry.id.0);
@@ -1225,7 +1260,9 @@ impl ServiceHandler {
             // A change Incus may still be running gets nothing more: a start sent between a restart's halves would be
             // a second one. Otherwise one read decides: live is running, and only a positively `Stopped` instance is
             // started.
-            let after = service_update::Power::after_failed(&changer, &seen, &failure);
+            let after = service_update::Power::after_failed(&changer, &seen, &failure, |now| {
+                change(now, StateAction::Start)
+            });
             journal.step(
                 "restart",
                 false,
@@ -1236,6 +1273,8 @@ impl ServiceHandler {
                     "unfinished": service_update::may_still_run(&failure),
                     "intentOpen": open,
                     "openRecordSaved": saved,
+                    "opPending": crate::boot_unsettled::op_pending(&self.cfg, &entry.id)
+                        != crate::boot_unsettled::PendingOp::None,
                 }),
             );
             journal.step(

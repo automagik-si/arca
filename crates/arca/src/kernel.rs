@@ -218,7 +218,8 @@ impl Kernel {
         )?;
         if let Some(signed) = store.current().cloned() {
             // The outcomes of a start are not reported to a caller. A plan the current document implies is listed again.
-            let outcomes = reconciler.reconcile(&signed, now_ms);
+            let skip = keep_uncertain_open(state_dir, &reconciler, &signed.document.entries);
+            let outcomes = reconciler.reconcile_skipping(&signed, now_ms, &skip);
             for outcome in outcomes {
                 if let Outcome::Failed { entry, why } = outcome {
                     eprintln!("arca: startup reconciliation of {} failed: {why}", entry.0);
@@ -1175,7 +1176,10 @@ impl Kernel {
         // A tenant the document adds is in the family before its entry applies; one it removes stays until its removal
         // has left nothing in the journal.
         self.refresh_tenants();
-        let outcomes = self.reconciler.reconcile(&signed, now_ms);
+        // A write of another entry that may still land is carried to the open-write record before that entry can be
+        // applied again and converge over it; an entry whose record cannot be written is left as it is.
+        let skip = keep_uncertain_open(&self.state_dir, &self.reconciler, &signed.document.entries);
+        let outcomes = self.reconciler.reconcile_skipping(&signed, now_ms, &skip);
         self.refresh_tenants();
         self.save()?;
         Ok(outcomes)
@@ -1555,6 +1559,54 @@ impl Kernel {
         self.store
             .save_applied(self.reconciler.converged(), retained)
     }
+}
+
+/// Before the reconciler applies `entries` again: the objects of each entry that has not converged on its record and
+/// holds a write that may still land (an intent with no outcome, or an effect the provider answered may still land:
+/// [`arca_kernel::journal::EffectRecord::uncertain`]; every object, [`crate::boot_unsettled::ENTRY_WIDE`], when the
+/// journal has stopped) are added to [`crate::boot_unsettled::WRITE_OPEN_FILE`]. Applying such an entry again may
+/// converge it, and a converged entry lists no open object, so that record is then the only trace of the write: a later
+/// call never settles its boot over it. Returns the entries whose record could not be written, which the reconciler must
+/// leave as they are. An entry that converged lists nothing here, so a record an operator cleared is never written again.
+fn keep_uncertain_open(
+    state_dir: &Path,
+    reconciler: &Reconciler<FileJournal>,
+    entries: &[arca_kernel::desired::Entry],
+) -> BTreeSet<EntryId> {
+    let journal = reconciler.journal();
+    let converged = reconciler.converged();
+    let poisoned = journal.poisoned().is_some();
+    let unresolved = journal.unresolved();
+    let mut skip = BTreeSet::new();
+    for entry in entries {
+        if entry.disabled || converged.contains(entry) {
+            continue;
+        }
+        let targets: BTreeSet<String> = if poisoned {
+            BTreeSet::from([crate::boot_unsettled::ENTRY_WIDE.to_string()])
+        } else {
+            let live = journal.live(&entry.id);
+            unresolved
+                .iter()
+                .filter(|record| record.entry == entry.id)
+                .chain(live.iter().filter(|record| record.uncertain))
+                .map(|record| crate::boot_unsettled::target_key(&record.target))
+                .collect()
+        };
+        if targets.is_empty() {
+            continue;
+        }
+        if let Err(error) = crate::boot_unsettled::change_open_in(state_dir, &entry.id, |held| {
+            held.union(&targets).cloned().collect()
+        }) {
+            eprintln!(
+                "arca: {} holds a write that may still land, and the record of it could not be written ({error}): it is not applied now",
+                entry.id.0
+            );
+            skip.insert(entry.id.clone());
+        }
+    }
+    skip
 }
 
 fn retained_failure(_refusal: arca_kernel::plugin::EffectRefusal) -> KernelError {

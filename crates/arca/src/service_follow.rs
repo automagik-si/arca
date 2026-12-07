@@ -748,14 +748,48 @@ impl Follower {
         if let Some(seconds) = self.health_seconds {
             args["timeoutSeconds"] = json!(seconds);
         }
+        // The decision is made again under the service's claim, from the record read there and the instance read before
+        // the first write: following still on, a version still older than the target's, and the service still running.
+        let withdrawn = |fresh: &ServiceConfig| -> Option<String> {
+            if !fresh.follows_automagik() {
+                return Some("the service no longer follows Automagik".to_string());
+            }
+            let now = fresh.source["alias"]
+                .as_str()
+                .and_then(|alias| alias.rsplit_once('@'))
+                .map(|(_, digest)| digest.to_string());
+            match now {
+                // The record names the target already: the update's own shortcut, never a move to another version.
+                Some(now) if now == newest.digest => None,
+                Some(now) => match self.version_of(fresh, &now) {
+                    Some(version) if newest.version > version => None,
+                    Some(version) => Some(format!(
+                        "it runs {} now, which is not older than {}",
+                        running_version_text(&version),
+                        newest.version_text
+                    )),
+                    None => Some(
+                        "the version its record names now is not known, so there is no order to move by"
+                            .to_string(),
+                    ),
+                },
+                None => Some("its record names no image by digest now".to_string()),
+            }
+        };
         let outcome = if group.is_some() {
             if let Some(tenant) = &config.tenant {
                 args["tenant"] = json!(tenant.id);
             }
             self.groups.update(&args)
         } else {
-            self.handler
-                .call_update(&args, std::slice::from_ref(entry), false)
+            self.handler.call_update_following(
+                &args,
+                std::slice::from_ref(entry),
+                false,
+                Some(&service_update::FollowGuard {
+                    withdrawn: &withdrawn,
+                }),
+            )
         }
         .map(|_| ())
         .map_err(|error| {
@@ -792,6 +826,15 @@ impl Follower {
                         ),
                     }
                 }
+            }
+            // Withdrawn under the claim: nothing was changed, and the next look decides again from the record then.
+            Err((code, why)) if code == service_update::FOLLOW_WITHDRAWN => {
+                journal.step(
+                    "follow withdrawn",
+                    true,
+                    json!({ "why": why, "to": newest.digest, "version": newest.version_text }),
+                );
+                return None;
             }
             Err((code, why)) => {
                 journal.step("follow end", false, json!({ "why": why, "code": code }));
