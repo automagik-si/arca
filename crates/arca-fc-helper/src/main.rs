@@ -3,6 +3,8 @@
 //! every path comes from its root-owned settings file, `/etc/arca/firecracker.json` (`ARCA_FC_HELPER_SETTINGS`
 //! names another only when the helper is not running as root, for tests).
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 use arca_fc_helper::{

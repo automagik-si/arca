@@ -38,6 +38,8 @@ impl std::fmt::Display for LaunchError {
     }
 }
 
+impl std::error::Error for LaunchError {}
+
 /// A maker of job machines.
 pub trait Launcher: Send + Sync + 'static {
     /// Stable launcher kind for job records, when known.

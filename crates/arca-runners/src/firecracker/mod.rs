@@ -614,7 +614,20 @@ pub fn cold_boot(
 ) -> Result<(), LaunchError> {
     let socket = root.join(API_SOCKET);
     api::wait_socket(&socket, Duration::from_secs(10))?;
-    let put = |path: &str, body: Value| api::call(&socket, "PUT", path, Some(&body)).map(|_| ());
+    cold_boot_with(cpu, mib, boot_args, tap, data_disk, |path, body| {
+        api::call(&socket, "PUT", path, Some(&body)).map(|_| ())
+    })
+}
+
+/// Sends the Firecracker boot configuration through the caller's API transport.
+pub fn cold_boot_with(
+    cpu: u32,
+    mib: u64,
+    boot_args: &str,
+    tap: &str,
+    data_disk: Option<&str>,
+    mut put: impl FnMut(&str, Value) -> Result<(), LaunchError>,
+) -> Result<(), LaunchError> {
     put("/machine-config", machine_config(cpu, mib))?;
     put(
         "/boot-source",

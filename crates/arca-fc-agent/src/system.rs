@@ -9,9 +9,9 @@
 //! - `wait`, `logs`: the script's exit code, and `/var/log/arca-job/logs.tar.gz`, which it writes when the runner exits.
 //!
 //! In a workspace (`arca.role=workspace` on the kernel command line), `ready` asks each time whether
-//! `multi-user.target` is active, and `identity` first checks that `/etc/machine-id` is the one PID 1 installed from
-//! `systemd.machine_id=`, then writes the hostname, hosts and DNS into [`RUN_ETC`] (the read-only root links its `/etc`
-//! files there) and never into `/etc`; a `/32` address gets an on-link default route.
+//! `multi-user.target` is active. Cold boots check the machine ID installed by PID 1. A restored template installs
+//! its tenant machine ID over the transient one. Hostname, hosts and DNS are written into [`RUN_ETC`], which the
+//! read-only root links to from `/etc`. A `/32` address gets an on-link default route.
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -98,6 +98,8 @@ pub struct SystemGuest {
     role: Role,
     machine: Box<dyn Machine>,
     ready: AtomicBool,
+    template: bool,
+    identified: Mutex<bool>,
     child: Mutex<Option<Child>>,
 }
 
@@ -111,8 +113,18 @@ impl SystemGuest {
     /// The agent of the machine it runs in, in the role its kernel command line names. When the line names no role,
     /// the agent serves nothing: it ends the process rather than guess one.
     pub fn new() -> Self {
-        match Role::from_kernel(fs::read("/proc/cmdline")) {
-            Ok(role) => Self::with(role, Box::new(Host)),
+        let cmdline = fs::read_to_string("/proc/cmdline");
+        let template = cmdline.as_ref().is_ok_and(|args| {
+            !args
+                .split_ascii_whitespace()
+                .any(|arg| arg.starts_with("systemd.machine_id="))
+        });
+        match Role::from_kernel(cmdline.map(String::into_bytes)) {
+            Ok(role) => {
+                let mut guest = Self::with(role, Box::new(Host));
+                guest.template = role == Role::Workspace && template;
+                guest
+            }
             Err(error) => {
                 eprintln!("arca-fc-agent: no role, serving nothing: {error}");
                 std::process::exit(1);
@@ -126,6 +138,8 @@ impl SystemGuest {
             role,
             machine,
             ready: AtomicBool::new(false),
+            template: false,
+            identified: Mutex::new(false),
             child: Mutex::new(None),
         }
     }
@@ -264,6 +278,14 @@ impl Guest for SystemGuest {
     }
 
     fn workspace_start(&self, start: &WorkspaceStart) -> Result<(), String> {
+        if self.template
+            && !*self
+                .identified
+                .lock()
+                .map_err(|_| "workspace identity lock")?
+        {
+            return Err("a restored workspace must receive its identity before start".into());
+        }
         let machine = self.machine.as_ref();
         machine.create_dir("/run/arca", 0o700)?;
         machine.write(
@@ -324,7 +346,11 @@ impl Guest for SystemGuest {
         if identity.machine_id.trim().is_empty() {
             return Err("the identity has no machine-id".to_string());
         }
-        if self.role == Role::Workspace {
+        let mut identified = self
+            .identified
+            .lock()
+            .map_err(|_| "workspace identity lock")?;
+        if self.role == Role::Workspace && (!self.template || *identified) {
             let installed = machine.read("/etc/machine-id").unwrap_or_default();
             if !installed.trim().eq_ignore_ascii_case(&identity.machine_id) {
                 return Err(format!(
@@ -360,6 +386,14 @@ impl Guest for SystemGuest {
             }
             Role::Workspace => {
                 machine.create_dir(RUN_ETC, 0o755)?;
+                if self.template && !*identified {
+                    let path = format!("{RUN_ETC}/machine-id");
+                    let machine_id = format!("{}\n", identity.machine_id.to_ascii_lowercase());
+                    machine.write(&path, machine_id.as_bytes(), 0o444)?;
+                    // PID 1 uses a transient machine ID on this read-only root. A bind
+                    // mount lets processes started for this tenant see its own ID.
+                    machine.run("mount", &["--bind", &path, "/etc/machine-id"])?;
+                }
                 machine.write(&format!("{RUN_ETC}/hostname"), hostname.as_bytes(), 0o644)?;
                 let hosts = format!(
                     "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n127.0.1.1 {}\n",
@@ -391,7 +425,9 @@ impl Guest for SystemGuest {
             .iter()
             .map(|server| format!("nameserver {server}\n"))
             .collect();
-        machine.write(&format!("{etc}/resolv.conf"), resolv.as_bytes(), 0o644)
+        machine.write(&format!("{etc}/resolv.conf"), resolv.as_bytes(), 0o644)?;
+        *identified = true;
+        Ok(())
     }
 
     fn start(&self, start: &Start) -> Result<(), String> {
@@ -772,6 +808,37 @@ mod tests {
         assert!(
             !steps.iter().any(|step| step.contains(" /etc/")),
             "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_restored_workspace_installs_its_machine_id_before_starting() {
+        let machine = Record::with_file("/etc/machine-id", "ffffffffffffffffffffffffffffffff\n");
+        let mut guest = guest(Role::Workspace, &machine);
+        guest.template = true;
+        let start = Request::WorkspaceStart(WorkspaceStart {
+            settings: serde_json::json!({}),
+            secrets: Default::default(),
+        });
+        assert!(!round(&guest, &start).ok);
+        assert!(machine.steps().is_empty());
+        let request = Request::Identity(identity("192.0.2.10/32", "192.0.2.1"));
+        assert!(round(&guest, &request).ok);
+        assert!(round(&guest, &start).ok);
+        let steps = machine.steps();
+        let find = |step: &str| {
+            steps
+                .iter()
+                .position(|entry| entry.starts_with(step))
+                .unwrap()
+        };
+        assert!(
+            find("write /run/arca-etc/machine-id 444 ")
+                < find("run mount --bind /run/arca-etc/machine-id /etc/machine-id")
+        );
+        assert!(
+            find("run mount --bind /run/arca-etc/machine-id /etc/machine-id")
+                < find("run /usr/lib/arca/workspace start")
         );
     }
 

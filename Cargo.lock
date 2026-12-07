@@ -278,11 +278,16 @@ version = "0.90.0"
 dependencies = [
  "arca-fc-agent",
  "arca-incus",
+ "arca-link",
  "arca-netproject",
  "arca-runners",
+ "arca-storage",
+ "arca-witness",
+ "iroh",
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tokio",
 ]
 
