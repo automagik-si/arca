@@ -32,12 +32,12 @@ const MAX_PATH: usize = 2048;
 /// The longest message a status error keeps, in bytes. A longer one is cut at a character boundary.
 const MAX_MESSAGE: usize = 512;
 
-/// Why a read failed. No variant carries a header byte or a raw body byte. A `Status` message is the envelope's own
+/// Why an Incus request failed. No variant carries a header byte or a raw body byte. A `Status` message is the envelope's own
 /// `error` text, or the reason phrase, and is at most 512 bytes.
 ///
 /// Only [`IncusError::Refused`] means that no write was sent. Every other variant may follow a write that landed: an
 /// accepted write whose operation fails, times out or answers unreadably, or whose read-back fails or does not confirm it.
-/// A caller that gets any of them after a write must read the object before it decides anything.
+/// A caller must read the object to resolve an uncertain write. `CreatedButUnprepared` carries the result of that read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IncusError {
     /// The socket could not be connected, written or read.
@@ -56,6 +56,11 @@ pub enum IncusError {
     Refused(String),
     /// The write was accepted and applied, but reading the object back did not confirm it. Boxed, so the error stays small.
     AppliedUnconfirmed(Box<Unconfirmed>),
+    /// The create landed and confirmed ownership, but staging the instance's configuration failed before startup.
+    CreatedButUnprepared {
+        uuid: Option<String>,
+        reason: String,
+    },
 }
 
 /// The object a write names: its kind, project, parent and name, and the uuid only for a kind that has one. A create names no
@@ -88,6 +93,12 @@ impl fmt::Display for IncusError {
                 "the write landed, but its read-back is not confirmed: {}",
                 unconfirmed.reason
             ),
+            Self::CreatedButUnprepared { reason, .. } => {
+                write!(
+                    f,
+                    "the instance was created, but configuration staging failed: {reason}"
+                )
+            }
         }
     }
 }

@@ -109,6 +109,9 @@ fn read_refusal(error: IncusError) -> EffectRefusal {
         IncusError::AppliedUnconfirmed(_) => {
             "the Incus write landed but was not confirmed".to_string()
         }
+        IncusError::CreatedButUnprepared { .. } => {
+            "the instance was created, but configuration staging failed".to_string()
+        }
     };
     EffectRefusal::Provider(reason)
 }

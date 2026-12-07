@@ -973,14 +973,9 @@ impl IncusProvider {
         })
     }
 
-    /// The settled refusal for a create whose request failed. A refusal before the write is final. A failed create is
-    /// recorded as failed only when Incus answered with a definite refusal and a GET of the name then answers 404. One case
-    /// more is settled, as [`EffectRefusal::Landed`]: an instance whose create asked for a start, that Incus answered a
-    /// status error for, and that now reads as stopped and as the entry's own, with no operation still at work on it.
-    /// Incus creates and then starts, and a failed start leaves the instance stopped, so the create landed and the start
-    /// did not: the effect is journalled as applied and the plugin is told Incus's reason. Any other failure, including a
-    /// transport, decode, timeout or wait failure, leaves the outcome unknown, since the answer says nothing about
-    /// whether the create landed.
+    /// A refusal before the create is final. Once the writer confirms the new instance's ownership and UUID, a staging
+    /// failure is [`EffectRefusal::Landed`]. A definite create/start error can also be settled as landed if the instance
+    /// reads as stopped and owned and no operation is still at work on it. Other uncertain creates leave the intent open.
     fn settle_create(
         &self,
         entry: &EntryId,
@@ -989,11 +984,32 @@ impl IncusProvider {
         sent: &Value,
         error: IncusError,
     ) -> EffectRefusal {
-        if uncertain_write_answer(&error) {
-            // A gateway can give up while a synchronous create is still running, even if a GET would show 404.
-            return EffectRefusal::Unresolved;
-        }
+        let landed = |uuid, why| {
+            let object = ObjectRef {
+                uuid: Some(uuid),
+                ..target.clone()
+            };
+            EffectRefusal::Landed(Box::new(Landed {
+                inverse: Inverse::IncusDelete {
+                    object: object.clone(),
+                },
+                object,
+                why,
+            }))
+        };
         match error {
+            IncusError::CreatedButUnprepared {
+                uuid: Some(uuid),
+                reason,
+            } => landed(
+                uuid,
+                format!(
+                    "the instance was created, but configuration staging failed: {}",
+                    self.incus_reason(entry, &reason)
+                ),
+            ),
+            // A gateway can give up while a synchronous create is still running, even if a GET would show 404.
+            error if uncertain_write_answer(&error) => EffectRefusal::Unresolved,
             IncusError::Refused(reason) => EffectRefusal::Provider(reason),
             IncusError::Status { message, .. } => match writer.get_etag(target) {
                 Err(IncusError::Status { code: 404, .. }) => EffectRefusal::Provider(format!(
@@ -1009,32 +1025,23 @@ impl IncusProvider {
                         return EffectRefusal::Unresolved;
                     }
                     match writer.read_owned(target) {
-                        Ok(owned) if owned.uuid().is_some() && owned.tombstone().is_none() => {
-                            let object = ObjectRef {
-                                uuid: owned.uuid().map(str::to_string),
-                                ..target.clone()
-                            };
-                            EffectRefusal::Landed(Box::new(Landed {
-                                inverse: Inverse::IncusDelete {
-                                    object: object.clone(),
-                                },
-                                object,
-                                why: format!(
-                                    "the instance was created, and Incus did not start it: {}",
-                                    self.incus_reason(entry, &message)
-                                ),
-                            }))
+                        Ok(owned) if owned.tombstone().is_none() => {
+                            owned.uuid().map_or(EffectRefusal::Unresolved, |uuid| {
+                                landed(
+                                    uuid.to_string(),
+                                    format!(
+                                        "the instance was created, and Incus did not start it: {}",
+                                        self.incus_reason(entry, &message)
+                                    ),
+                                )
+                            })
                         }
                         _ => EffectRefusal::Unresolved,
                     }
                 }
                 _ => EffectRefusal::Unresolved,
             },
-            IncusError::Io(_)
-            | IncusError::Decode(_)
-            | IncusError::Timeout
-            | IncusError::TooLarge
-            | IncusError::AppliedUnconfirmed(_) => EffectRefusal::Unresolved,
+            _ => EffectRefusal::Unresolved,
         }
     }
 
@@ -2315,7 +2322,9 @@ fn incus_refusal(error: IncusError) -> EffectRefusal {
         IncusError::TooLarge => {
             EffectRefusal::Provider("the Incus answer is too large".to_string())
         }
-        IncusError::AppliedUnconfirmed(_) => EffectRefusal::Unresolved,
+        IncusError::AppliedUnconfirmed(_) | IncusError::CreatedButUnprepared { .. } => {
+            EffectRefusal::Unresolved
+        }
     }
 }
 

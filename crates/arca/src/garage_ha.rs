@@ -404,8 +404,10 @@ pub fn evaluate_garage_health(
         && health.partitions_all_ok <= health.partitions_quorum
         && health.partitions_quorum <= health.partitions;
     let partition_quorum = health.partitions > 0 && health.partitions_quorum == health.partitions;
-    let enough_storage = storage_up >= replication && health.storage_nodes_ok >= replication;
-    let enough_zones = zones_online.len() >= replication;
+    // In Garage's consistent mode, a partition needs a majority of its replicas for a write.
+    let write_quorum = replication / 2 + 1;
+    let enough_storage = storage_up >= write_quorum && health.storage_nodes_ok >= write_quorum;
+    let enough_zones = zones_online.len() >= write_quorum;
     let degraded_reasons = [
         (!replication_matches, ReplicationMismatch),
         (seen.len() != topology.nodes.len(), MissingMembers),

@@ -194,32 +194,44 @@ fn lost_quorum_stale_counts_and_mismatched_replication_cannot_look_healthy() {
     use GarageDegradedReason::*;
 
     let topology = topology();
+    let rf3 = GarageClusterTopology::new("fabric", 3, "garage", specs()).unwrap();
     let (mut status, mut health) = snapshots(&topology);
-    let evaluate = |factor, status: &Value, health: &Value| {
-        evaluate_garage_health(&topology, factor, &status.to_string(), &health.to_string()).unwrap()
+    let evaluate = |topology: &GarageClusterTopology, factor, status: &Value, health: &Value| {
+        evaluate_garage_health(topology, factor, &status.to_string(), &health.to_string()).unwrap()
     };
-    let wrong_factor = evaluate(3, &status, &health);
+    let wrong_factor = evaluate(&topology, 3, &status, &health);
     assert_eq!(wrong_factor.degraded_reasons, [ReplicationMismatch]);
     assert!(!wrong_factor.healthy && !wrong_factor.quorum_ok);
     status["nodes"][0]["isUp"] = json!(false);
-    let stale = evaluate(2, &status, &health);
+    let stale = evaluate(&topology, 2, &status, &health);
     assert!(stale.degraded_reasons.contains(&ObservationMismatch));
     assert!(!stale.healthy && !stale.quorum_ok);
     health["connectedNodes"] = json!(2);
     health["storageNodesUp"] = json!(2);
     health["status"] = json!("degraded");
-    health["partitionsAllOk"] = json!(120);
-    let degraded = evaluate(2, &status, &health);
+    health["partitionsAllOk"] = json!(0);
+    let degraded = evaluate(&rf3, 3, &status, &health);
     assert!(degraded.quorum_ok && !degraded.healthy);
     assert_eq!(
         degraded.degraded_reasons,
         [MemberOffline, NotHealthy, PartitionsDegraded]
     );
+    health["partitionsQuorum"] = json!(120);
+    health["partitionsAllOk"] = json!(120);
+    let rf2_single_loss = evaluate(&topology, 2, &status, &health);
+    assert!(!rf2_single_loss.quorum_ok && !rf2_single_loss.healthy);
+    assert!(
+        rf2_single_loss
+            .degraded_reasons
+            .contains(&PartitionQuorumLost)
+    );
+
     status["nodes"][2]["isUp"] = json!(false);
     health["connectedNodes"] = json!(1);
     health["storageNodesUp"] = json!(1);
-    health["partitionsQuorum"] = json!(120);
-    let failed = evaluate(2, &status, &health);
+    health["partitionsQuorum"] = json!(0);
+    health["partitionsAllOk"] = json!(0);
+    let failed = evaluate(&rf3, 3, &status, &health);
     assert!(!failed.quorum_ok && !failed.healthy);
     assert!(failed.degraded_reasons.contains(&PartitionQuorumLost));
     assert!(failed.degraded_reasons.contains(&TooFewStorageNodes));

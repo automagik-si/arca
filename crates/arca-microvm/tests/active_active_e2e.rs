@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arca_microvm::active_active::{
     ActiveActiveBacking, ActiveActiveError, ActiveActiveNode, ActiveActivePoolSpec,
@@ -28,7 +28,12 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("arca-491-replicas-{}", std::process::id()));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("arca-491-replicas-{}-{nanos}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -100,7 +105,10 @@ fn live(ids: &[&str]) -> BTreeSet<String> {
 }
 
 async fn get(socket: SocketAddr, path: &str) -> io::Result<String> {
-    let mut stream = TcpStream::connect(socket).await?;
+    request(TcpStream::connect(socket).await?, path).await
+}
+
+async fn request(mut stream: TcpStream, path: &str) -> io::Result<String> {
     stream
         .write_all(
             format!(
@@ -191,8 +199,13 @@ async fn route(plan: &CaddyUpstreamPlan, path: &str, has_local: bool, offset: us
     let order: Vec<_> = local.iter().copied().chain(peers).collect();
     loop {
         for &addr in &order {
-            let attempt = deadline.min(Instant::now() + Duration::from_secs(1));
-            if let Ok(Ok(response)) = timeout_at(attempt, get(addr, path)).await {
+            let dial = deadline.min(Instant::now() + Duration::from_millis(plan.dial_timeout_ms));
+            let Ok(Ok(stream)) = timeout_at(dial, TcpStream::connect(addr)).await else {
+                continue;
+            };
+            let response = deadline
+                .min(Instant::now() + Duration::from_millis(plan.response_header_timeout_ms));
+            if let Ok(Ok(response)) = timeout_at(response, request(stream, path)).await {
                 return response;
             }
         }
@@ -283,6 +296,10 @@ async fn hot_peers_take_over_in_flight_requests_without_waiting_for_a_vm_boot() 
         assert_eq!(
             (plan.lb_try_duration_ms, plan.lb_try_interval_ms),
             (3000, 100)
+        );
+        assert_eq!(
+            (plan.dial_timeout_ms, plan.response_header_timeout_ms),
+            (1_000, 3_000)
         );
         proxies.push(proxy(plan, true).await);
     }

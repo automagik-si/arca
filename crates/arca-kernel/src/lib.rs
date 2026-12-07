@@ -10,6 +10,7 @@ pub mod canon;
 pub mod desired;
 pub mod identity;
 pub mod journal;
+pub mod net;
 pub mod ownership;
 pub mod plugin;
 

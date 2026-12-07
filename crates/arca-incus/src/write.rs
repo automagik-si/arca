@@ -369,6 +369,9 @@ impl UnixIncusWriter {
             && crate::garage::is_member(&target.project, &config);
         let prepare_start = memory_run || garage;
         let start_after = prepare_start && sent.get("start") != Some(&json!(false));
+        if garage && start_after {
+            crate::garage::render(&config)?;
+        }
         if prepare_start {
             sent.insert("start".to_string(), json!(false));
         }
@@ -408,7 +411,15 @@ impl UnixIncusWriter {
             return Ok(owned);
         }
         if garage {
-            crate::garage::prepare(self, &owned)?;
+            crate::garage::prepare(self, &owned).map_err(|error| {
+                IncusError::CreatedButUnprepared {
+                    uuid: owned.uuid().map(str::to_string),
+                    reason: match error {
+                        IncusError::Refused(reason) => reason,
+                        error => error.to_string(),
+                    },
+                }
+            })?;
         }
         let state = format!(
             "/1.0/instances/{}/state?project={}",

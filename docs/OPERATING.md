@@ -1951,8 +1951,12 @@ Keep the admin listener on port 3903 internal.
    with `/garage layout apply --version VERSION`. Create the bucket and a scoped S3 access key
    before sending workloads. Configure S3 clients for path-style access and region `garage`.
 
+After changing `GARAGE_RPC_PUBLIC_ADDR` or `GARAGE_BOOTSTRAP_PEERS`, run `instance_restart`
+through Arca to re-stage `/garage.toml` before any host reboot or Incus autostart.
+
 The template uses two replicas (`R=2`) with consistent quorum. Both replicas of a partition
-must be available for a write. Check the layout and partition quorum from every member via
+must be available for a write. Use `R=3` across three zones to retain write availability
+after losing one node. Check the layout and partition quorum from every member via
 `/v2/GetClusterStatus` and `/v2/GetClusterHealth` on the internal Admin API. The topology evaluator
 also takes the replication factor from the member's running configuration.
 See the [Garage layout and bucket bootstrap guide](https://github.com/deuxfleurs-org/garage/blob/v2.6.0/doc/book/quick-start/_index.md).
@@ -1969,6 +1973,8 @@ JetStream seed list as `NATS_URL` and a node-local Garage `S3_ENDPOINT` for each
 Feed each ingress the planner's live upstreams, with the local replica first and reachable
 peers over `wg-arca-mesh`. For a Caddy `first` load-balancing policy, enable health checks
 so failed upstreams are skipped. Use `lb_try_duration 3s` and `lb_try_interval 100ms`.
+In the HTTP transport, apply the plan's `dial_timeout 1s` and
+`response_header_timeout 3s` to bound connection attempts and waits for response headers.
 Refuse routing below the configured healthy replica floor. The hot peers need 0 ms of VM
 takeover time. Individual requests can still spend time connecting or retrying. The
 loopback test exercises in-flight GET retries with three HTTP replica stand-ins. Production

@@ -134,11 +134,11 @@ fn check_url(field: &'static str, url: &str, schemes: &[&str]) -> Result<(), Act
     }
     let valid = if field == "NATS_URL" {
         // Arca accepts one scheme for the whole seed list or one scheme per seed.
-        url.strip_prefix("nats://").is_some_and(|seeds| {
-            seeds
-                .split(',')
-                .all(|seed| valid_authority(seed.strip_prefix("nats://").unwrap_or(seed)))
-        })
+        url.starts_with("nats://")
+            && url.split(',').all(|seed| {
+                let authority = seed.strip_prefix("nats://").unwrap_or(seed);
+                !authority.contains("://") && valid_authority(authority)
+            })
     } else {
         url.split_once("://").is_some_and(|(scheme, rest)| {
             schemes.contains(&scheme)
@@ -182,7 +182,7 @@ fn valid_authority(authority: &str) -> bool {
 }
 
 fn valid_port(port: &str) -> bool {
-    !port.is_empty()
+    !port.starts_with('0')
         && port.bytes().all(|byte| byte.is_ascii_digit())
         && port.parse::<u16>().is_ok_and(|port| port > 0)
 }
@@ -323,6 +323,9 @@ impl ActiveActivePoolSpec {
         })
     }
 
+    /// Re-plans placement using the current health in `self.nodes`.
+    /// Callers routing a fixed set of placed replicas must use
+    /// [`ActiveActivePoolState::caddy_upstreams_for_node`].
     pub fn caddy_upstreams_for_node(
         &self,
         local_node_id: &str,
@@ -378,6 +381,8 @@ impl ActiveActivePoolState {
             upstreams: live.iter().map(|replica| replica.replica_addr).collect(),
             lb_try_duration_ms: 3000,
             lb_try_interval_ms: 100,
+            dial_timeout_ms: 1_000,
+            response_header_timeout_ms: 3_000,
         })
     }
 }
@@ -398,5 +403,35 @@ pub struct CaddyUpstreamPlan {
     pub upstreams: Vec<SocketAddr>,
     pub lb_try_duration_ms: u64,
     pub lb_try_interval_ms: u64,
+    pub dial_timeout_ms: u64,
+    pub response_header_timeout_ms: u64,
     pub degraded: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nats_seed_urls_allow_one_scheme_per_seed_and_reject_doubled_schemes() {
+        for url in [
+            "nats://node-a:4222,node-b:4222",
+            "nats://node-a:4222,nats://node-b:4222",
+        ] {
+            assert_eq!(check_url("NATS_URL", url, &["nats"]), Ok(()), "{url}");
+        }
+        for url in [
+            "nats://nats://node-a:4222",
+            "nats://node-a:4222,nats://nats://node-b:4222",
+            "nats://node-a:0080",
+        ] {
+            assert_eq!(
+                check_url("NATS_URL", url, &["nats"]),
+                Err(ActiveActiveError::InvalidBackingUrl { field: "NATS_URL" }),
+                "{url}"
+            );
+        }
+        assert!(!valid_port("0080"));
+        assert!(valid_port("80"));
+    }
 }
