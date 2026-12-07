@@ -31,7 +31,7 @@ skopeo inspect --config "oci:$work/image:server" | jq -e --arg version "$version
 payload=$work/bundle/rootfs
 
 debootstrap --arch=amd64 --variant=minbase \
-  --include=systemd-sysv,iproute2,e2fsprogs,ca-certificates,curl,jq,git,ripgrep,tini,skopeo,umoci \
+  --include=systemd-sysv,iproute2,e2fsprogs,ca-certificates,curl,jq,git,ripgrep,tini,containernetworking-plugins,skopeo,umoci \
   trixie "$root" https://deb.debian.org/debian
 install -d "$root"/{data,caller-keys,dsh-view,opt,nodejs,usr/lib/arca,usr/local/bin}
 tar -xzf "$node" --strip-components=1 --no-same-owner -C "$root/nodejs"
