@@ -224,7 +224,8 @@ struct Shared {
     image_races: Mutex<Vec<images::PropertyRace>>,
     reject_device_limits: AtomicBool,
     reject_patch: Mutex<Vec<String>>,
-    dropped_patches: Mutex<Vec<(String, bool)>>,
+    /// Each: the path prefix, whether to apply it, and how many matching PATCHes to pass first.
+    dropped_patches: Mutex<Vec<(String, bool, u32)>>,
     /// State PUTs taken with no answer: each the request's target and the status the instance is left at.
     dropped_states: Mutex<Vec<(String, String)>>,
     late_patches: Mutex<Vec<String>>,
@@ -959,7 +960,12 @@ impl FakeIncus {
 
     /// Drops the next matching PATCH's answer, after applying it when `apply` is true. No retry is made by the fake.
     pub fn drop_patch_answer(&self, path_prefix: &str, apply: bool) {
-        lock(&self.shared.dropped_patches).push((path_prefix.to_string(), apply));
+        self.drop_patch_answer_after(path_prefix, apply, 0);
+    }
+
+    /// [`Self::drop_patch_answer`], for the matching PATCH that comes after `pass` others are answered as usual.
+    pub fn drop_patch_answer_after(&self, path_prefix: &str, apply: bool, pass: u32) {
+        lock(&self.shared.dropped_patches).push((path_prefix.to_string(), apply, pass));
     }
 
     /// Takes the next state PUT of the instance `name` in `project` and closes the connection before any answer, as an
@@ -1622,10 +1628,17 @@ fn serve(mut stream: UnixStream, shared: &Shared) {
         }
         let apply = {
             let mut faults = lock(&shared.dropped_patches);
-            faults
+            match faults
                 .iter()
-                .position(|(prefix, _)| request.target.starts_with(prefix))
-                .map(|index| faults.remove(index).1)
+                .position(|(prefix, _, _)| request.target.starts_with(prefix))
+            {
+                Some(index) if faults[index].2 > 0 => {
+                    faults[index].2 -= 1;
+                    None
+                }
+                Some(index) => Some(faults.remove(index).1),
+                None => None,
+            }
         };
         if let Some(apply) = apply {
             if apply {

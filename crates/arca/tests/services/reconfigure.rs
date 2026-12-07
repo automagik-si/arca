@@ -2042,3 +2042,254 @@ fn a_recovery_start_whose_confirming_read_fails_is_unknown_and_never_stopped() {
     assert_eq!(restart["detail"]["power"], "unknown", "{restart}");
     assert!(boot_unsettled(&rig));
 }
+
+/// The objects `service-app` holds a write open on, as `service-write-open.json` says; none when there is no file.
+fn open_targets(rig: &Rig) -> Vec<String> {
+    let path = rig.dir.join(arca::boot_unsettled::WRITE_OPEN_FILE);
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let state: Value = serde_json::from_str(&text).expect("the open-write record");
+    state["entries"]["service-app"]
+        .as_array()
+        .map(|targets| {
+            targets
+                .iter()
+                .map(|target| target.as_str().expect("a target").to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Writes `service-write-open.json` holding `targets` open for `service-app`, as an earlier call leaves it, and marks
+/// the boot unsettled as that call would have.
+fn carry(rig: &Rig, targets: &[&str]) {
+    let path = rig.dir.join(arca::boot_unsettled::WRITE_OPEN_FILE);
+    fs::write(
+        &path,
+        json!({ "version": 2, "entries": { "service-app": targets }, "unlisted": false })
+            .to_string(),
+    )
+    .expect("the record");
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).expect("0600");
+    let boot = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("the boot record");
+    fs::set_permissions(&boot, std::os::unix::fs::PermissionsExt::from_mode(0o600)).expect("0600");
+}
+
+/// The instance's own object as the open-write record names it.
+fn app_target() -> String {
+    format!("instance/{PROJECT}//app")
+}
+
+/// Round 11 (Astra HIGH #1 + Neon HIGH #2): an earlier call left the health port's ACL PATCH open. A later reconfigure
+/// that changes only the environment writes the instance alone: its PATCH, landed and converged under the instance's
+/// own `If-Match`, says nothing of the ACL, which may still land. The ACL stays open, the boot is not settled, and the
+/// answer says an earlier write is still open. Only a write to that same object takes it off.
+#[test]
+fn an_instance_only_reconfigure_never_settles_over_an_open_acl_write() {
+    let key = common::SkKey::from_seed(131);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let acl = format!("acl/{PROJECT}//app-health");
+    carry(&rig, &[acl.as_str()]);
+    let done = reconfigure_to(&rig, &key, mode_two()).expect("reconfigured");
+    assert_eq!(instance(&rig, "app")["config"]["environment.MODE"], "two");
+    let read_back = journal_step(&rig, "read back");
+    assert_eq!(read_back["detail"]["intentOpen"], true, "{read_back}");
+    assert_eq!(read_back["detail"]["settled"], false, "{read_back}");
+    assert!(
+        done["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("an earlier write's outcome is still open"),
+        "{done}"
+    );
+    assert!(
+        boot_unsettled(&rig),
+        "an instance PATCH never clears an open ACL PATCH"
+    );
+    assert_eq!(open_targets(&rig), vec![acl]);
+}
+
+/// Round 11 (Astra HIGH #1 + Neon HIGH #2): an earlier call left a PATCH of the instance open, and one of another
+/// object (its ACL). A reconfigure that writes the instance, landed and converged, takes the instance off: its PATCH
+/// went under the instance's `If-Match`, so the earlier one can no longer land. The ACL's stays, and with it the mark.
+/// With the instance's alone open, the same reconfigure settles the boot.
+#[test]
+fn a_write_supersedes_only_the_open_write_of_its_own_object() {
+    let key = common::SkKey::from_seed(132);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let acl = format!("acl/{PROJECT}//app-health");
+    carry(&rig, &[acl.as_str(), app_target().as_str()]);
+    reconfigure_to(&rig, &key, mode_two()).expect("reconfigured");
+    assert_eq!(
+        open_targets(&rig),
+        vec![acl],
+        "the instance's write went, the ACL's stayed"
+    );
+    assert_eq!(journal_step(&rig, "read back")["detail"]["settled"], false);
+    assert!(boot_unsettled(&rig));
+
+    // The instance's own open write alone: the same kind of write supersedes it, and the boot is settled.
+    let key = common::SkKey::from_seed(133);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    carry(&rig, &[app_target().as_str()]);
+    reconfigure_to(&rig, &key, mode_two()).expect("reconfigured");
+    assert!(open_targets(&rig).is_empty(), "{:?}", open_targets(&rig));
+    let read_back = journal_step(&rig, "read back");
+    assert_eq!(read_back["detail"]["intentOpen"], false, "{read_back}");
+    assert_eq!(read_back["detail"]["settled"], true, "{read_back}");
+    assert!(!boot_unsettled(&rig));
+}
+
+/// Round 11 (Astra HIGH #1): a record that cannot be trusted names every object of every entry open (`*`). A write to
+/// the instance alone does not take that off: only a later change that rewrote every object of the entry would.
+#[test]
+fn an_entry_wide_open_record_is_not_taken_off_by_a_write_to_one_object() {
+    let key = common::SkKey::from_seed(134);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    carry(&rig, &["*"]);
+    reconfigure_to(&rig, &key, mode_two()).expect("reconfigured");
+    assert_eq!(open_targets(&rig), vec!["*".to_string()]);
+    assert_eq!(
+        journal_step(&rig, "read back")["detail"]["intentOpen"],
+        true
+    );
+    assert!(boot_unsettled(&rig));
+}
+
+/// Round 11 (Astra HIGH #2 + Neon HIGH #1): a reconfigure whose restart fails puts the record back, and that put-back's
+/// PATCH is taken by Incus, which drops its answer. The put-back is a write whose outcome is not known: it is carried
+/// to later calls before anything else, so the answer never says the config is as it was, and a retry never settles
+/// over it unless it rewrote the instance itself.
+#[test]
+fn a_failed_restarts_put_back_whose_answer_is_lost_is_carried_open() {
+    let key = common::SkKey::from_seed(135);
+    let rig = node(&key);
+    rig.template("app", mode_two());
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake.drop_state_answer(PROJECT, "app", "Stopped");
+    rig.fake
+        .drop_patch_answer_after("/1.0/instances/app", false, 1);
+    rig.fake.set_operations_unreadable(true);
+    let failed = approve_and_run(&rig, &key, &proposed).expect_err("the restart fails");
+    rig.fake.set_operations_unreadable(false);
+    let message = format!("{failed:?}");
+    assert!(message.contains("the restart failed"), "{message}");
+    assert!(
+        !message.contains("its instance's config are as they were"),
+        "{message}"
+    );
+    let restart = journal_step(&rig, "restart");
+    assert_eq!(restart["detail"]["intentOpen"], true, "{restart}");
+    assert_eq!(journal_step(&rig, "end")["detail"]["intentOpen"], true);
+    assert!(
+        open_targets(&rig).contains(&app_target()),
+        "{:?}",
+        open_targets(&rig)
+    );
+    assert!(boot_unsettled(&rig));
+
+    // The put-back never landed, so the instance is not what the record says: a retry's apply writes the instance
+    // again, under its own `If-Match`, and only that landed and converged write takes the open object off.
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let patches = |rig: &Rig| {
+        rig.fake
+            .requests()
+            .iter()
+            .filter(|request| {
+                request.method == "PATCH" && request.path.starts_with("/1.0/instances/app")
+            })
+            .count()
+    };
+    let before = patches(&rig);
+    let mut template = first_template();
+    template["inference"] = json!(true);
+    reconfigure_to(&rig, &key, template).expect("the retry runs");
+    assert!(
+        patches(&rig) > before,
+        "the retry wrote the instance itself"
+    );
+    assert!(
+        !open_targets(&rig).contains(&app_target()),
+        "{:?}",
+        open_targets(&rig)
+    );
+}
+
+/// Round 11 (Astra HIGH #2 + Neon HIGH #1): a refused reconfigure whose write is still open, on a node whose open-write
+/// record cannot be written (a directory where the file goes). The open write's record is saved before anything is
+/// put back; since it cannot be, the record is not put back (the kernel keeps the write open), the mark stays, and the
+/// answer says the open write's record could not be saved. A later reconfigure never settles over it.
+#[test]
+fn a_refused_reconfigure_whose_open_record_cannot_be_saved_puts_nothing_back() {
+    let key = common::SkKey::from_seed(136);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let mut template = first_template();
+    template["inference"] = json!(true);
+    template["env"]["MODE"] = json!("inference");
+    rig.template("app", template);
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    fs::create_dir(rig.dir.join(arca::boot_unsettled::WRITE_OPEN_FILE)).expect("a directory");
+    rig.fake.drop_patch_answer("/1.0/instances/app", false);
+    rig.fake.set_operations_unreadable(true);
+    let refused = approve_and_run(&rig, &key, &proposed).expect_err("the write is refused");
+    rig.fake.set_operations_unreadable(false);
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("could not save the record of that open write")
+            && message.contains("was not put back")
+            && message.contains("stays marked unsettled"),
+        "{message}"
+    );
+    let apply = journal_step(&rig, "apply");
+    assert_eq!(apply["detail"]["openRecordSaved"], false, "{apply}");
+    assert_eq!(apply["detail"]["restored"], false, "{apply}");
+    assert_eq!(apply["detail"]["intentOpen"], true, "{apply}");
+    assert_eq!(
+        rig.service_config("app").inference,
+        Some(true),
+        "the record keeps the change: nothing was put back"
+    );
+    assert!(boot_unsettled(&rig));
+
+    // The record still cannot be read: every entry's writes are open, and a later reconfigure settles nothing.
+    let done = reconfigure_to(&rig, &key, mode_two());
+    if let Ok(done) = &done {
+        assert_eq!(
+            journal_step(&rig, "read back")["detail"]["settled"],
+            false,
+            "{done}"
+        );
+    }
+    assert!(boot_unsettled(&rig));
+}
+
+/// Round 11 (Astra HIGH #3): a root marked as maybe not its record's image stays marked through a reconfigure, which
+/// settles the config and the boot it reads back but rebuilds nothing.
+#[test]
+fn a_reconfigure_never_settles_a_root_in_doubt() {
+    let key = common::SkKey::from_seed(137);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let path = rig.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE);
+    let marked = json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false });
+    fs::write(&path, marked.to_string()).expect("the record");
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).expect("0600");
+    reconfigure_to(&rig, &key, mode_two()).expect("reconfigured");
+    assert_eq!(journal_step(&rig, "read back")["detail"]["settled"], true);
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(&path).expect("the record"))
+            .expect("JSON"),
+        marked
+    );
+}

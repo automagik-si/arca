@@ -599,9 +599,7 @@ impl Follower {
             // The record names the image, but a boot in doubt (a rollback that could not put the old image back in the
             // record, a write whose outcome is still open) does not prove the service runs it: its version is not
             // recorded as the one it runs, and nothing moves until a change settles its boot.
-            if crate::boot_unsettled::unsettled(&self.handler.cfg, &entry.id)
-                || self.handler.open_effect(&entry.id.0)
-            {
+            if self.handler.image_doubted(&entry.id) {
                 self.note_once(
                     &journal,
                     format!("unsettled|{}|{running}", entry.id.0),

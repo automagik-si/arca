@@ -363,10 +363,15 @@ impl StateChanger {
                 json!({ "action": action.as_str(), "timeout": GRACE_SECONDS, "force": false })
             }
         };
+        // A request that never left (the socket refused the connect) is not sent: Incus took nothing.
         let envelope = self
-            .send("PUT", &url, Some(&body))
-            .and_then(checked_envelope)
-            .map_err(sent)?;
+            .send_tracked("PUT", &url, Some(&body))
+            .map_err(|failed| ChangeFailure {
+                error: failed.error,
+                unfinished: None,
+                sent: failed.sent,
+            })
+            .and_then(|framed| checked_envelope(framed).map_err(sent))?;
         if let Some(id) = operation_of(&envelope).map_err(sent)? {
             match self.wait_operation(&id, self.deadline) {
                 Waited::Done => {}
@@ -489,10 +494,14 @@ impl StateChanger {
             )));
         }
         let url = format!("/1.0/instances/{name}/rebuild?project={project}");
+        // A POST that never left (the socket refused the connect) touched nothing of the root.
         let envelope = self
-            .send("POST", &url, Some(body))
-            .and_then(checked_envelope)
-            .map_err(RebuildFailure::after)?;
+            .send_tracked("POST", &url, Some(body))
+            .map_err(|failed| RebuildFailure {
+                error: failed.error,
+                sent: failed.sent,
+            })
+            .and_then(|framed| checked_envelope(framed).map_err(RebuildFailure::after))?;
         self.wait_for(&envelope).map_err(RebuildFailure::after)
     }
 
@@ -1239,6 +1248,39 @@ impl StateChanger {
         self.send_within(method, path, body, self.timeout)
     }
 
+    /// Every operation Incus is still working on that names the instance `name` of `project` and may still change it
+    /// ([`crate::read::writing_on`]), from one GET of the operations listing. A listing that cannot be read is an
+    /// error, so a caller holds what it was about to do.
+    pub fn operations_on(
+        &self,
+        project: &str,
+        name: &str,
+    ) -> Result<Vec<crate::read::RunningOp>, IncusError> {
+        self.allow(project)?;
+        let client = crate::read::UnixIncus::new(self.socket.clone()).with_timeout(self.timeout);
+        crate::read::writing_on(
+            &client,
+            arca_kernel::ownership::IncusKind::Instance,
+            project,
+            None,
+            name,
+        )
+    }
+
+    /// [`StateChanger::send`], telling whether any byte of the request was written
+    /// ([`crate::read::Exchanged::sent`]).
+    fn send_tracked(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Framed, crate::read::Exchanged> {
+        let request = self
+            .request(method, path, body)
+            .map_err(|error| crate::read::Exchanged { error, sent: false })?;
+        crate::read::exchange_tracked(&self.socket, self.timeout, &request, crate::read::MAX_BODY)
+    }
+
     fn send_within(
         &self,
         method: &str,
@@ -1246,6 +1288,17 @@ impl StateChanger {
         body: Option<&Value>,
         timeout: Duration,
     ) -> Result<Framed, IncusError> {
+        let request = self.request(method, path, body)?;
+        exchange(&self.socket, timeout, &request)
+    }
+
+    /// The bytes of one request.
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Vec<u8>, IncusError> {
         let body = body
             .map(serde_json::to_vec)
             .transpose()
@@ -1262,7 +1315,7 @@ impl StateChanger {
         if let Some(body) = body {
             request.extend_from_slice(&body);
         }
-        exchange(&self.socket, timeout, &request)
+        Ok(request)
     }
 }
 
@@ -1587,5 +1640,69 @@ mod tests {
         // the start's four requests with half a deadline of wait, and the read after its failure.
         assert!(TIMEOUT * 9 + DEADLINE + DEADLINE / 2 + DEADLINE / 2 <= CALL_BUDGET);
         assert!(Duration::from_secs(GRACE_SECONDS) < DEADLINE);
+    }
+
+    /// A directory of its own under the system temp folder.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "arca-lifecycle-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("a clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("the directory");
+        dir
+    }
+
+    fn changer(socket: std::path::PathBuf) -> StateChanger {
+        StateChanger::new(
+            socket,
+            ProjectFamily::new(["arca-svc"], std::iter::empty()).expect("a family"),
+        )
+    }
+
+    /// Round 11 (Astra HIGH #5): a socket that refuses the connect (no one listens there) never takes a byte of the
+    /// request: a rebuild's POST and a start's PUT are both `sent: false`, so the caller knows nothing was touched.
+    #[test]
+    fn a_request_the_socket_refused_before_its_first_byte_is_not_sent() {
+        let dir = scratch("refused");
+        let changer = changer(dir.join("incus.sock"));
+        let rebuilt = changer
+            .rebuild_tracked("arca-svc", "app", &json!({ "source": {} }))
+            .expect_err("nothing listens");
+        assert!(!rebuilt.sent, "{rebuilt:?}");
+        let put = changer
+            .send_tracked(
+                "PUT",
+                "/1.0/instances/app/state?project=arca-svc",
+                Some(&json!({ "action": "start" })),
+            )
+            .expect_err("nothing listens");
+        assert!(!put.sent, "{put:?}");
+        std::fs::remove_dir_all(dir).expect("cleaned");
+    }
+
+    /// Round 11 (Astra HIGH #5): once a byte of the request was written, whatever follows (here a connection closed
+    /// before any answer) is `sent: true`: Incus may have taken it.
+    #[test]
+    fn a_request_written_and_never_answered_is_sent() {
+        use std::io::Read as _;
+        let dir = scratch("written");
+        let socket = dir.join("incus.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a listener");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a connection");
+            let mut byte = [0_u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+        let changer = changer(socket);
+        let rebuilt = changer
+            .rebuild_tracked("arca-svc", "app", &json!({ "source": {} }))
+            .expect_err("no answer");
+        assert!(rebuilt.sent, "{rebuilt:?}");
+        server.join().expect("the server");
+        std::fs::remove_dir_all(dir).expect("cleaned");
     }
 }

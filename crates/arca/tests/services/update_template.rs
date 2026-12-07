@@ -1100,3 +1100,32 @@ fn a_rollback_whose_refused_template_environment_stays_on_the_instance_keeps_the
     assert_eq!(end["detail"]["intentOpen"], true, "{end}");
     assert_eq!(end["detail"]["sameInstance"], true, "{end}");
 }
+
+/// Round 11 (Astra HIGH #3): a card `withTemplate` for the digest the record names is refused while the root is known
+/// to run it, and made while the root is in doubt: the run then rebuilds the image, which the template goes in with.
+#[test]
+fn a_template_card_for_the_record_digest_is_made_while_the_root_is_in_doubt() {
+    let key = common::SkKey::from_seed(86);
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = node(&up, &key, false);
+    rig.template("app", second());
+    let same =
+        json!({ "name": "app", "digest": DIGEST, "withTemplate": true, "timeoutSeconds": 1 });
+    let refused = propose_update(&rig, same.clone()).expect_err("nothing to ride on");
+    assert!(
+        format!("{refused:?}").contains("already runs this digest"),
+        "{refused:?}"
+    );
+    let path = rig.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE);
+    fs::write(
+        &path,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("the record");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("0600");
+    let proposed = propose_update(&rig, same).expect("a card while the root is in doubt");
+    let rebuilt = rig.fake.rebuilds(PROJECT, "app").len();
+    let done = approve(&rig, &key, &proposed).expect("it runs");
+    assert_eq!(done["updated"], true, "{done}");
+    assert_eq!(rig.fake.rebuilds(PROJECT, "app").len(), rebuilt + 1);
+}

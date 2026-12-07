@@ -28,7 +28,7 @@
 //! can be trusted: every entry reads unsettled. The next write over it keeps that doubt (`unlisted: true`,
 //! which every entry not listed takes) and lists each entry settled since with `false`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -50,14 +50,39 @@ const MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// The only version this node reads and writes.
 const VERSION: u32 = 1;
 
+/// What one entry of a durable record holds, and what an entry the record does not list reads.
+trait Listed: Sized + Clone + PartialEq + Serialize + serde::de::DeserializeOwned {
+    /// What an entry that is not listed reads, given the record's `unlisted`.
+    fn unlisted(unlisted: bool) -> Self;
+}
+
+impl Listed for bool {
+    fn unlisted(unlisted: bool) -> bool {
+        unlisted
+    }
+}
+
+/// The open targets of one entry ([`WRITE_OPEN_FILE`]): an entry not listed in a record that could not be trusted holds
+/// [`ENTRY_WIDE`], every object of it.
+impl Listed for BTreeSet<String> {
+    fn unlisted(unlisted: bool) -> BTreeSet<String> {
+        if unlisted {
+            BTreeSet::from([ENTRY_WIDE.to_string()])
+        } else {
+            BTreeSet::new()
+        }
+    }
+}
+
 /// Read only from a JSON object with exactly these three named fields, each once (see its [`Deserialize`]); serde's
 /// derived reader would also take a positional array such as `[1, {}, false]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct State {
+struct State<V> {
     version: u32,
-    /// Each listed entry: `true` while its boot may not be its config, `false` when it was settled after a file that
-    /// could not be trusted (only while `unlisted` is true). An entry listed twice makes the whole file untrusted.
-    entries: BTreeMap<String, bool>,
+    /// Each listed entry: for the boot record, `true` while its boot may not be its config, `false` when it was settled
+    /// after a file that could not be trusted (only while `unlisted` is true); for the open-write record, the objects a
+    /// write may still land on. An entry listed twice makes the whole file untrusted.
+    entries: BTreeMap<String, V>,
     /// What an entry that is not listed reads: `false`, unless the file was replaced after it could not be trusted.
     /// Required: a file without it cannot say whether the entries it does not list were in doubt.
     unlisted: bool,
@@ -65,18 +90,18 @@ struct State {
 
 /// A map only: every field named, each once, none other. An array, a missing field, a field twice or an unknown one is
 /// an error, so the file is not trusted.
-impl<'de> Deserialize<'de> for State {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<State, D::Error> {
-        struct Entries(BTreeMap<String, bool>);
-        impl<'de> Deserialize<'de> for Entries {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Entries, D::Error> {
+impl<'de, V: Listed> Deserialize<'de> for State<V> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<State<V>, D::Error> {
+        struct Entries<V>(BTreeMap<String, V>);
+        impl<'de, V: Listed> Deserialize<'de> for Entries<V> {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Entries<V>, D::Error> {
                 entries_once(deserializer).map(Entries)
             }
         }
 
-        struct Fields;
-        impl<'de> serde::de::Visitor<'de> for Fields {
-            type Value = State;
+        struct Fields<V>(std::marker::PhantomData<V>);
+        impl<'de, V: Listed> serde::de::Visitor<'de> for Fields<V> {
+            type Value = State<V>;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
                 formatter.write_str("an object with version, entries and unlisted, each once")
@@ -85,13 +110,13 @@ impl<'de> Deserialize<'de> for State {
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
-            ) -> Result<State, A::Error> {
+            ) -> Result<State<V>, A::Error> {
                 use serde::de::Error as _;
                 let (mut version, mut entries, mut unlisted) = (None, None, None);
                 while let Some(key) = map.next_key::<String>()? {
                     let twice = match key.as_str() {
                         "version" => version.replace(map.next_value::<u32>()?).is_some(),
-                        "entries" => entries.replace(map.next_value::<Entries>()?.0).is_some(),
+                        "entries" => entries.replace(map.next_value::<Entries<V>>()?.0).is_some(),
                         "unlisted" => unlisted.replace(map.next_value::<bool>()?).is_some(),
                         _ => {
                             return Err(A::Error::unknown_field(
@@ -111,21 +136,21 @@ impl<'de> Deserialize<'de> for State {
                 })
             }
         }
-        deserializer.deserialize_map(Fields)
+        deserializer.deserialize_map(Fields(std::marker::PhantomData))
     }
 }
 
 /// The `entries` map, refusing an entry id that comes twice: serde's own map keeps the last value, so two contradicting
 /// marks for one entry would read as whichever came last.
-fn entries_once<'de, D: Deserializer<'de>>(
+fn entries_once<'de, D: Deserializer<'de>, V: Listed>(
     deserializer: D,
-) -> Result<BTreeMap<String, bool>, D::Error> {
-    struct Once;
-    impl<'de> serde::de::Visitor<'de> for Once {
-        type Value = BTreeMap<String, bool>;
+) -> Result<BTreeMap<String, V>, D::Error> {
+    struct Once<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Listed> serde::de::Visitor<'de> for Once<V> {
+        type Value = BTreeMap<String, V>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a map of entry ids to booleans, each id once")
+            formatter.write_str("a map of entry ids to their marks, each id once")
         }
 
         fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -133,78 +158,136 @@ fn entries_once<'de, D: Deserializer<'de>>(
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
             let mut entries = BTreeMap::new();
-            while let Some((entry, unsettled)) = map.next_entry::<String, bool>()? {
-                if entries.insert(entry, unsettled).is_some() {
+            while let Some((entry, mark)) = map.next_entry::<String, V>()? {
+                if entries.insert(entry, mark).is_some() {
                     return Err(serde::de::Error::custom("an entry is listed twice"));
                 }
             }
             Ok(entries)
         }
     }
-    deserializer.deserialize_map(Once)
+    deserializer.deserialize_map(Once(std::marker::PhantomData))
 }
 
-impl State {
-    fn empty(unlisted: bool) -> State {
+impl<V: Listed> State<V> {
+    fn empty(version: u32, unlisted: bool) -> State<V> {
         State {
-            version: VERSION,
+            version,
             entries: BTreeMap::new(),
             unlisted,
         }
     }
 
-    fn of(&self, entry: &str) -> bool {
-        self.entries.get(entry).copied().unwrap_or(self.unlisted)
+    fn of(&self, entry: &str) -> V {
+        self.entries
+            .get(entry)
+            .cloned()
+            .unwrap_or_else(|| V::unlisted(self.unlisted))
     }
 
-    fn set(&mut self, entry: &str, unsettled: bool) {
-        if unsettled == self.unlisted {
+    fn set(&mut self, entry: &str, mark: V) {
+        if mark == V::unlisted(self.unlisted) {
             self.entries.remove(entry);
         } else {
-            self.entries.insert(entry.to_string(), unsettled);
+            self.entries.insert(entry.to_string(), mark);
         }
     }
 }
 
 /// What the file says, read once.
-enum Read {
+enum Read<V> {
     /// No file: no change was ever left unsettled.
     Absent,
-    Trusted(State),
+    Trusted(State<V>),
     /// There, and not to be trusted.
     Untrusted,
+}
+
+impl<V: Listed> Read<V> {
+    /// What `entry` reads: no file is the unlisted value of a trusted file, one that cannot be trusted the doubt.
+    fn of(self, entry: &str) -> V {
+        match self {
+            Read::Absent => V::unlisted(false),
+            Read::Trusted(state) => state.of(entry),
+            Read::Untrusted => V::unlisted(true),
+        }
+    }
 }
 
 fn path_in(dir: &Path) -> PathBuf {
     dir.join(BOOT_UNSETTLED_FILE)
 }
 
-/// The services a write of which may still land on their objects, whichever call made it and whatever later calls found:
-/// one durable file in the state directory, in the same form and kept the same way as [`BOOT_UNSETTLED_FILE`]. A call
-/// that ends with a write whose outcome is not known lists its entry here, so a later call that writes nothing of its
-/// own never takes that write for ended ([`carried_open`]).
+/// The objects of each service a write of which may still land, whichever call made it and whatever later calls found:
+/// one durable file in the state directory, kept the same way as [`BOOT_UNSETTLED_FILE`], its entries lists of
+/// [`target_key`]s (`{"version": 2, "entries": {"<entry id>": ["instance/<project>//<name>"]}, "unlisted": false}`).
+/// A call that ends with a write whose outcome is not known lists the objects it may land on here, so a later call
+/// that writes nothing of its own, or writes other objects only, never takes that write for ended ([`carried_open`]).
 pub const WRITE_OPEN_FILE: &str = "service-write-open.json";
 
-/// Whether an earlier call left a write to `entry` whose outcome is not known. No file is `false`; a file that cannot be
-/// trusted is `true` for every entry.
-pub(crate) fn carried_open(cfg: &NodeConfig, entry: &EntryId) -> bool {
-    match read(&cfg.state_dir.join(WRITE_OPEN_FILE)) {
-        Read::Absent => false,
-        Read::Trusted(state) => state.of(&entry.0),
-        Read::Untrusted => true,
-    }
+/// The open-write record's version: a version-1 record, which held one flag per entry, is not trusted.
+const WRITE_OPEN_VERSION: u32 = 2;
+
+/// The target standing for every object of an entry: an entry whose open objects could not be told (a journal that
+/// stopped, a kernel that could not be read, a record that could not be trusted). Only a later call that rewrote every
+/// object of the entry, converged, takes it off.
+pub(crate) const ENTRY_WIDE: &str = "*";
+
+/// The canonical name of one object a write may land on: its kind, project, parent and name, never its uuid (a write
+/// names the object by name, under the `If-Match` of the object it read).
+pub(crate) fn target_key(object: &arca_kernel::ownership::ObjectRef) -> String {
+    let kind = serde_json::to_value(object.kind)
+        .ok()
+        .and_then(|kind| kind.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{:?}", object.kind).to_lowercase());
+    format!(
+        "{kind}/{}/{}/{}",
+        object.project,
+        object.parent.as_deref().unwrap_or(""),
+        object.name
+    )
 }
 
-/// Lists `entry` as holding a write whose outcome is not known (`open`), or takes it off once a later write of the
-/// call's own superseded it: an Incus config PATCH is sent under the `If-Match` of the read it was checked against, so
-/// one that has not landed can no longer land once a later write changed the object.
-pub(crate) fn carry_open(cfg: &NodeConfig, entry: &EntryId, open: bool) -> std::io::Result<bool> {
-    set_in(&cfg.state_dir, WRITE_OPEN_FILE, &entry.0, open)
+/// The objects an earlier call left a write to `entry` open on. No file is none; a file that cannot be trusted is
+/// [`ENTRY_WIDE`] for every entry.
+pub(crate) fn open_targets(cfg: &NodeConfig, entry: &EntryId) -> BTreeSet<String> {
+    read::<BTreeSet<String>>(&cfg.state_dir.join(WRITE_OPEN_FILE), WRITE_OPEN_VERSION).of(&entry.0)
+}
+
+/// Whether an earlier call left a write to `entry` whose outcome is not known, on any of its objects.
+pub(crate) fn carried_open(cfg: &NodeConfig, entry: &EntryId) -> bool {
+    !open_targets(cfg, entry).is_empty()
+}
+
+/// Changes the objects `entry` holds open by `change`, under the one writer gate: a call adds the objects its own
+/// write may still land on, and takes off those a later write of its own superseded (an Incus config PATCH is sent
+/// under the `If-Match` of the read it was checked against, so one that has not landed can no longer land once a later
+/// write changed that object; a write to another object supersedes nothing). Returns the objects left open. Nothing is
+/// written when nothing changes; an error leaves the file as it was.
+pub(crate) fn change_open(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    change: impl FnOnce(&BTreeSet<String>) -> BTreeSet<String>,
+) -> std::io::Result<BTreeSet<String>> {
+    let _gate = gate();
+    let path = cfg.state_dir.join(WRITE_OPEN_FILE);
+    let mut state = match read::<BTreeSet<String>>(&path, WRITE_OPEN_VERSION) {
+        Read::Absent => State::empty(WRITE_OPEN_VERSION, false),
+        Read::Trusted(state) => state,
+        Read::Untrusted => State::empty(WRITE_OPEN_VERSION, true),
+    };
+    let before = state.of(&entry.0);
+    let after = change(&before);
+    if after != before || !path.exists() && !after.is_empty() {
+        state.set(&entry.0, after.clone());
+        write(&cfg.state_dir, WRITE_OPEN_FILE, &path, &state)?;
+    }
+    Ok(after)
 }
 
 /// Reads the file without following a link or blocking on a FIFO, and judges it by the descriptor it opened: a regular
-/// file, mode `0600`, at most [`MAX_BYTES`], whose whole text is the state.
-fn read(path: &Path) -> Read {
+/// file, mode `0600`, at most [`MAX_BYTES`], whose whole text is the state at `version`.
+fn read<V: Listed>(path: &Path, version: u32) -> Read<V> {
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     let file = match OpenOptions::new()
         .read(true)
@@ -226,8 +309,8 @@ fn read(path: &Path) -> Read {
     {
         return Read::Untrusted;
     }
-    match serde_json::from_str::<State>(&text) {
-        Ok(state) if state.version == VERSION => Read::Trusted(state),
+    match serde_json::from_str::<State<V>>(&text) {
+        Ok(state) if state.version == version => Read::Trusted(state),
         _ => Read::Untrusted,
     }
 }
@@ -235,11 +318,50 @@ fn read(path: &Path) -> Read {
 /// Whether the service `entry` may run a boot that is not its config. No file is `false`; a file that cannot be trusted
 /// is `true` for every entry.
 pub fn unsettled(cfg: &NodeConfig, entry: &EntryId) -> bool {
-    match read(&path_in(&cfg.state_dir)) {
-        Read::Absent => false,
-        Read::Trusted(state) => state.of(&entry.0),
-        Read::Untrusted => true,
-    }
+    read::<bool>(&path_in(&cfg.state_dir), VERSION).of(&entry.0)
+}
+
+/// The services whose running root may not be the image their record names: one durable file in the state directory,
+/// kept the same way as [`BOOT_UNSETTLED_FILE`] and in its form. A digest rebuild marks it before its first write, and
+/// only a rebuild confirmed done and healthy (or one that never reached the instance) takes it off; a config change
+/// (`service_reconfigure`) never does. While it is marked, no "already runs this digest" shortcut is taken and a
+/// rollback never claims the image from before was put back.
+pub const IMAGE_UNSETTLED_FILE: &str = "service-image-unsettled.json";
+
+/// The services whose forward start or rebuild Incus may still be running: one durable file in the state directory,
+/// kept the same way as [`BOOT_UNSETTLED_FILE`]. A forward start or rebuild whose answer was lost lists the service; a
+/// later direct update goes on only once Incus says no operation runs on the instance, and takes it off then.
+pub const OP_PENDING_FILE: &str = "service-op-pending.json";
+
+/// Whether the service `entry` may run another root than its record's image. No file is `false`; a file that cannot be
+/// trusted is `true` for every entry.
+pub(crate) fn image_unsettled(cfg: &NodeConfig, entry: &EntryId) -> bool {
+    read::<bool>(&cfg.state_dir.join(IMAGE_UNSETTLED_FILE), VERSION).of(&entry.0)
+}
+
+/// Marks `entry`'s root unsettled (`true`) or takes the mark off. Returns what it read before.
+pub(crate) fn set_image_unsettled(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    unsettled: bool,
+) -> std::io::Result<bool> {
+    set_in(&cfg.state_dir, IMAGE_UNSETTLED_FILE, &entry.0, unsettled)
+}
+
+/// Whether a forward start or rebuild of the service `entry` may still be running in Incus. No file is `false`; a file
+/// that cannot be trusted is `true` for every entry.
+pub(crate) fn op_pending(cfg: &NodeConfig, entry: &EntryId) -> bool {
+    read::<bool>(&cfg.state_dir.join(OP_PENDING_FILE), VERSION).of(&entry.0)
+}
+
+/// Lists `entry` as holding a forward operation Incus may still run (`true`), or takes it off. Returns what it read
+/// before.
+pub(crate) fn set_op_pending(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    pending: bool,
+) -> std::io::Result<bool> {
+    set_in(&cfg.state_dir, OP_PENDING_FILE, &entry.0, pending)
 }
 
 /// One writer at a time in this process: each write reads the file, changes one entry and replaces it whole.
@@ -257,11 +379,11 @@ fn set(dir: &Path, entry: &str, unsettled: bool) -> std::io::Result<bool> {
 fn set_in(dir: &Path, file: &str, entry: &str, unsettled: bool) -> std::io::Result<bool> {
     let _gate = gate();
     let path = dir.join(file);
-    let mut state = match read(&path) {
-        Read::Absent => State::empty(false),
+    let mut state = match read::<bool>(&path, VERSION) {
+        Read::Absent => State::empty(VERSION, false),
         Read::Trusted(state) => state,
         // Nothing listed in it can be told apart: every entry stays unsettled until it is settled on its own.
-        Read::Untrusted => State::empty(true),
+        Read::Untrusted => State::empty(VERSION, true),
     };
     let before = state.of(entry);
     state.set(entry, unsettled);
@@ -269,7 +391,7 @@ fn set_in(dir: &Path, file: &str, entry: &str, unsettled: bool) -> std::io::Resu
     Ok(before)
 }
 
-fn write(dir: &Path, file: &str, path: &Path, state: &State) -> std::io::Result<()> {
+fn write<V: Listed>(dir: &Path, file: &str, path: &Path, state: &State<V>) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
     // A file the reader would refuse as too large is never published: the change that needed it does not go on.
@@ -566,6 +688,72 @@ mod tests {
         fs::create_dir(&path).unwrap();
         assert!(!mark.settle());
         assert!(unsettled(&cfg, &a));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Round 11: the open-write record holds objects per entry. Adding and taking off one object leaves the others; a
+    /// version-1 record (one flag per entry) or any record that cannot be trusted holds every object of every entry.
+    #[test]
+    fn the_open_write_record_holds_objects_per_entry() {
+        let (dir, cfg) = node("open-objects");
+        let (a, b) = (id("service-a"), id("service-b"));
+        let acl = "acl/p//a-health".to_string();
+        let instance = "instance/p//a".to_string();
+        assert!(!carried_open(&cfg, &a), "no file: nothing open");
+        let both = BTreeSet::from([acl.clone(), instance.clone()]);
+        change_open(&cfg, &a, |held| held.union(&both).cloned().collect()).unwrap();
+        assert_eq!(open_targets(&cfg, &a), both);
+        assert!(!carried_open(&cfg, &b));
+        let path = dir.join(WRITE_OPEN_FILE);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A write to the instance takes the instance off, never the ACL.
+        let left = change_open(&cfg, &a, |held| {
+            held.iter().filter(|t| **t != instance).cloned().collect()
+        })
+        .unwrap();
+        assert_eq!(left, BTreeSet::from([acl.clone()]));
+        change_open(&cfg, &a, |_| BTreeSet::new()).unwrap();
+        assert!(!carried_open(&cfg, &a));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).unwrap(),
+            serde_json::json!({"version": 2, "entries": {}, "unlisted": false})
+        );
+        // A version-1 record, or one not trusted: every entry holds every object, kept for those not settled since.
+        for text in [
+            r#"{"version":1,"entries":{"service-a":true},"unlisted":false}"#,
+            r#"{"version":2,"entries":{"service-a":true},"unlisted":false}"#,
+            "{",
+        ] {
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                open_targets(&cfg, &b),
+                BTreeSet::from([ENTRY_WIDE.to_string()]),
+                "{text}"
+            );
+            change_open(&cfg, &a, |_| BTreeSet::new()).unwrap();
+            assert!(!carried_open(&cfg, &a), "{text}");
+            assert!(carried_open(&cfg, &b), "{text}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Round 11: the root's mark and the pending operation's listing are kept apart from the boot's, in its form.
+    #[test]
+    fn the_image_and_pending_operation_records_are_kept_per_entry() {
+        let (dir, cfg) = node("image-op");
+        let a = id("service-a");
+        assert!(!image_unsettled(&cfg, &a) && !op_pending(&cfg, &a));
+        assert!(!set_image_unsettled(&cfg, &a, true).unwrap());
+        assert!(set_op_pending(&cfg, &a, true).is_ok());
+        assert!(image_unsettled(&cfg, &a) && op_pending(&cfg, &a));
+        assert!(!unsettled(&cfg, &a), "the boot's own record is apart");
+        set_image_unsettled(&cfg, &a, false).unwrap();
+        set_op_pending(&cfg, &a, false).unwrap();
+        assert!(!image_unsettled(&cfg, &a) && !op_pending(&cfg, &a));
         fs::remove_dir_all(dir).unwrap();
     }
 

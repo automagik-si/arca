@@ -630,6 +630,23 @@ fn template_conflicts(args: &Value, with: bool) -> Result<(), CallError> {
     Ok(())
 }
 
+/// Whether the durable records doubt that the service `entry` runs the image its record names: its root marked
+/// unsettled ([`crate::boot_unsettled::image_unsettled`]), its boot marked unsettled, or a write an earlier call left
+/// open. The kernel's own open writes are the handler's to add ([`ServiceHandler::image_doubted`]).
+pub(super) fn doubted_on_disk(cfg: &NodeConfig, entry: &EntryId) -> bool {
+    crate::boot_unsettled::image_unsettled(cfg, entry)
+        || crate::boot_unsettled::unsettled(cfg, entry)
+        || crate::boot_unsettled::carried_open(cfg, entry)
+}
+
+impl ServiceHandler {
+    /// Whether anything doubts that the service `entry` runs the image its record names ([`doubted_on_disk`], or a
+    /// write the kernel holds open): then no "already runs this digest" shortcut is taken.
+    pub(super) fn image_doubted(&self, entry: &EntryId) -> bool {
+        doubted_on_disk(&self.cfg, entry) || self.kernel_open(&entry.0)
+    }
+}
+
 /// The refusal of `withTemplate` for the digest the service already runs: there is no rebuild to ride on.
 fn same_digest_with_template(name: &str) -> CallError {
     refused(format!(
@@ -670,7 +687,7 @@ pub(super) fn check_proposal(
     };
     let scope = tenants::tenant_arg(cfg, payload, entries)?;
     let scoped = tenants::scoped_entries(entries, scope.as_ref());
-    let Some((_, config)) = service_entries(&scoped)
+    let Some((entry, config)) = service_entries(&scoped)
         .into_iter()
         .find(|(_, config)| config.name == name)
     else {
@@ -683,12 +700,15 @@ pub(super) fn check_proposal(
         .as_str()
         .and_then(|digest| next_source(cfg, &config, digest))
         .is_some_and(|source| !same_image(&source, &config.source));
+    // A root, boot or write in doubt does not prove the service runs the image its record names: the run rebuilds it,
+    // so a template may go in with it.
+    let doubted = doubted_on_disk(cfg, &entry.id);
     // With the template: the difference the run would apply, worked out now as `service_reconfigure` works it out,
     // so the card shows it and the approval binds it. No-new-privileges is among it, so the key's own path is not
     // taken.
     let mut payload = payload.clone();
     if with {
-        if !moves {
+        if !moves && !doubted {
             return Err(same_digest_with_template(name));
         }
         payload["changes"] =
@@ -1069,14 +1089,13 @@ impl ServiceHandler {
                 "noNewPrivileges: the service's template says what the service already has. Nothing was changed",
             ));
         }
-        if with && same_image(&new_source, &config.source) {
+        // The record names the image, but a root or boot in doubt (a rebuild whose end was not confirmed, a rollback
+        // that could not put the old image back, a write whose outcome is still open) does not prove the instance runs
+        // it: the update runs, never a shortcut.
+        let doubted = self.image_doubted(&entry.id);
+        if with && same_image(&new_source, &config.source) && !doubted {
             return Err(same_digest_with_template(&name));
         }
-        // The record names the image, but a boot in doubt (a rollback that could not put the old image back in the
-        // record, a write whose outcome is still open) does not prove the instance runs it: the update runs, never the
-        // shortcut.
-        let doubted =
-            crate::boot_unsettled::unsettled(&self.cfg, &entry.id) || self.open_effect(&entry.id.0);
         if same_image(&new_source, &config.source) && !doubted {
             return Ok(json!({
                 "updated": false,
@@ -1088,6 +1107,29 @@ impl ServiceHandler {
         let claim = Claim::take(&claim_key(&self.cfg, &entry.id))
             .ok_or_else(|| said("another update of this service is running"))?;
         let changer = self.state_changer(&config)?;
+        // A start or rebuild an earlier update sent and lost the answer to may still be running in Incus: nothing is
+        // sent over it. Only Incus saying no operation runs on the instance lets an update go on after such a loss,
+        // and takes its record off.
+        let pending = crate::boot_unsettled::op_pending(&self.cfg, &entry.id);
+        match changer.operations_on(&config.project, &config.instance) {
+            Ok(running) if !running.is_empty() => {
+                return Err(said(
+                    "Incus is still running an operation on its instance (a start or rebuild sent earlier may not have ended), so nothing was sent over it: ask again once it has ended. Nothing was changed",
+                ));
+            }
+            Ok(_) => {
+                if pending {
+                    let _ = crate::boot_unsettled::set_op_pending(&self.cfg, &entry.id, false);
+                }
+            }
+            Err(error) if pending => {
+                return Err(said(&format!(
+                    "an earlier start or rebuild of it may still be running in Incus, and Incus's operations could not be read to tell ({}), so nothing was sent over it. Nothing was changed",
+                    incus_words(&error)
+                )));
+            }
+            Err(_) => {}
+        }
         // A local image is copied or built into the service project by hand: require its fingerprint in the store
         // before anything is stopped or rebuilt, since Incus's own answer to a rebuild names no reason.
         if let Some(fingerprint) = new_source["fingerprint"].as_str() {
@@ -1260,6 +1302,7 @@ impl ServiceHandler {
             template: template.as_ref(),
             target: &seen,
             settle: Cell::new(Settle::Keep),
+            image_was_unsettled: crate::boot_unsettled::image_unsettled(&self.cfg, &entry.id),
             before: self.effects_before(&entry.id.0),
             open: Cell::new(false),
         };
@@ -1376,9 +1419,40 @@ impl ServiceHandler {
             };
             // A write whose outcome is not known (an intent with no outcome, or a write whose inverse was kept because
             // it may land later) is open: nothing read after it proves it ended, since it may land after the read.
-            let open = self.write_open(&entry.id.0, before.as_ref());
+            // Its objects are carried to later calls before anything is put back: the put-back lets the kernel take
+            // the entry for converged, so a crash after it, or a record that could not be saved, would leave nothing
+            // to say the write is open. A record that cannot be saved puts nothing back, and the mark stays.
+            let targets = self.write_targets(&entry.id.0, before.as_ref());
+            if let Err(error) = self.carry_open(&entry.id.0, &targets) {
+                journal.step(
+                    "apply",
+                    false,
+                    json!({
+                        "restored": false,
+                        "bootAsBefore": false,
+                        "intentOpen": true,
+                        "configAsBefore": Value::Null,
+                        "openRecordSaved": false,
+                    }),
+                );
+                journal.step(
+                    "end",
+                    false,
+                    json!({ "restored": false, "intentOpen": true }),
+                );
+                return Err(refused(format!(
+                    "update service {name}: noNewPrivileges was not applied: {said_so}. Its write's outcome is still open, and Arca could not save the record of that open write ({error}), so the service's record was not put back: it keeps the setting the node did not apply, the service stays marked unsettled until a later change settles it, and service_status shows what it says"
+                )));
+            }
+            let before_back = self.effects_before(&entry.id.0);
             let restored = put_back();
-            let open = open || self.write_open(&entry.id.0, before.as_ref());
+            let back_targets = self.write_targets(&entry.id.0, before_back.as_ref());
+            let saved = self.carry_open(&entry.id.0, &back_targets).is_ok();
+            // An earlier call's write still open is never told as ended either.
+            let open = !targets.is_empty()
+                || !back_targets.is_empty()
+                || !saved
+                || self.open_effect(&entry.id.0);
             // A write that reports an error may still have reached Incus (the node reconciles the instance before its
             // save can fail), and a record put back to what the node last applied writes nothing to the instance, so
             // the instance is read: only a record put back on the same instance, found stopped before and positively
@@ -1390,13 +1464,13 @@ impl ServiceHandler {
             if undone {
                 mark.undo();
             }
-            if open {
-                self.carry_open(&entry.id.0, true);
-            }
             let mut detail = back.detail();
             detail["restored"] = json!(restored);
             detail["bootAsBefore"] = json!(undone);
             detail["intentOpen"] = json!(open);
+            if !saved {
+                detail["openRecordSaved"] = json!(false);
+            }
             if open && back == Back::AsBefore {
                 detail["configAsBefore"] = Value::Null;
             }
@@ -1423,7 +1497,13 @@ impl ServiceHandler {
         journal.step("apply", true, json!({}));
         // A failed restart may have booted the new setting before the read after it failed: the mark stays.
         if was_running && let Err(failure) = changer.change_tracked(&seen, StateAction::Restart) {
+            // The put-back is a write of its own: one whose answer is lost may still land, so it is carried to later
+            // calls, which never settle over it.
+            let before_back = self.effects_before(&entry.id.0);
             let restored = put_back();
+            let back_targets = self.write_targets(&entry.id.0, before_back.as_ref());
+            let saved = self.carry_open(&entry.id.0, &back_targets).is_ok();
+            let open = !back_targets.is_empty() || !saved || self.open_effect(&entry.id.0);
             // A restart Incus may still be running gets nothing more: a start sent between its halves would be a
             // second one. Otherwise one read decides: live is running, and only a positively `Stopped` instance is
             // started. Any other status, or a read that fails, is not told as either.
@@ -1437,13 +1517,21 @@ impl ServiceHandler {
                     "running": started,
                     "power": after.word(),
                     "unfinished": may_still_run(&failure),
+                    "intentOpen": open,
+                    "openRecordSaved": saved,
                 }),
             );
-            journal.step("end", false, json!({ "restored": restored }));
+            journal.step(
+                "end",
+                false,
+                json!({ "restored": restored, "intentOpen": open }),
+            );
             return Err(refused(format!(
                 "update service {name}: the restart failed ({}). {} {}",
                 incus_words(&failure.error),
-                if restored {
+                if restored && open {
+                    "The service's record is as it was, but a write to its instance is still open (Incus may still apply it after this answer), so it stays marked unsettled until a later change settles it."
+                } else if restored {
                     "The service's record and its instance's config are as they were."
                 } else {
                     "The service's record could not be put back: service_status shows what it says."
@@ -1478,6 +1566,7 @@ impl ServiceHandler {
                 template: None,
                 target: &seen,
                 settle: Cell::new(Settle::Keep),
+                image_was_unsettled: crate::boot_unsettled::image_unsettled(&self.cfg, &entry.id),
                 before: before.clone(),
                 open: Cell::new(false),
             };
@@ -1525,7 +1614,10 @@ impl ServiceHandler {
                 // was before the update. Observed drift is false whatever else is known; a write that may still land,
                 // a replacement or a read that failed is not known; only no drift, nothing open and the same instance
                 // is true.
-                let open = self.write_open(&entry.id.0, before.as_ref())
+                let targets = self.write_targets(&entry.id.0, before.as_ref());
+                let saved = self.carry_open(&entry.id.0, &targets).is_ok();
+                let open = !targets.is_empty()
+                    || !saved
                     || run.open.get()
                     || self.open_effect(&entry.id.0);
                 let differs = match &end {
@@ -1542,7 +1634,7 @@ impl ServiceHandler {
                 // A rollback never undoes the mark, whatever it read back: a negative cannot be proven across every way
                 // Incus can fail. The boot stays marked unsettled until a later change settles it.
                 if open {
-                    self.carry_open(&entry.id.0, true);
+                    self.carry_kernel_open(&entry.id.0);
                 }
                 journal.step(
                     "end",
@@ -1573,6 +1665,10 @@ impl ServiceHandler {
                             ),
                             (true, None) if open => "The old setting is back in its record, but a write's outcome is still open (Incus may still apply it after the read), so its instance's config is not confirmed as it was.".to_string(),
                             (true, None) => "The old setting is back in its record, but its instance's config could not be read back as the same instance's, so it is not confirmed as it was.".to_string(),
+                            (false, _) if !differs.is_empty() => format!(
+                                "The old setting could not be put back in its record: service_status shows what it says. Its instance's config is not the one it had before the update either (it differs at {}).",
+                                differs.join(", ")
+                            ),
                             (false, _) => "The old setting could not be put back in its record: service_status shows what it says.".to_string(),
                         },
                         if !restarted {
@@ -1921,6 +2017,9 @@ struct Run<'a> {
     target: &'a InstanceState,
     /// What the run's end says of the service's boot ([`crate::boot_unsettled`]).
     settle: Cell<Settle>,
+    /// Whether the service's root was marked unsettled when the run began ([`crate::boot_unsettled::image_unsettled`]):
+    /// then the image its record named is not known to be what ran, and a rollback never rebuilds it as such.
+    image_was_unsettled: bool,
     /// The service's effects that counted before the run's first write (`None` when the kernel could not be read):
     /// what each write of the run is told against.
     before: Option<BTreeSet<u64>>,
@@ -1948,11 +2047,22 @@ impl Run<'_> {
         let mut rebuild_attempted = false;
         let failure = match self.forward(&mut instance, &mut rebuild_attempted) {
             Ok(()) => {
+                // Rebuilt, started, healthy and recorded: the running root is the record's image.
+                self.image_settled();
                 let Some(template) = self.template else {
-                    // Started from stopped on the new root: no setting changed, none was read back.
-                    self.settle.set(Settle::AsBefore);
-                    self.journal
-                        .step("end", true, json!({ "digest": self.digest }));
+                    // Started from stopped on the new root: no setting changed, none was read back. A write that may
+                    // still land, this run's or an earlier call's, keeps the mark.
+                    let open = self
+                        .handler
+                        .account_open(&self.entry.id.0, self.before.as_ref())
+                        || self.open.get();
+                    self.settle
+                        .set(if open { Settle::Keep } else { Settle::AsBefore });
+                    self.journal.step(
+                        "end",
+                        true,
+                        json!({ "digest": self.digest, "intentOpen": open }),
+                    );
                     let mut answer = json!({
                         "updated": true,
                         "service": name,
@@ -1971,31 +2081,29 @@ impl Run<'_> {
                 let differs = self.read_back(template);
                 // A write that may still land, this run's or an earlier call's, is never settled over. An earlier
                 // call's is taken off only when this run's own write landed and converged after it.
-                let carried =
-                    crate::boot_unsettled::carried_open(&self.handler.cfg, &self.entry.id);
-                let open = self.open.get()
-                    || template.open.get()
-                    || self.handler.kernel_open(&self.entry.id.0)
-                    || (carried
-                        && !self
-                            .handler
-                            .superseded(&self.entry.id.0, self.before.as_ref()));
-                if open {
-                    self.handler.carry_open(&self.entry.id.0, true);
-                } else if carried {
-                    self.handler.carry_open(&self.entry.id.0, false);
-                }
+                let open = self
+                    .handler
+                    .account_open(&self.entry.id.0, self.before.as_ref())
+                    || self.open.get()
+                    || template.open.get();
                 // Started from stopped with the template's settings, read back as applied, nothing open: settled.
-                // Nothing written (a secret alone differed) was not read back: as before. A read back that failed or
-                // differs, or a write still open: kept.
-                self.settle
-                    .set(match (&template.ready, differs.is_empty()) {
-                        (Some(_), true) if !open => Settle::Settled,
-                        (None, _) => Settle::AsBefore,
-                        _ => Settle::Keep,
-                    });
-                self.journal
-                    .step("end", differs.is_empty(), json!({ "digest": self.digest }));
+                // Nothing written (a secret alone differed) was not read back: as before, unless a write is still
+                // open. A read back that failed or differs, or a write still open: kept.
+                let settle = match (&template.ready, differs.is_empty()) {
+                    (Some(_), true) if !open => Settle::Settled,
+                    (None, _) if !open => Settle::AsBefore,
+                    _ => Settle::Keep,
+                };
+                self.settle.set(settle);
+                self.journal.step(
+                    "end",
+                    differs.is_empty(),
+                    json!({
+                        "digest": self.digest,
+                        "intentOpen": open,
+                        "settled": settle == Settle::Settled,
+                    }),
+                );
                 let mut answer = json!({
                     "updated": true,
                     "service": name,
@@ -2012,7 +2120,11 @@ impl Run<'_> {
                         } else {
                             format!("its config read back differs at {}: service_status shows how it is", differs.join(", "))
                         },
-                    ),
+                    ) + if open {
+                        "; an earlier write's outcome is still open (Incus may still apply it to its instance after this read), so its boot stays marked unsettled until a later change settles it"
+                    } else {
+                        ""
+                    },
                 });
                 let record = template
                     .ready
@@ -2031,10 +2143,20 @@ impl Run<'_> {
         // Incus: nothing is rolled back, so no rollback rebuild is sent under an outstanding rebuild or start, and the
         // new root is never taken for the old one.
         if failure.unsettled && matches!(failure.step, "rebuild" | "start") {
+            // The operation may still be running in Incus: a later direct update waits until Incus says none runs on
+            // the instance ([`crate::boot_unsettled::op_pending`]).
+            let pending =
+                crate::boot_unsettled::set_op_pending(&self.handler.cfg, &self.entry.id, true)
+                    .is_ok();
             self.journal.step(
                 "end",
                 false,
-                json!({ "rolledBack": false, "unsettled": true, "rootKept": false }),
+                json!({
+                    "rolledBack": false,
+                    "unsettled": true,
+                    "rootKept": false,
+                    "opPending": pending,
+                }),
             );
             return Err(CallError::Refused {
                 code: "update_unsettled".into(),
@@ -2045,8 +2167,12 @@ impl Run<'_> {
             });
         }
         if !rebuild_attempted {
-            // Nothing was changed but the power state: the old version is started again when it ran.
+            // Nothing was changed but the power state: the old version is started again when it ran, and its root is
+            // as doubted as it was before.
             self.settle.set(Settle::AsBefore);
+            if !self.image_was_unsettled {
+                self.image_settled();
+            }
             let restarted = self.start_again(&mut instance);
             self.journal.step(
                 "end",
@@ -2071,7 +2197,7 @@ impl Run<'_> {
                 // read back is journalled and told.
                 let config_back = back.config_as_before == Some(true);
                 if back.intent_open {
-                    self.handler.carry_open(&self.entry.id.0, true);
+                    self.handler.carry_kernel_open(&self.entry.id.0);
                 }
                 // The entrypoint keys tell for themselves: drift there is false, an unknown comparison is never true.
                 let entrypoint_as_before = if back.same != Some(true) {
@@ -2103,6 +2229,9 @@ impl Run<'_> {
                 }
                 if let Some(restored) = back.source {
                     end["sourceRestored"] = json!(restored);
+                }
+                if back.source_kept {
+                    end["sourceKept"] = json!(true);
                 }
                 self.journal.step("end", false, end);
                 let old = match back.same {
@@ -2176,7 +2305,7 @@ impl Run<'_> {
                 };
                 let intent_open = self.intent_open_now();
                 if intent_open {
-                    self.handler.carry_open(&self.entry.id.0, true);
+                    self.handler.carry_kernel_open(&self.entry.id.0);
                 }
                 // The record is never put back to the old image here: the new root may still be in place.
                 let names_new = self.stored_source().as_ref() == Some(self.new_source)
@@ -2214,7 +2343,8 @@ impl Run<'_> {
                                 self.digest
                             )
                         } else {
-                            String::new()
+                            "The service stays marked unsettled until a later change settles it. "
+                                .to_string()
                         },
                         match power {
                             Power::Live =>
@@ -2352,8 +2482,20 @@ impl Run<'_> {
     ) -> Result<(), Failure> {
         self.stopped(instance)?;
         self.journal.step("stop", true, json!({}));
+        // The root may not be the record's image from the rebuild on: marked durably first, and nothing is rebuilt when
+        // the mark cannot be kept.
+        if crate::boot_unsettled::set_image_unsettled(&self.handler.cfg, &self.entry.id, true)
+            .is_err()
+        {
+            return Err(Failure::said(
+                "rebuild",
+                "Arca could not record that its image is changing, so nothing was rebuilt"
+                    .to_string(),
+            ));
+        }
         // Only a rebuild whose POST was sent may have touched the root: a failure before it (the read of the instance
-        // again, its checks) leaves the old root as it was, and the run recovers the old version's power.
+        // again, its checks, a connect that never wrote a byte) leaves the old root as it was, and the run recovers
+        // the old version's power.
         self.rebuild_from(instance, self.new_source)
             .inspect(|()| *rebuild_attempted = true)
             .map_err(|failure| {
@@ -2498,8 +2640,10 @@ impl Run<'_> {
         let proposed = kernel.propose(vec![change], (self.handler.clock)());
         // The record's apply can reconcile a drifted managed key of the instance: a write of it whose outcome is not
         // known stays open, whatever the call reads after it.
-        if kernel.write_open(&self.entry.id, &before) {
+        let targets = kernel.open_targets(&self.entry.id, Some(&before));
+        if !targets.is_empty() {
             self.open.set(true);
+            let _ = self.carry_targets(&targets);
         }
         let outcomes = proposed.map_err(|_| failed("the node could not save the change"))?;
         if service_wiring::failed_for(&outcomes, &ids) {
@@ -2539,22 +2683,64 @@ impl Run<'_> {
         let record = template
             .or(health)
             .map(|_| template != Some(false) && health != Some(false));
+        // The image the record named when this update began was not known to be the running root (an earlier rebuild
+        // or rollback left it in doubt): rebuilding it is no rollback to what ran before, and is never told as one.
+        if self.image_was_unsettled {
+            return Err((
+                Failure::said(
+                    "rebuild back",
+                    "the image the service ran before this update is not known (an earlier update or rollback left its root in doubt), so no image was rebuilt and told as the one it ran before".to_string(),
+                ),
+                record,
+            ));
+        }
         match self.root_back(instance, record) {
-            // The record names the old image again only once the old root is confirmed back: a record step whose save
-            // failed after the node saved the document leaves the new digest recorded, and a later update to it would
-            // be told it runs already. A rollback that did not confirm the old root leaves the record as it is, since
-            // the new root may still be the one in place.
+            // The record names the old image again only once the old root is confirmed back on the instance the run
+            // was for: a record step whose save failed after the node saved the document leaves the new digest
+            // recorded, and a later update to it would be told it runs already. A rollback that did not confirm the
+            // old root, or saw another instance under the name, leaves the record as it is, since the new root may
+            // still be the one in place.
             Ok(mut back) => {
-                back.source = self.put_source_back();
+                if back.same == Some(true) {
+                    back.source = self.put_source_back();
+                    if back.source.is_some() {
+                        // The put-back reconciles the instance: identity, config and power are read again after it,
+                        // so what the answer tells is the state it left.
+                        let end = self.end_read(instance, back.replaced);
+                        back.same = end.same;
+                        back.power = end.power;
+                        back.config_differs = end.config_differs;
+                        back.config_as_before = end.config_as_before;
+                        back.intent_open = end.intent_open;
+                    }
+                } else {
+                    back.source_kept = self.stored_source().as_ref() == Some(self.new_source)
+                        && !same_image(self.new_source, &self.config.source);
+                }
                 // The put-back of the source is a write too: one whose outcome is not known is open.
                 back.intent_open = back.intent_open || self.intent_open_now();
                 if back.intent_open && back.config_as_before == Some(true) {
                     back.config_as_before = None;
                 }
+                // The old root rebuilt on the instance the run was for, back healthy (or stopped as it was) and named
+                // by the record again: the root is the record's image.
+                if back.same == Some(true)
+                    && back.answers
+                    && self.stored_source().as_ref() == Some(&self.config.source)
+                {
+                    self.image_settled();
+                }
                 Ok(back)
             }
             Err(failure) => Err((failure, record)),
         }
+    }
+
+    /// Takes the image mark off: the running root is confirmed to be the record's image. A mark that cannot be taken
+    /// off stays, which only keeps the shortcuts off.
+    fn image_settled(&self) {
+        let _ =
+            crate::boot_unsettled::set_image_unsettled(&self.handler.cfg, &self.entry.id, false);
     }
 
     fn root_back(
@@ -2609,11 +2795,26 @@ impl Run<'_> {
             self.journal
                 .step("old answers", answers, json!({ "replaced": replaced }));
         }
-        // Read once more at the rollback's end: only the instance the run was for, carrying the whole managed config
-        // (environment, limits, `raw.lxc`, Arca's keys, the entrypoint and Arca's mark of it) it carried before the
-        // update, is the old version back. A replacement seen at any point, a read that fails, a config that differs,
-        // or a template write whose outcome is still open (it may land after this read) is never told as the old
-        // version.
+        let end = self.end_read(instance, replaced);
+        Ok(Rolled {
+            power: end.power,
+            answers,
+            record,
+            source: None,
+            same: end.same,
+            config_as_before: end.config_as_before,
+            config_differs: end.config_differs,
+            intent_open: end.intent_open,
+            replaced,
+            source_kept: false,
+        })
+    }
+
+    /// Reads the instance once more at the rollback's end: only the instance the run was for, carrying the whole managed
+    /// config (environment, limits, `raw.lxc`, Arca's keys, the entrypoint and Arca's mark of it) it carried before the
+    /// update, is the old version back. A replacement seen at any point (`replaced`), a read that fails, a config that
+    /// differs, or a write whose outcome is still open (it may land after this read) is never told as the old version.
+    fn end_read(&self, instance: &InstanceState, replaced: bool) -> EndRead {
         let end = self.changer.read(&instance.project, &instance.name);
         let same = match &end {
             Ok(now) => Some(!replaced && self.is_target(now)),
@@ -2649,16 +2850,13 @@ impl Run<'_> {
                 "intentOpen": intent_open,
             }),
         );
-        Ok(Rolled {
-            power,
-            answers,
-            record,
-            source: None,
+        EndRead {
             same,
-            config_as_before,
+            power,
             config_differs,
+            config_as_before,
             intent_open,
-        })
+        }
     }
 
     /// With the template: its record is written, under the node's write gate and only while the record is the one the
@@ -2685,11 +2883,15 @@ impl Run<'_> {
                 "apply",
                 "the service's record changed since the card was made (a link or a secret was set meanwhile), so its template's settings were not written: propose it again".to_string(),
             )),
-            Written::Refused { why, open, .. } => {
+            Written::Refused { why, targets, .. } => {
                 step.written.set(true);
+                // Carried at once, before anything is put back: the put-back lets the kernel take the entry for
+                // converged.
+                let open = !targets.is_empty();
                 step.open.set(open);
                 if open {
                     self.open.set(true);
+                    let _ = self.carry_targets(&targets);
                 }
                 Err(Failure::said(
                     "apply",
@@ -2763,8 +2965,9 @@ impl Run<'_> {
         });
         // A put-back to what the node last applied writes nothing to the instance: a refused write whose outcome is
         // not known stays open, and so does a put-back that leaves its own write open.
-        step.open
-            .set(step.open.get() || self.handler.write_open(&self.entry.id.0, before.as_ref()));
+        if self.note_open(before.as_ref()) {
+            step.open.set(true);
+        }
         if step.open.get() {
             self.open.set(true);
         }
@@ -2777,11 +2980,29 @@ impl Run<'_> {
     }
 
     /// Notes a write of the run, made when the service's effects that counted were `before`, whose outcome is not
-    /// known ([`ServiceHandler::write_open`]).
-    fn note_open(&self, before: Option<&BTreeSet<u64>>) {
-        if self.handler.write_open(&self.entry.id.0, before) {
-            self.open.set(true);
+    /// known ([`ServiceHandler::write_targets`]).
+    /// The objects it may still land on are carried to later calls at once. Whether it is open.
+    fn note_open(&self, before: Option<&BTreeSet<u64>>) -> bool {
+        let targets = self.handler.write_targets(&self.entry.id.0, before);
+        if targets.is_empty() {
+            return false;
         }
+        self.open.set(true);
+        let _ = self.carry_targets(&targets);
+        true
+    }
+
+    /// Carries `targets` to later calls; a record that could not be written is said on the log, and the run's writes
+    /// are open either way. Whether it was written.
+    fn carry_targets(&self, targets: &BTreeSet<String>) -> bool {
+        self.handler
+            .carry_open(&self.entry.id.0, targets)
+            .inspect_err(|error| {
+                eprintln!(
+                    "arca: the record of a service's open writes could not be written: {error}"
+                );
+            })
+            .is_ok()
     }
 
     /// Whether any write to the service may still land, so nothing read now proves it ended: one of the run's own
@@ -2946,6 +3167,20 @@ struct Rolled {
     config_differs: Vec<String>,
     /// Whether a write of the update (the template's record, the health check and its ACL rule, the record naming the
     /// new image, or a put-back of one) may still land.
+    intent_open: bool,
+    /// Whether another instance was seen under the name while the old version was watched.
+    replaced: bool,
+    /// Whether the record was left naming the new image because the instance at the rollback's end was not confirmed
+    /// as the one the run was for.
+    source_kept: bool,
+}
+
+/// What the rollback's last read found ([`Run::end_read`]).
+struct EndRead {
+    same: Option<bool>,
+    power: Power,
+    config_differs: Vec<String>,
+    config_as_before: Option<bool>,
     intent_open: bool,
 }
 

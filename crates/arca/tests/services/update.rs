@@ -3356,3 +3356,238 @@ fn a_confirming_read_that_ends_after_the_health_deadline_does_not_pass() {
     assert!(message.contains("health check failed"), "{message}");
     assert!(!journal(&rig).contains(&("health".to_string(), true)));
 }
+
+/// Whether `app`'s root is marked as maybe not its record's image ([`arca::boot_unsettled::IMAGE_UNSETTLED_FILE`]).
+fn image_unsettled(rig: &Rig) -> bool {
+    flag_in(rig, arca::boot_unsettled::IMAGE_UNSETTLED_FILE)
+}
+
+/// Whether `app` is listed with a forward operation Incus may still run ([`arca::boot_unsettled::OP_PENDING_FILE`]).
+fn op_pending(rig: &Rig) -> bool {
+    flag_in(rig, arca::boot_unsettled::OP_PENDING_FILE)
+}
+
+fn flag_in(rig: &Rig, file: &str) -> bool {
+    fs::read_to_string(rig.dir.join(file)).is_ok_and(|text| {
+        serde_json::from_str::<Value>(&text).expect("the record")["entries"]["service-app"] == true
+    })
+}
+
+/// Marks `app`'s root and boot unsettled, as an update whose rollback could not restore the old root leaves them.
+fn root_in_doubt(rig: &Rig) {
+    for file in [
+        arca::boot_unsettled::IMAGE_UNSETTLED_FILE,
+        arca::boot_unsettled::BOOT_UNSETTLED_FILE,
+    ] {
+        let path = rig.dir.join(file);
+        fs::write(
+            &path,
+            json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false })
+                .to_string(),
+        )
+        .expect("the record");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("0600");
+    }
+}
+
+/// Round 11 (Astra HIGH #3): an earlier rollback left the root in doubt (the record names B, the root may be A). The
+/// same digest asked for again is rebuilt, and its health check fails: rebuilding the record's image again would be no
+/// rollback to what ran before, so none is made. The rollback fails, saying the image that ran before is not known,
+/// and both marks stay.
+#[test]
+fn an_update_begun_with_its_root_in_doubt_never_rebuilds_the_record_image_as_a_rollback() {
+    let rig = bare_rig(&Arc::new(AtomicBool::new(false)));
+    root_in_doubt(&rig);
+    let rebuilt = rig.fake.rebuilds(PROJECT, "app").len();
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "rollback_failed", "{message}");
+    assert!(
+        message.contains("ran before this update is not known")
+            && message.contains("stays marked unsettled")
+            && !message.contains("was rolled back"),
+        "{message}"
+    );
+    assert_eq!(
+        rig.fake.rebuilds(PROJECT, "app").len(),
+        rebuilt + 1,
+        "the forward rebuild only"
+    );
+    assert!(image_unsettled(&rig));
+    assert!(unsettled(&rig));
+}
+
+/// Round 11 (Astra HIGH #3): a root in doubt is never told as running the record's image: the same digest asked for
+/// again rebuilds instead of answering that the service already runs it, and only that rebuild, healthy, takes the
+/// root's mark off.
+#[test]
+fn a_root_in_doubt_takes_no_already_runs_shortcut_and_a_healthy_rebuild_settles_it() {
+    let rig = bare_rig(&Arc::new(AtomicBool::new(true)));
+    root_in_doubt(&rig);
+    // The root alone in doubt: a boot in doubt keeps the shortcut off on its own.
+    fs::remove_file(rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE))
+        .expect("the boot record");
+    let rebuilt = rig.fake.rebuilds(PROJECT, "app").len();
+    let done = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect("it runs");
+    assert_eq!(done["updated"], true, "{done}");
+    assert!(
+        !done["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already runs this digest"),
+        "{done}"
+    );
+    assert_eq!(rig.fake.rebuilds(PROJECT, "app").len(), rebuilt + 1);
+    assert!(!image_unsettled(&rig), "a healthy rebuild settles the root");
+    // Settled, the same digest is the shortcut again.
+    let again = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect("answered");
+    assert_eq!(again["updated"], false, "{again}");
+}
+
+/// Round 11 (Astra HIGH #4): the record step saved B and failed, and the rollback rebuilds A; while the old version is
+/// watched, another instance is under the name. The instance is not confirmed as the one the update was for, so the
+/// record is never put back to A (it keeps B, `sourceKept`), and the root and the boot stay marked.
+#[test]
+fn a_rollback_that_sees_a_replacement_never_puts_the_old_image_back_in_the_record() {
+    let swap: Arc<std::sync::Mutex<Option<Value>>> = Arc::default();
+    let held = Arc::clone(&swap);
+    let rig = counted_rig(move |fake, call| match call {
+        0 => fake.fail_reads("/1.0/network-acls/", 1, 500),
+        1 => {
+            if let Some(replacement) = held.lock().expect("the replacement").take() {
+                fake.answer_reads(
+                    &format!("/1.0/instances/app?project={PROJECT}"),
+                    1000,
+                    replacement,
+                );
+            }
+        }
+        _ => {}
+    });
+    *swap.lock().expect("the replacement") = Some(replacement_of_app(&rig, "Running"));
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(message.contains("is another one now"), "{message}");
+    assert!(alias_of_record(&rig).ends_with(NEW), "the record keeps B");
+    let end = journal_step(&rig, "end");
+    assert_eq!(end["detail"]["sourceKept"], true, "{end}");
+    assert!(end["detail"].get("sourceRestored").is_none(), "{end}");
+    assert_eq!(end["detail"]["sameInstance"], false, "{end}");
+    assert!(image_unsettled(&rig));
+    assert!(unsettled(&rig));
+}
+
+/// Round 11 (Astra HIGH #4): as in the record step's own test, the rollback puts the old image back in the record on
+/// the same instance; the final read is made after that put-back, and the root, rebuilt healthy as the record names
+/// it, is no longer in doubt.
+#[test]
+fn a_rollback_on_the_same_instance_reads_its_end_after_the_record_is_put_back() {
+    let rig = counted_rig(|fake, call| {
+        if call == 0 {
+            fake.fail_reads("/1.0/network-acls/", 1, 500);
+        }
+    });
+    let from = rig.fake.requests().len();
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert_eq!(journal_step(&rig, "end")["detail"]["sourceRestored"], true);
+    // The last read of the instance comes after the last write the put-back made through the kernel.
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let requests = &rig.fake.requests()[from..];
+    let last_read = requests
+        .iter()
+        .rposition(|request| request.method == "GET" && request.path.starts_with(&path))
+        .expect("a read");
+    let last_rebuild = requests
+        .iter()
+        .rposition(|request| {
+            request.method == "POST" && request.path.starts_with("/1.0/instances/app/rebuild")
+        })
+        .expect("the rollback's rebuild");
+    assert!(last_read > last_rebuild);
+    assert!(
+        !image_unsettled(&rig),
+        "the old root, healthy, is the record's image again"
+    );
+    assert!(unsettled(&rig), "a rollback never undoes the boot mark");
+}
+
+/// Round 11 (Astra HIGH #6): the forward start's end is not known, so the update ends unsettled and lists the start as
+/// pending. A direct retry while Incus still runs an operation on the instance, or while its operations cannot be
+/// read, is refused with no rebuild sent; once Incus lists none, the retry runs and takes the listing off.
+#[test]
+fn a_retry_waits_while_a_lost_forward_start_may_still_run() {
+    let rig = bare_rig(&Arc::new(AtomicBool::new(true)));
+    rig.fake.exit_after_next_start(PROJECT, "app", 0, "exited");
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert!(op_pending(&rig));
+    assert_eq!(journal_step(&rig, "end")["detail"]["opPending"], true);
+    let rebuilt = rig.fake.rebuilds(PROJECT, "app").len();
+
+    let operation = rig.fake.hold_operation(&arca_kernel::ownership::ObjectRef {
+        kind: arca_kernel::ownership::IncusKind::Instance,
+        project: PROJECT.to_string(),
+        parent: None,
+        name: "app".to_string(),
+        uuid: None,
+    });
+    let (_, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    assert!(message.contains("still running an operation"), "{message}");
+    assert_eq!(
+        rig.fake.rebuilds(PROJECT, "app").len(),
+        rebuilt,
+        "no rebuild sent"
+    );
+    rig.fake.release_operation(&operation);
+
+    rig.fake.set_operations_unreadable(true);
+    let (_, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    rig.fake.set_operations_unreadable(false);
+    assert!(
+        message.contains("operations could not be read"),
+        "{message}"
+    );
+    assert_eq!(
+        rig.fake.rebuilds(PROJECT, "app").len(),
+        rebuilt,
+        "no rebuild sent"
+    );
+    assert!(op_pending(&rig));
+
+    let done = update(&rig, json!({ "name": "app", "digest": NEW })).expect("it runs");
+    assert_eq!(done["updated"], true, "{done}");
+    assert!(!op_pending(&rig));
+    assert_eq!(rig.fake.rebuilds(PROJECT, "app").len(), rebuilt + 1);
+}
+
+/// Round 11 (Astra HIGH #2): a `noNewPrivileges` change whose restart fails puts the record back, and the put-back's
+/// PATCH is taken by Incus, which drops its answer. The put-back is carried open, so a retry never settles over it.
+#[test]
+fn a_key_restart_failures_put_back_whose_answer_is_lost_is_carried_open() {
+    let rig = bare_rig(&Arc::new(AtomicBool::new(true)));
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    rig.fake.drop_state_answer(PROJECT, "app", "Stopped");
+    rig.fake
+        .drop_patch_answer_after("/1.0/instances/app", false, 1);
+    rig.fake.set_operations_unreadable(true);
+    let (_, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    ));
+    rig.fake.set_operations_unreadable(false);
+    assert!(message.contains("the restart failed"), "{message}");
+    assert!(
+        !message.contains("its instance's config are as they were"),
+        "{message}"
+    );
+    let restart = journal_step(&rig, "restart");
+    assert_eq!(restart["detail"]["intentOpen"], true, "{restart}");
+    let open = fs::read_to_string(rig.dir.join(arca::boot_unsettled::WRITE_OPEN_FILE))
+        .expect("the open-write record");
+    assert!(open.contains("instance/"), "{open}");
+    assert!(unsettled(&rig));
+}

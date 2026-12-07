@@ -3083,15 +3083,34 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
   before its first write and before any secret it generates; when the mark cannot be written, the change is refused
   with nothing written, not even a secret, and when the record would be larger than a reader accepts (4 MiB) it is not
   written either. A refusal after the mark and before the first write (a plan that moved) undoes it. **No rollback
-  takes the mark off**: a digest rollback, a template rollback, a `noNewPrivileges` health rollback and a rollback
-  that failed all keep it, whatever they read back, until a later change settles it. A change never settles the mark,
+  takes the mark off**: a digest rollback, a template rollback, a `noNewPrivileges` health rollback, a virtual machine's
+  pin or settings rollback and a rollback that failed all keep it, whatever they read back, until a later change settles it. A change never settles the mark,
   and never takes it off, while a write to the service may still land, whichever call made it: the journal has
   stopped, an intent of the entry has no outcome, the entry has an effect that counts while it has not converged on its
   record, or an earlier call ended with a write whose outcome is not known. That last one is carried in
-  `service-write-open.json` in the state directory (the same form, mode and atomic replacement as the boot record) and
-  taken off only when a later change's own config write landed and converged after it: Incus sends a config PATCH
-  under the `If-Match` of the read it was checked against, so an earlier one that has not landed can no longer land
-  once the object changed. A later change that writes nothing to the instance (a record-only difference such as the
+  `service-write-open.json` in the state directory (the same mode and atomic replacement as the boot record, version
+  2), per object: each entry lists the objects (`<kind>/<project>/<parent>/<name>`) a write may still land on, and is
+  written before any record is put back, so a crash or a put-back that lets the kernel take the entry for converged
+  never loses it; when it cannot be written, the refused write's record is not put back and the answer says so. An
+  object is taken off only when a later change's own write to that same object landed and converged after it: Incus
+  sends a config PATCH under the `If-Match` of the read of that object, so an earlier one that has not landed can no
+  longer land once that object changed, while a write to another object (an instance PATCH for an open ACL PATCH, or
+  the other way round) supersedes nothing. An entry whose objects could not be told (a journal that stopped, a kernel
+  not read, a file that cannot be trusted) holds `*`, every object, which goes only when a later change rewrote every
+  object of the entry. A failed restart's put-back is a write too, and is carried the same way. Apart from the boot,
+  `service-image-unsettled.json` marks a service whose root may not be the image its record names: a digest rebuild
+  marks it before its POST, and only a rebuild confirmed done and healthy (or a rollback that rebuilt the old image on
+  the same instance, healthy, with the record naming it again) takes it off; a reconfigure never does. While a service
+  is so marked, or its boot is, or a write is open, no "already runs this digest" shortcut is taken (a direct update,
+  a proposal or run `withTemplate`, the Automagik follower), and an update that began so marked never rolls back by
+  rebuilding the image its record named: it ends `rollback_failed`, saying the image that ran before is not known. A
+  rollback puts the old image back in the record only when the instance at its end is confirmed as the one the update
+  was for (journalled `sourceKept: true` otherwise), and reads identity, config and power again after that put-back.
+  A forward start or rebuild whose end is not known (`update_unsettled`) lists the service in `service-op-pending.json`;
+  a later direct update is refused while Incus lists an operation that may change the instance, or, while the service
+  is listed, while Incus's operations cannot be read, and takes the listing off once Incus lists none. A request the
+  socket refused before writing a byte (a connect that failed) is not sent: a rebuild or start refused so changed
+  nothing. A later change that writes nothing to the instance (a record-only difference such as the
   inference marker) keeps the mark, journals `intentOpen: true` and says an earlier write's outcome is still open. The
   mark comes off only:
   - when the change was applied, the instance was restarted and confirmed live (`Running` or `Ready`) or was found
@@ -3115,8 +3134,8 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
   `configDiffers`; the node reconciles Incus before its save can fail, so a reported refusal may still have reached the
   instance, and a record put back to what the node last applied writes nothing to it); this holds for
   `service_reconfigure` and for the `noNewPrivileges` change alike; a refused write whose outcome is still open (an
-  intent with no outcome, or a write whose inverse was kept because it may land later: journalled `intentOpen: true`
-  and `configAsBefore: null`), whose answer says the outcome is open and never that nothing was changed, even when
+  intent with no outcome, or a write whose inverse was kept because it may land later: journalled `intentOpen: true`,
+  with `configAsBefore` as the rule below gives it), whose answer says the outcome is open and never that nothing was changed, even when
   the read after the put-back shows the config from before, since the write may land after it; every rollback,
   whatever it reads back; a digest rollback that, at its end, finds another instance under the name (seen while the old version was watched or probed on its
   port, or on the last read), cannot read it, finds its managed config differs from the read before the update

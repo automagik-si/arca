@@ -274,53 +274,75 @@ impl Kernel {
             .collect()
     }
 
-    /// Whether a write to `entry`, made when its effects that count were `before`, may still change its objects: the
-    /// journal has stopped, an intent of the entry has no outcome (a write whose answer is not known may still land), or
-    /// an effect the write left counts while the entry has not converged on its desired record (a refused apply that
-    /// kept the inverse of a write that may land later). Only an apply that converged, or a refusal that left nothing,
-    /// has ended.
-    pub(crate) fn write_open(&self, entry: &EntryId, before: &BTreeSet<u64>) -> bool {
+    /// The objects a write to `entry`, made when its effects that count were `before`, may still change
+    /// ([`crate::boot_unsettled::target_key`]s): every object ([`crate::boot_unsettled::ENTRY_WIDE`]) when the journal
+    /// has stopped; the target of each intent of the entry with no outcome (a write whose answer is not known may
+    /// still land); and, while the entry has not converged on its desired record, the target of each effect that counts
+    /// the write left (a refused apply that kept the inverse of a write that may land later). With `before` `None`,
+    /// every effect that counts is the write's: any write to the entry, whichever call made it. Only an apply that
+    /// converged, or a refusal that left nothing, has ended: none.
+    pub(crate) fn open_targets(
+        &self,
+        entry: &EntryId,
+        before: Option<&BTreeSet<u64>>,
+    ) -> BTreeSet<String> {
         let journal = self.reconciler.journal();
-        if journal.poisoned().is_some()
-            || journal
-                .unresolved()
-                .iter()
-                .any(|record| &record.entry == entry)
-        {
-            return true;
+        if journal.poisoned().is_some() {
+            return BTreeSet::from([crate::boot_unsettled::ENTRY_WIDE.to_string()]);
         }
+        let mut open: BTreeSet<String> = journal
+            .unresolved()
+            .iter()
+            .filter(|record| &record.entry == entry)
+            .map(|record| crate::boot_unsettled::target_key(&record.target))
+            .collect();
         let converged = self
             .entries()
             .iter()
             .find(|held| &held.id == entry)
             .is_some_and(|held| self.reconciler.converged().contains(held));
-        !converged
-            && journal
-                .live(entry)
-                .iter()
-                .any(|record| !before.contains(&record.id))
+        if !converged {
+            open.extend(
+                journal
+                    .live(entry)
+                    .iter()
+                    .filter(|record| before.is_none_or(|before| !before.contains(&record.id)))
+                    .map(|record| crate::boot_unsettled::target_key(&record.target)),
+            );
+        }
+        open
     }
 
-    /// Whether any write to `entry` may still change its objects, whichever call made it: the journal has stopped, an
-    /// intent of the entry has no outcome, or the entry has an effect that counts while it has not converged on its
-    /// desired record (a refused apply that kept the inverse of a write that may land later). A write an earlier call
-    /// left open after its entry converged again is carried by [`crate::boot_unsettled::carried_open`].
+    /// Whether any write to `entry` may still change its objects, whichever call made it ([`Kernel::open_targets`]
+    /// with no `before`). A write an earlier call left open after its entry converged again is carried by
+    /// [`crate::boot_unsettled::carried_open`].
     pub(crate) fn has_open_effect(&self, entry: &EntryId) -> bool {
-        let journal = self.reconciler.journal();
-        if journal.poisoned().is_some()
-            || journal
-                .unresolved()
-                .iter()
-                .any(|record| &record.entry == entry)
-        {
-            return true;
+        !self.open_targets(entry, None).is_empty()
+    }
+
+    /// What a call's own writes to `entry`, made when its effects that counted were `before`, superseded of a write an
+    /// earlier call left open: the objects it wrote anew, each landed and converged with nothing of the entry open in
+    /// the kernel (none while anything is open), and whether it rewrote every object of the entry that counts (only
+    /// then does an [`crate::boot_unsettled::ENTRY_WIDE`] doubt go).
+    pub(crate) fn superseded_targets(
+        &self,
+        entry: &EntryId,
+        before: &BTreeSet<u64>,
+    ) -> (BTreeSet<String>, bool) {
+        if self.has_open_effect(entry) {
+            return (BTreeSet::new(), false);
         }
-        let converged = self
-            .entries()
+        let live = self.reconciler.journal().live(entry);
+        let written: BTreeSet<String> = live
             .iter()
-            .find(|held| &held.id == entry)
-            .is_some_and(|held| self.reconciler.converged().contains(held));
-        !converged && !journal.live(entry).is_empty()
+            .filter(|record| !before.contains(&record.id))
+            .map(|record| crate::boot_unsettled::target_key(&record.target))
+            .collect();
+        let every = !written.is_empty()
+            && live
+                .iter()
+                .all(|record| written.contains(&crate::boot_unsettled::target_key(&record.target)));
+        (written, every)
     }
 
     /// Identity from the newest live class-B instance effect, never from the desired record or a fresh Incus listing.

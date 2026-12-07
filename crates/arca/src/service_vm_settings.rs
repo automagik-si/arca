@@ -455,10 +455,9 @@ impl ServiceHandler {
                         .is_ok())
             };
             let restored = record && file && power;
-            // The old record, guest settings and power state confirmed: as before. Anything unconfirmed keeps the mark.
-            if restored {
-                mark.undo();
-            }
+            // No rollback takes the mark off, whatever it confirmed: the boot stays marked unsettled until a later
+            // change settles it, as for a container.
+            drop(mark);
             journal.step("end", false, json!({ "why": why, "rolledBack": restored, "recordRestored": record, "guestRestored": file, "powerRestored": power }));
             return Err(CallError::Refused {
                 code: if restored {
@@ -556,9 +555,9 @@ impl ServiceHandler {
                     .put(std::slice::from_ref(service), (self.clock)())
                     .is_ok();
             let restored = guest.deliver(service.vm.as_ref().expect("VM plan")).is_ok();
-            if record && restored {
-                mark.undo();
-            }
+            // No rollback takes the mark off, whatever it confirmed: the boot stays marked unsettled until a later
+            // change settles it, as for a container.
+            drop(mark);
             journal.step(
                 "end",
                 false,

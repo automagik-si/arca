@@ -271,19 +271,52 @@ pub(crate) fn exchange_capped(
     request: &[u8],
     cap: usize,
 ) -> Result<Framed, IncusError> {
-    guard_request(request)?;
+    exchange_tracked(socket, timeout, request, cap).map_err(|failed| failed.error)
+}
+
+/// An [`exchange_tracked`] that did not get its answer: why, and whether any byte of the request was written.
+#[derive(Debug)]
+pub(crate) struct Exchanged {
+    pub(crate) error: IncusError,
+    /// `false` only when the request never left: refused by the guard, or the socket could not be connected or set up,
+    /// so not one byte of it was written. From the first write on it is `true`, whatever follows (a write cut short, an
+    /// answer that ends early, does not decode or does not come in time), since Incus may have taken the request.
+    /// Only the writer reads it.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) sent: bool,
+}
+
+/// [`exchange_capped`], telling whether the request was sent ([`Exchanged::sent`]).
+pub(crate) fn exchange_tracked(
+    socket: &Path,
+    timeout: Duration,
+    request: &[u8],
+    cap: usize,
+) -> Result<Framed, Exchanged> {
+    let unsent = |error| Exchanged { error, sent: false };
+    let sent = |error| Exchanged { error, sent: true };
+    guard_request(request).map_err(unsent)?;
     if timeout.is_zero() {
-        return Err(IncusError::Timeout);
+        return Err(unsent(IncusError::Timeout));
     }
     let deadline = deadline_for(timeout);
-    let mut stream = UnixStream::connect(socket).map_err(io_error)?;
-    stream.set_write_timeout(Some(timeout)).map_err(io_error)?;
-    stream.write_all(request).map_err(io_error)?;
+    let stream = UnixStream::connect(socket)
+        .map_err(io_error)
+        .map_err(unsent)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(io_error)
+        .map_err(unsent)?;
+    // From here a byte of the request may reach the socket.
+    (&stream)
+        .write_all(request)
+        .map_err(io_error)
+        .map_err(sent)?;
     let mut reader = BufReader::new(Deadline {
         stream: &stream,
         deadline,
     });
-    read_framed(&mut reader, cap)
+    read_framed(&mut reader, cap).map_err(sent)
 }
 
 /// Why [`exchange`] refuses a PATCH to a project.

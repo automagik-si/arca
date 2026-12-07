@@ -570,13 +570,13 @@ pub(super) enum Written {
         saved: bool,
     },
     /// The node refused it, in these words. The node saves the record before it writes the instance, so the new
-    /// record may be saved: it has to be put back. `open` is whether the write may still land on the instance (an
-    /// intent with no outcome, or a write whose inverse was kept because it may land later): then nothing read back
-    /// after it proves it ended. `before` is the entry's effects that counted before the write, which the put-back is
-    /// told against too ([`ServiceHandler::write_open`]).
+    /// record may be saved: it has to be put back. `targets` are the objects the write may still land on (an intent
+    /// with no outcome, or a write whose inverse was kept because it may land later), none when it ended: while any
+    /// is left, nothing read back after it proves it ended. `before` is the entry's effects that counted before the
+    /// write ([`ServiceHandler::write_targets`]).
     Refused {
         why: String,
-        open: bool,
+        targets: BTreeSet<String>,
         before: Option<BTreeSet<u64>>,
     },
 }
@@ -808,7 +808,7 @@ impl ServiceHandler {
         };
         Written::Refused {
             why,
-            open: self.write_open(entry_id, before.as_ref()),
+            targets: self.write_targets(entry_id, before.as_ref()),
             before,
         }
     }
@@ -820,15 +820,21 @@ impl ServiceHandler {
             .map(|kernel| kernel.effect_ids(&EntryId(entry_id.to_string())))
     }
 
-    /// Whether a write to the service, made when its effects that counted were `before`, may still change its instance
-    /// ([`crate::kernel::Kernel::write_open`]). Fail-closed: `before` not read, or the kernel not readable now, is open.
-    pub(super) fn write_open(&self, entry_id: &str, before: Option<&BTreeSet<u64>>) -> bool {
+    /// The objects a write to the service, made when its effects that counted were `before`, may still change
+    /// ([`crate::kernel::Kernel::open_targets`]). Fail-closed: `before` not read, or the kernel not readable now, is
+    /// every object ([`crate::boot_unsettled::ENTRY_WIDE`]).
+    pub(super) fn write_targets(
+        &self,
+        entry_id: &str,
+        before: Option<&BTreeSet<u64>>,
+    ) -> BTreeSet<String> {
         let Some(before) = before else {
-            return true;
+            return entry_wide();
         };
-        lock(&self.kernel).map_or(true, |kernel| {
-            kernel.write_open(&EntryId(entry_id.to_string()), before)
-        })
+        lock(&self.kernel).map_or_else(
+            |_| entry_wide(),
+            |kernel| kernel.open_targets(&EntryId(entry_id.to_string()), Some(before)),
+        )
     }
 
     /// Whether any write to the service may still change its objects, whichever call made it: the kernel's own
@@ -847,31 +853,74 @@ impl ServiceHandler {
         })
     }
 
-    /// Carries a write whose outcome is not known to later calls (`open`), or takes it off. A record that cannot be
-    /// written is said on the log: the boot mark the call keeps stays either way.
-    pub(super) fn carry_open(&self, entry_id: &str, open: bool) {
-        if let Err(error) =
-            crate::boot_unsettled::carry_open(&self.cfg, &EntryId(entry_id.to_string()), open)
-        {
-            eprintln!("arca: the record of a service's open writes could not be written: {error}");
+    /// Carries the objects a write whose outcome is not known may still land on (`targets`) to later calls, added to
+    /// those already carried. An error means the record was not written: the caller keeps the entry as it is (never
+    /// puts back a record that would let the kernel take it for converged) and says so.
+    pub(super) fn carry_open(
+        &self,
+        entry_id: &str,
+        targets: &BTreeSet<String>,
+    ) -> std::io::Result<()> {
+        if targets.is_empty() {
+            return Ok(());
         }
+        crate::boot_unsettled::change_open(&self.cfg, &EntryId(entry_id.to_string()), |held| {
+            held.union(targets).cloned().collect()
+        })
+        .map(|_| ())
     }
 
-    /// Whether the call's own write, made when the service's effects that counted were `before`, landed and converged
-    /// with nothing of the entry open in the kernel: a later config write under its own `If-Match`, so a write an
-    /// earlier call left open can no longer land.
-    pub(super) fn superseded(&self, entry_id: &str, before: Option<&BTreeSet<u64>>) -> bool {
-        let Some(before) = before else {
-            return false;
-        };
+    /// Carries every object the kernel holds a write of the service open on (all of them when it cannot be read) to
+    /// later calls. Whether the record was written.
+    pub(super) fn carry_kernel_open(&self, entry_id: &str) -> bool {
+        let targets = lock(&self.kernel).map_or_else(
+            |_| entry_wide(),
+            |kernel| kernel.open_targets(&EntryId(entry_id.to_string()), None),
+        );
+        self.carry_open(entry_id, &targets)
+            .inspect_err(|error| {
+                eprintln!(
+                    "arca: the record of a service's open writes could not be written: {error}"
+                );
+            })
+            .is_ok()
+    }
+
+    /// The account at a call's end, its own writes made when the service's effects that counted were `before`: each
+    /// object an earlier call left open is taken off only when this call's own write to that same object landed and
+    /// converged with nothing of the entry open in the kernel (an Incus config PATCH is sent under that object's
+    /// `If-Match`, so a write to another object supersedes nothing; [`crate::boot_unsettled::ENTRY_WIDE`] goes only
+    /// when every object of the entry was written anew), and every object the kernel holds open is added. Whether
+    /// anything is left open; a record that could not be written is open, and said on the log.
+    pub(super) fn account_open(&self, entry_id: &str, before: Option<&BTreeSet<u64>>) -> bool {
         let entry = EntryId(entry_id.to_string());
-        lock(&self.kernel).is_ok_and(|kernel| {
-            !kernel.has_open_effect(&entry)
-                && kernel
-                    .effect_ids(&entry)
-                    .iter()
-                    .any(|id| !before.contains(id))
-        })
+        let (open_now, written, every) = match lock(&self.kernel) {
+            Ok(kernel) => {
+                let open_now = kernel.open_targets(&entry, None);
+                let (written, every) = before.map_or_else(
+                    || (BTreeSet::new(), false),
+                    |before| kernel.superseded_targets(&entry, before),
+                );
+                (open_now, written, every)
+            }
+            Err(_) => (entry_wide(), BTreeSet::new(), false),
+        };
+        let left = crate::boot_unsettled::change_open(&self.cfg, &entry, |held| {
+            held.iter()
+                .filter(|target| !every && !written.contains(*target))
+                .chain(open_now.iter())
+                .cloned()
+                .collect()
+        });
+        match left {
+            Ok(left) => !left.is_empty(),
+            Err(error) => {
+                eprintln!(
+                    "arca: the record of a service's open writes could not be written: {error}"
+                );
+                true
+            }
+        }
     }
 
     /// Puts the planned fields of `old` back into the service's record; its environment applies whole. Whether that
@@ -1022,13 +1071,54 @@ impl ServiceHandler {
                     "reconfigure service {name}: its record changed since the card was made (a link or a secret was set meanwhile): propose it again. The service was not changed.{kept}"
                 )));
             }
-            Written::Refused { why, open, before } => {
+            Written::Refused {
+                why,
+                targets,
+                before,
+            } => {
+                // The objects the refused write may still land on are carried to later calls before anything is put
+                // back: a record put back to what the node last applied lets the kernel take the entry for converged,
+                // so a crash after it, or a record of the open write that could not be saved, would leave nothing to
+                // say the write is open. A record that cannot be saved puts nothing back: the entry stays unconverged,
+                // so the kernel keeps the write open, and the mark stays.
+                let targets = targets
+                    .into_iter()
+                    .chain(self.write_targets(&entry.id.0, before.as_ref()))
+                    .collect();
+                if let Err(error) = self.carry_open(&entry.id.0, &targets) {
+                    journal.step(
+                        "apply",
+                        false,
+                        json!({
+                            "restored": false,
+                            "bootAsBefore": false,
+                            "intentOpen": true,
+                            "configAsBefore": Value::Null,
+                            "openRecordSaved": false,
+                        }),
+                    );
+                    journal.step(
+                        "end",
+                        false,
+                        json!({ "restored": false, "intentOpen": true }),
+                    );
+                    return Err(service_refused(format!(
+                        "reconfigure service {name}: the change was not applied: {why}. Its write's outcome is still open, and Arca could not save the record of that open write ({error}), so the service's record was not put back: it keeps the change the node did not apply, and the service stays marked unsettled until a later change settles it, and service_status shows what it says.{kept}"
+                    )));
+                }
                 // Put back exactly: a record that named no entrypoint names none again, and the node takes the one
                 // this write put on the instance off it, so nothing of the change is left for its next start.
+                let before_back = self.effects_before(&entry.id.0);
                 let restored = self.put_plan_back(&entry.id.0, &config, true);
-                // A write whose outcome is not known (its intent has no outcome, or it may land after the read below)
-                // is never told as ended, whatever that read finds: the read can come before it lands.
-                let open = open || self.write_open(&entry.id.0, before.as_ref());
+                // A write whose outcome is not known (its intent has no outcome, or it may land after the read below),
+                // the put-back's own among them, or one an earlier call left open, is never told as ended, whatever
+                // that read finds: the read can come before it lands.
+                let back_targets = self.write_targets(&entry.id.0, before_back.as_ref());
+                let saved = self.carry_open(&entry.id.0, &back_targets).is_ok();
+                let open = !targets.is_empty()
+                    || !back_targets.is_empty()
+                    || !saved
+                    || self.open_effect(&entry.id.0);
                 // A write that reports an error may still have reached Incus (the node reconciles the instance before
                 // its save can fail), a record put back to what the node last applied writes nothing to the instance,
                 // and an instance started meanwhile booted what was there then. So the instance is read: only a record
@@ -1041,13 +1131,13 @@ impl ServiceHandler {
                 if undone {
                     mark.undo();
                 }
-                if open {
-                    self.carry_open(&entry.id.0, true);
-                }
                 let mut detail = back.detail();
                 detail["restored"] = json!(restored);
                 detail["bootAsBefore"] = json!(undone);
                 detail["intentOpen"] = json!(open);
+                if !saved {
+                    detail["openRecordSaved"] = json!(false);
+                }
                 if open && back == service_update::Back::AsBefore {
                     detail["configAsBefore"] = Value::Null;
                 }
@@ -1124,7 +1214,13 @@ impl ServiceHandler {
         // A restart that failed may still have started the new config (Incus restarted it, and the read after did
         // not answer): whatever is put back, the mark stays until a later change settles it.
         if was_running && let Err(failure) = restart(&seen) {
+            // The put-back is a write of its own: one whose answer is lost may still land, so it is carried to later
+            // calls, which never settle over it.
+            let before_back = self.effects_before(&entry.id.0);
             let restored = put_back();
+            let back_targets = self.write_targets(&entry.id.0, before_back.as_ref());
+            let saved = self.carry_open(&entry.id.0, &back_targets).is_ok();
+            let open = !back_targets.is_empty() || !saved || self.open_effect(&entry.id.0);
             // A change Incus may still be running gets nothing more: a start sent between a restart's halves would be
             // a second one. Otherwise one read decides: live is running, and only a positively `Stopped` instance is
             // started.
@@ -1137,17 +1233,26 @@ impl ServiceHandler {
                     "running": after == service_update::Power::Live,
                     "power": after.word(),
                     "unfinished": service_update::may_still_run(&failure),
+                    "intentOpen": open,
+                    "openRecordSaved": saved,
                 }),
             );
-            journal.step("end", false, json!({ "restored": restored }));
+            journal.step(
+                "end",
+                false,
+                json!({ "restored": restored, "intentOpen": open }),
+            );
             let error = failure.error;
             return Err(service_refused(format!(
                 "reconfigure service {name}: the restart failed ({error}). {} {}",
                 if restored
+                    && !open
                     && config.entrypoint.is_none()
                     && first.changes.get("entrypoint").is_some()
                 {
                     "The service's record and its instance's config are as they were, but for the template's entrypoint, which both keep: Arca does not take an entrypoint off an instance."
+                } else if restored && open {
+                    "The service's record is as it was, but a write to its instance is still open (Incus may still apply it after this answer), so it stays marked unsettled until a later change settles it."
                 } else if restored {
                     "The service's record and its instance's config are as they were."
                 } else {
@@ -1199,15 +1304,8 @@ impl ServiceHandler {
         let power_as_claimed = if was_running { running } else { stopped };
         // A write that may still land, this call's or an earlier one's, is never settled over: a read back made before
         // it lands proves nothing of the next boot. An earlier call's open write is taken off only when this call's own
-        // write landed and converged after it, under its own `If-Match`.
-        let carried = crate::boot_unsettled::carried_open(&self.cfg, &entry.id);
-        let kernel_open = self.kernel_open(&entry.id.0);
-        let open = kernel_open || (carried && !self.superseded(&entry.id.0, before_write.as_ref()));
-        if open {
-            self.carry_open(&entry.id.0, true);
-        } else if carried {
-            self.carry_open(&entry.id.0, false);
-        }
+        // write to that same object landed and converged after it, under that object's `If-Match`.
+        let open = self.account_open(&entry.id.0, before_write.as_ref());
         let settles = differs.is_empty() && power_as_claimed && !open;
         let settled = settles && mark.settle();
         journal.step(
@@ -1256,4 +1354,9 @@ impl ServiceHandler {
         }
         Ok(answer)
     }
+}
+
+/// Every object of a service: the open targets of a write whose objects could not be told.
+pub(super) fn entry_wide() -> BTreeSet<String> {
+    BTreeSet::from([crate::boot_unsettled::ENTRY_WIDE.to_string()])
 }

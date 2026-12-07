@@ -1273,6 +1273,11 @@ fn vm_pin_update_takes_a_ready_vm_as_running_in_both_health_windows() {
             .any(|row| row["step"] == "restore health" && row["ok"] == true),
         "{rows:?}"
     );
+    // Round 11: no rollback takes the boot mark off, for a VM as for a container.
+    assert!(arca::boot_unsettled::unsettled(
+        &rig.cfg,
+        &arca_kernel::desired::EntryId("service-p1".into())
+    ));
 }
 
 #[test]
