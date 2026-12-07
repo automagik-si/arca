@@ -7,9 +7,9 @@ out=$1 agent=$2 node=$3
 files=$(dirname -- "$(realpath -- "$0")")/workspace
 # shellcheck source=workspace/workspace-release
 source "$files/workspace-release"
-version=3.188.6
-revision=1765b52716db6bb34d979801e8d4545042fcdf2e
-image=ghcr.io/automagik-si/automagik-server@sha256:d0aac4017006722b5ce4744ed2d37742ff08a095fa52c9c5558c7165f6727375
+version=3.192.0
+revision=d2d15e6730f8e2b4fa608d480139f1511f83de5e
+image=ghcr.io/automagik-si/automagik-server@sha256:61e2d7a6e2b66b395c4143a750fa9986bbcea40de22ea68fceb9bbd8d93e1ec2
 umask 022
 work=$(mktemp -d)
 root=$work/root
@@ -35,7 +35,7 @@ debootstrap --arch=amd64 --variant=minbase \
   trixie "$root" https://deb.debian.org/debian
 install -d "$root"/{data,caller-keys,dsh-view,opt,nodejs,usr/lib/arca,usr/local/bin}
 tar -xzf "$node" --strip-components=1 --no-same-owner -C "$root/nodejs"
-for path in /opt/automagik /opt/apps /opt/am; do cp -a -- "$payload$path" "$root/opt/"; done
+for path in /opt/automagik /opt/apps /opt/am /opt/omni; do cp -a -- "$payload$path" "$root/opt/"; done
 for tool in dsh pnpm pnpm-admission am herdr-core hc; do
   cp -a -- "$payload/usr/local/bin/$tool" "$root/usr/local/bin/"
 done
