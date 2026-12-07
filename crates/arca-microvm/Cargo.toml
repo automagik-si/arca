@@ -10,6 +10,8 @@ description = "Automagik Arca's workspace microVMs: a Firecracker machine cold-b
 # The guest agent's protocol, and the Firecracker API client and root helper the job machines already use.
 arca-fc-agent.workspace = true
 arca-runners.workspace = true
+arca-storage.workspace = true
+arca-witness.workspace = true
 # Reads only (the volume's users); this crate never enables the writer.
 arca-incus.workspace = true
 # The workspace network rules each start applies.
@@ -19,6 +21,9 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
+arca-link.workspace = true
+iroh.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
 rustix = { workspace = true, features = ["net"] }
 
 [lints]

@@ -91,7 +91,7 @@ impl Workspace<'_> {
     }
 }
 
-fn guest(root: &Path, request: &Request) -> Result<(), LaunchError> {
+pub(crate) fn guest(root: &Path, request: &Request) -> Result<(), LaunchError> {
     // Allow the guest's 1200-second start unit to finish before giving up on readiness.
     let wait = Duration::from_secs(match request {
         Request::WorkspaceReady => 1210,

@@ -409,8 +409,6 @@ fn device_path(value: &str) -> Result<PathBuf, StorageError> {
 
 #[derive(Deserialize)]
 struct MappedDevice {
-    #[serde(default, rename = "id")]
-    _id: Option<String>,
     pool: String,
     #[serde(default)]
     namespace: String,

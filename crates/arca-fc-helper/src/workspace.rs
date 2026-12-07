@@ -3,6 +3,7 @@ use serde::Serialize;
 use std::fmt::Write as _;
 
 mod import;
+mod snapshot;
 
 pub const DATA_DISK: &str = "data";
 pub(super) const MARK: &str = "workspace/";
@@ -26,6 +27,47 @@ pub enum WorkspaceCommand {
         kernel: String,
         rootfs: String,
         network: WorkspaceNetwork,
+    },
+    BootDevice {
+        id: String,
+        kernel: String,
+        rootfs: String,
+        device: PathBuf,
+        network: WorkspaceNetwork,
+    },
+    Restore {
+        id: String,
+        key: String,
+        device: PathBuf,
+        network: WorkspaceNetwork,
+    },
+    SnapshotKey {
+        kernel: String,
+        rootfs: String,
+        rootfs_digest: String,
+        cpus: u32,
+        mib: u64,
+        boot_args: String,
+    },
+    SnapshotBoot {
+        key: String,
+        kernel: String,
+        rootfs: String,
+    },
+    SnapshotStop {
+        key: String,
+    },
+    SnapshotAbort {
+        key: String,
+    },
+    SnapshotKeep {
+        key: String,
+    },
+    SnapshotPrune {
+        keep: Vec<String>,
+    },
+    SnapshotReady {
+        key: String,
     },
     Inspect(String),
     Network(String, WorkspaceNetwork),
@@ -106,6 +148,42 @@ impl WorkspaceCommand {
                 rootfs: file_ok(rootfs)?,
                 network: network(net)?,
             },
+            ["boot-device", name, kernel, rootfs, disk, net] => Self::BootDevice {
+                id: id(name)?,
+                kernel: file_ok(kernel)?,
+                rootfs: file_ok(rootfs)?,
+                device: device(disk)?,
+                network: network(net)?,
+            },
+            ["restore", name, key, disk, net] => Self::Restore {
+                id: id(name)?,
+                key: key_ok(key)?,
+                device: device(disk)?,
+                network: network(net)?,
+            },
+            ["snapshot-key", kernel, rootfs, digest, cpus, mib, boot_args] => Self::SnapshotKey {
+                kernel: file_ok(kernel)?,
+                rootfs: file_ok(rootfs)?,
+                rootfs_digest: (*digest).into(),
+                cpus: number(cpus, "CPU count")?,
+                mib: number(mib, "memory size")?,
+                boot_args: (*boot_args).into(),
+            },
+            ["snapshot-boot", key, kernel, rootfs] => Self::SnapshotBoot {
+                key: key_ok(key)?,
+                kernel: file_ok(kernel)?,
+                rootfs: file_ok(rootfs)?,
+            },
+            ["snapshot-stop", key] => Self::SnapshotStop { key: key_ok(key)? },
+            ["snapshot-abort", key] => Self::SnapshotAbort { key: key_ok(key)? },
+            ["snapshot-keep", key] => Self::SnapshotKeep { key: key_ok(key)? },
+            ["snapshot-prune", keys @ ..] => Self::SnapshotPrune {
+                keep: keys
+                    .iter()
+                    .map(|key| key_ok(key))
+                    .collect::<Result<_, _>>()?,
+            },
+            ["snapshot-ready", key] => Self::SnapshotReady { key: key_ok(key)? },
             ["inspect", name] => Self::Inspect(id(name)?),
             ["network", name, net] => Self::Network(id(name)?, network(net)?),
             ["wait", name] => Self::Wait(id(name)?),
@@ -137,6 +215,66 @@ impl WorkspaceCommand {
                 words.extend([kernel.clone(), rootfs.clone(), json!(network).to_string()]);
                 words
             }
+            Self::BootDevice {
+                id,
+                kernel,
+                rootfs,
+                device,
+                network,
+            } => {
+                let mut words = args("boot-device", id);
+                words.extend([
+                    kernel.clone(),
+                    rootfs.clone(),
+                    device_arg(device),
+                    json!(network).to_string(),
+                ]);
+                words
+            }
+            Self::Restore {
+                id,
+                key,
+                device,
+                network,
+            } => {
+                let mut words = args("restore", id);
+                words.extend([key.clone(), device_arg(device), json!(network).to_string()]);
+                words
+            }
+            Self::SnapshotKey {
+                kernel,
+                rootfs,
+                rootfs_digest,
+                cpus,
+                mib,
+                boot_args,
+            } => vec![
+                "snapshot-key".into(),
+                kernel.clone(),
+                rootfs.clone(),
+                rootfs_digest.clone(),
+                cpus.to_string(),
+                mib.to_string(),
+                boot_args.clone(),
+            ],
+            Self::SnapshotBoot {
+                key,
+                kernel,
+                rootfs,
+            } => {
+                let mut words = args("snapshot-boot", key);
+                words.extend([kernel.clone(), rootfs.clone()]);
+                words
+            }
+            Self::SnapshotStop { key } => args("snapshot-stop", key),
+            Self::SnapshotAbort { key } => args("snapshot-abort", key),
+            Self::SnapshotKeep { key } => args("snapshot-keep", key),
+            Self::SnapshotPrune { keep } => {
+                let mut words = vec!["snapshot-prune".into()];
+                words.extend(keep.iter().cloned());
+                words
+            }
+            Self::SnapshotReady { key } => args("snapshot-ready", key),
             Self::Inspect(id) => args("inspect", id),
             Self::Network(id, network) => {
                 let mut words = args("network", id);
@@ -149,6 +287,36 @@ impl WorkspaceCommand {
             Self::Remove(id) => args("remove", id),
         }
     }
+}
+
+/// Accept only the literal spelling of a kernel RBD or DRBD device.
+pub fn validate_block_device_path(path: &Path) -> Result<(), String> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let digits = bytes
+        .strip_prefix(b"/dev/rbd")
+        .or_else(|| bytes.strip_prefix(b"/dev/drbd"));
+    if bytes.len() <= 32
+        && digits.is_some_and(|digits| {
+            !digits.is_empty()
+                && (digits.len() == 1 || digits[0] != b'0')
+                && digits.iter().all(u8::is_ascii_digit)
+        })
+    {
+        Ok(())
+    } else {
+        Err("expected a canonical /dev/rbd<N> or /dev/drbd<N> block device".into())
+    }
+}
+
+fn device(text: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(text);
+    validate_block_device_path(&path)?;
+    Ok(path)
+}
+
+fn device_arg(path: &Path) -> String {
+    // The CLI accepts only ASCII device names. Lossy conversion of an invalid path still fails parsing.
+    path.to_string_lossy().into_owned()
 }
 
 pub fn workspace_tap(id: &str) -> String {
@@ -210,19 +378,35 @@ fn unmap_disk(
     Ok(())
 }
 
-fn install_disk(root: &Path, device: &Path, uid: u32, gid: u32) -> Result<(), String> {
+fn install_disk(root: &Path, rdev: u64, uid: u32, gid: u32) -> Result<(), String> {
     use rustix::fs::{CWD, FileType, Mode, mknodat};
-    let meta = fs::metadata(device).map_err(|error| format!("RBD block device: {error}"))?;
     let dest = root.join(DATA_DISK);
     mknodat(
         CWD,
         &dest,
         FileType::BlockDevice,
         Mode::from_raw_mode(0o600),
-        meta.rdev(),
+        rdev,
     )
     .map_err(|error| format!("workspace block node: {error}"))?;
     chown(&dest, uid, gid)
+}
+
+fn external_rdev(device: &Path) -> Result<u64, String> {
+    validate_block_device_path(device)?;
+    use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+    // O_PATH obtains metadata without opening or issuing I/O to the device itself.
+    let fd = open(
+        device,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("block device: {error}"))?;
+    let stat = fstat(&fd).map_err(|error| format!("block device: {error}"))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::BlockDevice {
+        return Err("the storage backend's device must be a block node".into());
+    }
+    Ok(stat.st_rdev)
 }
 
 fn rule_text(rule: &WorkspaceRule) -> String {
@@ -345,6 +529,9 @@ fn network_path(jail: &Path) -> PathBuf {
 }
 
 pub(super) fn clean_tap(settings: &Settings, jail: &Path, jail_name: &str) -> Result<(), String> {
+    if snapshot::is_snapshot_jail(jail_name) {
+        return snapshot::clean_tap(settings, jail, jail_name);
+    }
     let address = match fs::read_to_string(network_path(jail)) {
         Ok(address) => address,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -483,6 +670,73 @@ fn kill(settings: &Settings, cgroups: &Path, id: &str) -> Result<bool, String> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiskOwner {
+    Helper,
+    Backend,
+}
+
+// Kept outside the jail so repeated Clean, including the Clean before Remove, can
+// distinguish a backend-owned device from a mapping created by Boot.
+struct DiskOwnership {
+    marker: PathBuf,
+    _lock: fs::File,
+}
+
+impl DiskOwnership {
+    fn lock(settings: &Settings, id: &str) -> Result<Self, String> {
+        let dir = settings.jails.join("arca-workspace-disks");
+        folder(&dir, 0o700)?;
+        let shard = id.get(4..6).ok_or("missing workspace ID prefix")?;
+        let lock = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("{shard}.lock")))
+            .map_err(|error| error.to_string())?;
+        lock.lock().map_err(|error| error.to_string())?;
+        Ok(Self {
+            marker: dir.join(id),
+            _lock: lock,
+        })
+    }
+
+    fn owner(&self) -> Result<Option<DiskOwner>, String> {
+        match fs::read(&self.marker) {
+            Ok(value) if value == b"helper" => Ok(Some(DiskOwner::Helper)),
+            Ok(value) if value == b"backend" => Ok(Some(DiskOwner::Backend)),
+            Ok(_) => Err("invalid workspace disk ownership marker".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn set(&self, owner: DiskOwner) -> Result<(), String> {
+        use std::io::Write as _;
+        let value = match owner {
+            DiskOwner::Helper => b"helper".as_slice(),
+            DiskOwner::Backend => b"backend".as_slice(),
+        };
+        let part = self.marker.with_extension("part");
+        (|| {
+            let mut file = fs::File::create(&part)?;
+            file.write_all(value)?;
+            file.sync_all()?;
+            fs::rename(&part, &self.marker)?;
+            fs::File::open(self.marker.parent().expect("ownership directory"))?.sync_all()
+        })()
+        .map_err(|error: std::io::Error| format!("saving workspace disk ownership: {error}"))
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        match fs::remove_file(&self.marker) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
 fn boot(
     settings: &Settings,
     id: &str,
@@ -490,31 +744,76 @@ fn boot(
     rootfs: &str,
     net: &WorkspaceNetwork,
 ) -> Result<String, String> {
+    let ownership = DiskOwnership::lock(settings, id)?;
     let image = format!("ws-{id}");
-    let name = name(id);
-    let (root, _lock) = new_jail(settings, MARK, &name)?;
+    let jail_name = name(id);
+    let (root, _lock) = new_jail(settings, MARK, &jail_name)?;
     if let Some(device) = mapped(&image)? {
         return Err(format!(
             "{image} is mapped at {}; stop the workspace before starting",
             device.display()
         ));
     }
+    ownership.set(DiskOwner::Helper)?;
     let device = capture("rbd", &rbd_args("map", &image))?;
-    let uid = workspace_uid(settings.uid_base, net.address);
-    install_disk(&root, Path::new(device.trim()), uid, settings.gid)?;
+    let rdev = fs::metadata(device.trim())
+        .map_err(|error| format!("RBD block device: {error}"))?
+        .rdev();
+    install_cold_images(settings, &root, kernel, rootfs)?;
+    launch(settings, &root, id, net, rdev)?;
+    Ok(json!({ "root": root }).to_string())
+}
+
+fn launch_external(
+    settings: &Settings,
+    id: &str,
+    device: &Path,
+    net: &WorkspaceNetwork,
+    install_images: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<String, String> {
+    let ownership = DiskOwnership::lock(settings, id)?;
+    let name = name(id);
+    if fs::symlink_metadata(settings.jail(&name)).is_ok() {
+        return Err(format!("the jail {name} exists already"));
+    }
+    let rdev = external_rdev(device)?;
+    ownership.set(DiskOwner::Backend)?;
+    let (root, _lock) = new_jail(settings, MARK, &name)?;
+    if let Err(cause) = install_images(&root) {
+        return Err(unmade(&settings.jail(&name), cause));
+    }
+    if let Err(cause) = launch(settings, &root, id, net, rdev) {
+        let cgroups = Path::new(CGROUPS);
+        return Err(
+            match end_locked(settings, cgroups, Path::new(NET_DEVICES), IP, MARK, &name) {
+                Ok(()) => cause,
+                Err(cleanup) => format!("{cause}; cleaning workspace jail: {cleanup}"),
+            },
+        );
+    }
+    Ok(json!({ "root": root }).to_string())
+}
+
+fn install_cold_images(
+    settings: &Settings,
+    root: &Path,
+    kernel: &str,
+    rootfs: &str,
+) -> Result<(), String> {
     link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))?;
-    let image = settings.images.join(rootfs);
-    if fs::metadata(&image)
-        .map_err(|error| format!("workspace root image: {error}"))?
-        .mode()
-        & 0o222
-        != 0
-    {
-        return Err("the workspace root image must be read-only".into());
-    }
-    if fs::hard_link(&image, root.join(ROOT_DISK)).is_err() {
-        clone_file(&image, &root.join(ROOT_DISK), 0o444)?;
-    }
+    snapshot::link_read_only(&settings.images.join(rootfs), &root.join(ROOT_DISK))
+}
+
+fn launch(
+    settings: &Settings,
+    root: &Path,
+    id: &str,
+    net: &WorkspaceNetwork,
+    rdev: u64,
+) -> Result<(), String> {
+    let name = name(id);
+    let uid = workspace_uid(settings.uid_base, net.address);
+    install_disk(root, rdev, uid, settings.gid)?;
     chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
     setup_tap(
         settings,
@@ -531,8 +830,7 @@ fn boot(
         MARK,
         &name,
         uid,
-    )?;
-    Ok(json!({ "root": root }).to_string())
+    )
 }
 
 fn clean_jail(
@@ -584,6 +882,44 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
             rootfs,
             network,
         } => boot(settings, id, kernel, rootfs, network),
+        WorkspaceCommand::BootDevice {
+            id,
+            kernel,
+            rootfs,
+            device,
+            network,
+        } => launch_external(settings, id, device, network, |root| {
+            install_cold_images(settings, root, kernel, rootfs)
+        }),
+        WorkspaceCommand::Restore {
+            id,
+            key,
+            device,
+            network,
+        } => launch_external(settings, id, device, network, |root| {
+            snapshot::install(settings, key, root)
+        }),
+        WorkspaceCommand::SnapshotKey {
+            kernel,
+            rootfs,
+            rootfs_digest,
+            cpus,
+            mib,
+            boot_args,
+        } => {
+            let inputs = key_inputs(settings, kernel, rootfs, *cpus, *mib, boot_args)?;
+            Ok(json!({ "key": snapshot::key(inputs, rootfs_digest) }).to_string())
+        }
+        WorkspaceCommand::SnapshotBoot {
+            key,
+            kernel,
+            rootfs,
+        } => snapshot::boot(settings, key, kernel, rootfs),
+        WorkspaceCommand::SnapshotStop { key } => snapshot::stop(settings, key, false),
+        WorkspaceCommand::SnapshotAbort { key } => snapshot::stop(settings, key, true),
+        WorkspaceCommand::SnapshotKeep { key } => snapshot::keep(settings, key),
+        WorkspaceCommand::SnapshotPrune { keep } => snapshot::prune(settings, keep),
+        WorkspaceCommand::SnapshotReady { key } => snapshot::ready(settings, key),
         WorkspaceCommand::Inspect(id) => {
             let name = name(id);
             Ok(json!({
@@ -605,13 +941,28 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
         WorkspaceCommand::Wait(id) => wait(cgroups, id, Instant::now() + Duration::from_secs(30)),
         WorkspaceCommand::Kill(id) => Ok(kill(settings, cgroups, id)?.to_string()),
         WorkspaceCommand::Clean(id) | WorkspaceCommand::Remove(id) => {
+            let ownership = DiskOwnership::lock(settings, id)?;
+            let owner = ownership.owner()?;
+            let legacy_jail =
+                owner.is_none() && fs::symlink_metadata(settings.jail(&name(id))).is_ok();
+            if legacy_jail {
+                // Older helpers created the jail before mapping and recorded no ownership.
+                ownership.set(DiskOwner::Helper)?;
+            }
             clean_jail(settings, cgroups, id, |group| fs::remove_dir(group))?;
-            let image = format!("ws-{id}");
-            unmap_disk(&image, mapped, |device| {
-                sh("rbd", &rbd_args("unmap", &device.to_string_lossy()))
-            })?;
-            if matches!(command, WorkspaceCommand::Remove(_)) {
-                sh("rbd", &rbd_args("rm", &image))?;
+            if owner == Some(DiskOwner::Backend) {
+                return Ok(String::new());
+            }
+            let remove = matches!(command, WorkspaceCommand::Remove(_));
+            if owner == Some(DiskOwner::Helper) || legacy_jail || remove {
+                let image = format!("ws-{id}");
+                unmap_disk(&image, mapped, |device| {
+                    sh("rbd", &rbd_args("unmap", &device.to_string_lossy()))
+                })?;
+                if remove {
+                    sh("rbd", &rbd_args("rm", &image))?;
+                }
+                ownership.clear()?;
             }
             Ok(String::new())
         }
@@ -621,6 +972,131 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_device_names_are_checked_without_path_normalization() {
+        for good in ["/dev/rbd0", "/dev/drbd17"] {
+            assert!(validate_block_device_path(Path::new(good)).is_ok());
+        }
+        for bad in [
+            "/dev/rbd",
+            "/dev/drbd",
+            "/dev/./rbd0",
+            "/dev//rbd0",
+            "/dev/rbd0/",
+            "/dev/drbd0/../rbd0",
+            "dev/rbd0",
+            "/dev/rbd-1",
+            "/dev/drbd01",
+            "/dev/drbd١",
+            "/dev/rbd123456789012345678901234567890",
+            "/dev/mapper/rbd0",
+        ] {
+            assert!(validate_block_device_path(Path::new(bad)).is_err(), "{bad}");
+        }
+        assert!(external_rdev(Path::new("/dev/null")).is_err());
+    }
+
+    #[test]
+    fn invalid_external_device_preserves_helper_ownership_and_leaves_no_jail() {
+        let dir = std::env::temp_dir().join(format!("ws-invalid-device-{}", std::process::id()));
+        let settings = Settings {
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            jails: dir.join("jails"),
+            store: dir.join("store"),
+            images: dir.join("images"),
+            uid_base: 1000,
+            gid: 1000,
+        };
+        let id = "svc_0123456789abcdef0123456789abcdef";
+        DiskOwnership::lock(&settings, id)
+            .unwrap()
+            .set(DiskOwner::Helper)
+            .unwrap();
+        let net = WorkspaceNetwork {
+            address: "192.0.2.2".parse().unwrap(),
+            dns: "192.0.2.53".parse().unwrap(),
+            ingress: vec![],
+            egress: vec![],
+        };
+        assert!(
+            launch_external(&settings, id, Path::new("/dev/null"), &net, |_| {
+                panic!("an invalid device must be rejected before installing images")
+            })
+            .is_err()
+        );
+        assert!(matches!(
+            DiskOwnership::lock(&settings, id).unwrap().owner(),
+            Ok(Some(DiskOwner::Helper))
+        ));
+        assert!(!settings.jail(&name(id)).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_helper_rejects_unsafe_arguments() {
+        let parse = |words: &[&str]| {
+            Command::parse(
+                &words
+                    .iter()
+                    .map(|word| (*word).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for key in ["../snap", "ABCDEF0123456789", "0123456789abcdef/"] {
+            assert!(parse(&["workspace", "snapshot-ready", key]).is_err());
+            assert!(parse(&["workspace", "snapshot-prune", "0123456789abcdef", key]).is_err());
+        }
+        assert!(
+            parse(&[
+                "workspace",
+                "snapshot-boot",
+                "0123456789abcdef",
+                "../kernel",
+                "rootfs"
+            ])
+            .is_err()
+        );
+        let net =
+            json!({ "address": "192.0.2.2", "dns": "192.0.2.53", "ingress": [], "egress": [] });
+        let net = net.to_string();
+        let id = "svc_0123456789abcdef0123456789abcdef";
+        assert!(
+            parse(&[
+                "workspace",
+                "restore",
+                id,
+                "0123456789abcdef",
+                "/dev/rbd0",
+                &net
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse(&[
+                "workspace",
+                "restore",
+                id,
+                "0123456789abcdef",
+                "/dev/rbd0/",
+                &net
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "workspace",
+                "boot-device",
+                id,
+                "kernel",
+                "rootfs",
+                "/dev/drbd0",
+                &net
+            ])
+            .is_ok()
+        );
+    }
 
     #[test]
     fn an_empty_device_is_a_mapping_error() {

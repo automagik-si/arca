@@ -41,7 +41,7 @@ pub(super) const INFO: &[&str] = &["info", "ws-vm", "--format", "json"];
 pub(super) const IMAGE: &str = r#"{"name":"ws-vm","id":"10412ae8944a","size":2097152,"objects":1,"order":22,"object_size":4194304,"block_name_prefix":"rbd_data.10412ae8944a","format":2,"features":["layering","exclusive-lock"],"op_features":[],"flags":[],"create_timestamp":"Thu Jan  1 00:00:00 2026"}"#;
 const MIRROR: &[&str] = &["mirror", "image", "status", "ws-vm", "--format", "json"];
 pub(super) const MAPPINGS: &[&str] = &["device", "list", "--format", "json"];
-const MAPPED: &str = r#"[{"id":"7","pool":"incus","namespace":"arca-workspaces","name":"ws-vm","snap":"-","device":"/dev/rbd7"}]"#;
+const MAPPED: &str = r#"[{"id":0,"pool":"incus","namespace":"arca-workspaces","name":"ws-vm","snap":"-","device":"/dev/rbd7"}]"#;
 const WRONG_MAPPINGS: &str = r#"[
  {"id":"1","pool":"incus","namespace":"others","name":"ws-vm","snap":"-","device":"/dev/rbd1"},
  {"id":"2","pool":"others","namespace":"arca-workspaces","name":"ws-vm","snap":"-","device":"/dev/rbd2"},

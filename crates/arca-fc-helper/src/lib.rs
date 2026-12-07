@@ -8,6 +8,8 @@
 //! its arguments. [`execute`] does the work as root; the binary `arca-fc-helper` is `parse` then `execute`. It is a
 //! crate of its own, with four dependencies, so the program that runs as root is small and builds static.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::Ipv4Addr;
@@ -17,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-mod workspace;
+pub mod workspace;
 pub use workspace::{
     DATA_DISK, WORKSPACE_GATEWAY, WorkspaceCommand, WorkspaceNetwork, WorkspaceRule,
     shutdown_timeout, workspace_tap,
@@ -356,7 +358,8 @@ fn name_ok(pool: &str, name: &str) -> Result<String, String> {
     }
 }
 
-fn key_ok(key: &str) -> Result<String, String> {
+/// Validates a snapshot key for use as a single path component.
+pub fn key_ok(key: &str) -> Result<String, String> {
     if key.len() == 16
         && key
             .bytes()

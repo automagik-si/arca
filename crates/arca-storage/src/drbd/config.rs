@@ -286,11 +286,15 @@ fn valid_lvm_name(name: &str, max_len: usize) -> bool {
 }
 
 pub(super) fn valid_lv_name(name: &str, max_len: usize) -> bool {
-    const RESERVED: &[&str] = &[
+    const LVM_RESERVED_SUBSTRINGS: &[&str] = &[
         "_tmeta", "_tdata", "_rimage", "_mlog", "_cdata", "_cmeta", "_pmspare", "_vorigin",
-        "_corig", "_iorig", "_mimage", "_rmeta", "_vdata", "_wcorig", "snapshot", "pvmove",
+        "_corig", "_iorig", "_mimage", "_rmeta", "_vdata", "_wcorig", "_cpool", "_cvol", "_imeta",
+        "snapshot", "pvmove",
     ];
-    valid_lvm_name(name, max_len) && !RESERVED.iter().any(|part| name.contains(part))
+    valid_lvm_name(name, max_len)
+        && !LVM_RESERVED_SUBSTRINGS
+            .iter()
+            .any(|part| name.contains(part))
 }
 
 fn valid_handler_path(path: &std::path::Path) -> bool {
@@ -298,8 +302,9 @@ fn valid_handler_path(path: &std::path::Path) -> bool {
         && path.to_str().is_some_and(|path| {
             // DRBD passes handler strings to a shell. Allow literal path bytes only.
             path.len() <= 256
-                && !path.ends_with('/')
-                && !path.split('/').any(|segment| segment == "..")
+                && !path[1..]
+                    .split('/')
+                    .any(|segment| matches!(segment, "" | "." | ".."))
                 && path
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"/_.-+".contains(&b))
@@ -348,4 +353,31 @@ fn render_path(
         .unwrap();
     }
     config.push_str("    }\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn lvm_internal_cache_and_integrity_names_are_reserved() {
+        for name in ["volume_cpool", "volume_cvol", "volume_imeta"] {
+            assert!(!valid_lv_name(name, 63), "{name}");
+        }
+    }
+
+    #[test]
+    fn drbd_handler_paths_require_literal_nonempty_segments() {
+        assert!(valid_handler_path(Path::new("/usr/bin/fence")));
+        for path in [
+            "/",
+            "/./x",
+            "/usr//bin/fence",
+            "/usr/../bin/fence",
+            "/usr/bin/fence/",
+        ] {
+            assert!(!valid_handler_path(Path::new(path)), "{path}");
+        }
+    }
 }
