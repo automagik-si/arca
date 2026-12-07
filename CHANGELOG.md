@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.95.0 (2026-12-07)
+
+- feat(ha): ship Garage S3 and stateless active-active replica plans (#492)
+
 ## 0.94.0 (2026-12-07)
 
 - feat(ha): add Firecracker live and cross-cluster migration (#490)
