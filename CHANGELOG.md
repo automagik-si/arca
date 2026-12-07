@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.92.0 (2026-12-07)
+
+- feat(ha): restore golden workspace snapshots during fenced takeover (#486)
+
 ## 0.91.0 (2026-12-07)
 
 - feat(storage): add witness-fenced Ceph and DRBD backends (#484)
