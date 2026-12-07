@@ -342,23 +342,32 @@ impl StorageBackend for DrbdLvmBackend {
         self.registry.with_lock(|file| {
             let mut registry: Registry = file.read()?;
             self.config.validate_registry(&registry)?;
-            let binding = ready_binding(&mut registry, id)?;
+            let mut binding = ready_binding(&mut registry, id)?;
             let resource = resource_name(id);
             let mut live = self.health(&resource, binding)?;
             let bootstrap = !binding.initialized
                 && live.health.local_disk == DiskState::Inconsistent
-                && lease.epoch == 1
                 && lease.fence_target_node_id.is_none()
-                && self.authority.last_observed_epoch(id)? == 0;
+                && {
+                    let state = self.authority.epoch_state(id)?;
+                    state.is_initial_epoch(lease.epoch)
+                        || binding.bootstrap_pending && state.is_consecutive_self_epoch(lease.epoch)
+                };
             live.check_promotion(bootstrap)?;
+            if bootstrap && !binding.bootstrap_pending {
+                // Record the attempt before authorization can consume the epoch.
+                binding.bootstrap_pending = true;
+                file.write(&registry)?;
+                binding = ready_binding(&mut registry, id)?;
+            }
             self.authority.authorize_promote(id, lease)?;
 
             live = self.health(&resource, binding)?;
             if bootstrap && live.health.local_disk != DiskState::UpToDate {
                 live.check_promotion(true)?;
                 self.authority.check_time(lease)?;
-                // The new thin LVs are identical. The persisted epoch makes this
-                // one-shot even if the command succeeds and its reply is lost.
+                // A retry can clear the bitmap only while every data replica
+                // is still fresh and Inconsistent.
                 self.drbdadm(
                     &self.config.res_dir.join(format!("{resource}.res")),
                     &[
@@ -375,6 +384,7 @@ impl StorageBackend for DrbdLvmBackend {
                 .configure(live.family, DrbdCommand::Primary, &resource, None)?;
             let path = PathBuf::from(format!("/dev/drbd{}", binding.minor));
             if !binding.initialized {
+                binding.bootstrap_pending = false;
                 binding.initialized = true;
                 file.write(&registry)?;
             }

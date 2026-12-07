@@ -3,7 +3,7 @@ use std::{fs, os::unix::fs::PermissionsExt, sync::Barrier, thread};
 use super::*;
 
 #[test]
-fn bootstrap_is_single_use_and_later_epochs_need_exact_confirmed_fence() {
+fn used_epochs_are_rejected_and_named_fences_require_exact_confirmation() {
     let id = volume("vm");
     let store = Arc::new(MemoryEpochStore::default());
     let authority = authority(2, Arc::new(FakeClock::new(NOW)), store.clone());
@@ -15,10 +15,6 @@ fn bootstrap_is_single_use_and_later_epochs_need_exact_confirmed_fence() {
             epoch: 1,
             last_observed_epoch: 1
         })
-    ));
-    assert!(matches!(
-        authority.authorize_promote(&id, &lease(&id, 2, 2, None)),
-        Err(StorageError::FenceTargetRequired)
     ));
     let second = lease(&id, 2, 2, Some(3));
     assert!(matches!(
@@ -52,6 +48,48 @@ fn bootstrap_is_single_use_and_later_epochs_need_exact_confirmed_fence() {
     assert!(matches!(
         authority.verify_fence_lease(&id, &node(3), &second),
         Err(StorageError::StaleEpoch { .. })
+    ));
+}
+
+#[test]
+fn only_consecutive_self_authorized_epochs_can_skip_fencing() {
+    let id = volume("vm");
+    let dir = TempDir::new();
+    let clock = Arc::new(FakeClock::new(NOW));
+    let store = Arc::new(FileEpochStore::open(dir.path()).unwrap());
+    let first = authority(2, clock.clone(), store);
+    assert_eq!(
+        first
+            .authorize_promote(&id, &lease(&id, 1, 2, None))
+            .unwrap(),
+        1
+    );
+    drop(first);
+
+    let store = Arc::new(FileEpochStore::open(dir.path()).unwrap());
+    let restarted = authority(2, clock.clone(), store);
+    assert!(matches!(
+        restarted.authorize_promote(&id, &lease(&id, 3, 2, None)),
+        Err(StorageError::FenceTargetRequired)
+    ));
+    assert_eq!(
+        restarted
+            .authorize_promote(&id, &lease(&id, 2, 2, None))
+            .unwrap(),
+        2
+    );
+
+    // An older ledger records the epoch but has no evidence of who authorized it.
+    fs::write(
+        dir.path().join("epochs.json"),
+        r#"{"vm":{"last_observed_epoch":2,"fenced_peers":{}}}"#,
+    )
+    .unwrap();
+    let store = Arc::new(FileEpochStore::open(dir.path()).unwrap());
+    let legacy = authority(2, clock, store);
+    assert!(matches!(
+        legacy.authorize_promote(&id, &lease(&id, 3, 2, None)),
+        Err(StorageError::FenceTargetRequired)
     ));
 }
 

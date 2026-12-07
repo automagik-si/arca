@@ -148,6 +148,7 @@ impl CephRbdBackend {
             device.pool == self.config.pool
                 && device.namespace == self.config.namespace
                 && device.name == image
+                && device.snap.as_deref().is_none_or(|snap| snap == "-")
         });
         let path = matches
             .next()
@@ -408,10 +409,14 @@ fn device_path(value: &str) -> Result<PathBuf, StorageError> {
 
 #[derive(Deserialize)]
 struct MappedDevice {
+    #[serde(default, rename = "id")]
+    _id: Option<String>,
     pool: String,
     #[serde(default)]
     namespace: String,
     name: String,
+    #[serde(default)]
+    snap: Option<String>,
     device: String,
 }
 
@@ -677,12 +682,26 @@ impl MirrorStatus {
                 }
             })
             .collect();
-        let local_degraded = self.local.degraded_reason(role);
+        // One-way snapshot mirroring only needs a daemon on the receiving site.
+        let no_local_daemon = role == VolumeRole::Primary
+            && self.local.state() == "down+unknown"
+            && matches!(
+                self.local.description.as_deref(),
+                None | Some("status not found")
+            )
+            && !peers.is_empty()
+            && peers.iter().all(|peer| peer.role == VolumeRole::Secondary);
+        let local_degraded = if no_local_daemon {
+            None
+        } else {
+            self.local.degraded_reason(role)
+        };
         let quorum = local_degraded.is_none();
         let progress = self.local.replay_progress();
         let local_in_sync = quorum && progress.as_ref().is_none_or(ReplayProgress::in_sync);
-        let degraded_reason =
-            local_degraded.or_else(|| peers.iter().find_map(|peer| peer.degraded_reason.clone()));
+        let degraded_reason = local_degraded
+            .or_else(|| peers.iter().find_map(|peer| peer.degraded_reason.clone()))
+            .or_else(|| no_local_daemon.then(|| "no local rbd-mirror daemon".into()));
         ReplicationHealth {
             role,
             local_disk: MirrorSite::disk(role, local_in_sync),

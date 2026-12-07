@@ -41,13 +41,13 @@ pub(super) const INFO: &[&str] = &["info", "ws-vm", "--format", "json"];
 pub(super) const IMAGE: &str = r#"{"name":"ws-vm","id":"10412ae8944a","size":2097152,"objects":1,"order":22,"object_size":4194304,"block_name_prefix":"rbd_data.10412ae8944a","format":2,"features":["layering","exclusive-lock"],"op_features":[],"flags":[],"create_timestamp":"Thu Jan  1 00:00:00 2026"}"#;
 const MIRROR: &[&str] = &["mirror", "image", "status", "ws-vm", "--format", "json"];
 pub(super) const MAPPINGS: &[&str] = &["device", "list", "--format", "json"];
-const MAPPED: &str =
-    r#"[{"pool":"incus","namespace":"arca-workspaces","name":"ws-vm","device":"/dev/rbd7"}]"#;
+const MAPPED: &str = r#"[{"id":"7","pool":"incus","namespace":"arca-workspaces","name":"ws-vm","snap":"-","device":"/dev/rbd7"}]"#;
 const WRONG_MAPPINGS: &str = r#"[
- {"pool":"incus","namespace":"others","name":"ws-vm","device":"/dev/rbd1"},
- {"pool":"others","namespace":"arca-workspaces","name":"ws-vm","device":"/dev/rbd2"},
- {"pool":"incus","namespace":"arca-workspaces","name":"ws-vm-similar","device":"/dev/rbd3"}
+ {"id":"1","pool":"incus","namespace":"others","name":"ws-vm","snap":"-","device":"/dev/rbd1"},
+ {"id":"2","pool":"others","namespace":"arca-workspaces","name":"ws-vm","snap":"-","device":"/dev/rbd2"},
+ {"id":"3","pool":"incus","namespace":"arca-workspaces","name":"ws-vm-similar","snap":"-","device":"/dev/rbd3"}
 ]"#;
+const SNAPSHOT_MAPPED: &str = r#"[{"id":"8","pool":"incus","namespace":"arca-workspaces","name":"ws-vm","snap":"backup1","device":"/dev/rbd8"}]"#;
 // Fields emitted by Ceph Squid's rbd info and mirror image status formatters.
 const PRIMARY_INFO: &str = r#"{"name":"ws-vm","id":"10412ae8944a","size":2097152,"format":2,"mirroring":{"mode":"snapshot","state":"enabled","global_id":"ec3459d8-a8c0-44c0-8d9c-61a973a61544","primary":true}}"#;
 const SECONDARY_INFO: &str = r#"{"name":"ws-vm","id":"10412ae8944a","size":2097152,"format":2,"mirroring":{"mode":"snapshot","state":"enabled","global_id":"ec3459d8-a8c0-44c0-8d9c-61a973a61544","primary":false}}"#;
@@ -333,6 +333,52 @@ fn bootstrap_never_forces_and_bad_device_paths_consume_the_accepted_epoch() {
 }
 
 #[test]
+fn attach_and_demote_ignore_snapshot_when_no_image_is_mapped() {
+    let id = volume("vm");
+    let runner = FakeCommandRunner::new([
+        Invocation::ok("rbd", &scoped(INFO), IMAGE),
+        Invocation::ok("rbd", &cluster(MAPPINGS), SNAPSHOT_MAPPED),
+        Invocation::ok("rbd", &scoped(&["map", "ws-vm"]), "/dev/rbd7\n"),
+        Invocation::ok("rbd", &cluster(MAPPINGS), SNAPSHOT_MAPPED),
+    ]);
+    let backend = backend(config(false), runner.clone());
+    assert_eq!(
+        backend
+            .attach_primary(&id, &lease(&id, 1, 2, None))
+            .unwrap(),
+        Path::new("/dev/rbd7")
+    );
+    backend.demote_secondary(&id).unwrap();
+    runner.assert_complete();
+}
+
+#[test]
+fn attach_and_demote_select_only_image_when_snapshot_is_also_mapped() {
+    let id = volume("vm");
+    let mappings = format!(
+        "[{},{}]",
+        SNAPSHOT_MAPPED.trim_matches(['[', ']']),
+        MAPPED.trim_matches(['[', ']'])
+    );
+    let runner = FakeCommandRunner::new([
+        Invocation::ok("rbd", &scoped(INFO), IMAGE),
+        Invocation::ok("rbd", &cluster(MAPPINGS), &mappings),
+        Invocation::ok("rbd", &cluster(MAPPINGS), &mappings),
+        Invocation::ok("rbd", &cluster(&["unmap", "/dev/rbd7"]), ""),
+        Invocation::ok("rbd", &cluster(MAPPINGS), SNAPSHOT_MAPPED),
+    ]);
+    let backend = backend(config(false), runner.clone());
+    assert_eq!(
+        backend
+            .attach_primary(&id, &lease(&id, 1, 2, None))
+            .unwrap(),
+        Path::new("/dev/rbd7")
+    );
+    backend.demote_secondary(&id).unwrap();
+    runner.assert_complete();
+}
+
+#[test]
 fn demote_requires_verified_unmap_and_snapshot_names_are_checked() {
     let id = volume("vm");
     for still_mapped in [false, true] {
@@ -388,6 +434,35 @@ const PRIMARY_STATUS: &str = r#"{
     }]
 }"#;
 const DOWN_STATUS: &str = r#"{"name":"ws-vm","global_id":"ec3459d8-a8c0-44c0-8d9c-61a973a61544","state":"down+unknown","description":"status not found","last_update":"2022-01-20 12:42:54"}"#;
+
+#[test]
+fn healthy_primary_without_local_mirror_daemon_keeps_quorum() {
+    let mut status: serde_json::Value = serde_json::from_str(PRIMARY_STATUS).unwrap();
+    let local = status.as_object_mut().unwrap();
+    for field in ["state", "description", "last_update"] {
+        local.remove(field);
+    }
+    let absent = status.to_string();
+    status["state"] = "down+unknown".into();
+    status["description"] = "status not found".into();
+    let down_unknown = status.to_string();
+    for status in [absent, down_unknown] {
+        let runner = FakeCommandRunner::new([
+            Invocation::ok("rbd", &scoped(INFO), PRIMARY_INFO),
+            Invocation::ok("rbd", &scoped(MIRROR), &status),
+        ]);
+        let health = backend(config(true), runner.clone())
+            .sync_status(&volume("vm"))
+            .unwrap();
+        assert_eq!(health.role, VolumeRole::Primary);
+        assert!(health.quorum && health.in_sync);
+        assert_eq!(
+            health.degraded_reason.as_deref(),
+            Some("no local rbd-mirror daemon")
+        );
+        runner.assert_complete();
+    }
+}
 
 #[test]
 fn idle_secondary_without_peer_rows_reports_healthy_replay() {

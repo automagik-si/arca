@@ -3,7 +3,8 @@ use super::{
     *,
 };
 use crate::tests::{
-    FakeCommandRunner, Invocation, TempDir, lease, memory_authority, node, spec, volume,
+    FakeCommandRunner, Invocation, NOW, TempDir, authority, lease, memory_authority, node, spec,
+    volume,
 };
 
 #[derive(Default)]
@@ -492,7 +493,11 @@ fn promotion_checks_quorum_disk_and_suspension_then_requests_no_force() {
         }
         let dispatched = expected.is_none() || expected == Some("kernel");
         assert_eq!(
-            backend.authority.last_observed_epoch(&id).unwrap(),
+            backend
+                .authority
+                .epoch_state(&id)
+                .unwrap()
+                .last_observed_epoch,
             u64::from(dispatched)
         );
         assert_eq!(
@@ -700,6 +705,10 @@ fn resource_config_renders_both_fencing_modes() {
 
     for path in [
         "fence-peer",
+        "/",
+        "/usr/libexec/",
+        "/usr/../libexec/fence-peer",
+        &format!("/{}", "a".repeat(256)),
         "/a b",
         "/a;b",
         "/a'b",
@@ -737,7 +746,7 @@ fn rejects_lvm_reserved_volume_names_before_provisioning() {
     );
     for part in [
         "_tmeta", "_tdata", "_rimage", "_mlog", "_cdata", "_cmeta", "_pmspare", "_vorigin",
-        "snapshot", "pvmove",
+        "_corig", "_iorig", "_mimage", "_rmeta", "_vdata", "_wcorig", "snapshot", "pvmove",
     ] {
         let id = volume(&format!("vm{part}"));
         assert!(matches!(
@@ -752,6 +761,7 @@ struct BootstrapRunner {
     runner: Arc<FakeCommandRunner>,
     transport: Arc<FakeNetlinkTransport>,
     authority: LeaseAuthority,
+    expected_epoch: u64,
 }
 
 impl CommandRunner for BootstrapRunner {
@@ -759,8 +769,15 @@ impl CommandRunner for BootstrapRunner {
         let result = self.runner.run(program, args)?;
         if args.get(2) == Some(&"new-current-uuid") {
             assert_eq!(
-                self.authority.last_observed_epoch(&volume("vm")).unwrap(),
-                1
+                self.authority
+                    .epoch_state(&volume("vm"))
+                    .unwrap()
+                    .last_observed_epoch,
+                if result.status_code == 0 {
+                    self.expected_epoch
+                } else {
+                    1
+                }
             );
             assert!(
                 self.transport
@@ -770,9 +787,11 @@ impl CommandRunner for BootstrapRunner {
                     .iter()
                     .all(|request| request.command >= 30)
             );
-            let mut state = self.transport.state.lock().unwrap();
-            state.disk = 9;
-            state.peer_disk = 9;
+            if result.status_code == 0 {
+                let mut state = self.transport.state.lock().unwrap();
+                state.disk = 9;
+                state.peer_disk = 9;
+            }
         }
         Ok(result)
     }
@@ -806,6 +825,7 @@ fn bootstrap_initializes_fresh_thin_replicas_once_and_promotes_without_force() {
             runner: runner.clone(),
             transport: transport.clone(),
             authority,
+            expected_epoch: 1,
         }),
         transport.clone(),
         Arc::new(FakeFence::default()),
@@ -840,11 +860,18 @@ fn bootstrap_initializes_fresh_thin_replicas_once_and_promotes_without_force() {
         backend.attach_primary(&id, &witness),
         Err(StorageError::DiskNotUpToDate(DiskState::Inconsistent))
     ));
-    assert_eq!(backend.authority.last_observed_epoch(&id).unwrap(), 0);
+    assert_eq!(
+        backend
+            .authority
+            .epoch_state(&id)
+            .unwrap()
+            .last_observed_epoch,
+        0
+    );
 }
 
 #[test]
-fn inconsistent_disk_cannot_bootstrap_with_nonfresh_peers_or_outside_first_epoch() {
+fn inconsistent_disk_cannot_bootstrap_with_nonfresh_peers_or_without_bootstrap_history() {
     let id = volume("vm");
     for (peer_disk, epoch, observed, fence) in [
         (9, 1, false, None), // UpToDate
@@ -854,7 +881,7 @@ fn inconsistent_disk_cannot_bootstrap_with_nonfresh_peers_or_outside_first_epoch
         (0, 1, false, None), // Unexpectedly diskless data peer
         (5, 2, false, Some(3)),
         (5, 1, false, Some(3)),
-        (5, 1, true, None),
+        (5, 2, true, None),
     ] {
         let dir = TempDir::new();
         let config = config(dir.path());
@@ -877,7 +904,11 @@ fn inconsistent_disk_cannot_bootstrap_with_nonfresh_peers_or_outside_first_epoch
             Err(StorageError::DiskNotUpToDate(DiskState::Inconsistent))
         ));
         assert_eq!(
-            backend.authority.last_observed_epoch(&id).unwrap(),
+            backend
+                .authority
+                .epoch_state(&id)
+                .unwrap()
+                .last_observed_epoch,
             u64::from(observed)
         );
         assert!(!backend.volume_binding(&id).unwrap().initialized);
@@ -891,4 +922,153 @@ fn inconsistent_disk_cannot_bootstrap_with_nonfresh_peers_or_outside_first_epoch
         );
         runner.assert_complete();
     }
+}
+
+#[test]
+fn bootstrap_retries_after_uuid_command_failure() {
+    check_bootstrap_retry(false);
+}
+
+#[test]
+fn bootstrap_retries_after_post_authorization_health_failure() {
+    check_bootstrap_retry(true);
+}
+
+fn check_bootstrap_retry(fail_health: bool) {
+    use crate::{FakeClock, FileEpochStore};
+
+    let dir = TempDir::new();
+    let config = config(dir.path());
+    let id = volume("vm");
+    let open_authority = || {
+        authority(
+            2,
+            Arc::new(FakeClock::new(NOW)),
+            Arc::new(FileEpochStore::open(&config.state_dir).unwrap()),
+        )
+    };
+    let transport = FakeNetlinkTransport::new(KernelState {
+        disk: 5,
+        peer_disk: 5,
+        ..KernelState::default()
+    });
+    let res_path = config.res_dir.join("arca-vm.res");
+    let initialize = drbdadm_args(
+        &res_path,
+        &["new-current-uuid", "--clear-bitmap", "arca-vm/0"],
+    );
+    let mut script = Vec::from(vm_provisioning(&config));
+    if fail_health {
+        // The first health read finishes all four dumps. Fail the next read.
+        *transport.fail_after_requests.lock().unwrap() = Some(4);
+    } else {
+        script.push(Invocation::failed("drbdadm", &initialize));
+    }
+    script.push(Invocation::ok("drbdadm", &initialize, ""));
+    let runner = FakeCommandRunner::new(script);
+    let open_backend = || {
+        let authority = open_authority();
+        DrbdLvmBackend::new(
+            config.clone(),
+            authority.clone(),
+            Arc::new(BootstrapRunner {
+                runner: runner.clone(),
+                transport: transport.clone(),
+                authority,
+                expected_epoch: 2,
+            }),
+            transport.clone(),
+            Arc::new(FakeFence::default()),
+        )
+        .unwrap()
+    };
+
+    let backend = open_backend();
+    backend.create_volume(&id, &spec(Some("vg_nvme0"))).unwrap();
+    assert!(!backend.volume_binding(&id).unwrap().bootstrap_pending);
+    let error = backend
+        .attach_primary(&id, &lease(&id, 1, 2, None))
+        .unwrap_err();
+    if fail_health {
+        assert!(
+            matches!(error, StorageError::Io(err) if err.kind() == std::io::ErrorKind::TimedOut)
+        );
+    } else {
+        assert!(matches!(error, StorageError::CommandFailed { .. }));
+    }
+    assert_eq!(
+        backend
+            .authority
+            .epoch_state(&id)
+            .unwrap()
+            .last_observed_epoch,
+        1
+    );
+    let binding = backend.volume_binding(&id).unwrap();
+    assert!(binding.bootstrap_pending);
+    assert!(!binding.initialized);
+    drop(backend);
+
+    let backend = open_backend();
+    assert!(backend.volume_binding(&id).unwrap().bootstrap_pending);
+    assert!(matches!(
+        backend.attach_primary(&id, &lease(&id, 3, 2, None)),
+        Err(StorageError::DiskNotUpToDate(DiskState::Inconsistent))
+    ));
+    assert!(matches!(
+        backend.attach_primary(&id, &lease(&id, 2, 2, Some(3))),
+        Err(StorageError::DiskNotUpToDate(DiskState::Inconsistent))
+    ));
+    transport.state.lock().unwrap().peer_disk = 8;
+    let retry = lease(&id, 2, 2, None);
+    assert!(matches!(
+        backend.attach_primary(&id, &retry),
+        Err(StorageError::DiskNotUpToDate(DiskState::Inconsistent))
+    ));
+    assert_eq!(
+        backend
+            .authority
+            .epoch_state(&id)
+            .unwrap()
+            .last_observed_epoch,
+        1
+    );
+    transport.state.lock().unwrap().peer_disk = 5;
+    assert_eq!(
+        backend.attach_primary(&id, &retry).unwrap(),
+        Path::new("/dev/drbd10")
+    );
+    assert_eq!(
+        transport.commands.lock().unwrap().last().unwrap(),
+        &Request {
+            command: 14,
+            resource: "arca-vm".into(),
+            peer: None,
+            force: Some(false),
+        }
+    );
+    drop(backend);
+
+    let backend = open_backend();
+    let binding = backend.volume_binding(&id).unwrap();
+    assert!(binding.initialized);
+    assert!(!binding.bootstrap_pending);
+    {
+        let mut state = transport.state.lock().unwrap();
+        state.disk = 5;
+        state.peer_disk = 5;
+    }
+    assert!(matches!(
+        backend.attach_primary(&id, &lease(&id, 3, 2, None)),
+        Err(StorageError::DiskNotUpToDate(DiskState::Inconsistent))
+    ));
+    assert_eq!(
+        backend
+            .authority
+            .epoch_state(&id)
+            .unwrap()
+            .last_observed_epoch,
+        2
+    );
+    runner.assert_complete();
 }

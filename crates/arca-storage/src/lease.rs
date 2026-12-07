@@ -52,7 +52,23 @@ impl Clock for FakeClock {
 #[serde(deny_unknown_fields)]
 pub struct EpochState {
     pub last_observed_epoch: u64,
+    #[serde(default)]
+    pub last_self_authorized_epoch: Option<u64>,
     pub fenced_peers: BTreeMap<u64, BTreeSet<String>>,
+}
+
+impl EpochState {
+    pub(crate) fn is_initial_epoch(&self, epoch: u64) -> bool {
+        self.last_observed_epoch == 0 && epoch == 1
+    }
+
+    pub(crate) fn is_consecutive_self_epoch(&self, epoch: u64) -> bool {
+        // The witness advances the epoch once per claim. A gap leaves the
+        // intervening holders unknown to this node.
+        self.last_observed_epoch > 0
+            && self.last_self_authorized_epoch == Some(self.last_observed_epoch)
+            && self.last_observed_epoch.checked_add(1) == Some(epoch)
+    }
 }
 
 type EpochLedger = BTreeMap<VolumeId, EpochState>;
@@ -203,8 +219,8 @@ impl LeaseAuthority {
         })
     }
 
-    pub(crate) fn last_observed_epoch(&self, id: &VolumeId) -> Result<u64, StorageError> {
-        Ok(self.store.read(id)?.last_observed_epoch)
+    pub(crate) fn epoch_state(&self, id: &VolumeId) -> Result<EpochState, StorageError> {
+        self.store.read(id)
     }
 
     pub fn authorize_promote(
@@ -229,10 +245,12 @@ impl LeaseAuthority {
                         });
                     }
                 }
-                None if state.last_observed_epoch == 0 && lease.epoch == 1 => {}
+                None if state.is_initial_epoch(lease.epoch)
+                    || state.is_consecutive_self_epoch(lease.epoch) => {}
                 None => return Err(StorageError::FenceTargetRequired),
             }
             state.last_observed_epoch = lease.epoch;
+            state.last_self_authorized_epoch = Some(lease.epoch);
             state.fenced_peers.retain(|epoch, _| *epoch > lease.epoch);
             Ok(())
         })?;

@@ -57,6 +57,8 @@ pub struct DrbdVolumeBinding {
     pub port: u16,
     #[serde(default)]
     pub initialized: bool,
+    #[serde(default)]
+    pub(crate) bootstrap_pending: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -204,6 +206,7 @@ impl DrbdLvmConfig {
             minor,
             port,
             initialized: false,
+            bootstrap_pending: false,
         })
     }
 
@@ -285,7 +288,7 @@ fn valid_lvm_name(name: &str, max_len: usize) -> bool {
 pub(super) fn valid_lv_name(name: &str, max_len: usize) -> bool {
     const RESERVED: &[&str] = &[
         "_tmeta", "_tdata", "_rimage", "_mlog", "_cdata", "_cmeta", "_pmspare", "_vorigin",
-        "snapshot", "pvmove",
+        "_corig", "_iorig", "_mimage", "_rmeta", "_vdata", "_wcorig", "snapshot", "pvmove",
     ];
     valid_lvm_name(name, max_len) && !RESERVED.iter().any(|part| name.contains(part))
 }
@@ -294,8 +297,12 @@ fn valid_handler_path(path: &std::path::Path) -> bool {
     path.is_absolute()
         && path.to_str().is_some_and(|path| {
             // DRBD passes handler strings to a shell. Allow literal path bytes only.
-            path.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"/_.-+".contains(&b))
+            path.len() <= 256
+                && !path.ends_with('/')
+                && !path.split('/').any(|segment| segment == "..")
+                && path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/_.-+".contains(&b))
         })
 }
 

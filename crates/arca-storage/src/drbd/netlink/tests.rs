@@ -41,6 +41,7 @@ pub(in crate::drbd) struct Request {
 pub(in crate::drbd) struct FakeNetlinkTransport {
     pub state: Mutex<KernelState>,
     pub commands: Mutex<Vec<Request>>,
+    pub fail_after_requests: Mutex<Option<usize>>,
 }
 
 impl FakeNetlinkTransport {
@@ -48,6 +49,7 @@ impl FakeNetlinkTransport {
         Arc::new(Self {
             state: Mutex::new(state),
             commands: Mutex::new(Vec::new()),
+            fail_after_requests: Mutex::new(None),
         })
     }
 }
@@ -81,12 +83,20 @@ impl NetlinkTransport for FakeNetlinkTransport {
             14 => Some(attrs.nested(6)?.bool(1)?),
             _ => None,
         };
-        self.commands.lock().unwrap().push(Request {
-            command,
-            resource: resource.into(),
-            peer,
-            force,
-        });
+        {
+            let mut commands = self.commands.lock().unwrap();
+            let mut fail_after_requests = self.fail_after_requests.lock().unwrap();
+            if *fail_after_requests == Some(commands.len()) {
+                *fail_after_requests = None;
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
+            commands.push(Request {
+                command,
+                resource: resource.into(),
+                peer,
+                force,
+            });
+        }
         let mut replies = vec![];
         let mut add = |minor: u32,
                        name: &str,
