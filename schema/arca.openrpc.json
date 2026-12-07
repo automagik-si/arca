@@ -8862,7 +8862,8 @@
                               "reason": {
                                 "enum": [
                                   "no_trusted_source",
-                                  "stale"
+                                  "stale",
+                                  "not_running"
                                 ],
                                 "type": "string"
                               },

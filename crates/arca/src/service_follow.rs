@@ -592,6 +592,7 @@ impl Follower {
                 .join(service_update::SERVICE_UPDATES_FILE),
             id: format!("follow-{}-{}", entry.id.0, (self.handler.clock)()),
             service: config.name.clone(),
+            entry: Some(entry.id.0.clone()),
             clock: self.handler.clock.clone(),
         };
         if running == newest.digest {

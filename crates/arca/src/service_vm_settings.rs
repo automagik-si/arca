@@ -386,6 +386,7 @@ impl ServiceHandler {
             path: self.cfg.state_dir.join(SERVICE_UPDATES_FILE),
             id: format!("pin-{}-{}", entry.id.0, (self.clock)()),
             service: name.to_string(),
+            entry: Some(entry.id.0.clone()),
             clock: self.clock.clone(),
         };
         journal.line("begin", true, json!({
@@ -510,6 +511,7 @@ impl ServiceHandler {
             path: self.cfg.state_dir.join(SERVICE_UPDATES_FILE),
             id: format!("settings-{}-{}", plan.entry.id.0, (self.clock)()),
             service: service.name.clone(),
+            entry: Some(plan.entry.id.0.clone()),
             clock: self.clock.clone(),
         };
         journal

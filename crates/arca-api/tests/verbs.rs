@@ -173,6 +173,11 @@ fn replica_signals_is_a_local_viewer_read_that_takes_only_filters() {
             "kv_cache_usage_pct",
             json!({"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": at, "reason": "stale"}),
         ),
+        // A stopped replica's KV verdict, as its cgroup signals say.
+        (
+            "kv_cache_usage_pct",
+            json!({"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": at, "reason": "not_running"}),
+        ),
         (
             "kv_cache_usage_pct",
             json!({"status": "missing", "value": null, "source": "node_cross_checked", "measuredAt": at, "reason": "no_trusted_source"}),

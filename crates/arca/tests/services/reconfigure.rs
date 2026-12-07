@@ -1098,6 +1098,49 @@ fn a_templates_inference_marker_is_a_card_row_and_is_recorded_both_ways() {
     }
     let journal = fs::read_to_string(rig.dir.join("service-updates.jsonl")).expect("the journal");
     assert!(journal.contains("\"inference\":true"), "{journal}");
+    // Each line names the service's entry, and each run that began is closed by its own clean end: the durable journal
+    // replica_signals reads after an Arca restart shows nothing left half-done.
+    let lines: Vec<Value> = journal
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON line"))
+        .collect();
+    assert!(
+        lines.iter().all(|line| line["entry"] == "service-app"),
+        "{journal}"
+    );
+    // Every run is opened by `begin` and closed by a clean `end` before the next one begins.
+    let steps: Vec<(&str, bool)> = lines
+        .iter()
+        .map(|line| {
+            (
+                line["step"].as_str().expect("a step"),
+                line["ok"].as_bool().expect("ok"),
+            )
+        })
+        .collect();
+    let begins = steps.iter().filter(|(step, _)| *step == "begin").count();
+    let ends: Vec<bool> = steps
+        .iter()
+        .filter(|(step, _)| *step == "end")
+        .map(|(_, ok)| *ok)
+        .collect();
+    assert_eq!(begins, 2, "{journal}");
+    assert_eq!(ends, vec![true, true], "{journal}");
+    let mut open = false;
+    for (step, _) in &steps {
+        match *step {
+            "begin" => {
+                assert!(!open, "a run began before the last one ended: {journal}");
+                open = true;
+            }
+            "end" => {
+                assert!(open, "{journal}");
+                open = false;
+            }
+            _ => assert!(open, "a step outside a run: {journal}"),
+        }
+    }
+    assert!(!open, "{journal}");
 }
 
 #[test]

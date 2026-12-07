@@ -7004,7 +7004,10 @@ fn replica_signals_result() -> Value {
                 replica_signal(
                     None,
                     &[
-                        ("missing", &["no_trusted_source", "stale"][..]),
+                        (
+                            "missing",
+                            &["no_trusted_source", "stale", "not_running"][..],
+                        ),
                         ("not_applicable", &["not_kv_capable"][..]),
                     ],
                 ),

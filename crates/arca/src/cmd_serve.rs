@@ -798,7 +798,8 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             crate::replica_signals::ReplicaSignals::new(
                 kernel.clone(),
                 &cfg,
-                clock.clone(),
+                // Wall time for `measuredAt`, and a monotonic time for ages a stepped wall clock cannot shorten.
+                crate::replica_signals::system_clock(),
                 Arc::new(move || {
                     let choice = source
                         .lock()
