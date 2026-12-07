@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.100.0 (2026-12-07)
+
+- feat(firecracker): enable ext4 casefold and loop in guest kernel (#501)
+
 ## 0.99.0 (2026-12-07)
 
 - fix(firecracker): include containernetworking-plugins for Trixie debootstrap (#500)
