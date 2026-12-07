@@ -701,8 +701,8 @@ impl ServiceHandler {
         journal: &Journal,
     ) -> Result<Ready, CallError> {
         let ready = self.ready_plan_inner(doing, entries, config, first);
-        // Nothing was written to the instance or the record yet, and its boot was not marked unsettled
-        // ([`crate::boot_unsettled`]): a refusal ends the journal's run with nothing changed.
+        // Nothing was written to the instance or the record yet: a refusal ends the journal's run with nothing changed,
+        // and the caller undoes the boot mark it took before this ([`crate::boot_unsettled`]).
         if let Err(why) = &ready {
             journal.step(
                 "end",
@@ -907,13 +907,8 @@ impl ServiceHandler {
         journal
             .line("begin", true, names_of(&first.changes))
             .map_err(|_| said("the update journal could not be written"))?;
-        let Ready {
-            next,
-            applied,
-            kept,
-        } = self.ready_plan(Doing::Reconfigure, &entries, &config, &first, &journal)?;
-        // The service's boot may not be its config from the first write on: marked durably before it, and nothing is
-        // written when the mark cannot be kept.
+        // The service's boot may not be its config from the first write on: marked durably before it, and before the
+        // secrets the plan makes, so nothing is written (not even a secret) when the mark cannot be kept.
         let Ok(mark) = Mark::take(&self.cfg, &entry.id) else {
             journal.step(
                 "end",
@@ -921,8 +916,20 @@ impl ServiceHandler {
                 json!({ "why": "the boot record was not written", "changedAnything": false }),
             );
             return Err(service_refused(format!(
-                "reconfigure service {name}: Arca could not record that its boot is changing, so nothing was written. The service was not changed.{kept}"
+                "reconfigure service {name}: Arca could not record that its boot is changing, so nothing was written. The service was not changed."
             )));
+        };
+        // A plan refused before its first write leaves the boot as it was before the mark.
+        let Ready {
+            next,
+            applied,
+            kept,
+        } = match self.ready_plan(Doing::Reconfigure, &entries, &config, &first, &journal) {
+            Ok(ready) => ready,
+            Err(error) => {
+                mark.undo();
+                return Err(error);
+            }
         };
         // The node saves the record before it writes the instance, so a refused write leaves the new record saved:
         // it is put back, and the answer says whether that worked. The old record's environment applies whole.
@@ -1005,7 +1012,7 @@ impl ServiceHandler {
             let started = changer
                 .read(&config.project, &config.instance)
                 .is_ok_and(|state| {
-                    state.is_running() || changer.change(&state, StateAction::Start).is_ok()
+                    state.is_live() || changer.change(&state, StateAction::Start).is_ok()
                 });
             journal.step(
                 "restart",
@@ -1041,22 +1048,32 @@ impl ServiceHandler {
         }
         // The config read back, against what was applied: by key, never by value.
         let read = changer.read(&config.project, &config.instance);
-        let (running, differs) = match &read {
+        let (running, stopped, differs) = match &read {
             Ok(state) => (
-                state.is_running(),
+                state.is_live(),
+                state.is_stopped(),
                 read_back_differs(state, &applied, &config, &next),
             ),
-            Err(_) => (false, vec!["(the instance could not be read)".to_string()]),
+            Err(_) => (
+                false,
+                false,
+                vec!["(the instance could not be read)".to_string()],
+            ),
         };
+        // Found stopped, it was never restarted: an ordinary start between the first read and the write would have
+        // booted the config from before, so only an instance still positively stopped after the write boots this one
+        // next. Started meanwhile (or read as anything else), it keeps the mark until a later change settles it.
+        let started_meanwhile = !was_running && !stopped;
+        let settled = differs.is_empty() && !started_meanwhile;
         journal.step(
             "read back",
             differs.is_empty(),
-            json!({ "differs": differs, "running": running }),
+            json!({ "differs": differs, "running": running, "settled": settled }),
         );
         journal.step("end", differs.is_empty(), json!({}));
-        // Restarted and read back running, or positively stopped, with its config read back as applied: the boot is the
-        // config. A read back that failed or differs keeps the mark.
-        if differs.is_empty() {
+        // Restarted and confirmed live, or positively stopped before and after the write, with its config read back as
+        // applied: the boot is the config. A read back that failed or differs, or a start meanwhile, keeps the mark.
+        if settled {
             mark.settle();
         }
         let mut answer = json!({
@@ -1067,12 +1084,17 @@ impl ServiceHandler {
             "running": running,
             "readBack": { "matches": differs.is_empty(), "differs": differs },
             "message": format!(
-                "service {name} is what its template says now{}; {}",
+                "service {name} is what its template says now{}; {}{}",
                 if was_running { ", and was restarted once for it" } else { ", from its next start" },
                 if differs.is_empty() {
                     "its config read back as applied".to_string()
                 } else {
                     format!("its config read back differs at {}: service_status shows how it is", differs.join(", "))
+                },
+                if started_meanwhile && read.is_ok() {
+                    "; it was started while it was changed, so it may run its config from before until it is restarted"
+                } else {
+                    ""
                 }
             ),
         });

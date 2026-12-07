@@ -335,7 +335,8 @@ impl StateChanger {
         }
         let after = self.read(&seen.project, &seen.name).map_err(sent)?;
         let wanted = match action {
-            StateAction::Start | StateAction::Restart => after.is_running(),
+            // A guest that says it is ready (`Ready`) runs: a start or restart that ends there is confirmed too.
+            StateAction::Start | StateAction::Restart => after.is_live(),
             StateAction::Stop => after.is_stopped(),
         };
         if !wanted {

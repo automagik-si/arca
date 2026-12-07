@@ -1470,6 +1470,128 @@ fn a_key_rollback_that_cannot_restart_leaves_the_boot_unsettled() {
     assert_eq!(end["detail"]["restarted"], false, "{end}");
 }
 
+/// Astra round 5 #1: a stopped service that an ordinary `instance_start` starts after the key change read it stopped and
+/// before the key is written boots the setting from before. The change succeeds, but the boot is not the config: the
+/// mark stays. A service still positively stopped after the write leaves it as it was.
+#[test]
+fn a_stopped_service_started_while_its_key_changes_keeps_its_boot_unsettled() {
+    let unsettled =
+        |rig: &Rig| arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-app".into()));
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let reads = |rig: &Rig| {
+        rig.fake
+            .requests()
+            .iter()
+            .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+            .count()
+    };
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = bare_rig(&up);
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    // A frozen instance is refused at the key change's power read, so that call's reads end there.
+    rig.fake.set_instance_status(PROJECT, "app", "Frozen");
+    let before = reads(&rig);
+    let refused = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect_err("frozen");
+    assert!(
+        format!("{refused:?}").contains("neither running nor stopped"),
+        "{refused:?}"
+    );
+    let power_read = u32::try_from(reads(&rig) - before).expect("a count");
+    // Stopped at that read; every read after it (the node's write, the read after the write) finds it started.
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    rig.fake.started_after_reads(PROJECT, "app", power_read);
+    let done = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect("applied");
+    assert_eq!(done["updated"], true, "{done}");
+    assert_eq!(done["restarted"], false, "found stopped: {done}");
+    assert!(
+        done["message"]
+            .as_str()
+            .expect("a message")
+            .contains("started while it was changed"),
+        "{done}"
+    );
+    assert!(record_flag(&rig));
+    assert!(
+        unsettled(&rig),
+        "a start between the power read and the write never settles"
+    );
+
+    // On a node of its own, stopped before and after the write: as it was before, settled.
+    let rig = bare_rig(&up);
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let done = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect("applied");
+    assert_eq!(done["restarted"], false, "{done}");
+    assert!(
+        !done["message"]
+            .as_str()
+            .expect("a message")
+            .contains("started while it was changed"),
+        "{done}"
+    );
+    assert!(record_flag(&rig));
+    assert!(!unsettled(&rig));
+}
+
+/// Astra round 5 #2 and Neon N2: a guest that says it is ready reads `Ready` after each start. The key's restart is
+/// confirmed on it, and the rollback after a failed health check restarts it (Incus refuses to start a live instance),
+/// so the old setting is booted and the boot is as it was.
+#[test]
+fn a_ready_service_is_restarted_for_its_key_and_its_rollback_never_starts_it() {
+    let unsettled =
+        |rig: &Rig| arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-app".into()));
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = bare_rig(&up);
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    rig.fake.ready_after_start(PROJECT, "app");
+    rig.fake.set_instance_status(PROJECT, "app", "Ready");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let done = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect("gain");
+    assert_eq!(done["restarted"], true, "{done}");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string()],
+        "one restart, no start"
+    );
+    assert!(record_flag(&rig));
+    assert_eq!(instance(&rig)["status"], "Ready");
+    assert!(!unsettled(&rig), "restarted on the key and healthy");
+
+    // The key goes and the service does not answer: the rollback finds it `Ready` and restarts it.
+    rig.template("app", app_template());
+    up.store(false, Ordering::SeqCst);
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "rolled_back");
+    assert!(
+        message.contains("The old setting is back")
+            && message.contains("It was restarted again")
+            && !message.contains("could not be restarted"),
+        "{message}"
+    );
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string(), "restart".to_string()],
+        "the key's restart, then the rollback's restart: never a start"
+    );
+    let refused: Vec<String> = rig
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| request.path.contains("/state") && request.status >= 400)
+        .map(|request| request.path)
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert!(record_flag(&rig), "the record names the old setting again");
+    assert!(!unsettled(&rig), "put back and restarted on it");
+}
+
 #[test]
 fn no_new_privileges_does_not_go_with_follow() {
     let up = Arc::new(AtomicBool::new(true));

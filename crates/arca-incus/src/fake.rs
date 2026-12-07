@@ -250,6 +250,8 @@ struct Shared {
     /// Instances something outside the kernel starts, by project and name: how many reads of the instance it still
     /// reads as it is before it reads Running.
     outside_starts: Mutex<BTreeMap<(String, String), u32>>,
+    /// Instances whose guest says it is ready as soon as a start or restart ends: they read `Ready`, not `Running`.
+    ready_starts: Mutex<BTreeSet<(String, String)>>,
     /// The rebuilds each instance took, in order: `store` for the store's copy, `registry` for a registry's.
     rebuilds: Mutex<BTreeMap<(String, String), Vec<String>>>,
     /// The instances whose rebuild from the store's copy is refused, and whether one from a registry is refused too.
@@ -550,6 +552,7 @@ impl Shared {
             exit_plans: Mutex::new(BTreeMap::new()),
             exits: Mutex::new(BTreeMap::new()),
             outside_starts: Mutex::new(BTreeMap::new()),
+            ready_starts: Mutex::new(BTreeSet::new()),
             rebuilds: Mutex::new(BTreeMap::new()),
             rebuild_refusals: Mutex::new(BTreeMap::new()),
             restores: Mutex::new(BTreeMap::new()),
@@ -690,6 +693,12 @@ impl FakeIncus {
     /// owner's start from elsewhere does. It records no write.
     pub fn started_after_reads(&self, project: &str, name: &str, reads: u32) {
         lock(&self.shared.outside_starts).insert((project.to_string(), name.to_string()), reads);
+    }
+
+    /// Makes every later start or restart of the instance `name` in `project` end at `Ready`, as a guest that says it
+    /// is ready does, so the read after it reads `Ready` and never `Running`. It records no write.
+    pub fn ready_after_start(&self, project: &str, name: &str) {
+        lock(&self.shared.ready_starts).insert((project.to_string(), name.to_string()));
     }
 
     /// Takes back [`FakeIncus::exit_after_start`]: the instance runs until it is stopped.
@@ -4517,6 +4526,13 @@ fn rebuild(shared: &Shared, store: &mut Store, request: &Request, address: &Addr
     answered(shared, store, "instance", "PUT", Ok(()))
 }
 
+/// A guest a test made say it is ready ([`FakeIncus::ready_after_start`]) reads `Ready` once it started.
+fn report_ready(shared: &Shared, store: &mut Store, index: usize, address: &Address) {
+    if lock(&shared.ready_starts).contains(&(address.project.clone(), address.name.clone())) {
+        store.objects[index].body["status"] = json!("Ready");
+    }
+}
+
 fn arm_exit(shared: &Shared, address: &Address) {
     let key = (address.project.clone(), address.name.clone());
     let mut plans = lock(&shared.exit_plans);
@@ -4615,6 +4631,7 @@ fn change_state(
                 config.insert("volatile.last_state.power".to_string(), json!("RUNNING"));
             }
             store.start(index, shared.counter.fetch_add(1, Ordering::SeqCst));
+            report_ready(shared, store, index, address);
             arm_exit(shared, address);
             answered(shared, store, "instance", "PUT", Ok(()))
         }
@@ -4664,6 +4681,7 @@ fn change_state(
                 return answered(shared, store, "instance", "PUT", Err((400, reason)));
             }
             store.start(index, shared.counter.fetch_add(1, Ordering::SeqCst));
+            report_ready(shared, store, index, address);
             arm_exit(shared, address);
             answered(shared, store, "instance", "PUT", Ok(()))
         }

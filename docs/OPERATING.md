@@ -1233,7 +1233,9 @@ for such a service and no such key for any other. An existing service gains or l
 rebuilt: change `noNewPrivileges` in its template (`arca templates install`), then call `service_update` with the digest
 the service already runs. When the template and the service differ, that call checks the project as above, saves the
 record, writes `raw.lxc` into the instance and **restarts it if it runs, which interrupts it**. The setting takes effect
-at the next start, so a stopped service has it from then and is not restarted. The image and the data volume are not
+at the next start, so a stopped service has it from then and is not restarted; one an `instance_start` started while
+the key was written may run the old setting, so its boot stays marked unsettled (see **Replica signals**) and the
+answer says it may run the setting from before until it is restarted. The image and the data volume are not
 touched and nothing is rebuilt. After the restart the call runs the same health check as a digest update and honours
 `timeoutSeconds`. If the write is refused, the restart fails or the service does not come back healthy, the old setting
 is put back in the record and in the instance's config. The service is restarted again, and the answer says so
@@ -2066,8 +2068,9 @@ Use the separate `{name, settings, tenant?}` mode under **Settings for one servi
 Before changing a container, the update reads the instance's snapshots. If it finds any, it names each one and leaves
 the service alone. Removing them requires a separate plan on the owner's passkey card. That plan is not available yet.
 If Arca cannot read the list, the update does not proceed. The update takes no snapshot and returns `snapshot: null`
-on success. Before its first write, the update marks the service's boot unsettled in `service-boot-unsettled.json`
-(see **Replica signals**), and is refused with nothing changed when it cannot. For a container, each step below has a
+on success. Before its first write, and before the secrets a `withTemplate` update makes, the update marks the service's
+boot unsettled in `service-boot-unsettled.json` (see **Replica signals**), and is refused with nothing changed (no
+secret file either) when it cannot. For a container, each step below has a
 line in `service-updates.jsonl` in the state directory (an append-only file of JSON lines: a `begin`, one line per
 step, an `end`; never a secret):
 
@@ -2276,12 +2279,15 @@ When the approved call runs, it works the difference out again and refuses, chan
 card ("the service or its template changed since the owner's card was made: propose it again"), so what is applied is
 exactly what the owner approved. A call without an approved card is refused the same way, naming `action_propose`.
 
-The run then, once each: makes the secrets the template generates, saves the record (the node writes the instance's
+The run then, once each: marks the service's boot unsettled, makes the secrets the template generates, saves the record (the node writes the instance's
 environment, `limits.cpu`, `limits.memory`, `raw.lxc`, `user.arca.ports` and the ACL from it), restarts the service if
 it runs (`Running` or `Ready`), and reads the instance's config back. An instance that is neither stopped nor running
 (`Frozen`, `Starting`, `Stopping`, `Error`) is refused before anything is written. Its boot is marked unsettled in
-`service-boot-unsettled.json` before the first write and settled only by a restart (or a stopped instance) whose config
-reads back as applied (see **Replica signals**). The answer carries `reconfigured`, the `changes` it applied, `restarted`, `running`, and
+`service-boot-unsettled.json` before the first write and before any secret is made (a mark that cannot be written
+refuses the call with no secret file left behind), and settled only by a restart confirmed live, or by an instance
+found `Stopped` before the write and still `Stopped` after it, whose config reads back as applied (see **Replica
+signals**). An instance an `instance_start` started between the two keeps the mark, and the answer says it may run its
+config from before until it is restarted. The answer carries `reconfigured`, the `changes` it applied, `restarted`, `running`, and
 `readBack: {matches, differs}`, where `differs` names the keys (or `raw.lxc`) whose value Incus holds is not what was
 applied, never a value. A write the node refuses, or a restart that fails, puts the old record back and starts the
 service again, and the answer says so. Each step is a line in `service-updates.jsonl` with key and secret names only.
@@ -2995,12 +3001,14 @@ That path is kept only when its outermost `lxc.payload.*` component is the insta
 another instance's payload gets `no_trusted_source`, and so does an instance Incus gives no process id. The process
 directory stays open across the read. Its start time (field 22 of `/proc/<pid>/stat`) must be readable and parse before
 the cgroup is resolved, and read the same after the instance is read from Incus again. The `stat` must begin with that
-same process id, then a space and the command in parentheses; the command may hold spaces and parentheses, and the
+same process id, in canonical decimal (`05` is not `5`), then a space and the command in parentheses; the command may hold spaces and parentheses, and the
 fields are counted after its last `)`. A `stat` that is missing, unreadable, names another process id or is otherwise
 malformed at either point fails the whole row. Afterwards the second Incus record must equal the first in UUID, entry
 mark, type, placement, process id, `raw.lxc`, `user.arca.rawlxc`, `user.arca.template`, every entry of `devices` and
 `expanded_devices`, and `profiles`, compared exactly: a change between two allowed device shapes counts as much as a
-GPU added. Arca's two marks are told apart as absent, a string, or invalid (any other JSON value): an absent mark and an
+GPU added. `profiles` must be a list of profile names in both records (an empty list is one); a record without it, or
+with anything else in it, verifies nothing: the row's cgroup signals are `unreadable` (`no_trusted_source` when only the
+second record lacks it) and its KV verdict is `no_trusted_source`. Arca's two marks are told apart as absent, a string, or invalid (any other JSON value): an absent mark and an
 invalid one are never equal. Any difference means another incarnation may have been read, and every signal of the row is
 `no_trusted_source`. A Firecracker jail's cgroup is `arca-fc/ws-<id>`, where `<id>` is the 32 lower-case hex digits of
 the service id, the only form `arca-fc-helper` creates. The jail is opened beneath the same root handle whose
@@ -3010,9 +3018,11 @@ is refused as `unreadable`.
 
 `kv_cache_usage_pct` is `not_applicable` only for a replica that is live on this host's own trees. A replica on a
 remote Incus is `missing` with `no_trusted_source`, since the host cannot check the boot that is running. A replica this
-host verifies stopped (a bound local Incus instance that is not `Running` or `Ready`, or a Firecracker jail that is
-emptied or gone from a mounted cgroup v2 tree) runs nothing, so it holds no KV cache: `missing` with `not_running`,
-whatever its records say, an unsettled boot included. For a local, live replica, every one of these must hold:
+host verifies stopped (a bound local Incus instance whose status is `Stopped`, or a Firecracker jail that is emptied or
+gone from a mounted cgroup v2 tree) runs nothing, so it holds no KV cache: `missing` with `not_running`, whatever its
+records say, an unsettled boot included. A bound local Incus instance in any other state that is not live (`Frozen`,
+`Starting`, `Stopping`, `Error`, or a status Arca does not know) may still hold its memory, so its cgroup signals and
+its KV verdict are `missing` with `no_trusted_source`. For a local, live replica, every one of these must hold:
 
 - The service's record says its approved template is not `"inference": true`.
 - The kernel's record of the service is read twice, under the kernel lock: once before the row's host I/O and once
@@ -3023,32 +3033,40 @@ whatever its records say, an unsettled boot included. For a local, live replica,
 - Neither read finds the service unsettled. A service is unsettled while an update or reconfigure of it runs in this
   process, while a plan for it is pending, or while the durable boot record says its running boot may not be its
   config. That record is `service-boot-unsettled.json` in the state directory: one JSON object,
-  `{"version": 1, "entries": {"<entry id>": true}, "unlisted": false}`, keyed by the service's entry id (never its
+  `{"version": 1, "entries": {"<entry id>": true}, "unlisted": false}`, all three fields required and no entry id
+  listed twice, keyed by the service's entry id (never its
   name, so two tenants' services of one name never settle each other), replaced atomically (a private `0600`
   temporary file, synced, renamed over it, the directory synced), and never rotated: the update journal
   (`service-updates.jsonl`) stays the human history and is not read for this. Every live change of a service's config,
   image or settings (`service_reconfigure`, `service_update` with or without `withTemplate`, its `noNewPrivileges`
   change, the Automagik follower's moves through it, a virtual machine's pin and settings) marks the service there
-  before its first write; when the mark cannot be written, the change is refused with nothing written. A refusal
-  before that (a plan that moved, a stale record) never marks it. The mark comes off only:
-  - when the change was applied, the instance was found positively `Stopped` or was restarted and read back running,
-    and its config read back exactly as applied (a reconfigure, or an update `withTemplate` that wrote the template's
-    settings): settled, whatever an earlier change left;
+  before its first write and before any secret it generates; when the mark cannot be written, the change is refused
+  with nothing written, not even a secret, and when the record would be larger than a reader accepts (4 MiB) it is not
+  written either. A refusal after the mark and before the first write (a plan that moved) undoes it. The mark comes
+  off only:
+  - when the change was applied, the instance was restarted and confirmed live (`Running` or `Ready`) or was found
+    positively `Stopped` before the write and again after it, and its config read back exactly as applied (a
+    reconfigure, or an update `withTemplate` that wrote the template's settings): settled, whatever an earlier change
+    left;
   - or when nothing of the change reached the boot (a write the node refused and put back, a stale record), it was put
     back whole and restarted on the old config (or left stopped), or it ended well without a whole read back (an update
-    to a digest alone, a `noNewPrivileges` change, a virtual machine's pin or settings): the entry is then as it was
-    before the change, settled only if it was settled then.
+    to a digest alone, a `noNewPrivileges` change restarted and healthy or still `Stopped` after the write, a virtual
+    machine's pin or settings): the entry is then as it was before the change, settled only if it was settled then.
 
-  Everything else keeps it: a restart that failed, even one Incus finished before the read after it failed (the record
+  Everything else keeps it: an instance found `Stopped` that is not positively `Stopped` after the write (an ordinary
+  `instance_start` in between boots the config from before, and a status that cannot be read proves nothing); a
+  restart that failed, even one Incus finished before the read after it failed (the record
   and config put back, but the process may have booted the new config); a final `read back` that failed or differs
   (`readBack.matches: false`); a rollback whose restart failed (`restarted: false` in the journal's `end`), whose
   record could not be put back, or that did not finish; and an Arca that stopped in the middle, since the mark was
   synced to disk before the first write. It stays until a later change settles it. A record file that is there and is
-  not a private (`0600`) regular file, is a link, a directory or a FIFO, cannot be read, is larger than 4 MiB or does
-  not parse counts every service as unsettled; the next change written over it keeps that doubt for every service
+  not a private (`0600`) regular file, is a link, a directory or a FIFO, cannot be read, is larger than 4 MiB, does
+  not parse, lacks one of its three fields or lists one entry id twice counts every service as unsettled; the next change written over it keeps that doubt for every service
   (`"unlisted": true`) and lists each one settled since as `false`. Reading it costs one small file per check.
   A reconfigure refuses an instance that is neither `Stopped` nor live (`Running` or `Ready`), such as `Frozen`,
-  `Starting`, `Stopping` or `Error`, before it writes anything, and restarts a `Ready` one as it does a `Running` one.
+  `Starting`, `Stopping` or `Error`, before it writes anything, and restarts a `Ready` one as it does a `Running` one;
+  a start or restart that ends at `Ready` is confirmed as one that ends at `Running`, and a rollback restarts (never
+  starts) a `Ready` instance.
 - The bound Incus instance's `devices` and `expanded_devices` are both present and agree. Each device is a `disk`,
   `nic`, `proxy` or `none`.
 - Each NIC is software alone and has no `acceleration` other than `none`. `sriov`, `vdpa`, an empty or unknown value,
@@ -3064,8 +3082,9 @@ whatever its records say, an unsettled boot included. For a local, live replica,
   passes.
 - Neither `config` nor `expanded_config` has a `raw.*` key other than a `raw.lxc` holding only `lxc.no_new_privs=1`.
   Profile-injected raw keys show up in `expanded_config`.
-- The instance carries what Arca wrote from the record. `user.arca.template` names the record's template; an adopted
-  service, made by someone else, is not checked for it. On a container, `raw.lxc` is exactly the value the record
+- The instance carries what Arca wrote from the record. Neither `user.arca.template` nor `user.arca.rawlxc` is
+  present with a value other than a string, on any backend, a virtual machine included. `user.arca.template` names the
+  record's template; an adopted service, made by someone else, is not checked for it. On a container, `raw.lxc` is exactly the value the record
   applies, and `user.arca.rawlxc` is present, with that value, only when the record declares `rawLxc` lines.
 
 A Firecracker replica passes the same record, UUID and unsettled checks, and its devices pass while its jail is
@@ -3076,7 +3095,7 @@ marked or begun between the two reads of its record) while its record, its insta
 the process id, its start time and the whole Incus record are verified unchanged across that I/O. The cgroup signals
 were then read from that verified, unchanged process, and stay what was measured. `kv_cache_usage_pct` needs the boot
 to be the config as well, so it is `missing` with `no_trusted_source` whenever the second read finds the service
-unsettled (a replica verified stopped keeps `not_running`). A record or UUID that changed fails both.
+unsettled (a replica verified `Stopped` keeps `not_running`). A record or UUID that changed fails both.
 
 The `inference` marker is stored on the service's record at create. A reconfigure, or an update `withTemplate`,
 stores the template's marker from the owner's card, where it is a row of its own (`inference: {from, to}`; `from` is

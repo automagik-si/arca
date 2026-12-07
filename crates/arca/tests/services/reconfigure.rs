@@ -1345,3 +1345,139 @@ fn a_reconfigure_whose_read_back_fails_leaves_the_boot_unsettled() {
         "an unverified read back never settles"
     );
 }
+
+/// How many reads of `app`'s instance an approved reconfigure of it makes up to and including its first power read: a
+/// frozen instance is refused at that read, so the refused call's reads end there. The instance is left `Frozen`.
+fn reads_to_power_read(rig: &Rig, key: &common::SkKey) -> u32 {
+    rig.fake.set_instance_status(PROJECT, "app", "Frozen");
+    let proposed = propose(rig, json!({ "name": "app" })).expect("proposed");
+    let before = instance_reads(rig);
+    let refused = approve_and_run(rig, key, &proposed).expect_err("a frozen instance is refused");
+    assert!(
+        format!("{refused:?}").contains("neither running nor stopped"),
+        "{refused:?}"
+    );
+    u32::try_from(instance_reads(rig) - before).expect("a count")
+}
+
+/// Astra round 5 #1: a stopped instance that an ordinary `instance_start` starts after the reconfigure read it stopped
+/// and before its write boots the config from before. The write and its read back succeed, but the boot is not the
+/// config: the mark stays. One still positively stopped after the write settles.
+#[test]
+fn a_stopped_instance_started_while_it_is_reconfigured_keeps_its_boot_unsettled() {
+    let key = common::SkKey::from_seed(72);
+    let rig = node(&key);
+    let mut template = first_template();
+    template["env"]["MODE"] = json!("two");
+    rig.template("app", template.clone());
+    let power_read = reads_to_power_read(&rig, &key);
+    // Stopped at that read; every read after it (the node's write, the read back) finds it started.
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake.started_after_reads(PROJECT, "app", power_read);
+    let done = approve_and_run(&rig, &key, &proposed).expect("applied");
+    assert_eq!(done["restarted"], false, "found stopped: {done}");
+    assert_eq!(done["readBack"]["matches"], true, "{done}");
+    assert_eq!(done["running"], true, "{done}");
+    assert!(
+        done["message"]
+            .as_str()
+            .expect("a message")
+            .contains("started while it was changed"),
+        "{done}"
+    );
+    assert_eq!(instance(&rig, "app")["config"]["environment.MODE"], "two");
+    assert!(
+        boot_unsettled(&rig),
+        "a start between the power read and the write never settles"
+    );
+    let end = fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|line| line["step"] == "read back")
+        .expect("a read back");
+    assert_eq!(end["detail"]["settled"], false, "{end}");
+
+    // Positively stopped before and after the write: the boot is the config from its next start, settled.
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    template["env"]["MODE"] = json!("three");
+    let done = reconfigure_to(&rig, &key, template).expect("applied");
+    assert_eq!(done["restarted"], false, "{done}");
+    assert_eq!(done["running"], false, "{done}");
+    assert!(!boot_unsettled(&rig));
+}
+
+/// Astra round 5 #2: a guest that says it is ready reads `Ready` right after its restart. That restart is confirmed:
+/// no rollback, no second start, and the boot settles.
+#[test]
+fn a_restart_that_reads_back_ready_settles_the_reconfigure_with_no_rollback() {
+    let key = common::SkKey::from_seed(73);
+    let rig = node(&key);
+    rig.fake.ready_after_start(PROJECT, "app");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let mut template = first_template();
+    template["env"]["MODE"] = json!("two");
+    let done = reconfigure_to(&rig, &key, template).expect("the reconfigure runs");
+    assert_eq!(done["reconfigured"], true, "{done}");
+    assert_eq!(done["restarted"], true, "{done}");
+    assert_eq!(done["running"], true, "{done}");
+    assert_eq!(done["readBack"]["matches"], true, "{done}");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string()],
+        "one restart, never a rollback's start"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Ready");
+    assert_eq!(instance(&rig, "app")["config"]["environment.MODE"], "two");
+    assert!(!boot_unsettled(&rig));
+}
+
+/// Astra round 5 #5: the boot mark is taken before the plan makes any secret. When it cannot be written, the call is
+/// refused with nothing written: no secret file, no record, no instance config.
+#[test]
+fn a_reconfigure_whose_boot_mark_cannot_be_written_makes_no_secret() {
+    let key = common::SkKey::from_seed(74);
+    let rig = node(&key);
+    let mut template = first_template();
+    template["secrets"] = json!(["API_KEY", "SESSION_KEY"]);
+    template["generate"] = json!({ "API_KEY": "ak_", "SESSION_KEY": "sk_" });
+    template["env"]["SESSION"] = json!("{{secret:SESSION_KEY}}");
+    rig.template("app", template);
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    // A directory where the boot record goes: its replacement cannot be renamed over it.
+    fs::create_dir(
+        rig.cfg
+            .state_dir
+            .join(arca::boot_unsettled::BOOT_UNSETTLED_FILE),
+    )
+    .expect("the directory");
+    let writes = rig.fake.writes().len();
+    let refused = approve_and_run(&rig, &key, &proposed).expect_err("refused");
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("could not record that its boot is changing")
+            && message.contains("The service was not changed"),
+        "{message}"
+    );
+    assert!(!message.contains("are kept for the next card"), "{message}");
+    assert!(
+        !rig.cfg
+            .state_dir
+            .join("secrets/service-app/session-key")
+            .exists(),
+        "no secret was made"
+    );
+    assert_eq!(rig.fake.writes().len(), writes, "nothing written to Incus");
+    assert!(
+        !rig.service_config("app")
+            .environment
+            .contains_key("SESSION")
+    );
+    assert!(
+        instance(&rig, "app")["config"]
+            .get("environment.SESSION")
+            .is_none()
+    );
+}

@@ -189,13 +189,15 @@ fn network_row(name: &str, kind: &str) -> Value {
     })
 }
 
-/// A running container's full Incus record, with `devices` as both its own and its expanded devices. Its identity (the
-/// UUID and entry mark) is filled in by [`handler`] for the service it belongs to, unless the row names its own.
+/// A running container's full Incus record, with `devices` as both its own and its expanded devices and the `default`
+/// profile. Its identity (the UUID and entry mark) is filled in by [`handler`] for the service it belongs to, unless
+/// the row names its own.
 fn running(devices: Value) -> Value {
     json!({
         "status": "Running", "type": "container",
         "config": {}, "expanded_config": {},
         "devices": devices.clone(), "expanded_devices": devices,
+        "profiles": ["default"],
     })
 }
 
@@ -1576,11 +1578,38 @@ fn cgroup_paths_follow_incus_and_stay_inside_the_tree() {
         "expanded_config",
         "devices",
         "expanded_devices",
+        "profiles",
     ] {
         let mut row = running(json!({}));
         row.as_object_mut().unwrap().remove(key);
         assert_eq!(HostInstance::from_row(&row, &here, &bridged), None, "{key}");
     }
+    // Astra round 5 #3: profiles are a list of names, or nothing verifies: null, another type, a name that is not a
+    // string.
+    for profiles in [
+        json!(null),
+        json!("default"),
+        json!({"default": true}),
+        json!(["default", 7]),
+        json!([null]),
+        json!([["default"]]),
+    ] {
+        let mut row = running(json!({}));
+        row["profiles"] = profiles.clone();
+        assert_eq!(
+            HostInstance::from_row(&row, &here, &bridged),
+            None,
+            "{profiles}"
+        );
+    }
+    // An empty list is a list: a virtual machine may have no profile.
+    let mut bare = running(json!({}));
+    bare["type"] = json!("virtual-machine");
+    bare["profiles"] = json!([]);
+    assert_eq!(
+        HostInstance::from_row(&bare, &here, &bridged).map(|h| h.profiles),
+        Some(Vec::<String>::new())
+    );
     let mut row = with_pid(running(json!({})), 9);
     row["config"]["volatile.uuid"] = json!("u");
     row["config"][KERNEL_ENTRY_KEY] = json!("service-web");
@@ -1590,7 +1619,7 @@ fn cgroup_paths_follow_incus_and_stay_inside_the_tree() {
     assert_eq!(
         HostInstance::from_row(&row, &here, &bridged),
         Some(HostInstance {
-            live: true,
+            power: PowerState::Live,
             kind: "container".into(),
             uuid: Some("u".into()),
             entry: Some("service-web".into()),
@@ -1602,20 +1631,23 @@ fn cgroup_paths_follow_incus_and_stay_inside_the_tree() {
             pid: Some(9),
             devices: Map::new(),
             expanded_devices: Map::new(),
-            profiles: Some(json!(["arca-service"])),
+            profiles: vec!["arca-service".to_string()],
         })
     );
-    for (status, live) in [
-        ("Running", true),
-        ("Ready", true),
-        ("Stopped", false),
-        ("Frozen", false),
-        ("Error", false),
+    for (status, power) in [
+        ("Running", PowerState::Live),
+        ("Ready", PowerState::Live),
+        ("Stopped", PowerState::Stopped),
+        ("Frozen", PowerState::Indeterminate),
+        ("Starting", PowerState::Indeterminate),
+        ("Stopping", PowerState::Indeterminate),
+        ("Error", PowerState::Indeterminate),
+        ("Something", PowerState::Indeterminate),
     ] {
         assert_eq!(
             HostInstance::from_row(&with_status(running(json!({})), status), &here, &bridged)
-                .map(|h| h.live),
-            Some(live),
+                .map(|h| h.power),
+            Some(power),
             "{status}"
         );
     }
@@ -2001,6 +2033,8 @@ fn a_stat_is_read_only_for_its_own_process_id_and_command() {
             format!("05x (init){tail}"),
             "a process id that is not a number",
         ),
+        (format!("05 (init){tail}"), "a zero-padded process id"),
+        (format!("005 (init){tail}"), "a process id padded twice"),
         (format!("5 init){tail}"), "no opening parenthesis"),
         (format!("5init){tail}"), "no space before the command"),
         (format!("5 (init{tail}"), "no closing parenthesis"),
@@ -2077,7 +2111,23 @@ fn a_mark_that_is_not_a_string_is_never_arcas() {
         ));
         let invalid_raw = host(json!({ template: "web", raw: value }));
         assert!(!arca_managed(&invalid_raw, &config, Backend::Container));
+        // Astra round 5: a virtual machine's raw LXC is not compared, but a malformed mark on it is not Arca's either.
+        assert!(!arca_managed(
+            &invalid_raw,
+            &config,
+            Backend::VirtualMachine
+        ));
+        assert!(!arca_managed(
+            &invalid_raw,
+            &adopted,
+            Backend::VirtualMachine
+        ));
     }
+    assert!(arca_managed(
+        &host(json!({ template: "web" })),
+        &config,
+        Backend::VirtualMachine
+    ));
 }
 
 #[test]
@@ -3109,6 +3159,78 @@ fn any_device_or_profile_change_across_the_read_is_another_incarnation() {
         row["signals"]["kv_cache_usage_pct"]["status"],
         "not_applicable"
     );
+}
+
+/// Astra round 5 #3: two records that both lack their profiles, or both hold something other than a list of names,
+/// verify nothing, so neither the cgroup readings nor the KV exemption survive; an empty list is a list.
+#[test]
+fn profiles_that_are_not_a_list_of_names_fail_both_classifications_closed() {
+    let scratch = Scratch::new("profiles");
+    scratch.template("web", false);
+    scratch.cgroup("lxc.payload.arcak-svc_web");
+    scratch.process(821, "0::/lxc.payload.arcak-svc_web\n");
+    let good = with_pid(running(plain_devices()), 821);
+    let mut omitted = good.clone();
+    omitted.as_object_mut().unwrap().remove("profiles");
+    let with = |profiles: Value| {
+        let mut row = good.clone();
+        row["profiles"] = profiles;
+        row
+    };
+    for (what, row) in [
+        ("omitted", omitted),
+        ("null", with(json!(null))),
+        ("a string", with(json!("default"))),
+        ("a number in the list", with(json!(["default", 7]))),
+    ] {
+        // The same incomplete record on both reads: equal, and still nothing verified.
+        let row = one_row(
+            &scratch,
+            "web",
+            FakeHost::default().with("arcak-svc", "web", row),
+        );
+        assert_missing(&row, &CGROUP_SIGNALS, "unreadable");
+        assert_missing(&row, &["kv_cache_usage_pct"], "no_trusted_source");
+        let _ = what;
+    }
+    for profiles in [json!(["default"]), json!([])] {
+        let row = one_row(
+            &scratch,
+            "web",
+            FakeHost::default().with("arcak-svc", "web", with(profiles.clone())),
+        );
+        assert_eq!(
+            row["signals"]["kv_cache_usage_pct"]["status"], "not_applicable",
+            "{profiles}"
+        );
+    }
+}
+
+/// Astra round 5: only `Stopped` is stopped. A frozen container keeps its memory, and an instance starting, stopping or
+/// in error is not verified to hold nothing: `no_trusted_source`, never `not_running`.
+#[test]
+fn an_instance_neither_live_nor_stopped_is_no_trusted_source_never_not_running() {
+    let scratch = Scratch::new("frozen");
+    scratch.template("web", false);
+    scratch.cgroup("lxc.payload.arcak-svc_web");
+    scratch.process(822, "0::/lxc.payload.arcak-svc_web\n");
+    for status in ["Frozen", "Starting", "Stopping", "Error", "Unknown"] {
+        let row = one_row(
+            &scratch,
+            "web",
+            FakeHost::default().with(
+                "arcak-svc",
+                "web",
+                with_status(with_pid(running(plain_devices()), 822), status),
+            ),
+        );
+        assert_missing(&row, &CGROUP_SIGNALS, "no_trusted_source");
+        assert_missing(&row, &["kv_cache_usage_pct"], "no_trusted_source");
+        assert_ne!(
+            row["signals"]["kv_cache_usage_pct"]["reason"], "not_running",
+            "{status}"
+        );
+    }
 }
 
 #[test]

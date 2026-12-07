@@ -1181,12 +1181,29 @@ impl ServiceHandler {
         journal
             .line("begin", true, begin)
             .map_err(|_| said("the update journal could not be written"))?;
+        // Its boot may not be its config from the stop on: marked durably first ([`crate::boot_unsettled`]), before the
+        // secrets the template makes, so nothing (not even a secret) is written when the mark cannot be kept.
+        let Ok(mark) = Mark::take(&self.cfg, &entry.id) else {
+            journal.step(
+                "end",
+                false,
+                json!({ "why": "the boot record was not written", "changedAnything": false }),
+            );
+            return Err(said("Arca could not record that its boot is changing"));
+        };
         // The secrets the template makes are made now, and each hidden value put behind a reference, before anything
-        // is stopped: a plan that moved meanwhile is refused with nothing changed.
+        // is stopped: a plan that moved meanwhile is refused with nothing changed, and the boot as it was before the
+        // mark.
         let template = match &first {
             Some(first) => {
                 let ready = if first.writes {
-                    Some(self.ready_plan(Doing::Update, entries, &config, first, &journal)?)
+                    match self.ready_plan(Doing::Update, entries, &config, first, &journal) {
+                        Ok(ready) => Some(ready),
+                        Err(error) => {
+                            mark.undo();
+                            return Err(error);
+                        }
+                    }
                 } else {
                     None
                 };
@@ -1206,15 +1223,6 @@ impl ServiceHandler {
             config.source["server"]
                 .as_str()
                 .and_then(|server| crate::registry::credential(&self.cfg, server))
-        };
-        // Its boot may not be its config from the stop on: marked durably first ([`crate::boot_unsettled`]).
-        let Ok(mark) = Mark::take(&self.cfg, &entry.id) else {
-            journal.step(
-                "end",
-                false,
-                json!({ "why": "the boot record was not written", "changedAnything": false }),
-            );
-            return Err(said("Arca could not record that its boot is changing"));
         };
         let run = Run {
             handler: self,
@@ -1364,7 +1372,7 @@ impl ServiceHandler {
             let restored = put_back();
             let running = changer
                 .read(&config.project, &config.instance)
-                .map(|state| state.is_running())
+                .map(|state| state.is_live())
                 .unwrap_or(false);
             let started = running
                 || changer
@@ -1425,8 +1433,9 @@ impl ServiceHandler {
                 let restarted = changer
                     .read(&config.project, &config.instance)
                     .and_then(|state| {
-                        // Incus refuses to restart a stopped instance: start it, restart a running one.
-                        let action = if state.is_running() {
+                        // Incus refuses to restart a stopped instance: start it, restart a live one (`Running` or
+                        // `Ready`), which a start would be refused for.
+                        let action = if state.is_live() {
                             StateAction::Restart
                         } else {
                             StateAction::Start
@@ -1477,10 +1486,23 @@ impl ServiceHandler {
             }
             journal.step("health", true, reach.detail(key.seconds));
         }
-        journal.step("end", true, json!({ "noNewPrivileges": wanted }));
-        // Restarted on it and healthy, or positively stopped: the key is the boot's. Nothing else of the config was
-        // read back, so an earlier change's doubt stays.
-        mark.undo();
+        // Found stopped, it was not restarted: an ordinary start between the first read and the write would have booted
+        // the setting from before, so only an instance still positively stopped after the write takes the key at its
+        // next start. Started meanwhile, or not read, it keeps the mark until a later change settles it.
+        let started_meanwhile = !was_running
+            && !changer
+                .read(&config.project, &config.instance)
+                .is_ok_and(|state| state.is_stopped());
+        journal.step(
+            "end",
+            true,
+            json!({ "noNewPrivileges": wanted, "startedMeanwhile": started_meanwhile }),
+        );
+        // Restarted on it and healthy, or positively stopped before and after the write: the key is the boot's. Nothing
+        // else of the config was read back, so an earlier change's doubt stays.
+        if !started_meanwhile {
+            mark.undo();
+        }
         Ok(json!({
             "updated": true,
             "service": name,
@@ -1488,12 +1510,17 @@ impl ServiceHandler {
             "noNewPrivileges": wanted,
             "restarted": was_running,
             "message": format!(
-                "the service now runs {} no-new-privileges, as its template says{}; its image and data were not touched",
+                "the service now runs {} no-new-privileges, as its template says{}; its image and data were not touched{}",
                 if wanted { "with" } else { "without" },
                 if was_running {
                     format!(", and was restarted for it (the restart interrupts it) and {}", reach.success(key.seconds))
                 } else {
                     ", from its next start".to_string()
+                },
+                if started_meanwhile {
+                    "; it was started while it was changed, so it may run the setting from before until it is restarted"
+                } else {
+                    ""
                 },
             ),
         }))
@@ -1859,7 +1886,7 @@ impl Run<'_> {
     }
 
     fn start_again(&self, instance: &mut InstanceState) -> Result<(), Failure> {
-        if self.was_running && !instance.is_running() {
+        if self.was_running && !instance.is_live() {
             self.started(instance)?;
         }
         Ok(())
@@ -1935,7 +1962,7 @@ impl Run<'_> {
             return stays_running(seconds, options.pace, || {
                 self.changer
                     .read(&self.config.project, &self.config.instance)
-                    .is_ok_and(|state| state.is_running())
+                    .is_ok_and(|state| state.is_live())
             });
         };
         let deadline = Instant::now() + Duration::from_secs(seconds);

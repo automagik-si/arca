@@ -6,8 +6,9 @@
 //! settings) marks the service's entry here before its first write, and fails before writing anything when the mark
 //! cannot be kept. The mark is taken off only when the change ends where nothing doubts the boot:
 //!
-//! - [`Mark::settle`]: the change was applied, the instance was found positively stopped or was restarted and read back
-//!   running, and its config read back exactly as applied. The boot is the config, whatever an earlier change left.
+//! - [`Mark::settle`]: the change was applied, the instance was found positively stopped before and after the write
+//!   (an ordinary start in between booted the old config, so it keeps the mark) or was restarted and confirmed live,
+//!   and its config read back exactly as applied. The boot is the config, whatever an earlier change left.
 //! - [`Mark::undo`]: the change wrote nothing that reached the running boot, or it was put back whole and the instance
 //!   restarted on the old config (or left stopped), or it ended well without a whole read back. The entry is as it was
 //!   before the mark: settled only if it was settled then.
@@ -17,12 +18,13 @@
 //! that stopped in the middle (the mark was synced to disk before the first write). It stays until a later change
 //! settles it.
 //!
-//! The file is one JSON object, `{"version": 1, "entries": {"<entry id>": true}, "unlisted": false}`, keyed by the
+//! The file is one JSON object, `{"version": 1, "entries": {"<entry id>": true}, "unlisted": false}`, all three fields
+//! required and no entry id twice, keyed by the
 //! service's entry id, never its name, so two tenants' services of one name never settle each other. It is never
 //! rotated, so other services' activity cannot age a mark out, and reading it costs one small file per call.
 //!
-//! A file that is there and is not a private (`0600`) regular file, cannot be read, is too large or does not parse says
-//! nothing that can be trusted: every entry reads unsettled. The next write over it keeps that doubt (`unlisted: true`,
+//! A file that is there and is not a private (`0600`) regular file, cannot be read, is too large, does not parse, lacks
+//! a field or lists an entry twice says nothing that can be trusted: every entry reads unsettled. The next write over it keeps that doubt (`unlisted: true`,
 //! which every entry not listed takes) and lists each entry settled since with `false`.
 
 use std::collections::BTreeMap;
@@ -34,7 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use arca_kernel::desired::EntryId;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config::NodeConfig;
 
@@ -52,11 +54,41 @@ const VERSION: u32 = 1;
 struct State {
     version: u32,
     /// Each listed entry: `true` while its boot may not be its config, `false` when it was settled after a file that
-    /// could not be trusted (only while `unlisted` is true).
+    /// could not be trusted (only while `unlisted` is true). An entry listed twice makes the whole file untrusted.
+    #[serde(deserialize_with = "entries_once")]
     entries: BTreeMap<String, bool>,
     /// What an entry that is not listed reads: `false`, unless the file was replaced after it could not be trusted.
-    #[serde(default)]
+    /// Required: a file without it cannot say whether the entries it does not list were in doubt.
     unlisted: bool,
+}
+
+/// The `entries` map, refusing an entry id that comes twice: serde's own map keeps the last value, so two contradicting
+/// marks for one entry would read as whichever came last.
+fn entries_once<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, bool>, D::Error> {
+    struct Once;
+    impl<'de> serde::de::Visitor<'de> for Once {
+        type Value = BTreeMap<String, bool>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a map of entry ids to booleans, each id once")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some((entry, unsettled)) = map.next_entry::<String, bool>()? {
+                if entries.insert(entry, unsettled).is_some() {
+                    return Err(serde::de::Error::custom("an entry is listed twice"));
+                }
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_map(Once)
 }
 
 impl State {
@@ -160,6 +192,12 @@ fn set(dir: &Path, entry: &str, unsettled: bool) -> std::io::Result<bool> {
 fn write(dir: &Path, path: &Path, state: &State) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
+    // A file the reader would refuse as too large is never published: the change that needed it does not go on.
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(std::io::Error::other(
+            "the boot record would be larger than a reader accepts",
+        ));
+    }
     let temporary = dir.join(format!(
         ".{BOOT_UNSETTLED_FILE}.{}.{}",
         std::process::id(),
@@ -322,6 +360,9 @@ mod tests {
             r#"{"version":2,"entries":{},"unlisted":false}"#,
             r#"{"version":1,"entries":{"service-a":"yes"}}"#,
             r#"{"version":1,"entries":{},"extra":1}"#,
+            r#"{"version":1,"entries":{},"unlisted":false,"extra":1}"#,
+            r#"{"entries":{},"unlisted":false}"#,
+            r#"{"version":1,"unlisted":false}"#,
         ] {
             private(text, 0o600);
             assert!(unsettled(&cfg, &a), "{text}");
@@ -367,6 +408,55 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).unwrap(),
             serde_json::json!({"version": 1, "entries": {"service-a": false}, "unlisted": true})
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Astra round 5 #4: a version-1 file without `unlisted`, or listing one entry twice, is not trusted: every entry
+    /// reads unsettled, and the next write keeps that doubt for every entry it does not settle.
+    #[test]
+    fn a_file_without_unlisted_or_with_an_entry_twice_is_not_trusted_and_its_doubt_is_kept() {
+        let (dir, cfg) = node("strict");
+        let path = dir.join(BOOT_UNSETTLED_FILE);
+        let (a, b) = (id("service-a"), id("service-b"));
+        for text in [
+            // Without `unlisted`: the entries it does not list could have been in doubt.
+            r#"{"version":1,"entries":{"service-a":false}}"#,
+            // One entry twice, the last saying settled.
+            r#"{"version":1,"entries":{"service-a":true,"service-a":false},"unlisted":false}"#,
+        ] {
+            let _ = fs::remove_file(&path);
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(unsettled(&cfg, &a), "{text}");
+            assert!(unsettled(&cfg, &b), "{text}");
+            // The next write keeps the doubt for every entry but the one it changes.
+            let mark = Mark::take(&cfg, &b).unwrap();
+            assert!(mark.was_unsettled(), "{text}");
+            mark.undo();
+            assert!(unsettled(&cfg, &a), "{text}");
+            assert!(unsettled(&cfg, &b), "{text}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap())
+                    .unwrap(),
+                serde_json::json!({"version": 1, "entries": {}, "unlisted": true}),
+                "{text}"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A record the reader would refuse as too large is never written: the mark fails, and the file is as it was.
+    #[test]
+    fn a_record_too_large_for_the_reader_is_never_written() {
+        let (dir, cfg) = node("cap");
+        let path = dir.join(BOOT_UNSETTLED_FILE);
+        let long = "x".repeat(MAX_BYTES as usize);
+        let before = r#"{"version":1,"entries":{},"unlisted":false}"#;
+        fs::write(&path, before).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Mark::take(&cfg, &id(&long)).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert!(!unsettled(&cfg, &id("service-a")));
         fs::remove_dir_all(dir).unwrap();
     }
 

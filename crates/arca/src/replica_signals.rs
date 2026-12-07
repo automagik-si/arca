@@ -35,8 +35,10 @@
 //!   and in the durable boot record, [`crate::boot_unsettled`]) are the same before and after the host I/O; and either its bound Incus instance
 //!   has complete and consistent device records with no GPU, passthrough, accelerated or unmanaged NIC, host-path or
 //!   malformed disk, or raw LXC/QEMU configuration beyond what the record applies, or its Firecracker jail is verified
-//!   live on this host's cgroup tree. A replica verified stopped (an Incus instance, or an emptied or ended jail) holds
-//!   none: `missing` with `not_running`, unsettled or not. A remote one's is `no_trusted_source`. Anything else is
+//!   live on this host's cgroup tree. A replica verified stopped (an Incus instance whose status is `Stopped`, or an
+//!   emptied or ended jail) holds none: `missing` with `not_running`, unsettled or not. An Incus instance in any other
+//!   state (`Frozen`, `Starting`, `Stopping`, `Error`) may still hold its memory: `no_trusted_source`, as is a remote
+//!   one's. The instance's profiles must read as a list of names both times. Anything else is
 //!   `missing`. A service found unsettled only after the host I/O, with its process and incarnation verified unchanged,
 //!   keeps the cgroup readings of that process and has its KV verdict `no_trusted_source`.
 //! - `prefix_cache_hit_ratio`: always `missing` with `no_trusted_source`. Neither routing nor TTFT proves a hit.
@@ -232,11 +234,33 @@ impl MarkValue {
     }
 }
 
+/// An instance's power, as its Incus status says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerState {
+    /// `Running`, or `Ready` (a running instance whose guest has said it is ready).
+    Live,
+    /// `Stopped`: no process runs, so nothing holds a cache.
+    Stopped,
+    /// Anything else (`Frozen`, `Starting`, `Stopping`, `Error`, a status Arca does not know): a frozen process keeps its
+    /// memory, so this is neither live nor stopped.
+    Indeterminate,
+}
+
+impl PowerState {
+    fn of(status: &str) -> PowerState {
+        match status {
+            "Running" | "Ready" => PowerState::Live,
+            "Stopped" => PowerState::Stopped,
+            _ => PowerState::Indeterminate,
+        }
+    }
+}
+
 /// What the host's Incus record says about one instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostInstance {
-    /// Incus reports it `Running`, or `Ready` (a running instance whose guest has said it is ready).
-    pub live: bool,
+    /// Its power, from its status.
+    pub power: PowerState,
     /// Its `type`: `container` or `virtual-machine`.
     pub kind: String,
     /// Its `volatile.uuid`.
@@ -261,14 +285,15 @@ pub struct HostInstance {
     pub devices: Map<String, Value>,
     /// Its expanded device records (its profiles' included), exactly as Incus gave them.
     pub expanded_devices: Map<String, Value>,
-    /// Its profiles, exactly as Incus gave them.
-    pub profiles: Option<Value>,
+    /// The names of its profiles, in Incus's order (empty when it has none, as a virtual machine may).
+    pub profiles: Vec<String>,
 }
 
 impl HostInstance {
     /// The instance object Incus answers for `GET /1.0/instances/<name>?recursion=1`, from a daemon placed as
-    /// `placement` says. `None` when its status, type, config, expanded config, devices or expanded devices are
-    /// missing, which a real answer always has: a record the host cannot read verifies nothing. `network_type` is how
+    /// `placement` says. `None` when its status, type, config, expanded config, devices, expanded devices or profiles
+    /// (an array of names, empty or not) are missing or malformed, which a real answer never is: a record the host
+    /// cannot read verifies nothing. `network_type` is how
     /// a NIC on a managed network counts by the network's name ([`managed_network_type`]), or `None` when it cannot be
     /// read or is not managed.
     pub fn from_row(
@@ -282,10 +307,17 @@ impl HostInstance {
         let expanded_config = row.get("expanded_config")?.as_object()?;
         let devices = row.get("devices")?.as_object()?;
         let expanded_devices = row.get("expanded_devices")?.as_object()?;
+        // Every profile a name: two records that both lack the list, or both hold something else, are never the same.
+        let profiles = row
+            .get("profiles")?
+            .as_array()?
+            .iter()
+            .map(|profile| profile.as_str().map(str::to_string))
+            .collect::<Option<Vec<String>>>()?;
         let text = |key: &str| config.get(key).and_then(Value::as_str).map(str::to_string);
         let vm = kind == "virtual-machine";
         Some(HostInstance {
-            live: matches!(status, "Running" | "Ready"),
+            power: PowerState::of(status),
             kind: kind.to_string(),
             uuid: text("volatile.uuid"),
             entry: text(KERNEL_ENTRY_KEY),
@@ -307,7 +339,7 @@ impl HostInstance {
                 .and_then(|pid| u32::try_from(pid).ok()),
             devices: devices.clone(),
             expanded_devices: expanded_devices.clone(),
-            profiles: row.get("profiles").cloned(),
+            profiles,
         })
     }
 
@@ -466,15 +498,15 @@ pub struct NodeRecords {
 /// The node's records, read once per call.
 pub type Records = Arc<dyn Fn() -> Result<NodeRecords, CallError> + Send + Sync>;
 
-/// What the kernel holds now of one service that a call selected, read under one kernel lock, with the durable update
-/// journal read after it.
+/// What the kernel holds now of one service that a call selected, read under one kernel lock, with the durable boot
+/// record ([`crate::boot_unsettled`], `service-boot-unsettled.json`) read after it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Recorded {
     /// The UUID of its instance, from the kernel's own journaled create.
     pub uuid: Option<String>,
     /// An update or reconfigure of it is running, was interrupted or failed without putting the old version back (the
-    /// update journal says so), or a plan for it is pending: the instance's config may be ahead of what its running
-    /// process booted with.
+    /// durable boot record, `service-boot-unsettled.json`, says so), or a plan for it is pending: the instance's config
+    /// may be ahead of what its running process booted with.
     pub unsettled: bool,
     /// The service's record as the kernel holds it now (its entry's config), while the entry is an enabled
     /// `arca.service`; `None` once it is gone or disabled.
@@ -788,8 +820,9 @@ impl ReplicaSignals {
     }
 
     /// An Incus replica's reading and KV verdict. The KV verdict is `not_applicable` only for a live instance on this
-    /// host's own trees whose bound reading succeeded: a remote one is `no_trusted_source` and a stopped one
-    /// `not_running`, since neither lets the host check what the running boot applied.
+    /// host's own trees whose bound reading succeeded: a remote one is `no_trusted_source`, a positively stopped one
+    /// `not_running` and one in any other state (frozen, starting, stopping, failed) `no_trusted_source`, since none
+    /// lets the host check what the running boot applied.
     fn observe_incus(
         &self,
         entry: &EntryId,
@@ -819,10 +852,18 @@ impl ReplicaSignals {
                     Err(MissingReason::NoTrustedSource),
                 );
             }
-            Some(_) if !host.live => {
+            // Positively stopped: no process holds a cache.
+            Some(_) if host.power == PowerState::Stopped => {
                 return (
                     missing(MissingReason::NotRunning),
                     Err(MissingReason::NotRunning),
+                );
+            }
+            // Frozen, starting, stopping, failed or unknown: a process may still hold its memory, and none is read.
+            Some(_) if host.power == PowerState::Indeterminate => {
+                return (
+                    missing(MissingReason::NoTrustedSource),
+                    Err(MissingReason::NoTrustedSource),
                 );
             }
             Some(roots) => roots,
@@ -911,9 +952,12 @@ impl ReplicaSignals {
 /// and the mark Arca puts beside declared lines ([`crate::service::RAW_LXC_KEY`]), present exactly when the record
 /// declares lines.
 fn arca_managed(host: &HostInstance, config: &ServiceConfig, backend: Backend) -> bool {
-    // A mark that is not a string is not Arca's, on an adopted service too.
-    let template = host.template != MarkValue::Invalid
-        && (config.adopted || host.template.is(Some(config.template.as_str())));
+    // A mark that is not a string is not Arca's, on an adopted service too, and on any backend: a virtual machine's
+    // raw LXC is not compared, but a malformed mark on it was still not written by Arca.
+    if host.template == MarkValue::Invalid || host.raw_lxc_mark == MarkValue::Invalid {
+        return false;
+    }
+    let template = config.adopted || host.template.is(Some(config.template.as_str()));
     let raw = backend != Backend::Container || {
         let wanted = crate::service::raw_lxc_value(config);
         let mark = wanted.as_deref().filter(|_| !config.raw_lxc.is_empty());
@@ -1144,13 +1188,8 @@ pub fn owned_cgroup(text: &str, payload: &str) -> Option<Vec<String>> {
 /// id. The text must begin with the process id `pid` itself, then a space and the command in parentheses, which may hold
 /// spaces and parentheses of its own: the command ends at the last `)`, and the fields are counted after it.
 fn start_time(stat: &str, pid: u32) -> Option<u64> {
-    let (id, rest) = stat.split_once(" (")?;
-    if id.is_empty()
-        || !id.bytes().all(|byte| byte.is_ascii_digit())
-        || id.parse::<u32>().ok()? != pid
-    {
-        return None;
-    }
+    // The id exactly as the kernel prints it, in canonical decimal: `05` is not `5`.
+    let rest = stat.strip_prefix(&format!("{pid} ("))?;
     let (_, fields) = rest.rsplit_once(')')?;
     fields.split_whitespace().nth(19)?.parse().ok()
 }

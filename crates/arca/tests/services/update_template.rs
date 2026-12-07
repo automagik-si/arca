@@ -952,3 +952,48 @@ fn an_update_with_its_template_settles_the_boot_only_when_its_config_reads_back(
     );
     assert!(unsettled(&rig), "an unverified read back never settles");
 }
+
+/// Astra round 5 #5: an update with its template takes the boot mark before it makes the template's secrets. When the
+/// mark cannot be written, the update is refused with nothing written: no secret file, no stop, no rebuild.
+#[test]
+fn an_update_with_its_template_whose_boot_mark_cannot_be_written_makes_no_secret() {
+    let key = common::SkKey::from_seed(96);
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = node(&up, &key, false);
+    let mut template = second();
+    template["secrets"] = json!(["SESSION_KEY"]);
+    template["generate"] = json!({ "SESSION_KEY": "sk_" });
+    template["env"]["SESSION"] = json!("{{secret:SESSION_KEY}}");
+    rig.template("app", template);
+    let proposed = propose_update(&rig, with_template()).expect("proposed");
+    // A directory where the boot record goes: its replacement cannot be renamed over it.
+    fs::create_dir(
+        rig.cfg
+            .state_dir
+            .join(arca::boot_unsettled::BOOT_UNSETTLED_FILE),
+    )
+    .expect("the directory");
+    let actions = rig.fake.state_actions(PROJECT, "app").len();
+    let refused = approve(&rig, &key, &proposed).expect_err("refused");
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("could not record that its boot is changing")
+            && message.contains("Nothing was changed"),
+        "{message}"
+    );
+    assert!(
+        !rig.cfg
+            .state_dir
+            .join("secrets/service-app/session-key")
+            .exists(),
+        "no secret was made"
+    );
+    assert_eq!(rig.fake.state_actions(PROJECT, "app").len(), actions);
+    assert!(rig.fake.rebuilds(PROJECT, "app").is_empty());
+    assert!(
+        !rig.service_config("app")
+            .environment
+            .contains_key("SESSION")
+    );
+    assert_eq!(instance(&rig)["status"], "Running");
+}
