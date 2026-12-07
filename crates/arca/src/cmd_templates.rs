@@ -43,6 +43,8 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
     "gitlab-runner-pool.sh",
     "gitlab.json",
     "gitlab.sh",
+    "nats-cluster.json",
+    "nats-cluster.sh",
     "nats-primary.json",
     "nats-replica.json",
     "nats-replica.sh",

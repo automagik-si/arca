@@ -1,0 +1,26 @@
+{
+  "name": "nats-cluster",
+  "description": "A NATS 2.14.10 JetStream cluster member with durable storage and a private peer route port. Configure a shared cluster name and route password, a unique server name and the other members' route endpoints. A link gives NATS_URL.",
+  "kind": "oci",
+  "image": "docker.io/library/nats",
+  "digest": "sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e",
+  "entrypoint": ["/bin/sh", "-ec", { "file": "nats-cluster.sh" }, "nats-cluster"],
+  "ports": [4222, 6222, 8222],
+  "health": { "port": 4222 },
+  "data": { "path": "/data", "uid": 0, "gid": 0, "size": "10GiB" },
+  "env": {
+    "NATS_CLUSTER_PASSWORD": "{{secret:NATS_CLUSTER_PASSWORD}}",
+    "NATS_CLUSTER_ROUTES": "{{secret:NATS_CLUSTER_ROUTES}}",
+    "NATS_CLUSTER_NAME": "{{secret:NATS_CLUSTER_NAME}}",
+    "NATS_SERVER_NAME": "{{secret:NATS_SERVER_NAME}}",
+    "NATS_JETSTREAM_DOMAIN": "{{secret:NATS_JETSTREAM_DOMAIN}}",
+    "NATS_NODE_ROLE": "{{secret:NATS_NODE_ROLE}}",
+    "NATS_CLUSTER_ADVERTISE": "{{secret:NATS_CLUSTER_ADVERTISE}}",
+    "NATS_CELL": "{{secret:NATS_CELL}}"
+  },
+  "secrets": ["NATS_CLUSTER_PASSWORD", "NATS_CLUSTER_ROUTES", "NATS_CLUSTER_NAME", "NATS_SERVER_NAME", "NATS_JETSTREAM_DOMAIN", "NATS_NODE_ROLE", "NATS_CLUSTER_ADVERTISE", "NATS_CELL"],
+  "optionalSecrets": ["NATS_CLUSTER_NAME", "NATS_SERVER_NAME", "NATS_JETSTREAM_DOMAIN", "NATS_NODE_ROLE", "NATS_CLUSTER_ADVERTISE", "NATS_CELL"],
+  "provides": { "env": { "NATS_URL": "nats://{{host}}:{{port}}" } },
+  "privatePort": { "port": 6222 },
+  "publishable": false
+}
