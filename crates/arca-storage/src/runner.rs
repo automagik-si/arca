@@ -53,7 +53,15 @@ impl CommandRunner for OsCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, StorageError> {
         if !matches!(
             program,
-            "rbd" | "ceph" | "lvcreate" | "lvremove" | "drbdadm"
+            "rbd"
+                | "ceph"
+                | "lvcreate"
+                | "lvremove"
+                | "drbdadm"
+                | "lvs"
+                | "lvchange"
+                | "dmsetup"
+                | "thin_delta"
         ) || args
             .iter()
             .any(|arg| arg.is_empty() || arg.len() > 4096 || arg.chars().any(char::is_control))

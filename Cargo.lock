@@ -193,6 +193,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "arca-fc-migrate"
+version = "0.91.0"
+dependencies = [
+ "arca-link",
+ "arca-microvm",
+ "arca-runners",
+ "arca-storage",
+ "iroh",
+ "libc",
+ "quick-xml",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tokio",
+]
+
+[[package]]
 name = "arca-hostnet"
 version = "0.91.0"
 dependencies = [

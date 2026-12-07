@@ -9436,3 +9436,39 @@ name and email are absent, the App bot's verified numeric user ID supplies its n
 App change supplies that metadata. The App is created and installed by the owner later; no live installation is part
 of template delivery. An Arca outage longer than the credential lifetime interrupts Git operations until refresh
 resumes; it does not shut down the workspace.
+
+## Planned workspace migration
+
+`arca-fc-migrate` provides the source and destination routines for planned
+Firecracker migrations. Enable dirty page tracking before boot and use a
+compatible Firecracker v1.18 jail on each host. Keep ballooning and memory
+hotplug disabled during migration. Prepare the destination
+network, private UFFD socket, and snapshot drive paths before starting.
+Firecracker briefly pauses for the initial full snapshot and resumes during
+the memory transfer. The final switchover freezes `/data`, sends the dirty
+memory pages and VM state, demotes source storage, and attaches storage at the
+destination with a witness-signed lease. The UFFD pager serves demand faults
+first and fills cold pages in the background. Keep the source snapshot files
+available until the destination confirms that all pages are resident.
+
+The final switchover targets a pause below 80 ms on the storage fabric.
+Measure the initial snapshot pause separately. The reported final pause
+includes the destination's resume acknowledgment. Dirty memory volume,
+storage promotion time, and network latency affect the result.
+
+For a cross-cluster `cluster_move`, use the same framed transfer over a trusted
+storage TCP link or the paired `arca-link` Iroh QUIC protocol
+`arca/fc-migrate/1`. Bind the receiving handler to the expected source peer and
+serialize moves for each volume. The source takes an online Ceph RBD or LVM-Thin snapshot,
+pre-seeds an isolated destination of equal capacity, and sends successive
+dirty extents while the guest runs. For LVM-Thin, access the metadata snapshot
+under `reserve_metadata_snap` and release it after each delta query. Prepare
+the target LV before DRBD gains access to its backing storage.
+
+At cutover, buffer eligible HTTP requests in the retry proxy, freeze source
+writes, and send the final delta. The destination verifies the exact volume
+size and full SHA-256 before it accepts activation. Fence the source before
+the destination attaches under its witness lease. Drain buffered traffic
+after the destination is ready. The checksum reads both complete volumes, so
+include that time when measuring the cutover. If an error leaves source
+ownership uncertain, keep it quiesced until ownership is verified.

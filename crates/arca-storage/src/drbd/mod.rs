@@ -10,9 +10,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-pub use config::{DrbdFenceHandlers, DrbdLvmConfig, DrbdNodeSpec, DrbdVolumeBinding, NvmeThinPool};
+pub use config::{
+    DrbdFenceHandlers, DrbdLvmConfig, DrbdNodeSpec, DrbdVolumeBinding, NvmeThinPool, valid_lv_name,
+};
 
-use config::{Registry, RegistryEntry, resource_name, valid_lv_name};
+use config::{Registry, RegistryEntry, resource_name};
 use netlink::{ConnectionInfo, DrbdClient, DrbdCommand, DrbdReply, NetlinkTransport, PeerInfo};
 
 use crate::{
