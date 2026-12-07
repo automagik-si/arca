@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.91.0 (2026-12-07)
+
+- feat(storage): add witness-fenced Ceph and DRBD backends (#484)
+
 ## 0.90.0 (2026-12-07)
 
 - feat(ha): postgres-autopg PG 18 hot read-replica, DATABASE_READ_URL, and witness-fenced promotion (#482)
