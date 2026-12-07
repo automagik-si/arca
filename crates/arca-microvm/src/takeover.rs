@@ -67,6 +67,29 @@ pub struct TakeoverRollback {
     pub demote: Option<StorageError>,
 }
 
+impl TakeoverRollback {
+    fn stop_jail(
+        command: &impl Fn(WorkspaceCommand) -> Result<String, LaunchError>,
+        id: &str,
+    ) -> Self {
+        Self {
+            kill: command(WorkspaceCommand::Kill(id.into())).err(),
+            clean: command(WorkspaceCommand::Clean(id.into())).err(),
+            demote: None,
+        }
+    }
+
+    fn jail_cleanup_failed(&self) -> bool {
+        self.kill.is_some() || self.clean.is_some()
+    }
+}
+
+impl From<LaunchError> for TakeoverError {
+    fn from(error: LaunchError) -> Self {
+        Self::Launch(error)
+    }
+}
+
 impl fmt::Display for TakeoverError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -82,6 +105,11 @@ impl fmt::Display for TakeoverError {
                 }
                 if let Some(error) = &rollback.clean {
                     write!(f, "; cleaning the jail: {error}")?;
+                }
+                if rollback.jail_cleanup_failed() {
+                    f.write_str(
+                        "; storage demotion skipped because the jail may still hold the device",
+                    )?;
                 }
                 if let Some(error) = &rollback.demote {
                     write!(f, "; demoting storage: {error}")?;
@@ -141,35 +169,56 @@ pub fn execute_takeover_with(
     let storage_attach_ms = elapsed_ms(attach_started);
     let id = plan.workspace_id;
     let command = |command| helper.run(&Command::Workspace(command));
-    let launch = (|| {
+    let launch = (|| -> Result<_, TakeoverError> {
         let vm_started = Instant::now();
         validate_block_device_path(&device).map_err(LaunchError)?;
-        let snapshot = match plan.snapshot_key {
-            Some(key) if snapshot_ready(helper, &key)? => Some(key),
-            _ => None,
-        };
-        let used_snapshot = snapshot.is_some();
-        let launch_command = match snapshot {
-            Some(key) => WorkspaceCommand::Restore {
-                id: id.clone(),
-                key,
-                device: device.clone(),
-                network: plan.network,
-            },
-            None => WorkspaceCommand::BootDevice {
+        let snapshot = plan
+            .snapshot_key
+            .filter(|key| snapshot_ready(helper, key).unwrap_or(false));
+        let restored = snapshot
+            .map(|key| {
+                let answer = command(WorkspaceCommand::Restore {
+                    id: id.clone(),
+                    key,
+                    device: device.clone(),
+                    network: plan.network.clone(),
+                })?;
+                let root = helper_response::<Inspection>(&answer)?.root;
+                restore_from_snapshot_with(vm, &root, &id)?;
+                Ok::<_, LaunchError>(root)
+            })
+            .transpose();
+        let cold_boot = || {
+            let answer = command(WorkspaceCommand::BootDevice {
                 id: id.clone(),
                 kernel: plan.kernel,
                 rootfs: plan.rootfs,
                 device: device.clone(),
                 network: plan.network,
-            },
-        };
-        let root = helper_response::<Inspection>(&command(launch_command)?)?.root;
-        if used_snapshot {
-            restore_from_snapshot_with(vm, &root, &id)?;
-        } else {
+            })?;
+            let root = helper_response::<Inspection>(&answer)?.root;
             crate::boot::boot_with(vm, &root, &id, &plan.identity)?;
-        }
+            Ok::<_, LaunchError>(root)
+        };
+        let (root, used_snapshot) = match restored {
+            Ok(Some(root)) => (root, true),
+            Ok(None) => (cold_boot()?, false),
+            Err(cause) => {
+                let rollback = TakeoverRollback::stop_jail(&command, &id);
+                if rollback.jail_cleanup_failed() {
+                    return Err(TakeoverError::RollbackFailed {
+                        cause: Box::new(cause.into()),
+                        rollback,
+                    });
+                }
+                let root = cold_boot().map_err(|cold_error| {
+                    LaunchError(format!(
+                        "snapshot restore failed: {cause}; cold boot failed: {cold_error}"
+                    ))
+                })?;
+                (root, false)
+            }
+        };
         let vm_launch_ms = elapsed_ms(vm_started);
         let agent_started = Instant::now();
         for request in [
@@ -198,14 +247,13 @@ pub fn execute_takeover_with(
             device,
             timing,
         }),
+        Err(error @ TakeoverError::RollbackFailed { .. }) => Err(error),
         Err(cause) => {
-            let rollback = TakeoverRollback {
-                kill: command(WorkspaceCommand::Kill(id.clone())).err(),
-                clean: command(WorkspaceCommand::Clean(id)).err(),
-                demote: storage.demote_secondary(&plan.volume_id).err(),
-            };
-            let cause = TakeoverError::Launch(cause);
-            if rollback.kill.is_some() || rollback.clean.is_some() || rollback.demote.is_some() {
+            let mut rollback = TakeoverRollback::stop_jail(&command, &id);
+            if !rollback.jail_cleanup_failed() {
+                rollback.demote = storage.demote_secondary(&plan.volume_id).err();
+            }
+            if rollback.jail_cleanup_failed() || rollback.demote.is_some() {
                 return Err(TakeoverError::RollbackFailed {
                     cause: Box::new(cause),
                     rollback,

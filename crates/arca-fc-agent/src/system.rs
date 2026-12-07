@@ -36,6 +36,8 @@ pub const RUNNER_LOG_PATH: &str = "/var/log/arca-job/runner.log";
 /// Where a workspace's identity files live: its read-only root links `/etc/{hostname,hosts,resolv.conf}` here.
 pub const RUN_ETC: &str = "/run/arca-etc";
 const FOLLOW_RECORD: &str = "/data/arca-automagik/follow.json";
+const DATA_SIZE: &str = "/sys/block/vdb/size";
+const PLACEHOLDER_SECTORS: u64 = 8;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,6 +101,8 @@ pub struct SystemGuest {
     machine: Box<dyn Machine>,
     ready: AtomicBool,
     template: bool,
+    has_boot_machine_id: bool,
+    resize_wait: Duration,
     identified: Mutex<bool>,
     child: Mutex<Option<Child>>,
 }
@@ -113,18 +117,14 @@ impl SystemGuest {
     /// The agent of the machine it runs in, in the role its kernel command line names. When the line names no role,
     /// the agent serves nothing: it ends the process rather than guess one.
     pub fn new() -> Self {
-        let cmdline = fs::read_to_string("/proc/cmdline");
-        let template = cmdline.as_ref().is_ok_and(|args| {
-            !args
-                .split_ascii_whitespace()
-                .any(|arg| arg.starts_with("systemd.machine_id="))
-        });
-        match Role::from_kernel(cmdline.map(String::into_bytes)) {
-            Ok(role) => {
-                let mut guest = Self::with(role, Box::new(Host));
-                guest.template = role == Role::Workspace && template;
-                guest
-            }
+        let guest = fs::read_to_string("/proc/cmdline")
+            .map_err(|error| format!("the kernel command line: {error}"))
+            .and_then(|cmdline| {
+                let role = Role::from_kernel(Ok(cmdline.as_bytes().to_vec()))?;
+                Ok(Self::from_cmdline(role, Box::new(Host), &cmdline))
+            });
+        match guest {
+            Ok(guest) => guest,
             Err(error) => {
                 eprintln!("arca-fc-agent: no role, serving nothing: {error}");
                 std::process::exit(1);
@@ -139,8 +139,47 @@ impl SystemGuest {
             machine,
             ready: AtomicBool::new(false),
             template: false,
+            has_boot_machine_id: true,
+            resize_wait: Duration::from_secs(10),
             identified: Mutex::new(false),
             child: Mutex::new(None),
+        }
+    }
+
+    fn from_cmdline(role: Role, machine: Box<dyn Machine>, cmdline: &str) -> Self {
+        let mut args = cmdline.split_ascii_whitespace();
+        let machine_id = args
+            .clone()
+            .filter_map(|arg| arg.strip_prefix("systemd.machine_id="))
+            .next_back();
+        let mut guest = Self::with(role, machine);
+        guest.template = role == Role::Workspace
+            && machine_id.is_none()
+            && args.any(|arg| arg == "arca.snapshot=template");
+        guest.has_boot_machine_id = machine_id.is_some_and(|id| !id.is_empty());
+        guest
+    }
+
+    fn refresh_restored_data(&self) -> Result<(), String> {
+        let deadline = Instant::now() + self.resize_wait;
+        loop {
+            let size = self
+                .machine
+                .read(DATA_SIZE)
+                .ok_or("could not read /sys/block/vdb/size")?;
+            let sectors: u64 = size
+                .trim()
+                .parse()
+                .map_err(|_| "invalid /sys/block/vdb/size")?;
+            if sectors > PLACEHOLDER_SECTORS {
+                // Capacity changes asynchronously and do not invalidate the placeholder's cached blocks.
+                return self.machine.run("blockdev", &["--flushbufs", "/dev/vdb"]);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("timed out waiting for /dev/vdb to resize".into());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
         }
     }
 }
@@ -286,6 +325,9 @@ impl Guest for SystemGuest {
         {
             return Err("a restored workspace must receive its identity before start".into());
         }
+        if self.template {
+            self.refresh_restored_data()?;
+        }
         let machine = self.machine.as_ref();
         machine.create_dir("/run/arca", 0o700)?;
         machine.write(
@@ -350,6 +392,9 @@ impl Guest for SystemGuest {
             .identified
             .lock()
             .map_err(|_| "workspace identity lock")?;
+        if self.role == Role::Workspace && !self.template && !self.has_boot_machine_id {
+            return Err("the workspace booted without its systemd.machine_id=".into());
+        }
         if self.role == Role::Workspace && (!self.template || *identified) {
             let installed = machine.read("/etc/machine-id").unwrap_or_default();
             if !installed.trim().eq_ignore_ascii_case(&identity.machine_id) {
@@ -497,6 +542,7 @@ impl Guest for SystemGuest {
 mod tests {
     use super::*;
     use crate::{Request, Response};
+    use std::collections::VecDeque;
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
 
@@ -507,6 +553,8 @@ mod tests {
         steps: Arc<Mutex<Vec<String>>>,
         /// Units `systemctl is-active` finds inactive; every other unit is active.
         inactive: Arc<Mutex<Vec<&'static str>>>,
+        fail_flush: bool,
+        data_sizes: Arc<Mutex<VecDeque<&'static str>>>,
     }
 
     impl Record {
@@ -537,6 +585,9 @@ mod tests {
         }
         fn run(&self, program: &str, args: &[&str]) -> Result<(), String> {
             self.step(format!("run {program} {}", args.join(" ")));
+            if self.fail_flush && program == "blockdev" {
+                return Err("flush failed".into());
+            }
             match args.last() {
                 Some(unit)
                     if program == "systemctl"
@@ -548,6 +599,12 @@ mod tests {
             }
         }
         fn read(&self, path: &str) -> Option<String> {
+            if path == DATA_SIZE {
+                self.step(format!("read {path}"));
+                if let Some(size) = self.data_sizes.lock().unwrap().pop_front() {
+                    return Some(size.into());
+                }
+            }
             self.files
                 .iter()
                 .find(|(name, _)| *name == path)
@@ -813,9 +870,15 @@ mod tests {
 
     #[test]
     fn a_restored_workspace_installs_its_machine_id_before_starting() {
-        let machine = Record::with_file("/etc/machine-id", "ffffffffffffffffffffffffffffffff\n");
-        let mut guest = guest(Role::Workspace, &machine);
-        guest.template = true;
+        let machine = Record {
+            data_sizes: Arc::new(Mutex::new(VecDeque::from(["8\n", "9\n"]))),
+            ..Record::default()
+        };
+        let guest = SystemGuest::from_cmdline(
+            Role::Workspace,
+            Box::new(machine.clone()),
+            "arca.role=workspace arca.snapshot=template",
+        );
         let start = Request::WorkspaceStart(WorkspaceStart {
             settings: serde_json::json!({}),
             secrets: Default::default(),
@@ -838,8 +901,76 @@ mod tests {
         );
         assert!(
             find("run mount --bind /run/arca-etc/machine-id /etc/machine-id")
-                < find("run /usr/lib/arca/workspace start")
+                < find("read /sys/block/vdb/size")
         );
+        let resize = find("read /sys/block/vdb/size");
+        assert_eq!(
+            &steps[resize..resize + 3],
+            [
+                "read /sys/block/vdb/size",
+                "read /sys/block/vdb/size",
+                "run blockdev --flushbufs /dev/vdb",
+            ]
+        );
+        assert!(
+            find("run blockdev --flushbufs /dev/vdb") < find("run /usr/lib/arca/workspace start")
+        );
+    }
+
+    #[test]
+    fn restored_workspace_refuses_to_start_if_the_data_disk_cannot_be_refreshed() {
+        for (size, fail_flush, error) in [
+            (None, false, "could not read /sys/block/vdb/size"),
+            (Some("invalid"), false, "invalid /sys/block/vdb/size"),
+            (Some("8"), false, "timed out waiting for /dev/vdb to resize"),
+            (Some("9"), true, "flush failed"),
+        ] {
+            let machine = Record {
+                files: size
+                    .into_iter()
+                    .map(|size| (DATA_SIZE, size.into()))
+                    .collect(),
+                fail_flush,
+                ..Record::default()
+            };
+            let mut guest = SystemGuest::from_cmdline(
+                Role::Workspace,
+                Box::new(machine.clone()),
+                "arca.snapshot=template",
+            );
+            guest.resize_wait = Duration::ZERO;
+            *guest.identified.get_mut().unwrap() = true;
+            assert_eq!(
+                guest.workspace_start(&WorkspaceStart {
+                    settings: serde_json::json!({}),
+                    secrets: Default::default(),
+                }),
+                Err(error.into())
+            );
+            let mut expected = vec!["read /sys/block/vdb/size"];
+            if fail_flush {
+                expected.push("run blockdev --flushbufs /dev/vdb");
+            }
+            assert_eq!(machine.steps(), expected);
+        }
+    }
+
+    #[test]
+    fn a_cold_workspace_requires_a_machine_id_argument() {
+        let machine = Record::with_file("/etc/machine-id", PID1_ID);
+        for cmdline in [
+            "arca.role=workspace",
+            "arca.snapshot=template systemd.machine_id=",
+        ] {
+            let guest =
+                SystemGuest::from_cmdline(Role::Workspace, Box::new(machine.clone()), cmdline);
+            assert!(!guest.template);
+            let refused = guest
+                .identity(&identity("192.0.2.10/32", "192.0.2.1"))
+                .unwrap_err();
+            assert!(refused.contains("systemd.machine_id="), "{refused}");
+            assert!(machine.steps().is_empty());
+        }
     }
 
     #[test]

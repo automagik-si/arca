@@ -659,11 +659,12 @@ pub fn cold_boot_with(
 /// The most of Firecracker's log a failure quotes.
 const LOG_QUOTED: u64 = 64 * 1024;
 
-/// Firecracker's log in a jail, for a failure's message: what its FIFO holds now (at most a pipe's 64 KiB), read
-/// without waiting for more and without following a link.
+/// Firecracker's log in a jail: the tail of a regular log or the data buffered in its FIFO,
+/// read without waiting for more and without following a link.
 fn firecracker_log(root: &Path) -> String {
     use rustix::fs::{Mode, OFlags};
-    use std::io::Read as _;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::os::unix::fs::FileTypeExt as _;
     let Ok(fd) = rustix::fs::open(
         root.join(FIRECRACKER_LOG),
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -671,15 +672,28 @@ fn firecracker_log(root: &Path) -> String {
     ) else {
         return String::new();
     };
+    let mut file = std::fs::File::from(fd);
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    if meta.is_file() {
+        if file
+            .seek(SeekFrom::Start(meta.len().saturating_sub(LOG_QUOTED)))
+            .is_err()
+        {
+            return String::new();
+        }
+    } else if !meta.file_type().is_fifo() {
+        return String::new();
+    }
     let mut kept = Vec::new();
     // An empty FIFO with its writer open answers "would block": the end of what it holds.
-    let _ = std::fs::File::from(fd)
-        .take(LOG_QUOTED)
-        .read_to_end(&mut kept);
+    let _ = file.take(LOG_QUOTED).read_to_end(&mut kept);
     String::from_utf8_lossy(&kept).trim().to_string()
 }
 
-fn with_log(root: &Path, error: LaunchError) -> LaunchError {
+/// Adds any available Firecracker diagnostics to an API error.
+pub fn with_log(root: &Path, error: LaunchError) -> LaunchError {
     let log = firecracker_log(root);
     if log.is_empty() {
         error

@@ -13,6 +13,10 @@ const BOOT_ARGS: &str =
 const VCPU: u32 = 2;
 const MEM_MIB: u64 = 4096;
 
+pub(crate) fn template_boot_args() -> String {
+    format!("{BOOT_ARGS} arca.snapshot=template")
+}
+
 pub(crate) fn boot(root: &Path, id: &str, identity: &Identity) -> Result<(), LaunchError> {
     boot_with(&UnixFirecracker, root, id, identity)
 }
@@ -34,5 +38,5 @@ pub(crate) fn boot_template(
     mem_mib: u64,
     tap: &str,
 ) -> Result<(), LaunchError> {
-    boot_vm(vm, root, vcpu, mem_mib, BOOT_ARGS, tap)
+    boot_vm(vm, root, vcpu, mem_mib, &template_boot_args(), tap)
 }

@@ -13,13 +13,13 @@ use std::{
 
 use arca_fc_agent::{Identity, Request, WorkspaceStart};
 use arca_microvm::{
-    snapshot::{GoldenSnapshotSpec, prepare_golden_snapshot},
-    takeover::{TakeoverError, TakeoverPlan, execute_takeover},
+    snapshot::{GoldenSnapshotSpec, UnixFirecracker, prepare_golden_snapshot},
+    takeover::{TakeoverError, TakeoverPlan, execute_takeover, execute_takeover_with},
 };
 use arca_runners::{
     firecracker::helper::{
-        API_SOCKET, Command, Helper, VSOCK_SOCKET, WorkspaceCommand, WorkspaceNetwork,
-        workspace_tap,
+        API_SOCKET, Command, FIRECRACKER_LOG, Helper, VSOCK_SOCKET, WorkspaceCommand,
+        WorkspaceNetwork, workspace_tap,
     },
     launcher::LaunchError,
 };
@@ -208,6 +208,7 @@ struct JailHelper {
     root: PathBuf,
     events: Events,
     ready: bool,
+    fail: Option<&'static str>,
 }
 
 impl Helper for JailHelper {
@@ -217,17 +218,36 @@ impl Helper for JailHelper {
             panic!("expected a workspace command");
         };
         let answer = match command {
+            WorkspaceCommand::SnapshotKey {
+                kernel,
+                rootfs,
+                rootfs_digest,
+                cpus,
+                mib,
+                boot_args,
+            } => {
+                self.events.add("snapshot key");
+                assert_eq!(
+                    (kernel.as_str(), rootfs.as_str(), rootfs_digest.as_str()),
+                    ("kernel", "workspace.ext4", "fixture-rootfs")
+                );
+                assert_eq!((*cpus, *mib), (2, 4096));
+                assert_eq!(
+                    json!(boot_args),
+                    boot_calls("fcwgtemplate", false)[1].2["boot_args"]
+                );
+                json!({ "key": SNAPSHOT })
+            }
             WorkspaceCommand::SnapshotReady { .. } => {
                 self.events.add("snapshot ready?");
+                if self.fail == Some("ready") {
+                    return Err(LaunchError("snapshot readiness failed".into()));
+                }
                 json!({ "ready": self.ready })
             }
             WorkspaceCommand::SnapshotBoot { .. } => {
                 self.events.add("snapshot boot");
                 json!({ "root": self.root, "tap": "fcwgtemplate" })
-            }
-            WorkspaceCommand::SnapshotStop { .. } => {
-                self.events.add("snapshot stop");
-                return Ok(String::new());
             }
             WorkspaceCommand::SnapshotKeep { .. } => {
                 self.events.add("snapshot keep");
@@ -244,6 +264,9 @@ impl Helper for JailHelper {
                 assert_eq!(key, SNAPSHOT);
                 assert_eq!(device, Path::new(DEVICE));
                 self.events.add("restore");
+                if self.fail == Some("restore") {
+                    return Err(LaunchError("restore helper failed".into()));
+                }
                 json!({ "root": self.root })
             }
             WorkspaceCommand::BootDevice { id, device, .. } => {
@@ -255,11 +278,17 @@ impl Helper for JailHelper {
             WorkspaceCommand::Kill(id) => {
                 assert_eq!(id, ID);
                 self.events.add("kill");
+                if self.fail == Some("kill") {
+                    return Err(LaunchError("kill failed".into()));
+                }
                 return Ok(String::new());
             }
             WorkspaceCommand::Clean(id) => {
                 assert_eq!(id, ID);
                 self.events.add("clean");
+                if self.fail == Some("clean") {
+                    return Err(LaunchError("clean failed".into()));
+                }
                 return Ok(String::new());
             }
             other => panic!("unexpected workspace command: {other:?}"),
@@ -316,6 +345,8 @@ fn boot_calls(tap: &str, tenant: bool) -> Vec<Call> {
             " systemd.machine_id={}",
             test_identity().machine_id
         ));
+    } else {
+        args.push_str(" arca.snapshot=template");
     }
     vec![
         ("PUT", "/machine-config", Value::Null),
@@ -393,6 +424,15 @@ async fn read_headers<R: AsyncRead + Unpin>(
 }
 
 fn firecracker_socket(root: &Path, calls: Vec<Call>, events: Events) -> JoinHandle<()> {
+    firecracker_socket_with_error(root, calls, events, None)
+}
+
+fn firecracker_socket_with_error(
+    root: &Path,
+    calls: Vec<Call>,
+    events: Events,
+    failed_call: Option<(&'static str, &'static str)>,
+) -> JoinHandle<()> {
     let listener = UnixListener::bind(root.join(API_SOCKET)).unwrap();
     tokio::spawn(async move {
         for (method, path, expected) in calls {
@@ -414,11 +454,12 @@ fn firecracker_socket(root: &Path, calls: Vec<Call>, events: Events) -> JoinHand
                     assert_eq!(body, expected, "{path}");
                 }
                 events.add(format!("{method} {path}"));
-                stream
-                    .get_mut()
-                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
-                    .await
-                    .unwrap();
+                let response = if failed_call == Some((method, path)) {
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".as_slice()
+                } else {
+                    b"HTTP/1.1 204 No Content\r\n\r\n".as_slice()
+                };
+                stream.get_mut().write_all(response).await.unwrap();
                 break;
             }
         }
@@ -610,6 +651,7 @@ async fn crash_takeover_fences_the_old_writer_and_retries_without_a_502() {
         root: dir.0.clone(),
         events: events.clone(),
         ready: true,
+        fail: None,
     };
     assert!(matches!(
         execute_takeover(survivor.as_ref(), &helper, plan(second.clone(), None)),
@@ -677,6 +719,7 @@ async fn crash_takeover_fences_the_old_writer_and_retries_without_a_502() {
         root: dir.0.clone(),
         events: events.clone(),
         ready: true,
+        fail: None,
     };
     assert!(matches!(
         execute_takeover(survivor.as_ref(), &helper, plan(second, Some(dead_node))),
@@ -713,6 +756,7 @@ async fn golden_boot_only_sends_hello_and_a_missing_snapshot_cold_boots_with_rol
         root: template,
         events: events.clone(),
         ready: false,
+        fail: None,
     };
     let key = tokio::task::spawn_blocking(move || {
         prepare_golden_snapshot(
@@ -735,6 +779,7 @@ async fn golden_boot_only_sends_hello_and_a_missing_snapshot_cold_boots_with_rol
     assert_eq!(
         events.take(),
         [
+            "snapshot key",
             "snapshot ready?",
             "snapshot boot",
             "PUT /machine-config",
@@ -748,7 +793,6 @@ async fn golden_boot_only_sends_hello_and_a_missing_snapshot_cold_boots_with_rol
             "hello",
             "PATCH /vm",
             "PUT /snapshot/create",
-            "snapshot stop",
             "snapshot keep",
         ]
     );
@@ -757,7 +801,7 @@ async fn golden_boot_only_sends_hello_and_a_missing_snapshot_cold_boots_with_rol
     let node = SecretKey::from_bytes(&[3; 32]).public();
     let clock = Arc::new(FakeClock::default());
     let mut storage = Arc::new(witness.storage(node, clock.clone(), events.clone()));
-    for expected_epoch in 0..3 {
+    for expected_epoch in 0..4 {
         let lease = witness.claim(node, expected_epoch, None, 10_000);
         clock.set(lease.issued_at_ms);
         let root = dir.0.join(format!("fallback-{expected_epoch}"));
@@ -767,6 +811,7 @@ async fn golden_boot_only_sends_hello_and_a_missing_snapshot_cold_boots_with_rol
             root: root.clone(),
             events: events.clone(),
             ready: false,
+            fail: (expected_epoch == 3).then_some("kill"),
         };
         if expected_epoch == 2 {
             Arc::get_mut(&mut storage).unwrap().fail_demote = true;
@@ -783,7 +828,6 @@ async fn golden_boot_only_sends_hello_and_a_missing_snapshot_cold_boots_with_rol
             result
         } else {
             tokio::task::spawn_blocking(move || {
-                use arca_microvm::{snapshot::UnixFirecracker, takeover::execute_takeover_with};
                 let mut expected = agent_requests().into_iter();
                 execute_takeover_with(
                     storage.as_ref(),
@@ -828,7 +872,7 @@ async fn golden_boot_only_sends_hello_and_a_missing_snapshot_cold_boots_with_rol
                 );
                 expected.extend(["kill", "clean", "demote"]);
             }
-            _ => {
+            2 => {
                 let Err(TakeoverError::RollbackFailed { cause, rollback }) = result else {
                     panic!("expected a rollback failure");
                 };
@@ -841,7 +885,150 @@ async fn golden_boot_only_sends_hello_and_a_missing_snapshot_cold_boots_with_rol
                 ));
                 expected.extend(["kill", "clean", "demote"]);
             }
+            _ => {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(&error, TakeoverError::RollbackFailed { rollback, .. }
+                    if rollback.kill.is_some() && rollback.demote.is_none())
+                );
+                assert!(error.to_string().contains("jail may still hold the device"));
+                expected.extend(["kill", "clean"]);
+            }
         }
         assert_eq!(events.take(), expected);
+    }
+}
+
+#[tokio::test]
+async fn snapshot_errors_fall_back_to_the_already_attached_device() {
+    for (helper_failure, api_failure) in [
+        (Some("ready"), None),
+        (Some("restore"), None),
+        (None, Some(("PUT", "/snapshot/load"))),
+        (None, Some(("PATCH", "/drives/data"))),
+        (None, Some(("PATCH", "/vm"))),
+    ] {
+        let dir = TestDir::new();
+        let events = Events::default();
+        let witness = Witness::new(&dir.0);
+        let node = SecretKey::from_bytes(&[4; 32]).public();
+        let lease = witness.claim(node, 0, None, 10_000);
+        let clock = Arc::new(FakeClock::default());
+        clock.set(lease.issued_at_ms);
+        let storage = witness.storage(node, clock, events.clone());
+        let helper = JailHelper {
+            root: dir.0.clone(),
+            events: events.clone(),
+            ready: true,
+            fail: helper_failure,
+        };
+        let mut calls = Vec::new();
+        let mut expected = vec!["attach".to_owned(), "snapshot ready?".into()];
+        if helper_failure != Some("ready") {
+            expected.push("restore".into());
+            if let Some(failure) = api_failure {
+                for (method, path, body) in restore_calls() {
+                    calls.push((method, path, body));
+                    expected.push(format!("{method} {path}"));
+                    if (method, path) == failure {
+                        break;
+                    }
+                }
+            }
+            expected.extend(["kill".into(), "clean".into()]);
+        }
+        expected.push("boot device".into());
+        let cold = boot_calls(&workspace_tap(ID), true);
+        expected.extend(
+            cold.iter()
+                .map(|(method, path, _)| format!("{method} {path}")),
+        );
+        calls.extend(cold);
+        let fc = firecracker_socket_with_error(&dir.0, calls, events.clone(), api_failure);
+        let guest = guest_socket(&dir.0, agent_requests(), events.clone(), || {});
+        expected
+            .extend(["hello", "identity", "workspace start", "workspace ready"].map(String::from));
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            execute_takeover(&storage, &helper, plan(lease, None)).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(!outcome.timing.used_snapshot);
+        assert_eq!(outcome.device, Path::new(DEVICE));
+        fc.await.unwrap();
+        guest.await.unwrap();
+        assert_eq!(events.take(), expected);
+    }
+}
+
+#[tokio::test]
+async fn failed_restore_cleanup_prevents_cold_boot_and_storage_demotion() {
+    for failed_cleanup in ["kill", "clean"] {
+        let dir = TestDir::new();
+        let events = Events::default();
+        let witness = Witness::new(&dir.0);
+        let node = SecretKey::from_bytes(&[5; 32]).public();
+        let lease = witness.claim(node, 0, None, 10_000);
+        let clock = Arc::new(FakeClock::default());
+        clock.set(lease.issued_at_ms);
+        let storage = witness.storage(node, clock, events.clone());
+        let helper = JailHelper {
+            root: dir.0.clone(),
+            events: events.clone(),
+            ready: true,
+            fail: Some(failed_cleanup),
+        };
+        let mut log = b"old diagnostic\n".to_vec();
+        log.extend(vec![b' '; 64 * 1024]);
+        log.extend(b"snapshot incompatibility\n");
+        fs::write(dir.0.join(FIRECRACKER_LOG), log).unwrap();
+        let fc = firecracker_socket_with_error(
+            &dir.0,
+            vec![restore_calls().remove(0)],
+            events.clone(),
+            Some(("PUT", "/snapshot/load")),
+        );
+
+        let error = tokio::task::spawn_blocking(move || {
+            execute_takeover_with(
+                &storage,
+                &helper,
+                plan(lease, None),
+                &UnixFirecracker,
+                |_, _| panic!("the failed restore must never reach the guest"),
+            )
+            .unwrap_err()
+        })
+        .await
+        .unwrap();
+        fc.await.unwrap();
+        assert!(
+            matches!(&error, TakeoverError::RollbackFailed { rollback, .. }
+            if rollback.kill.is_some() == (failed_cleanup == "kill")
+            && rollback.clean.is_some() == (failed_cleanup == "clean")
+            && rollback.demote.is_none())
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("Firecracker logged: snapshot incompatibility"),
+            "{message}"
+        );
+        assert!(!message.contains("old diagnostic"), "{message}");
+        assert!(
+            message.contains("jail may still hold the device"),
+            "{message}"
+        );
+        assert_eq!(
+            events.take(),
+            [
+                "attach",
+                "snapshot ready?",
+                "restore",
+                "PUT /snapshot/load",
+                "kill",
+                "clean"
+            ]
+        );
     }
 }

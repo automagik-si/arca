@@ -5,6 +5,13 @@ use std::os::unix::fs::OpenOptionsExt as _;
 
 const FILES: [&str; 3] = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY];
 const TAP_MARK: &str = "arca-snapshot-tap";
+// Bump when the workspace template or restore device layout changes.
+const DEVICE_SCHEMA: &str = "arca-workspace-devices/1";
+
+pub(super) fn key(mut inputs: KeyInputs, rootfs_digest: &str) -> String {
+    inputs.boot = json!([DEVICE_SCHEMA, rootfs_digest, inputs.boot]).to_string();
+    key_of(&inputs)
+}
 
 fn jail_name(key: &str) -> String {
     // Runner names require a hyphen, and live workspaces start with ws-.
@@ -16,7 +23,7 @@ fn tap_name(jail: &str) -> String {
 }
 
 fn store(settings: &Settings) -> PathBuf {
-    settings.store.join("workspace")
+    settings.store.join("workspace.golden")
 }
 
 fn regular(path: &Path) -> Result<fs::Metadata, String> {
@@ -96,11 +103,9 @@ fn setup_tap(settings: &Settings, jail: &Path, tap: &str, uid: u32) -> Result<()
     if Path::new(NET_DEVICES).join(tap).exists() {
         return Err(format!("workspace snapshot tap {tap} already exists"));
     }
+    // Record ownership before creating the tap so recovery can clean it after a partial start.
+    fs::write(jail.join(TAP_MARK), []).map_err(|error| error.to_string())?;
     add_tap(tap, uid, settings.gid)?;
-    if let Err(error) = fs::write(jail.join(TAP_MARK), []) {
-        let _ = sh(IP, &["link", "del", tap]);
-        return Err(error.to_string());
-    }
     with_input(
         "nft",
         &["-f", "-"],
@@ -139,12 +144,12 @@ pub(super) fn boot(
     rootfs: &str,
 ) -> Result<String, String> {
     let name = jail_name(key);
-    let (root, _lock) = new_jail(settings, MARK, &name)?;
+    let cgroups = Path::new(CGROUPS);
+    let (root, _lock) = new_build_jail(settings, cgroups, &name)?;
     let jail = settings.jail(&name);
     // The original workspace UID is reserved and is never used by a tenant jail.
     let uid = settings.uid_base + JAIL_USERS;
     let tap = tap_name(&name);
-    let cgroups = Path::new(CGROUPS);
     let prepared = (|| {
         install_cold_images(settings, &root, kernel, rootfs)?;
         let disk = root.join(DATA_DISK);
@@ -177,6 +182,53 @@ pub(super) fn boot(
         );
     }
     Ok(json!({ "root": root, "tap": tap }).to_string())
+}
+
+fn new_build_jail(
+    settings: &Settings,
+    cgroups: &Path,
+    name: &str,
+) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
+    let jail = settings.jail(name);
+    if let Some(_lock) = lock_jail(&jail)? {
+        marked(&jail)?;
+        if !processes(cgroups, &cgroup(cgroups, name))?.is_empty() {
+            return Err(format!("workspace snapshot jail {name} is still running"));
+        }
+        recover_legacy_tap_mark(settings, &jail, name, Path::new(NET_DEVICES))?;
+        end_locked(settings, cgroups, Path::new(NET_DEVICES), IP, MARK, name)?;
+    }
+    new_jail(settings, MARK, name)
+}
+
+fn recover_legacy_tap_mark(
+    settings: &Settings,
+    jail: &Path,
+    name: &str,
+    net: &Path,
+) -> Result<(), String> {
+    let _lock = start_lock(settings)?;
+    let mark = jail.join(TAP_MARK);
+    let tap = tap_name(name);
+    if mark.exists() || !net.join(&tap).exists() {
+        return Ok(());
+    }
+    // Older builds created the tap before writing the mark. Only reclaim a tap
+    // from that window when no other golden jail could have claimed its tag.
+    let parent = jail.parent().ok_or("a jail has a parent folder")?;
+    for sibling in fs::read_dir(parent).map_err(|error| error.to_string())? {
+        let sibling = sibling.map_err(|error| error.to_string())?;
+        let sibling_name = sibling.file_name();
+        let Some(sibling_name) = sibling_name.to_str() else {
+            continue;
+        };
+        if sibling_name != name && is_snapshot_jail(sibling_name) && tap_name(sibling_name) == tap {
+            return Err(format!(
+                "workspace snapshot tap {tap} may belong to {sibling_name}"
+            ));
+        }
+    }
+    fs::write(mark, []).map_err(|error| error.to_string())
 }
 
 pub(super) fn is_snapshot_jail(name: &str) -> bool {
@@ -222,9 +274,9 @@ pub(super) fn keep(settings: &Settings, key: &str) -> Result<String, String> {
         lock_jail(&jail)?.ok_or_else(|| format!("workspace snapshot jail {name} is missing"))?;
     marked(&jail)?;
     let cgroups = Path::new(CGROUPS);
-    if !processes(cgroups, &cgroup(cgroups, &name))?.is_empty() {
-        return Err(format!("workspace snapshot jail {name} is still running"));
-    }
+    // Stop and publish under one jail lock. A competing build cannot mistake a
+    // successfully captured snapshot for a crashed jail between these steps.
+    end_cgroup(cgroups, &cgroup(cgroups, &name))?;
     let root = jail.join("root");
     for file in FILES {
         regular(&root.join(file))?;
@@ -303,6 +355,156 @@ pub(super) fn prune(settings: &Settings, keep: &[String]) -> Result<String, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settings(test: &str) -> Settings {
+        let dir = std::env::temp_dir().join(format!("ws-snapshot-{test}-{}", std::process::id()));
+        Settings {
+            firecracker: dir.join("firecracker"),
+            jailer: dir.join("jailer"),
+            jails: dir.join("jails"),
+            store: dir.join("store"),
+            images: dir.join("images"),
+            uid_base: 1000,
+            gid: rustix::process::getegid().as_raw(),
+        }
+    }
+
+    #[test]
+    fn snapshot_key_changes_with_each_compatibility_input() {
+        let inputs = KeyInputs {
+            firecracker: "firecracker:123:456".into(),
+            kernel: "vmlinux:123:456".into(),
+            rootfs: "rootfs.ext4:123:456".into(),
+            cpus: 2,
+            mib: 4096,
+            host_kernel: "5.10.1".into(),
+            cpu: host_cpu("model name: Test CPU\nmicrocode: 1\nflags: fpu\n"),
+            boot: "arca.role=workspace arca.snapshot=template".into(),
+        };
+        let base = key(inputs.clone(), "rootfs-digest");
+        for changed in [
+            KeyInputs {
+                firecracker: "firecracker:123:789".into(),
+                ..inputs.clone()
+            },
+            KeyInputs {
+                kernel: "vmlinux:123:789".into(),
+                ..inputs.clone()
+            },
+            KeyInputs {
+                rootfs: "rootfs.ext4:123:789".into(),
+                ..inputs.clone()
+            },
+            KeyInputs {
+                cpus: 4,
+                ..inputs.clone()
+            },
+            KeyInputs {
+                mib: 2048,
+                ..inputs.clone()
+            },
+            KeyInputs {
+                host_kernel: "5.10.2".into(),
+                ..inputs.clone()
+            },
+            KeyInputs {
+                cpu: host_cpu("model name: Test CPU\nmicrocode: 2\nflags: fpu\n"),
+                ..inputs.clone()
+            },
+            KeyInputs {
+                cpu: host_cpu("model name: Test CPU\nmicrocode: 1\nflags: fpu sse\n"),
+                ..inputs.clone()
+            },
+            KeyInputs {
+                boot: format!("{} debug", inputs.boot),
+                ..inputs.clone()
+            },
+        ] {
+            assert_ne!(base, key(changed, "rootfs-digest"));
+        }
+        assert_ne!(base, key(inputs, "another-rootfs-digest"));
+    }
+
+    #[test]
+    fn golden_ready_and_prune_are_disjoint_from_runner_pools() {
+        assert!(pool_ok("workspace").is_ok());
+        assert!(pool_ok("workspace.golden").is_err());
+        let settings = settings("store");
+        fs::create_dir_all(&settings.jails).unwrap();
+        let key = "0123456789abcdef";
+        let runner = settings.store.join("workspace").join(key);
+        let golden = settings.store.join("workspace.golden").join(key);
+        for class in [&runner, &golden] {
+            folder(class, FOLDER_MODE).unwrap();
+            for file in FILES {
+                let path = class.join(file);
+                fs::write(&path, "snapshot fixture").unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+            }
+        }
+        assert_eq!(
+            ready(&settings, key).unwrap(),
+            json!({ "ready": true }).to_string()
+        );
+        assert_eq!(
+            prune(&settings, &[]).unwrap(),
+            json!({ "removed": [key] }).to_string()
+        );
+        assert!(runner.is_dir());
+        assert!(!golden.exists());
+        assert_eq!(
+            ready(&settings, key).unwrap(),
+            json!({ "ready": false }).to_string()
+        );
+        fs::remove_dir_all(settings.store.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_new_build_replaces_a_dead_golden_jail_but_leaves_a_running_one() {
+        let settings = settings("recover");
+        let cgroups = settings.jails.with_file_name("cgroups");
+        fs::create_dir_all(&settings.jails).unwrap();
+        fs::create_dir_all(&cgroups).unwrap();
+        fs::write(cgroups.join("cgroup.controllers"), "memory").unwrap();
+        let name = jail_name("0123456789abcdef");
+        let (root, lock) = new_jail(&settings, MARK, &name).unwrap();
+        fs::write(root.join("stale-build"), "stale").unwrap();
+        drop(lock);
+
+        let group = cgroup(&cgroups, &name);
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.procs"), "42\n").unwrap();
+        assert!(
+            new_build_jail(&settings, &cgroups, &name)
+                .unwrap_err()
+                .contains("still running")
+        );
+        assert!(root.join("stale-build").exists());
+
+        fs::remove_dir_all(&group).unwrap();
+        let (new_root, _lock) = new_build_jail(&settings, &cgroups, &name).unwrap();
+        assert_eq!(new_root, root);
+        assert!(!new_root.join("stale-build").exists());
+        marked(&settings.jail(&name)).unwrap();
+        fs::remove_dir_all(settings.jails.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_stale_legacy_build_recovers_its_unmarked_tap() {
+        let settings = settings("legacy-tap");
+        fs::create_dir_all(&settings.jails).unwrap();
+        let net = settings.jails.with_file_name("net");
+        fs::create_dir_all(&net).unwrap();
+        let name = jail_name("0123456789abcdef");
+        let (_, _lock) = new_jail(&settings, MARK, &name).unwrap();
+        let jail = settings.jail(&name);
+        recover_legacy_tap_mark(&settings, &jail, &name, &net).unwrap();
+        assert!(!jail.join(TAP_MARK).exists());
+        fs::write(net.join(tap_name(&name)), []).unwrap();
+        recover_legacy_tap_mark(&settings, &jail, &name, &net).unwrap();
+        assert!(jail.join(TAP_MARK).is_file());
+        fs::remove_dir_all(settings.jails.parent().unwrap()).unwrap();
+    }
 
     #[test]
     fn a_snapshot_class_requires_three_protected_nonempty_regular_files() {

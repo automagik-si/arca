@@ -41,6 +41,14 @@ pub enum WorkspaceCommand {
         device: PathBuf,
         network: WorkspaceNetwork,
     },
+    SnapshotKey {
+        kernel: String,
+        rootfs: String,
+        rootfs_digest: String,
+        cpus: u32,
+        mib: u64,
+        boot_args: String,
+    },
     SnapshotBoot {
         key: String,
         kernel: String,
@@ -153,6 +161,14 @@ impl WorkspaceCommand {
                 device: device(disk)?,
                 network: network(net)?,
             },
+            ["snapshot-key", kernel, rootfs, digest, cpus, mib, boot_args] => Self::SnapshotKey {
+                kernel: file_ok(kernel)?,
+                rootfs: file_ok(rootfs)?,
+                rootfs_digest: (*digest).into(),
+                cpus: number(cpus, "CPU count")?,
+                mib: number(mib, "memory size")?,
+                boot_args: (*boot_args).into(),
+            },
             ["snapshot-boot", key, kernel, rootfs] => Self::SnapshotBoot {
                 key: key_ok(key)?,
                 kernel: file_ok(kernel)?,
@@ -225,6 +241,22 @@ impl WorkspaceCommand {
                 words.extend([key.clone(), device_arg(device), json!(network).to_string()]);
                 words
             }
+            Self::SnapshotKey {
+                kernel,
+                rootfs,
+                rootfs_digest,
+                cpus,
+                mib,
+                boot_args,
+            } => vec![
+                "snapshot-key".into(),
+                kernel.clone(),
+                rootfs.clone(),
+                rootfs_digest.clone(),
+                cpus.to_string(),
+                mib.to_string(),
+                boot_args.clone(),
+            ],
             Self::SnapshotBoot {
                 key,
                 kernel,
@@ -744,11 +776,21 @@ fn launch_external(
     if fs::symlink_metadata(settings.jail(&name)).is_ok() {
         return Err(format!("the jail {name} exists already"));
     }
-    ownership.set(DiskOwner::Backend)?;
     let rdev = external_rdev(device)?;
+    ownership.set(DiskOwner::Backend)?;
     let (root, _lock) = new_jail(settings, MARK, &name)?;
-    install_images(&root)?;
-    launch(settings, &root, id, net, rdev)?;
+    if let Err(cause) = install_images(&root) {
+        return Err(unmade(&settings.jail(&name), cause));
+    }
+    if let Err(cause) = launch(settings, &root, id, net, rdev) {
+        let cgroups = Path::new(CGROUPS);
+        return Err(
+            match end_locked(settings, cgroups, Path::new(NET_DEVICES), IP, MARK, &name) {
+                Ok(()) => cause,
+                Err(cleanup) => format!("{cause}; cleaning workspace jail: {cleanup}"),
+            },
+        );
+    }
     Ok(json!({ "root": root }).to_string())
 }
 
@@ -857,6 +899,17 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
         } => launch_external(settings, id, device, network, |root| {
             snapshot::install(settings, key, root)
         }),
+        WorkspaceCommand::SnapshotKey {
+            kernel,
+            rootfs,
+            rootfs_digest,
+            cpus,
+            mib,
+            boot_args,
+        } => {
+            let inputs = key_inputs(settings, kernel, rootfs, *cpus, *mib, boot_args)?;
+            Ok(json!({ "key": snapshot::key(inputs, rootfs_digest) }).to_string())
+        }
         WorkspaceCommand::SnapshotBoot {
             key,
             kernel,
@@ -942,6 +995,43 @@ mod tests {
             assert!(validate_block_device_path(Path::new(bad)).is_err(), "{bad}");
         }
         assert!(external_rdev(Path::new("/dev/null")).is_err());
+    }
+
+    #[test]
+    fn invalid_external_device_preserves_helper_ownership_and_leaves_no_jail() {
+        let dir = std::env::temp_dir().join(format!("ws-invalid-device-{}", std::process::id()));
+        let settings = Settings {
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            jails: dir.join("jails"),
+            store: dir.join("store"),
+            images: dir.join("images"),
+            uid_base: 1000,
+            gid: 1000,
+        };
+        let id = "svc_0123456789abcdef0123456789abcdef";
+        DiskOwnership::lock(&settings, id)
+            .unwrap()
+            .set(DiskOwner::Helper)
+            .unwrap();
+        let net = WorkspaceNetwork {
+            address: "192.0.2.2".parse().unwrap(),
+            dns: "192.0.2.53".parse().unwrap(),
+            ingress: vec![],
+            egress: vec![],
+        };
+        assert!(
+            launch_external(&settings, id, Path::new("/dev/null"), &net, |_| {
+                panic!("an invalid device must be rejected before installing images")
+            })
+            .is_err()
+        );
+        assert!(matches!(
+            DiskOwnership::lock(&settings, id).unwrap().owner(),
+            Ok(Some(DiskOwner::Helper))
+        ));
+        assert!(!settings.jail(&name(id)).exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

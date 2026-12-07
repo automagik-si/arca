@@ -358,7 +358,8 @@ fn name_ok(pool: &str, name: &str) -> Result<String, String> {
     }
 }
 
-fn key_ok(key: &str) -> Result<String, String> {
+/// Validates a snapshot key for use as a single path component.
+pub fn key_ok(key: &str) -> Result<String, String> {
     if key.len() == 16
         && key
             .bytes()

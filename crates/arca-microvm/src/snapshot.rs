@@ -6,32 +6,34 @@ use std::time::Duration;
 use arca_fc_agent::Request;
 use arca_runners::firecracker::helper::{
     API_SOCKET, Command, DATA_DISK, Helper, SNAPSHOT_MEMORY, SNAPSHOT_STATE, WorkspaceCommand,
-    workspace_tap,
+    key_ok, workspace_tap,
 };
-use arca_runners::firecracker::{api, cold_boot_with};
+use arca_runners::firecracker::{api, cold_boot_with, with_log};
 use arca_runners::launcher::LaunchError;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
 /// The helper's 16-digit lowercase hexadecimal snapshot key.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GoldenSnapshotKey(String);
 
 impl GoldenSnapshotKey {
-    pub fn new(kernel: &str, rootfs: &str, rootfs_digest: &str, vcpu: u32, mem_mib: u64) -> Self {
-        let mut hash = Sha256::new();
-        hash.update(b"arca-workspace-snapshot-v1\0");
-        for field in [kernel, rootfs, rootfs_digest] {
-            hash.update((field.len() as u64).to_be_bytes());
-            hash.update(field.as_bytes());
+    /// The key on the helper's host, using the same boot arguments as template creation.
+    pub fn new(helper: &dyn Helper, spec: &GoldenSnapshotSpec<'_>) -> Result<Self, LaunchError> {
+        #[derive(Deserialize)]
+        struct Answer {
+            key: String,
         }
-        hash.update(vcpu.to_be_bytes());
-        hash.update(mem_mib.to_be_bytes());
-        Self(format!(
-            "{:016x}",
-            u64::from_be_bytes(hash.finalize()[..8].try_into().expect("SHA-256 prefix"))
-        ))
+        let answer = helper.run(&Command::Workspace(WorkspaceCommand::SnapshotKey {
+            kernel: spec.kernel.into(),
+            rootfs: spec.rootfs.into(),
+            rootfs_digest: spec.rootfs_digest.into(),
+            cpus: spec.vcpu,
+            mib: spec.mem_mib,
+            boot_args: crate::boot::template_boot_args(),
+        }))?;
+        let Answer { key } = helper_response(&answer)?;
+        key_ok(&key).map(Self).map_err(LaunchError)
     }
 
     pub fn as_str(&self) -> &str {
@@ -58,6 +60,7 @@ pub struct UnixFirecracker;
 impl FirecrackerApi for UnixFirecracker {
     fn wait(&self, root: &Path) -> Result<(), LaunchError> {
         api::wait_socket(&root.join(API_SOCKET), Duration::from_secs(10))
+            .map_err(|error| with_log(root, error))
     }
 
     fn call(&self, root: &Path, method: &str, path: &str, body: Value) -> Result<(), LaunchError> {
@@ -66,7 +69,9 @@ impl FirecrackerApi for UnixFirecracker {
         } else {
             api::CALL_TIMEOUT
         };
-        api::call_waiting(&root.join(API_SOCKET), method, path, Some(&body), timeout).map(|_| ())
+        api::call_waiting(&root.join(API_SOCKET), method, path, Some(&body), timeout)
+            .map(|_| ())
+            .map_err(|error| with_log(root, error))
     }
 }
 
@@ -108,13 +113,7 @@ pub fn prepare_golden_snapshot_with(
     vm: &dyn FirecrackerApi,
     hello: impl FnOnce(&Path, &Request) -> Result<(), LaunchError>,
 ) -> Result<GoldenSnapshotKey, LaunchError> {
-    let key = GoldenSnapshotKey::new(
-        spec.kernel,
-        spec.rootfs,
-        spec.rootfs_digest,
-        spec.vcpu,
-        spec.mem_mib,
-    );
+    let key = GoldenSnapshotKey::new(helper, spec)?;
     if snapshot_ready(helper, key.as_str())? {
         return Ok(key);
     }
@@ -141,7 +140,6 @@ pub fn prepare_golden_snapshot_with(
                 "mem_file_path": SNAPSHOT_MEMORY,
             }),
         )?;
-        command(WorkspaceCommand::SnapshotStop { key: key.0.clone() })?;
         command(WorkspaceCommand::SnapshotKeep { key: key.0.clone() })?;
         Ok(())
     })();
@@ -207,27 +205,4 @@ pub(crate) fn helper_response<T: serde::de::DeserializeOwned>(
 ) -> Result<T, LaunchError> {
     serde_json::from_str(answer)
         .map_err(|err| LaunchError(format!("workspace helper response: {err}")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshot_key_covers_every_input() {
-        let key = GoldenSnapshotKey::new("kernel", "rootfs", "digest", 2, 4096);
-        assert_eq!(
-            key,
-            GoldenSnapshotKey::new("kernel", "rootfs", "digest", 2, 4096)
-        );
-        for different in [
-            GoldenSnapshotKey::new("kernel2", "rootfs", "digest", 2, 4096),
-            GoldenSnapshotKey::new("kernel", "rootfs2", "digest", 2, 4096),
-            GoldenSnapshotKey::new("kernel", "rootfs", "digest2", 2, 4096),
-            GoldenSnapshotKey::new("kernel", "rootfs", "digest", 4, 4096),
-            GoldenSnapshotKey::new("kernel", "rootfs", "digest", 2, 2048),
-        ] {
-            assert_ne!(key, different);
-        }
-    }
 }

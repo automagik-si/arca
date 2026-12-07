@@ -4,11 +4,15 @@ umask 077
 
 mount_data() {
   if mountpoint -q /data; then return; fi
-  local kind signatures rc=0
+  local kind signatures size rc=0
   kind=$(blkid -p -s TYPE -o value /dev/vdb) || rc=$?
   if [[ $rc == 2 ]]; then
     signatures=$(wipefs --noheadings -O TYPE /dev/vdb)
     [[ -z $signatures ]]
+    if ! size=$(blockdev --getsize64 /dev/vdb) || [[ ! $size =~ ^[0-9]+$ ]] || (( size <= 4096 )); then
+      echo "Refusing to format /dev/vdb without a capacity above 4096 bytes" >&2
+      return 1
+    fi
     mkfs.ext4 -q /dev/vdb
   elif [[ $rc != 0 || $kind != ext4 ]]; then
     echo "The workspace disk has an unrecognized signature" >&2
