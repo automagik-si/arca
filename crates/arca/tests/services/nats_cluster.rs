@@ -10,14 +10,18 @@ fn fixture_password() -> String {
     ["Synthetic0", "Cluster.password", "_with~safe-chars"].concat()
 }
 
-fn run(shell: &[&str], overrides: &[(&str, &str)]) -> Ran {
-    let password = fixture_password();
-    let mut env = vec![
-        ("NATS_CLUSTER_PASSWORD", password.as_str()),
+fn required_env(password: &str) -> [(&str, &str); 4] {
+    [
+        ("NATS_CLUSTER_PASSWORD", password),
         ("NATS_CLUSTER_ROUTES", ROUTES),
         ("NATS_CLUSTER_NAME", "fabric"),
         ("NATS_SERVER_NAME", "bus-1"),
-    ];
+    ]
+}
+
+fn run(shell: &[&str], overrides: &[(&str, &str)]) -> Ran {
+    let password = fixture_password();
+    let mut env = required_env(&password).to_vec();
     env.extend_from_slice(overrides);
     run_template_in("nats-cluster", shell, &env)
 }
@@ -58,10 +62,77 @@ fn cluster_template_pins_nats_and_exposes_only_the_routes_on_a_private_host_addr
         .filter(|key| !template.optional_secrets.contains(key))
         .map(String::as_str)
         .collect();
-    assert_eq!(required, ["NATS_CLUSTER_PASSWORD", "NATS_CLUSTER_ROUTES"]);
+    assert_eq!(
+        required,
+        [
+            "NATS_CLUSTER_PASSWORD",
+            "NATS_CLUSTER_ROUTES",
+            "NATS_CLUSTER_NAME",
+            "NATS_SERVER_NAME",
+        ]
+    );
     assert!(template.generate.is_empty());
     for key in &template.secrets {
         assert_eq!(template.env[key], format!("{{{{secret:{key}}}}}"));
+    }
+}
+
+#[test]
+fn every_required_secret_gates_start_and_the_optional_secrets_can_be_unset() {
+    let template = load("nats-cluster");
+    let scratch = common::Scratch::new("nats-cluster-secrets");
+    let secrets = scratch.path("secrets");
+    let owner = "service-bus-1";
+    let password = fixture_password();
+    let required = required_env(&password);
+    let environment = || {
+        service::environment(
+            &template,
+            owner,
+            "bus-1",
+            "192.0.2.50",
+            "192.0.2.1",
+            &secrets,
+        )
+        .expect("render the cluster environment")
+    };
+    let stopped_reason = || service::template_stopped_reason(&template, owner, &secrets);
+    let secret_file = |key| service::secret_file(&secrets, owner, key).unwrap();
+    for (key, value) in required {
+        service::write_secret(&secret_file(key), value).unwrap();
+    }
+    for (key, value) in required {
+        let file = secret_file(key);
+        fs::remove_file(&file).unwrap();
+        let (env, ready) = environment();
+        assert!(!ready, "start gated on {key}");
+        assert!(!env.contains_key(key));
+        assert_eq!(
+            stopped_reason(),
+            Some(format!(
+                "its template needs the secret {key}, which is not set yet"
+            ))
+        );
+        service::write_secret(&file, value).unwrap();
+    }
+
+    let (env, ready) = environment();
+    assert!(ready);
+    assert_eq!(stopped_reason(), None);
+    assert_eq!(
+        env,
+        std::collections::BTreeMap::from(
+            required.map(|(key, _)| (key.to_owned(), service::secret_reference(owner, key)))
+        )
+    );
+    for shell in shells() {
+        let ran = run_template_in("nats-cluster", &shell, &required);
+        assert_eq!(ran.code, Some(0), "{shell:?}: {}", ran.err);
+        assert!(ran.server_args.is_some());
+        let conf = ran.conf.unwrap();
+        assert!(conf.contains(r#"server_tags: ["role:storage"]"#));
+        assert!(conf.contains(r#"domain: "fabric""#));
+        assert!(conf.contains("no_advertise: true"));
     }
 }
 
@@ -206,6 +277,64 @@ fn invalid_cluster_inputs_never_start_the_server_or_write_a_config() {
             assert!(ran.err.contains(key));
             assert!(!ran.out.contains(&password) && !ran.err.contains(&password));
             assert!(ran.conf.is_none() && ran.server_args.is_none() && !ran.store_made);
+        }
+    }
+}
+
+#[test]
+fn cluster_routes_and_advertise_reject_wildcard_and_loopback_endpoints() {
+    let endpoints = [
+        "0.0.0.0:6222",
+        "[::]:6222",
+        "[::ffff:0.0.0.0]:6222",
+        "[::ffff:0:0]:6222",
+        "[0:0:0:0:0:FFFF:0:0]:6222",
+        "127.0.0.1:6222",
+        "127.255.255.255:6222",
+        "[::1]:6222",
+        "[0:0:0:0:0:0:0:0001]:6222",
+        "[::ffff:127.2.3.4]:6222",
+        "[::ffff:7f00:0]:6222",
+        "[::FFFF:7FFF:FFFF]:6222",
+        "LocalHost:6222",
+        "node.LocalHost:6222",
+    ];
+    for shell in shells() {
+        for key in ["NATS_CLUSTER_ROUTES", "NATS_CLUSTER_ADVERTISE"] {
+            for endpoint in endpoints {
+                let ran = run(&shell, &[(key, endpoint)]);
+                assert_eq!(ran.code, Some(64), "{shell:?} {key}={endpoint}");
+                assert!(ran.err.contains(key));
+                assert!(ran.conf.is_none() && ran.server_args.is_none() && !ran.store_made);
+            }
+        }
+    }
+}
+
+#[test]
+fn mapped_ipv6_matches_native_ipv4_when_checking_route_duplicates() {
+    for shell in shells() {
+        for mapped in ["[::ffff:192.0.2.2]:6222", "[0:0:0:0:0:FFFF:C000:0202]:6222"] {
+            let routes = format!("192.0.2.2:6222,{mapped}");
+            let ran = run(&shell, &[("NATS_CLUSTER_ROUTES", &routes)]);
+            assert_eq!(ran.code, Some(64), "{shell:?} {routes}");
+            assert!(ran.err.contains("NATS_CLUSTER_ROUTES"));
+            assert!(ran.conf.is_none() && ran.server_args.is_none() && !ran.store_made);
+
+            let routes = format!("192.0.2.2:4222,{mapped}");
+            let ran = run(
+                &shell,
+                &[
+                    ("NATS_CLUSTER_ROUTES", &routes),
+                    ("NATS_CLUSTER_ADVERTISE", mapped),
+                ],
+            );
+            assert_eq!(ran.code, Some(0), "{shell:?} {routes}: {}", ran.err);
+            assert!(
+                ran.conf
+                    .unwrap()
+                    .contains(&format!("advertise: \"{mapped}\""))
+            );
         }
     }
 }

@@ -90,6 +90,18 @@ fn topology_rejects_invalid_names_members_and_duplicate_endpoints() {
 }
 
 #[test]
+fn topology_rejects_cluster_addresses_used_by_any_clients() {
+    for client_member in [0, 1, 2] {
+        let mut nodes = members();
+        nodes[1].cluster_addr = nodes[client_member].client_addr.clone();
+        assert_eq!(
+            NatsClusterTopology::new("cluster", "fabric", "domain", nodes).unwrap_err(),
+            NatsClusterError::DuplicateClusterAddress
+        );
+    }
+}
+
+#[test]
 fn host_ports_reject_malformed_unroutable_and_injectable_addresses() {
     for bad in [
         "0.0.0.0:6222",

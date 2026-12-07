@@ -1903,8 +1903,10 @@ Before starting each member, use `service_secret_set` to set the same `NATS_CLUS
 on all three, plus `NATS_CLUSTER_ROUTES` with the other members' comma-separated
 `HOST:PORT` endpoints. Use brackets for IPv6 addresses. Set the same `NATS_CLUSTER_NAME` and
 a unique `NATS_SERVER_NAME` on each host. `NATS_JETSTREAM_DOMAIN` defaults to the cluster name
-and must agree across members. Set `NATS_CLUSTER_ADVERTISE` to that member's reachable
-mesh endpoint when using advertised routes. Without it, peers use the configured route list.
+and must agree across members. Set `NATS_CLUSTER_ADVERTISE` to explicitly advertise that
+member's reachable mesh endpoint for cluster routes. When it is unset, the template sets
+`cluster.no_advertise` to suppress gossip of client connect URLs to other servers and their
+announcement to clients.
 
 - Three bare-metal hosts can all use the default `storage` role. Create streams with three
   replicas for stream quorum after one server loss.

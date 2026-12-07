@@ -53,7 +53,7 @@ check_endpoints() {
     }
     function hostname(text, labels, count, i) {
       if (length(text) > 253 || text !~ /^[a-z0-9][a-z0-9.-]*$/) return 0
-      if (text ~ /^[0-9.]+$/) return ipv4(text)
+      if (text == "localhost" || text ~ /[.]localhost$/) return 0
       count = split(text, labels, /[.]/)
       for (i = 1; i <= count; i++)
         if (length(labels[i]) > 63 || labels[i] !~ /^[a-z0-9]/ || labels[i] !~ /[a-z0-9]$/)
@@ -88,6 +88,19 @@ check_endpoints() {
       while (count++ < 8) key[1] = key[1] ":0"
       return key[1] key[2]
     }
+    function hex(word, i, number) {
+      number = 0
+      for (i = 1; i <= length(word); i++)
+        number = number * 16 + index("0123456789abcdef", substr(word, i, 1)) - 1
+      return number
+    }
+    function mapped_ipv4(host, words, high, low) {
+      sub(/^:0:0:0:0:0:ffff:/, "", host)
+      split(host, words, /:/)
+      high = hex(words[1])
+      low = hex(words[2])
+      return sprintf("%d.%d.%d.%d", int(high/256), high%256, int(low/256), low%256)
+    }
     function endpoint(text, host, port) {
       port = text
       sub(/^.*:/, "", port)
@@ -97,11 +110,18 @@ check_endpoints() {
         sub(/^\[/, "", host)
         sub(/\]:[0-9]+$/, "", host)
         host = ipv6(host)
-        return host == "" ? "" : "[" host "]:" port
+        if (host == "" || host ~ /^:0:0:0:0:0:0:0:[01]$/) return ""
+        if (host !~ /^:0:0:0:0:0:ffff:/) return "[" host "]:" port
+        host = mapped_ipv4(host)
+      } else {
+        if (text !~ /^[a-z0-9.-]+:[0-9]+$/) return ""
+        host = text
+        sub(/:[0-9]+$/, "", host)
       }
-      if (text !~ /^[a-z0-9.-]+:[0-9]+$/) return ""
-      host = text
-      sub(/:[0-9]+$/, "", host)
+      if (host ~ /^[0-9.]+$/) {
+        if (!ipv4(host) || host == "0.0.0.0" || host ~ /^127[.]/) return ""
+        return host ":" port
+      }
       return hostname(host) ? host ":" port : ""
     }
     BEGIN {
@@ -125,13 +145,8 @@ else
   ADVERTISE='no_advertise: true'
 fi
 
-CLUSTER_LOGIN="cluster:$NATS_CLUSTER_PASSWORD"
-umask 077
-mkdir -p "$STORE"
-TEMP_CONF=$(mktemp "$CONF.XXXXXX")
-trap 'rm -f "$TEMP_CONF"' 0
-{
-  cat <<CONFIG
+write_config() {
+  cat <<CONFIG || return 1
 server_name: "$NATS_SERVER_NAME"
 port: 4222
 http: "0.0.0.0:8222"
@@ -154,11 +169,18 @@ cluster {
 CONFIG
   remaining=$NATS_CLUSTER_ROUTES
   while [ "${remaining#*,}" != "$remaining" ]; do
-    printf '    "nats-route://%s@%s",\n' "$CLUSTER_LOGIN" "${remaining%%,*}"
+    printf '    "nats-route://%s@%s",\n' "$CLUSTER_LOGIN" "${remaining%%,*}" || return 1
     remaining=${remaining#*,}
   done
   printf '    "nats-route://%s@%s"\n  ]\n}\n' "$CLUSTER_LOGIN" "$remaining"
-} > "$TEMP_CONF"
-mv -f "$TEMP_CONF" "$CONF"
-trap - 0
+}
+
+CLUSTER_LOGIN="cluster:$NATS_CLUSTER_PASSWORD"
+umask 077
+mkdir -p "$STORE"
+TEMP_CONF=$(mktemp "$CONF.XXXXXX")
+if ! write_config > "$TEMP_CONF" || ! mv -f "$TEMP_CONF" "$CONF"; then
+  rm -f "$TEMP_CONF"
+  exit 1
+fi
 exec "$SERVER" -c "$CONF"

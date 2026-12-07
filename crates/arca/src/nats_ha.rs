@@ -233,6 +233,9 @@ impl NatsClusterTopology {
                 return Err(DuplicateClientAddress);
             }
         }
+        if !routes.is_disjoint(&clients) {
+            return Err(DuplicateClusterAddress);
+        }
         let storage_count = members
             .iter()
             .filter(|member| member.role == NatsNodeRole::Storage)
