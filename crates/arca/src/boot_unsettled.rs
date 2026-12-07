@@ -441,8 +441,10 @@ impl Listed for PendingOp {
         }
     }
 
-    /// A whole version-1 record, which held one flag per entry for an operation Incus registered: each flagged entry is
-    /// [`PendingOp::Registered`], which an empty listing ends.
+    /// A whole version-1 record, which held one flag per entry: its writer also set the flag for a request whose answer
+    /// was lost before Incus named an operation, so no flag proves one was registered. Each flagged entry is
+    /// [`PendingOp::InFlight`], which no empty listing ends; an explicit `false` was a clear, and stays one
+    /// ([`PendingOp::None`]) whatever the record's `unlisted` says; an entry it does not list reads as `unlisted` says.
     fn legacy(text: &str) -> Option<State<PendingOp>> {
         let old = serde_json::from_str::<State<bool>>(text)
             .ok()
@@ -452,8 +454,14 @@ impl Listed for PendingOp {
             entries: old
                 .entries
                 .into_iter()
-                .filter(|(_, held)| *held)
-                .map(|(entry, _)| (entry, PendingOp::Registered))
+                .map(|(entry, held)| {
+                    let op = if held {
+                        PendingOp::InFlight
+                    } else {
+                        PendingOp::None
+                    };
+                    (entry, op)
+                })
                 .collect(),
             unlisted: old.unlisted,
         })
@@ -489,7 +497,7 @@ pub(crate) fn set_image_unsettled(
 }
 
 /// What operation of the service `entry` Incus may still be running. No file is [`PendingOp::None`]; a file that cannot
-/// be read or trusted is [`PendingOp::InFlight`] for every entry, and a version-1 record [`PendingOp::Registered`] for
+/// be read or trusted is [`PendingOp::InFlight`] for every entry, and a version-1 record [`PendingOp::InFlight`] for
 /// each entry it flags.
 pub(crate) fn op_pending(cfg: &NodeConfig, entry: &EntryId) -> PendingOp {
     read::<PendingOp>(&cfg.state_dir.join(OP_PENDING_FILE), OP_PENDING_VERSION).of(&entry.0)
@@ -921,8 +929,9 @@ mod tests {
         set_op_pending(&cfg, &a, PendingOp::None).unwrap();
         assert!(!image_unsettled(&cfg, &a));
         assert_eq!(op_pending(&cfg, &a), PendingOp::None);
-        // A version-1 record (one flag per entry) holds an operation Incus registered for each entry it flags, which an
-        // empty listing ends, and a write over it keeps them so.
+        // Round 15 (Astra HIGH #5): a version-1 flag does not prove Incus registered the operation (its writer set it for
+        // a lost answer too), so a flagged entry is in flight, which no empty listing ends; an entry it does not list
+        // reads as its `unlisted` says, and a write over it keeps them so.
         let path = dir.join(OP_PENDING_FILE);
         fs::write(
             &path,
@@ -930,10 +939,20 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(op_pending(&cfg, &a), PendingOp::Registered);
+        assert_eq!(op_pending(&cfg, &a), PendingOp::InFlight);
         assert_eq!(op_pending(&cfg, &id("service-b")), PendingOp::None);
         set_op_pending(&cfg, &id("service-b"), PendingOp::InFlight).unwrap();
-        assert_eq!(op_pending(&cfg, &a), PendingOp::Registered);
+        assert_eq!(op_pending(&cfg, &a), PendingOp::InFlight);
+        // With `unlisted: true`, an explicit `false` stays a clear, a flag is in flight, and an entry not listed is too.
+        fs::write(
+            &path,
+            r#"{"version":1,"entries":{"service-a":false,"service-b":true},"unlisted":true}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(op_pending(&cfg, &a), PendingOp::None);
+        assert_eq!(op_pending(&cfg, &id("service-b")), PendingOp::InFlight);
+        assert_eq!(op_pending(&cfg, &id("service-c")), PendingOp::InFlight);
         // Round 14 (Astra HIGH #5): a record that cannot be read or trusted (damaged, or not a private regular file) may
         // have held an operation in flight: every entry reads in flight, which no empty listing ends.
         fs::write(&path, "{").unwrap();

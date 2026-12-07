@@ -56,6 +56,9 @@ struct StateFile {
     current: Option<SignedDocument>,
     converged: Vec<Entry>,
     retained: Vec<RetainedRecord>,
+    /// Each entry's watermark ([`DesiredStore::accounted`]). Absent in a file written before it, and while empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    accounted_uncertain: BTreeMap<EntryId, u64>,
 }
 
 impl StateFile {
@@ -91,6 +94,7 @@ pub struct DesiredStore {
     applied: Option<Applied>,
     converged: Vec<Entry>,
     retained: Retained,
+    accounted: BTreeMap<EntryId, u64>,
     // Each entry must save its durable binding before another binding can replace it.
     unsaved_bindings: BTreeSet<EntryId>,
 }
@@ -134,6 +138,7 @@ impl DesiredStore {
             applied,
             converged: state.converged,
             retained,
+            accounted: state.accounted_uncertain,
             unsaved_bindings: BTreeSet::new(),
         })
     }
@@ -155,6 +160,12 @@ impl DesiredStore {
 
     pub(crate) fn binding_unsaved(&self, entry: &EntryId) -> bool {
         self.unsaved_bindings.contains(entry)
+    }
+
+    /// Each entry's watermark: the highest journal effect id it held when it last converged on the record its document
+    /// held, so every effect up to it was accounted for then. It only moves forward.
+    pub fn accounted(&self) -> &BTreeMap<EntryId, u64> {
+        &self.accounted
     }
 
     /// The entries that applied with their current config, as the reconciler last reported them.
@@ -257,6 +268,7 @@ impl DesiredStore {
             current: Some(signed.clone()),
             converged,
             retained: records(&self.retained),
+            accounted_uncertain: self.accounted.clone(),
         };
         next.prune_converged();
         self.persist(&next)?;
@@ -316,6 +328,7 @@ impl DesiredStore {
             current: Some(signed.clone()),
             converged,
             retained: records(&self.retained),
+            accounted_uncertain: self.accounted.clone(),
         };
         self.applied = Some(Applied {
             seq: signed.document.seq,
@@ -334,15 +347,27 @@ impl DesiredStore {
         converged: Vec<Entry>,
         retained: Retained,
     ) -> Result<(), KernelError> {
+        self.save_accounted(converged, retained, self.accounted.clone())
+    }
+
+    /// [`DesiredStore::save_applied`], with each entry's watermark ([`DesiredStore::accounted`]) in the same write.
+    pub(crate) fn save_accounted(
+        &mut self,
+        converged: Vec<Entry>,
+        retained: Retained,
+        accounted: BTreeMap<EntryId, u64>,
+    ) -> Result<(), KernelError> {
         let mut next = StateFile {
             current: self.current.clone(),
             converged,
             retained: records(&retained),
+            accounted_uncertain: accounted,
         };
         next.prune_converged();
         self.persist(&next)?;
         self.converged = next.converged;
         self.retained = retained;
+        self.accounted = next.accounted_uncertain;
         Ok(())
     }
 

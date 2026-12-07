@@ -227,7 +227,7 @@ struct Shared {
     /// Each: the path prefix, whether to apply it, and how many matching PATCHes to pass first.
     dropped_patches: Mutex<Vec<(String, bool, u32)>>,
     /// State PUTs taken with no answer: each the request's target and the status the instance is left at.
-    dropped_states: Mutex<Vec<(String, String)>>,
+    dropped_states: Mutex<Vec<(String, String, u32)>>,
     late_patches: Mutex<Vec<String>>,
     racing_patches: Mutex<Vec<(String, String, String)>>,
     pending_patches: Mutex<Vec<Request>>,
@@ -972,9 +972,15 @@ impl FakeIncus {
     /// Incus that took the change and lost its reply before the operation's id was sent: the instance is left `status`,
     /// as Incus shows a restarting instance `Stopped` between its halves. No retry is made by the fake.
     pub fn drop_state_answer(&self, project: &str, name: &str, status: &str) {
+        self.drop_state_answer_after(project, name, status, 0);
+    }
+
+    /// [`Self::drop_state_answer`], for the state PUT that comes after `pass` others are answered as usual.
+    pub fn drop_state_answer_after(&self, project: &str, name: &str, status: &str, pass: u32) {
         lock(&self.shared.dropped_states).push((
             format!("/1.0/instances/{name}/state?project={project}"),
             status.to_string(),
+            pass,
         ));
     }
 
@@ -1584,10 +1590,17 @@ fn serve(mut stream: UnixStream, shared: &Shared) {
     if request.method == "PUT" {
         let left = {
             let mut states = lock(&shared.dropped_states);
-            states
+            match states
                 .iter()
-                .position(|(target, _)| request.target == *target)
-                .map(|index| states.remove(index).1)
+                .position(|(target, _, _)| request.target == *target)
+            {
+                Some(index) if states[index].2 > 0 => {
+                    states[index].2 -= 1;
+                    None
+                }
+                Some(index) => Some(states.remove(index).1),
+                None => None,
+            }
         };
         if let Some(status) = left {
             let name = request

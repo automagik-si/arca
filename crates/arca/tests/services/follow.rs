@@ -1249,3 +1249,81 @@ fn an_opt_out_while_a_follower_move_holds_the_claim_is_refused() {
     opt_out(&rig.handlers["service_update"]).expect("taken once the move ended");
     assert!(!rig.service_config("automagik").follows_automagik());
 }
+
+/// Round 15 (Astra HIGH #6): a guest that reports `Ready` is live, as every other check takes it: the follower's first
+/// look moves it as it moves a `Running` one.
+#[test]
+fn a_follower_moves_a_healthy_ready_guest() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    let source = Source::new();
+    history(&source);
+    source.set(LANE, &record("3.137.0", D_NEW));
+    rig.fake.set_instance_status(PROJECT, "automagik", "Ready");
+    let done = follower(&rig, &up, &source).tick();
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0].outcome, Ok(()), "{done:?}");
+    assert_eq!(
+        alias(&rig, "automagik"),
+        format!("automagik-si/automagik-server@{D_NEW}")
+    );
+    assert!(
+        !steps(&rig).contains(&"follow skipped".to_string()),
+        "{:?}",
+        steps(&rig)
+    );
+}
+
+/// Round 15 (Astra HIGH #6): the follower decided to move the service to B; meanwhile another update installed B and
+/// the template turned no-new-privileges on. The follower's gate reads the service live, and its owner stops it before
+/// the key route's own read: that read sees it stopped and the move is withdrawn, with no key PATCH.
+#[test]
+fn a_follower_key_change_onto_a_service_stopped_after_its_gate_is_withdrawn() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    rig.allow_low_level();
+    let source = Source::new();
+    history(&source);
+    source.set(LANE, &record("3.137.0", D_NEW));
+    let elsewhere = update_elsewhere(&rig, D_NEW);
+    let fake = Arc::clone(&rig.fake);
+    let template = rig.dir.join("templates").join("automagik-server.json");
+    let path = format!("/1.0/instances/automagik?project={PROJECT}");
+    let read = path.clone();
+    let follower = follower_racing(&rig, &up, &source, move || {
+        elsewhere();
+        let mut strict: Value =
+            serde_json::from_str(&fs::read_to_string(&template).expect("the template"))
+                .expect("a template");
+        strict["noNewPrivileges"] = json!(true);
+        fs::write(&template, strict.to_string()).expect("written");
+        // The gate's read answers the service live; the instance is stopped for every read after it.
+        let mut live = UnixIncus::new(fake.socket().to_path_buf())
+            .get(&read)
+            .expect("the instance");
+        live["status"] = json!("Running");
+        live["status_code"] = json!(103);
+        fake.answer_reads(&read, 1, live);
+        fake.set_instance_status(PROJECT, "automagik", "Stopped");
+    });
+    let patches = |rig: &Rig| {
+        rig.fake
+            .requests()
+            .iter()
+            .filter(|request| {
+                request.method == "PATCH" && request.path.starts_with("/1.0/instances/automagik")
+            })
+            .count()
+    };
+    let before = patches(&rig);
+    let done = follower.tick();
+    assert!(done.is_empty(), "nothing moved: {done:?}");
+    let steps = steps(&rig);
+    assert!(steps.contains(&"follow withdrawn".to_string()), "{steps:?}");
+    assert!(!steps.contains(&"follow end".to_string()), "{steps:?}");
+    assert_eq!(patches(&rig), before, "no key PATCH");
+    let instance = rig.get(&path).expect("the instance");
+    assert!(instance["config"].get("raw.lxc").is_none(), "{instance}");
+    assert!(!rig.service_config("automagik").no_new_privileges);
+    assert_eq!(instance["status"], "Stopped");
+}

@@ -1,7 +1,7 @@
 //! The kernel: the desired-state store, the reconciler that acts on it, and the owner approvals that release a delete plan. Every
 //! method takes `&mut self`, so the verbs reach the kernel through one lock, and no two calls run at once.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -210,14 +210,15 @@ impl Kernel {
         // A write that may still land is carried to the open-write record before the journal's intents are settled: a
         // settlement that finds the old value records the intent as failed. An entry whose record cannot be written keeps
         // its intent open and untouched, and is not applied.
-        let skip = store.current().map_or_else(BTreeSet::new, |signed| {
-            keep_uncertain_open(
-                state_dir,
-                &journal,
-                store.converged(),
-                &signed.document.entries,
-            )
-        });
+        let skip = keep_uncertain_open(
+            state_dir,
+            &journal,
+            store.converged(),
+            store
+                .current()
+                .map_or(&[][..], |signed| &signed.document.entries),
+            store.accounted(),
+        );
         let mut reconciler = Reconciler::open_resuming_skipping(
             gate,
             journal,
@@ -239,7 +240,8 @@ impl Kernel {
         }
         let converged = reconciler.converged();
         let retained_entries = retained.entries().map_err(retained_failure)?;
-        store.save_applied(converged, retained_entries)?;
+        let accounted = accounted(&store, reconciler.journal(), &converged);
+        store.save_accounted(converged, retained_entries, accounted)?;
         let applied_seq = AppliedSeq::default();
         applied_seq.publish(store.applied().map(|applied| applied.seq));
         Ok(Kernel {
@@ -1190,7 +1192,21 @@ impl Kernel {
             self.reconciler.journal(),
             &self.reconciler.converged(),
             self.entries(),
+            self.store.accounted(),
         );
+        // A removal of such an entry would send its inverse over that write: it is refused before it is saved.
+        if let Some(id) = changes.iter().find_map(|change| match change {
+            EntryChange::Remove(id) if skip.contains(id) => Some(id),
+            _ => None,
+        }) {
+            return Err(KernelError::Io {
+                path: crate::boot_unsettled::WRITE_OPEN_FILE.to_string(),
+                why: format!(
+                    "a write to {} may still land and its record could not be kept, so its removal is not saved",
+                    id.0
+                ),
+            });
+        }
         let signed = self.store.propose(changes, now_ms)?;
         self.applied_seq.publish(Some(signed.document.seq));
         // A tenant the document adds is in the family before its entry applies; one it removes stays until its removal
@@ -1573,9 +1589,35 @@ impl Kernel {
     /// Persists the converged set and the retained set.
     fn save(&mut self) -> Result<(), KernelError> {
         let retained = self.retained.entries().map_err(retained_failure)?;
-        self.store
-            .save_applied(self.reconciler.converged(), retained)
+        let converged = self.reconciler.converged();
+        let accounted = accounted(&self.store, self.reconciler.journal(), &converged);
+        self.store.save_accounted(converged, retained, accounted)
     }
+}
+
+/// The store's watermark of each entry's journal effects ([`DesiredStore::accounted`]), moved forward for every entry
+/// that converged on the record the current document holds and has no intent left unresolved: every effect it has now
+/// was accounted for by that convergence. An entry converged on an older record, or with an open intent, keeps its mark.
+fn accounted(
+    store: &DesiredStore,
+    journal: &Journal<FileJournal>,
+    converged: &[arca_kernel::desired::Entry],
+) -> BTreeMap<EntryId, u64> {
+    let mut next = store.accounted().clone();
+    let desired = store
+        .current()
+        .map_or(&[][..], |signed| &signed.document.entries);
+    let unresolved = journal.unresolved();
+    for entry in converged {
+        if !desired.contains(entry) || unresolved.iter().any(|record| record.entry == entry.id) {
+            continue;
+        }
+        if let Some(top) = journal.live(&entry.id).iter().map(|record| record.id).max() {
+            let mark = next.entry(entry.id.clone()).or_insert(0);
+            *mark = (*mark).max(top);
+        }
+    }
+    next
 }
 
 /// Before the reconciler applies `entries` again: the objects of each entry that has not converged on its record and
@@ -1586,45 +1628,60 @@ impl Kernel {
 /// call never settles its boot over it. Returns the entries whose record could not be written, which the reconciler must
 /// leave as they are. An entry that converged (`converged`, the entries as they last applied) lists nothing here, so a
 /// record an operator cleared is never written again; one with an intent the journal holds unresolved has not converged,
-/// whatever was saved. `entries` are the ones as they stand before the change that reconciles them: a proposal changing
-/// a converged entry never makes it list an effect that was accounted for again. At a start it runs before the
-/// journal's intents are settled, so an intent that the settlement would close is carried first.
+/// whatever was saved, and is listed whether `entries` still holds it or not (an entry being removed). `entries` are the
+/// ones as they stand before the change that reconciles them, and an effect at or below an entry's watermark
+/// (`accounted`, [`DesiredStore::accounted`]) was accounted for when it converged: a proposal changing a converged entry,
+/// even one a restart interrupted before it reconciled, never makes it list such an effect again. At a start it runs
+/// before the journal's intents are settled, so an intent that the settlement would close is carried first.
 fn keep_uncertain_open(
     state_dir: &Path,
     journal: &Journal<FileJournal>,
     converged: &[arca_kernel::desired::Entry],
     entries: &[arca_kernel::desired::Entry],
+    accounted: &BTreeMap<EntryId, u64>,
 ) -> BTreeSet<EntryId> {
     let poisoned = journal.poisoned().is_some();
     let unresolved = journal.unresolved();
-    let mut skip = BTreeSet::new();
+    // Every entry with an intent left unresolved, whether the document still holds it or not (an entry being removed),
+    // and every other entry that has not converged on its record.
+    let mut ids: BTreeSet<EntryId> = unresolved
+        .iter()
+        .map(|record| record.entry.clone())
+        .collect();
     for entry in entries {
-        let open = unresolved.iter().any(|record| record.entry == entry.id);
-        if entry.disabled || (converged.contains(entry) && !open) {
-            continue;
+        if !entry.disabled && !converged.contains(entry) {
+            ids.insert(entry.id.clone());
         }
+    }
+    let mut skip = BTreeSet::new();
+    for id in ids {
         let targets: BTreeSet<String> = if poisoned {
             BTreeSet::from([crate::boot_unsettled::ENTRY_WIDE.to_string()])
         } else {
-            let live = journal.live(&entry.id);
+            // An effect at or below the entry's watermark was accounted for when it converged: never listed again.
+            let through = accounted.get(&id).copied().unwrap_or(0);
+            let live = journal.live(&id);
             unresolved
                 .iter()
-                .filter(|record| record.entry == entry.id)
-                .chain(live.iter().filter(|record| record.uncertain))
+                .filter(|record| record.entry == id)
+                .chain(
+                    live.iter()
+                        .filter(|record| record.uncertain && record.id > through),
+                )
                 .map(|record| crate::boot_unsettled::target_key(&record.target))
                 .collect()
         };
         if targets.is_empty() {
             continue;
         }
-        if let Err(error) = crate::boot_unsettled::change_open_in(state_dir, &entry.id, |held| {
+        if let Err(error) = crate::boot_unsettled::change_open_in(state_dir, &id, |held| {
             held.union(&targets).cloned().collect()
         }) {
             eprintln!(
                 "arca: {} holds a write that may still land, and the record of it could not be written ({error}): it is not applied now",
-                entry.id.0
+                id.0
             );
-            skip.insert(entry.id.clone());
+            skip.insert(id);
         }
     }
     skip

@@ -278,3 +278,45 @@ fn the_shipped_database_template_keeps_its_images_run() {
     kept.sort_unstable();
     assert_eq!(rig.fake.run_on_disk(PROJECT, "db"), kept);
 }
+
+/// Round 15 (Neon HIGH #1): a service whose record keeps `/run` in memory and whose `/run` could not be emptied, with its
+/// boot in doubt. A plain retry at its digest stops it, tries to empty `/run` and starts it, in place of a restart; the
+/// emptying fails again, so its boot is not known to be its record's and stays marked.
+#[test]
+fn a_boot_only_retry_whose_run_cannot_be_emptied_keeps_the_boot_marked() {
+    let rig = Rig::new();
+    let many: Vec<String> = (0..300).map(|n| format!("/run/f{n:03}")).collect();
+    rig.fake
+        .set_image_run(&many.iter().map(String::as_str).collect::<Vec<_>>());
+    rig.template("app", template("app"));
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("the create goes on");
+    let entry = EntryId("service-app".into());
+    let path = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &path,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("the boot record");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let done = rig
+        .call("service_update", json!({ "name": "app", "digest": DIGEST }))
+        .expect("stopped and started to verify its boot");
+    let message = done["message"].as_str().unwrap_or_default();
+    assert_eq!(done["restarted"], true, "{done}");
+    assert!(
+        message.contains("its /run could not be emptied"),
+        "{message}"
+    );
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["stop".to_string(), "start".to_string()]
+    );
+    assert!(rig.fake.rebuilds(PROJECT, "app").is_empty(), "no rebuild");
+    assert!(arca::boot_unsettled::unsettled(&rig.cfg, &entry));
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+}

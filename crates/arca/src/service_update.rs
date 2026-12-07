@@ -687,7 +687,6 @@ pub(super) fn check_proposal(
     cfg: &NodeConfig,
     entries: &[Entry],
     payload: &Value,
-    kernel_open: &dyn Fn(&EntryId) -> bool,
 ) -> Result<Value, CallError> {
     if payload.get("settings").is_some() {
         let mut bound = payload.clone();
@@ -725,16 +724,16 @@ pub(super) fn check_proposal(
         .as_str()
         .and_then(|digest| next_source(cfg, &config, digest))
         .is_some_and(|source| !same_image(&source, &config.source));
-    // A root, boot or write in doubt does not prove the service runs the image its record names: the run rebuilds it,
-    // so a template may go in with it. The kernel's own open writes count as the run counts them
-    // ([`ServiceHandler::image_doubted`]), so the card and the run agree.
-    let doubted = doubted_on_disk(cfg, &entry.id) || kernel_open(&entry.id);
+    // Only a root in doubt is rebuilt for the image it names, so only then may a template go in with it: with a settled
+    // root, a boot or write in doubt makes the run restart the service to verify its boot
+    // ([`ServiceHandler::restart_to_settle`]) and refuse a template, so the card is decided the same way.
+    let root_doubted = crate::boot_unsettled::image_unsettled(cfg, &entry.id);
     // With the template: the difference the run would apply, worked out now as `service_reconfigure` works it out,
     // so the card shows it and the approval binds it. No-new-privileges is among it, so the key's own path is not
     // taken.
     let mut payload = payload.clone();
     if with {
-        if !moves && !doubted {
+        if !moves && !root_doubted {
             return Err(same_digest_with_template(name));
         }
         payload["changes"] =
@@ -775,14 +774,28 @@ pub(super) fn check_proposal(
             return Ok(keyed);
         }
         (None, Some(_)) => {
-            return Err(CallError::Invalid(
-                "noNewPrivileges: the service's template says what the service already has".into(),
-            ));
+            return Err(CallError::Invalid(format!(
+                "noNewPrivileges: the service's template says what the service already has. {}",
+                RETRY_WITHOUT_KEY
+            )));
         }
         (None, None) => {}
     }
+    // The digest the service runs, on a root not in doubt: the run restarts it (or finds nothing to do) and never
+    // rebuilds or erases its root disk, so no `eraseData` is needed, and a card that states it is refused.
+    if !moves && !root_doubted {
+        if erase {
+            return Err(CallError::Invalid(
+                "eraseData: the update at the digest the service runs never rebuilds its root disk (it restarts the service to verify a boot in doubt), so it erases nothing".into(),
+            ));
+        }
+        return Ok(payload.clone());
+    }
     data_check(cfg, &config, payload.clone(), erase)
 }
+
+/// The retry a call that named no-new-privileges the service already has is told to make.
+const RETRY_WITHOUT_KEY: &str = "Leave noNewPrivileges out: service_update with the service's name and its digest alone restarts it to verify a boot in doubt, and service_reconfigure applies its template";
 
 /// The data part of [`check_proposal`]: an update that would erase the service's data without `eraseData` is refused,
 /// and `eraseData` is left out for a service that has its volume. What cannot be read now is left to the run.
@@ -1202,13 +1215,17 @@ impl ServiceHandler {
                     "noNewPrivileges is not what the template says now. Nothing was changed",
                 ));
             }
-            let key = KeyUpdate { health, seconds };
+            let key = KeyUpdate {
+                health,
+                seconds,
+                only_live: follow.is_some(),
+            };
             return self.change_no_new_privileges(&claim, &entry, &config, wanted, &digest, key);
         }
         if args.get("noNewPrivileges").is_some() {
-            return Err(said(
-                "noNewPrivileges: the service's template says what the service already has. Nothing was changed",
-            ));
+            return Err(said(&format!(
+                "noNewPrivileges: the service's template says what the service already has. Nothing was changed. {RETRY_WITHOUT_KEY}",
+            )));
         }
         // The record names the image, but a root or boot in doubt (a rebuild whose end was not confirmed, a rollback
         // that could not put the old image back, a write whose outcome is still open) does not prove the instance runs
@@ -1230,7 +1247,11 @@ impl ServiceHandler {
             }));
         }
         if same_image(&new_source, &config.source) && !root_doubted {
-            let key = KeyUpdate { health, seconds };
+            let key = KeyUpdate {
+                health,
+                seconds,
+                only_live: false,
+            };
             let (restarted, _, message) =
                 self.restart_to_settle(&claim, &entry, &config, "update", Some((key, &digest)))?;
             return Ok(json!({
@@ -1616,6 +1637,16 @@ impl ServiceHandler {
                 "its instance is {}, neither running nor stopped. Nothing was changed",
                 seen.status.to_lowercase()
             )));
+        }
+        // The follower never changes a service its owner stopped: one stopped since its gate read it live gets nothing.
+        if key.only_live && !seen.is_live() {
+            return Err(follow_withdrawn(
+                name,
+                &format!(
+                    "the service is {} now, and the follower does not start a service its owner stopped",
+                    seen.status.to_lowercase()
+                ),
+            ));
         }
         if wanted
             && let Some(why) = crate::handlers::no_new_privileges_refusal(
@@ -2059,9 +2090,10 @@ impl ServiceHandler {
     /// config left to write: what retrying a key change or a reconfigure whose restart's end was not known does. Under
     /// the caller's claim, nothing is sent over an operation Incus may still run, the boot is marked before the restart,
     /// a live instance is restarted once (listed as every state change is) and checked as `health` says, and the boot is
-    /// settled only when the same instance reads back live (or, found stopped, still positively stopped) with its
-    /// `raw.lxc` as its record says and no write left open. The root is never rebuilt. Answers whether it was restarted,
-    /// whether it runs, and the words that say what is known.
+    /// settled only when the same instance reads back live (or, found stopped, still positively stopped) with the whole
+    /// managed config as its record says ([`service_reconfigure::boot_differs`]), a memory `/run` its record names
+    /// proven or emptied, and no write left open. The root is never rebuilt. Answers whether it was restarted, whether
+    /// it runs, and the words that say what is known.
     pub(super) fn restart_to_settle(
         &self,
         _claim: &Claim,
@@ -2116,21 +2148,63 @@ impl ServiceHandler {
             return Err(said("Arca could not record that its boot is changing"));
         };
         let was_running = seen.is_live();
-        if was_running
-            && let Err(failure) =
-                self.change_listed(&entry.id, &changer, &seen, StateAction::Restart)
-        {
-            // Nothing was written, so nothing is put back. A restart Incus may still be running gets nothing more.
-            let unfinished = operation_may_run(&failure);
+        // A memory `/run` that is not proven (a change that gave it one may have ended before its image's files were
+        // removed from the root disk, or this node has not emptied it since it began) is emptied while the service is
+        // stopped, as a reconfigure that gives it one does: a live service is stopped, emptied and started in place of
+        // the restart, a stopped one is emptied. A removal that did not happen keeps the mark.
+        let memory = config.run_tmpfs && !changer.run_in_memory(&seen).unwrap_or(false);
+        let emptied = Cell::new(!memory);
+        let empty = |stopped: &InstanceState| {
+            let result = changer.empty_run(stopped);
+            journal.step(
+                "empty /run",
+                result.is_ok(),
+                match &result {
+                    Ok(removed) => json!({ "removed": removed }),
+                    Err(error) => json!({ "why": error.to_string() }),
+                },
+            );
+            emptied.set(result.is_ok());
+        };
+        let restart = || -> Result<(), ChangeFailure> {
+            if !memory {
+                return self
+                    .change_listed(&entry.id, &changer, &seen, StateAction::Restart)
+                    .map(|_| ());
+            }
+            let stopped = self.change_listed(&entry.id, &changer, &seen, StateAction::Stop)?;
+            empty(&stopped);
+            self.change_listed(&entry.id, &changer, &stopped, StateAction::Start)
+                .map(|_| ())
+        };
+        if !was_running && memory {
+            empty(&seen);
+        }
+        if was_running && let Err(failure) = restart() {
+            // Nothing was written, so nothing is put back. A state change Incus may still be running gets nothing more:
+            // the last one sent decides, the recovery's start when one was sent after a restart that surely ended.
+            let recovery_may_run = Cell::new(false);
             let after = Power::after_failed(&changer, &seen, &failure, |now| {
-                self.change_listed(&entry.id, &changer, now, StateAction::Start)
+                let started = self.change_listed(&entry.id, &changer, now, StateAction::Start);
+                recovery_may_run.set(started.as_ref().is_err_and(operation_may_run));
+                started
             });
+            let unfinished = operation_may_run(&failure) || recovery_may_run.get();
             journal.step(
                 "restart",
                 false,
                 json!({ "unfinished": unfinished, "power": after.word(), "why": incus_words(&failure.error) }),
             );
-            journal.step("end", false, json!({ "unsettled": true }));
+            journal.step(
+                "end",
+                false,
+                json!({
+                    "unsettled": true,
+                    "unfinished": unfinished,
+                    "opPending": crate::boot_unsettled::op_pending(&self.cfg, &entry.id)
+                        != crate::boot_unsettled::PendingOp::None,
+                }),
+            );
             return Err(CallError::Refused {
                 code: if unfinished {
                     "update_unsettled"
@@ -2139,14 +2213,13 @@ impl ServiceHandler {
                 }
                 .into(),
                 message: format!(
-                    "{doing} service {name}: the restart that verifies its boot failed ({}){}. Its record, its config and its root disk were not touched, and it stays marked unsettled. {}",
+                    "{doing} service {name}: the restart that verifies its boot failed ({}). Its record, its config and its root disk were not touched, and it stays marked unsettled. {}",
                     incus_words(&failure.error),
                     if unfinished {
-                        ", and it may still be going on: nothing more was sent over it, and it may be asked for again once Incus is idle"
+                        "A state change sent for it may still be going on: nothing more was sent over it, and service_status shows how it is once Incus is idle"
                     } else {
-                        ""
+                        after.sentence()
                     },
-                    after.sentence(),
                 ),
             });
         }
@@ -2205,15 +2278,27 @@ impl ServiceHandler {
         } else {
             now.is_some_and(InstanceState::is_stopped)
         };
-        let key_back = now.is_some_and(|now| {
-            now.own_config.get("raw.lxc").cloned() == crate::service::raw_lxc_value(config)
-        });
+        // The whole managed config the record says (`raw.lxc`, the environment, the entrypoint, the limits), not one key:
+        // a boot whose config drifted, or whose reference cannot be read, is not its record's.
+        let differs = now
+            .map(|now| service_reconfigure::boot_differs(&self.cfg, now, config))
+            .unwrap_or_default();
+        let config_back = now.is_some() && differs.is_empty();
+        let run_back = emptied.get();
         let open = self.open_effect(&entry.id.0);
-        let settled = as_claimed && key_back && !open && mark.settle();
+        let settled = as_claimed && config_back && run_back && !open && mark.settle();
         journal.step(
             "end",
             settled,
-            json!({ "sameInstance": now.is_some(), "running": running, "keyAsRecorded": key_back, "intentOpen": open, "settled": settled }),
+            json!({
+                "sameInstance": now.is_some(),
+                "running": running,
+                "configAsRecorded": config_back,
+                "configDiffers": differs,
+                "runEmptied": run_back,
+                "intentOpen": open,
+                "settled": settled,
+            }),
         );
         let state = if was_running {
             format!("was restarted once to verify its boot{answered}")
@@ -2229,8 +2314,13 @@ impl ServiceHandler {
                 "it was not read back {} afterwards, so its boot stays marked unsettled: service_status shows how it is",
                 if was_running { "running" } else { "stopped" }
             )
-        } else if !key_back {
-            "its raw.lxc is not what its record says, so its boot stays marked unsettled: service_status shows how it is".to_string()
+        } else if !config_back {
+            format!(
+                "its config read back differs from what its record says at {}, so its boot stays marked unsettled: service_status shows how it is",
+                differs.join(", ")
+            )
+        } else if !run_back {
+            "its /run could not be emptied on its disk, so it is not known to boot the memory /run its record says, and its boot stays marked unsettled: service_status shows how it is".to_string()
         } else if open {
             "a write's outcome is still open (Incus may still apply it to its instance after this read), so its boot stays marked unsettled until a later change settles it".to_string()
         } else {
@@ -2418,6 +2508,8 @@ impl Back {
 pub(super) struct KeyUpdate<'a> {
     health: Option<&'a PortHealth>,
     seconds: u64,
+    /// The follower's call: only a live service is changed, one stopped since its gate gets nothing.
+    only_live: bool,
 }
 
 /// How the node tells that a service answers.
@@ -3825,8 +3917,13 @@ impl Run<'_> {
             .changer
             .read(&self.config.project, &self.config.instance);
         let same = read.as_ref().ok().map(|state| self.is_target(state));
-        // Live is `Running` or `Ready`, as the start's confirmation and the health check take it.
-        let running = read.as_ref().ok().map(InstanceState::is_live);
+        // Live is `Running` or `Ready`, as the start's confirmation and the health check take it. Another instance under
+        // the name tells no power of the service's: not known.
+        let running = read
+            .as_ref()
+            .ok()
+            .filter(|state| self.is_target(state))
+            .map(InstanceState::is_live);
         // Only the instance the run was for tells its config: another one under the name, or a read that failed, names
         // no key that differs (`same` says which it was).
         let differs = match (&read, &template.ready) {

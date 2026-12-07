@@ -1176,6 +1176,8 @@ fn an_update_with_its_template_whose_final_read_sees_a_replacement_keeps_both_ma
         "never claims the digest: {message}"
     );
     assert!(message.contains("not confirmed to run"), "{message}");
+    // Round 15 (Astra H7 note): the replacement's power is not the service's.
+    assert_eq!(done["running"], Value::Null, "{done}");
     let image = fs::read_to_string(rig.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE))
         .expect("the root's record");
     assert_eq!(
@@ -1199,11 +1201,12 @@ fn an_update_with_its_template_whose_final_read_sees_a_replacement_keeps_both_ma
     assert_eq!(end["detail"]["sameInstance"], false, "{end}");
 }
 
-/// Round 12 (Astra MEDIUM #2): the kernel holds a write of the service open (an ordinary reconcile failed and kept
-/// its inverse) while no durable record says so. The run would rebuild the record's image rather than take the
-/// shortcut, so the proposal agrees: a card `withTemplate` for the record's digest is made, not refused.
+/// Round 12 (Astra MEDIUM #2), Round 15 (Astra HIGH #7, Neon MEDIUM #2): a card `withTemplate` for the record's digest
+/// is decided as the run decides it. Only a root in doubt is rebuilt for the image it names, so only then is the card
+/// made, and it runs; a write the kernel holds open (or a boot in doubt) with a settled root makes the run restart the
+/// service and refuse a template, so the card is refused too, and an approved card is refused once the root settled.
 #[test]
-fn a_template_card_for_the_record_digest_is_made_while_the_kernel_holds_a_write_open() {
+fn a_template_card_for_the_record_digest_is_made_only_while_its_root_is_in_doubt() {
     let key = common::SkKey::from_seed(99);
     let up = Arc::new(AtomicBool::new(true));
     let rig = node(&up, &key, false);
@@ -1236,8 +1239,44 @@ fn a_template_card_for_the_record_digest_is_made_while_the_kernel_holds_a_write_
     ] {
         assert!(!rig.dir.join(file).exists(), "{file}: kernel-only");
     }
-    let proposed = propose_update(&rig, same).expect("a card while the kernel holds a write open");
+    let refused = propose_update(&rig, same.clone()).expect_err("the root is settled");
+    assert!(
+        format!("{refused:?}").contains("already runs this digest"),
+        "{refused:?}"
+    );
+    // The root in doubt: the card is made. Approved once the root settled, the run refuses it as the card would be.
+    let image = rig.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE);
+    fs::write(
+        &image,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("the root's record");
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).expect("private");
+    let proposed = propose_update(&rig, same.clone()).expect("a card while the root is in doubt");
     assert_eq!(proposed["args"]["withTemplate"], true, "{proposed}");
+    fs::remove_file(&image).expect("the root settled");
+    let refused = approve(&rig, &key, &proposed).expect_err("the root is settled now");
+    assert!(
+        format!("{refused:?}").contains("already runs this digest"),
+        "{refused:?}"
+    );
+
+    // On a node of its own with only its root in doubt, the card is made and runs: the root is rebuilt with the template.
+    let key = common::SkKey::from_seed(106);
+    let rig = node(&up, &key, false);
+    rig.template("app", second());
+    let image = rig.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE);
+    fs::write(
+        &image,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("the root's record");
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).expect("private");
+    let proposed = propose_update(&rig, same).expect("a card while the root is in doubt");
+    let done = approve(&rig, &key, &proposed).expect("rebuilt with its template");
+    assert_eq!(done["updated"], true, "{done}");
+    assert_eq!(done["imageConfirmed"], true, "{done}");
+    assert_eq!(rig.fake.rebuilds(PROJECT, "app").len(), 1, "{done}");
 }
 
 /// How a template update of `app` reads its instance, measured on a node of its own: the reads before its final read
@@ -1350,6 +1389,46 @@ fn an_update_with_its_template_whose_final_read_differs_reports_the_drift() {
         message.contains("differs from what its template says"),
         "{message}"
     );
+    assert!(arca::boot_unsettled::unsettled(&rig.cfg, &entry));
+    assert_eq!(last_end(&rig)["detail"]["settled"], false);
+
+    // Round 15 (Astra HIGH #1, Neon HIGH #1): the root is confirmed and the boot stays in doubt, and the drift is real
+    // on the instance: its environment is not its record's. A plain retry at the same digest and an empty-diff
+    // reconfigure both restart the service to verify its boot, and neither settles it over that drift.
+    let image = fs::read_to_string(rig.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE))
+        .expect("the root's record");
+    assert_ne!(
+        serde_json::from_str::<Value>(&image).expect("JSON")["entries"]["service-app"],
+        true,
+        "the root is settled: {image}"
+    );
+    rig.edit(
+        "PATCH",
+        &path,
+        json!({ "config": { "environment.MODE": "drifted" } }),
+    );
+    let retried = rig
+        .call("service_update", json!({ "name": "app", "digest": NEW }))
+        .expect("restarted to verify its boot");
+    let message = retried["message"].as_str().unwrap_or_default();
+    assert_eq!(retried["restarted"], true, "{retried}");
+    assert!(!message.contains("its boot is settled"), "{message}");
+    assert!(
+        message.contains("differs from what its record says at MODE"),
+        "{message}"
+    );
+    assert!(arca::boot_unsettled::unsettled(&rig.cfg, &entry));
+    let end = last_end(&rig);
+    assert_eq!(end["detail"]["settled"], false, "{end}");
+    assert_eq!(end["detail"]["configDiffers"], json!(["MODE"]), "{end}");
+    let proposed = super::super::reconfigure::propose(&rig, json!({ "name": "app" }))
+        .expect("an empty-diff card");
+    let reconfigured = super::super::reconfigure::approve_and_run(&rig, &key, &proposed)
+        .expect("restarted to verify its boot");
+    assert_eq!(reconfigured["changes"], json!({}), "{reconfigured}");
+    assert_eq!(reconfigured["restarted"], true, "{reconfigured}");
+    let message = reconfigured["message"].as_str().unwrap_or_default();
+    assert!(!message.contains("its boot is settled"), "{message}");
     assert!(arca::boot_unsettled::unsettled(&rig.cfg, &entry));
     assert_eq!(last_end(&rig)["detail"]["settled"], false);
 }

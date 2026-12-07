@@ -665,6 +665,41 @@ pub(super) fn read_back_differs(
     differs
 }
 
+/// The keys of the managed config Arca writes from the record `config` (each `environment.*` value as its reference
+/// reads now, `raw.lxc`, the entrypoint, `limits.cpu` and `limits.memory`) whose value read back as `state` is not the
+/// record's: by key, never by value. A reference that cannot be read cannot be verified, and counts as one.
+pub(super) fn boot_differs(
+    node: &NodeConfig,
+    state: &arca_incus::InstanceState,
+    config: &ServiceConfig,
+) -> Vec<String> {
+    let mut applied = BTreeMap::new();
+    let mut differs = Vec::new();
+    for (key, value) in &config.environment {
+        if !value.starts_with(arca_providers::incus::SECRET_PREFIX) {
+            applied.insert(key.clone(), value.clone());
+        } else if let Ok(read) = service_wiring::read_reference_in(node, value) {
+            applied.insert(key.clone(), read);
+        } else {
+            differs.push(key.clone());
+        }
+    }
+    differs.extend(read_back_differs(state, &applied, config, config));
+    let (cpu, memory) = config
+        .limits
+        .as_ref()
+        .map(|limits| (limits.cpu.clone(), limits.memory.clone()))
+        .unwrap_or_default();
+    for (key, wanted) in [("limits.cpu", cpu), ("limits.memory", memory)] {
+        if state.own_config.get(key) != wanted.as_ref() {
+            differs.push(key.to_string());
+        }
+    }
+    differs.sort();
+    differs.dedup();
+    differs
+}
+
 /// Why [`ServiceHandler::ready_plan`] stopped before anything was written.
 pub(super) enum NotReady {
     /// The plan worked out again is not the card's.

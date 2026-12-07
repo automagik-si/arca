@@ -1245,8 +1245,13 @@ setting is put back in the record and in the instance's config. The service is r
 nothing put back and no start: the record keeps the new setting, the boot stays marked unsettled and the call ends
 `update_unsettled`. So does a failed health check whose restart back on the old setting is not known to have ended: no
 start is advised while it may still run. Once Incus is idle, the same update asked for again (the record and the
-template now agree) restarts the service, checks its health and settles its boot when it reads back live with nothing
-open, without rebuilding its root disk: a root not marked in doubt is never rebuilt for the image it already holds. That rollback reads the whole managed config back against the instance as it was
+template now agree) restarts the service, checks its health and settles its boot when it reads back live with its whole
+managed config (environment, `raw.lxc`, entrypoint, CPU and memory limits) as its record says and nothing open, without
+rebuilding its root disk: a root not marked in doubt is never rebuilt for the image it already holds. A memory `/run` its
+record names that this node has not seen emptied is emptied first (the service is stopped, its `/run` emptied and it is
+started, in place of the restart); one that cannot be emptied keeps the boot marked. A key that differs is named and
+keeps the boot marked too. A restart, or the start that brings it back after a restart Incus failed, whose end is not
+known ends the call `update_unsettled` with no start advised. That rollback reads the whole managed config back against the instance as it was
 before the update and names any key that differs (an operator's own `raw.lxc`, which the key's value replaced, is not
 brought back), and it keeps the boot marked unsettled until a later change settles it. The answer says
 `noNewPrivileges` and `restarted`. A proposal for it (`action_propose`) gets a card of its own: it says it turns
@@ -2146,9 +2151,12 @@ check or the old settings are back. A failure before anything is changed (the di
 from an image by digest or a local image pinned by fingerprint, the image a local update names is not in the service
 project's image store, its instance is not the one Arca created, it has never been started, it holds snapshots or Arca
 could not read the snapshot list) says "Nothing was changed". A call for the digest the service
-already runs changes nothing and answers `updated: false`, unless the service's boot is marked unsettled or a write to
-it may still land: the record alone then does not prove the instance runs that image, and the update runs and
-rebuilds (the Automagik follower likewise never records the version of an image it does not know the service runs). A service being updated refuses a second update until
+already runs changes nothing and answers `updated: false`, unless its root, its boot or a write to it is in doubt: the
+record alone then does not prove the instance runs that image (the Automagik follower likewise never records the
+version of an image it does not know the service runs). A root marked in doubt is rebuilt, and only then may
+`withTemplate` go with it. A boot or a write in doubt alone is never a rebuild: the service is restarted once to verify
+its boot, as above, so the proposal needs no `eraseData` and refuses it, and refuses `withTemplate` (service_reconfigure
+applies a template alone). A found-stopped service is not started: it settles only while it reads back still stopped. A service being updated refuses a second update until
 the first ends. The call is synchronous and can take several minutes: the journal keeps what it did.
 
 A local image is moved by fingerprint: the call's `digest` is the new image's fingerprint (`sha256:` and 64 lower-case
@@ -2338,8 +2346,9 @@ ends `update_unsettled` (`unfinished: true` in the journal, with no `power`), th
 stays marked unsettled. Only a restart refused before it was sent, or refused by
 Incus itself with an error status, is recovered with a start. A start Incus took whose confirming read fails is unknown too, never stopped. Each step is a line in `service-updates.jsonl` with key and secret names only.
 An approved card with no changes returns a refusal without writing or restarting, unless the service's boot is marked
-unsettled (a restart whose end was not known): then it restarts the service once, writes nothing and rebuilds nothing,
-and settles the boot when the same instance reads back live with nothing open. A card whose only difference is a
+unsettled (a restart whose end was not known): then it restarts a running service once (a stopped one is not
+started), writes nothing and rebuilds nothing, and settles the boot only when the same instance reads back live (or
+still stopped) with its whole managed config as its record says and nothing open. A card whose only difference is a
 secret whose value is set separately writes
 nothing and restarts nothing. The card and the answer mark generated secrets as such. The first approval applies them. The
 record is read again under the node's write gate right before it is written: when a link, a secret, a port or the
@@ -2378,13 +2387,16 @@ decides for each member on its own. It calls
 once per new digest it sees and leaves its own service to the coordinator. When a rollout halts or is interrupted, the
 coordinator's follower holds that digest even after restart.
 
-The follower does not start a service its owner stopped: it skips a service that is not running, says so once in the
+The follower does not start a service its owner stopped: it skips a service that is not live, says so once in the
 journal (`follow skipped`), and moves it the next time it runs and a newer release is out. Its decision is made from a
 read before the service's claim, so its update makes it again under the claim, before any route (a key change, the
 "already runs" shortcut or a rebuild): from the record read there (following still on, and the version it names still
 older than the new record's; one whose version is not known has no order to move by; one already at the target whose
 root or boot is in doubt is not taken as running it) and from the instance read then (the one Arca made, still
-running). Turning following off takes the same claim, so it is refused while a move holds it. When the decision no
+live: `Running` or `Ready`). A no-new-privileges change it is routed to reads the instance once more before it writes,
+and withdraws the move if the service was stopped since. A skipped service whose root, boot or a write is in doubt
+is told to take `service_update` at its digest: a root in doubt is rebuilt, a boot or write in doubt alone is restarted
+and verified, never rebuilt. Turning following off takes the same claim, so it is refused while a move holds it. When the decision no
 longer holds (another update installed a newer version meanwhile, its owner stopped it or turned following off), the
 move is withdrawn with nothing changed and nothing recorded, the journal says so (`follow withdrawn`), and the next look decides again. It starts no move while Incus
 shows an operation that may write on the service's instance (an earlier rebuild that did not settle, for one): the
@@ -3129,8 +3141,12 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
   still land (`"uncertain": true` on its applied record). Before any proposal reconciles the node's entries (another
   service's change, an adoption, a start of Arca), the targets of each entry that has not converged and holds such a
   write, or an intent with no outcome, are added to `service-write-open.json`; an entry whose record cannot be written
-  then is not applied in that pass (nothing is written to it and it does not converge), while the other entries are.
-  An entry that converged adds nothing, so a record an operator removed is not written back. Apart from the boot,
+  then is not applied in that pass (nothing is written to it, it is not removed, and it does not converge), while the
+  other entries are; a proposal that removes such an entry is refused before it is saved. An entry with an intent that
+  has no outcome is carried even when the desired document no longer holds it. An entry that converged adds nothing,
+  and `desired.json` keeps the last journal effect each entry had accounted for when it converged
+  (`accounted_uncertain`), so a record an operator removed is not written back, even by a later edit of that entry that
+  a restart interrupted before it reconciled. Apart from the boot,
   `service-image-unsettled.json` marks a service whose root may not be the image its record names: a digest rebuild
   marks it before its POST, and only a rebuild confirmed done and healthy (or a rollback that rebuilt the old image on
   the same instance, healthy, with the record naming it again) takes it off; a reconfigure never does. An update
@@ -3172,7 +3188,8 @@ rename may already show the post-reply listing instead, timed after the reply al
   operation is there. An empty listing establishes only what Incus had registered at the instant it was read. Once
   Incus lists none (and, for `unacknowledged`, the 30 s have passed) a `registered` or `unacknowledged` listing goes.
   A record that cannot be read or trusted reads `inFlight` for every service, and is refused as such; a version-1
-  record reads `registered` for each service it lists. A listing an empty one ends that cannot be taken off refuses the
+  record reads `inFlight` for each service it flags (its writer flagged lost answers too, so no flag proves Incus
+  registered the operation), keeps a service it lists as `false` cleared, and reads every other as its `unlisted` says. A listing an empty one ends that cannot be taken off refuses the
   call too. An operator who
   knows the operation ended (an `inFlight` entry is taken off only so, once Incus is confirmed idle) may remove the
   service's entry from the file. A request the socket refused before writing a byte (a connect that failed) is not sent: a

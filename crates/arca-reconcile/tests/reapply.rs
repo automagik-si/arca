@@ -166,4 +166,27 @@ fn a_skipped_entry_is_neither_written_nor_converged_while_another_entry_applies(
     );
     assert!(r.converged().contains(&a));
     assert!(get(&fake, &acl_path("toy-acl-a")).is_some());
+
+    // Round 15 (Astra HIGH #3): a document that omits a skipped entry does not remove it either: no inverse is sent and
+    // no removal is planned. The next pass that does not skip it removes it as usual.
+    let third = signed(&key, 3, Some(second.document.digest()), vec![b.clone()]);
+    let outcomes = r.reconcile_skipping(&third, NOW, &BTreeSet::from([a.id.clone()]));
+    assert!(
+        outcomes.contains(&Outcome::Failed {
+            entry: a.id.clone(),
+            why: arca_reconcile::SKIPPED_WHY.to_string(),
+        }),
+        "{outcomes:?}"
+    );
+    assert!(
+        get(&fake, &acl_path("toy-acl-a")).is_some(),
+        "a's ACL is kept"
+    );
+    assert!(r.pending_plans().is_empty(), "no removal planned");
+    let fourth = signed(&key, 4, Some(third.document.digest()), vec![b.clone()]);
+    r.reconcile(&fourth, NOW);
+    assert!(
+        get(&fake, &acl_path("toy-acl-a")).is_none(),
+        "removed once not skipped"
+    );
 }

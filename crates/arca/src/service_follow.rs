@@ -605,7 +605,7 @@ impl Follower {
                     format!("unsettled|{}|{running}", entry.id.0),
                     "follow skipped",
                     json!({
-                        "why": "the record names this image, but the service's boot is marked unsettled, so it is not known to run it: service_update with this digest rebuilds it",
+                        "why": "the record names this image, but the service's root, boot or a write is in doubt, so it is not known to run it: service_update with this digest rebuilds a root in doubt, and restarts the service to verify its boot (never rebuilding it) when only its boot or a write is",
                         "digest": running,
                         "version": newest.version_text,
                     }),
@@ -656,7 +656,7 @@ impl Follower {
         }
         let changer = self.handler.state_changer(config).ok()?;
         let seen = changer.read(&config.project, &config.instance).ok()?;
-        if !seen.is_running() {
+        if !seen.is_live() {
             self.note_once(
                 &journal,
                 key("stopped"),

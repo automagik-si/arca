@@ -416,8 +416,8 @@ impl<S: JournalStore> Reconciler<S> {
         self.reconcile_skipping(doc, now_ms, &BTreeSet::new())
     }
 
-    /// [`Reconciler::reconcile`], leaving every entry of `skip` as it is: it is neither applied nor marked converged, no
-    /// provider write is made for it, and it gets [`Outcome::Failed`]. The caller holds a write of such an entry that may
+    /// [`Reconciler::reconcile`], leaving every entry of `skip` as it is: it is neither applied, removed nor marked
+    /// converged, no provider write is made for it, and it gets [`Outcome::Failed`]. The caller holds a write of such an entry that may
     /// still land and could not keep a record of it elsewhere: applying the entry again could converge it and take away
     /// the journal's only trace of that write. Every other entry is reconciled as usual.
     pub fn reconcile_skipping(
@@ -464,6 +464,14 @@ impl<S: JournalStore> Reconciler<S> {
         gone.extend(self.converged.keys().cloned());
         for id in gone {
             if carried.contains(&id) {
+                continue;
+            }
+            // A skipped entry's removal is held as its apply is: no inverse is sent over a write that may still land.
+            if skip.contains(&id) {
+                outcomes.push(Outcome::Failed {
+                    entry: id,
+                    why: SKIPPED_WHY.to_string(),
+                });
                 continue;
             }
             match self.retained.holds(&id) {

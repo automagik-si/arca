@@ -1137,6 +1137,51 @@ fn a_stale_installed_template_does_not_hide_a_service_that_keeps_its_data_inside
     }
 }
 
+/// Round 15 (Astra HIGH #7, Neon MEDIUM #2): a service that keeps its data inside its container, whose root holds its
+/// record's image and whose boot alone is in doubt. A plain retry at that digest restarts it and never rebuilds or erases
+/// its root disk, so its card needs no eraseData and one that states it is refused. Once its root is in doubt, the run
+/// rebuilds it, and the card needs eraseData again.
+#[test]
+fn a_boot_only_retry_card_needs_no_erase_data_and_refuses_it() {
+    let template = shipped_shapes().remove(1);
+    let old = old_style_rig(&template, "old-nats", None);
+    let mark = |file: &str| {
+        let path = old.dir.join(file);
+        fs::write(
+            &path,
+            json!({ "version": 1, "entries": { "service-old-nats": true }, "unlisted": false })
+                .to_string(),
+        )
+        .expect("the record");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private");
+    };
+    mark(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    let plain = json!({ "name": "old-nats", "digest": DIGEST });
+    let proposed = propose_update(&old, plain.clone()).expect("a card without eraseData");
+    assert!(proposed["args"].get("eraseData").is_none(), "{proposed}");
+    assert!(
+        !proposed["summary"]
+            .as_str()
+            .expect("summary")
+            .contains("ERASE"),
+        "{proposed}"
+    );
+    let mut erase = plain.clone();
+    erase["eraseData"] = json!(true);
+    let refused = propose_update(&old, erase).expect_err("it erases nothing");
+    assert!(
+        format!("{refused:?}")
+            .contains("eraseData: the update at the digest the service runs never rebuilds"),
+        "{refused:?}"
+    );
+    mark(arca::boot_unsettled::IMAGE_UNSETTLED_FILE);
+    let refused = propose_update(&old, plain).expect_err("the rebuild erases its data");
+    assert!(
+        format!("{refused:?}").contains("would erase the service's data"),
+        "{refused:?}"
+    );
+}
+
 #[test]
 fn a_card_says_the_data_is_erased_only_when_erase_data_is_set_and_the_service_has_no_volume() {
     let template = shipped_shapes().remove(1);
@@ -2979,6 +3024,67 @@ fn a_key_rollback_restart_whose_reply_is_lost_ends_unsettled() {
     assert!(unsettled(&rig));
 }
 
+/// Marks `app`'s boot in doubt and nothing else, as a restart whose end was not known leaves it: its root holds its
+/// record's image, and nothing is pending.
+fn boot_in_doubt(rig: &Rig) {
+    let path = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &path,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("the boot record");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private");
+}
+
+/// Round 15 (Astra HIGH #2, Neon note 1): a boot-only retry's own verification restart loses its answer. It may still be
+/// running: the retry ends unsettled with it listed as pending, journals it unfinished, and advises no start.
+#[test]
+fn a_boot_only_retry_whose_restart_reply_is_lost_ends_unsettled() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    boot_in_doubt(&rig);
+    rig.fake.drop_state_answer(PROJECT, "app", "Stopped");
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": DIGEST })));
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert!(message.contains("may still be going on"), "{message}");
+    assert!(!message.contains("instance_start"), "{message}");
+    assert!(rig.fake.rebuilds(PROJECT, "app").is_empty(), "no rebuild");
+    let end = journal_step(&rig, "end");
+    assert_eq!(end["detail"]["unfinished"], true, "{end}");
+    assert_eq!(end["detail"]["opPending"], true, "{end}");
+    assert_eq!(journal_step(&rig, "restart")["detail"]["unfinished"], true);
+    assert!(op_pending(&rig));
+    assert!(unsettled(&rig));
+}
+
+/// Round 15 (Astra HIGH #2): a boot-only retry's verification restart fails for sure (Incus fails its start half, so it
+/// ends stopped), and the start that brings it back loses its answer. That start may still be running: the retry ends
+/// unsettled, journals it unfinished and pending, and advises no second start.
+#[test]
+fn a_boot_only_retry_whose_recovery_start_reply_is_lost_ends_unsettled() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = rig(&up);
+    boot_in_doubt(&rig);
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    rig.fake.refuse_start_once(PROJECT, "app");
+    rig.fake
+        .drop_state_answer_after(PROJECT, "app", "Stopped", 1);
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": DIGEST })));
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert!(message.contains("may still be going on"), "{message}");
+    assert!(!message.contains("instance_start"), "{message}");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string()],
+        "the restart Incus failed; the lost start is not answered, and nothing follows it"
+    );
+    let end = journal_step(&rig, "end");
+    assert_eq!(end["detail"]["unfinished"], true, "{end}");
+    assert_eq!(end["detail"]["opPending"], true, "{end}");
+    assert_eq!(pending_of(&rig).expect("listed")["kind"], "unacknowledged");
+    assert!(unsettled(&rig));
+}
+
 /// A node whose service `app` runs and whose installed template sets no-new-privileges and names a health port, 9090,
 /// that `probe` answers for: a key-only update checks 9090, and its rollback checks the old version's port, 8080.
 fn keyed_health_rig(probe: impl Fn(&FakeIncus, u16) -> bool + Send + Sync + 'static) -> Rig {
@@ -4088,6 +4194,40 @@ fn another_services_proposal_never_converges_over_an_unsaved_uncertain_acl_write
     let text = fs::read_to_string(&record).unwrap_or_default();
     assert!(!text.contains("service-app"), "{text}");
     assert!(!unsettled(&rig), "settled: nothing is open");
+
+    // Round 15 (Astra HIGH #4): an edit of app whose desired document is saved, and the node stops before it reconciles
+    // it. The start finds app's entry unlike the one it converged on, and still never lists the ACL write the operator
+    // accounted for again.
+    let snapshot = crate::rebind::copy_saved_state(&rig);
+    {
+        let mut store = arca::desired_store::DesiredStore::open(
+            &snapshot,
+            NodeKey::load_or_create(&rig.dir.join("node.key")).expect("the key"),
+        )
+        .expect("the store");
+        let mut entry = store
+            .current()
+            .expect("a document")
+            .document
+            .entries
+            .iter()
+            .find(|entry| entry.id.0 == "service-app")
+            .expect("app")
+            .clone();
+        entry.config["environment"]["MODE"] = json!("edited");
+        entry.digest = Digest::of(
+            arca_kernel::canon::canonical_json(&entry.config)
+                .expect("canonical")
+                .as_bytes(),
+        );
+        store
+            .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW)
+            .expect("saved, not reconciled");
+    }
+    drop(crate::rebind::reopen(&rig, &snapshot).expect("it starts"));
+    let text = fs::read_to_string(snapshot.join(arca::boot_unsettled::WRITE_OPEN_FILE))
+        .unwrap_or_default();
+    assert!(!text.contains("service-app"), "{text}");
 }
 
 /// `app` made without a health port, its template now naming one (9090), and its health check failing.
@@ -4228,6 +4368,80 @@ fn a_start_carries_an_unresolved_acl_write_before_it_settles_it() {
     let record = snapshot.join(arca::boot_unsettled::WRITE_OPEN_FILE);
     fs::create_dir(&record).expect("a directory");
     drop(crate::rebind::reopen(&rig, &snapshot).expect("it starts"));
+    assert_eq!(open_acl_intents(&snapshot), 1, "left open and untouched");
+    fs::remove_dir(&record).expect("writable again");
+    drop(crate::rebind::reopen(&rig, &snapshot).expect("it starts"));
+    let open: Value =
+        serde_json::from_str(&fs::read_to_string(&record).expect("saved")).expect("the record");
+    assert!(
+        open["entries"]["service-app"].as_array().is_some_and(
+            |targets| targets.contains(&json!(format!("acl/default//{PROJECT}-svc-app")))
+        ),
+        "{open}"
+    );
+    assert_eq!(open_acl_intents(&snapshot), 0, "settled once carried");
+}
+
+/// Round 15 (Astra HIGH #3): an unresolved ACL PATCH of `app` whose open-write record cannot be saved. A removal of app
+/// is refused before it is saved, with nothing sent to its ACL. A node that starts with the removal saved anyway (app
+/// omitted from its document, its intent still open) leaves the intent open and app's objects as they are while the
+/// record is unwritable, and once it is writable carries the ACL target before it settles the intent.
+#[test]
+fn a_removal_never_sends_an_inverse_over_an_unsaved_uncertain_acl_write() {
+    let (rig, _) = unresolved_acl_write();
+    let from = rig.fake.requests().len();
+    let refused = rig
+        .kernel
+        .lock()
+        .expect("kernel")
+        .propose(
+            vec![arca::desired_store::EntryChange::Remove(EntryId(
+                "service-app".into(),
+            ))],
+            NOW,
+        )
+        .expect_err("refused before it is saved");
+    assert!(
+        format!("{refused}").contains("its removal is not saved"),
+        "{refused}"
+    );
+    assert_eq!(acl_writes(&rig, from), 0, "no inverse ACL PATCH");
+    assert!(
+        rig.kernel
+            .lock()
+            .expect("kernel")
+            .entries()
+            .iter()
+            .any(|entry| entry.id.0 == "service-app"),
+        "the removal was not saved"
+    );
+    assert_eq!(open_acl_intents(&rig.dir), 1, "left open");
+
+    let snapshot = crate::rebind::copy_saved_state(&rig);
+    {
+        let mut store = arca::desired_store::DesiredStore::open(
+            &snapshot,
+            NodeKey::load_or_create(&rig.dir.join("node.key")).expect("the key"),
+        )
+        .expect("the store");
+        store
+            .propose(
+                vec![arca::desired_store::EntryChange::Remove(EntryId(
+                    "service-app".into(),
+                ))],
+                NOW,
+            )
+            .expect("saved, not reconciled");
+    }
+    let record = snapshot.join(arca::boot_unsettled::WRITE_OPEN_FILE);
+    fs::create_dir(&record).expect("a directory");
+    let from = rig.fake.requests().len();
+    drop(crate::rebind::reopen(&rig, &snapshot).expect("it starts"));
+    assert_eq!(acl_writes(&rig, from), 0, "nothing sent to app's ACL");
+    assert!(
+        rig.fake.holds("instance", PROJECT, "app"),
+        "app is not removed"
+    );
     assert_eq!(open_acl_intents(&snapshot), 1, "left open and untouched");
     fs::remove_dir(&record).expect("writable again");
     drop(crate::rebind::reopen(&rig, &snapshot).expect("it starts"));

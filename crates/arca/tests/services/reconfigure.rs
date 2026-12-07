@@ -69,7 +69,7 @@ fn instance(rig: &Rig, name: &str) -> Value {
         .expect("instance")
 }
 
-fn propose(rig: &Rig, args: Value) -> Result<Value, CallError> {
+pub(super) fn propose(rig: &Rig, args: Value) -> Result<Value, CallError> {
     propose_action(rig, "service_reconfigure", args)
 }
 
@@ -93,7 +93,11 @@ fn propose_action(rig: &Rig, action: &str, args: Value) -> Result<Value, CallErr
 static NONCE: AtomicU64 = AtomicU64::new(0x6000);
 
 /// The owner approves the proposal and the approved action runs through the node's own handlers.
-fn approve_and_run(rig: &Rig, key: &common::SkKey, proposed: &Value) -> Result<Value, CallError> {
+pub(super) fn approve_and_run(
+    rig: &Rig,
+    key: &common::SkKey,
+    proposed: &Value,
+) -> Result<Value, CallError> {
     let id = proposed["id"].as_str().expect("an id");
     let statement = arca::handlers::action_statement(
         "node1",
