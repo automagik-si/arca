@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.99.0 (2026-12-07)
+
+- fix(firecracker): include containernetworking-plugins for Trixie debootstrap (#500)
+
 ## 0.98.0 (2026-12-07)
 
 - chore(firecracker): pin workspace rootfs to automagik v3.192.0 and include /opt/omni (#499)
