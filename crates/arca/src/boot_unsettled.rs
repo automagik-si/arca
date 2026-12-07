@@ -23,9 +23,11 @@
 //! service's entry id, never its name, so two tenants' services of one name never settle each other. It is never
 //! rotated, so other services' activity cannot age a mark out, and reading it costs one small file per call.
 //!
-//! The boot record may also hold `"resume": ["<entry id>"]`, the services a boot-only retry stopped to empty `/run`
-//! and has not started again yet ([`resume_live`]). An older file has no such field and holds none; a node of an older
-//! version does not trust a file that has it, so it keeps every entry unsettled.
+//! The boot record may also hold `"resume": {"<entry id>": "<instance uuid>"}`, the services a boot-only retry or a
+//! reconfigure stopped to empty `/run` and has not yet started again and verified ([`resume_live`]), each bound to the
+//! instance it stopped: another instance under the name (the service removed and made again) is never started by it.
+//! An older file has no such field and holds none; a node of an older version does not trust a file that has it, so it
+//! keeps every entry unsettled. A `resume` that is not such a map makes the whole file untrusted.
 //!
 //! A file that is there and is not a private (`0600`) regular file, cannot be read, is too large, does not parse, is not
 //! one object (a positional array is refused), lacks a field, names one twice or lists an entry twice says nothing that
@@ -96,9 +98,10 @@ struct State<V> {
     /// What an entry that is not listed reads: `false`, unless the file was replaced after it could not be trusted.
     /// Required: a file without it cannot say whether the entries it does not list were in doubt.
     unlisted: bool,
-    /// The boot record's entries to be started again ([`resume_live`]). Optional, and written only when there is one.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    resume: BTreeSet<String>,
+    /// The boot record's entries to be started again, each with the uuid of the instance that was stopped
+    /// ([`resume_live`]). Optional, and written only when there is one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    resume: BTreeMap<String, String>,
 }
 
 /// A map only: every field named, each once, none other. An array, a missing field, a field twice or an unknown one is
@@ -132,7 +135,7 @@ impl<'de, V: Listed> Deserialize<'de> for State<V> {
                         "entries" => entries.replace(map.next_value::<Entries<V>>()?.0).is_some(),
                         "unlisted" => unlisted.replace(map.next_value::<bool>()?).is_some(),
                         "resume" => resume
-                            .replace(map.next_value::<BTreeSet<String>>()?)
+                            .replace(map.next_value::<BTreeMap<String, String>>()?)
                             .is_some(),
                         _ => {
                             return Err(A::Error::unknown_field(
@@ -192,7 +195,7 @@ impl<V: Listed> State<V> {
             version,
             entries: BTreeMap::new(),
             unlisted,
-            resume: BTreeSet::new(),
+            resume: BTreeMap::new(),
         }
     }
 
@@ -379,37 +382,70 @@ pub fn unsettled(cfg: &NodeConfig, entry: &EntryId) -> bool {
     read::<bool>(&path_in(&cfg.state_dir), VERSION).of(&entry.0)
 }
 
-/// Whether the service `entry` was stopped by a boot-only retry to empty its `/run` and not started again since (Arca
-/// stopped in between, or the start failed): a later retry that finds the same instance stopped starts it and checks its
-/// health before it settles, and an owner's stop takes it off. A file that is absent or cannot be trusted holds none:
-/// a service is never started on a record that cannot be read.
-pub(crate) fn resume_live(cfg: &NodeConfig, entry: &EntryId) -> bool {
+/// Whether the service `entry`, whose instance is `uuid`, was stopped by a boot-only retry or a reconfigure to empty its
+/// `/run` and not started again and verified since (Arca stopped in between, the start failed, or the service did not
+/// come back healthy): a later retry that finds that same instance stopped starts it and checks its health before it
+/// settles, and an owner's stop takes it off. An obligation bound to another instance (the service removed and made
+/// again under its name) is not this one's. No file holds none; a file that cannot be read or trusted is an error, so
+/// a caller never takes an obligation it cannot read for one that is not there.
+pub(crate) fn resume_live(cfg: &NodeConfig, entry: &EntryId, uuid: &str) -> std::io::Result<bool> {
     match read::<bool>(&path_in(&cfg.state_dir), VERSION) {
-        Read::Trusted(state) => state.resume.contains(&entry.0),
-        Read::Absent | Read::Untrusted => false,
+        Read::Absent => Ok(false),
+        Read::Trusted(state) => Ok(state.resume.get(&entry.0).map(String::as_str) == Some(uuid)),
+        Read::Untrusted => Err(untrusted()),
     }
 }
 
-/// Lists `entry` as one to be started again ([`resume_live`]), or takes it off, keeping every other entry and mark. A
-/// file that cannot be trusted is replaced as [`Mark::take`] replaces it, keeping its doubt.
+fn untrusted() -> std::io::Error {
+    std::io::Error::other("the boot record cannot be read or trusted")
+}
+
+/// Binds `entry` to be started again on its instance `uuid` ([`resume_live`]), or takes it off (`None`), keeping every
+/// other entry and mark. A file that cannot be read or trusted is never written over here and is an error either way:
+/// an obligation that cannot be read is never told as taken off.
 pub(crate) fn set_resume_live(
     cfg: &NodeConfig,
     entry: &EntryId,
-    resume: bool,
+    uuid: Option<&str>,
 ) -> std::io::Result<()> {
     let _gate = gate();
     let path = path_in(&cfg.state_dir);
     let mut state = match read::<bool>(&path, VERSION) {
+        Read::Absent if uuid.is_none() => return Ok(()),
         Read::Absent => State::empty(VERSION, false),
+        Read::Trusted(state) => state,
+        Read::Untrusted => return Err(untrusted()),
+    };
+    let changed = match uuid {
+        Some(uuid) => {
+            state
+                .resume
+                .insert(entry.0.clone(), uuid.to_string())
+                .as_deref()
+                != Some(uuid)
+        }
+        None => state.resume.remove(&entry.0).is_some(),
+    };
+    if changed {
+        write(&cfg.state_dir, BOOT_UNSETTLED_FILE, &path, &state)?;
+    }
+    Ok(())
+}
+
+/// Retires what the boot record holds of `entry` once its service is gone (removed): its unsettled mark and any start
+/// left to make. A service made again under the name starts from its own create, never from the old one's record.
+pub(crate) fn retire(cfg: &NodeConfig, entry: &EntryId) -> std::io::Result<()> {
+    let _gate = gate();
+    let path = path_in(&cfg.state_dir);
+    let mut state = match read::<bool>(&path, VERSION) {
+        Read::Absent => return Ok(()),
         Read::Trusted(state) => state,
         Read::Untrusted => State::empty(VERSION, true),
     };
-    let changed = if resume {
-        state.resume.insert(entry.0.clone())
-    } else {
-        state.resume.remove(&entry.0)
-    };
-    if changed {
+    let before = (state.of(&entry.0), state.resume.contains_key(&entry.0));
+    state.set(&entry.0, false);
+    state.resume.remove(&entry.0);
+    if before != (false, false) {
         write(&cfg.state_dir, BOOT_UNSETTLED_FILE, &path, &state)?;
     }
     Ok(())
@@ -512,7 +548,7 @@ impl Listed for PendingOp {
                 })
                 .collect(),
             unlisted: old.unlisted,
-            resume: BTreeSet::new(),
+            resume: BTreeMap::new(),
         })
     }
 }
@@ -577,6 +613,21 @@ fn gate() -> MutexGuard<'static, ()> {
 /// directory, synced, renamed over the file, and the directory synced). Returns what `entry` read before.
 fn set(dir: &Path, entry: &str, unsettled: bool) -> std::io::Result<bool> {
     set_in(dir, BOOT_UNSETTLED_FILE, VERSION, entry, unsettled)
+}
+
+/// Settles `entry` and takes off any start left to make of it ([`resume_live`]) in one durable write: a boot that read
+/// back as its config, live or positively stopped as verified, owes no start any more.
+fn settle_in(dir: &Path, entry: &str) -> std::io::Result<()> {
+    let _gate = gate();
+    let path = path_in(dir);
+    let mut state = match read::<bool>(&path, VERSION) {
+        Read::Absent => State::empty(VERSION, false),
+        Read::Trusted(state) => state,
+        Read::Untrusted => State::empty(VERSION, true),
+    };
+    state.set(entry, false);
+    state.resume.remove(entry);
+    write(dir, BOOT_UNSETTLED_FILE, &path, &state)
 }
 
 fn set_in<V: Listed>(
@@ -655,10 +706,11 @@ impl Mark {
         })
     }
 
-    /// The instance boots the config, which read back as applied: settled, whatever an earlier change left. A write
-    /// that fails leaves it marked. Returns whether the settlement was written.
+    /// The instance boots the config, which read back as applied: settled, whatever an earlier change left, and any
+    /// start a retry left to make of it ([`resume_live`]) taken off in the same write. A write that fails leaves both as
+    /// they were. Returns whether the settlement was written.
     pub(crate) fn settle(self) -> bool {
-        set(&self.dir, &self.entry, false).is_ok()
+        settle_in(&self.dir, &self.entry).is_ok()
     }
 
     /// Nothing of the change is in the running boot or the config: the entry is as it was before the mark. A write that
@@ -1080,35 +1132,99 @@ mod tests {
         );
     }
 
-    /// Round 16 (Astra HIGH #3): the boot record's `resume` list is optional, so an older file reads as before, and a
-    /// mark's settlement keeps it.
+    /// Round 16 (Astra HIGH #3), Round 17 (Astra HIGH #2, #3): the boot record's `resume` map is optional, so an older
+    /// file reads as before; each obligation is bound to the instance it stopped, so another instance under the name is
+    /// never started by it; a settlement takes it off in the same write as the mark; a removal retires both.
     #[test]
-    fn the_resume_list_is_optional_and_outlives_a_settlement() {
+    fn the_resume_map_is_bound_to_its_instance_and_goes_with_the_settlement() {
         let (dir, cfg) = node("resume");
         let path = path_in(&dir);
+        let (a, b) = (id("service-a"), id("service-b"));
         fs::write(
             &path,
             r#"{"version": 1, "entries": {"service-a": true}, "unlisted": false}"#,
         )
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(unsettled(&cfg, &id("service-a")));
-        assert!(!resume_live(&cfg, &id("service-a")));
-        set_resume_live(&cfg, &id("service-a"), true).unwrap();
-        assert!(resume_live(&cfg, &id("service-a")));
-        assert!(!resume_live(&cfg, &id("service-b")));
-        Mark::take(&cfg, &id("service-a")).unwrap().settle();
-        assert!(!unsettled(&cfg, &id("service-a")));
-        assert!(resume_live(&cfg, &id("service-a")), "a settlement keeps it");
+        assert!(unsettled(&cfg, &a));
+        assert!(!resume_live(&cfg, &a, "uuid-1").unwrap());
+        set_resume_live(&cfg, &a, Some("uuid-1")).unwrap();
+        assert!(resume_live(&cfg, &a, "uuid-1").unwrap());
+        assert!(
+            !resume_live(&cfg, &a, "uuid-2").unwrap(),
+            "another instance under the name owes nothing"
+        );
+        assert!(!resume_live(&cfg, &b, "uuid-1").unwrap());
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).unwrap(),
-            serde_json::json!({"version": 1, "entries": {}, "unlisted": false, "resume": ["service-a"]})
+            serde_json::json!({"version": 1, "entries": {"service-a": true}, "unlisted": false, "resume": {"service-a": "uuid-1"}})
         );
-        set_resume_live(&cfg, &id("service-a"), false).unwrap();
+        // A mark taken and dropped (a change that ended in doubt, a health check that failed) keeps the obligation.
+        drop(Mark::take(&cfg, &a).unwrap());
+        assert!(
+            resume_live(&cfg, &a, "uuid-1").unwrap(),
+            "kept until settled"
+        );
+        // A settlement takes the mark and the obligation off in one write.
+        assert!(Mark::take(&cfg, &a).unwrap().settle());
+        assert!(!unsettled(&cfg, &a));
+        assert!(
+            !resume_live(&cfg, &a, "uuid-1").unwrap(),
+            "settled: owes nothing"
+        );
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).unwrap(),
             serde_json::json!({"version": 1, "entries": {}, "unlisted": false})
         );
+        // A settlement that cannot be written keeps both.
+        set_resume_live(&cfg, &a, Some("uuid-1")).unwrap();
+        let mark = Mark::take(&cfg, &a).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(!mark.settle());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, &text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(unsettled(&cfg, &a));
+        assert!(resume_live(&cfg, &a, "uuid-1").unwrap());
+        // A removal retires the mark and the obligation.
+        retire(&cfg, &a).unwrap();
+        assert!(!unsettled(&cfg, &a));
+        assert!(!resume_live(&cfg, &a, "uuid-1").unwrap());
+        // A `resume` that is not a map of uuids (the round 16 list) makes the whole file untrusted.
+        fs::write(
+            &path,
+            r#"{"version": 1, "entries": {}, "unlisted": false, "resume": ["service-a"]}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(unsettled(&cfg, &b));
+        assert!(resume_live(&cfg, &a, "uuid-1").is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Round 17 (Astra HIGH #3): a boot record that cannot be read or trusted (here another mode than the writer's) is
+    /// never written over by taking an obligation off, and the take-off is an error: an owner's stop is never told as
+    /// cancelling a start it could not read. Restoring the mode finds the obligation where it was.
+    #[test]
+    fn an_obligation_that_cannot_be_read_is_never_told_as_taken_off() {
+        let (dir, cfg) = node("resume-untrusted");
+        let path = path_in(&dir);
+        let a = id("service-a");
+        set_resume_live(&cfg, &a, Some("uuid-1")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(resume_live(&cfg, &a, "uuid-1").is_err());
+        assert!(set_resume_live(&cfg, &a, None).is_err());
+        assert!(set_resume_live(&cfg, &a, Some("uuid-1")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text, "not written over");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(resume_live(&cfg, &a, "uuid-1").unwrap());
+        // No file is a verified absence: nothing to take off.
+        fs::remove_file(&path).unwrap();
+        set_resume_live(&cfg, &a, None).unwrap();
+        assert!(!path.exists(), "nothing written for nothing");
         fs::remove_dir_all(dir).unwrap();
     }
 

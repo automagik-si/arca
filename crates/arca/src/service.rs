@@ -1672,16 +1672,27 @@ impl Plugin for Service {
                 .get(ENVKEYS_KEY)
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            // The keys the mark keeps: the record's own, and each one Arca wrote that this partial edit
+            // (`environment_patch`) does not touch, whose removal it skips while the value is still on the instance. A
+            // partial edit never takes the mark off a removal it did not make: the next full write makes it, and a boot
+            // that still holds the value is never taken for its record's.
+            let mut owned: BTreeSet<String> = cfg.environment.keys().cloned().collect();
             for key in previous.split(',').filter(|key| !key.is_empty()) {
+                if cfg.environment.contains_key(key) {
+                    continue;
+                }
                 if cfg
                     .environment_patch
                     .as_ref()
                     .is_none_or(|keys| keys.contains(key))
-                    && !cfg.environment.contains_key(key)
                 {
                     changes.insert(format!("environment.{key}"), None);
+                } else if current.contains_key(&format!("environment.{key}")) {
+                    owned.insert(key.to_string());
                 }
             }
+            let owned =
+                (!owned.is_empty()).then(|| owned.into_iter().collect::<Vec<_>>().join(","));
             // Container CPU and memory limits follow the record. An absent key inherits Incus's defaults or profile.
             if cfg.vm.is_none() {
                 for key in ["limits.cpu", "limits.memory"] {
@@ -1727,10 +1738,14 @@ impl Plugin for Service {
                 PORTS_KEY,
                 RUN_TMPFS_KEY,
             ] {
-                let value = desired["config"]
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                let value = if key == ENVKEYS_KEY {
+                    owned.clone()
+                } else {
+                    desired["config"]
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                };
                 if current.get(key).and_then(Value::as_str) != value.as_deref() {
                     changes.insert(key.into(), value);
                 }

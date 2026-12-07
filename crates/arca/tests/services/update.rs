@@ -4823,3 +4823,277 @@ fn a_pending_listing_that_cannot_be_read_or_cleared_holds_admission() {
     assert!(message.contains("could not take it off"), "{message}");
     assert!(rig.fake.rebuilds(PROJECT, "app").is_empty(), "no rebuild");
 }
+
+/// Round 17 (Astra HIGH #7): as [`an_erase_data_card_for_a_root_in_doubt_run_after_it_settled_is_refused`], but the
+/// installed template's `noNewPrivileges` also drifted after the card was made (low-level config allowed), so a key
+/// change would be due. The card is refused before any route is taken, the key's among them: no PATCH, no restart, no
+/// rebuild, and the record is as it was.
+#[test]
+fn an_erase_data_card_run_after_its_root_settled_is_refused_before_a_drifted_key_route() {
+    let key = common::SkKey::from_seed(173);
+    let template = shipped_shapes().remove(1);
+    let name = template["name"].as_str().expect("a name").to_string();
+    let old = old_style_rig(&template, "old-nats", Some(&key));
+    old.allow_low_level();
+    let image = old.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE);
+    fs::write(
+        &image,
+        json!({ "version": 1, "entries": { "service-old-nats": true }, "unlisted": false })
+            .to_string(),
+    )
+    .expect("the record");
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).expect("private");
+    let proposed = propose_update(
+        &old,
+        json!({ "name": "old-nats", "digest": DIGEST, "eraseData": true }),
+    )
+    .expect("a card that erases the data for the rebuild");
+    assert_eq!(proposed["args"]["eraseData"], true, "{proposed}");
+    // The root settles, and the template now asks for no-new-privileges, before the card runs.
+    fs::write(
+        &image,
+        json!({ "version": 1, "entries": {}, "unlisted": false }).to_string(),
+    )
+    .expect("the record");
+    let mut strict = template.clone();
+    strict["noNewPrivileges"] = json!(true);
+    old.template(&name, strict);
+    assert!(!old.service_config("old-nats").no_new_privileges);
+    let before = old.fake.state_actions(PROJECT, "old-nats").len();
+    let writes = old.fake.writes().len();
+    let id = proposed["id"].as_str().expect("an id");
+    let digest = proposed["argsDigest"].as_str().expect("a digest");
+    let refused =
+        approve_and_run(&old, &key, id, digest).expect_err("no longer what the card says");
+    assert!(
+        format!("{refused:?}").contains("the card no longer says what would be done"),
+        "{refused:?}"
+    );
+    assert!(old.fake.rebuilds(PROJECT, "old-nats").is_empty());
+    assert!(
+        old.fake.state_actions(PROJECT, "old-nats")[before..].is_empty(),
+        "no restart"
+    );
+    assert_eq!(old.fake.writes().len(), writes, "no PATCH, nothing written");
+    assert!(
+        !old.service_config("old-nats").no_new_privileges,
+        "the record is as it was"
+    );
+}
+
+/// Round 17 (Astra HIGH #4): the key change restarted the service, and its owner stops it while its health is checked.
+/// The health check fails, and the rollback puts the old setting back in the record, but honours the owner's stop: it
+/// leaves the service stopped and sends no start.
+#[test]
+fn an_owners_stop_during_a_key_changes_health_check_is_never_reversed_by_its_rollback() {
+    let mut rig = bare_rig(&Arc::new(AtomicBool::new(true)));
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    let owner = rig.owner();
+    let asked: Arc<Mutex<Option<Result<Value, CallError>>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&asked);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| {
+            let mut slot = slot.lock().expect("the slot");
+            if slot.is_none() {
+                *slot = Some(owner.run(
+                    arca_incus::StateAction::Stop,
+                    PROJECT,
+                    "app",
+                    "doctor",
+                    None,
+                    NOW,
+                ));
+            }
+            false
+        }),
+    );
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(message.contains("Its owner stopped it"), "{message}");
+    let stopped = asked
+        .lock()
+        .expect("the slot")
+        .take()
+        .expect("the owner asked")
+        .expect("the owner's stop");
+    assert_eq!(stopped["changed"], true, "{stopped}");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string(), "stop".to_string()],
+        "the key's restart and the owner's stop; no start after it"
+    );
+    assert_eq!(instance(&rig)["status"], "Stopped");
+    assert!(!record_flag(&rig), "the old setting is back in the record");
+    let end = journal_step(&rig, "end");
+    assert_eq!(end["detail"]["ownerStopped"], true, "{end}");
+}
+
+/// Round 17 (Astra HIGH #4): while the key change's health is checked, the service is removed and made again under its
+/// name (here: its record replaced by another incarnation, with another id and creation time). The rollback finds the
+/// record is not the one the update was made on before it writes anything: the replacement's record is left as it is.
+#[test]
+fn a_key_changes_rollback_never_writes_a_service_made_again_under_its_name() {
+    let mut rig = bare_rig(&Arc::new(AtomicBool::new(true)));
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    let kernel = Arc::clone(&rig.kernel);
+    let replaced = Arc::new(AtomicBool::new(false));
+    let once = Arc::clone(&replaced);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| {
+            if !once.swap(true, Ordering::SeqCst) {
+                let mut kernel = kernel.lock().expect("the kernel");
+                let mut entry = kernel
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.id.0 == "service-app")
+                    .cloned()
+                    .expect("app");
+                let id = entry.config["id"].as_str().expect("an id");
+                entry.config["id"] = json!(id.chars().rev().collect::<String>());
+                entry.config["created"] = json!(NOW + 1);
+                entry.digest = Digest::of(
+                    arca_kernel::canon::canonical_json(&entry.config)
+                        .expect("canonical")
+                        .as_bytes(),
+                );
+                kernel
+                    .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW + 1)
+                    .expect("the replacement is saved");
+            }
+            false
+        }),
+    );
+    let original = rig.service_config("app");
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(replaced.load(Ordering::SeqCst));
+    assert!(message.contains("could not be put back"), "{message}");
+    let now = rig.service_config("app");
+    assert_ne!(now.id, original.id, "the replacement's record");
+    assert_eq!(now.created, NOW + 1);
+    assert!(
+        now.no_new_privileges,
+        "the replacement keeps its own setting: the rollback wrote nothing to it"
+    );
+}
+
+/// A copy of the node's saved desired state and journal in `name` under its state directory, as a node that stopped now
+/// would find them.
+fn saved_copy(rig: &Rig, name: &str) -> std::path::PathBuf {
+    let copy = rig.dir.join(name);
+    fs::create_dir(&copy).expect("a directory");
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o700)).expect("0700");
+    for file in ["desired.json", "journal.jsonl"] {
+        fs::copy(rig.dir.join(file), copy.join(file)).expect("copied");
+        fs::set_permissions(copy.join(file), fs::Permissions::from_mode(0o600)).expect("0600");
+    }
+    copy
+}
+
+fn store_at(rig: &Rig, dir: &std::path::Path) -> arca::desired_store::DesiredStore {
+    arca::desired_store::DesiredStore::open(
+        dir,
+        NodeKey::load_or_create(&rig.dir.join("node.key")).expect("the key"),
+    )
+    .expect("the store")
+}
+
+/// The id of app's newest applied ACL effect that may still land.
+fn uncertain_acl_effect(dir: &std::path::Path) -> u64 {
+    let (records, _) =
+        arca_kernel::journal::read_journal(&dir.join("journal.jsonl")).expect("the journal");
+    records
+        .iter()
+        .filter(|record| {
+            record.state == arca_kernel::journal::EffectState::Applied
+                && record.uncertain
+                && record.target.kind == IncusKind::Acl
+                && record.target.name == format!("{PROJECT}-svc-app")
+        })
+        .map(|record| record.id)
+        .max()
+        .expect("an uncertain ACL effect")
+}
+
+/// Round 17 (Astra HIGH #5): app converged on record A; the update's ACL PATCH loses its answer and the provider records
+/// it applied but uncertain, with the open-write record unwritable. A proposal then puts A back: it matches the old
+/// convergence, so the reconciler skips it. The end-of-pass save never moves app's watermark over that effect, a removal
+/// right after is refused with nothing sent to the ACL, and a node that starts from that state (A desired, A converged)
+/// still carries the effect to the open-write record.
+#[test]
+fn a_record_put_back_to_its_old_convergence_never_accounts_for_a_newer_uncertain_write() {
+    let rig = app_gaining_a_health_port();
+    let record = rig.dir.join(arca::boot_unsettled::WRITE_OPEN_FILE);
+    fs::create_dir(&record).expect("a directory");
+    rig.fake.drop_patch_answer("/1.0/network-acls/", false);
+    let _ = update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    );
+    let effect = uncertain_acl_effect(&rig.dir);
+    let app = EntryId("service-app".into());
+    let converged = store_at(&rig, &saved_copy(&rig, "before"))
+        .converged()
+        .iter()
+        .find(|entry| entry.id == app)
+        .cloned()
+        .expect("app converged before the update");
+
+    rig.kernel
+        .lock()
+        .expect("the kernel")
+        .propose(
+            vec![arca::desired_store::EntryChange::Put(converged.clone())],
+            NOW,
+        )
+        .expect("saved; app is left as it is");
+    let saved = saved_copy(&rig, "after");
+    let store = store_at(&rig, &saved);
+    assert!(store.converged().contains(&converged), "A converged before");
+    assert!(
+        store.accounted().get(&app).copied().unwrap_or(0) < effect,
+        "the save did not account for effect {effect}: {:?}",
+        store.accounted()
+    );
+    drop(store);
+
+    // A removal right after would send the ACL's inverse over that write: refused, nothing sent.
+    let from = rig.fake.requests().len();
+    assert!(
+        rig.kernel
+            .lock()
+            .expect("the kernel")
+            .propose(
+                vec![arca::desired_store::EntryChange::Remove(app.clone())],
+                NOW
+            )
+            .is_err()
+    );
+    assert_eq!(acl_writes(&rig, from), 0, "no inverse ACL PATCH");
+
+    // A node that starts from the saved state, its open-write record writable, carries the effect first.
+    drop(crate::rebind::reopen(&rig, &saved).expect("it starts"));
+    let open: Value = serde_json::from_str(
+        &fs::read_to_string(saved.join(arca::boot_unsettled::WRITE_OPEN_FILE)).expect("saved"),
+    )
+    .expect("the record");
+    assert!(
+        open["entries"]["service-app"].as_array().is_some_and(
+            |targets| targets.contains(&json!(format!("acl/default//{PROJECT}-svc-app")))
+        ),
+        "{open}"
+    );
+}

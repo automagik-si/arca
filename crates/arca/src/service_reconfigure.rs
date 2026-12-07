@@ -708,12 +708,10 @@ pub(super) fn boot_differs(
         .get(crate::service::ENVKEYS_KEY)
         .map(String::as_str)
         .unwrap_or_default();
+    // Every surviving residue the mark lists counts, whatever the last partial edit (`environment_patch`) touched: a
+    // removal a partial edit skipped is still the writer's to make, so a boot that holds it is not its record's.
     for key in marked.split(',').filter(|key| !key.is_empty()) {
-        if config
-            .environment_patch
-            .as_ref()
-            .is_none_or(|keys| keys.contains(key))
-            && !config.environment.contains_key(key)
+        if !config.environment.contains_key(key)
             && state.own_config.contains_key(&format!("environment.{key}"))
         {
             differs.push(key.to_string());
@@ -1029,6 +1027,23 @@ impl ServiceHandler {
                 "it runs only from a card the owner approved: propose it with action_propose, and the card shows every change it makes",
             ));
         }
+        // Every power change of the reconfigure (its restart, or its stop, `/run` emptying and start, or a boot-only
+        // retry's) is made under the service's power lock, held for the whole change and taken before the write gate (the
+        // one order, [`service_update::power_lock`]): an owner's stop or start lands wholly before or after it.
+        let early = {
+            let entries = lock(&self.kernel)?.entries().to_vec();
+            let scope = tenants::tenant_arg(&self.cfg, args, &entries)?;
+            let entries = tenants::scoped_entries(&entries, scope.as_ref());
+            service_entries(&entries)
+                .into_iter()
+                .find(|(_, config)| config.name == name)
+                .map(|(entry, _)| entry.id.clone())
+        };
+        let Some(early) = early else {
+            return Err(service_not_found(format!("service {name}: not found")));
+        };
+        let power = service_update::power_lock(&self.cfg, &early);
+        let held_power = power.lock().unwrap_or_else(PoisonError::into_inner);
         // A failed restart can restore higher limits, so keep the write gate through the entire change.
         let _write = self.writes.lock().map_err(|_| internal())?;
         let entries = lock(&self.kernel)?.entries().to_vec();
@@ -1040,6 +1055,11 @@ impl ServiceHandler {
         else {
             return Err(service_not_found(format!("service {name}: not found")));
         };
+        if entry.id != early {
+            return Err(said(
+                "the service changed while the call began: propose it again",
+            ));
+        }
         if config.adopted {
             return Err(service_wiring::adopted(&name));
         }
@@ -1066,8 +1086,24 @@ impl ServiceHandler {
             // Nothing is left to write, but its boot is in doubt (a restart whose end was not known): it is restarted and
             // its boot verified, never left as it is.
             if crate::boot_unsettled::unsettled(&self.cfg, &entry.id) {
-                let (restarted, running, message) =
-                    self.restart_to_settle(&_claim, &entry, &config, "reconfigure", None)?;
+                // A service it starts or restarts (a live one, or one a retry stopped and owes a start) is checked as its
+                // record's health says before its boot settles, as an update's retry is: a start owed is never taken
+                // off unverified.
+                let seconds = service_update::health_seconds(args)?;
+                let key = service_update::KeyUpdate::checking(config.health.as_ref(), seconds);
+                let digest = config.source["digest"]
+                    .as_str()
+                    .or_else(|| config.source["fingerprint"].as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let (restarted, running, message) = self.restart_to_settle(
+                    &_claim,
+                    held_power,
+                    &entry,
+                    &config,
+                    "reconfigure",
+                    Some((key, &digest)),
+                )?;
                 return Ok(json!({
                     "reconfigured": false,
                     "service": name,
@@ -1285,6 +1321,24 @@ impl ServiceHandler {
                 return change(seen, StateAction::Restart).map(|_| ());
             }
             let stopped = if seen.is_live() {
+                // The start it owes is recorded durably before the stop, bound to this instance, as a boot-only retry's
+                // is: a call that ends between the stop and a verified start (Arca stopped, the start failed) leaves the
+                // next retry to start it and check its health, never to settle it stopped. Not recorded, nothing is sent.
+                if crate::boot_unsettled::set_resume_live(
+                    &self.cfg,
+                    &entry.id,
+                    seen.uuid.as_deref(),
+                )
+                .is_err()
+                {
+                    return Err(arca_incus::ChangeFailure {
+                        error: arca_incus::IncusError::Refused(
+                            "Arca could not record that it is to be started again after the stop that empties its /run, so it was not stopped".into(),
+                        ),
+                        unfinished: None,
+                        sent: false,
+                    });
+                }
                 change(seen, StateAction::Stop)?
             } else {
                 seen.clone()

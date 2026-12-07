@@ -2588,3 +2588,147 @@ fn a_reconfigure_never_settles_a_root_in_doubt() {
         marked
     );
 }
+
+/// What the boot record says now.
+fn boot_record_of(rig: &Rig) -> Value {
+    serde_json::from_str(
+        &fs::read_to_string(rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE))
+            .expect("the boot record"),
+    )
+    .expect("JSON")
+}
+
+/// Incus is confirmed idle, and the operator takes the pending entry off as docs/OPERATING.md says.
+fn pending_cleared(rig: &Rig) {
+    let pending = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    fs::write(
+        &pending,
+        json!({ "version": 2, "entries": {}, "unlisted": false }).to_string(),
+    )
+    .expect("the pending record");
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).expect("private");
+}
+
+/// Round 17 (Astra HIGH #2): a reconfigure that stops a live service to give it a memory `/run` records the start it
+/// owes, bound to its instance, before the stop. Its start loses its answer and leaves it stopped: the next reconfigure
+/// (nothing left to write) starts it and checks its health; a service that exits during that check keeps the
+/// obligation and its mark, and the one after starts it again and settles it running. Never settled stopped.
+#[test]
+fn a_reconfigure_stopped_for_a_memory_run_owes_a_start_checked_by_the_next_one() {
+    let key = common::SkKey::from_seed(171);
+    let rig = node_with_run_on_disk(&key, true);
+    let uuid = instance(&rig, "app")["config"]["volatile.uuid"].clone();
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake
+        .drop_state_answer_after(PROJECT, "app", "Stopped", 1);
+    let from = rig.fake.service_requests().len();
+    let failed = approve_and_run(&rig, &key, &proposed).expect_err("the start's end is not known");
+    assert!(
+        format!("{failed:?}").contains("update_unsettled"),
+        "{failed:?}"
+    );
+    assert_eq!(
+        states_since(&rig, from),
+        vec![json!("stop"), json!("start")]
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+    assert!(boot_unsettled(&rig));
+    assert_eq!(
+        boot_record_of(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "recorded before the stop"
+    );
+    pending_cleared(&rig);
+
+    // Nothing is left to write: the start it owes is made and checked. It exits during its health check.
+    rig.fake.exit_after_next_start(PROJECT, "app", 2, "");
+    let again = propose(&rig, json!({ "name": "app" })).expect("an empty-diff card");
+    assert_eq!(again["args"]["changes"], json!({}));
+    let from = rig.fake.service_requests().len();
+    let failed = approve_and_run(&rig, &key, &again).expect_err("it did not stay up");
+    assert!(
+        format!("{failed:?}").contains("did not come back healthy"),
+        "{failed:?}"
+    );
+    assert_eq!(states_since(&rig, from), vec![json!("start")]);
+    let health = journal_step(&rig, "health");
+    assert_eq!(health["ok"], false, "{health}");
+    assert!(boot_unsettled(&rig));
+    assert_eq!(
+        boot_record_of(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "still owed"
+    );
+
+    let again = propose(&rig, json!({ "name": "app" })).expect("an empty-diff card");
+    let from = rig.fake.service_requests().len();
+    let done = approve_and_run(&rig, &key, &again).expect("started and verified");
+    assert_eq!(states_since(&rig, from), vec![json!("start")]);
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+    assert_eq!(journal_step(&rig, "health")["ok"], true);
+    assert!(!boot_unsettled(&rig), "{done}");
+    assert!(boot_record_of(&rig).get("resume").is_none());
+}
+
+/// Round 17 (Astra HIGH #1): a stopped service whose memory `/run` is not proven (an emptying was refused and left the
+/// image's files on its disk) is emptied by a boot-only retry. The owner starts it while the retry looks at `/run`:
+/// the retry empties it under the service's power lock, so the start lands after the emptying and Incus mounts a memory
+/// `/run`; the emptying never runs against a started guest.
+#[test]
+fn an_owners_start_during_a_retrys_run_emptying_lands_after_it() {
+    let key = common::SkKey::from_seed(172);
+    let rig = node_with_run_on_disk(&key, false);
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    // One entry is not root's while the reconfigure runs: its emptying is refused and leaves `/run` on the disk.
+    rig.fake.set_image_run_owner("/run/motd", 1000);
+    let _ = approve_and_run(&rig, &key, &proposed);
+    rig.fake.set_image_run_owner("/run/motd", 0);
+    assert!(rig.service_config("app").run_tmpfs);
+    assert!(
+        !rig.fake.run_on_disk(PROJECT, "app").is_empty(),
+        "left on the disk"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+    let boot = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("the boot record");
+    fs::set_permissions(&boot, fs::Permissions::from_mode(0o600)).expect("private");
+
+    let rig = Arc::new(rig);
+    let owner = rig.owner();
+    let recovery = |line: &Value| line["step"] == "begin" && line["detail"]["recovery"] == true;
+    let begun = rig.journal_count(recovery);
+    rig.fake.slow_reads(
+        "/1.0/instances/app/files",
+        2,
+        std::time::Duration::from_millis(1000),
+    );
+    let retry = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            rig.call("service_update", json!({ "name": "app", "digest": DIGEST }))
+        })
+    };
+    rig.until_journal(begun, recovery);
+    let started = owner
+        .run(
+            arca_incus::StateAction::Start,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect("the owner's start");
+    let _ = retry.join().expect("the retry");
+    assert_eq!(started["changed"], true, "{started}");
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+    assert!(rig.fake.run_on_disk(PROJECT, "app").is_empty());
+    assert!(
+        rig.fake.run_in_memory(PROJECT, "app"),
+        "started only once /run was emptied"
+    );
+}

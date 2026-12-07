@@ -9604,6 +9604,11 @@ impl ServiceHandler {
                     })
                     .map(|(edge, cfg)| (edge.id, cfg.incoming))
                     .collect::<Vec<_>>();
+                // The removal is made under the service's power lock, taken before the write gate (the one order,
+                // [`service_update::power_lock`]): it lands wholly before or after an owner's power change, a retry's
+                // stop and start, and a rollback's decision, put-back and start.
+                let power = service_update::power_lock(&self.cfg, &id);
+                let _power = power.lock().unwrap_or_else(PoisonError::into_inner);
                 let _write = self.writes.lock().map_err(|_| internal())?;
                 if crate::workspace::import::eligible(&config) {
                     crate::workspace::import::check_lifecycle(&self.cfg, &config)?;
@@ -9664,6 +9669,14 @@ impl ServiceHandler {
                 }
                 let secrets = self.cfg.state_dir.join("secrets").join(&id.0);
                 let _ = std::fs::remove_dir_all(secrets);
+                // Its boot record goes with it: an unsettled mark and a start a retry left to make were the removed
+                // instance's, never a service made again under its name (each obligation is bound to its instance too).
+                if let Err(error) = crate::boot_unsettled::retire(&self.cfg, &id) {
+                    eprintln!(
+                        "arca: the boot record of removed service {} was not retired ({error}); it is bound to the removed instance",
+                        id.0
+                    );
+                }
                 // An image this service was fetched from with a registry's credential goes with its last user.
                 if tenant.is_none() {
                     self.drop_fetched_images(&read, &config);

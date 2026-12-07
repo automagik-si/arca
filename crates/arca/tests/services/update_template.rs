@@ -1584,3 +1584,68 @@ fn an_update_with_its_template_whose_final_read_is_ready_runs_and_settles() {
     assert!(!arca::boot_unsettled::unsettled(&rig.cfg, &entry));
     assert_eq!(last_end(&rig)["detail"]["settled"], true);
 }
+
+/// Round 17 (Astra HIGH #6): the residue of [`a_boot_only_retry_never_settles_over_a_removed_setting_the_writer_would_take_off`]
+/// (`environment.OLD` still on the instance and listed in its mark, the record naming no OLD), then an unrelated partial
+/// edit restricted to another key (`environmentPatch: ["MODE"]`, as a secret or link edit makes). The edit writes MODE
+/// and skips OLD's removal, and keeps OLD in the mark: a partial edit never takes the mark off a removal it did not
+/// make. A boot-only retry still counts OLD as drift and never settles over it.
+#[test]
+fn a_partial_edit_keeps_the_mark_of_a_removal_it_skipped_and_the_retry_still_sees_it() {
+    let key = common::SkKey::from_seed(174);
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = node(&up, &key, false);
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    rig.edit(
+        "PATCH",
+        &path,
+        json!({ "config": { "environment.OLD": "x", arca::service::ENVKEYS_KEY: "MODE,OLD" } }),
+    );
+    {
+        let mut kernel = rig.kernel.lock().expect("the kernel");
+        let mut entry = kernel
+            .entries()
+            .iter()
+            .find(|entry| entry.id.0 == "service-app")
+            .cloned()
+            .expect("app");
+        entry.config["environment"]["MODE"] = json!("edited");
+        entry.config["environmentPatch"] = json!(["MODE"]);
+        entry.digest = Digest::of(
+            arca_kernel::canon::canonical_json(&entry.config)
+                .expect("canonical")
+                .as_bytes(),
+        );
+        kernel
+            .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW)
+            .expect("the partial edit is applied");
+    }
+    let config = rig.get(&path).expect("the instance")["config"].clone();
+    assert_eq!(config["environment.MODE"], "edited", "{config}");
+    assert_eq!(config["environment.OLD"], "x", "its removal was skipped");
+    let marked: Vec<&str> = config[arca::service::ENVKEYS_KEY]
+        .as_str()
+        .expect("the mark")
+        .split(',')
+        .collect();
+    assert!(marked.contains(&"OLD"), "the mark keeps OLD: {config}");
+    assert!(marked.contains(&"MODE"), "{config}");
+
+    boot_marked(&rig);
+    let answer = rig
+        .call("service_update", json!({ "name": "app", "digest": DIGEST }))
+        .expect("restarted to verify its boot");
+    let message = answer["message"].as_str().unwrap_or_default();
+    assert!(!message.contains("its boot is settled"), "{message}");
+    assert!(arca::boot_unsettled::unsettled(
+        &rig.cfg,
+        &EntryId("service-app".into())
+    ));
+    let end = last_end(&rig);
+    assert!(
+        end["detail"]["configDiffers"]
+            .as_array()
+            .is_some_and(|keys| keys.contains(&json!("OLD"))),
+        "{end}"
+    );
+}

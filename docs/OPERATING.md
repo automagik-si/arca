@@ -1252,11 +1252,19 @@ rebuilding its root disk: a root not marked in doubt is never rebuilt for the im
 record names that this node has not seen emptied is emptied first (the service is stopped, its `/run` emptied and it is
 started, in place of the restart): its record and config are not written, but the files its image keeps in `/run` are
 removed from its root disk, and an emptying that fails may have removed some of them; the answer says which, and the
-journal's `end` says `run` (`disk`, `memory`, `emptied` or `notEmptied`) and `runEmptied` (true only when an emptying
-was done). One that cannot be emptied keeps the boot marked. The start it owes is recorded (`resume` in the boot
-record) before the stop: if Arca stops between the stop and the start, or the start fails, the next retry finds the
-service stopped, starts it and checks its health before it settles, never settling a service that ran as stopped. An
-owner's `instance_stop` takes that record off first. A key that differs is named and
+journal's `end` (every one, a failed start's and a failed health check's included) says `run` (`optedOut` for a template
+that opts out, whose `/run` Arca does not manage and Incus may still mount in memory, `memory`, `emptied` or
+`notEmptied`) and `runEmptied` (true only when an emptying was done). One that cannot be emptied keeps the boot marked.
+The start it owes is recorded (`resume` in the boot record, `{"<entry id>": "<instance uuid>"}`, bound to the instance
+it stopped) before the stop, by a retry and by a reconfigure that stops a live service for a memory `/run` alike: if
+Arca stops between the stop and the start, the start fails, or the service does not come back healthy, the next retry
+(an update's or an empty reconfigure's) finds that same instance stopped, starts it and checks its health before it
+settles, never settling a service that ran as stopped. The record goes only with the settlement, in the same write. A
+service removed and made again under its name owes nothing (the removal retires its boot record, and the record names
+the old instance). The retry reads that record, empties `/run` and sends every stop and start under the service's power
+lock, as an owner's `instance_start`, `instance_stop` and `instance_restart` do: an owner's `instance_stop` takes the
+record off first, and refuses with nothing sent when the boot record cannot be read or trusted; an owner's start that
+leaves it running takes the record off too. A key that differs is named and
 keeps the boot marked too. A restart, or the start that brings it back after a restart Incus failed, whose end is not
 known ends the call `update_unsettled` with no start advised. That rollback reads the whole managed config back against the instance as it was
 before the update and names any key that differs (an operator's own `raw.lxc`, which the key's value replaced, is not
@@ -2407,7 +2415,11 @@ root or boot is in doubt is not taken as running it) and from the instance read 
 live: `Running` or `Ready`). A no-new-privileges change it is routed to reads the instance again under the service's
 claim, and once more under the write gate right before it writes, and withdraws the move with nothing written if the
 service is not live then; it restarts the service for the key only because it was read live. An owner's `instance_stop`
-of the service waits for that read, write and restart to end, or lands before them and the move is withdrawn. A skipped service whose root, boot or a write is in doubt
+of the service waits for that read, write and restart to end, or lands before them and the move is withdrawn. A stop
+that lands while the moved service's health is checked is honoured: the rollback puts the old record back (only on the
+same service, never on one removed and made again under its name meanwhile) and leaves the service stopped, its
+journal `end` saying `ownerStopped: true`. A rebuild's stop, rebuild and start are made under the same lock, and a
+rebuild finds an owner's stop since its claim the same way: it neither stops nor starts the service for itself. A skipped service whose root, boot or a write is in doubt
 is told to take `service_update` at its digest: a root in doubt is rebuilt, a boot or write in doubt alone is restarted
 and verified, never rebuilt. Turning following off takes the same claim, so it is refused while a move holds it. When the decision no
 longer holds (another update installed a newer version meanwhile, its owner stopped it or turned following off), the

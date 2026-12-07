@@ -325,6 +325,49 @@ impl Rig {
         }
     }
 
+    /// The owner's instance verbs (`instance_start`, `instance_stop`, `instance_restart`) over this node's service
+    /// records, as a served node wires them: a service's power changes take its power lock.
+    fn owner(&self) -> Arc<arca::lifecycle::InstanceLifecycle> {
+        let kernel = Arc::clone(&self.kernel);
+        Arc::new(
+            arca::lifecycle::InstanceLifecycle::new(
+                self.fake.socket().to_path_buf(),
+                arca_incus::ProjectFamily::new([PROJECT], ["other"]).expect("the family"),
+                move || {
+                    kernel
+                        .lock()
+                        .map_err(|_| "kernel".to_string())?
+                        .retained_entries()
+                        .map_err(|error| error.to_string())
+                },
+                &self.dir,
+            )
+            .with_workspace(Arc::clone(&self.cfg), Arc::clone(&self.kernel)),
+        )
+    }
+
+    /// Waits, a bounded while, until the service update journal holds more than `lines` lines that `wanted` matches.
+    fn until_journal(&self, lines: usize, wanted: impl Fn(&Value) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while self.journal_count(&wanted) <= lines {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the journal line never came"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// How many lines of the service update journal `wanted` matches now.
+    fn journal_count(&self, wanted: impl Fn(&Value) -> bool) -> usize {
+        fs::read_to_string(self.dir.join("service-updates.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|line| wanted(line))
+            .count()
+    }
+
     fn fail_observe(&self, entry: &str) {
         *self.fail_observe.lock().expect("failure switch") = Some(entry.into());
     }

@@ -143,7 +143,8 @@ impl InstanceLifecycle {
         self
     }
 
-    pub(crate) fn with_workspace(
+    /// The node's config and its kernel: what a service's and a workspace's lifecycle read their records from.
+    pub fn with_workspace(
         mut self,
         cfg: Arc<crate::config::NodeConfig>,
         kernel: Arc<Mutex<Kernel>>,
@@ -627,28 +628,38 @@ impl InstanceLifecycle {
         proposal: Option<&str>,
         now_ms: u64,
     ) -> Result<Value, CallError> {
-        // An owner's stop of one of the node's services waits for the follower's key change on it to end its write and
-        // restart ([`crate::handlers::service_update::power_lock`]), and takes off any start a boot-only retry left to
-        // make ([`crate::boot_unsettled::resume_live`]), so no retry starts it again. Other actions take no lock: a
-        // start's readiness wait never holds one.
-        let service = if action == StateAction::Stop {
-            self.service_entry(project, instance)?
-        } else {
+        // An owner's start, stop or restart of one of the node's container services is made under the service's power
+        // lock ([`crate::handlers::service_update::power_lock`]), taken before the write gate (the one order): it lands
+        // wholly before or after a key change's write and restart, a boot-only retry's stop, `/run` emptying and start,
+        // a rebuild's stop and start, and a rollback's decision and start. A stop takes off any start a retry left to
+        // make ([`crate::boot_unsettled::resume_live`]) first, and nothing is sent when that cannot be done, and it is
+        // counted, so a rollback after it never starts the service again. A Firecracker workspace's start or restart
+        // takes no power lock: its readiness wait never holds one.
+        let firecracker = action != StateAction::Stop
+            && self
+                .workspace_record(project, instance)?
+                .is_some_and(|record| record.backend.is_some());
+        let service = if firecracker {
             None
+        } else {
+            self.service_entry(project, instance)?
         };
         let power = service
             .as_ref()
             .map(|(node, id)| crate::handlers::service_update::power_lock(node, id));
-        let _power = power
+        let mut held_power = power
             .as_ref()
             .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
-        if let Some((node, id)) = &service
-            && crate::boot_unsettled::set_resume_live(node, id, false).is_err()
+        if action == StateAction::Stop
+            && let Some((node, id)) = &service
         {
-            return Err(refused(
-                "InstanceStateUnavailable",
-                "Arca could not record that this service is stopped by its owner (a recovery left to start it again could not be taken off), so nothing was sent",
-            ));
+            if crate::boot_unsettled::set_resume_live(node, id, None).is_err() {
+                return Err(refused(
+                    "InstanceStateUnavailable",
+                    "Arca could not record that this service is stopped by its owner (its boot record, which may hold a start a recovery left to make, could not be read or written), so nothing was sent",
+                ));
+            }
+            crate::handlers::service_update::owner_stopped(node, id);
         }
         let writes = if self.workspace_record(project, instance)?.is_some() {
             let (_, kernel) = self.workspace.as_ref().expect("workspace record");
@@ -774,9 +785,19 @@ impl InstanceLifecycle {
         if self.append(&end).is_err() {
             eprintln!("arca: the end of instance action {id} was not journalled");
         }
+        // An owner's start or restart that left the service live owes no start a recovery left to make any more: the
+        // service runs as its owner asked, and no later retry starts it on that record. One that could not be taken off
+        // stays bound to this instance, which runs.
+        if action != StateAction::Stop
+            && let (Ok(done), Some((node, id))) = (&outcome, &service)
+            && done.state.is_live()
+        {
+            let _ = crate::boot_unsettled::set_resume_live(node, id, None);
+        }
         // The gate is not held while a guest is waited for: another instance's action need not wait for it.
         drop(lifecycle);
         drop(write);
+        drop(held_power.take());
         let mut done = match outcome {
             Ok(done) => done,
             Err(stopped) => return Err(stopped.refusal),
@@ -1561,9 +1582,9 @@ mod tests {
         let node = Arc::new(node);
         let entry = arca_kernel::desired::EntryId(record.entry_id());
         let other = arca_kernel::desired::EntryId("service-other".into());
-        crate::boot_unsettled::set_resume_live(&node, &entry, true).unwrap();
-        crate::boot_unsettled::set_resume_live(&node, &other, true).unwrap();
-        assert!(crate::boot_unsettled::resume_live(&node, &entry));
+        crate::boot_unsettled::set_resume_live(&node, &entry, Some("uuid-1")).unwrap();
+        crate::boot_unsettled::set_resume_live(&node, &other, Some("uuid-2")).unwrap();
+        assert!(crate::boot_unsettled::resume_live(&node, &entry, "uuid-1").unwrap());
         let lifecycle = InstanceLifecycle::new(
             incus.socket().into(),
             ProjectFamily::new(["arcak-svc"], []).unwrap(),
@@ -1579,8 +1600,8 @@ mod tests {
             None,
             now_ms(),
         );
-        let cleared = !crate::boot_unsettled::resume_live(&node, &entry);
-        let kept = crate::boot_unsettled::resume_live(&node, &other);
+        let cleared = !crate::boot_unsettled::resume_live(&node, &entry, "uuid-1").unwrap();
+        let kept = crate::boot_unsettled::resume_live(&node, &other, "uuid-2").unwrap();
         drop(incus);
         fs::remove_dir_all(dir).unwrap();
         assert!(cleared, "the owner's stop takes it off");

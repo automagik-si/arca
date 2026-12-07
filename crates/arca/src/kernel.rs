@@ -72,6 +72,10 @@ pub struct Kernel {
     /// Until when (unix ms) the owner's signed-in session, an app connected with the approvals scope, holds the waiting
     /// proposals open. Zero when none is connected. The MCP authorization server keeps it current.
     owner_session: Arc<std::sync::atomic::AtomicU64>,
+    /// The entries whose last apply failed or was skipped (a write that may still land whose record could not be kept):
+    /// their watermark ([`DesiredStore::accounted`]) is not moved, so an effect such a pass did not carry or resolve is
+    /// never taken for accounted, until an apply of the entry ends well.
+    unaccounted: BTreeSet<EntryId>,
 }
 
 /// A one-shot permission to run an already approved action through its gated verb. The token is random, not the owner's
@@ -219,6 +223,7 @@ impl Kernel {
                 .map_or(&[][..], |signed| &signed.document.entries),
             store.accounted(),
         );
+        let mut unaccounted = BTreeSet::new();
         let mut reconciler = Reconciler::open_resuming_skipping(
             gate,
             journal,
@@ -232,15 +237,17 @@ impl Kernel {
         if let Some(signed) = store.current().cloned() {
             // The outcomes of a start are not reported to a caller. A plan the current document implies is listed again.
             let outcomes = reconciler.reconcile_skipping(&signed, now_ms, &skip);
-            for outcome in outcomes {
+            for outcome in &outcomes {
                 if let Outcome::Failed { entry, why } = outcome {
                     eprintln!("arca: startup reconciliation of {} failed: {why}", entry.0);
                 }
             }
+            note_unaccounted(&mut unaccounted, &outcomes);
         }
+        unaccounted.extend(skip.iter().cloned());
         let converged = reconciler.converged();
         let retained_entries = retained.entries().map_err(retained_failure)?;
-        let accounted = accounted(&store, reconciler.journal(), &converged);
+        let accounted = accounted(&store, reconciler.journal(), &converged, &unaccounted);
         store.save_accounted(converged, retained_entries, accounted)?;
         let applied_seq = AppliedSeq::default();
         applied_seq.publish(store.applied().map(|applied| applied.seq));
@@ -257,6 +264,7 @@ impl Kernel {
             action_proposals,
             action_grants: Vec::new(),
             owner_session: Arc::default(),
+            unaccounted,
         })
     }
 
@@ -1218,6 +1226,8 @@ impl Kernel {
         // has left nothing in the journal.
         self.refresh_tenants();
         let outcomes = self.reconciler.reconcile_skipping(&signed, now_ms, &skip);
+        note_unaccounted(&mut self.unaccounted, &outcomes);
+        self.unaccounted.extend(skip.iter().cloned());
         self.refresh_tenants();
         self.save()?;
         Ok(outcomes)
@@ -1595,18 +1605,42 @@ impl Kernel {
     fn save(&mut self) -> Result<(), KernelError> {
         let retained = self.retained.entries().map_err(retained_failure)?;
         let converged = self.reconciler.converged();
-        let accounted = accounted(&self.store, self.reconciler.journal(), &converged);
+        let accounted = accounted(
+            &self.store,
+            self.reconciler.journal(),
+            &converged,
+            &self.unaccounted,
+        );
         self.store.save_accounted(converged, retained, accounted)
+    }
+}
+
+/// Keeps `unaccounted` as a reconcile pass's `outcomes` say: an entry whose apply failed (a skipped one among them) is
+/// held, one applied anew is let go.
+fn note_unaccounted(unaccounted: &mut BTreeSet<EntryId>, outcomes: &[Outcome]) {
+    for outcome in outcomes {
+        match outcome {
+            Outcome::Failed { entry, .. } => {
+                unaccounted.insert(entry.clone());
+            }
+            Outcome::Applied { entry } => {
+                unaccounted.remove(entry);
+            }
+            _ => {}
+        }
     }
 }
 
 /// The store's watermark of each entry's journal effects ([`DesiredStore::accounted`]), moved forward for every entry
 /// that converged on the record the current document holds and has no intent left unresolved: every effect it has now
-/// was accounted for by that convergence. An entry converged on an older record, or with an open intent, keeps its mark.
+/// was accounted for by that convergence. An entry converged on an older record, or with an open intent, keeps its mark,
+/// and so does one in `unaccounted` (its last apply failed or was skipped, so a record matching an older convergence
+/// does not account for an effect the pass did not carry or resolve).
 fn accounted(
     store: &DesiredStore,
     journal: &Journal<FileJournal>,
     converged: &[arca_kernel::desired::Entry],
+    unaccounted: &BTreeSet<EntryId>,
 ) -> BTreeMap<EntryId, u64> {
     let mut next = store.accounted().clone();
     let desired = store
@@ -1614,7 +1648,10 @@ fn accounted(
         .map_or(&[][..], |signed| &signed.document.entries);
     let unresolved = journal.unresolved();
     for entry in converged {
-        if !desired.contains(entry) || unresolved.iter().any(|record| record.entry == entry.id) {
+        if !desired.contains(entry)
+            || unaccounted.contains(&entry.id)
+            || unresolved.iter().any(|record| record.entry == entry.id)
+        {
             continue;
         }
         if let Some(top) = journal.live(&entry.id).iter().map(|record| record.id).max() {
@@ -1631,8 +1668,9 @@ fn accounted(
 /// journal has stopped) are added to [`crate::boot_unsettled::WRITE_OPEN_FILE`]. Applying such an entry again may
 /// converge it, and a converged entry lists no open object, so that record is then the only trace of the write: a later
 /// call never settles its boot over it. Returns the entries whose record could not be written, which the reconciler must
-/// leave as they are. An entry that converged (`converged`, the entries as they last applied) lists nothing here, so a
-/// record an operator cleared is never written again; one with an intent the journal holds unresolved has not converged,
+/// leave as they are. An entry that converged (`converged`, the entries as they last applied) lists only an uncertain
+/// effect above its watermark here, which no convergence accounted for, so a record an operator cleared once it
+/// converged is never written again; one with an intent the journal holds unresolved has not converged,
 /// whatever was saved, and is listed whether `entries` still holds it or not (an entry being removed). `entries` are the
 /// ones as they stand before the change that reconciles them, and an effect at or below an entry's watermark
 /// (`accounted`, [`DesiredStore::accounted`]) was accounted for when it converged: a proposal changing a converged entry,
@@ -1659,19 +1697,17 @@ fn keep_uncertain_open(
         }
     }
     // And every entry the journal holds an applied effect of that may still land, not yet accounted for (above its
-    // watermark), that has not converged on a record the document holds: an entry the document no longer holds (a
-    // removal saved by a node that stopped before it reconciled, or an inverse whose answer was lost) has no intent
-    // left to find it by, and the removal pass would otherwise call its inverse while that write may still land.
+    // watermark), whatever its record: one the document no longer holds (a removal saved by a node that stopped before
+    // it reconciled, or an inverse whose answer was lost) has no intent left to find it by, and one whose record matches
+    // an older convergence (a change put back to a record that converged before the effect) is not applied again, so
+    // nothing else would carry that effect before a later removal sends its inverse. An effect an earlier convergence
+    // accounted for is at or below the watermark, so a record an operator cleared is not written back.
     for id in journal.live_entries() {
         let through = accounted.get(&id).copied().unwrap_or(0);
-        let held = entries
+        if journal
+            .live(&id)
             .iter()
-            .any(|entry| entry.id == id && converged.contains(entry));
-        if !held
-            && journal
-                .live(&id)
-                .iter()
-                .any(|record| record.uncertain && record.id > through)
+            .any(|record| record.uncertain && record.id > through)
         {
             ids.insert(id);
         }

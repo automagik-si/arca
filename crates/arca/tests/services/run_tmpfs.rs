@@ -480,7 +480,8 @@ fn a_boot_only_retry_interrupted_after_its_stop_starts_the_service_again() {
     assert!(arca::boot_unsettled::unsettled(&rig.cfg, &entry));
     let record: Value =
         serde_json::from_str(&fs::read_to_string(&boot).expect("the boot record")).expect("JSON");
-    assert_eq!(record["resume"], json!(["service-app"]), "{record}");
+    let uuid = instance(&rig, "app")["config"]["volatile.uuid"].clone();
+    assert_eq!(record["resume"], json!({ "service-app": uuid }), "{record}");
 
     // Incus is confirmed idle, and the operator takes the pending entry off as docs/OPERATING.md says.
     let pending = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
@@ -517,4 +518,255 @@ fn a_boot_only_retry_interrupted_after_its_stop_starts_the_service_again() {
         .rfind(|line| line["step"] == "health")
         .expect("a health check");
     assert_eq!(health["ok"], true, "{health}");
+}
+
+/// [`a_boot_only_retry_interrupted_after_its_stop_starts_the_service_again`]'s first half: `app` runs a memory `/run`
+/// this node has not seen emptied, its boot is in doubt, and a retry stopped it, emptied `/run` and lost its start's
+/// answer, leaving it stopped and owing a start bound to its instance. Incus is then confirmed idle. Returns the rig and
+/// the instance's uuid.
+fn owing_a_start() -> (Rig, String) {
+    let rig = Rig::new();
+    rig.fake.set_image_run(&IMAGE_RUN);
+    rig.template("app", template("app"));
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("created");
+    let family = arca_incus::ProjectFamily::new([PROJECT], ["other"]).expect("the family");
+    let changer = arca_incus::StateChanger::new(rig.fake.socket().to_path_buf(), family);
+    let running = changer.read(PROJECT, "app").expect("the instance");
+    assert!(changer.empty_run(&running).is_err(), "never while it runs");
+    boot_unsettled_marked(&rig);
+    rig.fake
+        .drop_state_answer_after(PROJECT, "app", "Stopped", 1);
+    rig.call("service_update", json!({ "name": "app", "digest": DIGEST }))
+        .expect_err("the start's end is not known");
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+    let uuid = instance(&rig, "app")["config"]["volatile.uuid"]
+        .as_str()
+        .expect("a uuid")
+        .to_string();
+    assert_eq!(boot_record(&rig)["resume"], json!({ "service-app": uuid }));
+    idle(&rig);
+    (rig, uuid)
+}
+
+fn boot_unsettled_marked(rig: &Rig) {
+    let boot = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("the boot record");
+    fs::set_permissions(&boot, fs::Permissions::from_mode(0o600)).expect("private");
+}
+
+fn boot_record(rig: &Rig) -> Value {
+    serde_json::from_str(
+        &fs::read_to_string(rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE))
+            .expect("the boot record"),
+    )
+    .expect("JSON")
+}
+
+/// Incus is confirmed idle, and the operator takes the pending entry off as docs/OPERATING.md says.
+fn idle(rig: &Rig) {
+    let pending = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    fs::write(
+        &pending,
+        json!({ "version": 2, "entries": {}, "unlisted": false }).to_string(),
+    )
+    .expect("the pending record");
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).expect("private");
+}
+
+fn last_end(rig: &Rig) -> Value {
+    fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .rfind(|line| line["step"] == "end")
+        .expect("an end")
+}
+
+/// Round 17 (Astra HIGH #2): the start a retry owes comes up, and the service exits during its health check. The
+/// obligation is kept through the health check (only a settlement takes it off), so the next retry finds the same
+/// instance stopped, starts it again and checks it, never settling it stopped. Both `end` rows say what is known of
+/// `/run`.
+#[test]
+fn a_resumed_service_that_exits_during_its_health_check_is_started_again_by_the_next_retry() {
+    let (rig, uuid) = owing_a_start();
+    rig.fake.exit_after_next_start(PROJECT, "app", 2, "");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let failed = rig
+        .call("service_update", json!({ "name": "app", "digest": DIGEST }))
+        .expect_err("it did not stay up");
+    assert!(
+        format!("{failed:?}").contains("did not come back healthy"),
+        "{failed:?}"
+    );
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["start".to_string()]
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+    assert!(arca::boot_unsettled::unsettled(
+        &rig.cfg,
+        &EntryId("service-app".into())
+    ));
+    assert_eq!(
+        boot_record(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "still owed: it did not pass its health check"
+    );
+    let end = last_end(&rig);
+    assert!(end["detail"]["run"].is_string(), "{end}");
+    assert!(end["detail"]["runEmptied"].is_boolean(), "{end}");
+
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let done = rig
+        .call("service_update", json!({ "name": "app", "digest": DIGEST }))
+        .expect("started and verified");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["start".to_string()],
+        "started again, never settled stopped"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+    let message = done["message"].as_str().unwrap_or_default();
+    assert!(message.contains("its boot is settled"), "{message}");
+    assert!(boot_record(&rig).get("resume").is_none());
+}
+
+/// Round 17 (Astra HIGH #3): a start owed is bound to the instance that was stopped. A record naming another instance
+/// (the service was removed and made again under its name) owes this one nothing: the retry finds it stopped and
+/// starts nothing.
+#[test]
+fn a_start_owed_to_another_instance_under_the_name_starts_nothing() {
+    let (rig, _) = owing_a_start();
+    let boot = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot,
+        json!({
+            "version": 1,
+            "entries": { "service-app": true },
+            "unlisted": false,
+            "resume": { "service-app": "00000000-0000-4000-8000-0000000000ff" }
+        })
+        .to_string(),
+    )
+    .expect("the boot record");
+    fs::set_permissions(&boot, fs::Permissions::from_mode(0o600)).expect("private");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    rig.call("service_update", json!({ "name": "app", "digest": DIGEST }))
+        .expect("verified stopped");
+    assert!(
+        rig.fake.state_actions(PROJECT, "app")[before..].is_empty(),
+        "nothing started"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+}
+
+/// Round 17 (Astra HIGH #3): the boot record cannot be trusted (another mode than the writer's), and may hold a start
+/// a retry owes. An owner's stop never takes an obligation it cannot read for one that is not there: it is refused with
+/// nothing sent, and once the record reads again the stop takes the obligation off.
+#[test]
+fn an_owners_stop_is_refused_while_the_boot_record_cannot_be_read() {
+    let rig = Rig::new();
+    rig.template("app", template("app"));
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("created");
+    let uuid = instance(&rig, "app")["config"]["volatile.uuid"].clone();
+    let boot = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot,
+        json!({
+            "version": 1,
+            "entries": { "service-app": true },
+            "unlisted": false,
+            "resume": { "service-app": uuid }
+        })
+        .to_string(),
+    )
+    .expect("the boot record");
+    fs::set_permissions(&boot, fs::Permissions::from_mode(0o644)).expect("not private");
+    let owner = rig.owner();
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let refused = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("refused");
+    assert!(
+        format!("{refused:?}").contains("InstanceStateUnavailable"),
+        "{refused:?}"
+    );
+    assert!(rig.fake.state_actions(PROJECT, "app")[before..].is_empty());
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+    fs::set_permissions(&boot, fs::Permissions::from_mode(0o600)).expect("private");
+    assert_eq!(boot_record(&rig)["resume"], json!({ "service-app": uuid }));
+    let stopped = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect("stopped");
+    assert_eq!(stopped["changed"], true, "{stopped}");
+    assert!(boot_record(&rig).get("resume").is_none());
+}
+
+/// Round 17 (Astra HIGH #1): the owner stops the service while a retry that read the start it owes is still before
+/// that start (its look at `/run` is slow). The retry reads the obligation, empties `/run` and starts under the
+/// service's power lock, so the owner's stop lands after the start, stops the service, and is never answered as
+/// already stopped while a start is still to come.
+#[test]
+fn an_owners_stop_after_a_retry_read_its_owed_start_lands_after_that_start() {
+    let (rig, _) = owing_a_start();
+    let rig = Arc::new(rig);
+    let owner = rig.owner();
+    let recovery = |line: &Value| line["step"] == "begin" && line["detail"]["recovery"] == true;
+    let begun = rig.journal_count(recovery);
+    rig.fake.slow_reads(
+        "/1.0/instances/app/files",
+        1,
+        std::time::Duration::from_millis(1500),
+    );
+    let retry = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            let _ = rig.call("service_update", json!({ "name": "app", "digest": DIGEST }));
+        })
+    };
+    // The retry has read the instance and the start it owes, and holds the power lock while it looks at `/run`.
+    rig.until_journal(begun, recovery);
+    let stopped = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect("the owner's stop");
+    retry.join().expect("the retry");
+    assert_eq!(
+        stopped["changed"], true,
+        "it stopped what the retry started: {stopped}"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+    assert!(boot_record(&rig).get("resume").is_none());
 }
