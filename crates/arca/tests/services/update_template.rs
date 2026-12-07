@@ -1041,3 +1041,62 @@ fn a_rollback_that_cannot_give_back_an_operators_entrypoint_keeps_the_boot_unset
     assert_eq!(end["detail"]["entrypointAsBefore"], false, "{end}");
     assert_eq!(end["detail"]["sameInstance"], true, "{end}");
 }
+
+/// Round 9 (Astra #2, Neon #1): an update with the template whose change is its environment alone (the inference marker
+/// and `MODE`). The template's write reaches Incus and is applied there, but its answer is lost and its operations cannot
+/// be read: its outcome is not known, so it is refused. The old record put back to what the node last applied writes
+/// nothing to the instance, and the old root rebuilt keeps the instance's config, so the new environment stays. The
+/// rollback reads back the whole managed config, not only the entrypoint: it differs at `environment.MODE`, so the boot
+/// mark stays, and the answer never says the old settings are back on the instance or that the old version runs again.
+#[test]
+fn a_rollback_whose_refused_template_environment_stays_on_the_instance_keeps_the_boot_unsettled() {
+    let key = common::SkKey::from_seed(131);
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = node(&up, &key, false);
+    assert_eq!(config(&rig)["environment.MODE"], "one");
+    let mut template = first();
+    template["inference"] = json!(true);
+    template["env"]["MODE"] = json!("inference");
+    rig.template("app", template);
+    let proposed = propose_update(&rig, with_template()).expect("proposed");
+    rig.fake.drop_patch_answer("/1.0/instances/app", true);
+    rig.fake.set_operations_unreadable(true);
+    let result = approve(&rig, &key, &proposed);
+    rig.fake.set_operations_unreadable(false);
+    let (code, message) = refusal_words(result);
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(
+        message.contains("environment.MODE")
+            && message.contains("stays marked unsettled")
+            && !message.contains("its instance's config, its entrypoint among them")
+            && !message.contains("running again"),
+        "{message}"
+    );
+    assert_eq!(
+        config(&rig)["environment.MODE"],
+        "inference",
+        "the instance keeps the environment the refused write put there"
+    );
+    assert_ne!(rig.service_config("app").inference, Some(true));
+    assert!(
+        arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-app".into())),
+        "never undone while the config differs"
+    );
+    let end = fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|line| line["step"] == "end")
+        .expect("an end");
+    assert_eq!(end["detail"]["configAsBefore"], false, "{end}");
+    assert!(
+        end["detail"]["configDiffers"]
+            .as_array()
+            .expect("the keys")
+            .contains(&json!("environment.MODE")),
+        "{end}"
+    );
+    assert_eq!(end["detail"]["intentOpen"], true, "{end}");
+    assert_eq!(end["detail"]["sameInstance"], true, "{end}");
+}

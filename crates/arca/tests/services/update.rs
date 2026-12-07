@@ -2417,7 +2417,9 @@ fn journal_detail(rig: &Rig, step: &str) -> Value {
 
 /// Astra round 7 #2: the forward rebuild fails, and by the rollback's rebuild another instance stands under the name
 /// (another uuid). The rollback's rebuild is refused for it, and the replacement is never taken for the service: the
-/// rollback fails honestly, no start is sent to the replacement, and the boot mark stays.
+/// rollback fails honestly, no start is sent to the replacement, and the boot mark stays. Round 9: that refusal is
+/// the writer's own, not Incus's refusal of the rebuild, so it never counts as the old root left in place, and the
+/// power the answer tells is read, never assumed stopped.
 #[test]
 fn a_rollback_that_finds_a_replacement_under_the_name_fails_and_starts_nothing() {
     let path = format!("/1.0/instances/app?project={PROJECT}");
@@ -2446,9 +2448,12 @@ fn a_rollback_that_finds_a_replacement_under_the_name_fails_and_starts_nothing()
     assert_eq!(code, "rollback_failed", "{message}");
     assert!(message.contains("NOT rolled back"), "{message}");
     assert!(
-        message.contains("not the one the update was for"),
+        message.contains("rebuild back failed: the instance was recreated since it was read"),
         "{message}"
     );
+    assert!(!message.contains("old root was left"), "{message}");
+    assert!(!message.contains("The service is stopped"), "{message}");
+    assert!(message.contains("power state is not known"), "{message}");
     assert_eq!(
         node.fake.state_actions(PROJECT, "app")[before..],
         ["stop".to_string()],
@@ -2498,8 +2503,9 @@ fn a_key_restart_refused_for_a_recreated_instance_starts_nothing() {
     ));
 }
 
-/// Astra round 7 medium: the key's restart is not confirmed, and recovery's start is not either (Incus ran it, and the
-/// instance read after it is not running). The start may have happened: its state is told as unknown, never stopped.
+/// Astra round 7 medium: the key's restart is not confirmed (Incus ran it, and the instance read after it is not
+/// running). Round 9: a restart Incus took whose read-back did not confirm it may still be at its start half, so
+/// recovery sends no start at all: its state is told as unknown, never stopped.
 #[test]
 fn a_recovery_start_incus_did_not_confirm_is_told_as_unknown_never_stopped() {
     let up = Arc::new(AtomicBool::new(true));
@@ -2515,9 +2521,11 @@ fn a_recovery_start_incus_did_not_confirm_is_told_as_unknown_never_stopped() {
     assert!(!message.contains("The service is stopped"), "{message}");
     assert_eq!(
         rig.fake.state_actions(PROJECT, "app")[before..],
-        ["restart".to_string(), "start".to_string()]
+        ["restart".to_string()],
+        "an unconfirmed restart may still be running: no start is sent after it"
     );
     assert_eq!(journal_detail(&rig, "restart")["power"], "unknown");
+    assert_eq!(journal_detail(&rig, "restart")["unfinished"], true);
 }
 
 /// The last journal line of `step`.
@@ -2723,6 +2731,9 @@ fn a_replacement_seen_while_a_rollback_watches_the_old_version_run_is_not_the_ol
     );
     let end = journal_step(&rig, "end");
     assert_eq!(end["detail"]["sameInstance"], false, "{end}");
+    // Round 9 (Astra medium): a replacement tells nothing of the config or the entrypoint: unknown, never true.
+    assert_eq!(end["detail"]["configAsBefore"], Value::Null, "{end}");
+    assert_eq!(end["detail"]["entrypointAsBefore"], Value::Null, "{end}");
 }
 
 /// Round 8 (Astra #1): the new version never answers on its health port, and the update is rolled back. When the old
@@ -2768,4 +2779,321 @@ fn a_replacement_answering_on_the_old_port_during_a_rollback_is_not_the_old_vers
         true
     );
     assert_eq!(journal_step(&rig, "end")["detail"]["sameInstance"], false);
+}
+
+/// Round 9 (Astra #1): a stopped service's key write reaches Incus, which neither answers nor applies it yet, and its
+/// operations cannot be read: the intent has no outcome. The record is put back and the instance read after it still
+/// shows its config from before, but the write may land after that read. Its outcome is open: the mark stays, and the
+/// answer never says nothing was changed.
+#[test]
+fn a_refused_key_write_whose_outcome_is_still_open_keeps_its_boot_unsettled() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = bare_rig(&up);
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    rig.fake.drop_patch_answer("/1.0/instances/app", false);
+    rig.fake.set_operations_unreadable(true);
+    let refused = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect_err("refused");
+    rig.fake.set_operations_unreadable(false);
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("not applied")
+            && message.contains("outcome is still open")
+            && message.contains("stays marked unsettled")
+            && !message.contains("Nothing was changed"),
+        "{message}"
+    );
+    assert!(!record_flag(&rig));
+    assert!(
+        instance(&rig)["config"].get("raw.lxc").is_none(),
+        "the read after the put-back still shows the config from before"
+    );
+    assert!(unsettled(&rig), "never undone while the write is open");
+    let apply = journal_step(&rig, "apply");
+    assert_eq!(apply["detail"]["intentOpen"], true, "{apply}");
+    assert_eq!(apply["detail"]["bootAsBefore"], false, "{apply}");
+    assert_eq!(apply["detail"]["configAsBefore"], Value::Null, "{apply}");
+}
+
+/// Round 9 (Astra #3): the key change's restart is taken by Incus, which closes the connection before its answer's head:
+/// the reply and the operation's id in it are lost, and Incus shows the instance stopped between the restart's halves.
+/// The restart may still be running: no start is sent, and the power is told as unknown.
+#[test]
+fn a_key_restart_whose_reply_is_lost_is_sent_no_start() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = bare_rig(&up);
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    rig.fake.drop_state_answer(PROJECT, "app", "Stopped");
+    let failed = update(&rig, json!({ "name": "app", "digest": DIGEST })).expect_err("lost");
+    let message = format!("{failed:?}");
+    assert!(
+        message.contains("the restart failed") && message.contains("could not be told"),
+        "{message}"
+    );
+    assert!(!message.contains("The service is stopped"), "{message}");
+    assert!(
+        rig.fake.state_actions(PROJECT, "app")[before..].is_empty(),
+        "the lost restart is the only state request: no start"
+    );
+    let restart = journal_step(&rig, "restart");
+    assert_eq!(restart["detail"]["power"], "unknown", "{restart}");
+    assert_eq!(restart["detail"]["unfinished"], true, "{restart}");
+    assert!(unsettled(&rig));
+}
+
+/// A node whose service `app` runs and whose installed template sets no-new-privileges and names a health port, 9090,
+/// that `probe` answers for: a key-only update checks 9090, and its rollback checks the old version's port, 8080.
+fn keyed_health_rig(probe: impl Fn(&FakeIncus, u16) -> bool + Send + Sync + 'static) -> Rig {
+    let mut rig = bare_rig(&Arc::new(AtomicBool::new(false)));
+    let mut template = strict_app();
+    template["health"] = json!({ "port": 9090 });
+    rig.template("app", template);
+    rig.allow_low_level();
+    let fake = Arc::clone(&rig.fake);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, port, _, _, _| probe(&fake, port)),
+    );
+    rig
+}
+
+/// Round 9 (Astra #4): the key change's new port answers, and every read of the instance after that fails. A port that
+/// answers is an address, not the instance: it counts only once the instance is read as the one the change was made on,
+/// live. Nothing confirms it, so the health check does not pass and the mark stays.
+#[test]
+fn a_port_that_answers_while_the_instance_cannot_be_read_does_not_pass_health() {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let armed = AtomicBool::new(false);
+    let rig = keyed_health_rig(move |fake, port| {
+        if port == 9090 && !armed.swap(true, Ordering::SeqCst) {
+            fake.fail_reads(&path, 100_000, 500);
+        }
+        true
+    });
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(message.contains("did not come back healthy"), "{message}");
+    assert!(!journal(&rig).contains(&("health".to_string(), true)));
+    assert!(
+        unsettled(&rig),
+        "a health check that never passed undoes nothing"
+    );
+}
+
+/// Round 9 (Astra #4): the key change's new port answers while the instance it was made on reads `Stopped`. A stopped
+/// instance answers nothing: the health check does not pass, and when its rollback cannot start it again the mark stays.
+#[test]
+fn a_port_that_answers_while_the_instance_reads_stopped_does_not_pass_health() {
+    let armed = AtomicBool::new(false);
+    let rig = keyed_health_rig(move |fake, port| {
+        if port == 9090 && !armed.swap(true, Ordering::SeqCst) {
+            fake.set_instance_status(PROJECT, "app", "Stopped");
+            fake.refuse_start(PROJECT, "app");
+        }
+        port == 9090
+    });
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(message.contains("did not come back healthy"), "{message}");
+    assert!(
+        message.contains("could not be restarted again"),
+        "{message}"
+    );
+    assert!(!journal(&rig).contains(&("health".to_string(), true)));
+    assert!(
+        unsettled(&rig),
+        "a health check that never passed undoes nothing"
+    );
+}
+
+/// Round 9 (Astra #4): the key change's new port never answers, and its rollback puts the old setting back and
+/// restarts the instance. While the old version's port is checked, another instance is made under the name and answers
+/// there. The old version's health and identity are looked at before the mark is undone: the replacement is never taken
+/// for it, so the mark stays and the answer says another instance is there.
+#[test]
+fn a_replacement_seen_while_a_key_rollback_checks_the_old_version_keeps_the_boot_unsettled() {
+    let rig = keyed_health_rig(|fake, port| {
+        if port == 9090 {
+            return false;
+        }
+        fake.set_instance_config(
+            PROJECT,
+            "app",
+            "volatile.uuid",
+            "00000000-0000-4000-8000-0000000beef5",
+        );
+        true
+    });
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(
+        message.contains("The old setting is back") && message.contains("is another one now"),
+        "{message}"
+    );
+    assert!(unsettled(&rig), "a replacement never undoes the mark");
+    let end = journal_step(&rig, "end");
+    assert_eq!(end["detail"]["replaced"], true, "{end}");
+    assert_eq!(end["detail"]["sameInstance"], false, "{end}");
+    assert_eq!(end["detail"]["bootAsBefore"], false, "{end}");
+}
+
+/// Round 9 (Astra #5): Incus takes the forward rebuild, and the wait on its operation answers 500: whether the new root
+/// is in place is not known. It is never taken for the old root left in place: nothing is rolled back (no second
+/// rebuild while the first may be going on), and the mark stays.
+#[test]
+fn a_forward_rebuild_whose_wait_answers_500_is_unsettled_and_never_the_old_root() {
+    let operations = "/1.0/operations/";
+    let is_rebuild = |request: &arca_incus::RecordedRequest| {
+        request.method == "POST" && request.path.starts_with("/1.0/instances/app/rebuild")
+    };
+    let up = Arc::new(AtomicBool::new(true));
+    // A probe of the same update: the waits on operations before its rebuild.
+    let probe = bare_rig(&up);
+    let from = probe.fake.requests().len();
+    update(&probe, json!({ "name": "app", "digest": NEW })).expect("updated");
+    let all = probe.fake.requests();
+    let at = all[from..]
+        .iter()
+        .position(is_rebuild)
+        .expect("the rebuild");
+    let waits = all[from..from + at]
+        .iter()
+        .filter(|request| request.method == "GET" && request.path.starts_with(operations))
+        .count();
+
+    let rig = bare_rig(&up);
+    if waits > 0 {
+        rig.fake
+            .pass_reads(operations, u32::try_from(waits).expect("a count"));
+    }
+    rig.fake.fail_reads(operations, 1, 500);
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert!(!message.contains("old root was left"), "{message}");
+    assert!(message.contains("may have happened"), "{message}");
+    assert_eq!(
+        rig.fake.rebuilds(PROJECT, "app"),
+        vec!["registry".to_string()],
+        "the forward rebuild only: no rollback rebuild while its end is not known"
+    );
+    assert!(unsettled(&rig), "an unsettled rebuild keeps the mark");
+    let end = journal_step(&rig, "end");
+    assert_eq!(end["detail"]["rolledBack"], false, "{end}");
+    assert_eq!(end["detail"]["unsettled"], true, "{end}");
+    assert_ne!(end["detail"]["rootKept"], true, "{end}");
+}
+
+/// A node whose service `app` runs, whose health check answers, and whose probe runs `then` with the fake and how many
+/// times it was called before.
+fn counted_rig(then: impl Fn(&FakeIncus, usize) + Send + Sync + 'static) -> Rig {
+    let mut rig = bare_rig(&Arc::new(AtomicBool::new(true)));
+    let fake = Arc::clone(&rig.fake);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| {
+            then(&fake, calls.fetch_add(1, Ordering::SeqCst));
+            true
+        }),
+    );
+    rig
+}
+
+/// Round 9 (Astra #6): a digest-only update passes its health check, and the record step fails after the node saved
+/// the document that names the new digest (the record's apply is refused a read it needs). The rollback puts the old
+/// root back and the old image back in the record, so the boot is as before, and the same update asked for again runs
+/// instead of being told the service already runs that digest.
+#[test]
+fn a_record_step_that_fails_after_the_save_puts_the_old_digest_back_in_the_record() {
+    let rig = counted_rig(|fake, call| {
+        if call == 0 {
+            fake.fail_reads("/1.0/network-acls/", 1, 500);
+        }
+    });
+    let old = alias_of_record(&rig);
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(message.contains("record failed"), "{message}");
+    assert!(
+        message.contains("its record names the old image again"),
+        "{message}"
+    );
+    assert_eq!(alias_of_record(&rig), old, "the record names the old image");
+    assert_eq!(journal_step(&rig, "end")["detail"]["sourceRestored"], true);
+    assert!(!unsettled(&rig), "the old root and record are back");
+    let again = update(&rig, json!({ "name": "app", "digest": NEW })).expect("it runs again");
+    assert_eq!(again["updated"], true, "{again}");
+    assert!(
+        alias_of_record(&rig).ends_with(NEW),
+        "{}",
+        alias_of_record(&rig)
+    );
+}
+
+/// Round 9 (Astra #6): as above, and the node cannot save the record that puts the old image back (its state directory
+/// takes no new file by then). The record still names the new digest: the mark stays, and the answer says so.
+#[test]
+fn a_record_that_cannot_name_the_old_digest_again_keeps_the_boot_unsettled() {
+    let dir: Arc<std::sync::Mutex<Option<std::path::PathBuf>>> = Arc::default();
+    let seen = Arc::clone(&dir);
+    let rig = counted_rig(move |fake, call| match call {
+        0 => fake.fail_reads("/1.0/network-acls/", 1, 500),
+        // The old version's health check, after its root was put back: the state directory turns read-only.
+        1 => {
+            if let Some(dir) = seen.lock().expect("the path").as_ref() {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).expect("read-only");
+            }
+        }
+        _ => {}
+    });
+    let mode = fs::metadata(&rig.dir)
+        .expect("the state directory")
+        .permissions();
+    *dir.lock().expect("the path") = Some(rig.dir.clone());
+    let result = update(&rig, json!({ "name": "app", "digest": NEW }));
+    fs::set_permissions(&rig.dir, mode).expect("writable again");
+    let (code, message) = refusal_words(result);
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(
+        message.contains(&format!("its record still names {NEW}"))
+            && message.contains("stays marked unsettled")
+            && !message.contains("names the old image again"),
+        "{message}"
+    );
+    assert!(alias_of_record(&rig).ends_with(NEW));
+    assert!(
+        unsettled(&rig),
+        "a record that names the new digest keeps the mark"
+    );
+    assert_eq!(journal_step(&rig, "end")["detail"]["sourceRestored"], false);
+}
+
+/// Round 9 (Astra medium): every start exits before the read that would confirm it, so the new version's start and the
+/// old version's start in the rollback are both unconfirmed. The rollback failed, and the power is told as read, never
+/// assumed: not known, never stopped.
+#[test]
+fn a_failed_rollback_whose_start_is_unconfirmed_never_says_the_service_is_stopped() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = bare_rig(&up);
+    rig.fake.exit_after_start(PROJECT, "app", 0, "exited");
+    let (code, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": NEW })));
+    assert_eq!(code, "rollback_failed", "{message}");
+    assert!(!message.contains("The service is stopped"), "{message}");
+    assert!(message.contains("power state is not known"), "{message}");
+    assert_eq!(journal_step(&rig, "end")["detail"]["power"], "unknown");
+    assert!(unsettled(&rig));
 }

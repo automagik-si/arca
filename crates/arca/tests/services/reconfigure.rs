@@ -1740,6 +1740,72 @@ fn a_refused_environment_only_reconfigure_left_on_the_instance_keeps_its_boot_un
     );
 }
 
+/// Round 9 (Astra #1): a stopped service reconfigured to a change of its environment. The node's write reaches Incus,
+/// which neither answers nor applies it yet, and its operations cannot be read: the intent has no outcome. The record
+/// is put back, and the instance read after it still shows the config from before, but the write may land after that
+/// read. Its outcome is open, so the boot is never told as unchanged: the mark stays and the answer says so.
+#[test]
+fn a_refused_reconfigure_whose_write_is_still_open_keeps_its_boot_unsettled() {
+    let key = common::SkKey::from_seed(128);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let mut template = first_template();
+    template["inference"] = json!(true);
+    template["env"]["MODE"] = json!("inference");
+    rig.template("app", template);
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake.drop_patch_answer("/1.0/instances/app", false);
+    rig.fake.set_operations_unreadable(true);
+    let refused = approve_and_run(&rig, &key, &proposed).expect_err("the write is refused");
+    rig.fake.set_operations_unreadable(false);
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("the change was not applied")
+            && message.contains("outcome is still open")
+            && message.contains("stays marked unsettled")
+            && !message.contains("the service was not changed"),
+        "{message}"
+    );
+    assert_ne!(rig.service_config("app").inference, Some(true));
+    assert_eq!(
+        instance(&rig, "app")["config"]["environment.MODE"],
+        "one",
+        "the read after the put-back still shows the config from before"
+    );
+    assert!(boot_unsettled(&rig), "never undone while the write is open");
+    let apply = journal_step(&rig, "apply");
+    assert_eq!(apply["detail"]["intentOpen"], true, "{apply}");
+    assert_eq!(apply["detail"]["bootAsBefore"], false, "{apply}");
+    assert_eq!(apply["detail"]["configAsBefore"], Value::Null, "{apply}");
+    assert_eq!(journal_step(&rig, "end")["detail"]["intentOpen"], true);
+}
+
+/// Round 9 (Astra #3): the reconfigure's restart is taken by Incus, which closes the connection before its answer's
+/// head: the reply and the operation's id in it are lost, and Incus shows the instance stopped between the restart's
+/// halves. The restart may still be running, so no start is sent and the power is told as unknown.
+#[test]
+fn a_reconfigure_restart_whose_reply_is_lost_is_sent_no_start() {
+    let key = common::SkKey::from_seed(129);
+    let rig = node(&key);
+    rig.template("app", mode_two());
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    rig.fake.drop_state_answer(PROJECT, "app", "Stopped");
+    let failed = approve_and_run(&rig, &key, &proposed).expect_err("the restart is not confirmed");
+    let message = format!("{failed:?}");
+    assert!(message.contains("the restart failed"), "{message}");
+    assert!(message.contains("could not be told"), "{message}");
+    assert!(!message.contains("The service is stopped"), "{message}");
+    assert!(
+        rig.fake.state_actions(PROJECT, "app")[before..].is_empty(),
+        "the lost restart is the only state request: no start"
+    );
+    let restart = journal_step(&rig, "restart");
+    assert_eq!(restart["detail"]["power"], "unknown", "{restart}");
+    assert_eq!(restart["detail"]["unfinished"], true, "{restart}");
+    assert!(boot_unsettled(&rig));
+}
+
 /// The last journal line of `step`.
 fn journal_step(rig: &Rig, step: &str) -> Value {
     fs::read_to_string(rig.dir.join("service-updates.jsonl"))

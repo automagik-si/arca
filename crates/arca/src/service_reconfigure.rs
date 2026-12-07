@@ -570,8 +570,15 @@ pub(super) enum Written {
         saved: bool,
     },
     /// The node refused it, in these words. The node saves the record before it writes the instance, so the new
-    /// record may be saved: it has to be put back.
-    Refused(String),
+    /// record may be saved: it has to be put back. `open` is whether the write may still land on the instance (an
+    /// intent with no outcome, or a write whose inverse was kept because it may land later): then nothing read back
+    /// after it proves it ended. `before` is the entry's effects that counted before the write, which the put-back is
+    /// told against too ([`ServiceHandler::write_open`]).
+    Refused {
+        why: String,
+        open: bool,
+        before: Option<BTreeSet<u64>>,
+    },
 }
 
 /// The fields a plan writes into a record, from `from`.
@@ -780,6 +787,7 @@ impl ServiceHandler {
         config: &ServiceConfig,
         next: &ServiceConfig,
     ) -> Written {
+        let before = self.effects_before(entry_id);
         let mut stale = false;
         let written = self.amend_under_gate(entry_id, &config.name, |record| {
             if planned(record) == planned(config) {
@@ -793,13 +801,34 @@ impl ServiceHandler {
                 saved: written.is_ok(),
             };
         }
-        match written {
-            Ok(_) => Written::Done,
-            Err(CallError::Refused { message, .. } | CallError::Invalid(message)) => {
-                Written::Refused(message)
-            }
-            Err(_) => Written::Refused("the node did not apply it".to_string()),
+        let why = match written {
+            Ok(_) => return Written::Done,
+            Err(CallError::Refused { message, .. } | CallError::Invalid(message)) => message,
+            Err(_) => "the node did not apply it".to_string(),
+        };
+        Written::Refused {
+            why,
+            open: self.write_open(entry_id, before.as_ref()),
+            before,
         }
+    }
+
+    /// The service's effects that count now, before a write to it: `None` when the kernel cannot be read.
+    pub(super) fn effects_before(&self, entry_id: &str) -> Option<BTreeSet<u64>> {
+        lock(&self.kernel)
+            .ok()
+            .map(|kernel| kernel.effect_ids(&EntryId(entry_id.to_string())))
+    }
+
+    /// Whether a write to the service, made when its effects that counted were `before`, may still change its instance
+    /// ([`crate::kernel::Kernel::write_open`]). Fail-closed: `before` not read, or the kernel not readable now, is open.
+    pub(super) fn write_open(&self, entry_id: &str, before: Option<&BTreeSet<u64>>) -> bool {
+        let Some(before) = before else {
+            return true;
+        };
+        lock(&self.kernel).map_or(true, |kernel| {
+            kernel.write_open(&EntryId(entry_id.to_string()), before)
+        })
     }
 
     /// Puts the planned fields of `old` back into the service's record; its environment applies whole. Whether that
@@ -948,10 +977,13 @@ impl ServiceHandler {
                     "reconfigure service {name}: its record changed since the card was made (a link or a secret was set meanwhile): propose it again. The service was not changed.{kept}"
                 )));
             }
-            Written::Refused(why) => {
+            Written::Refused { why, open, before } => {
                 // Put back exactly: a record that named no entrypoint names none again, and the node takes the one
                 // this write put on the instance off it, so nothing of the change is left for its next start.
                 let restored = self.put_plan_back(&entry.id.0, &config, true);
+                // A write whose outcome is not known (its intent has no outcome, or it may land after the read below)
+                // is never told as ended, whatever that read finds: the read can come before it lands.
+                let open = open || self.write_open(&entry.id.0, before.as_ref());
                 // A write that reports an error may still have reached Incus (the node reconciles the instance before
                 // its save can fail), a record put back to what the node last applied writes nothing to the instance,
                 // and an instance started meanwhile booted what was there then. So the instance is read: only a record
@@ -960,15 +992,23 @@ impl ServiceHandler {
                 // was before, left nothing in a boot. A live one, one not read, or one whose config differs keeps the
                 // mark until a later change settles it, and the answer names the keys that differ.
                 let back = service_update::Back::read(&changer, &seen);
-                let undone = restored && back == service_update::Back::AsBefore;
+                let undone = !open && restored && back == service_update::Back::AsBefore;
                 if undone {
                     mark.undo();
                 }
                 let mut detail = back.detail();
                 detail["restored"] = json!(restored);
                 detail["bootAsBefore"] = json!(undone);
+                detail["intentOpen"] = json!(open);
+                if open && back == service_update::Back::AsBefore {
+                    detail["configAsBefore"] = Value::Null;
+                }
                 journal.step("apply", false, detail);
-                journal.step("end", false, json!({ "restored": restored }));
+                journal.step(
+                    "end",
+                    false,
+                    json!({ "restored": restored, "intentOpen": open }),
+                );
                 return Err(service_refused(format!(
                     "reconfigure service {name}: the change was not applied: {why}. {}",
                     if undone {
@@ -979,6 +1019,10 @@ impl ServiceHandler {
                         format!(
                             "The service's record is as it was, but its instance's config was not put back as it was (it differs at {}), so its next start may run part of the change that was not applied: it stays marked unsettled until a later change settles it.{kept}",
                             keys.join(", ")
+                        )
+                    } else if restored && open {
+                        format!(
+                            "The service's record is as it was, but the write's outcome is still open: Incus may still apply the change to its instance after it was read, so its next start may run part of it, and it stays marked unsettled until a later change settles it.{kept}"
                         )
                     } else if restored {
                         format!(

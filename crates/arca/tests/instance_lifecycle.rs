@@ -743,6 +743,29 @@ fn a_restart_still_running_after_the_wait_sends_no_second_start_and_says_its_sta
     assert_eq!(rig.status(PROJECT, "api"), "Running");
 }
 
+/// Round 9 (Astra #3): Incus takes the restart and closes the connection before its answer's head, so the reply and the
+/// operation's id in it are lost, and Incus shows the instance stopped between the restart's halves. The request was
+/// sent and its outcome is not known: no separate start is sent, and the state is told as unknown.
+#[test]
+fn a_restart_whose_reply_is_lost_before_its_operation_id_sends_no_separate_start() {
+    let rig = Rig::new("life-restart-lost");
+    rig.fake.drop_state_answer(PROJECT, "api", "Stopped");
+    let (code, message) = refusal(rig.approved("instance_restart", at(PROJECT, "api")));
+    assert_eq!(code, "InstanceRestartUnknown", "{message}");
+    assert!(message.contains("Arca sent nothing more"), "{message}");
+    assert!(!message.contains("one plain start"), "{message}");
+    assert!(
+        rig.fake.state_actions(PROJECT, "api").is_empty(),
+        "the lost restart is the only state request: no separate start"
+    );
+    assert_eq!(rig.fake.joined_starts(PROJECT, "api"), 0);
+    let rows = rig.journal();
+    assert!(
+        !rows.iter().any(|row| row["kind"] == "separate_start"),
+        "{rows:?}"
+    );
+}
+
 #[test]
 fn a_restart_that_fails_its_start_half_after_the_first_wait_is_followed_by_one_start() {
     let rig = Rig::with_deadline("life-restart-late", Duration::from_secs(2));

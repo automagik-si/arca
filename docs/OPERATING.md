@@ -2108,11 +2108,17 @@ or for `timeoutSeconds`, whichever is shorter. A successful running check says, 
 A failure at any step puts the old version back: the root is rebuilt from the old image, and the old version is started
 if it was running before and given up to 30 seconds, bounded by `timeoutSeconds`, for its own health check. The call is
 refused with code `rolled_back` and the failing step's words (and a note when the old version fails its check).
-When Incus could not fetch the new image, the old root was never taken away: if it cannot fetch the old one either,
-the old version is started as it is, and the refusal says so. If Incus does not finish a rebuild in time, nothing is
-rolled back, so as not to rebuild twice at once: the refusal is `update_unsettled`, and the same update may be asked
-for again once Incus is idle. If the old version cannot be put back, the refusal is `rollback_failed`, says so, and
-leaves the service stopped. A failure before anything is changed (the digest is malformed, the service is not made
+When Incus itself refused the new image's rebuild (an error status, such as a fetch it could not make), the old root
+was never taken away: if Incus refuses to fetch the old one too, the old version is started as it is, and the refusal
+says so. A rebuild whose end is not known (Incus did not finish it in time, the wait on its operation answered an
+error status, or its answer was lost or cut short) may have put the new root in place: nothing is rolled back, so as
+not to rebuild twice at once or take the new root for the old one, the refusal is `update_unsettled`, the boot stays
+marked unsettled, and the same update may be asked for again once Incus is idle. If the old version cannot be put
+back, the refusal is `rollback_failed` and says so; the power it tells is read, never assumed (running, stopped, or
+not known when the old version's start was not confirmed). A record step that fails after the node saved the
+document naming the new digest (its apply or its save failed) gets the old image put back in the record by the
+rollback (`sourceRestored` in the journal's `end`), so the same update asked for again runs; a record that cannot be
+put back still names the new digest, the answer says so, and the boot stays marked unsettled. A failure before anything is changed (the digest is malformed, the service is not made
 from an image by digest or a local image pinned by fingerprint, the image a local update names is not in the service
 project's image store, its instance is not the one Arca created, it has never been started, it holds snapshots or Arca
 could not read the snapshot list) says "Nothing was changed". A call for the digest the service
@@ -2299,9 +2305,11 @@ was due. The answer carries `reconfigured`, the `changes` it applied, `restarted
 `readBack: {matches, differs}`, where `differs` names the keys (or `raw.lxc`) whose value Incus holds is not what was
 applied, never a value. A write the node refuses, or a restart that fails, puts the old record back and starts the
 service again, and the answer says so. A restart Incus may still be running (Arca's wait on its operation ran out or
-broke off, or its request was not answered in time) gets no start: Incus reports a restarting instance stopped between
-its halves, and a start then would be a second one, so the power is told as unknown (`power: "unknown"`,
-`unfinished: true` in the journal). A start Incus took whose confirming read fails is unknown too, never stopped. Each step is a line in `service-updates.jsonl` with key and secret names only.
+broke off, or its request was sent and failed as anything but Incus's own refusal: no answer in time, a reply lost or
+cut before its operation's id was read, a read-back that did not confirm it) gets no start: Incus reports a restarting
+instance stopped between its halves, and a start then would be a second one, so the power is told as unknown
+(`power: "unknown"`, `unfinished: true` in the journal). Only a restart refused before it was sent, or refused by
+Incus itself with an error status, is recovered with a start. A start Incus took whose confirming read fails is unknown too, never stopped. Each step is a line in `service-updates.jsonl` with key and secret names only.
 An approved card with no changes returns a refusal without writing or restarting. A card whose only difference is a
 secret whose value is set separately writes
 nothing and restarts nothing. The card and the answer mark generated secrets as such. The first approval applies them. The
@@ -3061,9 +3069,11 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
     left;
   - or when nothing of the change reached the boot (a stale record; a write the node refused and put back exactly, an
     entrypoint the old record did not name taken off again, on an instance found positively `Stopped` before the write
-    and again, as the same instance with its whole managed config as it was, after the record was put back), it was
-    put back whole and restarted on the old config (or left stopped) on the instance the update was for, with the
-    entrypoint it had before the update, or it ended well without a whole read back (an update
+    and again, as the same instance with its whole managed config as it was, after the record was put back, and only
+    when the write has ended: an intent with no outcome, or a write whose inverse the node kept because it may land
+    later, is open, and nothing read after it proves it ended), it was put back whole and restarted on the old config
+    (or left stopped) on the instance the update was for, with its whole managed config read back as it was before the
+    update and no write left open, or it ended well without a whole read back (an update
     to a digest alone, a `noNewPrivileges` change restarted and healthy or still `Stopped` after the write, a virtual
     machine's pin or settings): the entry is then as it was before the change, settled only if it was settled then.
 
@@ -3075,11 +3085,24 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
   read before the write, and the answer names the keys that differ (journalled `configAsBefore: false` with
   `configDiffers`; the node reconciles Incus before its save can fail, so a reported refusal may still have reached the
   instance, and a record put back to what the node last applied writes nothing to it); this holds for
-  `service_reconfigure` and for the `noNewPrivileges` change alike; a digest rollback that, at its end, finds another
-  instance under the name (seen while the old version was watched or probed on its port, or on the last read), cannot
-  read it, or finds an `oci.entrypoint` or `user.arca.entrypoint` that is not the one the instance had before the
-  update (an operator's own entrypoint on a record that named none, which the template's took the place of; journalled
-  `sameInstance` and `entrypointAsBefore`), whose answer then says so and never that the old version is back;
+  `service_reconfigure` and for the `noNewPrivileges` change alike; a refused write whose outcome is still open (an
+  intent with no outcome, or a write whose inverse was kept because it may land later: journalled `intentOpen: true`
+  and `configAsBefore: null`), whose answer says the outcome is open and never that nothing was changed, even when
+  the read after the put-back shows the config from before, since the write may land after it; a digest rollback
+  that, at its end, finds another instance under the name (seen while the old version was watched or probed on its
+  port, or on the last read), cannot read it, finds its managed config differs from the read before the update
+  (every key but Incus's `volatile.*` and `image.*` ones, which a rebuild writes: `environment.*`, `limits.*`,
+  `raw.lxc`, `oci.entrypoint`, `user.arca.entrypoint` and the rest; a template's environment left on the instance by
+  a refused write, or an operator's own entrypoint on a record that named none, which the template's took the place
+  of), or whose template write is still open (journalled `sameInstance`, `configAsBefore`, `configDiffers`,
+  `entrypointAsBefore` and `intentOpen`; `configAsBefore` and `entrypointAsBefore` are `null`, never `true`, when
+  another instance or no read tells them), whose answer names the keys that differ and never says the old settings
+  are back on the instance or that the old version runs again; a health check whose port answered while the instance
+  under the name was not read as the one the change was made on, live (a read that fails or a `Stopped` instance
+  confirms nothing: the check goes on until its deadline); a `noNewPrivileges` rollback after a failed health check
+  whose old version is checked first, and that finds another instance under the name, or cannot read the same one
+  after it (journalled `replaced`, `sameInstance` and `bootAsBefore`), while an original that is merely unhealthy is
+  still its own old boot;
   a
   restart that failed, even one Incus finished before the read after it failed (the record
   and config put back, but the process may have booted the new config); a final `read back` that failed or differs
@@ -3605,9 +3628,10 @@ restarting instance stopped until its start half comes up, and a start sent then
 ended, Arca decides as above, and the start gets 45 seconds. A first wait that breaks off with an error is treated the
 same way: only the operation's own end says the restart ended. When it is still running, Arca sends nothing more and
 the call is refused with `InstanceRestartUnknown` (not a failure: Incus may still finish it), saying the restart is
-still running and the state is not known until it ends. A restart request Incus did not answer in time names no
-operation, so Arca starts nothing and refuses the call with `InstanceRestartUnknown` too, saying Incus may still be
-working on it. The answer says the restart failed, why, and what Arca did: the instance is running, or the call is refused with
+still running and the state is not known until it ends. A restart request that was sent and named no operation, and
+that failed as anything but Incus's own refusal (no answer in time, a reply lost or cut short before its operation's
+id was read, a read-back that did not confirm it), may have been taken, so Arca starts nothing and refuses the call
+with `InstanceRestartUnknown` too, saying Incus may still be working on it. The answer says the restart failed, why, and what Arca did: the instance is running, or the call is refused with
 `InstanceRestartFailed` and the state it is in now. In `instance-actions.jsonl` the start has its own `separate_start`
 line, written before it is sent, and the action's `end` line has the outcome `started_after_restart`, or
 `running_after_restart` when the start was refused but the instance runs anyway. A restart still running when Arca stops

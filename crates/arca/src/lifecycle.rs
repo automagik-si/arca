@@ -1017,10 +1017,12 @@ impl InstanceLifecycle {
                 }
             }
         };
-        // A request Incus did not answer in time names no operation: the restart may be running, so nothing is started.
+        // A request that was sent and named no operation, and that failed as anything but Incus's own refusal (no answer
+        // in time, a reply lost or cut before its operation's id was read, a read-back that did not confirm it), may have
+        // been taken: the restart may be running, so nothing is started. Fail-closed: only Incus's refusal has ended.
         let unanswered = failure.unfinished.is_none()
             && failure.sent
-            && matches!(failure.error, IncusError::Timeout);
+            && crate::handlers::service_update::outcome_unknown(&failure.error);
         // The restart has ended: what the instance is now is read, so the answer says what is true.
         let now = read_after.unwrap_or_else(|| changer.read(&seen.project, &seen.name));
         if !unanswered

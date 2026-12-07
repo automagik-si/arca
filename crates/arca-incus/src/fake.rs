@@ -225,6 +225,8 @@ struct Shared {
     reject_device_limits: AtomicBool,
     reject_patch: Mutex<Vec<String>>,
     dropped_patches: Mutex<Vec<(String, bool)>>,
+    /// State PUTs taken with no answer: each the request's target and the status the instance is left at.
+    dropped_states: Mutex<Vec<(String, String)>>,
     late_patches: Mutex<Vec<String>>,
     racing_patches: Mutex<Vec<(String, String, String)>>,
     pending_patches: Mutex<Vec<Request>>,
@@ -536,6 +538,7 @@ impl Shared {
             reject_device_limits: AtomicBool::new(false),
             reject_patch: Mutex::new(Vec::new()),
             dropped_patches: Mutex::new(Vec::new()),
+            dropped_states: Mutex::new(Vec::new()),
             late_patches: Mutex::new(Vec::new()),
             racing_patches: Mutex::new(Vec::new()),
             pending_patches: Mutex::new(Vec::new()),
@@ -957,6 +960,16 @@ impl FakeIncus {
     /// Drops the next matching PATCH's answer, after applying it when `apply` is true. No retry is made by the fake.
     pub fn drop_patch_answer(&self, path_prefix: &str, apply: bool) {
         lock(&self.shared.dropped_patches).push((path_prefix.to_string(), apply));
+    }
+
+    /// Takes the next state PUT of the instance `name` in `project` and closes the connection before any answer, as an
+    /// Incus that took the change and lost its reply before the operation's id was sent: the instance is left `status`,
+    /// as Incus shows a restarting instance `Stopped` between its halves. No retry is made by the fake.
+    pub fn drop_state_answer(&self, project: &str, name: &str, status: &str) {
+        lock(&self.shared.dropped_states).push((
+            format!("/1.0/instances/{name}/state?project={project}"),
+            status.to_string(),
+        ));
     }
 
     /// Drops a PATCH answer and applies it only after computing the next GET of that object. That GET shows the old state.
@@ -1561,6 +1574,37 @@ fn serve(mut stream: UnixStream, shared: &Shared) {
             &serde_json::to_vec(&envelope).unwrap_or_default(),
         );
         return;
+    }
+    if request.method == "PUT" {
+        let left = {
+            let mut states = lock(&shared.dropped_states);
+            states
+                .iter()
+                .position(|(target, _)| request.target == *target)
+                .map(|index| states.remove(index).1)
+        };
+        if let Some(status) = left {
+            let name = request
+                .path()
+                .trim_start_matches("/1.0/instances/")
+                .trim_end_matches("/state")
+                .to_string();
+            let project = request
+                .target
+                .split_once("project=")
+                .map_or("", |(_, project)| project)
+                .to_string();
+            let mut store = lock(&shared.store);
+            if let Some(object) = store.objects.iter_mut().find(|object| {
+                object.kind == "instance" && object.project == project && object.name == name
+            }) {
+                object.body["status"] = json!(status);
+            }
+            drop(store);
+            record(shared, &request, 0);
+            drain(&mut stream);
+            return;
+        }
     }
     if request.method == "PATCH" {
         let late = {

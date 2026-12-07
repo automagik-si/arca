@@ -263,6 +263,44 @@ impl Kernel {
             .map_or(&[], |s| s.document.entries.as_slice())
     }
 
+    /// The ids of the entry's effects that still count, an intent with no outcome among them: what a write to the entry
+    /// is told against ([`Kernel::write_open`]).
+    pub(crate) fn effect_ids(&self, entry: &EntryId) -> BTreeSet<u64> {
+        self.reconciler
+            .journal()
+            .live(entry)
+            .into_iter()
+            .map(|record| record.id)
+            .collect()
+    }
+
+    /// Whether a write to `entry`, made when its effects that count were `before`, may still change its objects: the
+    /// journal has stopped, an intent of the entry has no outcome (a write whose answer is not known may still land), or
+    /// an effect the write left counts while the entry has not converged on its desired record (a refused apply that
+    /// kept the inverse of a write that may land later). Only an apply that converged, or a refusal that left nothing,
+    /// has ended.
+    pub(crate) fn write_open(&self, entry: &EntryId, before: &BTreeSet<u64>) -> bool {
+        let journal = self.reconciler.journal();
+        if journal.poisoned().is_some()
+            || journal
+                .unresolved()
+                .iter()
+                .any(|record| &record.entry == entry)
+        {
+            return true;
+        }
+        let converged = self
+            .entries()
+            .iter()
+            .find(|held| &held.id == entry)
+            .is_some_and(|held| self.reconciler.converged().contains(held));
+        !converged
+            && journal
+                .live(entry)
+                .iter()
+                .any(|record| !before.contains(&record.id))
+    }
+
     /// Identity from the newest live class-B instance effect, never from the desired record or a fresh Incus listing.
     pub fn service_uuid(&self, entry: &EntryId, instance: &str) -> Option<String> {
         self.service_object(entry, instance)
