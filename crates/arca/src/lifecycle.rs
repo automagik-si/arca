@@ -633,11 +633,17 @@ impl InstanceLifecycle {
         // wholly before or after a key change's write and restart, a boot-only retry's stop, `/run` emptying and start,
         // a rebuild's stop and start, and a rollback's decision and start. A stop takes off any start a retry left to
         // make ([`crate::boot_unsettled::resume_live`]) first, and nothing is sent when that cannot be done, and it is
-        // counted, so a rollback after it never starts the service again. A Firecracker workspace's start or restart
-        // takes no power lock: its readiness wait never holds one.
+        // counted, so a rollback after it never starts the service again. A start or restart that ends well is counted
+        // too: the owner's latest word is what a rollback honours ([`crate::handlers::service_update::owner_acted`]).
+        // A stop is refused while a start, stop, restart or rebuild an update or a reconfigure sent may still be running
+        // in Incus ([`crate::boot_unsettled::op_pending`]): it would be told as done while that operation may still
+        // start the service after it. A Firecracker workspace's start or restart takes no power lock: its readiness wait
+        // never holds one. Its backend is read once: a cutover meanwhile is refused below, never waited for under a
+        // power lock taken for the backend it had.
+        let sampled = self.workspace_record(project, instance)?;
         let firecracker = action != StateAction::Stop
-            && self
-                .workspace_record(project, instance)?
+            && sampled
+                .as_ref()
                 .is_some_and(|record| record.backend.is_some());
         let service = if firecracker {
             None
@@ -653,15 +659,20 @@ impl InstanceLifecycle {
         if action == StateAction::Stop
             && let Some((node, id)) = &service
         {
+            self.nothing_pending(node, id, project, instance, now_ms)?;
             if crate::boot_unsettled::set_resume_live(node, id, None).is_err() {
                 return Err(refused(
                     "InstanceStateUnavailable",
                     "Arca could not record that this service is stopped by its owner (its boot record, which may hold a start a recovery left to make, could not be read or written), so nothing was sent",
                 ));
             }
-            crate::handlers::service_update::owner_stopped(node, id);
+            crate::handlers::service_update::owner_acted(
+                node,
+                id,
+                crate::handlers::service_update::OwnerPower::Stop,
+            );
         }
-        let writes = if self.workspace_record(project, instance)?.is_some() {
+        let writes = if sampled.is_some() {
             let (_, kernel) = self.workspace.as_ref().expect("workspace record");
             Some(
                 kernel
@@ -684,6 +695,14 @@ impl InstanceLifecycle {
                 .ok_or_else(|| refused("InstanceUnknown", "the workspace was removed"))?;
             let (node, _) = self.workspace.as_ref().expect("workspace record");
             crate::workspace::import::check_lifecycle(node, &record)?;
+            // Moved to or from a Firecracker backend since it was read: the power lock was taken (or not) for the
+            // backend it had, so nothing is sent.
+            if action != StateAction::Stop && record.backend.is_some() != firecracker {
+                return Err(refused(
+                    "InstanceStateUnavailable",
+                    "the workspace moved to another backend while the action began, so nothing was sent: ask again",
+                ));
+            }
             record.backend.is_some().then_some(record)
         } else {
             None
@@ -785,14 +804,21 @@ impl InstanceLifecycle {
         if self.append(&end).is_err() {
             eprintln!("arca: the end of instance action {id} was not journalled");
         }
-        // An owner's start or restart that left the service live owes no start a recovery left to make any more: the
-        // service runs as its owner asked, and no later retry starts it on that record. One that could not be taken off
-        // stays bound to this instance, which runs.
+        // An owner's start or restart that ended well is the owner's latest word, counted under the power lock: a
+        // rollback that finds it honours it. One that left the service live owes no start a recovery left to make any
+        // more: the service runs as its owner asked, and no later retry starts it on that record. One that could not be
+        // taken off stays bound to this instance, which runs, and the answer says so: never a clean cancellation.
+        let mut not_cancelled = false;
         if action != StateAction::Stop
             && let (Ok(done), Some((node, id))) = (&outcome, &service)
-            && done.state.is_live()
         {
-            let _ = crate::boot_unsettled::set_resume_live(node, id, None);
+            crate::handlers::service_update::owner_acted(
+                node,
+                id,
+                crate::handlers::service_update::OwnerPower::Start,
+            );
+            not_cancelled = done.state.is_live()
+                && crate::boot_unsettled::set_resume_live(node, id, None).is_err();
         }
         // The gate is not held while a guest is waited for: another instance's action need not wait for it.
         drop(lifecycle);
@@ -848,6 +874,16 @@ impl InstanceLifecycle {
                 }
             }
         }
+        if not_cancelled {
+            return Err(refused(
+                "InstanceStateUnavailable",
+                format!(
+                    "{}. It is {} now, but Arca could not take off the start a recovery left to make of it (its boot record could not be read or written), so that start was not cancelled: a later retry may still start it after it stops. Once the boot record reads again (docs/OPERATING.md says how), instance_start takes it off without restarting it",
+                    done.message,
+                    shown_status(&done.state.status)
+                ),
+            ));
+        }
         Ok(json!({
             "project": done.state.project,
             "instance": done.state.name,
@@ -856,6 +892,57 @@ impl InstanceLifecycle {
             "changed": done.changed,
             "message": done.message,
         }))
+    }
+
+    /// An owner's stop is refused while a start, stop, restart or rebuild an update or a reconfigure sent for the service
+    /// `id` may still be running in Incus ([`crate::boot_unsettled::op_pending`]): a stop told as done (or the
+    /// instance as already stopped) while a start sent before it may still land would be reversed by it. Made under the
+    /// service's power lock, before anything is taken off or sent. Nothing listed lets it go on; so does Incus listing
+    /// no operation on the instance when that proves the listed one ended
+    /// ([`crate::boot_unsettled::PendingOp::settled_by_empty_listing`]), which takes it off. Anything else (an
+    /// operation Incus lists, one in flight, one whose answer was lost too recently, a listing that cannot be read or an
+    /// entry that cannot be taken off) is refused with nothing sent.
+    fn nothing_pending(
+        &self,
+        node: &crate::config::NodeConfig,
+        id: &arca_kernel::desired::EntryId,
+        project: &str,
+        instance: &str,
+        now_ms: u64,
+    ) -> Result<(), CallError> {
+        use crate::boot_unsettled::PendingOp;
+        let pending = crate::boot_unsettled::op_pending(node, id);
+        if pending == PendingOp::None {
+            return Ok(());
+        }
+        let busy = |why: &str| {
+            refused(
+                "InstanceStateUnavailable",
+                format!(
+                    "a start, stop, restart or rebuild an update or a reconfigure sent for this service may still be running in Incus ({why}), so it could still start the service after a stop: nothing was sent. Ask again once it has ended"
+                ),
+            )
+        };
+        match self.changer().operations_on(project, instance) {
+            Ok(running) if !running.is_empty() => {
+                Err(busy("Incus lists an operation on its instance"))
+            }
+            Ok(_) if pending.settled_by_empty_listing(now_ms) => {
+                crate::boot_unsettled::set_op_pending(node, id, PendingOp::None)
+                    .map(|_| ())
+                    .map_err(|_| {
+                        busy("it has ended, but Arca could not take it off service-op-pending.json")
+                    })
+            }
+            Ok(_) if pending == PendingOp::InFlight => Err(busy(
+                "it was being sent and no answer to it was recorded; docs/OPERATING.md says how to take it off once Incus is confirmed idle",
+            )),
+            Ok(_) => Err(busy(&format!(
+                "its answer was lost, and Incus listing no operation is believed only {} s after that",
+                crate::boot_unsettled::UNACKED_SETTLE_MS / 1000
+            ))),
+            Err(_) => Err(busy("Incus's operations could not be read")),
+        }
     }
 
     fn act(

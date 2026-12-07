@@ -214,7 +214,8 @@ impl Kernel {
         // A write that may still land is carried to the open-write record before the journal's intents are settled: a
         // settlement that finds the old value records the intent as failed. An entry whose record cannot be written keeps
         // its intent open and untouched, and is not applied.
-        let skip = keep_uncertain_open(
+        // At a start nothing is held unaccounted yet: an entry carried now needs no letting go.
+        let (skip, _) = keep_uncertain_open(
             state_dir,
             &journal,
             store.converged(),
@@ -299,11 +300,15 @@ impl Kernel {
     /// The objects a write to `entry`, made when its effects that count were `before`, may still change
     /// ([`crate::boot_unsettled::target_key`]s): every object ([`crate::boot_unsettled::ENTRY_WIDE`]) when the journal
     /// has stopped; the target of each intent of the entry with no outcome (a write whose answer is not known may
-    /// still land); and, while the entry has not converged on its desired record, the target of each effect that counts
-    /// the write left (a refused apply that kept the inverse of a write that may land later). With `before` `None`,
-    /// every effect that counts is the write's: any write to the entry, whichever call made it. Either way, an effect
-    /// at or below the entry's watermark ([`DesiredStore::accounted`]) was accounted for when the entry converged, and
-    /// is never open again. Only an apply that converged, or a refusal that left nothing, has ended: none.
+    /// still land); while the entry has not converged on its desired record, the target of each effect that counts the
+    /// write left (a refused apply that kept the inverse of a write that may land later); and, converged or not, the
+    /// target of each applied effect the provider answered may still land
+    /// ([`arca_kernel::journal::EffectRecord::uncertain`]) above the watermark, the same rule a start and a proposal
+    /// carry to the open-write record by ([`keep_uncertain_open`]): a record put back to an older convergence never
+    /// hides a newer write that may still land. With `before` `None`, every effect that counts is the write's: any
+    /// write to the entry, whichever call made it. Either way, an effect at or below the entry's watermark
+    /// ([`DesiredStore::accounted`]) was accounted for when the entry converged, and is never open again. Only an apply
+    /// that converged, or a refusal that left nothing, has ended: none.
     pub(crate) fn open_targets(
         &self,
         entry: &EntryId,
@@ -324,19 +329,18 @@ impl Kernel {
             .iter()
             .find(|held| &held.id == entry)
             .is_some_and(|held| self.reconciler.converged().contains(held));
-        if !converged {
-            // An effect at or below the entry's watermark was accounted for when it converged ([`accounted`]): never
-            // open again, so an object an operator cleared from the open-write record is not written back.
-            let through = self.store.accounted().get(entry).copied().unwrap_or(0);
-            open.extend(
-                journal
-                    .live(entry)
-                    .iter()
-                    .filter(|record| record.id > through)
-                    .filter(|record| before.is_none_or(|before| !before.contains(&record.id)))
-                    .map(|record| crate::boot_unsettled::target_key(&record.target)),
-            );
-        }
+        // An effect at or below the entry's watermark was accounted for when it converged ([`accounted`]): never open
+        // again, so an object an operator cleared from the open-write record is not written back.
+        let through = self.store.accounted().get(entry).copied().unwrap_or(0);
+        open.extend(
+            journal
+                .live(entry)
+                .iter()
+                .filter(|record| record.id > through)
+                .filter(|record| !converged || record.uncertain)
+                .filter(|record| before.is_none_or(|before| !before.contains(&record.id)))
+                .map(|record| crate::boot_unsettled::target_key(&record.target)),
+        );
         open
     }
 
@@ -1200,7 +1204,7 @@ impl Kernel {
         // A write of an entry that may still land is carried to the open-write record before that entry can be applied
         // again and converge over it; an entry whose record cannot be written is left as it is. The entries are read as
         // they stand before this proposal, so one that converged is never listed again by a change of its own.
-        let skip = keep_uncertain_open(
+        let (skip, carried) = keep_uncertain_open(
             &self.state_dir,
             self.reconciler.journal(),
             &self.reconciler.converged(),
@@ -1227,6 +1231,7 @@ impl Kernel {
         self.refresh_tenants();
         let outcomes = self.reconciler.reconcile_skipping(&signed, now_ms, &skip);
         note_unaccounted(&mut self.unaccounted, &outcomes);
+        carried_durably(&mut self.unaccounted, &carried, &outcomes);
         self.unaccounted.extend(skip.iter().cloned());
         self.refresh_tenants();
         self.save()?;
@@ -1631,6 +1636,25 @@ fn note_unaccounted(unaccounted: &mut BTreeSet<EntryId>, outcomes: &[Outcome]) {
     }
 }
 
+/// Lets go of each entry of `unaccounted` whose every write that may still land was carried to the open-write record
+/// this pass (`carried`, [`keep_uncertain_open`]) and whose apply did not fail in it (`outcomes`): that record holds
+/// them durably from now on, so its watermark may move over them, and an object an operator clears from the record once
+/// Incus is idle is never written back by a later proposal. An entry whose carry failed was skipped and stays held.
+fn carried_durably(
+    unaccounted: &mut BTreeSet<EntryId>,
+    carried: &BTreeSet<EntryId>,
+    outcomes: &[Outcome],
+) {
+    for id in carried {
+        let failed = outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, Outcome::Failed { entry, .. } if entry == id));
+        if !failed {
+            unaccounted.remove(id);
+        }
+    }
+}
+
 /// The store's watermark of each entry's journal effects ([`DesiredStore::accounted`]), moved forward for every entry
 /// that converged on the record the current document holds and has no intent left unresolved: every effect it has now
 /// was accounted for by that convergence. An entry converged on an older record, or with an open intent, keeps its mark,
@@ -1668,7 +1692,7 @@ fn accounted(
 /// journal has stopped) are added to [`crate::boot_unsettled::WRITE_OPEN_FILE`]. Applying such an entry again may
 /// converge it, and a converged entry lists no open object, so that record is then the only trace of the write: a later
 /// call never settles its boot over it. Returns the entries whose record could not be written, which the reconciler must
-/// leave as they are. An entry that converged (`converged`, the entries as they last applied) lists only an uncertain
+/// leave as they are, and the entries whose every such write is now in the record (it was written, or held them already). An entry that converged (`converged`, the entries as they last applied) lists only an uncertain
 /// effect above its watermark here, which no convergence accounted for, so a record an operator cleared once it
 /// converged is never written again; one with an intent the journal holds unresolved has not converged,
 /// whatever was saved, and is listed whether `entries` still holds it or not (an entry being removed). `entries` are the
@@ -1682,7 +1706,7 @@ fn keep_uncertain_open(
     converged: &[arca_kernel::desired::Entry],
     entries: &[arca_kernel::desired::Entry],
     accounted: &BTreeMap<EntryId, u64>,
-) -> BTreeSet<EntryId> {
+) -> (BTreeSet<EntryId>, BTreeSet<EntryId>) {
     let poisoned = journal.poisoned().is_some();
     let unresolved = journal.unresolved();
     // Every entry with an intent left unresolved, whether the document still holds it or not (an entry being removed),
@@ -1713,6 +1737,7 @@ fn keep_uncertain_open(
         }
     }
     let mut skip = BTreeSet::new();
+    let mut carried = BTreeSet::new();
     for id in ids {
         let targets: BTreeSet<String> = if poisoned {
             BTreeSet::from([crate::boot_unsettled::ENTRY_WIDE.to_string()])
@@ -1741,9 +1766,11 @@ fn keep_uncertain_open(
                 id.0
             );
             skip.insert(id);
+        } else if !poisoned {
+            carried.insert(id);
         }
     }
-    skip
+    (skip, carried)
 }
 
 fn retained_failure(_refusal: arca_kernel::plugin::EffectRefusal) -> KernelError {

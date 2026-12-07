@@ -160,6 +160,30 @@ impl Provider for PausedProvider {
     }
 }
 
+/// Replaces the record of the service `name` in `kernel` by another incarnation of it (another id and creation time), as
+/// a removal and a create under its name would, with `edit` made to its config first. Its instance is left as it is.
+fn made_again(kernel: &Mutex<Kernel>, name: &str, edit: impl FnOnce(&mut Value)) {
+    let mut kernel = kernel.lock().expect("the kernel");
+    let mut entry = kernel
+        .entries()
+        .iter()
+        .find(|entry| entry.id.0 == format!("service-{name}"))
+        .cloned()
+        .expect("the service");
+    let id = entry.config["id"].as_str().expect("an id");
+    entry.config["id"] = json!(id.chars().rev().collect::<String>());
+    entry.config["created"] = json!(NOW + 1);
+    edit(&mut entry.config);
+    entry.digest = Digest::of(
+        arca_kernel::canon::canonical_json(&entry.config)
+            .expect("canonical")
+            .as_bytes(),
+    );
+    kernel
+        .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW + 1)
+        .expect("the replacement is saved");
+}
+
 struct Rig {
     dir: PathBuf,
     fake: Arc<FakeIncus>,

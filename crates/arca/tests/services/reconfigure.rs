@@ -2732,3 +2732,108 @@ fn an_owners_start_during_a_retrys_run_emptying_lands_after_it() {
         "started only once /run was emptied"
     );
 }
+
+/// Writes `app`'s boot record: marked, and owing a start bound to its instance `uuid`.
+fn owing_start(rig: &Rig, uuid: &Value) {
+    let boot = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot,
+        json!({
+            "version": 1,
+            "entries": { "service-app": true },
+            "unlisted": false,
+            "resume": { "service-app": uuid }
+        })
+        .to_string(),
+    )
+    .expect("the boot record");
+    fs::set_permissions(&boot, fs::Permissions::from_mode(0o600)).expect("private");
+}
+
+/// Round 18 (Astra HIGH #3): a stopped service owes a start an earlier retry left to make, bound to its instance, and a
+/// reconfigure with a real change is approved. The change is applied for its next start, but the obligation and the
+/// mark stay: the reconfigure proposed next (nothing left to write) starts it and checks its health, and only that
+/// settles it.
+#[test]
+fn a_changed_reconfigure_of_a_stopped_service_that_owes_a_start_keeps_the_obligation() {
+    let key = common::SkKey::from_seed(181);
+    let rig = node(&key);
+    rig.edit(
+        "PUT",
+        &format!("/1.0/instances/app/state?project={PROJECT}"),
+        json!({ "action": "stop" }),
+    );
+    let uuid = instance(&rig, "app")["config"]["volatile.uuid"].clone();
+    owing_start(&rig, &uuid);
+    let from = rig.fake.service_requests().len();
+    let done = reconfigure_to(&rig, &key, mode_two()).expect("applied");
+    assert_eq!(done["reconfigured"], true, "{done}");
+    assert!(states_since(&rig, from).is_empty(), "nothing started here");
+    assert_eq!(journal_step(&rig, "read back")["detail"]["settled"], false);
+    assert!(boot_unsettled(&rig));
+    assert_eq!(
+        boot_record_of(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "still owed"
+    );
+
+    let again = propose(&rig, json!({ "name": "app" })).expect("an empty-diff card");
+    assert_eq!(again["args"]["changes"], json!({}));
+    let from = rig.fake.service_requests().len();
+    approve_and_run(&rig, &key, &again).expect("started and verified");
+    assert_eq!(states_since(&rig, from), vec![json!("start")]);
+    assert_eq!(journal_step(&rig, "health")["ok"], true);
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+    assert!(!boot_unsettled(&rig));
+    assert!(boot_record_of(&rig).get("resume").is_none());
+}
+
+/// Round 18 (Astra HIGH #3): a reconfigure gives a stopped service a memory `/run`, and the emptying of its disk's
+/// `/run` is refused (an entry is not root's). The files stay on the disk, so the boot is never settled over them.
+#[test]
+fn a_changed_reconfigure_whose_run_emptying_is_refused_never_settles() {
+    let key = common::SkKey::from_seed(182);
+    let rig = node_with_run_on_disk(&key, false);
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake.set_image_run_owner("/run/motd", 1000);
+    let done = approve_and_run(&rig, &key, &proposed).expect("applied");
+    assert!(
+        !rig.fake.run_on_disk(PROJECT, "app").is_empty(),
+        "left on the disk"
+    );
+    let read_back = journal_step(&rig, "read back");
+    assert_eq!(read_back["detail"]["settled"], false, "{done} {read_back}");
+    assert_eq!(read_back["detail"]["runEmptied"], false, "{read_back}");
+    assert!(boot_unsettled(&rig));
+}
+
+/// Round 18 (Astra HIGH #3): a reconfigure stops a live service to give it a memory `/run`, records the start it owes,
+/// empties `/run` and starts it. The service exits during its health check: the change stays applied, but the mark and
+/// the obligation stay too, so the next reconfigure starts it again and checks it.
+#[test]
+fn a_changed_reconfigure_whose_started_service_fails_its_health_keeps_the_mark_and_the_obligation()
+{
+    let key = common::SkKey::from_seed(183);
+    let rig = node_with_run_on_disk(&key, true);
+    let uuid = instance(&rig, "app")["config"]["volatile.uuid"].clone();
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake.exit_after_next_start(PROJECT, "app", 2, "");
+    let from = rig.fake.service_requests().len();
+    let failed = approve_and_run(&rig, &key, &proposed).expect_err("it did not stay up");
+    assert!(
+        format!("{failed:?}").contains("did not come back healthy"),
+        "{failed:?}"
+    );
+    assert_eq!(
+        states_since(&rig, from),
+        vec![json!("stop"), json!("start")]
+    );
+    assert_eq!(journal_step(&rig, "health")["ok"], false);
+    assert!(rig.service_config("app").run_tmpfs, "the change is applied");
+    assert!(boot_unsettled(&rig));
+    assert_eq!(
+        boot_record_of(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "still owed"
+    );
+}

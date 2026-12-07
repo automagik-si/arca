@@ -1252,7 +1252,7 @@ rebuilding its root disk: a root not marked in doubt is never rebuilt for the im
 record names that this node has not seen emptied is emptied first (the service is stopped, its `/run` emptied and it is
 started, in place of the restart): its record and config are not written, but the files its image keeps in `/run` are
 removed from its root disk, and an emptying that fails may have removed some of them; the answer says which, and the
-journal's `end` (every one, a failed start's and a failed health check's included) says `run` (`optedOut` for a template
+journal's `end` (every one written once the retry read its `/run`, a failed start's and a failed health check's included; an `end` written before that, such as a refusal under its claim, says neither) says `run` (`optedOut` for a template
 that opts out, whose `/run` Arca does not manage and Incus may still mount in memory, `memory`, `emptied` or
 `notEmptied`) and `runEmptied` (true only when an emptying was done). One that cannot be emptied keeps the boot marked.
 The start it owes is recorded (`resume` in the boot record, `{"<entry id>": "<instance uuid>"}`, bound to the instance
@@ -1262,9 +1262,19 @@ Arca stops between the stop and the start, the start fails, or the service does 
 settles, never settling a service that ran as stopped. The record goes only with the settlement, in the same write. A
 service removed and made again under its name owes nothing (the removal retires its boot record, and the record names
 the old instance). The retry reads that record, empties `/run` and sends every stop and start under the service's power
-lock, as an owner's `instance_start`, `instance_stop` and `instance_restart` do: an owner's `instance_stop` takes the
-record off first, and refuses with nothing sent when the boot record cannot be read or trusted; an owner's start that
-leaves it running takes the record off too. A key that differs is named and
+lock, as an owner's `instance_start`, `instance_stop` and `instance_restart` do. Under that lock the retry reads the
+service's record again: a service removed or made again under its name since the call began is refused before its
+`/run` is touched or anything is sent. An owner's `instance_stop` takes the record off first, and refuses with nothing
+sent (`InstanceStateUnavailable`) when the boot record cannot be read or trusted, or while a start a retry sent may
+still land (Incus lists an operation on the instance, the start was sent and not answered, or an empty listing has not
+yet come 30 seconds after its answer was lost): the instance may read stopped while that start runs, so the stop is
+never answered as already done; asked again once Incus is idle, it stops the service and takes the record off. An
+owner's start or restart that leaves it running takes the record off too; when it cannot (the boot record cannot be
+read or trusted), the answer is `InstanceStateUnavailable`, says the power it left, and says the owed start was not
+cancelled, never a clean start. A `service_reconfigure` with a real change keeps an owed start too: a service it found
+stopped stays stopped, marked and owing, and one it started (for a memory `/run`, or owing a start) settles only once
+its health check passes; a failed one keeps the mark and the obligation, and so does a `/run` emptying that was refused.
+A key that differs is named and
 keeps the boot marked too. A restart, or the start that brings it back after a restart Incus failed, whose end is not
 known ends the call `update_unsettled` with no start advised. That rollback reads the whole managed config back against the instance as it was
 before the update and names any key that differs (an operator's own `raw.lxc`, which the key's value replaced, is not
@@ -3130,9 +3140,12 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
   can settle the boot while the root is still in doubt, and such a live replica stays `missing` with
   `no_trusted_source`, never `not_applicable`. That record is `service-boot-unsettled.json` in the state directory: one JSON object,
   `{"version": 1, "entries": {"<entry id>": true}, "unlisted": false}`, all three fields required and no entry id
-  listed twice, keyed by the service's entry id (never its
+  listed twice (in `entries` or in `resume`), keyed by the service's entry id (never its
   name, so two tenants' services of one name never settle each other), replaced atomically (a private `0600`
-  temporary file, synced, renamed over it, the directory synced), and never rotated: the update journal
+  temporary file, synced, renamed over it, the directory synced), and never rotated. A boot record that cannot be
+  trusted (not a private regular file, a field missing, an id listed twice, unreadable JSON) is never written over:
+  every mark, settlement and owed start is refused until an operator who checked the services it may name puts a good
+  record in its place, since rewriting it would drop another service's mark or owed start. The update journal
   (`service-updates.jsonl`) stays the human history and is not read for this. Every live change of a service's config,
   image or settings (`service_reconfigure`, `service_update` with or without `withTemplate`, its `noNewPrivileges`
   change, the Automagik follower's moves through it, a virtual machine's pin and settings) marks the service there
@@ -3168,8 +3181,10 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
   write, or an intent with no outcome, are added to `service-write-open.json`; an entry whose record cannot be written
   then is not applied in that pass (nothing is written to it, it is not removed, and it does not converge), while the
   other entries are; a proposal that removes such an entry is refused before it is saved. An entry with an intent that
-  has no outcome is carried even when the desired document no longer holds it. An entry that converged adds nothing,
-  and `desired.json` keeps the last journal effect each entry had accounted for when it converged
+  has no outcome is carried even when the desired document no longer holds it. An entry that converged adds only a
+  write marked uncertain after the last effect it accounted for: such a write is carried, and reported open by the
+  running node, even when an older convergence stands. Once a proposal has written its targets there, the entry's
+  accounted effect moves over it, so the record holds it from then on. `desired.json` keeps the last journal effect each entry had accounted for when it converged
   (`accounted_uncertain`), so a record an operator removed is not written back, even by a later edit of that entry that
   a restart interrupted before it reconciled. Apart from the boot,
   `service-image-unsettled.json` marks a service whose root may not be the image its record names: a digest rebuild

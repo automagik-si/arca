@@ -998,13 +998,8 @@ impl ServiceHandler {
     /// worked. A record that named no entrypoint keeps the one the plan set, unless `exactly`: then it names none
     /// again, and the node takes the entrypoint it wrote off the instance ([`crate::service::ENTRYPOINT_KEY`]).
     pub(super) fn put_plan_back(&self, entry_id: &str, old: &ServiceConfig, exactly: bool) -> bool {
-        let mut old = old.clone();
-        old.environment_patch = None;
         self.amend_under_gate(entry_id, &old.name, |record| {
-            fields(record, &old);
-            if exactly {
-                record.entrypoint = old.entrypoint.clone();
-            }
+            put_fields_back(record, old, exactly);
         })
         .is_ok()
     }
@@ -1044,8 +1039,9 @@ impl ServiceHandler {
         };
         let power = service_update::power_lock(&self.cfg, &early);
         let held_power = power.lock().unwrap_or_else(PoisonError::into_inner);
-        // A failed restart can restore higher limits, so keep the write gate through the entire change.
-        let _write = self.writes.lock().map_err(|_| internal())?;
+        // A failed restart can restore higher limits, so keep the write gate through the entire change (but for a
+        // boot-only retry's health check, which writes nothing).
+        let write = self.writes.lock().map_err(|_| internal())?;
         let entries = lock(&self.kernel)?.entries().to_vec();
         let scope = tenants::tenant_arg(&self.cfg, args, &entries)?;
         let entries = tenants::scoped_entries(&entries, scope.as_ref());
@@ -1096,6 +1092,9 @@ impl ServiceHandler {
                     .or_else(|| config.source["fingerprint"].as_str())
                     .unwrap_or_default()
                     .to_string();
+                // Nothing is written: the write gate is let go before the retry, whose health check may take long. The
+                // retry reads the record again under the power lock, which is still held.
+                drop(write);
                 let (restarted, running, message) = self.restart_to_settle(
                     &_claim,
                     held_power,
@@ -1115,6 +1114,9 @@ impl ServiceHandler {
             }
             return Err(said("the service already is what its template says"));
         }
+        // How long a service the change restarts is given to answer: read before anything is written, as a bad value is
+        // refused.
+        let seconds = service_update::health_seconds(args)?;
         if !first.writes {
             return Ok(json!({
                 "reconfigured": false,
@@ -1146,6 +1148,19 @@ impl ServiceHandler {
                 seen.status.to_lowercase()
             )));
         }
+        // A start an earlier retry or reconfigure left to make of this instance ([`crate::boot_unsettled::resume_live`]):
+        // read before the mark, and a record that cannot be read is never taken for one with no obligation in it. A
+        // live service that owes one is restarted and checked for its health before it settles; a stopped one keeps
+        // the obligation and its mark, and a reconfigure proposed again (nothing left to write) starts it and checks it.
+        let Ok(owed) = crate::boot_unsettled::resume_live(
+            &self.cfg,
+            &entry.id,
+            seen.uuid.as_deref().unwrap_or_default(),
+        ) else {
+            return Err(service_refused(format!(
+                "reconfigure service {name}: Arca could not record that its boot is changing (its boot record cannot be read or trusted, so whether a start is owed to it is not known), so nothing was written. The service was not changed."
+            )));
+        };
         let journal = Journal {
             path: self.cfg.state_dir.join(SERVICE_UPDATES_FILE),
             id: format!("reconfigure-{}-{}", entry.id.0, (self.clock)()),
@@ -1316,6 +1331,9 @@ impl ServiceHandler {
         let change = |seen: &arca_incus::InstanceState, action| {
             self.change_listed(&entry.id, &changer, seen, action)
         };
+        // Whether the `/run` emptying a memory `/run` needs was done: one refused or failed leaves the image's files on
+        // the disk, and the boot never settles over it.
+        let emptied = std::cell::Cell::new(!to_memory);
         let restart = |seen: &arca_incus::InstanceState| -> Result<(), arca_incus::ChangeFailure> {
             if !to_memory {
                 return change(seen, StateAction::Restart).map(|_| ());
@@ -1343,15 +1361,16 @@ impl ServiceHandler {
             } else {
                 seen.clone()
             };
-            let emptied = changer.empty_run(&stopped);
+            let result = changer.empty_run(&stopped);
             journal.step(
                 "empty /run",
-                emptied.is_ok(),
-                match &emptied {
+                result.is_ok(),
+                match &result {
                     Ok(removed) => json!({ "removed": removed }),
                     Err(error) => json!({ "why": error.to_string() }),
                 },
             );
+            emptied.set(result.is_ok());
             if seen.is_live() {
                 change(&stopped, StateAction::Start)?;
             }
@@ -1475,6 +1494,29 @@ impl ServiceHandler {
             self.exec
                 .clear_hung_seen_stopped(&seen.name, seen.uuid.as_deref());
         }
+        // A start owed (this change stopped the live service for its `/run`, or an earlier one left one to make) is
+        // discharged only by a service that comes back healthy, as a boot-only retry's is: one that does not keeps its
+        // mark and the obligation, and a reconfigure proposed again restarts it and checks it.
+        let start_owed = was_running && (to_memory || owed);
+        let mut healthy = String::new();
+        if start_owed {
+            let key = service_update::KeyUpdate::checking(next.health.as_ref(), seconds);
+            match self.check_started(&changer, &entry, &next, &seen, &journal, key) {
+                Ok(words) => healthy = format!(" and {words}"),
+                Err(why) => {
+                    journal.step(
+                        "end",
+                        false,
+                        json!({ "unsettled": true, "runEmptied": emptied.get() }),
+                    );
+                    return Err(service_refused(format!(
+                        "reconfigure service {name}: its change was applied and it was restarted for it, but it did not come back healthy: {why}. It stays marked unsettled and still owes a start checked for its health: a reconfigure proposed again (nothing left to write) restarts it and checks it, and service_status and service_logs show how it is.{kept}"
+                    )));
+                }
+            }
+        }
+        // Found stopped with a start owed: it is not started here, and keeps the obligation and its mark.
+        let owed_stopped = !was_running && owed;
         // The config read back, against what was applied: by key, never by value. Only the instance the change was
         // made on tells it: another under the name (recreated meanwhile) tells no power and no config of the service.
         let read = changer.read(&config.project, &config.instance);
@@ -1513,7 +1555,8 @@ impl ServiceHandler {
         // it lands proves nothing of the next boot. An earlier call's open write is taken off only when this call's own
         // write to that same object landed and converged after it, under that object's `If-Match`.
         let open = self.account_open(&entry.id.0, before_write.as_ref());
-        let settles = differs.is_empty() && power_as_claimed && !open;
+        let settles =
+            differs.is_empty() && power_as_claimed && !open && emptied.get() && !owed_stopped;
         let settled = settles && mark.settle();
         journal.step(
             "read back",
@@ -1524,6 +1567,8 @@ impl ServiceHandler {
                 "startedMeanwhile": started_meanwhile,
                 "stateUnknown": state_unknown,
                 "intentOpen": open,
+                "runEmptied": emptied.get(),
+                "startOwed": owed_stopped,
                 "settled": settled,
             }),
         );
@@ -1537,7 +1582,7 @@ impl ServiceHandler {
             "readBack": { "matches": differs.is_empty(), "differs": differs },
             "message": format!(
                 "service {name} is what its template says now{}; {}{}",
-                if was_running { ", and was restarted once for it" } else { ", from its next start" },
+                if was_running { format!(", and was restarted once for it{healthy}") } else { ", from its next start".to_string() },
                 if differs.is_empty() {
                     "its config read back as applied".to_string()
                 } else {
@@ -1551,6 +1596,10 @@ impl ServiceHandler {
                     "; it was not read back running after the restart, so its boot is not confirmed: service_status shows how it is"
                 } else if open {
                     "; an earlier write's outcome is still open (Incus may still apply it to its instance after this read), so its boot stays marked unsettled until a later change settles it"
+                } else if !emptied.get() {
+                    "; its /run could not be emptied on its disk, so it is not known to boot the memory /run its record says, and its boot stays marked unsettled until a later change settles it"
+                } else if owed_stopped {
+                    "; an earlier retry stopped it to empty its /run and it was not started again since, so it still owes that start: a reconfigure proposed again (nothing left to write) starts it and checks its health, and its boot stays marked unsettled until then"
                 } else {
                     ""
                 }
@@ -1560,6 +1609,17 @@ impl ServiceHandler {
             service_update::say_run(&self.cfg, &next, &mut answer);
         }
         Ok(answer)
+    }
+}
+
+/// Puts the planned fields of `old` back into `record` ([`ServiceHandler::put_plan_back`]): its environment applies
+/// whole, and with `exactly` a record that named no entrypoint names none again.
+pub(super) fn put_fields_back(record: &mut ServiceConfig, old: &ServiceConfig, exactly: bool) {
+    let mut old = old.clone();
+    old.environment_patch = None;
+    fields(record, &old);
+    if exactly {
+        record.entrypoint = old.entrypoint.clone();
     }
 }
 

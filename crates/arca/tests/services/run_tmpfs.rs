@@ -525,6 +525,13 @@ fn a_boot_only_retry_interrupted_after_its_stop_starts_the_service_again() {
 /// answer, leaving it stopped and owing a start bound to its instance. Incus is then confirmed idle. Returns the rig and
 /// the instance's uuid.
 fn owing_a_start() -> (Rig, String) {
+    let (rig, uuid) = owing_a_start_still_pending();
+    idle(&rig);
+    (rig, uuid)
+}
+
+/// [`owing_a_start`] before Incus is confirmed idle: the start whose answer was lost is listed as pending.
+fn owing_a_start_still_pending() -> (Rig, String) {
     let rig = Rig::new();
     rig.fake.set_image_run(&IMAGE_RUN);
     rig.template("app", template("app"));
@@ -548,7 +555,6 @@ fn owing_a_start() -> (Rig, String) {
         .expect("a uuid")
         .to_string();
     assert_eq!(boot_record(&rig)["resume"], json!({ "service-app": uuid }));
-    idle(&rig);
     (rig, uuid)
 }
 
@@ -769,4 +775,176 @@ fn an_owners_stop_after_a_retry_read_its_owed_start_lands_after_that_start() {
     );
     assert_eq!(instance(&rig, "app")["status"], "Stopped");
     assert!(boot_record(&rig).get("resume").is_none());
+}
+
+/// Round 18 (Astra HIGH #2): a retry sent the start its service owes and lost the answer, so that start may still land;
+/// Incus reads the service stopped for now. The owner's stop is refused with nothing sent and nothing taken off,
+/// never answered as already stopped. The start then lands; once Incus's empty listing proves it ended, the stop goes
+/// on, stops the service, and takes the obligation off.
+#[test]
+fn an_owners_stop_is_refused_while_a_recovery_start_may_still_land() {
+    let (rig, uuid) = owing_a_start_still_pending();
+    let owner = rig.owner();
+    let stop = |now| {
+        owner.run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            now,
+        )
+    };
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let refused = stop(NOW).expect_err("a start may still land");
+    let words = format!("{refused:?}");
+    assert!(
+        words.contains("InstanceStateUnavailable")
+            && words.contains("may still be running in Incus"),
+        "{words}"
+    );
+    assert!(!words.contains("already stopped"), "{words}");
+    assert!(rig.fake.state_actions(PROJECT, "app")[before..].is_empty());
+    assert_eq!(
+        boot_record(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "nothing taken off"
+    );
+    // The start sent before lands.
+    rig.edit(
+        "PUT",
+        &format!("/1.0/instances/app/state?project={PROJECT}"),
+        json!({ "action": "start" }),
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+    let stopped = stop(NOW + arca::boot_unsettled::UNACKED_SETTLE_MS).expect("stopped");
+    assert_eq!(stopped["changed"], true, "{stopped}");
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+    assert!(boot_record(&rig).get("resume").is_none());
+}
+
+/// Round 18 (Astra HIGH #4): the owner starts a service that owes a start, while its boot record cannot be read. The
+/// start is made, but the obligation cannot be taken off: the answer says so, with the power it left, and never as a
+/// clean start. Once the record reads again, the obligation is still there.
+#[test]
+fn an_owners_start_that_cannot_take_off_an_owed_start_says_so() {
+    let (rig, uuid) = owing_a_start();
+    let boot = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::set_permissions(&boot, fs::Permissions::from_mode(0o644)).expect("not private");
+    let refused = rig
+        .owner()
+        .run(
+            arca_incus::StateAction::Start,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("not a clean cancellation");
+    let words = format!("{refused:?}");
+    assert!(
+        words.contains("InstanceStateUnavailable")
+            && words.contains("It is running now")
+            && words.contains("was not cancelled"),
+        "{words}"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+    fs::set_permissions(&boot, fs::Permissions::from_mode(0o600)).expect("private");
+    assert_eq!(boot_record(&rig)["resume"], json!({ "service-app": uuid }));
+}
+
+/// Round 18 (Astra HIGH #1): a retry chose its route from the record it read under its claim (a memory `/run`), and
+/// waits for the service's power lock (the owner's stop holds it). Meanwhile the service is removed and made again
+/// under its name (here: its record replaced by another incarnation that opts out of a memory `/run`), stopped with
+/// its image's files in `/run`. The retry reads the record again under the lock and does nothing: the replacement's
+/// files stay, and nothing is sent.
+#[test]
+fn a_retry_never_empties_the_run_of_a_service_made_again_before_it_took_the_power_lock() {
+    let rig = Rig::new();
+    rig.fake.set_image_run(&IMAGE_RUN);
+    let mut own = template("app");
+    own["runTmpfs"] = json!(false);
+    rig.template("app", own);
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app", "start": false }),
+    )
+    .expect("created");
+    assert!(!rig.fake.run_on_disk(PROJECT, "app").is_empty());
+    // The record the retry reads: a memory `/run`, not yet proven.
+    {
+        let mut kernel = rig.kernel.lock().expect("the kernel");
+        let mut entry = kernel
+            .entries()
+            .iter()
+            .find(|entry| entry.id.0 == "service-app")
+            .cloned()
+            .expect("app");
+        entry.config["runTmpfs"] = json!(true);
+        entry.digest = Digest::of(
+            arca_kernel::canon::canonical_json(&entry.config)
+                .expect("canonical")
+                .as_bytes(),
+        );
+        kernel
+            .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW)
+            .expect("saved");
+    }
+    assert!(rig.service_config("app").run_tmpfs);
+    boot_unsettled_marked(&rig);
+    let files = rig.fake.run_on_disk(PROJECT, "app");
+    let rig = Arc::new(rig);
+    let owner = rig.owner();
+    // The owner's stop holds the power lock while its read of the instance is slow.
+    rig.fake.slow_reads(
+        "/1.0/instances/app",
+        1,
+        std::time::Duration::from_millis(2500),
+    );
+    let stopping = std::thread::spawn(move || {
+        owner.run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let retry = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            rig.call("service_update", json!({ "name": "app", "digest": DIGEST }))
+        })
+    };
+    // The retry has read the record and chosen its route: the service is made again under its name.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    made_again(&rig.kernel, "app", |config| {
+        config
+            .as_object_mut()
+            .expect("an object")
+            .remove("runTmpfs");
+    });
+    let stopped = stopping
+        .join()
+        .expect("the owner's thread")
+        .expect("the owner's stop");
+    assert_eq!(stopped["changed"], false, "{stopped}");
+    let refused = retry
+        .join()
+        .expect("the retry's thread")
+        .expect_err("not the service it was asked for");
+    assert!(
+        format!("{refused:?}").contains("removed or made again under its name"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        rig.fake.run_on_disk(PROJECT, "app"),
+        files,
+        "the replacement's /run is untouched"
+    );
+    assert!(rig.fake.state_actions(PROJECT, "app")[before..].is_empty());
 }

@@ -4974,6 +4974,7 @@ fn a_key_changes_rollback_never_writes_a_service_made_again_under_its_name() {
         }),
     );
     let original = rig.service_config("app");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
     let (code, message) = refusal_words(update(
         &rig,
         json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
@@ -4981,6 +4982,14 @@ fn a_key_changes_rollback_never_writes_a_service_made_again_under_its_name() {
     assert_eq!(code, "rolled_back", "{message}");
     assert!(replaced.load(Ordering::SeqCst));
     assert!(message.contains("could not be put back"), "{message}");
+    // Round 18 (Astra HIGH #6): the incarnation check refused, so nothing is started, stopped or restarted after it,
+    // though the instance under the name is still the one the update was verified on.
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string()],
+        "the key's restart only: no recovery restart"
+    );
+    assert_eq!(journal_step(&rig, "end")["detail"]["madeAgain"], true);
     let now = rig.service_config("app");
     assert_ne!(now.id, original.id, "the replacement's record");
     assert_eq!(now.created, NOW + 1);
@@ -5084,6 +5093,28 @@ fn a_record_put_back_to_its_old_convergence_never_accounts_for_a_newer_uncertain
     );
     assert_eq!(acl_writes(&rig, from), 0, "no inverse ACL PATCH");
 
+    // Round 18 (Astra HIGH #7): the running node reports that write as open too, before any further proposal or a
+    // restart. Once the open-write record takes writes, a retry at the record's digest carries it first and never
+    // settles the boot over it.
+    fs::remove_dir(&record).expect("the obstruction goes");
+    let retried = update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    );
+    let words = format!("{retried:?}");
+    assert!(
+        !words.contains("already runs this digest") && !words.contains("its boot is settled"),
+        "{words}"
+    );
+    let carried: Value =
+        serde_json::from_str(&fs::read_to_string(&record).expect("saved")).expect("the record");
+    assert!(
+        carried["entries"]["service-app"].as_array().is_some_and(
+            |targets| targets.contains(&json!(format!("acl/default//{PROJECT}-svc-app")))
+        ),
+        "{carried}"
+    );
+
     // A node that starts from the saved state, its open-write record writable, carries the effect first.
     drop(crate::rebind::reopen(&rig, &saved).expect("it starts"));
     let open: Value = serde_json::from_str(
@@ -5096,4 +5127,423 @@ fn a_record_put_back_to_its_old_convergence_never_accounts_for_a_newer_uncertain
         ),
         "{open}"
     );
+}
+
+/// Round 18 (Astra HIGH #5, Neon HIGH-1): while a digest update's health is checked, the owner stops the service and
+/// then starts it again. The health check fails, and the rollback honours the owner's latest word, the start: the old
+/// version is rebuilt and started again, never left stopped by the earlier stop.
+#[test]
+fn a_rollback_honours_the_owners_latest_word_a_start_after_a_stop() {
+    let mut rig = rig(&Arc::new(AtomicBool::new(false)));
+    let owner = rig.owner();
+    type Words = Option<(Result<Value, CallError>, Result<Value, CallError>)>;
+    let asked: Arc<Mutex<Words>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&asked);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| {
+            let mut slot = slot.lock().expect("the slot");
+            if slot.is_none() {
+                let run = |action| owner.run(action, PROJECT, "app", "doctor", None, NOW);
+                let stop = run(arca_incus::StateAction::Stop);
+                let start = run(arca_incus::StateAction::Start);
+                *slot = Some((stop, start));
+            }
+            false
+        }),
+    );
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "rolled_back", "{message}");
+    let (stop, start) = asked
+        .lock()
+        .expect("the slot")
+        .take()
+        .expect("the owner asked");
+    assert_eq!(stop.expect("the owner's stop")["changed"], true);
+    assert_eq!(start.expect("the owner's start")["changed"], true);
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["stop", "start", "stop", "start", "stop", "start"].map(String::from),
+        "the update's stop and start, the owner's stop and start, and the rollback's stop and start"
+    );
+    assert_eq!(
+        rig.fake.rebuilds(PROJECT, "app"),
+        vec!["registry", "registry"]
+    );
+    assert_eq!(instance(&rig)["status"], "Running");
+}
+
+/// Round 18 (Astra HIGH #5): a digest update read the service stopped, and its owner stops it (an acknowledged stop of
+/// a stopped service) once the update began. That word is honoured whatever the service was when it was read: nothing
+/// is stopped, rebuilt or started.
+#[test]
+fn an_owners_stop_after_a_stopped_services_update_began_keeps_it_stopped() {
+    let rig = rig(&Arc::new(AtomicBool::new(true)));
+    let owner = rig.owner();
+    let stop = || {
+        owner.run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+    };
+    stop().expect("stopped before the update");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let rebuilt = rig.fake.rebuilds(PROJECT, "app").len();
+    // The update's read of the instance under its claim is slow; the owner's stop lands while it is under way.
+    rig.fake.slow_reads(
+        "/1.0/instances/app",
+        1,
+        std::time::Duration::from_millis(1500),
+    );
+    let (result, stopped) = std::thread::scope(|scope| {
+        let updating = scope.spawn(|| {
+            update(
+                &rig,
+                json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let stopped = stop().expect("the owner's stop");
+        (updating.join().expect("the update's thread"), stopped)
+    });
+    let (code, message) = refusal_words(result);
+    assert_eq!(code, "refused", "{message}");
+    assert!(
+        message.contains("its owner stopped it after the update began")
+            && message.contains("stays stopped as its owner asked"),
+        "{message}"
+    );
+    assert_eq!(stopped["changed"], false, "{stopped}");
+    assert!(
+        rig.fake.state_actions(PROJECT, "app")[before..].is_empty(),
+        "nothing started"
+    );
+    assert_eq!(rig.fake.rebuilds(PROJECT, "app").len(), rebuilt);
+    assert_eq!(instance(&rig)["status"], "Stopped");
+}
+
+/// Round 18 (Astra HIGH #5): the owner starts the service while a rollback empties the old root's `/run`. The rollback
+/// holds the service's power lock from its stop through its rebuild, its emptying and its start, so the owner's start
+/// lands after them: the old version starts once, from an emptied `/run`, and Incus mounts a memory `/run` for it.
+#[test]
+fn an_owners_start_during_a_rollbacks_run_emptying_lands_after_it() {
+    let mut rig = rig(&Arc::new(AtomicBool::new(false)));
+    rig.fake
+        .set_image_run(&["/run/lock/", "/run/lock/.keep", "/run/motd"]);
+    let owner = rig.owner();
+    let fake = Arc::clone(&rig.fake);
+    type Owner = std::thread::JoinHandle<Result<Value, CallError>>;
+    let started: Arc<Mutex<Option<Owner>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&started);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| {
+            let mut slot = slot.lock().expect("the slot");
+            if slot.is_none() {
+                // The rollback's look at `/run` (after this second of failed health) is slow; the owner starts the
+                // service while it is under way.
+                fake.slow_reads(
+                    "/1.0/instances/app/files",
+                    1,
+                    std::time::Duration::from_millis(2000),
+                );
+                let owner = Arc::clone(&owner);
+                *slot = Some(std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1800));
+                    owner.run(
+                        arca_incus::StateAction::Start,
+                        PROJECT,
+                        "app",
+                        "doctor",
+                        None,
+                        NOW,
+                    )
+                }));
+            }
+            false
+        }),
+    );
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "rolled_back", "{message}");
+    let start = started
+        .lock()
+        .expect("the slot")
+        .take()
+        .expect("the owner asked")
+        .join()
+        .expect("the owner's thread")
+        .expect("the owner's start");
+    assert_eq!(start["changed"], false, "found running: {start}");
+    assert_eq!(instance(&rig)["status"], "Running");
+    assert!(rig.fake.run_on_disk(PROJECT, "app").is_empty());
+    assert!(
+        rig.fake.run_in_memory(PROJECT, "app"),
+        "started only once /run was emptied"
+    );
+}
+
+/// Round 18 (Astra HIGH #6, Neon HIGH-1): while a digest update that also gives the service its template's health check
+/// is checked, the service is removed and made again under its name (here: its record replaced by another
+/// incarnation). The rollback finds the record is not the one the update was made on before it writes anything: no
+/// health check or template setting is put back on the replacement, and nothing is stopped, rebuilt or started.
+#[test]
+fn a_digest_rollback_never_writes_or_powers_a_service_made_again_under_its_name() {
+    let mut rig = app_gaining_a_health_port();
+    let kernel = Arc::clone(&rig.kernel);
+    let replacement: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&replacement);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| {
+            let mut slot = slot.lock().expect("the slot");
+            if slot.is_none() {
+                made_again(&kernel, "app", |_| {});
+                let config = kernel
+                    .lock()
+                    .expect("the kernel")
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.id.0 == "service-app")
+                    .expect("app")
+                    .config
+                    .clone();
+                *slot = Some(config);
+            }
+            false
+        }),
+    );
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let rebuilt = rig.fake.rebuilds(PROJECT, "app").len();
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "rollback_failed", "{message}");
+    assert!(message.contains("recreated meanwhile"), "{message}");
+    let replaced = replacement
+        .lock()
+        .expect("the slot")
+        .take()
+        .expect("replaced");
+    let now = rig
+        .entries()
+        .into_iter()
+        .find(|entry| entry.id.0 == "service-app")
+        .expect("app")
+        .config;
+    assert_eq!(now, replaced, "the replacement's record is as it was made");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["stop", "start"].map(String::from),
+        "the forward stop and start only"
+    );
+    assert_eq!(rig.fake.rebuilds(PROJECT, "app").len(), rebuilt + 1);
+}
+
+/// Round 18 (Astra HIGH #6, Neon HIGH-1): the service is removed and made again under its name, from the same old
+/// image, after the new version answered its health check and before the update records the new digest. The record of
+/// the replacement never names the new image: its root was never rebuilt.
+#[test]
+fn a_digest_is_never_recorded_on_a_service_made_again_after_its_health_check() {
+    let mut rig = rig(&Arc::new(AtomicBool::new(true)));
+    let old = alias_of_record(&rig);
+    let kernel = Arc::clone(&rig.kernel);
+    let replaced = Arc::new(AtomicBool::new(false));
+    let once = Arc::clone(&replaced);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| {
+            if !once.swap(true, Ordering::SeqCst) {
+                made_again(&kernel, "app", |_| {});
+            }
+            true
+        }),
+    );
+    let original = rig.service_config("app");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    ));
+    assert!(replaced.load(Ordering::SeqCst));
+    assert_eq!(code, "rollback_failed", "{message}");
+    let now = rig.service_config("app");
+    assert_ne!(now.id, original.id, "the replacement's record");
+    assert_eq!(
+        alias_of_record(&rig),
+        old,
+        "the new digest was not recorded on it"
+    );
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["stop", "start"].map(String::from),
+        "nothing powered after the replacement"
+    );
+}
+
+/// Round 18 (Astra HIGH #8, Neon HIGH-2): an eraseData card made at the digest the service runs while its root was in
+/// doubt, run while that root is still in doubt, after the template began to ask for no-new-privileges. The key's route
+/// rebuilds nothing and erases nothing, so the card does not say what it would do: it is refused, and nothing is
+/// written, restarted or rebuilt.
+#[test]
+fn an_erase_data_card_never_runs_a_drifted_key_change_while_its_root_is_in_doubt() {
+    let key = common::SkKey::from_seed(181);
+    let template = shipped_shapes().remove(1);
+    let name = template["name"].as_str().expect("a name").to_string();
+    let old = old_style_rig(&template, "old-nats", Some(&key));
+    old.allow_low_level();
+    let image = old.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE);
+    fs::write(
+        &image,
+        json!({ "version": 1, "entries": { "service-old-nats": true }, "unlisted": false })
+            .to_string(),
+    )
+    .expect("the record");
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).expect("private");
+    let proposed = propose_update(
+        &old,
+        json!({ "name": "old-nats", "digest": DIGEST, "eraseData": true }),
+    )
+    .expect("a card that erases the data for the rebuild");
+    assert_eq!(proposed["args"]["eraseData"], true, "{proposed}");
+    // The root stays in doubt; the template now asks for no-new-privileges.
+    let mut strict = template.clone();
+    strict["noNewPrivileges"] = json!(true);
+    old.template(&name, strict);
+    let before = old.fake.state_actions(PROJECT, "old-nats").len();
+    let writes = old.fake.writes().len();
+    let id = proposed["id"].as_str().expect("an id");
+    let digest = proposed["argsDigest"].as_str().expect("a digest");
+    let refused =
+        approve_and_run(&old, &key, id, digest).expect_err("no longer what the card says");
+    assert!(
+        format!("{refused:?}").contains("the card no longer says what would be done"),
+        "{refused:?}"
+    );
+    assert!(old.fake.rebuilds(PROJECT, "old-nats").is_empty());
+    assert!(
+        old.fake.state_actions(PROJECT, "old-nats")[before..].is_empty(),
+        "no restart"
+    );
+    assert_eq!(old.fake.writes().len(), writes, "nothing written");
+    assert!(!old.service_config("old-nats").no_new_privileges);
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(&image).expect("the record"))
+            .expect("JSON")["entries"]["service-old-nats"],
+        true,
+        "the root stays in doubt"
+    );
+}
+
+/// Round 18 (Neon HIGH-2): an approved boot-only retry card names no no-new-privileges (the template said what the
+/// service has when it was made). The template then asks for the key: the card never turns into the key's change and
+/// restart. It is refused with nothing written or restarted.
+#[test]
+fn an_approved_card_that_named_no_key_never_turns_into_a_key_change() {
+    let key = common::SkKey::from_seed(182);
+    let rig = rig_with(&app_template(), "app", Some(&key));
+    rig.allow_low_level();
+    let boot = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("the boot record");
+    fs::set_permissions(&boot, fs::Permissions::from_mode(0o600)).expect("private");
+    let proposed = propose_update(&rig, json!({ "name": "app", "digest": DIGEST }))
+        .expect("a boot-only retry card");
+    assert!(
+        proposed["args"].get("noNewPrivileges").is_none(),
+        "{proposed}"
+    );
+    rig.template("app", strict_app());
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let writes = rig.fake.writes().len();
+    let id = proposed["id"].as_str().expect("an id");
+    let digest = proposed["argsDigest"].as_str().expect("a digest");
+    let refused = approve_and_run(&rig, &key, id, digest).expect_err("not what the card says");
+    assert!(
+        format!("{refused:?}").contains("the card no longer says what would be done"),
+        "{refused:?}"
+    );
+    assert!(rig.fake.state_actions(PROJECT, "app")[before..].is_empty());
+    assert_eq!(rig.fake.writes().len(), writes, "nothing written");
+    assert!(!record_flag(&rig));
+}
+
+/// Round 18 (Astra HIGH #7): an uncertain ACL write left above app's watermark at its old convergence is carried once
+/// the open-write record takes writes, by the next proposal: from then on that record holds it, the watermark moves over
+/// it, and an operator who clears the record once Incus is idle never sees it written back by a later proposal.
+#[test]
+fn an_uncertain_write_carried_once_is_never_written_back_after_an_operator_clears_it() {
+    let rig = app_gaining_a_health_port();
+    let record = rig.dir.join(arca::boot_unsettled::WRITE_OPEN_FILE);
+    fs::create_dir(&record).expect("a directory");
+    rig.fake.drop_patch_answer("/1.0/network-acls/", false);
+    let _ = update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    );
+    let effect = uncertain_acl_effect(&rig.dir);
+    let app = EntryId("service-app".into());
+    let converged = store_at(&rig, &saved_copy(&rig, "before"))
+        .converged()
+        .iter()
+        .find(|entry| entry.id == app)
+        .cloned()
+        .expect("app converged before the update");
+    let put_back = || {
+        rig.kernel
+            .lock()
+            .expect("the kernel")
+            .propose(
+                vec![arca::desired_store::EntryChange::Put(converged.clone())],
+                NOW,
+            )
+            .expect("saved; app is left as it is")
+    };
+    put_back();
+    let acl = json!(format!("acl/default//{PROJECT}-svc-app"));
+    let held = || -> bool {
+        fs::read_to_string(&record).is_ok_and(|text| {
+            serde_json::from_str::<Value>(&text).expect("the record")["entries"]["service-app"]
+                .as_array()
+                .is_some_and(|targets| targets.contains(&acl))
+        })
+    };
+    // The obstruction goes: the next proposal carries the write durably, and the watermark moves over it.
+    fs::remove_dir(&record).expect("the directory");
+    put_back();
+    assert!(held(), "carried");
+    let store = store_at(&rig, &saved_copy(&rig, "carried"));
+    assert!(
+        store.accounted().get(&app).copied().unwrap_or(0) >= effect,
+        "the record holds effect {effect} now: {:?}",
+        store.accounted()
+    );
+    drop(store);
+    // The operator takes it off once Incus is idle; a later proposal never writes it back.
+    fs::write(
+        &record,
+        json!({ "version": 2, "entries": {}, "unlisted": false }).to_string(),
+    )
+    .expect("cleared");
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).expect("0600");
+    put_back();
+    assert!(!held(), "not written back");
 }

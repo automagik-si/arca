@@ -27,12 +27,16 @@
 //! reconfigure stopped to empty `/run` and has not yet started again and verified ([`resume_live`]), each bound to the
 //! instance it stopped: another instance under the name (the service removed and made again) is never started by it.
 //! An older file has no such field and holds none; a node of an older version does not trust a file that has it, so it
-//! keeps every entry unsettled. A `resume` that is not such a map makes the whole file untrusted.
+//! keeps every entry unsettled. A `resume` that is not such a map, or that names one entry twice, makes the whole file
+//! untrusted.
 //!
 //! A file that is there and is not a private (`0600`) regular file, cannot be read, is too large, does not parse, is not
 //! one object (a positional array is refused), lacks a field, names one twice or lists an entry twice says nothing that
-//! can be trusted: every entry reads unsettled. The next write over it keeps that doubt (`unlisted: true`,
-//! which every entry not listed takes) and lists each entry settled since with `false`.
+//! can be trusted: every entry reads unsettled. It is never written over: it may hold a start owed to any service, which
+//! a file written in its place could not say, so a mark, a settlement, an obligation and a removal's retirement all fail
+//! and the file stays as it is until an operator puts it right (docs/OPERATING.md says how). A file an older node wrote
+//! over such a one says that doubt with `unlisted: true`, which every entry not listed takes, and lists each entry
+//! settled since with `false`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -115,6 +119,15 @@ impl<'de, V: Listed> Deserialize<'de> for State<V> {
             }
         }
 
+        /// The `resume` map, refusing an entry named twice as `entries` does: two bindings of one entry would read as
+        /// whichever came last.
+        struct Resume(BTreeMap<String, String>);
+        impl<'de> Deserialize<'de> for Resume {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Resume, D::Error> {
+                entries_once(deserializer).map(Resume)
+            }
+        }
+
         struct Fields<V>(std::marker::PhantomData<V>);
         impl<'de, V: Listed> serde::de::Visitor<'de> for Fields<V> {
             type Value = State<V>;
@@ -134,9 +147,7 @@ impl<'de, V: Listed> Deserialize<'de> for State<V> {
                         "version" => version.replace(map.next_value::<u32>()?).is_some(),
                         "entries" => entries.replace(map.next_value::<Entries<V>>()?.0).is_some(),
                         "unlisted" => unlisted.replace(map.next_value::<bool>()?).is_some(),
-                        "resume" => resume
-                            .replace(map.next_value::<BTreeMap<String, String>>()?)
-                            .is_some(),
+                        "resume" => resume.replace(map.next_value::<Resume>()?.0).is_some(),
                         _ => {
                             return Err(A::Error::unknown_field(
                                 &key,
@@ -162,11 +173,11 @@ impl<'de, V: Listed> Deserialize<'de> for State<V> {
 
 /// The `entries` map, refusing an entry id that comes twice: serde's own map keeps the last value, so two contradicting
 /// marks for one entry would read as whichever came last.
-fn entries_once<'de, D: Deserializer<'de>, V: Listed>(
+fn entries_once<'de, D: Deserializer<'de>, V: serde::de::DeserializeOwned>(
     deserializer: D,
 ) -> Result<BTreeMap<String, V>, D::Error> {
     struct Once<V>(std::marker::PhantomData<V>);
-    impl<'de, V: Listed> serde::de::Visitor<'de> for Once<V> {
+    impl<'de, V: serde::de::DeserializeOwned> serde::de::Visitor<'de> for Once<V> {
         type Value = BTreeMap<String, V>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -400,6 +411,18 @@ fn untrusted() -> std::io::Error {
     std::io::Error::other("the boot record cannot be read or trusted")
 }
 
+/// The boot record to change and write back whole: `None` when there is no file. One that cannot be read or trusted is
+/// an error and is never written over: it may hold a start owed to any service ([`resume_live`]), which a file written
+/// in its place could not say, so writing over it would drop another service's obligation for good. It stays as it is
+/// until an operator puts it right.
+fn boot_state(path: &Path) -> std::io::Result<Option<State<bool>>> {
+    match read::<bool>(path, VERSION) {
+        Read::Absent => Ok(None),
+        Read::Trusted(state) => Ok(Some(state)),
+        Read::Untrusted => Err(untrusted()),
+    }
+}
+
 /// Binds `entry` to be started again on its instance `uuid` ([`resume_live`]), or takes it off (`None`), keeping every
 /// other entry and mark. A file that cannot be read or trusted is never written over here and is an error either way:
 /// an obligation that cannot be read is never told as taken off.
@@ -410,11 +433,10 @@ pub(crate) fn set_resume_live(
 ) -> std::io::Result<()> {
     let _gate = gate();
     let path = path_in(&cfg.state_dir);
-    let mut state = match read::<bool>(&path, VERSION) {
-        Read::Absent if uuid.is_none() => return Ok(()),
-        Read::Absent => State::empty(VERSION, false),
-        Read::Trusted(state) => state,
-        Read::Untrusted => return Err(untrusted()),
+    let mut state = match boot_state(&path)? {
+        None if uuid.is_none() => return Ok(()),
+        None => State::empty(VERSION, false),
+        Some(state) => state,
     };
     let changed = match uuid {
         Some(uuid) => {
@@ -433,14 +455,13 @@ pub(crate) fn set_resume_live(
 }
 
 /// Retires what the boot record holds of `entry` once its service is gone (removed): its unsettled mark and any start
-/// left to make. A service made again under the name starts from its own create, never from the old one's record.
+/// left to make. A service made again under the name starts from its own create, never from the old one's record. A
+/// record that cannot be trusted is never written over ([`boot_state`]): an error, and the file stays as it is.
 pub(crate) fn retire(cfg: &NodeConfig, entry: &EntryId) -> std::io::Result<()> {
     let _gate = gate();
     let path = path_in(&cfg.state_dir);
-    let mut state = match read::<bool>(&path, VERSION) {
-        Read::Absent => return Ok(()),
-        Read::Trusted(state) => state,
-        Read::Untrusted => State::empty(VERSION, true),
+    let Some(mut state) = boot_state(&path)? else {
+        return Ok(());
     };
     let before = (state.of(&entry.0), state.resume.contains_key(&entry.0));
     state.set(&entry.0, false);
@@ -609,22 +630,26 @@ fn gate() -> MutexGuard<'static, ()> {
     GATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Sets `entry` to `unsettled`, keeping every other entry: replaced atomically (a private temporary file in the same
-/// directory, synced, renamed over the file, and the directory synced). Returns what `entry` read before.
+/// Sets `entry` to `unsettled`, keeping every other entry and every start owed: replaced atomically (a private
+/// temporary file in the same directory, synced, renamed over the file, and the directory synced). Returns what `entry`
+/// read before. A record that cannot be trusted is an error and is never written over ([`boot_state`]).
 fn set(dir: &Path, entry: &str, unsettled: bool) -> std::io::Result<bool> {
-    set_in(dir, BOOT_UNSETTLED_FILE, VERSION, entry, unsettled)
+    let _gate = gate();
+    let path = path_in(dir);
+    let mut state = boot_state(&path)?.unwrap_or_else(|| State::empty(VERSION, false));
+    let before = state.of(entry);
+    state.set(entry, unsettled);
+    write(dir, BOOT_UNSETTLED_FILE, &path, &state)?;
+    Ok(before)
 }
 
 /// Settles `entry` and takes off any start left to make of it ([`resume_live`]) in one durable write: a boot that read
-/// back as its config, live or positively stopped as verified, owes no start any more.
+/// back as its config, live or positively stopped as verified, owes no start any more. A record that cannot be trusted
+/// is an error and is never written over ([`boot_state`]): the mark and every obligation stay.
 fn settle_in(dir: &Path, entry: &str) -> std::io::Result<()> {
     let _gate = gate();
     let path = path_in(dir);
-    let mut state = match read::<bool>(&path, VERSION) {
-        Read::Absent => State::empty(VERSION, false),
-        Read::Trusted(state) => state,
-        Read::Untrusted => State::empty(VERSION, true),
-    };
+    let mut state = boot_state(&path)?.unwrap_or_else(|| State::empty(VERSION, false));
     state.set(entry, false);
     state.resume.remove(entry);
     write(dir, BOOT_UNSETTLED_FILE, &path, &state)
@@ -696,7 +721,8 @@ pub(crate) struct Mark {
 }
 
 impl Mark {
-    /// Marks `entry` unsettled, durably, before the change writes anything. An error means nothing may be written.
+    /// Marks `entry` unsettled, durably, before the change writes anything. An error means nothing may be written: a
+    /// record that cannot be trusted is one ([`boot_state`]), and is left as it is.
     pub(crate) fn take(cfg: &NodeConfig, entry: &EntryId) -> std::io::Result<Mark> {
         let before = set(&cfg.state_dir, &entry.0, true)?;
         Ok(Mark {
@@ -857,12 +883,23 @@ mod tests {
         assert!(unsettled(&cfg, &a));
         fs::remove_file(&path).unwrap();
 
-        // Written over, the doubt stays for every entry but the one settled since.
+        // Round 18 (Astra HIGH #4): never written over. A mark, a settlement and a retirement are errors, and the file
+        // stays as it is, so whatever it holds is still there once it is put right.
         private("{", 0o600);
-        Mark::take(&cfg, &a).unwrap().settle();
-        assert!(!unsettled(&cfg, &a));
+        assert!(Mark::take(&cfg, &a).is_err());
+        assert!(settle_in(&dir, "service-a").is_err());
+        assert!(retire(&cfg, &a).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{", "not written over");
+        assert!(unsettled(&cfg, &a));
         assert!(unsettled(&cfg, &b));
         assert!(unsettled(&cfg, &id("service-never-seen")));
+        // A file an older node wrote over such a one keeps its doubt for every entry but the one settled since.
+        private(
+            r#"{"version":1,"entries":{"service-a":false},"unlisted":true}"#,
+            0o600,
+        );
+        assert!(!unsettled(&cfg, &a));
+        assert!(unsettled(&cfg, &b));
         // An undo cannot settle what was in doubt before it.
         let mark = Mark::take(&cfg, &b).unwrap();
         assert!(mark.was_unsettled());
@@ -878,7 +915,7 @@ mod tests {
     }
 
     /// Astra round 5 #4: a version-1 file without `unlisted`, or listing one entry twice, is not trusted: every entry
-    /// reads unsettled, and the next write keeps that doubt for every entry it does not settle.
+    /// reads unsettled. Round 18 (Astra HIGH #4): it is never written over, so a mark fails and the file stays.
     #[test]
     fn a_file_without_unlisted_or_with_an_entry_twice_is_not_trusted_and_its_doubt_is_kept() {
         let (dir, cfg) = node("strict");
@@ -906,18 +943,11 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             assert!(unsettled(&cfg, &a), "{text}");
             assert!(unsettled(&cfg, &b), "{text}");
-            // The next write keeps the doubt for every entry but the one it changes.
-            let mark = Mark::take(&cfg, &b).unwrap();
-            assert!(mark.was_unsettled(), "{text}");
-            mark.undo();
+            // No write goes over it: the mark is an error, and the file stays as it was.
+            assert!(Mark::take(&cfg, &b).is_err(), "{text}");
             assert!(unsettled(&cfg, &a), "{text}");
             assert!(unsettled(&cfg, &b), "{text}");
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap())
-                    .unwrap(),
-                serde_json::json!({"version": 1, "entries": {}, "unlisted": true}),
-                "{text}"
-            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), text, "{text}");
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1201,6 +1231,60 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(unsettled(&cfg, &b));
         assert!(resume_live(&cfg, &a, "uuid-1").is_err());
+        // Round 18 (Astra HIGH #4, Neon LOW-1): one entry bound twice makes the whole file untrusted, whichever binding
+        // comes last.
+        for text in [
+            r#"{"version": 1, "entries": {}, "unlisted": false, "resume": {"service-a": "uuid-2", "service-a": "uuid-1"}}"#,
+            r#"{"version": 1, "entries": {}, "unlisted": false, "resume": {"service-a": "uuid-1", "service-a": "uuid-1"}}"#,
+        ] {
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(resume_live(&cfg, &a, "uuid-1").is_err(), "{text}");
+            assert!(unsettled(&cfg, &b), "{text}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Round 18 (Astra HIGH #4): service A owes a start, and its boot record reads untrusted for a while (another mode
+    /// than the writer's). Changes to service B (a mark, a settlement, an undo, a removal's retirement) never write over
+    /// it: once the mode is back, A's obligation is where it was, bound to its instance, and A is still unsettled.
+    #[test]
+    fn a_record_that_cannot_be_read_keeps_another_services_owed_start() {
+        let (dir, cfg) = node("resume-kept");
+        let path = path_in(&dir);
+        let (a, b) = (id("service-a"), id("service-b"));
+        drop(Mark::take(&cfg, &a).unwrap());
+        set_resume_live(&cfg, &a, Some("uuid-a")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Mark::take(&cfg, &b).is_err(), "no mark over it");
+        assert!(
+            settle_in(&dir, "service-b").is_err(),
+            "no settlement over it"
+        );
+        assert!(retire(&cfg, &b).is_err(), "no retirement over it");
+        Mark {
+            dir: dir.clone(),
+            entry: "service-b".into(),
+            before: false,
+        }
+        .undo();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            text,
+            "never written over"
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            resume_live(&cfg, &a, "uuid-a").unwrap(),
+            "A still owes its start"
+        );
+        assert!(unsettled(&cfg, &a));
+        // B's changes go on once it reads again, and A's obligation stays through them.
+        Mark::take(&cfg, &b).unwrap().settle();
+        retire(&cfg, &b).unwrap();
+        assert!(resume_live(&cfg, &a, "uuid-a").unwrap());
+        assert!(unsettled(&cfg, &a));
         fs::remove_dir_all(dir).unwrap();
     }
 
