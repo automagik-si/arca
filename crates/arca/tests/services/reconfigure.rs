@@ -1179,3 +1179,169 @@ fn an_older_record_is_reconfigured_to_record_its_marker_alone_and_never_off_the_
     approve_and_run(&rig, &key, &proposed).expect("the approved reconfigure runs");
     assert_eq!(rig.service_config("app").inference, Some(true));
 }
+
+/// Whether the durable boot record says `app`'s running boot may not be its config, as `replica_signals` reads it: while
+/// it does, its `kv_cache_usage_pct` is `missing` with `no_trusted_source`.
+fn boot_unsettled(rig: &Rig) -> bool {
+    arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-app".into()))
+}
+
+/// An approved reconfigure of `app` to `template`: proposed, approved and run.
+fn reconfigure_to(rig: &Rig, key: &common::SkKey, template: Value) -> Result<Value, CallError> {
+    rig.template("app", template);
+    let proposed = propose(rig, json!({ "name": "app" })).expect("proposed");
+    approve_and_run(rig, key, &proposed)
+}
+
+/// The GETs of `app`'s instance record Incus answered so far.
+pub(super) fn instance_reads(rig: &Rig) -> usize {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    rig.fake
+        .requests()
+        .iter()
+        .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+        .count()
+}
+
+/// How many reads of `app`'s instance a call made before its read back: `reads` in all, the read back the last of them
+/// but for the two that say where `/run` is (`answer["run"]`: the instance, then the same instance fresh), when the
+/// answer says it.
+pub(super) fn reads_before_read_back(reads: usize, answer: &Value) -> u32 {
+    let after = 2 * usize::from(answer.get("run").is_some());
+    u32::try_from(reads - 1 - after).expect("a count")
+}
+
+/// Astra round 4 #1: a `Ready` container runs. A reconfigure that changes its entrypoint and takes its inference marker
+/// from true to false restarts it, and only that restart, read back, settles its boot; one whose restart fails leaves
+/// it unsettled.
+#[test]
+fn a_ready_instance_is_restarted_by_its_reconfigure_and_its_boot_settles_only_then() {
+    let key = common::SkKey::from_seed(63);
+    let rig = node(&key);
+    let mut engine = first_template();
+    engine["inference"] = json!(true);
+    reconfigure_to(&rig, &key, engine.clone()).expect("to inference");
+    assert_eq!(rig.service_config("app").inference, Some(true));
+    assert!(!boot_unsettled(&rig), "restarted and read back");
+
+    // Ready, and its restart fails: the new entrypoint and marker are not the boot's.
+    rig.fake.set_instance_status(PROJECT, "app", "Ready");
+    rig.fake.refuse_start_once(PROJECT, "app");
+    let mut plain = engine.clone();
+    plain["inference"] = json!(false);
+    plain["entrypoint"] = json!(["/usr/bin/app", "serve"]);
+    let failed = reconfigure_to(&rig, &key, plain.clone()).expect_err("the restart fails");
+    assert!(
+        format!("{failed:?}").contains("the restart failed"),
+        "{failed:?}"
+    );
+    assert_eq!(
+        rig.fake
+            .state_actions(PROJECT, "app")
+            .last()
+            .map(String::as_str),
+        Some("start"),
+        "restarted, then started again after the failure"
+    );
+    assert!(boot_unsettled(&rig), "a failed restart never settles");
+
+    // Ready again, and the restart goes through: restarted, read back, settled.
+    rig.fake.set_instance_status(PROJECT, "app", "Ready");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let done = reconfigure_to(&rig, &key, plain).expect("the reconfigure runs");
+    assert_eq!(done["restarted"], true, "{done}");
+    assert_eq!(done["readBack"]["matches"], true, "{done}");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string()]
+    );
+    assert_eq!(rig.service_config("app").inference, Some(false));
+    assert_eq!(
+        instance(&rig, "app")["config"]["oci.entrypoint"],
+        "/usr/bin/app serve"
+    );
+    assert!(!boot_unsettled(&rig));
+}
+
+/// An instance that is neither stopped nor live (frozen, starting, stopping, in error) is not reconfigured: nothing is
+/// written, and its boot is not marked.
+#[test]
+fn an_instance_neither_running_nor_stopped_is_not_reconfigured() {
+    let key = common::SkKey::from_seed(64);
+    let rig = node(&key);
+    let mut template = first_template();
+    template["env"]["MODE"] = json!("two");
+    for status in ["Frozen", "Starting", "Stopping", "Error"] {
+        rig.fake.set_instance_status(PROJECT, "app", status);
+        let writes = rig.fake.writes().len();
+        let refused = reconfigure_to(&rig, &key, template.clone()).expect_err("refused");
+        let message = format!("{refused:?}");
+        assert!(
+            message.contains("neither running nor stopped")
+                && message.contains("Nothing was changed"),
+            "{message}"
+        );
+        assert_eq!(rig.fake.writes().len(), writes, "{status}");
+        assert_eq!(instance(&rig, "app")["config"]["environment.MODE"], "one");
+        assert!(!boot_unsettled(&rig), "{status}");
+    }
+}
+
+/// Astra round 4 #2: Incus restarts the instance on the new config and the read after it fails. The record and config
+/// are put back, but the boot that ran on the new config is not shown to be gone: it stays unsettled until a later
+/// verified reconfigure.
+#[test]
+fn a_restart_incus_finished_before_its_read_failed_leaves_the_boot_unsettled() {
+    let key = common::SkKey::from_seed(65);
+    let rig = node(&key);
+    let mut engine = first_template();
+    engine["inference"] = json!(true);
+    // The restart ends at Incus, and the instance has exited when it is read after: the restart is not confirmed.
+    rig.fake.exit_after_next_start(PROJECT, "app", 0, "exited");
+    let failed = reconfigure_to(&rig, &key, engine.clone()).expect_err("unconfirmed");
+    assert!(
+        format!("{failed:?}").contains("the restart failed"),
+        "{failed:?}"
+    );
+    assert_eq!(rig.service_config("app").inference, Some(false), "put back");
+    assert!(boot_unsettled(&rig));
+    // A later reconfigure restarted and read back settles it.
+    let done = reconfigure_to(&rig, &key, engine).expect("runs");
+    assert_eq!(done["readBack"]["matches"], true, "{done}");
+    assert!(!boot_unsettled(&rig));
+}
+
+/// Astra round 4 #3 and Neon B1: a reconfigure whose final read back fails (or differs) does not settle the boot.
+#[test]
+fn a_reconfigure_whose_read_back_fails_leaves_the_boot_unsettled() {
+    let key = common::SkKey::from_seed(66);
+    let rig = node(&key);
+    // A reconfigure as it runs: how many times it reads the instance before its read back.
+    let mut template = first_template();
+    template["env"]["MODE"] = json!("two");
+    rig.template("app", template.clone());
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    let before = instance_reads(&rig);
+    let done = approve_and_run(&rig, &key, &proposed).expect("runs");
+    let reads = reads_before_read_back(instance_reads(&rig) - before, &done);
+    assert_eq!(done["readBack"]["matches"], true, "{done}");
+    assert!(!boot_unsettled(&rig));
+    // The same reconfigure again, with its read back failing.
+    template["env"]["MODE"] = json!("three");
+    rig.template("app", template);
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    rig.fake.pass_reads(&path, reads);
+    rig.fake.fail_reads(&path, 1, 500);
+    let done = approve_and_run(&rig, &key, &proposed).expect("applied");
+    assert_eq!(
+        done["readBack"],
+        json!({ "matches": false, "differs": ["(the instance could not be read)"] }),
+        "{done}"
+    );
+    assert_eq!(done["restarted"], true, "{done}");
+    assert!(
+        boot_unsettled(&rig),
+        "an unverified read back never settles"
+    );
+}

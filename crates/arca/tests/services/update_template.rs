@@ -908,3 +908,47 @@ fn an_update_with_its_template_shows_and_records_the_inference_marker_each_way()
         assert_eq!(rig.service_config("app").inference, Some(to), "{seed}");
     }
 }
+
+/// Astra round 4 #3 and Neon B1: an update with its template whose final read back fails does not settle the service's
+/// boot; one read back as applied does.
+#[test]
+fn an_update_with_its_template_settles_the_boot_only_when_its_config_reads_back() {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let reads = |rig: &Rig| {
+        rig.fake
+            .requests()
+            .iter()
+            .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+            .count()
+    };
+    let unsettled =
+        |rig: &Rig| arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-app".into()));
+    // As it runs: how many times it reads the instance before its read back, which matches.
+    let key = common::SkKey::from_seed(94);
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = node(&up, &key, false);
+    rig.template("app", second());
+    let proposed = propose_update(&rig, with_template()).expect("proposed");
+    let before = reads(&rig);
+    let done = approve(&rig, &key, &proposed).expect("updated");
+    assert_eq!(done["readBack"]["matches"], true, "{done}");
+    assert!(
+        !unsettled(&rig),
+        "started on its config, read back as applied"
+    );
+    let count = super::super::reconfigure::reads_before_read_back(reads(&rig) - before, &done);
+    // The same update on a node of its own, its read back failing.
+    let key = common::SkKey::from_seed(95);
+    let rig = node(&up, &key, false);
+    rig.template("app", second());
+    let proposed = propose_update(&rig, with_template()).expect("proposed");
+    rig.fake.pass_reads(&path, count);
+    rig.fake.fail_reads(&path, 1, 500);
+    let done = approve(&rig, &key, &proposed).expect("updated");
+    assert_eq!(
+        done["readBack"],
+        json!({ "matches": false, "differs": ["(the instance could not be read)"] }),
+        "{done}"
+    );
+    assert!(unsettled(&rig), "an unverified read back never settles");
+}

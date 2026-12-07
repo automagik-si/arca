@@ -15,6 +15,7 @@ pub mod action_proposal;
 pub mod adoptions;
 pub mod app_formula;
 pub mod approval_requests;
+pub mod boot_unsettled;
 pub mod cgroup_tree;
 pub mod cloudflare_api;
 pub mod cmd_adopt;

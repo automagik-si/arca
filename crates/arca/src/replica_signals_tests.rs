@@ -1019,17 +1019,17 @@ fn a_firecracker_replica_reads_its_live_jail_cgroup() {
     );
     assert_missing(&row, &["replica_drain_state"], "no_trusted_source");
 
-    // An emptied jail: not running, and no longer evidence for the KV verdict.
+    // An emptied jail: not running, its KV cache included, as a stopped Incus instance.
     fs::write(jail.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
     let row = call();
     assert_missing(&row, &CGROUP_SIGNALS, "not_running");
-    assert_missing(&row, &["kv_cache_usage_pct"], "no_trusted_source");
+    assert_missing(&row, &["kv_cache_usage_pct"], "not_running");
 
     // A jail that is gone, on a mounted cgroup v2 tree: ended.
     fs::remove_dir_all(&jail).unwrap();
     let row = call();
     assert_missing(&row, &CGROUP_SIGNALS, "not_running");
-    assert_missing(&row, &["kv_cache_usage_pct"], "no_trusted_source");
+    assert_missing(&row, &["kv_cache_usage_pct"], "not_running");
 
     // The same absence on a tree that is not a mounted cgroupfs proves nothing.
     fs::remove_file(scratch.0.join("cgroup").join("cgroup.controllers")).unwrap();
@@ -1597,8 +1597,8 @@ fn cgroup_paths_follow_incus_and_stay_inside_the_tree() {
             placed_here: true,
             accelerator_free: true,
             raw_lxc: Some("lxc.no_new_privs=1".into()),
-            raw_lxc_mark: None,
-            template: Some("web".into()),
+            raw_lxc_mark: MarkValue::Absent,
+            template: MarkValue::Text("web".into()),
             pid: Some(9),
             devices: Map::new(),
             expanded_devices: Map::new(),
@@ -1982,7 +1982,102 @@ fn a_process_id_reused_across_the_read_yields_no_trusted_source() {
         FakeHost::default().with("arcak-svc", "web", row),
     );
     assert_missing(&answer, &CGROUP_SIGNALS, "no_trusted_source");
-    assert_eq!(start_time(&stat(1, 77)), Some(77));
+    assert_eq!(start_time(&stat(1, 77), 1), Some(77));
+}
+
+#[test]
+fn a_stat_is_read_only_for_its_own_process_id_and_command() {
+    // The command may hold spaces and parentheses, a closing one included: the fields are counted after the last.
+    assert_eq!(start_time(&stat(812, 77), 812), Some(77));
+    let tail = " S 1 1 1 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 77 1000 10 1\n";
+    assert_eq!(start_time(&format!("5 (a) b ) c){tail}"), 5), Some(77));
+    assert_eq!(start_time(&format!("5 ()){tail}"), 5), Some(77));
+    for (text, why) in [
+        (format!("(init){tail}"), "no process id"),
+        (format!(" (init){tail}"), "an empty process id"),
+        (format!("6 (init){tail}"), "another process id"),
+        (format!("+5 (init){tail}"), "a signed process id"),
+        (
+            format!("05x (init){tail}"),
+            "a process id that is not a number",
+        ),
+        (format!("5 init){tail}"), "no opening parenthesis"),
+        (format!("5init){tail}"), "no space before the command"),
+        (format!("5 (init{tail}"), "no closing parenthesis"),
+        ("5 (init) S 1".to_string(), "too few fields"),
+        (
+            format!("5 (init){}", tail.replace(" 77 ", " x ")),
+            "a start time that is not a number",
+        ),
+    ] {
+        assert_eq!(start_time(&text, 5), None, "{why}: {text}");
+    }
+}
+
+#[test]
+fn a_mark_that_is_not_a_string_is_never_arcas() {
+    let here = DaemonPlacement::Standalone;
+    let bridged = |_: &str| Some("bridged".to_string());
+    let host = |marks: Value| {
+        let mut row = running(json!({}));
+        for (key, value) in marks.as_object().unwrap() {
+            row["config"][key] = value.clone();
+        }
+        HostInstance::from_row(&row, &here, &bridged).expect("a whole record")
+    };
+    let template = crate::service::TEMPLATE_KEY;
+    let raw = crate::service::RAW_LXC_KEY;
+    assert_eq!(host(json!({})).template, MarkValue::Absent);
+    assert_eq!(host(json!({})).raw_lxc_mark, MarkValue::Absent);
+    assert_eq!(
+        host(json!({ template: "web" })).template,
+        MarkValue::Text("web".into())
+    );
+    for value in [
+        json!(null),
+        json!(1),
+        json!(true),
+        json!(["web"]),
+        json!({"web": 1}),
+    ] {
+        assert_eq!(
+            host(json!({ template: value.clone() })).template,
+            MarkValue::Invalid
+        );
+        assert_eq!(
+            host(json!({ raw: value.clone() })).raw_lxc_mark,
+            MarkValue::Invalid
+        );
+        // Absent and invalid are two incarnations' records, never one.
+        assert!(!host(json!({})).same_incarnation(&host(json!({ raw: value.clone() }))));
+        assert!(!host(json!({})).same_incarnation(&host(json!({ template: value.clone() }))));
+    }
+    // An invalid mark matches no record: not the template's name, not an absent raw LXC mark, not an adopted service.
+    let config: ServiceConfig =
+        serde_json::from_value(service("web", "web", None, json!({})).config).unwrap();
+    let mut adopted = config.clone();
+    adopted.adopted = true;
+    assert!(arca_managed(
+        &host(json!({ template: "web" })),
+        &config,
+        Backend::Container
+    ));
+    assert!(arca_managed(&host(json!({})), &adopted, Backend::Container));
+    for value in [json!(null), json!(7)] {
+        let invalid_template = host(json!({ template: value.clone() }));
+        assert!(!arca_managed(
+            &invalid_template,
+            &config,
+            Backend::Container
+        ));
+        assert!(!arca_managed(
+            &invalid_template,
+            &adopted,
+            Backend::Container
+        ));
+        let invalid_raw = host(json!({ template: "web", raw: value }));
+        assert!(!arca_managed(&invalid_raw, &config, Backend::Container));
+    }
 }
 
 #[test]
@@ -2683,119 +2778,6 @@ fn a_service_record_that_changes_around_the_host_io_is_never_classified() {
     );
 }
 
-/// A journal line as [`crate::handlers::service_update`] writes it.
-fn journal_line(update: &str, entry: Option<&str>, step: &str, ok: bool, detail: Value) -> String {
-    let mut row = json!({"update": update, "at": 1, "service": "web", "step": step, "ok": ok, "detail": detail});
-    if let Some(entry) = entry {
-        row["entry"] = json!(entry);
-    }
-    format!("{row}\n")
-}
-
-#[test]
-fn the_update_journal_says_when_a_service_may_run_ahead_of_its_boot() {
-    use crate::handlers::service_update::journal_text_unsettled as unsettled;
-    let web = Some("service-web");
-    let line = |update: &str, step: &str, ok: bool, detail: Value| {
-        journal_line(update, web, step, ok, detail)
-    };
-    let begun = line("u1", "begin", true, json!({})) + &line("u1", "apply", true, json!({}));
-    // (a) Arca stopped between applying the config and restarting: begun, never ended.
-    assert!(unsettled(&begun, "service-web", "web"));
-    // (b) A later clean run settles it, and so does this one ending well.
-    let clean = line("u2", "begin", true, json!({}))
-        + &line("u2", "apply", true, json!({}))
-        + &line("u2", "restart", true, json!({"restarted": true}))
-        + &line("u2", "end", true, json!({}));
-    assert!(!unsettled(&(begun.clone() + &clean), "service-web", "web"));
-    assert!(!unsettled(&clean, "service-web", "web"));
-    // (d) A restart that failed with the old record not put back stays unsettled, ended or not, until a clean run.
-    let failed = line("u3", "begin", true, json!({}))
-        + &line("u3", "apply", true, json!({}))
-        + &line(
-            "u3",
-            "restart",
-            false,
-            json!({"restored": false, "running": true}),
-        )
-        + &line("u3", "end", false, json!({"restored": false}));
-    assert!(unsettled(&failed, "service-web", "web"));
-    assert!(!unsettled(&(failed.clone() + &clean), "service-web", "web"));
-    let apply_failed = line("u4", "begin", true, json!({}))
-        + &line("u4", "apply", false, json!({"restored": false}))
-        + &line("u4", "end", false, json!({"restored": false}));
-    assert!(unsettled(&apply_failed, "service-web", "web"));
-    // A failure whose old version was put back, or a run that changed nothing, settles.
-    let put_back = line("u5", "begin", true, json!({}))
-        + &line("u5", "apply", true, json!({}))
-        + &line(
-            "u5",
-            "restart",
-            false,
-            json!({"restored": true, "running": true}),
-        )
-        + &line("u5", "end", false, json!({"restored": true}));
-    assert!(!unsettled(&put_back, "service-web", "web"));
-    let refused = line("u6", "begin", true, json!({}))
-        + &line(
-            "u6",
-            "end",
-            false,
-            json!({"why": "the plan moved", "changedAnything": false}),
-        );
-    assert!(!unsettled(&refused, "service-web", "web"));
-    // An update's own end that says the old version is not back.
-    for detail in [
-        json!({"rolledBack": false, "why": "rebuild back"}),
-        json!({"rolledBack": false, "unsettled": true}),
-        json!({"rolledBack": true, "recordRestored": false}),
-        json!({"recordRestored": true, "guestRestored": false}),
-    ] {
-        let text = line("u7", "begin", true, json!({})) + &line("u7", "end", false, detail.clone());
-        assert!(unsettled(&text, "service-web", "web"), "{detail}");
-    }
-    let rolled_back = line("u8", "begin", true, json!({}))
-        + &line(
-            "u8",
-            "end",
-            false,
-            json!({"rolledBack": true, "rootKept": false, "oldAnswers": true}),
-        );
-    assert!(!unsettled(&rolled_back, "service-web", "web"));
-    // Another service's lines, or another tenant's service of the same name, say nothing of this one.
-    let other = journal_line(
-        "x1",
-        Some("service-t-abcdefgh-web"),
-        "begin",
-        true,
-        json!({}),
-    );
-    assert!(!unsettled(&other, "service-web", "web"));
-    // A line written before entries were journalled is matched by the service's name.
-    let legacy = journal_line("l1", None, "begin", true, json!({}));
-    assert!(unsettled(&legacy, "service-web", "web"));
-    assert!(!unsettled(&legacy, "service-api", "api"));
-    // A follow note is not an update under way.
-    assert!(!unsettled(
-        &line("f1", "follow skipped", true, json!({})),
-        "service-web",
-        "web"
-    ));
-    // (c) A line that is not the journal's proves nothing.
-    assert!(unsettled(
-        &(clean.clone() + "{\"update\": \n"),
-        "service-web",
-        "web"
-    ));
-    assert!(unsettled("not json\n", "service-web", "web"));
-    assert!(unsettled(
-        &(clean + "{\"step\": \"end\"}\n"),
-        "service-web",
-        "web"
-    ));
-    assert!(!unsettled("", "service-web", "web"));
-}
-
 /// A node config whose state directory is `dir`.
 fn node_config(dir: &std::path::Path) -> NodeConfig {
     serde_json::from_value(json!({
@@ -2809,102 +2791,119 @@ fn node_config(dir: &std::path::Path) -> NodeConfig {
 }
 
 #[test]
-fn an_interrupted_update_in_the_durable_journal_keeps_kv_missing() {
-    use crate::handlers::service_update::{SERVICE_UPDATES_FILE, journal_unsettled};
-    let scratch = Scratch::new("journal");
+fn a_change_marked_in_the_durable_boot_record_keeps_kv_missing() {
+    use crate::boot_unsettled::{BOOT_UNSETTLED_FILE, Mark, unsettled};
+    use crate::handlers::service_update::SERVICE_UPDATES_FILE;
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("boot-record");
     scratch.template("web", false);
     scratch.cgroup("lxc.payload.arcak-svc_web");
     let state = scratch.0.join("state");
     fs::create_dir_all(&state).unwrap();
     let cfg = node_config(&state);
-    let journal = state.join(SERVICE_UPDATES_FILE);
+    let record = state.join(BOOT_UNSETTLED_FILE);
     let web = EntryId(crate::service::entry_id(None, "web"));
     let entries = vec![service("web", "web", None, json!({}))];
-    // The recall as the node makes it: the update journal is read for each service the call answers for.
-    let signals = |cfg: NodeConfig| {
+    // The recall as the node makes it: the boot record is read for each service the call answers for, by its entry.
+    let kv_of = |status: &str| {
         let signals = handler(
             &scratch,
             entries.clone(),
-            FakeHost::default().with("arcak-svc", "web", running(plain_devices())),
+            FakeHost::default().with(
+                "arcak-svc",
+                "web",
+                with_status(running(plain_devices()), status),
+            ),
             clock(&[AT]),
         );
         let recall = Arc::clone(&signals.recall);
-        ReplicaSignals {
+        let cfg = cfg.clone();
+        let signals = ReplicaSignals {
             recall: Arc::new(move |entry: &EntryId, instance: &str| {
                 let mut recorded = recall(entry, instance)?;
-                recorded.unsettled |= journal_unsettled(&cfg, entry, "web");
+                recorded.unsettled |= unsettled(&cfg, entry);
                 Ok(recorded)
             }),
             ..signals
-        }
-    };
-    let kv = |cfg: &NodeConfig| {
-        let answer = signals(cfg.clone()).call(json!({}), &viewer()).unwrap();
+        };
+        let answer = signals.call(json!({}), &viewer()).unwrap();
         conforming(&answer);
         answer["replicas"][0]["signals"]["kv_cache_usage_pct"].clone()
     };
-    // No journal yet: nothing is in doubt.
-    assert!(!journal_unsettled(&cfg, &web, "web"));
-    assert_eq!(kv(&cfg)["status"], "not_applicable");
-    // (a) The record and the instance's config were written, and Arca stopped before the restart.
-    let line = |update: &str, step: &str, ok: bool, detail: Value| {
-        journal_line(update, Some(&web.0), step, ok, detail)
+    let kv = || kv_of("Running");
+    let missing_untrusted = |kv: Value| {
+        assert_eq!(kv["status"], "missing", "{kv}");
+        assert_eq!(kv["reason"], "no_trusted_source", "{kv}");
     };
-    let write = |text: &str| {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&journal)
-            .unwrap();
-        std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
-    };
-    write(&(line("r1", "begin", true, json!({})) + &line("r1", "apply", true, json!({}))));
-    assert!(journal_unsettled(&cfg, &web, "web"));
-    assert_eq!(kv(&cfg)["status"], "missing");
-    assert_eq!(kv(&cfg)["reason"], "no_trusted_source");
-    // (b) A later reconfigure ran to its end: settled.
-    write(
-        &(line("r2", "begin", true, json!({}))
-            + &line("r2", "apply", true, json!({}))
-            + &line("r2", "restart", true, json!({"restarted": true}))
-            + &line("r2", "end", true, json!({}))),
-    );
-    assert!(!journal_unsettled(&cfg, &web, "web"));
-    assert_eq!(kv(&cfg)["status"], "not_applicable");
-    // (d) A restart that failed without putting the old record back: unsettled, until another clean run.
-    write(
-        &(line("r3", "begin", true, json!({}))
-            + &line("r3", "apply", true, json!({}))
-            + &line("r3", "restart", false, json!({"restored": false}))
-            + &line("r3", "end", false, json!({"restored": false}))),
-    );
-    assert!(journal_unsettled(&cfg, &web, "web"));
-    assert_eq!(kv(&cfg)["status"], "missing");
-    // The older half, set aside as `<file>.1`, is read first: an update begun there and ended here is settled.
+    // No record yet: nothing is in doubt.
+    assert!(!unsettled(&cfg, &web));
+    assert_eq!(kv()["status"], "not_applicable");
+    // A change marked before its first write, and never settled (a restart or read back that failed, a rollback that
+    // was not restarted, or an Arca that stopped in the middle).
+    drop(Mark::take(&cfg, &web).unwrap());
+    assert!(unsettled(&cfg, &web));
+    missing_untrusted(kv());
+    // A replica found stopped holds no KV cache: it says so, unsettled or not. Live, `Ready` included, it is unsettled.
+    let stopped = kv_of("Stopped");
+    assert_eq!(stopped["reason"], "not_running", "{stopped}");
+    missing_untrusted(kv_of("Ready"));
+
+    // Another service's updates rotate the shared journal twice, past its 8 MiB each time: the mark is in its own
+    // file, never rotated, and stays.
+    let journal = state.join(SERVICE_UPDATES_FILE);
     let aside = state.join(format!("{SERVICE_UPDATES_FILE}.1"));
-    fs::rename(&journal, &aside).unwrap();
-    write(&(line("r4", "begin", true, json!({})) + &line("r4", "end", true, json!({}))));
-    assert!(!journal_unsettled(&cfg, &web, "web"));
-    fs::remove_file(&journal).unwrap();
-    assert!(journal_unsettled(&cfg, &web, "web"));
-    fs::remove_file(&aside).unwrap();
-    assert!(!journal_unsettled(&cfg, &web, "web"));
-    // (c) A corrupt journal, one that is a link, or one that is not a file proves nothing.
-    write("{\"update\": \"r5\", \"step\": \n");
-    assert!(journal_unsettled(&cfg, &web, "web"));
-    assert_eq!(kv(&cfg)["reason"], "no_trusted_source");
-    fs::remove_file(&journal).unwrap();
-    let elsewhere = scratch.0.join("elsewhere.jsonl");
-    fs::write(&elsewhere, "").unwrap();
-    std::os::unix::fs::symlink(&elsewhere, &journal).unwrap();
-    assert!(journal_unsettled(&cfg, &web, "web"));
-    fs::remove_file(&journal).unwrap();
-    fs::create_dir(&journal).unwrap();
-    assert!(journal_unsettled(&cfg, &web, "web"));
-    fs::remove_dir(&journal).unwrap();
-    assert!(!journal_unsettled(&cfg, &web, "web"));
+    let other = r#"{"update":"u","at":1,"service":"db","entry":"service-db","step":"health","ok":true,"detail":{}}"#;
+    let filler = format!("{other}\n").repeat(9 * 1024 * 1024 / other.len());
+    for _ in 0..2 {
+        fs::write(&journal, &filler).unwrap();
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(&journal, &aside).unwrap();
+    }
+    fs::write(&journal, &filler).unwrap();
+    assert!(unsettled(&cfg, &web));
+    missing_untrusted(kv());
+
+    // Another tenant's service of the same name settles its own entry, never this one.
+    let theirs = EntryId(crate::service::entry_id(Some("tenantbb"), "web"));
+    assert_ne!(theirs, web);
+    Mark::take(&cfg, &theirs).unwrap().settle();
+    assert!(!unsettled(&cfg, &theirs));
+    assert!(unsettled(&cfg, &web));
+    missing_untrusted(kv());
+
+    // Its own verified change settles it.
+    Mark::take(&cfg, &web).unwrap().settle();
+    assert!(!unsettled(&cfg, &web));
+    assert_eq!(kv()["status"], "not_applicable");
+
+    // A record that is not the private file Arca writes proves nothing: another mode, text that does not parse, a
+    // link, a directory, a FIFO.
+    let good = fs::read_to_string(&record).unwrap();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
+    missing_untrusted(kv());
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(kv()["status"], "not_applicable");
+    fs::write(&record, "{\"version\": 1, \"entries\": ").unwrap();
+    missing_untrusted(kv());
+    fs::remove_file(&record).unwrap();
+    let elsewhere = scratch.0.join("elsewhere.json");
+    fs::write(&elsewhere, &good).unwrap();
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &record).unwrap();
+    missing_untrusted(kv());
+    fs::remove_file(&record).unwrap();
+    fs::create_dir(&record).unwrap();
+    missing_untrusted(kv());
+    fs::remove_dir(&record).unwrap();
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &record,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .unwrap();
+    missing_untrusted(kv());
+    fs::remove_file(&record).unwrap();
+    assert_eq!(kv()["status"], "not_applicable");
 }
 
 #[test]

@@ -19,6 +19,7 @@
 //! journal with key and secret names only. The image and the data volume are not touched.
 use super::service_update::{self, Claim, Journal, SERVICE_UPDATES_FILE, state_changer_for};
 use super::*;
+use crate::boot_unsettled::Mark;
 use crate::service::{ServiceConfig, Template};
 use arca_incus::IncusError;
 use arca_incus::StateAction;
@@ -700,8 +701,8 @@ impl ServiceHandler {
         journal: &Journal,
     ) -> Result<Ready, CallError> {
         let ready = self.ready_plan_inner(doing, entries, config, first);
-        // Nothing was written to the instance or the record yet: a refusal ends the journal's run, so the service is
-        // never left looking as if an update were under way (`service_update::journal_unsettled`).
+        // Nothing was written to the instance or the record yet, and its boot was not marked unsettled
+        // ([`crate::boot_unsettled`]): a refusal ends the journal's run with nothing changed.
         if let Err(why) = &ready {
             journal.step(
                 "end",
@@ -888,6 +889,14 @@ impl ServiceHandler {
         if seen.kind != "container" || journalled.is_none() || journalled != seen.uuid {
             return Err(said("its instance is not the one Arca created for it"));
         }
+        // Only a positively stopped instance takes the change at its next start, and only a live one (`Running` or
+        // `Ready`) is restarted for it: one that is starting, stopping, frozen or failed is neither, and gets nothing.
+        if !seen.is_stopped() && !seen.is_live() {
+            return Err(said(&format!(
+                "its instance is {}, neither running nor stopped: reconfigure it once it is one or the other",
+                seen.status.to_lowercase()
+            )));
+        }
         let journal = Journal {
             path: self.cfg.state_dir.join(SERVICE_UPDATES_FILE),
             id: format!("reconfigure-{}-{}", entry.id.0, (self.clock)()),
@@ -903,6 +912,18 @@ impl ServiceHandler {
             applied,
             kept,
         } = self.ready_plan(Doing::Reconfigure, &entries, &config, &first, &journal)?;
+        // The service's boot may not be its config from the first write on: marked durably before it, and nothing is
+        // written when the mark cannot be kept.
+        let Ok(mark) = Mark::take(&self.cfg, &entry.id) else {
+            journal.step(
+                "end",
+                false,
+                json!({ "why": "the boot record was not written", "changedAnything": false }),
+            );
+            return Err(service_refused(format!(
+                "reconfigure service {name}: Arca could not record that its boot is changing, so nothing was written. The service was not changed.{kept}"
+            )));
+        };
         // The node saves the record before it writes the instance, so a refused write leaves the new record saved:
         // it is put back, and the answer says whether that worked. The old record's environment applies whole.
         let put_back = || self.put_plan_back(&entry.id.0, &config, false);
@@ -911,6 +932,7 @@ impl ServiceHandler {
             // A stale record was left as it is, so it is never put back, even when the node refused to save it:
             // putting the old record back would undo the change made meanwhile.
             Written::Stale { saved } => {
+                mark.undo();
                 journal.step(
                     "end",
                     false,
@@ -922,6 +944,10 @@ impl ServiceHandler {
             }
             Written::Refused(why) => {
                 let restored = put_back();
+                // Put back, the instance's config is the old one and nothing was restarted. Not put back, it stays marked.
+                if restored {
+                    mark.undo();
+                }
                 journal.step("apply", false, json!({ "restored": restored }));
                 journal.step("end", false, json!({ "restored": restored }));
                 return Err(service_refused(format!(
@@ -938,7 +964,8 @@ impl ServiceHandler {
             }
         }
         journal.step("apply", true, json!({}));
-        let was_running = seen.is_running();
+        // `Ready` is running too: its process booted with the old config, and is restarted for the new one.
+        let was_running = seen.is_live();
         // A `/run` that becomes memory: the image's files under it are removed from the root disk while the service is
         // stopped, so the start that follows mounts a memory `/run`. A running service is stopped and started for it, in
         // place of the restart; a stopped one has it from its next start. A removal Incus does not take leaves `/run`
@@ -948,7 +975,7 @@ impl ServiceHandler {
             if !to_memory {
                 return changer.change(seen, StateAction::Restart).map(|_| ());
             }
-            let stopped = if seen.is_running() {
+            let stopped = if seen.is_live() {
                 changer.change(seen, StateAction::Stop)?
             } else {
                 seen.clone()
@@ -962,7 +989,7 @@ impl ServiceHandler {
                     Err(error) => json!({ "why": error.to_string() }),
                 },
             );
-            if seen.is_running() {
+            if seen.is_live() {
                 changer.change(&stopped, StateAction::Start)?;
             }
             Ok(())
@@ -971,6 +998,8 @@ impl ServiceHandler {
             // Nothing to restart: only the removal, whose outcome the answer reads back.
             let _ = restart(&seen);
         }
+        // A restart that failed may still have started the new config (Incus restarted it, and the read after did
+        // not answer): whatever is put back, the mark stays until a later change settles it.
         if was_running && let Err(error) = restart(&seen) {
             let restored = put_back();
             let started = changer
@@ -1025,6 +1054,11 @@ impl ServiceHandler {
             json!({ "differs": differs, "running": running }),
         );
         journal.step("end", differs.is_empty(), json!({}));
+        // Restarted and read back running, or positively stopped, with its config read back as applied: the boot is the
+        // config. A read back that failed or differs keeps the mark.
+        if differs.is_empty() {
+            mark.settle();
+        }
         let mut answer = json!({
             "reconfigured": true,
             "service": name,

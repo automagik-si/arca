@@ -30,6 +30,7 @@
 //! error and says "rolled back" when that succeeds. Writes the new version made to the data volume stay there.
 use super::service_reconfigure::{self, Doing, Ready, Written};
 use super::*;
+use crate::boot_unsettled::Mark;
 use crate::service::{PortHealth, ServiceConfig};
 use arca_incus::{IncusError, InstanceState, StateAction, StateChanger};
 use arca_kernel::desired::Entry;
@@ -192,118 +193,6 @@ pub(crate) fn is_updating(cfg: &NodeConfig, id: &EntryId) -> bool {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .contains(&claim_key(cfg, id))
-}
-
-/// Whether the update journal leaves the service `entry` (named `service`) unsettled: its instance's config may be
-/// ahead of what its running process booted with, and the journal outlives an Arca restart that drops the in-memory
-/// claim ([`is_updating`]). Read oldest first: `<file>.1`, then the file.
-///
-/// An update is a run of lines with one `update` id, for this entry (or, on a line written before entries were
-/// journalled, for this service's name). It leaves the service unsettled when it began (`begin` or `apply`) and has no
-/// `end` line (Arca stopped in the middle of it), when an `apply` or `restart` line failed without `restored: true`, or
-/// when its `end` failed saying the old version was not put back (`rolledBack: false` after changing something,
-/// `recordRestored: false`, `restored: false`, `unsettled: true`). A later update of the service that ends with `ok:
-/// true` started it on the config it applied, and settles everything before it.
-///
-/// No journal at all settles nothing to doubt: `false`. A journal that is not a private regular file, cannot be read,
-/// or holds a line that is not one of the journal's JSON lines proves nothing, so it is `true`.
-pub(crate) fn journal_unsettled(cfg: &NodeConfig, entry: &EntryId, service: &str) -> bool {
-    let path = cfg.state_dir.join(SERVICE_UPDATES_FILE);
-    let mut aside = path.clone().into_os_string();
-    aside.push(".1");
-    let mut text = String::new();
-    for file in [PathBuf::from(aside), path] {
-        match journal_text(&file) {
-            Ok(Some(part)) => text.push_str(&part),
-            Ok(None) => {}
-            Err(()) => return true,
-        }
-    }
-    journal_text_unsettled(&text, &entry.0, service)
-}
-
-/// The journal file's text, `None` when there is none, `Err` when it is there and cannot be trusted or read.
-fn journal_text(path: &std::path::Path) -> Result<Option<String>, ()> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
-        Ok(meta) if !meta.is_file() => return Err(()),
-        Ok(_) => {}
-    }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)
-        .map_err(|_| ())?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(|_| ())?;
-    Ok(Some(text))
-}
-
-/// One journal line, as [`Journal::line`] writes it.
-#[derive(serde::Deserialize)]
-struct JournalLine {
-    update: String,
-    service: String,
-    #[serde(default)]
-    entry: Option<String>,
-    step: String,
-    ok: bool,
-    #[serde(default)]
-    detail: Value,
-}
-
-/// [`journal_unsettled`] over the journal's text.
-pub(crate) fn journal_text_unsettled(text: &str, entry: &str, service: &str) -> bool {
-    // The updates begun and not ended yet, with whether each has already failed without putting the old one back.
-    let mut open: BTreeMap<String, bool> = BTreeMap::new();
-    // An ended update that left the service unsettled, until a later one ends cleanly.
-    let mut residue = false;
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(line) = serde_json::from_str::<JournalLine>(line) else {
-            return true;
-        };
-        let ours = match &line.entry {
-            Some(own) => own == entry,
-            None => line.service == service,
-        };
-        if !ours {
-            continue;
-        }
-        let restored = |key: &str| line.detail.get(key).and_then(Value::as_bool);
-        match line.step.as_str() {
-            "end" => {
-                let failed_here = open.remove(&line.update).unwrap_or(false);
-                if line.ok {
-                    // Started on what it applied: whatever an earlier update left behind is settled now.
-                    open.clear();
-                    residue = false;
-                } else {
-                    let not_back = (restored("rolledBack") == Some(false)
-                        && restored("changedAnything") != Some(false))
-                        || restored("recordRestored") == Some(false)
-                        || restored("guestRestored") == Some(false)
-                        || restored("powerRestored") == Some(false)
-                        || restored("restored") == Some(false)
-                        || restored("unsettled") == Some(true);
-                    residue |= failed_here || not_back;
-                }
-            }
-            "begin" | "apply" | "restart" => {
-                let failed = matches!(line.step.as_str(), "apply" | "restart")
-                    && !line.ok
-                    && restored("restored") != Some(true);
-                let state = open.entry(line.update.clone()).or_insert(false);
-                *state |= failed;
-            }
-            // Any other step of an update under way changes nothing: it is settled only by its end.
-            _ => {}
-        }
-    }
-    residue || !open.is_empty()
 }
 
 pub(super) struct Claim(String);
@@ -541,8 +430,8 @@ pub(super) struct Journal {
     pub(super) path: PathBuf,
     pub(super) id: String,
     pub(super) service: String,
-    /// The service's entry id, written on each line as `entry` so [`journal_unsettled`] tells two tenants' services of
-    /// one name apart. Lines written before it existed name the service alone.
+    /// The service's entry id, written on each line as `entry` so a reader tells two tenants' services of one name
+    /// apart. Lines written before it existed name the service alone.
     pub(super) entry: Option<String>,
     pub(super) clock: Clock,
 }
@@ -1318,6 +1207,15 @@ impl ServiceHandler {
                 .as_str()
                 .and_then(|server| crate::registry::credential(&self.cfg, server))
         };
+        // Its boot may not be its config from the stop on: marked durably first ([`crate::boot_unsettled`]).
+        let Ok(mark) = Mark::take(&self.cfg, &entry.id) else {
+            journal.step(
+                "end",
+                false,
+                json!({ "why": "the boot record was not written", "changedAnything": false }),
+            );
+            return Err(said("Arca could not record that its boot is changing"));
+        };
         let run = Run {
             handler: self,
             changer: &changer,
@@ -1331,10 +1229,17 @@ impl ServiceHandler {
             seconds,
             registry: registry.as_ref(),
             journal: &journal,
-            was_running: seen.is_running(),
+            // `Ready` is running too: a rollback starts it again.
+            was_running: seen.is_live(),
             template: template.as_ref(),
+            settle: Cell::new(Settle::Keep),
         };
         let outcome = run.go(seen);
+        match run.settle.get() {
+            Settle::Settled => mark.settle(),
+            Settle::AsBefore => mark.undo(),
+            Settle::Keep => {}
+        }
         drop(claim);
         outcome
     }
@@ -1373,6 +1278,14 @@ impl ServiceHandler {
                 "its instance is not the one Arca created for it. Nothing was changed",
             ));
         }
+        // A live instance (`Running` or `Ready`) is restarted for the key and a stopped one takes it at its next start:
+        // one that is neither gets nothing.
+        if !seen.is_stopped() && !seen.is_live() {
+            return Err(said(&format!(
+                "its instance is {}, neither running nor stopped. Nothing was changed",
+                seen.status.to_lowercase()
+            )));
+        }
         if wanted
             && let Some(why) = crate::handlers::no_new_privileges_refusal(
                 &arca_incus::UnixIncus::new(self.cfg.incus.socket.clone()),
@@ -1398,9 +1311,20 @@ impl ServiceHandler {
                 json!({ "noNewPrivileges": wanted, "digest": digest, "rebuild": false }),
             )
             .map_err(|_| said("the update journal could not be written. Nothing was changed"))?;
+        // Its boot may not be its config from the first write on: marked durably first ([`crate::boot_unsettled`]).
+        let Ok(mark) = Mark::take(&self.cfg, &entry.id) else {
+            journal.step(
+                "end",
+                false,
+                json!({ "why": "the boot record was not written", "changedAnything": false }),
+            );
+            return Err(said(
+                "Arca could not record that its boot is changing. Nothing was changed",
+            ));
+        };
         // The node saves the record before it writes the instance, so a refused write leaves the new value saved:
         // it is put back here, and the answer says whether that worked.
-        let was_running = seen.is_running();
+        let was_running = seen.is_live();
         let put_back = || {
             self.amend(&entry.id.0, name, |record| {
                 record.no_new_privileges = !wanted;
@@ -1419,6 +1343,10 @@ impl ServiceHandler {
                 _ => "the node did not apply it".to_string(),
             };
             let restored = put_back();
+            // Nothing was restarted: put back, the boot and the config are what they were.
+            if restored {
+                mark.undo();
+            }
             journal.step("apply", false, json!({ "restored": restored }));
             journal.step("end", false, json!({ "restored": restored }));
             return Err(refused(format!(
@@ -1431,6 +1359,7 @@ impl ServiceHandler {
             )));
         }
         journal.step("apply", true, json!({}));
+        // A failed restart may have booted the new setting before the read after it failed: the mark stays.
         if was_running && let Err(error) = changer.change(&seen, StateAction::Restart) {
             let restored = put_back();
             let running = changer
@@ -1488,6 +1417,7 @@ impl ServiceHandler {
                 journal: &journal,
                 was_running,
                 template: None,
+                settle: Cell::new(Settle::Keep),
             };
             if let Err(failure) = run.healthy() {
                 journal.step("health", false, json!({ "why": failure.why }));
@@ -1504,6 +1434,12 @@ impl ServiceHandler {
                         changer.change(&state, action)
                     })
                     .is_ok();
+                // The old setting is back in the record and the config, and the instance was restarted on it: the boot
+                // is what it was. A rollback that was not put back, or not restarted, leaves the new boot running
+                // under the old config: the mark stays.
+                if restored && restarted {
+                    mark.undo();
+                }
                 let old_reach = run.old_reach();
                 let old_seconds = key.seconds.min(OLD_ANSWERS_SECONDS);
                 let answers = restarted && run.answers_within(old_reach, old_seconds);
@@ -1542,6 +1478,9 @@ impl ServiceHandler {
             journal.step("health", true, reach.detail(key.seconds));
         }
         journal.step("end", true, json!({ "noNewPrivileges": wanted }));
+        // Restarted on it and healthy, or positively stopped: the key is the boot's. Nothing else of the config was
+        // read back, so an earlier change's doubt stays.
+        mark.undo();
         Ok(json!({
             "updated": true,
             "service": name,
@@ -1677,6 +1616,19 @@ struct Run<'a> {
     journal: &'a Journal,
     was_running: bool,
     template: Option<&'a TemplateStep>,
+    /// What the run's end says of the service's boot ([`crate::boot_unsettled`]).
+    settle: Cell<Settle>,
+}
+
+/// What an update's end makes of the mark it took before its first write.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Settle {
+    /// The boot may not be the config: the mark stays.
+    Keep,
+    /// Started on the config, which read back whole as applied: settled.
+    Settled,
+    /// Nothing of the update is in the boot (or it was started on it without a whole read back): as it was before.
+    AsBefore,
 }
 
 impl Run<'_> {
@@ -1687,6 +1639,8 @@ impl Run<'_> {
         let failure = match self.forward(&mut instance, &mut rebuild_attempted) {
             Ok(()) => {
                 let Some(template) = self.template else {
+                    // Started from stopped on the new root: no setting changed, none was read back.
+                    self.settle.set(Settle::AsBefore);
                     self.journal
                         .step("end", true, json!({ "digest": self.digest }));
                     let mut answer = json!({
@@ -1705,6 +1659,14 @@ impl Run<'_> {
                     return Ok(answer);
                 };
                 let differs = self.read_back(template);
+                // Started from stopped with the template's settings, read back as applied: settled. Nothing written
+                // (a secret alone differed) was not read back: as before. A read back that failed or differs: kept.
+                self.settle
+                    .set(match (&template.ready, differs.is_empty()) {
+                        (Some(_), true) => Settle::Settled,
+                        (None, _) => Settle::AsBefore,
+                        (Some(_), false) => Settle::Keep,
+                    });
                 self.journal
                     .step("end", differs.is_empty(), json!({ "digest": self.digest }));
                 let mut answer = json!({
@@ -1754,6 +1716,7 @@ impl Run<'_> {
         }
         if !rebuild_attempted {
             // Nothing was changed but the power state: the old version is started again when it ran.
+            self.settle.set(Settle::AsBefore);
             let restarted = self.start_again(&mut instance);
             self.journal.step(
                 "end",
@@ -1773,6 +1736,11 @@ impl Run<'_> {
         }
         match self.roll_back(&mut instance, failure.step) {
             Ok(back) => {
+                // The old root and settings are back, and the old version was started on them from stopped when it
+                // ran: as before. A record that could not be put back keeps the mark.
+                if back.record != Some(false) {
+                    self.settle.set(Settle::AsBefore);
+                }
                 let mut end = json!({ "rolledBack": true, "rootKept": back.root_kept, "oldAnswers": back.answers });
                 if let Some(restored) = back.record {
                     end["recordRestored"] = json!(restored);

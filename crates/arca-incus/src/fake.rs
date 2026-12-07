@@ -4544,7 +4544,11 @@ fn change_state(
         return bad("the body is not a JSON object");
     };
     let force = sent.get("force").and_then(Value::as_bool) == Some(true);
-    let running = text_of(&store.objects[index].body, "status") == "Running";
+    // A guest that said it is ready runs as one that did not: Incus starts, stops and restarts both alike.
+    let running = matches!(
+        text_of(&store.objects[index].body, "status").as_str(),
+        "Running" | "Ready"
+    );
     lock(&shared.state_actions)
         .entry((address.project.clone(), address.name.clone()))
         .or_default()

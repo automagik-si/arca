@@ -94,6 +94,12 @@ impl InstanceState {
     pub fn is_stopped(&self) -> bool {
         self.status == "Stopped"
     }
+
+    /// Whether its process runs: `Running`, or `Ready`, which a running guest reports once it says it is ready. Any
+    /// other status (`Starting`, `Stopping`, `Frozen`, `Error`) is neither this nor [`InstanceState::is_stopped`].
+    pub fn is_live(&self) -> bool {
+        matches!(self.status.as_str(), "Running" | "Ready")
+    }
 }
 
 /// A state change that did not end as asked: why, and its operation when the wait on it ran out before it ended.

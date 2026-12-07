@@ -1,6 +1,7 @@
 //! In-place updates to the non-secret settings of an existing VM.
 use super::service_update::{Claim, Journal, SERVICE_UPDATES_FILE, health_seconds, stays_running};
 use super::*;
+use crate::boot_unsettled::Mark;
 use crate::service::{self, ServiceConfig, Vm};
 use crate::service_exec::{ExecTarget, ServiceExec};
 use arca_incus::{
@@ -392,6 +393,15 @@ impl ServiceHandler {
         journal.line("begin", true, json!({
             "pin": key, "from": old_pin.filter(|pin| service::image_by_digest(pin)), "to": digest, "timeoutSeconds": seconds,
         })).map_err(|_| said("the update journal could not be written"))?;
+        // Its boot may not be its settings from the first write on: marked durably first ([`crate::boot_unsettled`]).
+        let Ok(mark) = Mark::take(&self.cfg, &entry.id) else {
+            journal.step(
+                "end",
+                false,
+                json!({ "why": "the boot record was not written", "changedAnything": false }),
+            );
+            return Err(said("Arca could not record that its boot is changing"));
+        };
         let mut changes = GuestChanges::default();
         let mut record_attempted = false;
         let applied = (|| {
@@ -414,6 +424,7 @@ impl ServiceHandler {
         if let Err(error) = applied {
             let why = pin_error_why(&error);
             if !changes.settings && !changes.power && !record_attempted {
+                mark.undo();
                 journal.step("end", false, json!({"why": why}));
                 return Err(said(why));
             }
@@ -444,6 +455,10 @@ impl ServiceHandler {
                         .is_ok())
             };
             let restored = record && file && power;
+            // The old record, guest settings and power state confirmed: as before. Anything unconfirmed keeps the mark.
+            if restored {
+                mark.undo();
+            }
             journal.step("end", false, json!({ "why": why, "rolledBack": restored, "recordRestored": record, "guestRestored": file, "powerRestored": power }));
             return Err(CallError::Refused {
                 code: if restored {
@@ -462,6 +477,7 @@ impl ServiceHandler {
             });
         }
         journal.step("end", true, json!({"restarted": running}));
+        mark.undo();
         Ok(result(
             true,
             running,
@@ -517,6 +533,16 @@ impl ServiceHandler {
         journal
             .line("begin", true, plan.changes.clone())
             .map_err(|_| service_refused("could not write the service update journal"))?;
+        let Ok(mark) = Mark::take(&self.cfg, &plan.entry.id) else {
+            journal.step(
+                "end",
+                false,
+                json!({ "why": "the boot record was not written", "changedAnything": false }),
+            );
+            return Err(service_refused(
+                "Arca could not record that the VM's boot is changing, so nothing was changed",
+            ));
+        };
 
         // Commit the effective values only after delivery and the power change. A retry after
         // interruption can repeat both operations with the previous record as its starting point.
@@ -530,6 +556,9 @@ impl ServiceHandler {
                     .put(std::slice::from_ref(service), (self.clock)())
                     .is_ok();
             let restored = guest.deliver(service.vm.as_ref().expect("VM plan")).is_ok();
+            if record && restored {
+                mark.undo();
+            }
             journal.step(
                 "end",
                 false,
@@ -543,6 +572,7 @@ impl ServiceHandler {
             )));
         }
         journal.step("end", true, json!({}));
+        mark.undo();
         if guest.initial.is_stopped() {
             Ok(result(
                 true,

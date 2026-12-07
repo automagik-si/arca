@@ -1,0 +1,387 @@
+//! The services whose running boot may not be what their config says: one durable file in the state directory,
+//! [`BOOT_UNSETTLED_FILE`], that `replica_signals` reads before it lets a replica's KV cache count as not applicable.
+//!
+//! Every live change of a service's config, image or settings (`service_reconfigure`, `service_update` with or
+//! without its template, its `noNewPrivileges` change, the Automagik follower's moves through it, a VM's pin and
+//! settings) marks the service's entry here before its first write, and fails before writing anything when the mark
+//! cannot be kept. The mark is taken off only when the change ends where nothing doubts the boot:
+//!
+//! - [`Mark::settle`]: the change was applied, the instance was found positively stopped or was restarted and read back
+//!   running, and its config read back exactly as applied. The boot is the config, whatever an earlier change left.
+//! - [`Mark::undo`]: the change wrote nothing that reached the running boot, or it was put back whole and the instance
+//!   restarted on the old config (or left stopped), or it ended well without a whole read back. The entry is as it was
+//!   before the mark: settled only if it was settled then.
+//!
+//! Anything else keeps it: a failed restart (even one Incus finished before the read after it failed), a read back
+//! that failed or differs, a rollback whose restart failed, a rollback that could not put the record back, and an Arca
+//! that stopped in the middle (the mark was synced to disk before the first write). It stays until a later change
+//! settles it.
+//!
+//! The file is one JSON object, `{"version": 1, "entries": {"<entry id>": true}, "unlisted": false}`, keyed by the
+//! service's entry id, never its name, so two tenants' services of one name never settle each other. It is never
+//! rotated, so other services' activity cannot age a mark out, and reading it costs one small file per call.
+//!
+//! A file that is there and is not a private (`0600`) regular file, cannot be read, is too large or does not parse says
+//! nothing that can be trusted: every entry reads unsettled. The next write over it keeps that doubt (`unlisted: true`,
+//! which every entry not listed takes) and lists each entry settled since with `false`.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use arca_kernel::desired::EntryId;
+use serde::{Deserialize, Serialize};
+
+use crate::config::NodeConfig;
+
+/// The file's name in the node's state directory.
+pub const BOOT_UNSETTLED_FILE: &str = "service-boot-unsettled.json";
+
+/// A file larger than this was not written by Arca: it is not read.
+const MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The only version this node reads and writes.
+const VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    version: u32,
+    /// Each listed entry: `true` while its boot may not be its config, `false` when it was settled after a file that
+    /// could not be trusted (only while `unlisted` is true).
+    entries: BTreeMap<String, bool>,
+    /// What an entry that is not listed reads: `false`, unless the file was replaced after it could not be trusted.
+    #[serde(default)]
+    unlisted: bool,
+}
+
+impl State {
+    fn empty(unlisted: bool) -> State {
+        State {
+            version: VERSION,
+            entries: BTreeMap::new(),
+            unlisted,
+        }
+    }
+
+    fn of(&self, entry: &str) -> bool {
+        self.entries.get(entry).copied().unwrap_or(self.unlisted)
+    }
+
+    fn set(&mut self, entry: &str, unsettled: bool) {
+        if unsettled == self.unlisted {
+            self.entries.remove(entry);
+        } else {
+            self.entries.insert(entry.to_string(), unsettled);
+        }
+    }
+}
+
+/// What the file says, read once.
+enum Read {
+    /// No file: no change was ever left unsettled.
+    Absent,
+    Trusted(State),
+    /// There, and not to be trusted.
+    Untrusted,
+}
+
+fn path_in(dir: &Path) -> PathBuf {
+    dir.join(BOOT_UNSETTLED_FILE)
+}
+
+/// Reads the file without following a link or blocking on a FIFO, and judges it by the descriptor it opened: a regular
+/// file, mode `0600`, at most [`MAX_BYTES`], whose whole text is the state.
+fn read(path: &Path) -> Read {
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Read::Absent,
+        Err(_) => return Read::Untrusted,
+    };
+    let Ok(meta) = file.metadata() else {
+        return Read::Untrusted;
+    };
+    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 || meta.len() > MAX_BYTES {
+        return Read::Untrusted;
+    }
+    let mut text = String::new();
+    if file.take(MAX_BYTES + 1).read_to_string(&mut text).is_err() || text.len() as u64 > MAX_BYTES
+    {
+        return Read::Untrusted;
+    }
+    match serde_json::from_str::<State>(&text) {
+        Ok(state) if state.version == VERSION => Read::Trusted(state),
+        _ => Read::Untrusted,
+    }
+}
+
+/// Whether the service `entry` may run a boot that is not its config. No file is `false`; a file that cannot be trusted
+/// is `true` for every entry.
+pub fn unsettled(cfg: &NodeConfig, entry: &EntryId) -> bool {
+    match read(&path_in(&cfg.state_dir)) {
+        Read::Absent => false,
+        Read::Trusted(state) => state.of(&entry.0),
+        Read::Untrusted => true,
+    }
+}
+
+/// One writer at a time in this process: each write reads the file, changes one entry and replaces it whole.
+fn gate() -> MutexGuard<'static, ()> {
+    static GATE: Mutex<()> = Mutex::new(());
+    GATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sets `entry` to `unsettled`, keeping every other entry: replaced atomically (a private temporary file in the same
+/// directory, synced, renamed over the file, and the directory synced). Returns what `entry` read before.
+fn set(dir: &Path, entry: &str, unsettled: bool) -> std::io::Result<bool> {
+    let _gate = gate();
+    let path = path_in(dir);
+    let mut state = match read(&path) {
+        Read::Absent => State::empty(false),
+        Read::Trusted(state) => state,
+        // Nothing listed in it can be told apart: every entry stays unsettled until it is settled on its own.
+        Read::Untrusted => State::empty(true),
+    };
+    let before = state.of(entry);
+    state.set(entry, unsettled);
+    write(dir, &path, &state)?;
+    Ok(before)
+}
+
+fn write(dir: &Path, path: &Path, state: &State) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
+    let temporary = dir.join(format!(
+        ".{BOOT_UNSETTLED_FILE}.{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&temporary)?;
+        // The process umask may take bits away from the create's mode: the file is set to exactly 0600.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        File::open(dir)?.sync_all()
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// The mark a live change of one service took before its first write, and what the entry read before it.
+///
+/// Dropped without [`Mark::settle`] or [`Mark::undo`], it stays: the change ended where its boot is in doubt.
+#[must_use = "a mark is kept unless the change settles or undoes it"]
+pub(crate) struct Mark {
+    dir: PathBuf,
+    entry: String,
+    before: bool,
+}
+
+impl Mark {
+    /// Marks `entry` unsettled, durably, before the change writes anything. An error means nothing may be written.
+    pub(crate) fn take(cfg: &NodeConfig, entry: &EntryId) -> std::io::Result<Mark> {
+        let before = set(&cfg.state_dir, &entry.0, true)?;
+        Ok(Mark {
+            dir: cfg.state_dir.clone(),
+            entry: entry.0.clone(),
+            before,
+        })
+    }
+
+    /// The instance boots the config, which read back as applied: settled, whatever an earlier change left. A write
+    /// that fails leaves it marked.
+    pub(crate) fn settle(self) {
+        let _ = set(&self.dir, &self.entry, false);
+    }
+
+    /// Nothing of the change is in the running boot or the config: the entry is as it was before the mark. A write that
+    /// fails leaves it marked.
+    pub(crate) fn undo(self) {
+        if !self.before {
+            let _ = set(&self.dir, &self.entry, false);
+        }
+    }
+
+    /// Whether the entry read unsettled before this mark.
+    #[cfg(test)]
+    pub(crate) fn was_unsettled(&self) -> bool {
+        self.before
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn node(name: &str) -> (PathBuf, NodeConfig) {
+        let dir = std::env::temp_dir().join(format!(
+            "arca-boot-unsettled-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = serde_json::from_value(serde_json::json!({
+            "stateDir": dir,
+            "incus": { "socket": "/nonexistent/incus.sock" },
+            "listen": { "unix": "/nonexistent/arca.sock" },
+            "tokens": { "hashDir": "/nonexistent/tokens" },
+            "kernel": { "droiddProjects": [] }
+        }))
+        .expect("the fixture config parses");
+        (dir, cfg)
+    }
+
+    fn id(text: &str) -> EntryId {
+        EntryId(text.to_string())
+    }
+
+    #[test]
+    fn a_mark_is_kept_per_entry_until_it_is_settled_or_undone() {
+        let (dir, cfg) = node("lifecycle");
+        let (a, b) = (id("service-a"), id("service-b"));
+        assert!(!unsettled(&cfg, &a), "no file: nothing to doubt");
+        let mark = Mark::take(&cfg, &a).unwrap();
+        assert!(!mark.was_unsettled());
+        assert!(unsettled(&cfg, &a));
+        assert!(!unsettled(&cfg, &b));
+        let mode = fs::metadata(dir.join(BOOT_UNSETTLED_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Dropped: kept, as a change that ended in doubt leaves it.
+        drop(mark);
+        assert!(unsettled(&cfg, &a));
+        // A second change that undoes itself leaves the first one's doubt.
+        let again = Mark::take(&cfg, &a).unwrap();
+        assert!(again.was_unsettled());
+        again.undo();
+        assert!(unsettled(&cfg, &a));
+        // One that settles takes it off; one that undoes itself from a settled entry leaves it settled.
+        Mark::take(&cfg, &a).unwrap().settle();
+        assert!(!unsettled(&cfg, &a));
+        Mark::take(&cfg, &b).unwrap().undo();
+        assert!(!unsettled(&cfg, &b));
+        let text = fs::read_to_string(dir.join(BOOT_UNSETTLED_FILE)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            serde_json::json!({"version": 1, "entries": {}, "unlisted": false})
+        );
+        // No temporary file is left behind.
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(BOOT_UNSETTLED_FILE)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_trusted_leaves_every_entry_unsettled_until_each_is_settled() {
+        let (dir, cfg) = node("untrusted");
+        let path = dir.join(BOOT_UNSETTLED_FILE);
+        let (a, b) = (id("service-a"), id("service-b"));
+        let good = r#"{"version":1,"entries":{},"unlisted":false}"#;
+        let private = |text: &str, mode: u32| {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_dir(&path);
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        private(good, 0o600);
+        assert!(!unsettled(&cfg, &a));
+        // Another mode than the writer's.
+        private(good, 0o644);
+        assert!(unsettled(&cfg, &a));
+        // Text that is not the state, another version, a field it does not hold.
+        for text in [
+            "{",
+            "",
+            r#"{"version":2,"entries":{},"unlisted":false}"#,
+            r#"{"version":1,"entries":{"service-a":"yes"}}"#,
+            r#"{"version":1,"entries":{},"extra":1}"#,
+        ] {
+            private(text, 0o600);
+            assert!(unsettled(&cfg, &a), "{text}");
+        }
+        // Too large to be Arca's.
+        private(&" ".repeat(MAX_BYTES as usize + 1), 0o600);
+        assert!(unsettled(&cfg, &a));
+        // A link, even to a good file.
+        let target = dir.join("elsewhere.json");
+        fs::write(&target, good).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(unsettled(&cfg, &a));
+        // A directory, and a FIFO, which the read neither follows nor waits on.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(unsettled(&cfg, &a));
+        fs::remove_dir(&path).unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        assert!(unsettled(&cfg, &a));
+        fs::remove_file(&path).unwrap();
+
+        // Written over, the doubt stays for every entry but the one settled since.
+        private("{", 0o600);
+        Mark::take(&cfg, &a).unwrap().settle();
+        assert!(!unsettled(&cfg, &a));
+        assert!(unsettled(&cfg, &b));
+        assert!(unsettled(&cfg, &id("service-never-seen")));
+        // An undo cannot settle what was in doubt before it.
+        let mark = Mark::take(&cfg, &b).unwrap();
+        assert!(mark.was_unsettled());
+        mark.undo();
+        assert!(unsettled(&cfg, &b));
+        Mark::take(&cfg, &a).unwrap().undo();
+        assert!(!unsettled(&cfg, &a));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).unwrap(),
+            serde_json::json!({"version": 1, "entries": {"service-a": false}, "unlisted": true})
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_mark_that_cannot_be_written_is_an_error() {
+        let (dir, cfg) = node("unwritable");
+        // A directory where the file goes: the rename over it fails, and the change must not go on.
+        fs::create_dir(dir.join(BOOT_UNSETTLED_FILE)).unwrap();
+        assert!(Mark::take(&cfg, &id("service-a")).is_err());
+        assert!(unsettled(&cfg, &id("service-a")));
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "no temporary file is left: {names:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

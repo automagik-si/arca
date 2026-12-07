@@ -32,14 +32,16 @@
 //!   the same VRAM whether it is full or empty). It is `not_applicable` only for a replica live on this host's own
 //!   trees, when the host verifies it cannot hold one: the service's record says its approved template is not
 //!   `inference`; the record, the instance's UUID and the absence of any update, reconfigure or pending plan (in memory
-//!   and in the durable update journal) are the same before and after the host I/O; and either its bound Incus instance
+//!   and in the durable boot record, [`crate::boot_unsettled`]) are the same before and after the host I/O; and either its bound Incus instance
 //!   has complete and consistent device records with no GPU, passthrough, accelerated or unmanaged NIC, host-path or
 //!   malformed disk, or raw LXC/QEMU configuration beyond what the record applies, or its Firecracker jail is verified
-//!   live on this host's cgroup tree. A stopped replica's is `missing` with `not_running`, a remote one's
-//!   `no_trusted_source`. Anything else is `missing`.
+//!   live on this host's cgroup tree. A replica verified stopped (an Incus instance, or an emptied or ended jail) holds
+//!   none: `missing` with `not_running`, unsettled or not. A remote one's is `no_trusted_source`. Anything else is
+//!   `missing`. A service found unsettled only after the host I/O, with its process and incarnation verified unchanged,
+//!   keeps the cgroup readings of that process and has its KV verdict `no_trusted_source`.
 //! - `prefix_cache_hit_ratio`: always `missing` with `no_trusted_source`. Neither routing nor TTFT proves a hit.
-//! - `replica_drain_state`: `missing` with `no_trusted_source`. It comes from the kernel's lifecycle drain record, which
-//!   Slice E5 adds; process liveness is not a drain state.
+//! - `replica_drain_state`: `missing` with `no_trusted_source` (`stale` on a stale row). It comes from the kernel's
+//!   lifecycle drain record, which Slice E5 adds; process liveness is not a drain state.
 //!
 //! The clock is read first, then the service records, so a pause while they load ages the classification; each row is
 //! stamped before its host I/O; then one clock reading, taken after all of the host I/O, ages each row. Each reading
@@ -202,6 +204,34 @@ pub fn managed_network_type(row: &Value) -> Option<String> {
     }
 }
 
+/// One of Arca's marks in an instance's own config, as Incus gave it: absent, a string, or anything else. Arca writes only
+/// strings, so an `Invalid` mark is never Arca's: it matches no record, and never compares equal to an absent one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkValue {
+    Absent,
+    Text(String),
+    Invalid,
+}
+
+impl MarkValue {
+    fn of(config: &Map<String, Value>, key: &str) -> MarkValue {
+        match config.get(key) {
+            None => MarkValue::Absent,
+            Some(Value::String(text)) => MarkValue::Text(text.clone()),
+            Some(_) => MarkValue::Invalid,
+        }
+    }
+
+    /// Whether it is exactly `wanted`: a string equal to it, or absent when `wanted` is `None`. `Invalid` is neither.
+    fn is(&self, wanted: Option<&str>) -> bool {
+        match (self, wanted) {
+            (MarkValue::Absent, None) => true,
+            (MarkValue::Text(text), Some(wanted)) => text == wanted,
+            _ => false,
+        }
+    }
+}
+
 /// What the host's Incus record says about one instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostInstance {
@@ -222,9 +252,9 @@ pub struct HostInstance {
     /// The `raw.lxc` of its own config, as Arca applies it from the service's record.
     pub raw_lxc: Option<String>,
     /// The `raw.lxc` Arca marked as its own ([`crate::service::RAW_LXC_KEY`]).
-    pub raw_lxc_mark: Option<String>,
+    pub raw_lxc_mark: MarkValue,
     /// The template Arca made it from ([`crate::service::TEMPLATE_KEY`]).
-    pub template: Option<String>,
+    pub template: MarkValue,
     /// The process id of its init (a container) or its QEMU (a virtual machine), when Incus gives one.
     pub pid: Option<u32>,
     /// Its own device records, exactly as Incus gave them.
@@ -267,8 +297,8 @@ impl HostInstance {
                 && plain_config(config)
                 && plain_config(expanded_config),
             raw_lxc: text("raw.lxc"),
-            raw_lxc_mark: text(crate::service::RAW_LXC_KEY),
-            template: text(crate::service::TEMPLATE_KEY),
+            raw_lxc_mark: MarkValue::of(config, crate::service::RAW_LXC_KEY),
+            template: MarkValue::of(config, crate::service::TEMPLATE_KEY),
             pid: row
                 .get("state")
                 .and_then(|state| state.get("pid"))
@@ -521,15 +551,11 @@ impl ReplicaSignals {
                             .map(|live| live.config.clone()),
                     )
                 };
-                // The journal outlives a restart of Arca, which loses the in-memory claim of an update under way.
-                let name = config
-                    .as_ref()
-                    .and_then(|config| config.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                // The durable boot record outlives a restart of Arca, which loses the in-memory claim of an update
+                // under way, and is kept per entry, never rotated.
                 let unsettled = pending
                     || crate::handlers::service_update::is_updating(&node, entry)
-                    || crate::handlers::service_update::journal_unsettled(&node, entry, name);
+                    || crate::boot_unsettled::unsettled(&node, entry);
                 Ok(Recorded {
                     uuid,
                     unsettled,
@@ -727,6 +753,12 @@ impl ReplicaSignals {
                             kv_verdict(true, config)
                         },
                     ),
+                    // An emptied or ended jail, on a tree verified to be this host's cgroup v2: nothing runs, as a
+                    // stopped Incus instance. Anything else proves nothing.
+                    Err(MissingReason::NotRunning) => (
+                        missing(MissingReason::NotRunning),
+                        Err(MissingReason::NotRunning),
+                    ),
                     Err(reason) => (missing(reason), Err(MissingReason::NoTrustedSource)),
                 }
             }
@@ -736,12 +768,15 @@ impl ReplicaSignals {
         // update or reconfigure that began (or a plan that came) meanwhile leaves the KV verdict unproven.
         let after = (self.recall)(entry, &config.instance).ok();
         let (reading, kv) = match after {
+            // The cgroup reading stands on the verified unchanged process and incarnation (its PID, start time, UUID
+            // and the service's record), whatever began meanwhile; the KV verdict needs the config to be the boot's
+            // too. A replica found stopped holds no KV cache at all, so it stays `not_running`.
             Some(after) if after.uuid == before.uuid && after.config == before.config => (
                 reading,
-                if after.unsettled {
-                    Err(MissingReason::NoTrustedSource)
-                } else {
-                    kv
+                match kv {
+                    Err(MissingReason::NotRunning) => kv,
+                    _ if after.unsettled => Err(MissingReason::NoTrustedSource),
+                    _ => kv,
                 },
             ),
             _ => (
@@ -844,7 +879,7 @@ impl ReplicaSignals {
         let started = process
             .read("stat")
             .ok()
-            .and_then(|text| start_time(&text))
+            .and_then(|text| start_time(&text, pid))
             .ok_or(MissingReason::NoTrustedSource)?;
         let text = process.read("cgroup")?;
         let components = owned_cgroup(&text, &payload).ok_or(MissingReason::NoTrustedSource)?;
@@ -860,7 +895,10 @@ impl ReplicaSignals {
         {
             return Err(MissingReason::NoTrustedSource);
         }
-        let still = process.read("stat").ok().and_then(|text| start_time(&text));
+        let still = process
+            .read("stat")
+            .ok()
+            .and_then(|text| start_time(&text, pid));
         if still != Some(started) {
             return Err(MissingReason::NoTrustedSource);
         }
@@ -873,11 +911,13 @@ impl ReplicaSignals {
 /// and the mark Arca puts beside declared lines ([`crate::service::RAW_LXC_KEY`]), present exactly when the record
 /// declares lines.
 fn arca_managed(host: &HostInstance, config: &ServiceConfig, backend: Backend) -> bool {
-    let template = config.adopted || host.template.as_deref() == Some(config.template.as_str());
+    // A mark that is not a string is not Arca's, on an adopted service too.
+    let template = host.template != MarkValue::Invalid
+        && (config.adopted || host.template.is(Some(config.template.as_str())));
     let raw = backend != Backend::Container || {
         let wanted = crate::service::raw_lxc_value(config);
-        let mark = wanted.clone().filter(|_| !config.raw_lxc.is_empty());
-        host.raw_lxc == wanted && host.raw_lxc_mark == mark
+        let mark = wanted.as_deref().filter(|_| !config.raw_lxc.is_empty());
+        host.raw_lxc == wanted && host.raw_lxc_mark.is(mark)
     };
     template && raw
 }
@@ -1100,11 +1140,19 @@ pub fn owned_cgroup(text: &str, payload: &str) -> Option<Vec<String>> {
     Some(components[..=at].iter().map(|c| (*c).to_string()).collect())
 }
 
-/// The process start time in `/proc/<pid>/stat` (its 22nd field, counted after the command in parentheses, which may
-/// hold spaces): what tells a process from a later one that reuses its id.
-fn start_time(stat: &str) -> Option<u64> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    rest.split_whitespace().nth(19)?.parse().ok()
+/// The process start time in `/proc/<pid>/stat` (its 22nd field): what tells a process from a later one that reuses its
+/// id. The text must begin with the process id `pid` itself, then a space and the command in parentheses, which may hold
+/// spaces and parentheses of its own: the command ends at the last `)`, and the fields are counted after it.
+fn start_time(stat: &str, pid: u32) -> Option<u64> {
+    let (id, rest) = stat.split_once(" (")?;
+    if id.is_empty()
+        || !id.bytes().all(|byte| byte.is_ascii_digit())
+        || id.parse::<u32>().ok()? != pid
+    {
+        return None;
+    }
+    let (_, fields) = rest.rsplit_once(')')?;
+    fields.split_whitespace().nth(19)?.parse().ok()
 }
 
 /// The length of a service id's hex part, as `arca-fc-helper` takes it: 32 lower-case hex digits.

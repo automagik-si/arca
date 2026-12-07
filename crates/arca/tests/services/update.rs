@@ -1424,6 +1424,52 @@ fn a_service_that_stops_under_the_key_is_started_again_with_the_old_setting() {
     assert!(refused.is_empty(), "{refused:?}");
 }
 
+/// Neon round 4 B2: the key's health check fails, the old setting is put back, and the restart onto it fails. The
+/// instance may still run the boot it took with the key: the boot stays unsettled. A key change that went well leaves
+/// it settled.
+#[test]
+fn a_key_rollback_that_cannot_restart_leaves_the_boot_unsettled() {
+    let up = Arc::new(AtomicBool::new(true));
+    let mut rig = bare_rig(&up);
+    let unsettled =
+        |rig: &Rig| arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-app".into()));
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    update(&rig, json!({ "name": "app", "digest": DIGEST })).expect("gain");
+    assert!(record_flag(&rig));
+    assert!(!unsettled(&rig), "restarted on the key and healthy");
+    // The key goes, the service does not answer, and from then on Incus starts nothing.
+    rig.template("app", app_template());
+    let fake = Arc::clone(&rig.fake);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| {
+            fake.refuse_start(PROJECT, "app");
+            false
+        }),
+    );
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "rolled_back");
+    assert!(
+        message.contains("The old setting is back") && message.contains("could not be restarted"),
+        "{message}"
+    );
+    assert!(record_flag(&rig), "the record names the old setting again");
+    assert!(unsettled(&rig), "put back but not restarted on it");
+    let end = fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .last()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .expect("an end");
+    assert_eq!(end["step"], "end");
+    assert_eq!(end["detail"]["restarted"], false, "{end}");
+}
+
 #[test]
 fn no_new_privileges_does_not_go_with_follow() {
     let up = Arc::new(AtomicBool::new(true));
