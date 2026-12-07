@@ -436,6 +436,28 @@ impl Rig {
     fn entries(&self) -> Vec<arca_kernel::desired::Entry> {
         self.kernel.lock().expect("kernel").entries().to_vec()
     }
+
+    /// The service's record as one made before the `inference` marker was kept: the marker taken out, all else as is.
+    fn forget_inference(&self, name: &str) {
+        let mut kernel = self.kernel.lock().expect("kernel");
+        let entry = kernel
+            .entries()
+            .iter()
+            .find(|entry| entry.id.0 == format!("service-{name}"))
+            .expect("the service's record")
+            .clone();
+        let mut config = entry.config.clone();
+        config
+            .as_object_mut()
+            .expect("a record")
+            .remove("inference");
+        let entry = arca::handlers::service_entry(&entry.id.0, "arca.service", config);
+        kernel
+            .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW)
+            .expect("the older record is saved");
+        drop(kernel);
+        assert_eq!(self.service_config(name).inference, None);
+    }
 }
 
 impl Drop for Rig {
@@ -1213,6 +1235,7 @@ fn node_status_answers_while_the_kernel_is_locked_and_after_it_is_poisoned() {
             mode: HostMode::Local,
             reason: "the test names the local mode".to_string(),
             provisional: false,
+            verified: true,
         })),
         approval: None,
         loopback: None,

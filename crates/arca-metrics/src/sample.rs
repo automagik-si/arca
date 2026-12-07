@@ -843,8 +843,11 @@ impl<R: IncusRead> Sampler<R> {
             } else if window_ended {
                 // The fallback is settled for alerts, but it is not final: the slow probe below can still replace it
                 // with the mode a real name decides.
+                // Settled for alerts only: it stays unverified, so no reader takes this socket-path guess as proof
+                // that this machine is the managed host (`HostModeChoice::is_verified_local`).
                 let mut settled = choice.clone();
                 settled.provisional = false;
+                settled.verified = false;
                 if let Some(shared) = &self.mode_choice {
                     *shared.lock().unwrap_or_else(PoisonError::into_inner) = settled;
                 }

@@ -11,6 +11,9 @@ use arca_mcp::auth::Limits;
 use super::*;
 
 const AT: u64 = 1_767_225_600_000;
+/// A service id as Arca makes one and `arca-fc-helper` accepts it, and its jail.
+const FC_ID: &str = "svc_0123456789abcdef0123456789abcdef";
+const FC_JAIL: &str = "ws-0123456789abcdef0123456789abcdef";
 const PRESSURE: &str = "some avg10=2.50 avg60=1.00 avg300=0.50 total=99\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
 const CPU_STAT: &str = "usage_usec 5000\nuser_usec 4000\nsystem_usec 1000\nnr_periods 100\nnr_throttled 10\nthrottled_usec 900\n";
 
@@ -79,11 +82,32 @@ impl Drop for Scratch {
     }
 }
 
+/// A hook a test runs on each host read, with the instance's name and how many reads of it came before.
+type OnRead = Box<dyn Fn(&str, usize) + Send + Sync>;
+
 /// The host's Incus record, counting every read.
-#[derive(Default)]
 struct FakeHost {
     rows: BTreeMap<(String, String), Value>,
+    /// What a row says from its second read on, when it changes across one call.
+    later: BTreeMap<(String, String), Value>,
+    /// The managed networks by name, with their Incus type.
+    networks: BTreeMap<String, String>,
     reads: Arc<AtomicUsize>,
+    seen: Mutex<BTreeMap<(String, String), usize>>,
+    on_read: Option<OnRead>,
+}
+
+impl Default for FakeHost {
+    fn default() -> Self {
+        Self {
+            rows: BTreeMap::new(),
+            later: BTreeMap::new(),
+            networks: BTreeMap::from([("arcabr0".to_string(), "bridge".to_string())]),
+            reads: Arc::default(),
+            seen: Mutex::default(),
+            on_read: None,
+        }
+    }
 }
 
 impl FakeHost {
@@ -91,12 +115,42 @@ impl FakeHost {
         self.rows.insert((project.into(), name.into()), row);
         self
     }
+
+    /// The row as it reads from its second read on.
+    fn later(mut self, project: &str, name: &str, row: Value) -> Self {
+        self.later.insert((project.into(), name.into()), row);
+        self
+    }
+
+    fn network(mut self, name: &str, kind: &str) -> Self {
+        self.networks.insert(name.into(), kind.into());
+        self
+    }
+
+    fn on_read(mut self, hook: impl Fn(&str, usize) + Send + Sync + 'static) -> Self {
+        self.on_read = Some(Box::new(hook));
+        self
+    }
 }
 
 impl HostInstances for FakeHost {
     fn instance(&self, project: &str, name: &str) -> Option<HostInstance> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        HostInstance::from_row(self.rows.get(&(project.to_string(), name.to_string()))?)
+        let key = (project.to_string(), name.to_string());
+        let before = {
+            let mut seen = self.seen.lock().unwrap();
+            let count = seen.entry(key.clone()).or_default();
+            *count += 1;
+            *count - 1
+        };
+        if let Some(hook) = &self.on_read {
+            hook(name, before);
+        }
+        let row = match self.later.get(&key) {
+            Some(later) if before > 0 => later,
+            _ => self.rows.get(&key)?,
+        };
+        HostInstance::from_row(row, &|network| self.networks.get(network).cloned())
     }
 }
 
@@ -117,6 +171,12 @@ fn with_status(mut row: Value, status: &str) -> Value {
 
 fn with_pid(mut row: Value, pid: u32) -> Value {
     row["state"] = json!({"pid": pid, "status": "Running"});
+    row
+}
+
+/// The row as Incus answers it with no process id.
+fn without_pid(mut row: Value) -> Value {
+    row["state"] = json!({"status": "Running"});
     row
 }
 
@@ -194,32 +254,77 @@ fn handler(scratch: &Scratch, entries: Vec<Entry>, host: FakeHost, clock: Clock)
 fn handler_at(
     scratch: &Scratch,
     entries: Vec<Entry>,
-    mut host: FakeHost,
+    host: FakeHost,
     clock: Clock,
     local: bool,
 ) -> ReplicaSignals {
+    handler_counted(scratch, entries, host, clock, local, Arc::default())
+}
+
+/// The handler, counting each time the kernel is asked of a service in `recalls`. Each host row the test gave without a
+/// process state gets the identity of the service it belongs to, a process id of its own, and that process's
+/// `/proc/<pid>/cgroup` in the instance's payload cgroup, as a live Incus instance has.
+fn handler_counted(
+    scratch: &Scratch,
+    entries: Vec<Entry>,
+    mut host: FakeHost,
+    clock: Clock,
+    local: bool,
+    recalls: Arc<AtomicUsize>,
+) -> ReplicaSignals {
     let mut uuids = BTreeMap::new();
+    let mut next_pid = 5_000;
     for entry in &entries {
         let Ok(config) = serde_json::from_value::<ServiceConfig>(entry.config.clone()) else {
             continue;
         };
         uuids.insert(entry.id.clone(), uuid_of(&config.instance));
-        if let Some(row) = host
+        let key = (config.project.clone(), config.instance.clone());
+        let pid = host
             .rows
-            .get_mut(&(config.project.clone(), config.instance.clone()))
-            && let Some(own) = row.get_mut("config").and_then(Value::as_object_mut)
-        {
-            own.entry("volatile.uuid")
-                .or_insert_with(|| json!(uuid_of(&config.instance)));
-            own.entry(KERNEL_ENTRY_KEY)
-                .or_insert_with(|| json!(entry.id.0));
+            .get(&key)
+            .filter(|row| row.get("state").is_none())
+            .map(|_| {
+                next_pid += 1;
+                next_pid
+            });
+        if let Some(pid) = pid {
+            scratch.process(
+                pid,
+                &format!(
+                    "0::/{}\n",
+                    payload_name(&config.project, &config.instance).unwrap()
+                ),
+            );
+        }
+        for rows in [&mut host.rows, &mut host.later] {
+            let Some(row) = rows.get_mut(&key) else {
+                continue;
+            };
+            if let Some(pid) = pid
+                && row.get("state").is_none()
+            {
+                row["state"] = json!({"pid": pid, "status": "Running"});
+            }
+            if let Some(own) = row.get_mut("config").and_then(Value::as_object_mut) {
+                own.entry("volatile.uuid")
+                    .or_insert_with(|| json!(uuid_of(&config.instance)));
+                own.entry(KERNEL_ENTRY_KEY)
+                    .or_insert_with(|| json!(entry.id.0));
+            }
         }
     }
     let records: Records = Arc::new(move || {
         Ok(NodeRecords {
             entries: entries.clone(),
             node: node(1),
-            uuids: uuids.clone(),
+        })
+    });
+    let recall: Recall = Arc::new(move |entry: &EntryId, _: &str| {
+        recalls.fetch_add(1, Ordering::SeqCst);
+        Ok(Recorded {
+            uuid: uuids.get(entry).cloned(),
+            unsettled: false,
         })
     });
     let roots = LocalRoots {
@@ -227,7 +332,7 @@ fn handler_at(
         proc: scratch.0.join("proc"),
     };
     let locality: Locality = Arc::new(move || local.then(|| roots.clone()));
-    ReplicaSignals::with_parts(records, locality, Arc::new(host), clock)
+    ReplicaSignals::with_parts(records, recall, locality, Arc::new(host), clock)
 }
 
 fn caller(scope: Scope, limits: Limits) -> Caller {
@@ -258,7 +363,7 @@ fn plain_web(name: &str) -> (Scratch, ReplicaSignals) {
         &scratch,
         vec![service("web", "web", None, json!({}))],
         host,
-        clock(&[AT, AT + 5]),
+        clock(&[AT, AT, AT + 5]),
     );
     (scratch, signals)
 }
@@ -328,7 +433,12 @@ fn a_reading_older_than_the_bound_reports_missing_stale() {
     let host = || FakeHost::default().with("arcak-svc", "web", running(plain_devices()));
     let entries = vec![service("web", "web", None, json!({}))];
     // Read at AT, answered 15.001 s later: one past the default bound.
-    let stale = handler(&scratch, entries.clone(), host(), clock(&[AT, AT + 15_001]));
+    let stale = handler(
+        &scratch,
+        entries.clone(),
+        host(),
+        clock(&[AT, AT, AT + 15_001]),
+    );
     let answer = stale.call(json!({}), &viewer()).unwrap();
     conforming(&answer);
     let row = &answer["replicas"][0];
@@ -339,8 +449,13 @@ fn a_reading_older_than_the_bound_reports_missing_stale() {
         assert_eq!(row["signals"][name]["measuredAt"], iso_utc(AT), "{name}");
     }
     // A bound of its own: 2 s, read and answered 2.5 s apart.
-    let tight =
-        handler(&scratch, entries.clone(), host(), clock(&[AT, AT + 2_500])).with_max_age_ms(2_000);
+    let tight = handler(
+        &scratch,
+        entries.clone(),
+        host(),
+        clock(&[AT, AT, AT + 2_500]),
+    )
+    .with_max_age_ms(2_000);
     let answer = tight.call(json!({}), &viewer()).unwrap();
     assert_eq!(answer["maxAgeSeconds"], 2);
     assert_missing(
@@ -349,7 +464,7 @@ fn a_reading_older_than_the_bound_reports_missing_stale() {
         "stale",
     );
     // Exactly at the bound it is still fresh.
-    let edge = handler(&scratch, entries, host(), clock(&[AT, AT + 15_000]));
+    let edge = handler(&scratch, entries, host(), clock(&[AT, AT, AT + 15_000]));
     let answer = edge.call(json!({}), &viewer()).unwrap();
     let row = &answer["replicas"][0]["signals"];
     assert_eq!(row["cgroup_memory_psi_some_avg10"]["value"], 2.5);
@@ -369,13 +484,13 @@ fn a_row_that_ages_while_a_later_row_is_read_is_answered_stale() {
         service("api", "web", None, json!({})),
         service("web", "web", None, json!({})),
     ];
-    // `api` is read at AT; `web`'s Incus read starts 10 s later; the answer is made at AT + 15.5 s. Each row was fresh
-    // when it was read, and `api` is not when the answer is made.
+    // The records are read at AT and `api` with them; `web`'s Incus read starts 10 s later; the answer is made at
+    // AT + 15.5 s. Each row was fresh when it was read, and `api` is not when the answer is made.
     let signals = handler(
         &scratch,
         entries,
         host,
-        clock(&[AT, AT + 10_000, AT + 15_500]),
+        clock(&[AT, AT, AT + 10_000, AT + 15_500]),
     );
     let answer = signals.call(json!({}), &viewer()).unwrap();
     conforming(&answer);
@@ -386,8 +501,43 @@ fn a_row_that_ages_while_a_later_row_is_read_is_answered_stale() {
     let web = &answer["replicas"][1];
     assert_eq!(web["service"], "web");
     assert_eq!(web["signals"]["cgroup_memory_psi_some_avg10"]["value"], 2.5);
+    // `web`'s classification came from the records read at AT, as old as `api`'s.
+    assert_missing(web, &["kv_cache_usage_pct"], "stale");
+    assert_missing(web, &["replica_drain_state"], "no_trusted_source");
+}
+
+#[test]
+fn a_later_rows_kv_ages_from_the_service_record_read_before_any_host_io() {
+    let scratch = Scratch::new("record-age");
+    scratch.template("web", false);
+    scratch.cgroup("lxc.payload.arcak-svc_web");
+    let host = FakeHost::default().with("arcak-svc", "web", running(plain_devices()));
+    let entries = vec![service("web", "web", None, json!({}))];
+    // The records are read at AT; earlier I/O held the row back until AT + 10 s; the answer is made at AT + 15.5 s.
+    // The host reading is 5.5 s old, the record that says the template is not `inference` 15.5 s.
+    let late = handler(
+        &scratch,
+        entries.clone(),
+        host,
+        clock(&[AT, AT + 10_000, AT + 15_500]),
+    );
+    let answer = late.call(json!({}), &viewer()).unwrap();
+    conforming(&answer);
+    let row = &answer["replicas"][0];
+    assert_eq!(row["signals"]["cgroup_memory_psi_some_avg10"]["value"], 2.5);
+    assert_eq!(row["measuredAt"], iso_utc(AT + 10_000));
+    assert_missing(row, &["kv_cache_usage_pct"], "stale");
+    // The same row, its record read within the bound: not applicable.
+    let host = FakeHost::default().with("arcak-svc", "web", running(plain_devices()));
+    let fresh = handler(
+        &scratch,
+        entries,
+        host,
+        clock(&[AT + 1_000, AT + 10_000, AT + 15_500]),
+    );
+    let answer = fresh.call(json!({}), &viewer()).unwrap();
     assert_eq!(
-        web["signals"]["kv_cache_usage_pct"]["status"],
+        answer["replicas"][0]["signals"]["kv_cache_usage_pct"]["status"],
         "not_applicable"
     );
 }
@@ -403,7 +553,7 @@ fn a_reading_stamped_after_the_answer_is_stale() {
         &scratch,
         vec![service("web", "web", None, json!({}))],
         host,
-        clock(&[AT + 20_000, AT]),
+        clock(&[AT + 20_000, AT + 20_000, AT]),
     );
     let answer = signals.call(json!({}), &viewer()).unwrap();
     conforming(&answer);
@@ -716,13 +866,15 @@ fn an_instance_that_is_not_the_recorded_one_yields_no_trusted_source() {
     ];
     let unjournaled = EntryId(crate::service::entry_id(None, "unjournaled"));
     let signals = handler(&scratch, entries.clone(), host, clock(&[AT]));
-    // The kernel holds no journaled create for `unjournaled`: drop its UUID from the records.
-    let records = Arc::clone(&signals.records);
+    // The kernel holds no journaled create for `unjournaled`: its recall has no UUID.
+    let recall = Arc::clone(&signals.recall);
     let signals = ReplicaSignals {
-        records: Arc::new(move || {
-            let mut read = records()?;
-            read.uuids.remove(&unjournaled);
-            Ok(read)
+        recall: Arc::new(move |entry: &EntryId, instance: &str| {
+            let mut recorded = recall(entry, instance)?;
+            if *entry == unjournaled {
+                recorded.uuid = None;
+            }
+            Ok(recorded)
         }),
         ..signals
     };
@@ -742,7 +894,7 @@ fn a_node_whose_incus_is_not_local_never_reads_this_hosts_cgroups() {
     scratch.template("web", false);
     // This machine happens to hold a same-named payload and a jail: another workload's figures.
     scratch.cgroup("lxc.payload.arcak-svc_web");
-    scratch.cgroup("arca-fc/ws-0123abcd");
+    scratch.cgroup(&format!("arca-fc/{FC_JAIL}"));
     let host = FakeHost::default().with("arcak-svc", "web", with_pid(running(plain_devices()), 42));
     scratch.process(42, "0::/lxc.payload.arcak-svc_web\n");
     let entries = vec![
@@ -751,7 +903,7 @@ fn a_node_whose_incus_is_not_local_never_reads_this_hosts_cgroups() {
             "ws",
             "workspace",
             None,
-            json!({"backend": {"type": "firecracker", "rootfs": "workspace.ext4"}, "id": "svc_0123abcd"}),
+            json!({"backend": {"type": "firecracker", "rootfs": "workspace.ext4"}, "id": FC_ID}),
         ),
     ];
     let answer = handler_at(&scratch, entries, host, clock(&[AT]), false)
@@ -776,8 +928,9 @@ fn a_node_whose_incus_is_not_local_never_reads_this_hosts_cgroups() {
 fn a_firecracker_replica_reads_its_live_jail_cgroup() {
     let scratch = Scratch::new("firecracker");
     scratch.template("workspace", false);
-    let jail = scratch.cgroup("arca-fc/ws-0123abcd");
-    let backend = json!({"backend": {"type": "firecracker", "rootfs": "workspace.ext4"}, "id": "svc_0123abcd"});
+    let jail = scratch.cgroup(&format!("arca-fc/{FC_JAIL}"));
+    let backend =
+        json!({"backend": {"type": "firecracker", "rootfs": "workspace.ext4"}, "id": FC_ID});
     let entries = vec![service(
         "ws",
         "workspace",
@@ -793,7 +946,7 @@ fn a_firecracker_replica_reads_its_live_jail_cgroup() {
         answer["replicas"][0].clone()
     };
     let row = call();
-    assert_eq!(row["replica"], "ws-0123abcd");
+    assert_eq!(row["replica"], FC_JAIL);
     assert_eq!(row["backend"], "firecracker");
     assert_eq!(row["tenant"], "abcdefgh");
     assert_eq!(row["signals"]["cgroup_memory_psi_some_avg10"]["value"], 2.5);
@@ -828,7 +981,7 @@ fn a_firecracker_jail_that_cannot_be_looked_up_fails_closed() {
     scratch.template("workspace", false);
     // `arca-fc` is a link to a tree that holds a populated jail: the lookup refuses it.
     let elsewhere = Scratch::new("fc-lookup-target");
-    elsewhere.cgroup("arca-fc/ws-0123abcd");
+    elsewhere.cgroup(&format!("arca-fc/{FC_JAIL}"));
     std::os::unix::fs::symlink(
         elsewhere.0.join("cgroup").join("arca-fc"),
         scratch.0.join("cgroup").join("arca-fc"),
@@ -839,7 +992,7 @@ fn a_firecracker_jail_that_cannot_be_looked_up_fails_closed() {
             "ws",
             "workspace",
             None,
-            json!({"backend": {"type": "firecracker", "rootfs": "workspace.ext4"}, "id": "svc_0123abcd"}),
+            json!({"backend": {"type": "firecracker", "rootfs": "workspace.ext4"}, "id": FC_ID}),
         ),
         // No service id, so no jail to look up.
         service(
@@ -998,6 +1151,7 @@ fn a_service_limited_token_reads_no_host_for_an_unlisted_service_or_group() {
         .with("arcak-svc", "web", running(plain_devices()))
         .with("arcak-svc", "api", running(plain_devices()));
     let reads = Arc::clone(&host.reads);
+    let recalls = Arc::new(AtomicUsize::new(0));
     let record = json!({
         "id": format!("grp_{}", "0".repeat(32)), "name": "front", "mode": "active",
         "members": [{"node": node(1).to_hex(), "service": "web"}, {"node": node(2).to_hex(), "service": "web"}],
@@ -1009,7 +1163,14 @@ fn a_service_limited_token_reads_no_host_for_an_unlisted_service_or_group() {
         service("api", "web", None, json!({})),
         entry("group-front", "arca.group", record),
     ];
-    let signals = handler(&scratch, entries, host, clock(&[AT]));
+    let signals = handler_counted(
+        &scratch,
+        entries,
+        host,
+        clock(&[AT]),
+        true,
+        Arc::clone(&recalls),
+    );
     let limited = caller(
         Scope::Viewer,
         Limits {
@@ -1026,15 +1187,36 @@ fn a_service_limited_token_reads_no_host_for_an_unlisted_service_or_group() {
     let absent = refusal("absent");
     assert_eq!(unlisted, absent);
     assert_eq!(unlisted.0, arca_api::refusals::GROUP_NOT_FORMED);
+    // Neither the kernel's journal nor the host is asked of a service the token may not read.
     assert_eq!(reads.load(Ordering::SeqCst), 0);
-    // Naming an unlisted service reads nothing either; the listed one is read once.
+    assert_eq!(recalls.load(Ordering::SeqCst), 0);
+    // Naming an unlisted service reads nothing either; the listed one is recalled once and read before and after its
+    // cgroup.
     let answer = signals.call(json!({"service": "web"}), &limited).unwrap();
     assert_eq!(answer["replicas"], json!([]));
     assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(recalls.load(Ordering::SeqCst), 0);
     let answer = signals.call(json!({}), &limited).unwrap();
     assert_eq!(answer["replicas"].as_array().unwrap().len(), 1);
     assert_eq!(answer["replicas"][0]["service"], "api");
-    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(recalls.load(Ordering::SeqCst), 1);
+    // An allowlist that names no service of this node: no recall and no host read at all, for a group or for every
+    // service.
+    let none = caller(
+        Scope::Viewer,
+        Limits {
+            services: arca_api::limits::ServiceLimit::parse("elsewhere"),
+            ..Limits::default()
+        },
+    );
+    assert!(none.limits.services.is_some());
+    if let Ok(answer) = signals.call(json!({}), &none) {
+        assert_eq!(answer["replicas"], json!([]), "{answer}");
+    }
+    assert!(signals.call(json!({"group": "front"}), &none).is_err());
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(recalls.load(Ordering::SeqCst), 1);
     // A token without a service list still gets the group's own refusal and its member.
     let answer = signals.call(json!({"group": "front"}), &viewer()).unwrap();
     assert_eq!(answer["replicas"][0]["service"], "web");
@@ -1260,6 +1442,7 @@ fn the_mcp_door_binds_a_tenant_token_and_accepts_a_viewer() {
 
 #[test]
 fn cgroup_paths_follow_incus_and_stay_inside_the_tree() {
+    let bridged = |network: &str| (network == "arcabr0").then(|| "bridge".to_string());
     assert_eq!(
         payload_name("default", "web").as_deref(),
         Some("lxc.payload.web")
@@ -1292,6 +1475,12 @@ fn cgroup_paths_follow_incus_and_stay_inside_the_tree() {
         ("0::/lxc.payload.p_web\n0::/lxc.payload.p_web\n", None),
         ("0::/../lxc.payload.p_web\n", None),
         ("0::lxc.payload.p_web\n", None),
+        // Beneath another instance's payload: that instance's process, whatever it names below.
+        ("0::/lxc.payload.p_other/lxc.payload.p_web\n", None),
+        (
+            "0::/a.slice/lxc.payload.p_other/x/lxc.payload.p_web\n",
+            None,
+        ),
         ("4:memory:/lxc.payload.p_web\n", None),
         ("", None),
     ] {
@@ -1301,9 +1490,20 @@ fn cgroup_paths_follow_incus_and_stay_inside_the_tree() {
             "{text:?}"
         );
     }
-    assert_eq!(jail_name("svc_0123abcd").as_deref(), Some("ws-0123abcd"));
-    assert_eq!(jail_name("svc_../x"), None);
-    assert_eq!(jail_name("0123"), None);
+    assert_eq!(jail_name(FC_ID).as_deref(), Some(FC_JAIL));
+    // Only the form `arca-fc-helper` creates: 32 lower-case hex digits.
+    for id in [
+        "svc_../x",
+        "0123",
+        "svc_0123abcd",
+        "svc_",
+        "svc_0123456789ABCDEF0123456789abcdef",
+        "svc_0123456789abcdef0123456789abcdef0",
+        "svc_0123456789abcdef0123456789abcdeg",
+        "0123456789abcdef0123456789abcdef",
+    ] {
+        assert_eq!(jail_name(id), None, "{id}");
+    }
     // A record missing any of what a real answer has verifies nothing.
     for key in [
         "status",
@@ -1315,22 +1515,41 @@ fn cgroup_paths_follow_incus_and_stay_inside_the_tree() {
     ] {
         let mut row = running(json!({}));
         row.as_object_mut().unwrap().remove(key);
-        assert_eq!(HostInstance::from_row(&row), None, "{key}");
+        assert_eq!(HostInstance::from_row(&row, &bridged), None, "{key}");
     }
     let mut row = with_pid(running(json!({})), 9);
     row["config"]["volatile.uuid"] = json!("u");
     row["config"][KERNEL_ENTRY_KEY] = json!("service-web");
+    row["config"]["raw.lxc"] = json!("lxc.no_new_privs=1");
     assert_eq!(
-        HostInstance::from_row(&row),
+        HostInstance::from_row(&row, &bridged),
         Some(HostInstance {
             live: true,
             kind: "container".into(),
             uuid: Some("u".into()),
             entry: Some("service-web".into()),
+            placed_here: true,
             accelerator_free: true,
+            raw_lxc: Some("lxc.no_new_privs=1".into()),
             pid: Some(9),
         })
     );
+    // A standalone daemon says `none`, or nothing; a cluster member's name is another machine's placement.
+    for (location, here) in [
+        (json!("none"), true),
+        (json!(""), true),
+        (Value::Null, true),
+        (json!("node2"), false),
+        (json!(7), false),
+    ] {
+        let mut row = running(json!({}));
+        row["location"] = location.clone();
+        assert_eq!(
+            HostInstance::from_row(&row, &bridged).map(|h| h.placed_here),
+            Some(here),
+            "{location}"
+        );
+    }
     for (status, live) in [
         ("Running", true),
         ("Ready", true),
@@ -1339,13 +1558,453 @@ fn cgroup_paths_follow_incus_and_stay_inside_the_tree() {
         ("Error", false),
     ] {
         assert_eq!(
-            HostInstance::from_row(&with_status(running(json!({})), status)).map(|h| h.live),
+            HostInstance::from_row(&with_status(running(json!({})), status), &bridged)
+                .map(|h| h.live),
             Some(live),
             "{status}"
         );
     }
     assert_eq!(
-        HostInstance::from_row(&with_pid(running(json!({})), 0)).and_then(|h| h.pid),
+        HostInstance::from_row(&with_pid(running(json!({})), 0), &bridged).and_then(|h| h.pid),
         None
+    );
+}
+
+/// One container `name`'s answer row, from a handler over the one service and `host`.
+fn one_row(scratch: &Scratch, name: &str, host: FakeHost) -> Value {
+    let answer = handler(
+        scratch,
+        vec![service(name, "web", None, json!({}))],
+        host,
+        clock(&[AT]),
+    )
+    .call(json!({}), &viewer())
+    .unwrap();
+    conforming(&answer);
+    answer["replicas"][0].clone()
+}
+
+#[test]
+fn an_instance_a_cluster_places_on_another_member_is_never_read_here() {
+    let scratch = Scratch::new("location");
+    scratch.template("web", false);
+    scratch.cgroup("lxc.payload.arcak-svc_web");
+    // The contacted daemon is local, but it forwarded the request: the process id is another member's.
+    let mut row = running(plain_devices());
+    row["location"] = json!("node2");
+    let forwarded = one_row(
+        &scratch,
+        "web",
+        FakeHost::default().with("arcak-svc", "web", row),
+    );
+    assert_missing(&forwarded, &CGROUP_SIGNALS, "no_trusted_source");
+    assert_missing(&forwarded, &["kv_cache_usage_pct"], "no_trusted_source");
+    // A standalone daemon answers `none`: read as before.
+    let mut row = running(plain_devices());
+    row["location"] = json!("none");
+    let standalone = one_row(
+        &scratch,
+        "web",
+        FakeHost::default().with("arcak-svc", "web", row),
+    );
+    assert_eq!(
+        standalone["signals"]["cgroup_memory_psi_some_avg10"]["value"],
+        2.5
+    );
+    assert_eq!(
+        standalone["signals"]["kv_cache_usage_pct"]["status"],
+        "not_applicable"
+    );
+}
+
+#[test]
+fn without_a_process_id_from_incus_no_cgroup_is_owned() {
+    let scratch = Scratch::new("no-pid");
+    scratch.template("web", false);
+    // The payload cgroup exists by its name, and still proves nothing without the host's process in it.
+    scratch.cgroup("lxc.payload.arcak-svc_web");
+    for row in [
+        without_pid(running(plain_devices())),
+        with_pid(running(plain_devices()), 0),
+    ] {
+        let answer = one_row(
+            &scratch,
+            "web",
+            FakeHost::default().with("arcak-svc", "web", row),
+        );
+        assert_missing(&answer, &CGROUP_SIGNALS, "no_trusted_source");
+        assert_missing(&answer, &["kv_cache_usage_pct"], "no_trusted_source");
+    }
+    // A process id whose `/proc` entry is gone: no ownership either.
+    let answer = one_row(
+        &scratch,
+        "web",
+        FakeHost::default().with(
+            "arcak-svc",
+            "web",
+            with_pid(running(plain_devices()), 31_337),
+        ),
+    );
+    assert_missing(&answer, &CGROUP_SIGNALS, "no_trusted_source");
+}
+
+#[test]
+fn a_process_beneath_another_instances_payload_is_not_this_ones() {
+    let scratch = Scratch::new("foreign-outer");
+    scratch.template("web", false);
+    // A reused process id now in another instance's payload, below which a cgroup happens to carry this one's name.
+    scratch.cgroup("lxc.payload.arcak-svc_other/lxc.payload.arcak-svc_web");
+    scratch.cgroup("lxc.payload.arcak-svc_web");
+    scratch.process(
+        900,
+        "0::/lxc.payload.arcak-svc_other/lxc.payload.arcak-svc_web\n",
+    );
+    let answer = one_row(
+        &scratch,
+        "web",
+        FakeHost::default().with("arcak-svc", "web", with_pid(running(plain_devices()), 900)),
+    );
+    assert_missing(&answer, &CGROUP_SIGNALS, "no_trusted_source");
+    assert_missing(&answer, &["kv_cache_usage_pct"], "no_trusted_source");
+}
+
+/// `/proc/<pid>/stat` with the start time `start`, and a command that holds a space and a parenthesis.
+fn stat(pid: u32, start: u64) -> String {
+    format!(
+        "{pid} (my (init) x) S 1 {pid} {pid} 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 {start} 1000 10 18446744073709551615\n"
+    )
+}
+
+#[test]
+fn an_instance_that_changes_across_its_read_yields_no_trusted_source() {
+    let scratch = Scratch::new("recheck");
+    scratch.template("web", false);
+    scratch.cgroup("lxc.payload.arcak-svc_web");
+    let cgroup = "0::/lxc.payload.arcak-svc_web\n";
+    for pid in [700, 701] {
+        scratch.process(pid, cgroup);
+    }
+    let first = with_pid(running(plain_devices()), 700);
+    // Recreated under the same name while its cgroup was read: another UUID, another process, another type, another
+    // entry mark, or a device added.
+    let mut recreated = first.clone();
+    recreated["config"]["volatile.uuid"] = json!("uuid-of-another-create");
+    let moved = with_pid(running(plain_devices()), 701);
+    let mut retyped = first.clone();
+    retyped["type"] = json!("virtual-machine");
+    let mut remarked = first.clone();
+    remarked["config"][KERNEL_ENTRY_KEY] = json!("service-someone-else");
+    let mut gpu = with_pid(running(plain_devices()), 700);
+    gpu["devices"]["gpu"] = json!({"type": "gpu"});
+    gpu["expanded_devices"]["gpu"] = json!({"type": "gpu"});
+    for (what, later) in [
+        ("recreated", recreated),
+        ("moved", moved),
+        ("retyped", retyped),
+        ("remarked", remarked),
+        ("gpu", gpu),
+    ] {
+        let host = FakeHost::default()
+            .with("arcak-svc", "web", first.clone())
+            .later("arcak-svc", "web", later);
+        let answer = one_row(&scratch, "web", host);
+        assert_missing(&answer, &CGROUP_SIGNALS, "no_trusted_source");
+        assert_missing(&answer, &["kv_cache_usage_pct"], "no_trusted_source");
+        let _ = what;
+    }
+    // Unchanged: read as before.
+    let answer = one_row(
+        &scratch,
+        "web",
+        FakeHost::default().with("arcak-svc", "web", first.clone()),
+    );
+    assert_eq!(
+        answer["signals"]["cgroup_memory_psi_some_avg10"]["value"],
+        2.5
+    );
+}
+
+#[test]
+fn a_process_id_reused_across_the_read_yields_no_trusted_source() {
+    let scratch = Scratch::new("pid-reuse");
+    scratch.template("web", false);
+    scratch.cgroup("lxc.payload.arcak-svc_web");
+    scratch.process(800, "0::/lxc.payload.arcak-svc_web\n");
+    let stat_path = scratch.0.join("proc/800/stat");
+    fs::write(&stat_path, stat(800, 4_242)).unwrap();
+    let row = with_pid(running(plain_devices()), 800);
+    // Steady: the start time reads the same before and after.
+    let answer = one_row(
+        &scratch,
+        "web",
+        FakeHost::default().with("arcak-svc", "web", row.clone()),
+    );
+    assert_eq!(
+        answer["signals"]["cgroup_memory_psi_some_avg10"]["value"],
+        2.5
+    );
+    assert_eq!(
+        answer["signals"]["kv_cache_usage_pct"]["status"],
+        "not_applicable"
+    );
+    // The process ended and its id went to a later process while the cgroup was read.
+    let reused = stat_path.clone();
+    let host = FakeHost::default()
+        .with("arcak-svc", "web", row.clone())
+        .on_read(move |_, before| {
+            if before == 1 {
+                fs::write(&reused, stat(800, 9_999)).unwrap();
+            }
+        });
+    let answer = one_row(&scratch, "web", host);
+    assert_missing(&answer, &CGROUP_SIGNALS, "no_trusted_source");
+    assert_missing(&answer, &["kv_cache_usage_pct"], "no_trusted_source");
+    // A stat the host cannot parse proves nothing.
+    fs::write(&stat_path, "800 (init S 1\n").unwrap();
+    let answer = one_row(
+        &scratch,
+        "web",
+        FakeHost::default().with("arcak-svc", "web", row),
+    );
+    assert_missing(&answer, &CGROUP_SIGNALS, "no_trusted_source");
+    assert_eq!(start_time(&stat(1, 77)), Some(77));
+}
+
+#[test]
+fn only_a_software_nic_and_a_legal_disk_shape_leave_kv_not_applicable() {
+    let scratch = Scratch::new("nic-disk");
+    let with = |extra: Value| {
+        let mut devices = plain_devices();
+        for (key, value) in extra.as_object().cloned().unwrap() {
+            devices[key] = value;
+        }
+        running(devices)
+    };
+    let vm = |extra: Value| {
+        let mut row = with(extra);
+        row["type"] = json!("virtual-machine");
+        row
+    };
+    let rows: Vec<(&str, Value, bool, bool)> = vec![
+        // (name, row, a virtual machine, KV not applicable)
+        (
+            "bridged",
+            with(json!({"eth1": {"type": "nic", "nictype": "bridged", "parent": "br0"}})),
+            false,
+            true,
+        ),
+        (
+            "routed",
+            with(json!({"eth1": {"type": "nic", "nictype": "routed"}})),
+            false,
+            true,
+        ),
+        (
+            "macvlan",
+            with(json!({"eth1": {"type": "nic", "nictype": "macvlan", "parent": "eno1"}})),
+            false,
+            true,
+        ),
+        (
+            "ipvlan",
+            with(json!({"eth1": {"type": "nic", "nictype": "ipvlan", "parent": "eno1"}})),
+            false,
+            true,
+        ),
+        (
+            "ovnnet",
+            with(json!({"eth1": {"type": "nic", "network": "ovn0"}})),
+            false,
+            true,
+        ),
+        (
+            "physical",
+            with(json!({"eth1": {"type": "nic", "nictype": "physical", "parent": "eno2"}})),
+            false,
+            false,
+        ),
+        (
+            "sriov",
+            vm(json!({"eth1": {"type": "nic", "nictype": "sriov", "parent": "eno3"}})),
+            true,
+            false,
+        ),
+        (
+            "sriovnet",
+            vm(json!({"eth1": {"type": "nic", "network": "vfs"}})),
+            true,
+            false,
+        ),
+        (
+            "physnet",
+            with(json!({"eth1": {"type": "nic", "network": "uplink"}})),
+            false,
+            false,
+        ),
+        (
+            "unknownnet",
+            with(json!({"eth1": {"type": "nic", "network": "unread"}})),
+            false,
+            false,
+        ),
+        (
+            "notype",
+            with(json!({"eth1": {"type": "nic", "parent": "br0"}})),
+            false,
+            false,
+        ),
+        (
+            "oddtype",
+            with(json!({"eth1": {"type": "nic", "nictype": "p2p-accel"}})),
+            false,
+            false,
+        ),
+        (
+            "both",
+            with(json!({"eth1": {"type": "nic", "nictype": "bridged", "network": "arcabr0"}})),
+            false,
+            false,
+        ),
+        // A virtual machine's generated configuration drive, with no pool: Incus's own.
+        (
+            "vmdrive",
+            vm(json!({"config": {"type": "disk", "source": "cloud-init:config"}})),
+            true,
+            true,
+        ),
+        (
+            "vmagent",
+            vm(json!({"agent": {"type": "disk", "source": "agent:config"}})),
+            true,
+            true,
+        ),
+        // The same on a container, or with a pool: not a shape Incus generates.
+        (
+            "ctdrive",
+            with(json!({"config": {"type": "disk", "source": "cloud-init:config"}})),
+            false,
+            false,
+        ),
+        (
+            "pooldrive",
+            vm(json!({"config": {"type": "disk", "source": "agent:config", "pool": "default"}})),
+            true,
+            false,
+        ),
+        // A pooled disk off the root that names no volume, a root with a source, an empty pool.
+        (
+            "nosource",
+            with(json!({"data": {"type": "disk", "pool": "default", "path": "/data"}})),
+            false,
+            false,
+        ),
+        (
+            "rootsource",
+            with(
+                json!({"root": {"type": "disk", "path": "/", "pool": "default", "source": "vol"}}),
+            ),
+            false,
+            false,
+        ),
+        (
+            "emptypool",
+            with(json!({"data": {"type": "disk", "pool": "", "source": "data", "path": "/data"}})),
+            false,
+            false,
+        ),
+        (
+            "nopool",
+            with(json!({"root": {"type": "disk", "path": "/"}})),
+            false,
+            false,
+        ),
+        (
+            "emptysource",
+            with(json!({"data": {"type": "disk", "pool": "default", "source": "", "path": "/d"}})),
+            false,
+            false,
+        ),
+    ];
+    let mut host = FakeHost::default()
+        .network("ovn0", "ovn")
+        .network("vfs", "sriov")
+        .network("uplink", "physical");
+    let mut entries = Vec::new();
+    for (name, row, is_vm, _) in &rows {
+        scratch.cgroup(&format!("lxc.payload.arcak-svc_{name}"));
+        host = host.with("arcak-svc", name, row.clone());
+        let extra = if *is_vm {
+            json!({"vm": {"rootSize": "20GiB"}})
+        } else {
+            json!({})
+        };
+        entries.push(service(name, "web", None, extra));
+    }
+    let answer = handler(&scratch, entries, host, clock(&[AT]))
+        .call(json!({}), &viewer())
+        .unwrap();
+    conforming(&answer);
+    for row in answer["replicas"].as_array().unwrap() {
+        let name = row["service"].as_str().unwrap();
+        let (_, _, _, plain) = rows.iter().find(|(n, ..)| *n == name).unwrap();
+        let kv = &row["signals"]["kv_cache_usage_pct"];
+        if *plain {
+            assert_eq!(kv["status"], "not_applicable", "{name}: {row}");
+        } else {
+            assert_eq!(kv["status"], "missing", "{name}: {row}");
+            assert_eq!(kv["reason"], "no_trusted_source", "{name}: {row}");
+        }
+    }
+}
+
+#[test]
+fn kv_stays_missing_while_the_services_config_may_be_ahead_of_its_process() {
+    let scratch = Scratch::new("unsettled");
+    scratch.template("web", false);
+    for name in ["busy", "drifted", "steady"] {
+        scratch.cgroup(&format!("lxc.payload.arcak-svc_{name}"));
+    }
+    // `drifted`'s instance no longer carries the raw LXC its record applies: an edit not booted yet.
+    let host = FakeHost::default()
+        .with("arcak-svc", "busy", running(plain_devices()))
+        .with("arcak-svc", "drifted", running(plain_devices()))
+        .with("arcak-svc", "steady", running(plain_devices()));
+    let entries = vec![
+        service("busy", "web", None, json!({})),
+        service("drifted", "web", None, json!({"noNewPrivileges": true})),
+        service("steady", "web", None, json!({})),
+    ];
+    let signals = handler(&scratch, entries, host, clock(&[AT]));
+    // An update or reconfigure of `busy` is running (or a plan for it is pending).
+    let busy = EntryId(crate::service::entry_id(None, "busy"));
+    let recall = Arc::clone(&signals.recall);
+    let signals = ReplicaSignals {
+        recall: Arc::new(move |entry: &EntryId, instance: &str| {
+            let mut recorded = recall(entry, instance)?;
+            recorded.unsettled = *entry == busy;
+            Ok(recorded)
+        }),
+        ..signals
+    };
+    let answer = signals.call(json!({}), &viewer()).unwrap();
+    conforming(&answer);
+    let by_name = |name: &str| {
+        answer["replicas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["service"] == name)
+            .unwrap()
+            .clone()
+    };
+    for name in ["busy", "drifted"] {
+        let row = by_name(name);
+        assert_missing(&row, &["kv_cache_usage_pct"], "no_trusted_source");
+        // The host's own figures are still read.
+        assert_eq!(row["signals"]["cgroup_memory_psi_some_avg10"]["value"], 2.5);
+    }
+    assert_eq!(
+        by_name("steady")["signals"]["kv_cache_usage_pct"]["status"],
+        "not_applicable"
     );
 }

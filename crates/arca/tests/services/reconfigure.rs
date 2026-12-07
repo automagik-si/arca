@@ -1049,3 +1049,90 @@ fn hung(
     assert!(exec.hung(&target));
     (exec, target)
 }
+
+/// The approved call's arguments, as the MCP door checks them against `service_reconfigure`'s published schema.
+fn conforms_to_the_door(action: &str, proposed: &Value) {
+    let mut args = proposed["args"].clone();
+    args["approval"] = json!("a one-shot grant");
+    let verb = arca_api::verb(action).expect("a published verb");
+    arca_api::conforms(&(verb.params)(), &args)
+        .unwrap_or_else(|why| panic!("{action} args do not conform: {why}: {args}"));
+}
+
+#[test]
+fn a_templates_inference_marker_is_a_card_row_and_is_recorded_both_ways() {
+    let key = common::SkKey::from_seed(61);
+    let rig = node(&key);
+    assert_eq!(rig.service_config("app").inference, Some(false));
+    for (from, to) in [(false, true), (true, false)] {
+        let mut template = first_template();
+        template["inference"] = json!(to);
+        rig.template("app", template);
+        let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+        assert_eq!(
+            proposed["args"]["changes"],
+            json!({ "inference": { "from": from, "to": to } }),
+            "{proposed}"
+        );
+        conforms_to_the_door("service_reconfigure", &proposed);
+        let details = &proposed["details"];
+        assert_eq!(
+            row(details, "Changes"),
+            Some("whether it is an inference engine")
+        );
+        let words = row(details, "Inference engine").expect("an inference row");
+        assert!(
+            words.starts_with(if to { "yes:" } else { "no:" }),
+            "{words}"
+        );
+        assert!(words.contains("KV-cache"), "{words}");
+        let summary = proposed["summary"].as_str().expect("a summary");
+        assert!(!summary.contains("no change"), "{summary}");
+        let done = approve_and_run(&rig, &key, &proposed).expect("the approved reconfigure runs");
+        assert_eq!(done["reconfigured"], true, "{done}");
+        assert_eq!(
+            done["changes"]["inference"],
+            json!({ "from": from, "to": to })
+        );
+        assert_eq!(rig.service_config("app").inference, Some(to));
+    }
+    let journal = fs::read_to_string(rig.dir.join("service-updates.jsonl")).expect("the journal");
+    assert!(journal.contains("\"inference\":true"), "{journal}");
+}
+
+#[test]
+fn an_older_record_is_reconfigured_to_record_its_marker_alone_and_never_off_the_card() {
+    let key = common::SkKey::from_seed(62);
+    let rig = node(&key);
+    rig.forget_inference("app");
+    // Nothing else differs: the card records the marker alone, `from` null.
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    assert_eq!(
+        proposed["args"]["changes"],
+        json!({ "inference": { "from": null, "to": false } }),
+        "{proposed}"
+    );
+    conforms_to_the_door("service_reconfigure", &proposed);
+    let words = row(&proposed["details"], "Inference engine").expect("an inference row");
+    assert!(words.contains("not recorded"), "{words}");
+    let done = approve_and_run(&rig, &key, &proposed).expect("the approved reconfigure runs");
+    assert_eq!(done["reconfigured"], true, "{done}");
+    assert_eq!(rig.service_config("app").inference, Some(false));
+    let again = propose(&rig, json!({ "name": "app" })).expect("a second proposal");
+    assert_eq!(again["args"]["changes"], json!({}));
+
+    // With other changes too, the marker an older record takes is on the card beside them, never written silently.
+    rig.forget_inference("app");
+    let mut template = second_template();
+    template["inference"] = json!(true);
+    rig.template("app", template);
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    assert_eq!(
+        proposed["args"]["changes"]["inference"],
+        json!({ "from": null, "to": true }),
+        "{proposed}"
+    );
+    conforms_to_the_door("service_reconfigure", &proposed);
+    approve_and_run(&rig, &key, &proposed).expect("the approved reconfigure runs");
+    assert_eq!(rig.service_config("app").inference, Some(true));
+}

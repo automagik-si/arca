@@ -7572,13 +7572,17 @@ fn template_changes_schema(who: &str) -> Value {
                 }
             },
             "environment": { "items": { "type": "object" }, "type": "array" },
+            "inference": params(vec![
+                ("from", true, nullable(boolean())),
+                ("to", true, boolean())
+            ]),
             "noNewPrivileges": { "type": "object" },
             "ports": { "type": "object" },
             "rawLxc": { "type": "object" },
             "runTmpfs": { "type": "object" },
             "secrets": { "items": { "type": "object" }, "type": "array" }
         },
-        "description": format!("The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {{from, to}} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({{from, to}} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). {who}"),
+        "description": format!("The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {{from, to}} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({{from, to}} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). {who}"),
         "type": "object"
     })
 }

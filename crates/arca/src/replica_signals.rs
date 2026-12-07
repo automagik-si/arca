@@ -5,33 +5,41 @@
 //! carries a figure (the params are closed), and nothing is read from inside a guest or asked of an engine, so a
 //! tenant's code cannot inflate or deflate what a supervisor reads.
 //!
-//! - The host's cgroup tree is read only while the node's metrics source is a settled local Incus daemon (the same gate
-//!   as the GPU and function runners). With a remote Incus, or Arca in a container, this machine's `/sys/fs/cgroup` is
-//!   not the replica's host, and every cgroup signal is `missing` with `no_trusted_source`.
+//! - The host's cgroup tree is read only while the node's metrics source is affirmatively this machine: explicit config
+//!   or the Incus server's name matching the local host name, never the socket-path guess a host socket mounted in a
+//!   container also passes. With a remote Incus, or Arca in a container, this machine's `/sys/fs/cgroup` is not the
+//!   replica's host, and every cgroup signal is `missing` with `no_trusted_source`.
 //! - An Incus instance counts only when it is the one Arca recorded: its type is the service's backend, its
-//!   `volatile.uuid` is the UUID of the kernel's own journaled create, and it carries the kernel's entry mark. A
-//!   recreated or foreign instance under the same name yields `no_trusted_source`.
+//!   `volatile.uuid` is the UUID of the kernel's own journaled create, it carries the kernel's entry mark, and Incus
+//!   places it on this server (no cluster member in its `location`, since a clustered daemon forwards the request and
+//!   answers with another member's process id). A recreated, foreign or forwarded instance yields `no_trusted_source`.
 //! - `cgroup_memory_psi_some_avg10`, `replica_rss_watermark_ratio`, `cgroup_cpu_throttled_ratio`: the replica's cgroup.
-//!   For an Incus instance it is resolved from the host's `/proc/<pid>/cgroup` of the instance's process (a nested
-//!   systemd payload or a virtual machine's QEMU included), and kept only when that path holds the instance's own
-//!   `lxc.payload.<project>_<name>` component (`lxc.payload.<name>` in `default`); a shared or unresolved cgroup is
-//!   `no_trusted_source`. Without a process id the top-level payload cgroup is read. A Firecracker jail's is
-//!   `arca-fc/ws-<id>`. Every directory and file is opened beneath the pinned root without following a link
-//!   ([`crate::cgroup_tree`]).
+//!   For an Incus instance it is resolved only from the host's `/proc/<pid>/cgroup` of the process id Incus gives (a
+//!   nested systemd payload or a virtual machine's QEMU included), and kept only when that path's outermost
+//!   `lxc.payload.*` component is the instance's own `lxc.payload.<project>_<name>` (`lxc.payload.<name>` in `default`).
+//!   No process id, a shared or unresolved cgroup, or a payload nested beneath another instance's is
+//!   `no_trusted_source`. The process directory is held open across the read, and the instance is read again from
+//!   Incus after it: a different UUID, entry mark, type, process id or process start time (`/proc/<pid>/stat`, when the
+//!   host has it) means another incarnation was read, and every signal is `no_trusted_source`. A Firecracker jail's
+//!   cgroup is `arca-fc/ws-<32 hex digits>`, opened beneath the one root handle whose `cgroup.controllers` was checked.
+//!   Every directory and file is opened beneath the pinned root without following a link ([`crate::cgroup_tree`]).
 //! - `kv_cache_usage_pct`: never measured, since the host cannot check an engine's KV occupancy (a fixed KV arena holds
 //!   the same VRAM whether it is full or empty). It is `not_applicable` only when the host verifies the replica cannot
-//!   hold one: the service's record says its approved template is not `inference`, and either its bound Incus instance
-//!   has complete and consistent device records with no GPU, passthrough, host-path disk or raw LXC/QEMU configuration,
-//!   or its Firecracker jail is verified live on this host's cgroup tree. Anything else is `missing`.
+//!   hold one: the service's record says its approved template is not `inference`, no update or reconfigure of it is
+//!   running and no plan for it is pending, and either its bound Incus instance has complete and consistent device
+//!   records with no GPU, passthrough, hardware NIC, host-path or malformed disk, or raw LXC/QEMU configuration beyond
+//!   what the record applies, or its Firecracker jail is verified live on this host's cgroup tree. Anything else is
+//!   `missing`.
 //! - `prefix_cache_hit_ratio`: always `missing` with `no_trusted_source`. Neither routing nor TTFT proves a hit.
 //! - `replica_drain_state`: `missing` with `no_trusted_source`. It comes from the kernel's lifecycle drain record, which
 //!   Slice E5 adds; process liveness is not a drain state.
 //!
-//! Every row is read first; then one clock reading, taken after all of the host I/O, ages each row. A row older than the
-//! staleness bound (15 s by default), or stamped after that reading, has every observed signal `missing` with `stale`,
-//! `kv_cache_usage_pct` and `replica_drain_state` included.
+//! The service records are read and stamped first, before any host I/O; then every row is read; then one clock
+//! reading, taken after all of the host I/O, ages each row. A row whose host reading is older than the staleness bound
+//! (15 s by default), or stamped after that reading, has every observed signal `missing` with `stale`,
+//! `kv_cache_usage_pct` and `replica_drain_state` included. `kv_cache_usage_pct` is aged from the older of its host
+//! reading and the service record it classifies, so a late row never carries an old classification as fresh.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -71,6 +79,10 @@ const PLAIN_DEVICE_TYPES: [&str; 4] = ["disk", "nic", "proxy", "none"];
 /// The disk sources Incus generates itself for a virtual machine's configuration drives: no host path behind them.
 const GENERATED_DISK_SOURCES: [&str; 2] = ["cloud-init:config", "agent:config"];
 
+/// The NIC types that are software alone: no host device is handed to the replica. `physical` and `sriov` (a VF passed
+/// through with VFIO to a virtual machine) are not, and neither is a type Arca does not know.
+const SOFTWARE_NIC_TYPES: [&str; 5] = ["bridged", "ovn", "routed", "macvlan", "ipvlan"];
+
 /// The one `raw.lxc` line that cannot hand the replica anything: Arca's own `no_new_privs`.
 const NO_NEW_PRIVS: &str = "lxc.no_new_privs=1";
 
@@ -87,9 +99,15 @@ pub struct HostInstance {
     pub uuid: Option<String>,
     /// The kernel's entry mark in its own config.
     pub entry: Option<String>,
+    /// Incus answers for it from this server: its `location` is absent, empty or `none` (a daemon that is not
+    /// clustered). A member's name means a clustered daemon may have forwarded the request to the machine that runs it.
+    pub placed_here: bool,
     /// Its device and config records are complete and consistent and hold no accelerator: each device is a plain type,
-    /// every disk is a managed storage volume, and no `raw.*` key adds configuration Incus does not model.
+    /// each NIC is software alone, every disk is a legal root disk, managed volume or a virtual machine's generated
+    /// drive, and no `raw.*` key adds configuration Incus does not model.
     pub accelerator_free: bool,
+    /// The `raw.lxc` of its own config, as Arca applies it from the service's record.
+    pub raw_lxc: Option<String>,
     /// The process id of its init (a container) or its QEMU (a virtual machine), when Incus gives one.
     pub pid: Option<u32>,
 }
@@ -97,8 +115,12 @@ pub struct HostInstance {
 impl HostInstance {
     /// The instance object Incus answers for `GET /1.0/instances/<name>?recursion=1`. `None` when its status, type,
     /// config, expanded config, devices or expanded devices are missing, which a real answer always has: a record the
-    /// host cannot read verifies nothing.
-    pub fn from_row(row: &Value) -> Option<HostInstance> {
+    /// host cannot read verifies nothing. `network_type` is the Incus type of a managed network by name (`bridge`,
+    /// `ovn`, `macvlan`, `sriov`, `physical`), or `None` when it cannot be read.
+    pub fn from_row(
+        row: &Value,
+        network_type: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<HostInstance> {
         let status = row.get("status")?.as_str()?;
         let kind = row.get("type")?.as_str()?;
         let config = row.get("config")?.as_object()?;
@@ -106,15 +128,24 @@ impl HostInstance {
         let devices = row.get("devices")?.as_object()?;
         let expanded_devices = row.get("expanded_devices")?.as_object()?;
         let text = |key: &str| config.get(key).and_then(Value::as_str).map(str::to_string);
+        let vm = kind == "virtual-machine";
         Some(HostInstance {
             live: matches!(status, "Running" | "Ready"),
             kind: kind.to_string(),
             uuid: text("volatile.uuid"),
             entry: text(KERNEL_ENTRY_KEY),
+            placed_here: match row.get("location") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(location)) => location.is_empty() || location == "none",
+                Some(_) => false,
+            },
             accelerator_free: devices_consistent(devices, expanded_devices)
-                && expanded_devices.values().all(plain_device)
+                && expanded_devices
+                    .values()
+                    .all(|device| plain_device(device, vm, network_type))
                 && plain_config(config)
                 && plain_config(expanded_config),
+            raw_lxc: text("raw.lxc"),
             pid: row
                 .get("state")
                 .and_then(|state| state.get("pid"))
@@ -122,6 +153,19 @@ impl HostInstance {
                 .filter(|pid| *pid > 0)
                 .and_then(|pid| u32::try_from(pid).ok()),
         })
+    }
+
+    /// The same incarnation as `other`, as far as Incus can tell: its UUID, entry mark, type, placement, process id,
+    /// raw LXC and device verdict are unchanged. Running and Ready count alike.
+    fn same_incarnation(&self, other: &HostInstance) -> bool {
+        self.kind == other.kind
+            && self.uuid == other.uuid
+            && self.entry == other.entry
+            && self.placed_here == other.placed_here
+            && self.pid == other.pid
+            && self.raw_lxc == other.raw_lxc
+            && self.accelerator_free == other.accelerator_free
+            && self.live == other.live
     }
 }
 
@@ -148,35 +192,60 @@ fn plain_config(config: &Map<String, Value>) -> bool {
     })
 }
 
-/// A device that cannot hand an accelerator to the instance.
-fn plain_device(device: &Value) -> bool {
+/// A device that cannot hand an accelerator to the instance. `vm` is whether the instance is a virtual machine.
+fn plain_device(device: &Value, vm: bool, network_type: &dyn Fn(&str) -> Option<String>) -> bool {
     let kind = device.get("type").and_then(Value::as_str);
     if !kind.is_some_and(|kind| PLAIN_DEVICE_TYPES.contains(&kind)) {
         return false;
     }
-    if kind != Some("disk") {
-        return true;
-    }
-    // A disk is a managed storage volume (a pool, and a volume name as its source if any) or a drive Incus generates.
-    // A host path of any kind (`/`, `/dev/...`, `/srv/...`) or a source that is not a string could pass a device in.
-    match device.get("source") {
-        Some(Value::String(source)) if GENERATED_DISK_SOURCES.contains(&source.as_str()) => true,
-        None => managed_pool(device),
-        Some(Value::String(source)) => {
-            managed_pool(device)
-                && !source.is_empty()
-                && !source.starts_with('/')
-                && !source.contains(':')
-        }
-        Some(_) => false,
+    match kind {
+        Some("disk") => plain_disk(device, vm),
+        Some("nic") => nic_type(device, network_type)
+            .is_some_and(|nictype| SOFTWARE_NIC_TYPES.contains(&nictype.as_str())),
+        _ => true,
     }
 }
 
-fn managed_pool(device: &Value) -> bool {
-    device
-        .get("pool")
+/// The NIC's type: its own `nictype`, or the one its managed `network` gives (`bridge` is `bridged`; `ovn` and
+/// `macvlan` keep their names). `None` when it names both, neither, or a network that cannot be read or whose type
+/// hands the replica a host device (`sriov`, `physical`).
+fn nic_type(device: &Value, network_type: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    match (device.get("nictype"), device.get("network")) {
+        (Some(Value::String(nictype)), None) => Some(nictype.clone()),
+        (None, Some(Value::String(network))) if !network.is_empty() => {
+            match network_type(network)?.as_str() {
+                "bridge" => Some("bridged".to_string()),
+                "ovn" => Some("ovn".to_string()),
+                "macvlan" => Some("macvlan".to_string()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A disk of one of the shapes Incus gives a replica without a host path: the root disk (`path` `/`, a pool, no
+/// source), a managed storage volume (a pool and a volume name as its source), or a virtual machine's configuration
+/// drive Incus generates (no pool). A host path of any kind (`/`, `/dev/...`, `/srv/...`), a source that is not a
+/// string, a pooled disk with no source off the root, or a generated drive on a container is refused.
+fn plain_disk(device: &Value, vm: bool) -> bool {
+    let pool = device.get("pool");
+    let pooled = pool
         .and_then(Value::as_str)
-        .is_some_and(|pool| !pool.is_empty())
+        .is_some_and(|pool| !pool.is_empty());
+    let root = device.get("path").and_then(Value::as_str) == Some("/");
+    match device.get("source") {
+        None => pooled && root,
+        // The root disk is the pool's own instance volume: one that names a source is not that shape.
+        Some(_) if root => false,
+        Some(Value::String(source)) if GENERATED_DISK_SOURCES.contains(&source.as_str()) => {
+            vm && pool.is_none()
+        }
+        Some(Value::String(source)) => {
+            pooled && !source.is_empty() && !source.contains('/') && !source.contains(':')
+        }
+        Some(_) => false,
+    }
 }
 
 /// The host's record of instances. A test supplies its own.
@@ -199,7 +268,18 @@ impl HostInstances for IncusInstances {
                 "/1.0/instances/{name}?project={project}&recursion=1"
             ))
             .ok()?;
-        HostInstance::from_row(&row)
+        let network_type = |network: &str| -> Option<String> {
+            if !plain_name(network) {
+                return None;
+            }
+            self.0
+                .get(&format!("/1.0/networks/{network}?project={project}"))
+                .ok()?
+                .get("type")?
+                .as_str()
+                .map(str::to_string)
+        };
+        HostInstance::from_row(&row, &network_type)
     }
 }
 
@@ -207,12 +287,23 @@ impl HostInstances for IncusInstances {
 pub struct NodeRecords {
     pub entries: Vec<Entry>,
     pub node: NodeId,
-    /// The UUID of each service's instance, by entry id, from the kernel's own journaled create.
-    pub uuids: BTreeMap<EntryId, String>,
 }
 
 /// The node's records, read once per call.
 pub type Records = Arc<dyn Fn() -> Result<NodeRecords, CallError> + Send + Sync>;
+
+/// What the kernel holds now of one service that a call selected.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recorded {
+    /// The UUID of its instance, from the kernel's own journaled create.
+    pub uuid: Option<String>,
+    /// An update or reconfigure of it is running, or a plan for it is pending: the instance's config may be ahead of
+    /// what its running process booted with.
+    pub unsettled: bool,
+}
+
+/// [`Recorded`] of the service entry and its instance name, asked only for the services a call answers for.
+pub type Recall = Arc<dyn Fn(&EntryId, &str) -> Result<Recorded, CallError> + Send + Sync>;
 
 /// This host's own cgroup and process trees, or `None` when they are not the replicas' host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +318,7 @@ pub type Locality = Arc<dyn Fn() -> Option<LocalRoots> + Send + Sync>;
 /// The `replica_signals` handler.
 pub struct ReplicaSignals {
     records: Records,
+    recall: Recall,
     locality: Locality,
     host: Arc<dyn HostInstances>,
     clock: Clock,
@@ -241,25 +333,30 @@ impl ReplicaSignals {
         clock: Clock,
         local: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Self {
-        let records: Records = Arc::new(move || {
-            let kernel = crate::handlers::lock(&kernel)?;
-            let entries = kernel.entries().to_vec();
-            let uuids = entries
-                .iter()
-                .filter(|entry| entry.plugin.0 == "arca.service" && !entry.disabled)
-                .filter_map(|entry| {
-                    let config =
-                        serde_json::from_value::<ServiceConfig>(entry.config.clone()).ok()?;
-                    let uuid = kernel.service_uuid(&entry.id, &config.instance)?;
-                    Some((entry.id.clone(), uuid))
+        let records: Records = {
+            let kernel = Arc::clone(&kernel);
+            Arc::new(move || {
+                let kernel = crate::handlers::lock(&kernel)?;
+                Ok(NodeRecords {
+                    entries: kernel.entries().to_vec(),
+                    node: kernel.node_id(),
                 })
-                .collect();
-            Ok(NodeRecords {
-                entries,
-                node: kernel.node_id(),
-                uuids,
             })
-        });
+        };
+        let recall: Recall = {
+            let node = cfg.clone();
+            Arc::new(move |entry: &EntryId, instance: &str| {
+                let kernel = crate::handlers::lock(&kernel)?;
+                Ok(Recorded {
+                    uuid: kernel.service_uuid(entry, instance),
+                    unsettled: crate::handlers::service_update::is_updating(&node, entry)
+                        || kernel
+                            .pending_plans()
+                            .iter()
+                            .any(|plan| &plan.entry == entry),
+                })
+            })
+        };
         let locality: Locality = Arc::new(move || {
             local().then(|| LocalRoots {
                 cgroup: PathBuf::from(CGROUP_ROOT),
@@ -268,21 +365,24 @@ impl ReplicaSignals {
         });
         Self::with_parts(
             records,
+            recall,
             locality,
             Arc::new(IncusInstances(UnixIncus::new(cfg.incus.socket.clone()))),
             clock,
         )
     }
 
-    /// A handler over the given records, host trees, host record and clock.
+    /// A handler over the given records, recall, host trees, host record and clock.
     pub fn with_parts(
         records: Records,
+        recall: Recall,
         locality: Locality,
         host: Arc<dyn HostInstances>,
         clock: Clock,
     ) -> Self {
         Self {
             records,
+            recall,
             locality,
             host,
             clock,
@@ -306,6 +406,24 @@ impl ReplicaSignals {
         let service = args.get("service").and_then(Value::as_str);
         let limit = caller.limits.services.as_ref();
         let records = (self.records)()?;
+        // The records are stamped before any host I/O: a row's KV classification is no fresher than this.
+        let classified_at = (self.clock)();
+        // The services this caller may read, before anything else: a group is resolved against them only, and a
+        // service the token may not read costs the kernel and the host nothing.
+        let authorized: Vec<(EntryId, ServiceConfig)> = records
+            .entries
+            .iter()
+            .filter(|entry| entry.plugin.0 == "arca.service" && !entry.disabled)
+            .filter_map(|entry| {
+                serde_json::from_value::<ServiceConfig>(entry.config.clone())
+                    .ok()
+                    .map(|config| (entry.id.clone(), config))
+            })
+            // A function runs once and stops: it is not a replica.
+            .filter(|(_, config)| config.function.is_none())
+            .filter(|(_, config)| config.tenant.as_ref().map(|t| t.id.as_str()) == tenant)
+            .filter(|(_, config)| limit.is_none_or(|limit| limit.allows(tenant, &config.name)))
+            .collect();
         // A token limited to services learns nothing of a group whose member it may not read: that answer is the one
         // an absent group gets, word for word, and no host is read for it.
         let member = match args.get("group").and_then(Value::as_str) {
@@ -319,41 +437,33 @@ impl ReplicaSignals {
                 );
                 match limit {
                     None => Some(found?),
-                    Some(limit) => match found {
-                        Ok(member) if limit.allows(tenant, &member) => Some(member),
+                    Some(_) => match found {
+                        Ok(member)
+                            if authorized.iter().any(|(_, config)| config.name == member) =>
+                        {
+                            Some(member)
+                        }
                         _ => return Err(crate::group::missing_group()),
                     },
                 }
             }
         };
-        let mut configs: Vec<(EntryId, ServiceConfig)> = records
-            .entries
-            .iter()
-            .filter(|entry| entry.plugin.0 == "arca.service" && !entry.disabled)
-            .filter_map(|entry| {
-                serde_json::from_value::<ServiceConfig>(entry.config.clone())
-                    .ok()
-                    .map(|config| (entry.id.clone(), config))
-            })
-            // A function runs once and stops: it is not a replica.
-            .filter(|(_, config)| config.function.is_none())
-            .filter(|(_, config)| config.tenant.as_ref().map(|t| t.id.as_str()) == tenant)
+        let mut configs: Vec<(EntryId, ServiceConfig)> = authorized
+            .into_iter()
             .filter(|(_, config)| service.is_none_or(|service| config.name == service))
             .filter(|(_, config)| member.as_deref().is_none_or(|member| config.name == member))
-            // Before any host read: a service the token may not read costs the host nothing.
-            .filter(|(_, config)| limit.is_none_or(|limit| limit.allows(tenant, &config.name)))
             .collect();
         configs.sort_by(|a, b| a.1.name.cmp(&b.1.name));
         if configs.is_empty() {
             return Ok(Vec::new());
         }
         let roots = (self.locality)();
-        let observed: Vec<Observed> = configs
-            .iter()
-            .map(|(entry, config)| {
-                self.observe(entry, config, records.uuids.get(entry), roots.as_ref())
-            })
-            .collect();
+        let mut observed = Vec::with_capacity(configs.len());
+        for (entry, config) in &configs {
+            // The kernel is asked only of the services this answer is for.
+            let recorded = (self.recall)(entry, &config.instance)?;
+            observed.push(self.observe(entry, config, &recorded, roots.as_ref(), classified_at));
+        }
         // One reading of the clock, after every row's host I/O, ages them all.
         let now = (self.clock)();
         Ok(observed
@@ -367,8 +477,9 @@ impl ReplicaSignals {
         &self,
         entry: &EntryId,
         config: &ServiceConfig,
-        recorded_uuid: Option<&String>,
+        recorded: &Recorded,
         roots: Option<&LocalRoots>,
+        classified_at: u64,
     ) -> Observed {
         let backend = Backend::of(config);
         let measured_at = (self.clock)();
@@ -381,20 +492,43 @@ impl ReplicaSignals {
                         missing(MissingReason::Unreadable),
                         Err(MissingReason::NoTrustedSource),
                     ),
-                    Some(host) if !bound(&host, backend, entry, recorded_uuid) => (
+                    Some(host) if !bound(&host, backend, entry, recorded.uuid.as_ref()) => (
                         missing(MissingReason::NoTrustedSource),
                         Err(MissingReason::NoTrustedSource),
                     ),
                     Some(host) => {
-                        let reading = match roots {
-                            None => missing(MissingReason::NoTrustedSource),
-                            Some(_) if !host.live => missing(MissingReason::NotRunning),
-                            Some(roots) => incus_cgroup(roots, config, host.pid)
-                                .map_or_else(missing, |dir| {
-                                    cgroup::read_replica_with(|leaf| dir.read(leaf), measured_at)
-                                }),
+                        let read = match roots {
+                            None => Ok(missing(MissingReason::NoTrustedSource)),
+                            Some(_) if !host.live => Ok(missing(MissingReason::NotRunning)),
+                            Some(roots) => self.read_bound(
+                                roots,
+                                config,
+                                backend,
+                                entry,
+                                recorded,
+                                &host,
+                                measured_at,
+                            ),
                         };
-                        (reading, kv_verdict(host.accelerator_free, config))
+                        match read {
+                            Ok(reading) => {
+                                // The exemption holds only for config the running process booted with: none
+                                // pending, none in flight, and the raw LXC Arca applies from the record.
+                                let settled = !recorded.unsettled
+                                    && (backend != Backend::Container
+                                        || host.raw_lxc == crate::service::raw_lxc_value(config));
+                                (
+                                    reading,
+                                    if settled {
+                                        kv_verdict(host.accelerator_free, config)
+                                    } else {
+                                        Err(MissingReason::NoTrustedSource)
+                                    },
+                                )
+                            }
+                            // Ownership could not be proven, or another incarnation was read: nothing of it counts.
+                            Err(reason) => (missing(reason), Err(MissingReason::NoTrustedSource)),
+                        }
                     }
                 };
                 (config.instance.clone(), reading, kv)
@@ -411,7 +545,11 @@ impl ReplicaSignals {
                     // cgroup tree never holds a GPU.
                     Ok(dir) => (
                         cgroup::read_replica_with(|leaf| dir.read(leaf), measured_at),
-                        kv_verdict(true, config),
+                        if recorded.unsettled {
+                            Err(MissingReason::NoTrustedSource)
+                        } else {
+                            kv_verdict(true, config)
+                        },
                     ),
                     Err(reason) => (missing(reason), Err(MissingReason::NoTrustedSource)),
                 };
@@ -426,7 +564,55 @@ impl ReplicaSignals {
             backend,
             reading,
             kv,
+            classified_at,
         }
+    }
+
+    /// The live Incus instance's cgroup reading, bound to the incarnation `host` describes. Its process directory is
+    /// held open from before its cgroup is resolved until after the instance is read again: without a process id, a
+    /// cgroup the process does not own, or an instance that changed across the read, it is `NoTrustedSource`.
+    #[allow(clippy::too_many_arguments)]
+    fn read_bound(
+        &self,
+        roots: &LocalRoots,
+        config: &ServiceConfig,
+        backend: Backend,
+        entry: &EntryId,
+        recorded: &Recorded,
+        host: &HostInstance,
+        measured_at: u64,
+    ) -> Result<CgroupReplicaReading, MissingReason> {
+        let payload =
+            payload_name(&config.project, &config.instance).ok_or(MissingReason::Unreadable)?;
+        // No process id from Incus: nothing ties any cgroup to this instance.
+        let pid = host.pid.ok_or(MissingReason::NoTrustedSource)?;
+        let process = PinnedDir::open(&roots.proc, &[pid.to_string()])
+            .map_err(|_| MissingReason::NoTrustedSource)?;
+        let started = match process.read("stat") {
+            Ok(text) => Some(start_time(&text).ok_or(MissingReason::NoTrustedSource)?),
+            Err(_) => None,
+        };
+        let text = process.read("cgroup")?;
+        let components = owned_cgroup(&text, &payload).ok_or(MissingReason::NoTrustedSource)?;
+        let dir =
+            PinnedDir::open(&roots.cgroup, &components).map_err(|_| MissingReason::Unreadable)?;
+        let reading = cgroup::read_replica_with(|leaf| dir.read(leaf), measured_at);
+        // The same incarnation after the read as before it, by Incus and by the process itself.
+        let again = self
+            .host
+            .instance(&config.project, &config.instance)
+            .ok_or(MissingReason::NoTrustedSource)?;
+        if !bound(&again, backend, entry, recorded.uuid.as_ref()) || !host.same_incarnation(&again)
+        {
+            return Err(MissingReason::NoTrustedSource);
+        }
+        if let Some(started) = started {
+            let still = process.read("stat").ok().and_then(|text| start_time(&text));
+            if still != Some(started) {
+                return Err(MissingReason::NoTrustedSource);
+            }
+        }
+        Ok(reading)
     }
 }
 
@@ -471,6 +657,8 @@ struct Observed {
     backend: Backend,
     reading: CgroupReplicaReading,
     kv: Signal<()>,
+    /// When the service record that classified `kv` was read.
+    classified_at: u64,
 }
 
 impl Observed {
@@ -478,12 +666,20 @@ impl Observed {
     /// observed signal missing as stale.
     fn answer(self, now: u64, max_age_ms: u64) -> Value {
         let stale = self.reading.is_stale(now, max_age_ms);
+        // The KV verdict is as old as the older of its two inputs: the host reading and the service record.
+        let classification_stale =
+            now < self.classified_at || now - self.classified_at > max_age_ms;
         let at = iso_utc(self.reading.measured_at_ms);
         let reading = self.reading.at(now, max_age_ms);
-        let (kv, drain) = if stale {
-            (Err(MissingReason::Stale), MissingReason::Stale)
+        let drain = if stale {
+            MissingReason::Stale
         } else {
-            (self.kv, MissingReason::NoTrustedSource)
+            MissingReason::NoTrustedSource
+        };
+        let kv = if stale || classification_stale {
+            Err(MissingReason::Stale)
+        } else {
+            self.kv
         };
         let mut row = json!({
             "replica": self.replica,
@@ -548,6 +744,7 @@ fn bound(
         Backend::Firecracker => return false,
     };
     host.kind == kind
+        && host.placed_here
         && recorded_uuid.is_some()
         && host.uuid.as_ref() == recorded_uuid
         && host.entry.as_deref() == Some(entry.0.as_str())
@@ -604,8 +801,8 @@ pub fn payload_name(project: &str, instance: &str) -> Option<String> {
 
 /// The cgroup a process's `/proc/<pid>/cgroup` text places it in, cut at the instance's own `payload` component: the
 /// components from the cgroup root down to and including it. `None` unless there is exactly one cgroup v2 line (`0::`)
-/// whose path holds `payload` as one whole component: a process in the root, a shared or daemon cgroup, or a path that
-/// does not name this instance is not the replica's own.
+/// whose outermost `lxc.payload.*` component is `payload` itself: a process in the root, a shared or daemon cgroup, a
+/// path that does not name this instance, or one nested beneath another instance's payload is not the replica's own.
 pub fn owned_cgroup(text: &str, payload: &str) -> Option<Vec<String>> {
     let mut unified = text.lines().filter_map(|line| line.strip_prefix("0::"));
     let path = unified.next()?;
@@ -619,56 +816,52 @@ pub fn owned_cgroup(text: &str, payload: &str) -> Option<Vec<String>> {
     {
         return None;
     }
-    // The first match is the outermost: a guest can make cgroups below its own, never above it.
+    // The outermost payload owns everything below it: a guest can make cgroups below its own, never above it, and a
+    // process beneath another instance's payload is that instance's, whatever it names further down.
     let at = components
         .iter()
-        .position(|component| *component == payload)?;
+        .position(|component| component.starts_with("lxc.payload."))?;
+    if components[at] != payload {
+        return None;
+    }
     Some(components[..=at].iter().map(|c| (*c).to_string()).collect())
 }
 
-/// The live Incus instance's own cgroup directory beneath the host's cgroup root: resolved from its process's cgroup,
-/// or the top-level payload cgroup when Incus gives no process id.
-fn incus_cgroup(
-    roots: &LocalRoots,
-    config: &ServiceConfig,
-    pid: Option<u32>,
-) -> Result<PinnedDir, MissingReason> {
-    let payload =
-        payload_name(&config.project, &config.instance).ok_or(MissingReason::Unreadable)?;
-    let components = match pid {
-        Some(pid) => {
-            let text = PinnedDir::open(&roots.proc, &[pid.to_string()])
-                .map_err(|_| MissingReason::Unreadable)?
-                .read("cgroup")?;
-            owned_cgroup(&text, &payload).ok_or(MissingReason::NoTrustedSource)?
-        }
-        None => vec![payload],
-    };
-    PinnedDir::open(&roots.cgroup, &components).map_err(|_| MissingReason::Unreadable)
+/// The process start time in `/proc/<pid>/stat` (its 22nd field, counted after the command in parentheses, which may
+/// hold spaces): what tells a process from a later one that reuses its id.
+fn start_time(stat: &str) -> Option<u64> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(19)?.parse().ok()
 }
 
-/// The Firecracker jail of the service `id` (`svc_<hex>`): `ws-<hex>`.
+/// The length of a service id's hex part, as `arca-fc-helper` takes it: 32 lower-case hex digits.
+const SERVICE_ID_HEX: usize = 32;
+
+/// The Firecracker jail of the service `id` (`svc_` and 32 lower-case hex digits, the only form `arca-fc-helper`
+/// accepts): `ws-<hex>`.
 fn jail_name(id: &str) -> Option<String> {
     let hex = id.strip_prefix("svc_")?;
-    (!hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| format!("ws-{hex}"))
+    (hex.len() == SERVICE_ID_HEX
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then(|| format!("ws-{hex}"))
 }
 
 /// The jail's cgroup directory, when it holds its processes (`cgroup.events` says `populated 1`). The root must be a
 /// cgroup v2 tree (its `cgroup.controllers` reads) before a jail that is not there counts as ended: on a tree that is not
-/// mounted, an absent jail proves nothing.
+/// mounted, an absent jail proves nothing. The jail is opened beneath that same root handle, never by name again.
 fn live_jail(roots: &LocalRoots, jail: &str) -> Result<PinnedDir, MissingReason> {
     let root =
         PinnedDir::open::<&str>(&roots.cgroup, &[]).map_err(|_| MissingReason::Unreadable)?;
     root.read("cgroup.controllers")
         .map_err(|_| MissingReason::Unreadable)?;
-    let dir =
-        PinnedDir::open(&roots.cgroup, &[FIRECRACKER_CGROUP, jail]).map_err(
-            |refused| match refused {
-                Refused::NotFound => MissingReason::NotRunning,
-                Refused::Unreadable => MissingReason::Unreadable,
-            },
-        )?;
+    let dir = root
+        .open_below(&[FIRECRACKER_CGROUP, jail])
+        .map_err(|refused| match refused {
+            Refused::NotFound => MissingReason::NotRunning,
+            Refused::Unreadable => MissingReason::Unreadable,
+        })?;
     let events = dir.read("cgroup.events")?;
     let line = events
         .lines()

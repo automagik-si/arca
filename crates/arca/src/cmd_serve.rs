@@ -791,7 +791,8 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         .chain(service_handlers)
         .chain(groups.handlers())
         // Each local replica's host-measured signals: a read of the node's records, cgroups and Incus. The host's cgroup
-        // and process trees are read only while the metrics source is a settled local daemon, as for the GPU runtime.
+        // and process trees are read only while the metrics source is affirmatively this machine (explicit config or a
+        // server-name match), never on the socket-path guess, which a host socket mounted in a container also passes.
         .chain(std::iter::once({
             let source = Arc::clone(&metrics_source);
             crate::replica_signals::ReplicaSignals::new(
@@ -802,7 +803,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                     let choice = source
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    choice.is_local() && !choice.provisional
+                    choice.is_verified_local() && !choice.provisional
                 }),
             )
             .handler()

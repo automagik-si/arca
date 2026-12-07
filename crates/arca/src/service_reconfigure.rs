@@ -386,12 +386,10 @@ pub(super) fn plan(
         }
         changes.insert("entrypoint".into(), change);
     }
-    // Whether the replica may hold a KV cache, as the template says now. A record that already says the opposite shows
-    // it on the card; one that says nothing yet (an older record) takes it with whatever else the card applies.
-    if config
-        .inference
-        .is_some_and(|held| held != template.inference)
-    {
+    // Whether the replica may hold a KV cache, as the template says now. Every difference is a card row, a record that
+    // says nothing yet (one made before the marker was kept, `from` null) included: the owner approves the marker the
+    // record will hold, so a reconfigure may record it alone, and no other change writes it off the card.
+    if config.inference != Some(template.inference) {
         changes.insert(
             "inference".into(),
             json!({ "from": config.inference, "to": template.inference }),
@@ -519,6 +517,7 @@ pub(super) fn names_of(changes: &Value) -> Value {
         "noNewPrivileges": changes.get("noNewPrivileges").is_some(),
         "runTmpfs": changes.get("runTmpfs").is_some(),
         "entrypoint": changes.get("entrypoint").is_some(),
+        "inference": changes.get("inference").is_some(),
     })
 }
 
@@ -606,6 +605,7 @@ fn planned(record: &ServiceConfig) -> Option<Value> {
         record.no_new_privileges,
         record.run_tmpfs,
         &record.entrypoint,
+        record.inference,
     ))
     .ok()
 }

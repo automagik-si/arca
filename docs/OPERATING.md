@@ -2919,32 +2919,50 @@ or `{status: "missing" | "not_applicable", value: null, source, measuredAt, reas
 | `kv_cache_usage_pct` | Never measured. `not_applicable` only when the service's record says its approved template is not `"inference": true` and the host verifies it holds no accelerator (below); otherwise `missing` |
 | `prefix_cache_hit_ratio` | Never measured: always `missing` with `no_trusted_source` |
 
-The cgroup tree is this machine's `/sys/fs/cgroup`, read only while the node's metrics source is a settled local Incus
-daemon. With a remote Incus, or Arca running in a container, every cgroup signal is `missing` with `no_trusted_source`.
+The cgroup tree is this machine's `/sys/fs/cgroup`, read only while the node's metrics source is affirmatively this
+machine: `incus.local` in the config, or the Incus server's name matching the local host name. The socket-path guess,
+which a host socket mounted into a container also passes, never counts, even after the metrics source settles on it.
+With a remote Incus, or Arca running in a container, every cgroup signal is `missing` with `no_trusted_source`.
 An Incus instance counts only when it is the one Arca recorded: its type matches the service's backend, its
-`volatile.uuid` is the UUID of the kernel's own create, and it carries the kernel's entry mark. A recreated or foreign
-instance under the same name gets `no_trusted_source`. Incus reports a running instance as `Running` or `Ready`, and
+`volatile.uuid` is the UUID of the kernel's own create, it carries the kernel's entry mark, and its `location` is
+absent, empty or `none`. A clustered daemon forwards the request to the member that runs the instance, so a member's
+name there means the process id is another machine's. A recreated, foreign or forwarded instance under the same name
+gets `no_trusted_source`. Incus reports a running instance as `Running` or `Ready`, and
 both are read alike.
 
-An Incus instance's cgroup comes from the host's `/proc/<pid>/cgroup` of its init or QEMU process. That path is kept
-only when it holds the instance's own `lxc.payload.<project>_<instance>` component. A process in the root, the daemon's
-cgroup or another instance's gets `no_trusted_source`. Without a process id, the top-level
-`lxc.payload.<project>_<instance>` is read. A Firecracker jail's cgroup is `arca-fc/ws-<id>`. A missing jail counts as ended (`not_running`) only when the
-root's `cgroup.controllers` reads. Every directory below `/sys/fs/cgroup` and every file in it is opened without
+An Incus instance's cgroup comes only from the host's `/proc/<pid>/cgroup` of the init or QEMU process id Incus gives.
+That path is kept only when its outermost `lxc.payload.*` component is the instance's own
+`lxc.payload.<project>_<instance>`. A process in the root, the daemon's cgroup, another instance's, or one nested beneath
+another instance's payload gets `no_trusted_source`, and so does an instance Incus gives no process id. The process
+directory stays open across the read, and the instance is read from Incus again afterwards: a changed UUID, entry
+mark, type, process id or device record, or a changed process start time in `/proc/<pid>/stat`, means another
+incarnation was read, and every signal of the row is `no_trusted_source`. A Firecracker jail's cgroup is
+`arca-fc/ws-<id>`, where `<id>` is the 32 lower-case hex digits of the service id, the only form `arca-fc-helper`
+creates. The jail is opened beneath the same root handle whose `cgroup.controllers` was read, and a missing jail counts
+as ended (`not_running`) only when that file reads. Every directory below `/sys/fs/cgroup` and every file in it is opened without
 following a link, and a link anywhere on the way is refused as `unreadable`.
 
 The host verifies that an Incus replica has no accelerator when its `devices` and `expanded_devices` are both present
-and agree. Each device must be a `disk`, `nic`, `proxy` or `none`, and each disk a managed storage volume (a `pool`, and
-a volume name as any `source`) or a drive Incus generates. A host path, `/dev` nodes included, never passes. Its config
-must have no `raw.*` key other than a `raw.lxc` holding only `lxc.no_new_privs=1`. A Firecracker replica passes only
-while its jail is verified live on the local cgroup tree. The `inference` marker is stored on the service's record at
-create and reconfigure. A template edited on disk later changes nothing. A record made before the marker existed gets
-`missing` until a reconfigure stores it.
+and agree. Each device must be a `disk`, `nic`, `proxy` or `none`. Each NIC must be software alone: a `nictype` of
+`bridged`, `ovn`, `routed`, `macvlan` or `ipvlan`, or a managed `network` whose Incus type is `bridge`, `ovn` or
+`macvlan`. `physical`, `sriov`, a network of those types, and a NIC whose type cannot be told never pass. Each disk must
+be the root disk (`path` `/`, a `pool`, no `source`), a managed storage volume (a `pool` and a volume name as its
+`source`), or, on a virtual machine only and with no `pool`, a configuration drive Incus generates (`cloud-init:config`,
+`agent:config`). A host path, `/dev` nodes included, never passes. Its config must have no `raw.*` key other than a
+`raw.lxc` holding only `lxc.no_new_privs=1`, and a container's own `raw.lxc` must be the one its record applies. While
+an update or reconfigure of the service runs, or a plan for it is pending, the instance's config may be ahead of what
+its process booted with, so `kv_cache_usage_pct` stays `missing`. A Firecracker replica passes only while its jail is
+verified live on the local cgroup tree. The `inference` marker is stored on the service's record at create, and a
+reconfigure or an update `withTemplate` stores the template's marker from the owner's card, where it is a row of its
+own (`inference: {from, to}`; `from` is null on an older record). A template edited on disk later changes nothing. A
+record made before the marker existed gets `missing` until such a card records it: a reconfigure may record it alone.
 
 A missing signal says why: `unreadable`, `malformed`, `unbounded_memory_max` (`memory.max` is `max`), `not_running`,
-`stale` or `no_trusted_source`. Every row is read before one clock reading ages them all. A row read more than
-`maxAgeSeconds` (15 s) before that reading, or stamped after it, has its cgroup signals, `kv_cache_usage_pct` and
-`replica_drain_state` `missing` with `stale`. Arca never fills one in: no argument carries a figure, and nothing comes
+`stale` or `no_trusted_source`. The service records are read and stamped before any host I/O, every row is read, and
+then one clock reading ages them all. A row read more than `maxAgeSeconds` (15 s) before that reading, or stamped after
+it, has its cgroup signals, `kv_cache_usage_pct` and `replica_drain_state` `missing` with `stale`.
+`kv_cache_usage_pct` is also `stale` once the service record that classified it is older than that, so a row read
+late in a long answer never pairs a fresh time with an old classification. Arca never fills one in: no argument carries a figure, and nothing comes
 from a guest, an engine, VRAM bytes, routing or TTFT.
 
 ## Host metrics

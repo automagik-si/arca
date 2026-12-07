@@ -29,26 +29,20 @@ pub struct PinnedDir(std::os::fd::OwnedFd);
 impl PinnedDir {
     /// `root`, then each of `components` below it, each opened from the handle before it without following a link.
     pub fn open<S: AsRef<str>>(root: &Path, components: &[S]) -> Result<PinnedDir, Refused> {
-        let mut dir = rustix::fs::open(
+        let root = rustix::fs::open(
             root,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(refused)?;
-        for component in components {
-            let component = component.as_ref();
-            if !plain_component(component) {
-                return Err(Refused::Unreadable);
-            }
-            dir = rustix::fs::openat(
-                &dir,
-                component,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(refused)?;
-        }
-        Ok(PinnedDir(dir))
+        walk(root, components).map(PinnedDir)
+    }
+
+    /// Each of `components` below this directory, from this same handle: the directory is never looked up by name
+    /// again, so what is opened is beneath the one already checked.
+    pub fn open_below<S: AsRef<str>>(&self, components: &[S]) -> Result<PinnedDir, Refused> {
+        let start = self.0.try_clone().map_err(|_| Refused::Unreadable)?;
+        walk(start, components).map(PinnedDir)
     }
 
     /// The text of the file `leaf` in this directory: never a link, a regular file on its handle, capped.
@@ -65,6 +59,27 @@ impl PinnedDir {
         .map_err(|_| MissingReason::Unreadable)?;
         cgroup::read_capped(File::from(file))
     }
+}
+
+/// Each component opened from the handle before it with `O_DIRECTORY | O_NOFOLLOW`, starting at `dir`.
+fn walk<S: AsRef<str>>(
+    mut dir: std::os::fd::OwnedFd,
+    components: &[S],
+) -> Result<std::os::fd::OwnedFd, Refused> {
+    for component in components {
+        let component = component.as_ref();
+        if !plain_component(component) {
+            return Err(Refused::Unreadable);
+        }
+        dir = rustix::fs::openat(
+            &dir,
+            component,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(refused)?;
+    }
+    Ok(dir)
 }
 
 fn refused(error: Errno) -> Refused {
@@ -171,6 +186,27 @@ mod tests {
         for leaf in ["memory.pressure", "cpu.stat", "memory.current"] {
             assert_eq!(dir.read(leaf), Err(MissingReason::Unreadable), "{leaf}");
         }
+    }
+
+    #[test]
+    fn a_directory_opened_below_a_pinned_root_stays_beneath_that_handle() {
+        let root = Scratch::new("below");
+        fs::create_dir_all(root.0.join("a/b")).unwrap();
+        fs::write(root.0.join("a/b/memory.max"), "7\n").unwrap();
+        let pinned = PinnedDir::open::<&str>(&root.0, &[]).unwrap();
+        // The root's path is moved away and replaced: the pinned handle still walks the tree it checked.
+        let moved = root.0.with_extension("moved");
+        fs::rename(&root.0, &moved).unwrap();
+        fs::create_dir_all(root.0.join("a/b")).unwrap();
+        fs::write(root.0.join("a/b/memory.max"), "999\n").unwrap();
+        let dir = pinned.open_below(&["a", "b"]).unwrap();
+        assert_eq!(dir.read("memory.max"), Ok("7\n".into()));
+        assert_eq!(
+            pinned.open_below(&["a", ".."]).unwrap_err(),
+            Refused::Unreadable
+        );
+        assert_eq!(pinned.open_below(&["gone"]).unwrap_err(), Refused::NotFound);
+        let _ = fs::remove_dir_all(&moved);
     }
 
     #[test]
