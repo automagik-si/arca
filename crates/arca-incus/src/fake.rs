@@ -1544,6 +1544,44 @@ fn serve(mut stream: UnixStream, shared: &Shared) {
         Ok(None) => return,
         Err(_) => Request::bad(),
     };
+    // A read of an instance's own files or logs meets the faults scripted for that sub-path, before it is answered.
+    match take_service_read_fault(shared, &request) {
+        Some(ReadFault::Unanswered) => {
+            record(shared, &request, 0);
+            hold_until_hung_up(&mut stream);
+            return;
+        }
+        Some(ReadFault::Dropped) => {
+            record(shared, &request, 0);
+            drain(&mut stream);
+            return;
+        }
+        Some(ReadFault::Status(status)) => {
+            record(shared, &request, status);
+            let body = error_envelope(status, "the fake was told to fail this read");
+            let body = serde_json::to_vec(&body).unwrap_or_default();
+            let _ = respond(&mut stream, status, reason(status), "", &body);
+            drain(&mut stream);
+            return;
+        }
+        Some(ReadFault::Metadata(metadata)) => {
+            record(shared, &request, 200);
+            let (_, _, envelope) = sync(metadata);
+            let body = serde_json::to_vec(&envelope).unwrap_or_default();
+            let _ = respond(&mut stream, 200, reason(200), "", &body);
+            drain(&mut stream);
+            return;
+        }
+        Some(ReadFault::Slow(delay)) => std::thread::sleep(delay),
+        Some(ReadFault::Cut) => {
+            if let Some((status, body)) = service_response(shared, &request) {
+                record(shared, &request, status);
+                respond_cut(&mut stream, status, &body);
+                return;
+            }
+        }
+        Some(ReadFault::Pass) | None => {}
+    }
     if let Some((status, body)) = service_response(shared, &request) {
         record(shared, &request, status);
         if std::mem::take(&mut lock(&shared.service).cut_answer) {
@@ -1871,6 +1909,28 @@ fn take_read_fault(shared: &Shared, target: &str) -> Option<ReadFault> {
     let index = faults
         .iter()
         .position(|(prefix, left, _)| *left > 0 && target.starts_with(prefix.as_str()))?;
+    faults[index].1 -= 1;
+    Some(faults[index].2.clone())
+}
+
+/// The fault a GET of an instance's files or logs meets. Only a fault scripted for that sub-path (its prefix reaches past
+/// `/1.0/instances/<name>/`) applies, so a fault meant for reads of the instance itself is left for those reads.
+fn take_service_read_fault(shared: &Shared, request: &Request) -> Option<ReadFault> {
+    if request.method != "GET" {
+        return None;
+    }
+    let segments: Vec<&str> = request.path().split('/').collect();
+    let ["", "1.0", "instances", name, rest @ ..] = segments.as_slice() else {
+        return None;
+    };
+    if !matches!(rest, ["files"] | ["logs", "exec-output", _]) {
+        return None;
+    }
+    let base = format!("/1.0/instances/{name}/");
+    let mut faults = lock(&shared.read_faults);
+    let index = faults.iter().position(|(prefix, left, _)| {
+        *left > 0 && prefix.starts_with(&base) && request.target.starts_with(prefix.as_str())
+    })?;
     faults[index].1 -= 1;
     Some(faults[index].2.clone())
 }

@@ -344,6 +344,51 @@ impl Kernel {
         open
     }
 
+    /// How far `entry`'s watermark ([`DesiredStore::accounted`]) may move once every object [`Kernel::open_targets`]
+    /// lists for it (with no `before`) is held durably by the open-write record: to the newest effect above the
+    /// watermark that [`Kernel::open_targets`] listed (every effect above it when `entry` has not converged, and every
+    /// uncertain effect above it when `entry` has converged — settled non-uncertain effects of a converged entry are
+    /// already settled and never open). `None` when nothing above it is listed, or when the journal has stopped (every
+    /// object is listed then, and no effect is told apart).
+    pub(crate) fn carried_through(&self, entry: &EntryId) -> Option<u64> {
+        let journal = self.reconciler.journal();
+        if journal.poisoned().is_some() {
+            return None;
+        }
+        let converged = self
+            .entries()
+            .iter()
+            .find(|held| &held.id == entry)
+            .is_some_and(|held| self.reconciler.converged().contains(held));
+        let through = self.store.accounted().get(entry).copied().unwrap_or(0);
+        journal
+            .live(entry)
+            .iter()
+            .filter(|record| record.id > through && (!converged || record.uncertain))
+            .map(|record| record.id)
+            .max()
+    }
+
+    /// Moves `entry`'s watermark ([`DesiredStore::accounted`]) forward to `through`, durably, after a call carried every
+    /// effect up to it to the open-write record outside a proposal (a boot-only retry's, before it sends anything): the
+    /// record holds them from then on, so an object an operator clears from it once Incus is idle is never written back
+    /// by a later retry or proposal. It never moves back, and a watermark that cannot be saved stays where it was.
+    pub(crate) fn account_carried(
+        &mut self,
+        entry: &EntryId,
+        through: u64,
+    ) -> Result<(), KernelError> {
+        let mut next = self.store.accounted().clone();
+        let mark = next.entry(entry.clone()).or_insert(0);
+        if *mark >= through {
+            return Ok(());
+        }
+        *mark = through;
+        let retained = self.retained.entries().map_err(retained_failure)?;
+        let converged = self.reconciler.converged();
+        self.store.save_accounted(converged, retained, next)
+    }
+
     /// Whether any write to `entry` may still change its objects, whichever call made it ([`Kernel::open_targets`]
     /// with no `before`). A write an earlier call left open after its entry converged again is carried by
     /// [`crate::boot_unsettled::carried_open`].

@@ -948,3 +948,346 @@ fn a_retry_never_empties_the_run_of_a_service_made_again_before_it_took_the_powe
     );
     assert!(rig.fake.state_actions(PROJECT, "app")[before..].is_empty());
 }
+
+/// Round 19 (Astra HIGH #2): a boot-only recovery retry computes its health probe from the record re-read under
+/// `power_lock` (and its installed template for an update retry), never from a stale pre-lock caller snapshot.
+#[test]
+fn a_boot_recovery_uses_the_health_probe_from_the_locked_reread_config() {
+    let mut rig = Rig::new();
+    let probed = Arc::new(Mutex::new(Vec::<(u16, Option<String>)>::new()));
+    let seen_probes = Arc::clone(&probed);
+    rig.handlers = arca::handlers::service_handlers_updating(
+        rig.kernel.clone(),
+        Arc::new(|| NOW),
+        rig.cfg.clone(),
+        None,
+        arca::handlers::UpdateOptions {
+            probe: Arc::new(move |_, port, _, path, _| {
+                seen_probes
+                    .lock()
+                    .expect("probed")
+                    .push((port, path.map(str::to_string)));
+                true
+            }),
+            pace: std::time::Duration::from_millis(10),
+        },
+    )
+    .into_iter()
+    .collect();
+    let mut tmpl = template("app");
+    tmpl["health"] = json!({ "port": 8080, "httpPath": "/v1-stale" });
+    rig.template("app", tmpl.clone());
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("created");
+    boot_unsettled_marked(&rig);
+    let rig = Arc::new(rig);
+    let owner = rig.owner();
+    // Hold power_lock via an owner's slow Start on the live service so the boot-only retry selects `app` (with
+    // /v1-stale) and waits on power_lock.
+    rig.fake.slow_reads(
+        "/1.0/instances/app",
+        1,
+        std::time::Duration::from_millis(2000),
+    );
+    let starting = std::thread::spawn(move || {
+        owner.run(
+            arca_incus::StateAction::Start,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let retry = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            rig.call(
+                "service_update",
+                json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+            )
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    // While the retry waits on power_lock, update the same incarnation's health path in both record & installed template.
+    tmpl["health"] = json!({ "port": 8080, "httpPath": "/v2-reread" });
+    rig.template("app", tmpl);
+    {
+        let mut kernel = rig.kernel.lock().expect("kernel");
+        let mut entry = kernel
+            .entries()
+            .iter()
+            .find(|entry| entry.id.0 == "service-app")
+            .cloned()
+            .expect("app");
+        entry.config["health"] = json!({ "port": 8080, "httpPath": "/v2-reread" });
+        entry.digest = Digest::of(
+            arca_kernel::canon::canonical_json(&entry.config)
+                .expect("canonical")
+                .as_bytes(),
+        );
+        kernel
+            .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW)
+            .expect("saved");
+    }
+    let _ = starting
+        .join()
+        .expect("start thread")
+        .expect("already running");
+    let done = retry.join().expect("retry thread").expect("retry settled");
+    assert_eq!(done["restarted"], true, "{done}");
+    let probes = probed.lock().expect("probed").clone();
+    assert!(
+        probes.contains(&(8080, Some("/v2-reread".to_string()))),
+        "must probe post-lock reread health config, got: {probes:?}"
+    );
+    assert!(
+        !probes.contains(&(8080, Some("/v1-stale".to_string()))),
+        "must not use stale pre-lock health probe, got: {probes:?}"
+    );
+}
+
+/// Round 19 (Astra HIGH #5): an unfinished lifecycle `Restart` (reply lost, Incus transiently reading `Stopped`) is
+/// tracked in the pending gate so a subsequent owner `Stop` is REFUSED (never returns `already_stopped`) until settled;
+/// and an active Incus operation on the instance also refuses owner `Stop` even when `service-op-pending.json` is empty.
+#[test]
+fn an_owners_stop_is_refused_after_an_unfinished_lifecycle_restart_even_when_stopped() {
+    let rig = Rig::new();
+    rig.template("app", template("app"));
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("created");
+    let owner = rig.owner();
+
+    // Part A: lifecycle Restart whose reply is lost while Incus transiently reads Stopped.
+    rig.fake.drop_state_answer(PROJECT, "app", "Stopped");
+    let restart_err = owner
+        .run(
+            arca_incus::StateAction::Restart,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("unfinished restart");
+    assert!(
+        matches!(&restart_err, CallError::Refused { code, .. } if code == "InstanceRestartUnknown"),
+        "{restart_err:?}"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+
+    // Immediate owner Stop must be REFUSED (must NOT acknowledge already_stopped!).
+    let stop_refused = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("stop must be refused while restart may still land");
+    assert!(
+        matches!(&stop_refused, CallError::Refused { code, message }
+            if code == "InstanceStateUnavailable" && message.contains("answer was lost")),
+        "{stop_refused:?}"
+    );
+
+    // Once the unacknowledged settle window has passed with Incus idle, Stop succeeds and clears pending state.
+    let settled = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW + arca::boot_unsettled::UNACKED_SETTLE_MS + 1_000,
+        )
+        .expect("stop succeeds once settled");
+    assert_eq!(settled["changed"], false, "{settled}");
+
+    // Part B: with nothing listed in service-op-pending.json, an active Incus operation on the instance STILL refuses Stop.
+    let op = rig.fake.hold_operation(&ObjectRef {
+        kind: IncusKind::Instance,
+        project: PROJECT.to_string(),
+        name: "app".to_string(),
+        parent: None,
+        uuid: None,
+    });
+    let live_op_refused = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW + arca::boot_unsettled::UNACKED_SETTLE_MS + 2_000,
+        )
+        .expect_err("stop must be refused while Incus lists an operation");
+    assert!(
+        matches!(&live_op_refused, CallError::Refused { code, message }
+            if code == "InstanceStateUnavailable" && message.contains("Incus lists an operation")),
+        "{live_op_refused:?}"
+    );
+    rig.fake.release_operation(&op);
+    let after_op = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW + arca::boot_unsettled::UNACKED_SETTLE_MS + 3_000,
+        )
+        .expect("stop succeeds once Incus operation ends");
+    assert_eq!(after_op["changed"], false, "{after_op}");
+}
+
+/// Round 19 (Astra HIGH #5): when service A leaves an `InFlight` pending record and is cleanly removed via
+/// `service_remove`, `retire_pending` binds it to the removal (`Unacknowledged` from removal time) so an idle
+/// replacement B under the same name is NOT permanently wedged and needs no manual file repair.
+#[test]
+fn removing_a_service_with_an_in_flight_op_does_not_permanently_wedge_its_replacement() {
+    let key = common::SkKey::from_seed(196);
+    let rig = Rig::with_key(
+        FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![],
+            networks: vec![],
+            pools: vec![("pool1".into(), json!({}))],
+        },
+        vec![PROJECT.to_string()],
+        Some("192.0.2.0/24"),
+        Some(&key),
+    );
+    rig.template("app", template("app"));
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("created A");
+
+    // Service A leaves an InFlight entry in service-op-pending.json.
+    let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    fs::write(
+        &pending_path,
+        json!({
+            "version": 2,
+            "entries": { "service-app": { "kind": "inFlight" } },
+            "unlisted": false
+        })
+        .to_string(),
+    )
+    .expect("inFlight record");
+    fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    // Cleanly remove A at NOW.
+    rig.call(
+        "service_remove",
+        json!({ "name": "app", "approval": owner_approval(&key, "app") }),
+    )
+    .expect("removed A");
+
+    // Create idle replacement B under the same name.
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app", "start": false }),
+    )
+    .expect("created B");
+
+    // Verify InFlight was retired to Unacknowledged (preserving uncertainty for sends that could still land).
+    let pending_json: Value =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("read pending"))
+            .expect("json");
+    assert_eq!(
+        pending_json["entries"]["service-app"]["kind"], "unacknowledged",
+        "{pending_json}"
+    );
+    let owner = rig.owner();
+    let during_window = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("still within uncertainty window right after removal");
+    assert!(
+        matches!(&during_window, CallError::Refused { code, .. } if code == "InstanceStateUnavailable"),
+        "{during_window:?}"
+    );
+
+    // Once the uncertainty window passes with Incus idle, Stop on replacement B succeeds without manual repair!
+    let stopped_b = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW + arca::boot_unsettled::UNACKED_SETTLE_MS + 1_000,
+        )
+        .expect("replacement B must not be permanently wedged by A's InFlight entry");
+    assert_eq!(stopped_b["changed"], false, "{stopped_b}");
+}
+
+/// Round 19 (Astra HIGH #6): when an owner's `Stop` fails its fallible begin-journal write, neither the owed `resume`
+/// start in `boot-unsettled.json` nor `OwnerPower` is mutated, so the error truthfully reports nothing changed.
+#[test]
+fn an_owners_stop_whose_begin_journal_fails_leaves_resume_and_owner_power_untouched() {
+    let (rig, uuid) = owing_a_start();
+    assert_eq!(
+        boot_record(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "resume owed before Stop"
+    );
+    // Block the lifecycle journal so the begin-journal write fails.
+    let journal_path = rig.dir.join("instance-actions.jsonl");
+    let _ = fs::remove_file(&journal_path);
+    fs::create_dir(&journal_path).expect("directory blocking journal");
+
+    let owner = rig.owner();
+    let refused = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("begin-journal failure must refuse Stop");
+    assert!(
+        matches!(&refused, CallError::Refused { code, message }
+            if code == "InstanceJournalUnavailable" && message.contains("nothing was changed")),
+        "{refused:?}"
+    );
+    // Resume obligation MUST still be intact!
+    assert_eq!(
+        boot_record(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "failed Stop must NOT clear owed resume"
+    );
+
+    // Removing the journal obstruction: a boot-only retry still starts the service (proving resume & OwnerPower untouched).
+    fs::remove_dir(&journal_path).expect("remove dir");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let _ = rig.call("service_update", json!({ "name": "app", "digest": DIGEST }));
+    assert!(
+        rig.fake.state_actions(PROJECT, "app")[before..]
+            .iter()
+            .any(|action| action == "start"),
+        "boot-only retry must still honour the intact owed start: {:?}",
+        &rig.fake.state_actions(PROJECT, "app")[before..]
+    );
+}

@@ -102,9 +102,22 @@ struct Done {
 
 /// Why one action did nothing, or did not finish: the refusal, and the instance's uuid and status when they were read.
 struct Stopped {
-    refusal: CallError,
+    refusal: Box<CallError>,
     uuid: Option<String>,
     was: Option<String>,
+    /// A start or restart that was sent and whose end is not known: Incus may still bring the instance up after the
+    /// answer. A service's is listed pending ([`crate::boot_unsettled::op_pending`]) before its power lock is let go, so
+    /// an owner's stop after it is refused, never told as done, until Incus is seen idle.
+    open: Option<OpenSend>,
+}
+
+/// A send of a start or restart whose end is not known ([`Stopped::open`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenSend {
+    /// Incus registered it (its operation was read) and the wait on it stopped before its end.
+    Registered,
+    /// It was sent and its answer was lost before an operation was named: Incus may not have registered it yet.
+    Unanswered,
 }
 
 #[derive(Default)]
@@ -640,6 +653,7 @@ impl InstanceLifecycle {
         // start the service after it. A Firecracker workspace's start or restart takes no power lock: its readiness wait
         // never holds one. Its backend is read once: a cutover meanwhile is refused below, never waited for under a
         // power lock taken for the backend it had.
+        let began = std::time::Instant::now();
         let sampled = self.workspace_record(project, instance)?;
         let firecracker = action != StateAction::Stop
             && sampled
@@ -660,17 +674,6 @@ impl InstanceLifecycle {
             && let Some((node, id)) = &service
         {
             self.nothing_pending(node, id, project, instance, now_ms)?;
-            if crate::boot_unsettled::set_resume_live(node, id, None).is_err() {
-                return Err(refused(
-                    "InstanceStateUnavailable",
-                    "Arca could not record that this service is stopped by its owner (its boot record, which may hold a start a recovery left to make, could not be read or written), so nothing was sent",
-                ));
-            }
-            crate::handlers::service_update::owner_acted(
-                node,
-                id,
-                crate::handlers::service_update::OwnerPower::Stop,
-            );
         }
         let writes = if sampled.is_some() {
             let (_, kernel) = self.workspace.as_ref().expect("workspace record");
@@ -737,6 +740,36 @@ impl InstanceLifecycle {
                 "the instance action journal could not be written, so nothing was changed",
             )
         })?;
+        // A stop is admitted only once every fallible step before its send is done (the pending gate, the workspace's
+        // checks, the journal's begin line): only then does it take off any start a retry left to make and count as the
+        // owner's latest word, so a refusal before it changes nothing, as it says. One whose boot record cannot be
+        // written sends nothing, and its journal's end line says so.
+        if action == StateAction::Stop
+            && let Some((node, entry)) = &service
+        {
+            if crate::boot_unsettled::set_resume_live(node, entry, None).is_err() {
+                let end = json!({
+                    "kind": "end",
+                    "id": id,
+                    "outcome": "refused",
+                    "code": "InstanceStateUnavailable",
+                    "uuid": null,
+                    "status": null,
+                });
+                if self.append(&end).is_err() {
+                    eprintln!("arca: the end of instance action {id} was not journalled");
+                }
+                return Err(refused(
+                    "InstanceStateUnavailable",
+                    "Arca could not record that this service is stopped by its owner (its boot record, which may hold a start a recovery left to make, could not be read or written), so nothing was sent",
+                ));
+            }
+            crate::handlers::service_update::owner_acted(
+                node,
+                entry,
+                crate::handlers::service_update::OwnerPower::Stop,
+            );
+        }
         let outcome = if let (Some(record), Some(lock)) = (&workspace, workspace_lock) {
             let (node, kernel) = self.workspace.as_ref().expect("workspace record");
             Self::workspace_action(node, kernel, action, record, lock, |starting| {
@@ -749,13 +782,39 @@ impl InstanceLifecycle {
                 starting.finish(kernel, record, ready)
             })
             .map_err(|refusal| Stopped {
-                refusal,
+                refusal: Box::new(refusal),
                 uuid: None,
                 was: None,
+                open: None,
             })
         } else {
             self.act(action, project, instance, &id)
         };
+        // A start or restart of a service whose end is not known may still bring it up: it is listed pending under the
+        // power lock, before that is let go, so an owner's stop after it is refused until Incus is seen idle
+        // ([`InstanceLifecycle::nothing_pending`]), never told as done while that send may still start the service.
+        if let (
+            Err(Stopped {
+                open: Some(open), ..
+            }),
+            Some((node, entry)),
+        ) = (&outcome, &service)
+        {
+            let since_ms = now_ms
+                .saturating_add(u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX));
+            let pending = match open {
+                OpenSend::Registered => crate::boot_unsettled::PendingOp::Registered,
+                OpenSend::Unanswered => {
+                    crate::boot_unsettled::PendingOp::Unacknowledged { since_ms }
+                }
+            };
+            if let Err(error) = crate::boot_unsettled::note_op_pending(node, entry, pending) {
+                eprintln!(
+                    "arca: the unfinished {} of instance action {id} was not listed pending ({error})",
+                    action.as_str()
+                );
+            }
+        }
         // Seen stopped, or stopped and started again by Incus: nothing left running in it runs any more. A restart that
         // left it stopped and was followed by a start saw it stopped too. A restart whose end is not known yet (end word
         // `unknown`, code InstanceRestartUnknown) is an error and clears nothing.
@@ -785,12 +844,12 @@ impl InstanceLifecycle {
             Err(stopped) => json!({
                 "kind": "end",
                 "id": id,
-                "outcome": match &stopped.refusal {
+                "outcome": match &*stopped.refusal {
                     CallError::Refused { code, .. } if code == RESTART_UNKNOWN => "unknown",
                     CallError::Refused { code, .. } if code.ends_with("Failed") => "failed",
                     _ => "refused",
                 },
-                "code": match &stopped.refusal {
+                "code": match &*stopped.refusal {
                     CallError::Refused { code, .. } | CallError::RefusedWith { code, .. } => {
                         code.as_str()
                     }
@@ -826,7 +885,7 @@ impl InstanceLifecycle {
         drop(held_power.take());
         let mut done = match outcome {
             Ok(done) => done,
-            Err(stopped) => return Err(stopped.refusal),
+            Err(stopped) => return Err(*stopped.refusal),
         };
         if workspace.is_none()
             && action != StateAction::Stop
@@ -864,6 +923,17 @@ impl InstanceLifecycle {
                     } else {
                         "Running instance_start again changes nothing until that is put right"
                     };
+                    // A start a recovery left to make that could not be taken off is told too, and first: it is the
+                    // failure that can still change the service's power, so a secrets failure never hides it.
+                    if not_cancelled {
+                        return Err(refused(
+                            "InstanceStateUnavailable",
+                            format!(
+                                "{}. It is running, but Arca could not take off the start a recovery left to make of it (its boot record could not be read or written), so that start was not cancelled: a later retry may still start it after it stops. Once the boot record reads again (docs/OPERATING.md says how), instance_start takes it off without restarting it. Its secrets were not written into the guest either: {}. {next}",
+                                done.message, not_written.why
+                            ),
+                        ));
+                    }
                     return Err(refused(
                         "InstanceSecretsNotWritten",
                         format!(
@@ -894,14 +964,16 @@ impl InstanceLifecycle {
         }))
     }
 
-    /// An owner's stop is refused while a start, stop, restart or rebuild an update or a reconfigure sent for the service
-    /// `id` may still be running in Incus ([`crate::boot_unsettled::op_pending`]): a stop told as done (or the
-    /// instance as already stopped) while a start sent before it may still land would be reversed by it. Made under the
-    /// service's power lock, before anything is taken off or sent. Nothing listed lets it go on; so does Incus listing
-    /// no operation on the instance when that proves the listed one ended
-    /// ([`crate::boot_unsettled::PendingOp::settled_by_empty_listing`]), which takes it off. Anything else (an
-    /// operation Incus lists, one in flight, one whose answer was lost too recently, a listing that cannot be read or an
-    /// entry that cannot be taken off) is refused with nothing sent.
+    /// An owner's stop is refused while a start, stop, restart or rebuild sent for the service `id` (an update's, a
+    /// reconfigure's, or an owner's own start or restart whose end was not known, [`Stopped::open`]) may still be running
+    /// in Incus ([`crate::boot_unsettled::op_pending`]), or while Incus lists any operation on the instance: a stop told
+    /// as done (or the instance as already stopped, as a restart reads between its halves) while a start sent before it
+    /// may still land would be reversed by it. Made under the service's power lock, before anything is taken off or
+    /// sent. Nothing listed and nothing Incus lists (or a listing that cannot be read with nothing listed) lets it go on;
+    /// so does Incus listing no operation on the instance when that proves the listed one ended
+    /// ([`crate::boot_unsettled::PendingOp::settled_by_empty_listing`]), which takes it off. Anything else (an operation
+    /// Incus lists, one in flight, one whose answer was lost too recently, a listing that cannot be read with one listed,
+    /// or an entry that cannot be taken off) is refused with nothing sent.
     fn nothing_pending(
         &self,
         node: &crate::config::NodeConfig,
@@ -912,9 +984,6 @@ impl InstanceLifecycle {
     ) -> Result<(), CallError> {
         use crate::boot_unsettled::PendingOp;
         let pending = crate::boot_unsettled::op_pending(node, id);
-        if pending == PendingOp::None {
-            return Ok(());
-        }
         let busy = |why: &str| {
             refused(
                 "InstanceStateUnavailable",
@@ -924,9 +993,13 @@ impl InstanceLifecycle {
             )
         };
         match self.changer().operations_on(project, instance) {
+            // An operation Incus runs on the instance (a start or restart an earlier call sent among them, listed here or
+            // not) may still start the service after the stop.
             Ok(running) if !running.is_empty() => {
                 Err(busy("Incus lists an operation on its instance"))
             }
+            // Nothing listed and nothing Incus lists: nothing sent is still open.
+            Ok(_) if pending == PendingOp::None => Ok(()),
             Ok(_) if pending.settled_by_empty_listing(now_ms) => {
                 crate::boot_unsettled::set_op_pending(node, id, PendingOp::None)
                     .map(|_| ())
@@ -941,6 +1014,8 @@ impl InstanceLifecycle {
                 "its answer was lost, and Incus listing no operation is believed only {} s after that",
                 crate::boot_unsettled::UNACKED_SETTLE_MS / 1000
             ))),
+            // Nothing listed: a listing that cannot be read is no reason to refuse, as before.
+            Err(_) if pending == PendingOp::None => Ok(()),
             Err(_) => Err(busy("Incus's operations could not be read")),
         }
     }
@@ -953,9 +1028,10 @@ impl InstanceLifecycle {
         id: &str,
     ) -> Result<Done, Stopped> {
         let seen = self.target(project, instance).map_err(|refusal| Stopped {
-            refusal,
+            refusal: Box::new(refusal),
             uuid: None,
             was: None,
+            open: None,
         })?;
         let named = format!("the instance {instance} in project {project}");
         // `Ready` is a running guest that says it is ready: it is taken as `Running` throughout.
@@ -994,15 +1070,16 @@ impl InstanceLifecycle {
             ),
             (_, status) => {
                 return Err(Stopped {
-                    refusal: refused(
+                    refusal: Box::new(refused(
                         "InstanceStateUnsupported",
                         format!(
                             "{named} is {}; Arca starts, stops and restarts only a running or a stopped instance",
                             shown_status(status)
                         ),
-                    ),
+                    )),
                     uuid: seen.uuid.clone(),
                     was: Some(seen.status.clone()),
+                    open: None,
                 });
             }
         };
@@ -1019,9 +1096,10 @@ impl InstanceLifecycle {
             // The writer refused before it sent the change: the instance was recreated after the owner check. Nothing was
             // sent, so this is a refusal and not a failed change.
             Err(IncusError::Refused(why)) => Err(Stopped {
-                refusal: changed_refusal(&named, &why),
+                refusal: Box::new(changed_refusal(&named, &why)),
                 uuid: seen.uuid.clone(),
                 was: Some(seen.status.clone()),
+                open: None,
             }),
             Err(error) => {
                 // What the instance is now is read again, so the refusal says what is true and not what was asked.
@@ -1043,16 +1121,20 @@ impl InstanceLifecycle {
                     )
                 };
                 Err(Stopped {
-                    refusal: refused(
+                    refusal: Box::new(refused(
                         match action {
                             StateAction::Start => "InstanceStartFailed",
                             StateAction::Stop => "InstanceStopFailed",
                             StateAction::Restart => "InstanceRestartFailed",
                         },
                         format!("{named} was not {verb}: {error}. It is {now} now.{grace}"),
-                    ),
+                    )),
                     uuid: seen.uuid.clone(),
                     was: Some(seen.status.clone()),
+                    // A start sent whose answer was lost (no answer in time, a reply cut or lost) may still run.
+                    open: (send == StateAction::Start
+                        && crate::handlers::service_update::outcome_unknown(&error))
+                    .then_some(OpenSend::Unanswered),
                 })
             }
         }
@@ -1077,9 +1159,10 @@ impl InstanceLifecycle {
             Err(failure) => failure,
         };
         let stopped = |refusal| Stopped {
-            refusal,
+            refusal: Box::new(refusal),
             uuid: seen.uuid.clone(),
             was: Some(seen.status.clone()),
+            open: None,
         };
         // The writer refused before it sent the change: nothing was sent, so this is a refusal and not a failed change.
         if let IncusError::Refused(why) = &failure.error {
@@ -1161,13 +1244,16 @@ impl InstanceLifecycle {
                                 "arca: the unfinished restart of instance action {id} was not journalled"
                             );
                         }
-                        return Err(stopped(refused(
-                            RESTART_UNKNOWN,
-                            format!(
-                                "{named} has not finished restarting: {late}, and {} after it was sent {why}. Arca sent nothing more, so it does not start the instance twice. Its state is not known until Incus ends that restart; read it again then, and run instance_start if it is stopped. Arca forces nothing.",
-                                spoken(first + first / 2)
-                            ),
-                        )));
+                        return Err(Stopped {
+                            open: Some(OpenSend::Registered),
+                            ..stopped(refused(
+                                RESTART_UNKNOWN,
+                                format!(
+                                    "{named} has not finished restarting: {late}, and {} after it was sent {why}. Arca sent nothing more, so it does not start the instance twice. Its state is not known until Incus ends that restart; read it again then, and run instance_start if it is stopped. Arca forces nothing.",
+                                    spoken(first + first / 2)
+                                ),
+                            ))
+                        });
                     }
                 }
             }
@@ -1192,12 +1278,15 @@ impl InstanceLifecycle {
             .map(|state| shown_status(&state.status))
             .unwrap_or_else(|_| "in an unknown state".to_string());
         if unanswered {
-            return Err(stopped(refused(
-                RESTART_UNKNOWN,
-                format!(
-                    "{failed}; Incus may have taken the restart and still be working on it, so Arca sent nothing more. It is {now} now; read it again in a minute, and run instance_start if it is stopped. Arca forces nothing."
-                ),
-            )));
+            return Err(Stopped {
+                open: Some(OpenSend::Unanswered),
+                ..stopped(refused(
+                    RESTART_UNKNOWN,
+                    format!(
+                        "{failed}; Incus may have taken the restart and still be working on it, so Arca sent nothing more. It is {now} now; read it again in a minute, and run instance_start if it is stopped. Arca forces nothing."
+                    ),
+                ))
+            });
         }
         Err(stopped(refused(
             "InstanceRestartFailed",
@@ -1263,14 +1352,17 @@ impl InstanceLifecycle {
             .map(|state| shown_status(&state.status))
             .unwrap_or_else(|_| "in an unknown state".to_string());
         Err(Stopped {
-            refusal: refused(
+            refusal: Box::new(refused(
                 "InstanceRestartFailed",
                 format!(
                     "{sent}, and that start failed too: {start_error}. It is {now} now. Arca sends no other start and forces nothing; run instance_start once what stops it is put right."
                 ),
-            ),
+            )),
             uuid: seen.uuid.clone(),
             was: Some(seen.status.clone()),
+            // The separate start was sent: one whose answer was lost may still run.
+            open: crate::handlers::service_update::outcome_unknown(&start_error)
+                .then_some(OpenSend::Unanswered),
         })
     }
 

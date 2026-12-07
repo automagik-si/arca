@@ -2837,3 +2837,53 @@ fn a_changed_reconfigure_whose_started_service_fails_its_health_keeps_the_mark_a
         "still owed"
     );
 }
+
+/// Round 19 (Astra HIGH #4): after a first reconfigure of a stopped service persisted `run_tmpfs=true` while Incus
+/// refused `/run` emptying (keeping the boot mark), a second unrelated changed reconfigure must NOT assume `/run` is
+/// empty or clear the boot mark (nor fabricate `runEmptied: true`). It retries emptying, preserves the boot mark while
+/// emptying still fails, and settles with `runEmptied: true` only once disk `/run` is actually emptied.
+#[test]
+fn a_second_unrelated_reconfigure_keeps_the_boot_mark_until_run_emptying_succeeds() {
+    let key = common::SkKey::from_seed(194);
+    let rig = node_with_run_on_disk(&key, false);
+    // First reconfigure enables runTmpfs=true, but /run/motd is non-root so Incus refuses emptying.
+    let first_card = propose(&rig, json!({ "name": "app" })).expect("first card");
+    rig.fake.set_image_run_owner("/run/motd", 1000);
+    let _ = approve_and_run(&rig, &key, &first_card).expect("first applied");
+    assert!(rig.service_config("app").run_tmpfs);
+    assert!(!rig.fake.run_on_disk(PROJECT, "app").is_empty());
+    assert!(boot_unsettled(&rig));
+
+    // Second, unrelated reconfigure (MODE=two, runTmpfs already true) while /run/motd is still non-root.
+    let second = reconfigure_to(&rig, &key, mode_two()).expect("second applied");
+    assert_eq!(second["reconfigured"], true, "{second}");
+    assert!(
+        !rig.fake.run_on_disk(PROJECT, "app").is_empty(),
+        "files still on disk"
+    );
+    let read_back = journal_step(&rig, "read back");
+    assert_eq!(
+        read_back["detail"]["settled"], false,
+        "must not settle while /run still has files on disk: {read_back}"
+    );
+    assert_eq!(
+        read_back["detail"]["runEmptied"], false,
+        "must not claim runEmptied=true when emptying failed: {read_back}"
+    );
+    assert!(boot_unsettled(&rig), "boot mark must stay retained");
+
+    // Once the ownership obstruction is fixed, a third unrelated change empties /run and settles honestly.
+    rig.fake.set_image_run_owner("/run/motd", 0);
+    let mut mode_three = first_template();
+    mode_three["env"]["MODE"] = json!("three");
+    let third = reconfigure_to(&rig, &key, mode_three).expect("third applied");
+    assert_eq!(third["reconfigured"], true, "{third}");
+    assert!(
+        rig.fake.run_on_disk(PROJECT, "app").is_empty(),
+        "disk /run emptied"
+    );
+    let read_back = journal_step(&rig, "read back");
+    assert_eq!(read_back["detail"]["settled"], true, "{read_back}");
+    assert_eq!(read_back["detail"]["runEmptied"], true, "{read_back}");
+    assert!(!boot_unsettled(&rig), "boot mark cleared once emptied");
+}

@@ -3234,7 +3234,14 @@ rename may already show the post-reply listing instead, timed after the reply al
   knows the operation ended (an `inFlight` entry is taken off only so, once Incus is confirmed idle) may remove the
   service's entry from the file while its `unlisted` is `false`. While `unlisted` is `true`, an entry the file does not
   list reads `inFlight`, so removing it clears nothing: set it to `{"kind": "none"}` instead (in a version-1 record,
-  `false`). A request the socket refused before writing a byte (a connect that failed) is not sent: a
+  `false`). An owner's `instance_start` or `instance_restart` of a service whose end is not known (a restart Incus had
+  not finished, a start or restart whose answer was lost) is listed there too, `registered` or `unacknowledged`, before
+  its power lock is let go; an owner's `instance_stop` is refused while the service is listed and not proven ended, and
+  while Incus lists any operation on its instance, so a stop is never told as done (nor the instance as already
+  stopped, as a restart reads between its halves) while a start sent before it may still bring it up. A service's
+  removal (`service_remove`, a deploy's removal or rollback, a tenant's removal) binds an `inFlight` entry to the
+  removal: it becomes `unacknowledged` from the removal's time, so a service made again under the name waits only
+  until Incus lists nothing 30 s after it, never for good. A request the socket refused before writing a byte (a connect that failed) is not sent: a
   rebuild or start refused so changed nothing. A later change that writes nothing to the instance (a record-only difference such as the
   inference marker) keeps the mark, journals `intentOpen: true` and says an earlier write's outcome is still open. The
   mark comes off only:
@@ -3293,8 +3300,9 @@ rename may already show the post-reply listing instead, timed after the reply al
   synced to disk before the first write. It stays until a later change settles it. A record file that is there and is
   not a private (`0600`) regular file, is a link, a directory or a FIFO, cannot be read, is larger than 4 MiB, does
   not parse, is not one JSON object (a positional array of the three values is refused), lacks one of its three
-  fields, names one of them twice or lists one entry id twice counts every service as unsettled; the next change written over it keeps that doubt for every service
-  (`"unlisted": true`) and lists each one settled since as `false`. Reading it costs one small file per check.
+  fields, names one of them twice or lists one entry id twice counts every service as unsettled, and is never written
+  over: every mark, settlement and owed start is refused until an operator who checked the services it may name puts a
+  good record in its place (above). Reading it costs one small file per check.
   A reconfigure refuses an instance that is neither `Stopped` nor live (`Running` or `Ready`), such as `Frozen`,
   `Starting`, `Stopping` or `Error`, before it writes anything, and restarts a `Ready` one as it does a `Running` one;
   a start or restart that ends at `Ready` is confirmed as one that ends at `Running`, and a rollback restarts (never

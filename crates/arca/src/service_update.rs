@@ -36,7 +36,7 @@ use arca_incus::{
     ChangeFailure, IncusError, InstanceState, RebuildFailure, StateAction, StateChanger,
 };
 use arca_kernel::desired::Entry;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -186,6 +186,9 @@ const OWNER_STOPPED: &str = "its owner stopped it while its health was checked";
 /// Why a rebuild sent nothing: the owner stopped the service after the update began, before its stop.
 const OWNER_STOPPED_FIRST: &str = "its owner stopped it after the update began";
 
+/// Why a call that found its service replaced under the power lock, before its first mark or write, did nothing.
+const REPLACED_SINCE: &str = "it was removed or made again under its name since the call began, so the service there now is not the one it was asked for";
+
 /// The services being updated now, so one service is never moved by two calls at once.
 fn updating() -> &'static Mutex<BTreeSet<String>> {
     static SET: std::sync::OnceLock<Mutex<BTreeSet<String>>> = std::sync::OnceLock::new();
@@ -272,12 +275,35 @@ pub(crate) fn is_updating(cfg: &NodeConfig, id: &EntryId) -> bool {
         .contains(&claim_key(cfg, id))
 }
 
-pub(super) struct Claim(String);
+pub(super) struct Claim {
+    key: String,
+    /// The owner's power-word count ([`owner_seq`]) read before the claim was published, under the claim set's lock:
+    /// an owner's stop or start that ends once the claim may be seen is counted after it, so none is taken for the
+    /// baseline.
+    owner_seq: u64,
+}
 
 impl Claim {
     pub(super) fn take(id: &str) -> Option<Claim> {
         let mut set = updating().lock().unwrap_or_else(PoisonError::into_inner);
-        set.insert(id.to_string()).then(|| Claim(id.to_string()))
+        if set.contains(id) {
+            return None;
+        }
+        let owner_seq = owner_power_map()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .map_or(0, |(seq, _)| *seq);
+        set.insert(id.to_string());
+        Some(Claim {
+            key: id.to_string(),
+            owner_seq,
+        })
+    }
+
+    /// The owner's power-word count when the claim was taken ([`Claim::take`]).
+    pub(super) fn owner_seq(&self) -> u64 {
+        self.owner_seq
     }
 }
 
@@ -286,7 +312,7 @@ impl Drop for Claim {
         updating()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.0);
+            .remove(&self.key);
     }
 }
 
@@ -301,19 +327,21 @@ pub(super) enum NotAmended {
 }
 
 /// The service's record under `id` as the kernel holds it now, when it is the incarnation `original` was read from: the
-/// same id, creation time, project and instance. A service removed and made again under its name has another id and
-/// creation time.
+/// same logical id, creation time, project and instance. A service removed and made again under its name has another id
+/// and creation time. The ids compared are the canonical ones ([`crate::kernel::Kernel::service_id`]): an older record
+/// that names none is given its derived id on its first write, which is the same service, never another incarnation.
 pub(super) fn same_incarnation(
     kernel: &crate::kernel::Kernel,
     id: &EntryId,
     original: &ServiceConfig,
 ) -> Option<ServiceConfig> {
+    let logical = kernel.service_id(id, original);
     service_entries(kernel.entries())
         .into_iter()
         .find(|(entry, _)| &entry.id == id)
         .map(|(_, current)| current)
         .filter(|current| {
-            current.id == original.id
+            kernel.service_id(id, current) == logical
                 && current.created == original.created
                 && current.project == original.project
                 && current.instance == original.instance
@@ -1015,12 +1043,26 @@ impl ServiceHandler {
     /// land, since a converged kernel lists nothing open. A call's own writes after it are saved one by one, by the
     /// objects each may land on ([`ServiceHandler::write_targets`]), and nothing is put back once one could not be.
     /// An error means nothing may be proposed.
+    /// Once the record holds them, the entry's watermark moves over the effects carried
+    /// ([`crate::kernel::Kernel::account_carried`]), as a proposal's own carry moves it: a call that saves an open write
+    /// and makes no proposal after it (a boot-only retry) never leaves that effect above the watermark, where a later
+    /// retry or proposal would list it again after an operator cleared it. A record that cannot be saved moves nothing.
     pub(super) fn save_open_before_proposal(&self, entry_id: &str) -> std::io::Result<()> {
-        let targets = lock(&self.kernel).map_or_else(
-            |_| super::service_reconfigure::entry_wide(),
-            |kernel| kernel.open_targets(&EntryId(entry_id.to_string()), None),
-        );
-        self.carry_open(entry_id, &targets)
+        let entry = EntryId(entry_id.to_string());
+        let Ok(mut kernel) = lock(&self.kernel) else {
+            return self.carry_open(entry_id, &super::service_reconfigure::entry_wide());
+        };
+        let targets = kernel.open_targets(&entry, None);
+        let through = kernel.carried_through(&entry);
+        self.carry_open(entry_id, &targets)?;
+        if let Some(through) = through
+            && let Err(error) = kernel.account_carried(&entry, through)
+        {
+            eprintln!(
+                "arca: {entry_id}'s open writes were saved, but its watermark could not be ({error:?}): a later call may list them again"
+            );
+        }
+        Ok(())
     }
 
     /// Changes one service's record as the kernel holds it now, under the node's write gate: a change that came
@@ -1035,18 +1077,32 @@ impl ServiceHandler {
         self.amend_under_gate(entry_id, name, change)
     }
 
-    /// [`ServiceHandler::amend`], reading the instance once more under the write gate first when `live` names the
-    /// one it was verified as: one that is not that same instance live, or that cannot be read, gets no write, and the
-    /// follower's move is withdrawn ([`FOLLOW_WITHDRAWN`]).
+    /// [`ServiceHandler::amend`], made only on the incarnation `original` was read from with the instance `verified`
+    /// names, checked under the write gate first ([`ServiceHandler::incarnation_holds`]): a service removed and made
+    /// again under its name gets no write. With `only_live` (the follower's), the instance is read once more and one
+    /// that is not that same instance live, or that cannot be read, gets no write, and the move is withdrawn
+    /// ([`FOLLOW_WITHDRAWN`]).
     fn amend_checked(
         &self,
         entry_id: &str,
-        name: &str,
-        live: Option<(&StateChanger, &InstanceState)>,
+        original: &ServiceConfig,
+        verified: (&StateChanger, &InstanceState),
+        only_live: bool,
         change: impl FnOnce(&mut ServiceConfig),
     ) -> Result<(ServiceConfig, ServiceConfig), CallError> {
+        let name = &original.name;
         let _write = self.writes.lock().map_err(|_| internal())?;
-        if let Some((changer, seen)) = live {
+        if !self.incarnation_holds(entry_id, original, Some(verified)) {
+            return Err(if only_live {
+                follow_withdrawn(name, REPLACED_SINCE)
+            } else {
+                refused(format!(
+                    "update service {name}: {REPLACED_SINCE}. Nothing was changed"
+                ))
+            });
+        }
+        if only_live {
+            let (changer, seen) = verified;
             match changer.read(&seen.project, &seen.name) {
                 Ok(now) if now.uuid == seen.uuid && now.kind == seen.kind && now.is_live() => {}
                 Ok(now) => {
@@ -1116,6 +1172,31 @@ impl ServiceHandler {
                     .read(&seen.project, &seen.name)
                     .is_ok_and(|now| now.uuid == seen.uuid && now.kind == seen.kind)
             })
+    }
+
+    /// Whether the service under `entry` is still the incarnation `config` was read from ([`same_incarnation`]) with
+    /// the instance `bound` that the kernel held for it then: the kernel holds that same instance for it now, and Incus
+    /// answers that same container under its name. The caller holds the service's power lock, which a removal takes
+    /// first, so the answer holds until it lets go. No bound instance, a kernel or an instance that cannot be read, is
+    /// not the same.
+    pub(super) fn bound_now(
+        &self,
+        entry: &EntryId,
+        config: &ServiceConfig,
+        bound: Option<&str>,
+        changer: &StateChanger,
+    ) -> bool {
+        let Some(bound) = bound else {
+            return false;
+        };
+        let recorded = lock(&self.kernel).is_ok_and(|kernel| {
+            same_incarnation(&kernel, entry, config).is_some()
+                && kernel.service_uuid(entry, &config.instance).as_deref() == Some(bound)
+        });
+        recorded
+            && changer
+                .read(&config.project, &config.instance)
+                .is_ok_and(|now| now.uuid.as_deref() == Some(bound) && now.kind == "container")
     }
 
     pub(super) fn amend_under_gate(
@@ -1305,16 +1386,25 @@ impl ServiceHandler {
         // once no other update of it can run.
         let claim = Claim::take(&claim_key(&self.cfg, &seen_entry.id))
             .ok_or_else(|| said("another update of this service is running"))?;
-        // The owner's power words are counted from the claim on, before the instance is read: a rebuild's stop or start
-        // that finds one since honours the latest ([`Run::forward`], [`Run::start_again`]).
-        let stops = owner_seq(&self.cfg, &seen_entry.id);
+        // The owner's power words are counted from the claim on, read before it was published ([`Claim::take`]): a
+        // rebuild's stop or start that finds one since honours the latest ([`Run::forward`], [`Run::start_again`]).
+        let stops = claim.owner_seq();
         // The entries the call may see, as the kernel holds them under the claim and as the call's tenant scopes them: the
         // template's plan resolves its links and ports against these (a provider added since among them), never against
         // the ones read before it.
-        let entries: Vec<Entry> = {
+        // The instance the kernel holds for the service is read in that same snapshot, so the logical service and its
+        // instance are bound together from here: every later check (and the one under the power lock before the first
+        // mark or write) holds the service to both, and a service removed and made again under its name meanwhile is
+        // another one, whatever both reads of its uuid say then.
+        let (entries, bound_uuid): (Vec<Entry>, Option<String>) = {
             let kernel = lock(&self.kernel)?;
             let scope = tenants::tenant_arg(&self.cfg, args, kernel.entries())?;
-            tenants::scoped_entries(kernel.entries(), scope.as_ref())
+            let scoped = tenants::scoped_entries(kernel.entries(), scope.as_ref());
+            let uuid = service_entries(&scoped)
+                .into_iter()
+                .find(|(held, config)| held.id == seen_entry.id && config.name == name)
+                .and_then(|(held, config)| kernel.service_uuid(&held.id, &config.instance));
+            (scoped, uuid)
         };
         let entries = entries.as_slice();
         let Some((entry, config)) = service_entries(entries)
@@ -1371,7 +1461,11 @@ impl ServiceHandler {
                     ))
                 })?;
             let journalled = lock(&self.kernel)?.service_uuid(&entry.id, &config.instance);
-            if seen.kind != "container" || journalled.is_none() || journalled != seen.uuid {
+            if seen.kind != "container"
+                || journalled.is_none()
+                || journalled != seen.uuid
+                || journalled != bound_uuid
+            {
                 return Err(said("its instance is not the one Arca created for it"));
             }
             if !seen.is_live() {
@@ -1431,7 +1525,15 @@ impl ServiceHandler {
                 seconds,
                 only_live: follow.is_some(),
             };
-            return self.change_no_new_privileges(&claim, &entry, &config, wanted, &digest, key);
+            return self.change_no_new_privileges(
+                &claim,
+                &entry,
+                &config,
+                bound_uuid.as_deref(),
+                wanted,
+                &digest,
+                key,
+            );
         }
         if args.get("noNewPrivileges").is_some() {
             return Err(said(&format!(
@@ -1456,12 +1558,9 @@ impl ServiceHandler {
             }));
         }
         if same_image(&new_source, &config.source) && !root_doubted {
-            let key = KeyUpdate {
-                health,
-                seconds,
-                only_live: false,
-            };
             // The retry's power changes are made under the service's power lock (Claim, then this lock: the one order).
+            // Its health check is worked out again from the record it reads under that lock, by the template as the
+            // update's would be.
             let power = power_lock(&self.cfg, &entry.id);
             let held = power.lock().unwrap_or_else(PoisonError::into_inner);
             let (restarted, _, message) = self.restart_to_settle(
@@ -1469,8 +1568,13 @@ impl ServiceHandler {
                 held,
                 &entry,
                 &config,
+                bound_uuid.as_deref(),
                 "update",
-                Some((key, &digest)),
+                Some(Verify {
+                    seconds,
+                    digest: &digest,
+                    from_template: true,
+                }),
             )?;
             return Ok(json!({
                 "updated": false,
@@ -1481,8 +1585,6 @@ impl ServiceHandler {
             }));
         }
         let changer = self.state_changer(&config)?;
-        self.pending_gate(&changer, &config, &entry.id, &said)?;
-        self.open_saved_first(&entry.id.0, &said)?;
         // A local image is copied or built into the service project by hand: require its fingerprint in the store
         // before anything is stopped or rebuilt, since Incus's own answer to a rebuild names no reason.
         if let Some(fingerprint) = new_source["fingerprint"].as_str() {
@@ -1513,7 +1615,11 @@ impl ServiceHandler {
                 ))
             })?;
         let journalled = lock(&self.kernel)?.service_uuid(&entry.id, &config.instance);
-        if seen.kind != "container" || journalled.is_none() || journalled != seen.uuid {
+        if seen.kind != "container"
+            || journalled.is_none()
+            || journalled != seen.uuid
+            || journalled != bound_uuid
+        {
             return Err(said("its instance is not the one Arca created for it"));
         }
         // The follower never starts a service its owner stopped: one stopped since the gate above gets nothing either.
@@ -1579,6 +1685,18 @@ impl ServiceHandler {
                 snapshots.join(", ")
             )));
         }
+        // The service's power lock from here to the forward stop, rebuild and start ([`Run::forward`], which goes on under
+        // it): the removal of a service takes it first, so the service is checked once more under it to be the
+        // incarnation selected under the claim (its record, and the instance bound to it then, as the kernel and Incus
+        // hold them now), and nothing (the pending gate's take-off, the open-write record, the journal, the mark, a
+        // secret, a stop) is written or sent for one removed and made again under its name meanwhile.
+        let power = power_lock(&self.cfg, &entry.id);
+        let held = power.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.bound_now(&entry.id, &config, bound_uuid.as_deref(), &changer) {
+            return Err(said(REPLACED_SINCE));
+        }
+        self.pending_gate(&changer, &config, &entry.id, &said)?;
+        self.open_saved_first(&entry.id.0, &said)?;
         let journal = Journal {
             path: self.cfg.state_dir.join(SERVICE_UPDATES_FILE),
             id: format!("{}-{}", entry.id.0, (self.clock)()),
@@ -1672,6 +1790,7 @@ impl ServiceHandler {
             open_saved: Cell::new(true),
             stops,
             made_again: Cell::new(false),
+            held_power: RefCell::new(Some(held)),
         };
         let outcome = run.go(seen.clone());
         // A mark the run did not settle itself ([`Run::settle_mark`]) is undone or kept as its end says.
@@ -1819,11 +1938,13 @@ impl ServiceHandler {
     /// record, the instance's `raw.lxc` and a restart when it runs, in that order, and nothing else. The image and the data volume are not touched. The project is
     /// checked first when the key is gained; a record the node saved and could not apply, or a restart that failed,
     /// is put back, so every answer says what is true.
+    #[allow(clippy::too_many_arguments)]
     fn change_no_new_privileges(
         &self,
         _claim: &Claim,
         entry: &Entry,
         config: &ServiceConfig,
+        bound: Option<&str>,
         wanted: bool,
         digest: &str,
         key: KeyUpdate<'_>,
@@ -1831,17 +1952,23 @@ impl ServiceHandler {
         let name = &config.name;
         let said = |why: &str| refused(format!("update service {name}: {why}"));
         let changer = self.state_changer(config)?;
-        // A start, stop or rebuild an earlier update sent may still be running in Incus: the key's PATCH and restart
-        // are never sent over it, exactly as a digest's rebuild is not.
         let unchanged = |why: &str| said(&format!("{why}. Nothing was changed"));
-        self.pending_gate(&changer, config, &entry.id, &unchanged)?;
-        self.open_saved_first(&entry.id.0, &unchanged)?;
-        // The key change holds the service's power lock from its last read through the key's write and restart, so an
-        // owner's stop ([`crate::lifecycle`]) lands before the read (which then finds it stopped, and the follower's move
-        // is withdrawn) or after the restart. The owner's stops are counted from here: a rollback that finds one since
-        // honours it and starts nothing.
+        // The key change holds the service's power lock from before its first write (the pending gate's take-off and the
+        // open-write record among them) through its last read, the key's write and restart, so an owner's stop
+        // ([`crate::lifecycle`]) lands before the read (which then finds it stopped, and the follower's move is
+        // withdrawn) or after the restart. The service is checked under it first to be the incarnation selected under
+        // the claim, with the instance bound to it then: one removed and made again under its name meanwhile gets
+        // nothing. The owner's stops are counted from here: a rollback that finds one since honours it and starts
+        // nothing.
         let power = power_lock(&self.cfg, &entry.id);
         let held = power.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.bound_now(&entry.id, config, bound, &changer) {
+            return Err(unchanged(REPLACED_SINCE));
+        }
+        // A start, stop or rebuild an earlier update sent may still be running in Incus: the key's PATCH and restart
+        // are never sent over it, exactly as a digest's rebuild is not.
+        self.pending_gate(&changer, config, &entry.id, &unchanged)?;
+        self.open_saved_first(&entry.id.0, &unchanged)?;
         let stops = owner_seq(&self.cfg, &entry.id);
         let seen = changer
             .read(&config.project, &config.instance)
@@ -1852,7 +1979,11 @@ impl ServiceHandler {
                 ))
             })?;
         let journalled = lock(&self.kernel)?.service_uuid(&entry.id, &config.instance);
-        if seen.kind != "container" || journalled.is_none() || journalled != seen.uuid {
+        if seen.kind != "container"
+            || journalled.is_none()
+            || journalled != seen.uuid
+            || journalled.as_deref() != bound
+        {
             return Err(said(
                 "its instance is not the one Arca created for it. Nothing was changed",
             ));
@@ -1914,28 +2045,46 @@ impl ServiceHandler {
         // The node saves the record before it writes the instance, so a refused write leaves the new value saved:
         // it is put back here, and the answer says whether that worked.
         let was_running = seen.is_live();
+        // The put-back is made only on the incarnation the change was made on ([`ServiceHandler::amend_same`]).
         let put_back = || {
-            self.amend(&entry.id.0, name, |record| {
+            self.amend_same(&entry.id.0, config, None, |record| {
                 record.no_new_privileges = !wanted;
                 record.health.clone_from(&config.health);
             })
             .is_ok()
         };
         let before = self.effects_before(&entry.id.0);
-        // The follower reads the instance once more under the write gate, right before its write: one that is not the
-        // same live instance gets nothing, and the move is withdrawn with nothing written.
-        let live = key.only_live.then_some((&changer, &seen));
-        if let Err(error) = self.amend_checked(&entry.id.0, name, live, |record| {
-            record.no_new_privileges = wanted;
-            if was_running {
-                record.health = key.health.cloned();
-            }
-        }) {
+        // The write is made only on the incarnation the change was verified on: its record and the instance read above,
+        // checked again under the write gate right before it ([`ServiceHandler::amend_checked`]), never by the reusable
+        // entry id alone. The follower's needs that instance live too: one that is not gets nothing, and the move is
+        // withdrawn with nothing written.
+        if let Err(error) = self.amend_checked(
+            &entry.id.0,
+            config,
+            (&changer, &seen),
+            key.only_live,
+            |record| {
+                record.no_new_privileges = wanted;
+                if was_running {
+                    record.health = key.health.cloned();
+                }
+            },
+        ) {
             if matches!(&error, CallError::Refused { code, .. } if code == FOLLOW_WITHDRAWN) {
                 journal.step(
                     "end",
                     false,
                     json!({ "withdrawn": true, "changedAnything": false }),
+                );
+                mark.undo();
+                return Err(error);
+            }
+            if matches!(&error, CallError::Refused { message, .. } if message.contains(REPLACED_SINCE))
+            {
+                journal.step(
+                    "end",
+                    false,
+                    json!({ "replaced": true, "changedAnything": false }),
                 );
                 mark.undo();
                 return Err(error);
@@ -2162,6 +2311,7 @@ impl ServiceHandler {
                 open_saved: Cell::new(true),
                 stops: owner_seq(&self.cfg, &entry.id),
                 made_again: Cell::new(false),
+                held_power: RefCell::new(None),
             };
             if let Err(failure) = run.healthy() {
                 journal.step("health", false, json!({ "why": failure.why }));
@@ -2398,18 +2548,21 @@ impl ServiceHandler {
     /// owner's stop or start lands wholly before or after them. It is let go before the health check. The start owed is
     /// taken off only with the settlement ([`Mark::settle`]), never before the health check and the final read.
     ///
-    /// The caller read `config` before it took the power lock: the record is read again under it, and the retry goes on
-    /// only on the same incarnation of the service (the same entry, id, creation time, project and instance), from the
-    /// record as it is now (its `/run` and every other setting). A service removed and made again under its name
-    /// meanwhile gets nothing: no `/run` emptied, no mark, no state change.
+    /// The caller read `config` before it took the power lock, with `bound`, the instance the kernel held for it in that
+    /// same read: the record is read again under the lock, and the retry goes on only on the same incarnation of the
+    /// service (the same entry, id, creation time, project and instance) whose instance the kernel and Incus both still
+    /// say is `bound`, from the record as it is now (its `/run`, its health check and every other setting). A service
+    /// removed and made again under its name meanwhile gets nothing: no `/run` emptied, no mark, no state change.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn restart_to_settle(
         &self,
         _claim: &Claim,
         power: MutexGuard<'_, ()>,
         entry: &Entry,
         config: &ServiceConfig,
+        bound: Option<&str>,
         doing: &str,
-        health: Option<(KeyUpdate<'_>, &str)>,
+        verify: Option<Verify<'_>>,
     ) -> Result<(bool, bool, String), CallError> {
         let name = &config.name;
         let said = |why: &str| {
@@ -2418,12 +2571,29 @@ impl ServiceHandler {
             ))
         };
         let Some(current) = same_incarnation(&*lock(&self.kernel)?, &entry.id, config) else {
-            return Err(said(
-                "it was removed or made again under its name since the call began, so the service there now is not the one it was asked for",
-            ));
+            return Err(said(REPLACED_SINCE));
         };
+        let changer = self.state_changer(&current)?;
+        if !self.bound_now(&entry.id, config, bound, &changer) {
+            return Err(said(REPLACED_SINCE));
+        }
         let config = &current;
-        let changer = self.state_changer(config)?;
+        // The health check is the one the record read under the lock names (or its installed template, for an
+        // update's retry): a reconfigure that changed it before the lock was taken is checked as it is now.
+        let installed = verify.filter(|verify| verify.from_template).and_then(|_| {
+            crate::service::load_template(&self.cfg.state_dir.join("templates"), &config.template)
+                .ok()
+        });
+        let health_now = match (&installed, verify) {
+            (Some(template), _) => template.health.as_ref(),
+            _ => config.health.as_ref(),
+        };
+        let health = verify.map(|verify| {
+            (
+                KeyUpdate::checking(health_now, verify.seconds),
+                verify.digest,
+            )
+        });
         self.pending_gate(&changer, config, &entry.id, &said)?;
         self.open_saved_first(&entry.id.0, &said)?;
         let seen = changer
@@ -2435,7 +2605,11 @@ impl ServiceHandler {
                 ))
             })?;
         let journalled = lock(&self.kernel)?.service_uuid(&entry.id, &config.instance);
-        if seen.kind != "container" || journalled.is_none() || journalled != seen.uuid {
+        if seen.kind != "container"
+            || journalled.is_none()
+            || journalled != seen.uuid
+            || journalled.as_deref() != bound
+        {
             return Err(said("its instance is not the one Arca created for it"));
         }
         if !seen.is_stopped() && !seen.is_live() {
@@ -2641,6 +2815,7 @@ impl ServiceHandler {
                 open_saved: Cell::new(true),
                 stops: owner_seq(&self.cfg, &entry.id),
                 made_again: Cell::new(false),
+                held_power: RefCell::new(None),
             };
             if let Err(failure) = run.healthy() {
                 journal.step("health", false, json!({ "why": failure.why }));
@@ -2774,6 +2949,7 @@ impl ServiceHandler {
             open_saved: Cell::new(true),
             stops: owner_seq(&self.cfg, &entry.id),
             made_again: Cell::new(false),
+            held_power: RefCell::new(None),
         };
         match run.healthy() {
             Ok(()) => {
@@ -3002,6 +3178,17 @@ pub(super) struct KeyUpdate<'a> {
     only_live: bool,
 }
 
+/// How a boot-only retry ([`ServiceHandler::restart_to_settle`]) checks a service it starts or restarts: within
+/// `seconds`, by the health check its record names, or the one its installed template names now when `from_template`
+/// (an update's retry, as the update would check it). Either is read from the record as the retry reads it again under
+/// the power lock, never from one read before it.
+#[derive(Clone, Copy)]
+pub(super) struct Verify<'a> {
+    pub(super) seconds: u64,
+    pub(super) digest: &'a str,
+    pub(super) from_template: bool,
+}
+
 impl<'a> KeyUpdate<'a> {
     /// A direct call's check of a service it starts or restarts: `health` (or the service's ports) within `seconds`.
     pub(super) fn checking(health: Option<&'a PortHealth>, seconds: u64) -> KeyUpdate<'a> {
@@ -3156,6 +3343,9 @@ struct Run<'a> {
     /// Set once a check found the service under the entry is not the incarnation the run was made on (removed, or made
     /// again under its name): nothing more of it is written, started or stopped.
     made_again: Cell<bool>,
+    /// The service's power lock, when the caller took it before the run's first mark and write and verified the
+    /// incarnation under it: [`Run::forward`] goes on under it, so nothing lands between that check and its stop.
+    held_power: RefCell<Option<MutexGuard<'a, ()>>>,
 }
 
 /// What an update's end makes of the mark it took before its first write.
@@ -3364,7 +3554,7 @@ impl Run<'_> {
             );
             if failure.why == OWNER_STOPPED_FIRST {
                 return Err(refused(format!(
-                    "update service {name}: {OWNER_STOPPED_FIRST}, so it was not stopped, rebuilt or started for the update. Nothing was changed, and it stays stopped as its owner asked"
+                    "update service {name}: {OWNER_STOPPED_FIRST}, so it was not stopped, rebuilt or started for the update. Nothing was changed, and Arca sent it no start, as its owner asked"
                 )));
             }
             return Err(refused(format!(
@@ -3374,7 +3564,7 @@ impl Run<'_> {
                 match &restarted {
                     Ok(()) => "",
                     Err(again) if again.why == OWNER_STOPPED => {
-                        ", and it stays stopped, as its owner asked"
+                        ", and Arca did not start it again, as its owner stopped it"
                     }
                     Err(_) =>
                         ", but the service could not be started again: instance_start starts it",
@@ -3424,6 +3614,9 @@ impl Run<'_> {
                 if back.source_kept {
                     end["sourceKept"] = json!(true);
                 }
+                if back.owner_stopped {
+                    end["ownerStopped"] = json!(true);
+                }
                 self.say_open_saved(&mut end);
                 self.journal.step("end", false, end);
                 let old = match back.same {
@@ -3439,6 +3632,9 @@ impl Run<'_> {
                             Power::Live if self.was_running => "back and was started again",
                             Power::Stopped if !self.was_running => {
                                 "in place, and the service is stopped as it was"
+                            }
+                            Power::Stopped if back.owner_stopped => {
+                                "in place, and Arca did not start it again, as its owner stopped it during the update"
                             }
                             Power::Live => "in place, and the service is running, though it was stopped before the update",
                             Power::Stopped => "in place, but the service is stopped: instance_start starts it",
@@ -3777,7 +3973,10 @@ impl Run<'_> {
         // wholly before or after them; it is let go before the health check. A service its owner stopped since the call
         // began is not stopped, rebuilt or started for it.
         let power = power_lock(&self.handler.cfg, &self.entry.id);
-        let held = power.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = match self.held_power.borrow_mut().take() {
+            Some(held) => held,
+            None => power.lock().unwrap_or_else(PoisonError::into_inner),
+        };
         // The owner's latest word since the call began decides, whatever the service was when it was read: a stop is
         // honoured (nothing is stopped, rebuilt or started, a stopped one included), and after a start the instance is
         // read again, so the stop below sees it running.
@@ -4166,7 +4365,20 @@ impl Run<'_> {
             ));
         }
         *instance = now;
-        let live = self.start_again_under(instance)?;
+        // The owner's stop during the failed update, honoured on an instance confirmed stopped, is the power the
+        // rollback was asked for: the old root is back and the service stays as its owner left it, so the rollback goes
+        // on to its readback and puts the old image back in the record. Only a power change that failed is a failure.
+        let mut owner_stopped = false;
+        let live = match self.start_again_under(instance) {
+            Ok(live) => live,
+            Err(failure) if failure.why == OWNER_STOPPED && instance.is_stopped() => {
+                owner_stopped = true;
+                self.journal
+                    .step("start", true, json!({ "old": true, "ownerStopped": true }));
+                false
+            }
+            Err(failure) => return Err(failure),
+        };
         drop(held);
         let mut answers = true;
         let mut replaced = false;
@@ -4191,6 +4403,7 @@ impl Run<'_> {
             intent_open: end.intent_open,
             replaced,
             source_kept: false,
+            owner_stopped,
         })
     }
 
@@ -4616,6 +4829,9 @@ struct Rolled {
     /// Whether the record was left naming the new image because the instance at the rollback's end was not confirmed
     /// as the one the run was for.
     source_kept: bool,
+    /// Whether the old version was not started again because its owner stopped the service during the update, found
+    /// positively stopped under the power lock: the stop was honoured, and the rollback went on.
+    owner_stopped: bool,
 }
 
 /// What the rollback's last read found ([`Run::end_read`]).
@@ -4685,5 +4901,63 @@ mod health_tests {
             server.join().unwrap();
             assert_eq!(answered, healthy, "{status}");
         }
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::{Claim, OwnerPower, owner_power_map, updating};
+    use std::sync::PoisonError;
+    use std::time::Duration;
+
+    /// Round 19 (Astra HIGH #6): the owner's power-word count a claim begins from is read before the claim is published.
+    /// While that read cannot be made (the count is held), the claim is not seen by anyone, so an owner's stop that
+    /// ends once the claim may be seen is always counted after its baseline.
+    #[test]
+    fn a_claims_baseline_is_read_before_the_claim_is_published() {
+        let key = "/claim-test-state\nservice-baseline".to_string();
+        let held = owner_power_map()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (said, baseline_of) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let taking = {
+            let key = key.clone();
+            std::thread::spawn(move || {
+                let claim = Claim::take(&key).expect("claimed");
+                said.send(claim.owner_seq()).expect("told");
+                // The claim is kept until the test lets it go.
+                let _ = released.recv();
+                drop(claim);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let published = updating()
+            .try_lock()
+            .map(|set| set.contains(&key))
+            .unwrap_or(false);
+        assert!(
+            !published,
+            "the claim was published before its baseline was read"
+        );
+        drop(held);
+        let baseline = baseline_of.recv().expect("the baseline");
+        // A stop counted now, with the claim published, is after the baseline.
+        let mut words = owner_power_map()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = words.entry(key.clone()).or_insert((0, OwnerPower::Start));
+        *entry = (entry.0.wrapping_add(1), OwnerPower::Stop);
+        assert_ne!(entry.0, baseline);
+        words.remove(&key);
+        drop(words);
+        release.send(()).expect("released");
+        taking.join().expect("the claim's thread");
+        assert!(
+            !updating()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&key)
+        );
     }
 }

@@ -9677,6 +9677,14 @@ impl ServiceHandler {
                         id.0
                     );
                 }
+                // An operation listed in flight on the removed instance is bound to the removal from now: a service made
+                // again under its name waits only until Incus is seen idle after it, never for good.
+                if let Err(error) = crate::boot_unsettled::retire_pending(&self.cfg, &id, now) {
+                    eprintln!(
+                        "arca: the pending operation of removed service {} was not retired ({error}); it stays as it reads",
+                        id.0
+                    );
+                }
                 // An image this service was fetched from with a registry's credential goes with its last user.
                 if tenant.is_none() {
                     self.drop_fetched_images(&read, &config);

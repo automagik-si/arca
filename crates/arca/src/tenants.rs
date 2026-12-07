@@ -1556,6 +1556,29 @@ impl ToolHandler for TenantHandler {
                 verb: self.verb.into(),
             });
         }
+        // A rollback or removal of a deploy, and a tenant's removal, remove services: each service's power lock is taken
+        // before the write gate (the one order, [`service_update::power_lock`]), in entry order, so a removal lands wholly
+        // before or after an owner's power change, an update's or a retry's checks, stop, `/run` emptying and start, and
+        // a rollback's decision and start, as `service_remove`'s does. The services are read again under the write gate,
+        // and one of the tenant's project made since the locks were taken refuses the call with nothing removed.
+        let removing = matches!(
+            self.verb,
+            "deploy_rollback" | "deploy_remove" | "tenant_remove"
+        );
+        let powered = if removing {
+            let entries = lock(&self.kernel)?.entries().to_vec();
+            self.removal_services(&args, &entries)
+        } else {
+            BTreeSet::new()
+        };
+        let power: Vec<_> = powered
+            .iter()
+            .map(|id| service_update::power_lock(&self.cfg, id))
+            .collect();
+        let _power: Vec<_> = power
+            .iter()
+            .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner))
+            .collect();
         let _write = (writing_with_approval || deploying || setting_label)
             .then(|| self.writes.lock().map_err(|_| internal()))
             .transpose()?;
@@ -1567,6 +1590,12 @@ impl ToolHandler for TenantHandler {
             return self.set_caps(&args, now);
         }
         let entries = lock(&self.kernel)?.entries().to_vec();
+        if removing && !self.removal_services(&args, &entries).is_subset(&powered) {
+            return Err(service_refused(format!(
+                "{}: a service was made in the tenant while the call began, so nothing was removed: ask again",
+                self.verb
+            )));
+        }
         let read = UnixIncus::new(self.cfg.incus.socket.clone());
         match self.verb {
             "tenant_list" => {
@@ -1630,6 +1659,30 @@ impl ToolHandler for TenantHandler {
 }
 
 impl TenantHandler {
+    /// Every service of the tenant a removal names (its `tenant` for a deploy's, its `id` for a tenant's), in entry
+    /// order: the services whose power locks it takes. A tenant that cannot be found names none, and the call refuses
+    /// it on its own.
+    fn removal_services(&self, args: &Value, entries: &[Entry]) -> BTreeSet<EntryId> {
+        let scope = if self.verb == "tenant_remove" {
+            id_arg(args)
+                .ok()
+                .and_then(|id| scope_of(&self.cfg, id, entries).ok())
+        } else {
+            tenant_arg(&self.cfg, args, entries).ok().flatten()
+        };
+        let Some(scope) = scope else {
+            return BTreeSet::new();
+        };
+        entries
+            .iter()
+            .filter(|entry| {
+                entry.plugin.0 == "arca.service"
+                    && record_project(entry) == Some(scope.project.as_str())
+            })
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+
     fn set_caps(&self, args: &Value, now: u64) -> Result<Value, CallError> {
         use crate::desired_store::EntryChange;
 
@@ -1845,6 +1898,12 @@ impl TenantHandler {
             if done {
                 let _ =
                     std::fs::remove_dir_all(self.cfg.state_dir.join("secrets").join(&entry.id.0));
+                // A removed service's boot record and pending operation go as `service_remove`'s do: a service made
+                // again under its name is never held to the removed instance's, nor wedged by a send listed on it.
+                if entry.plugin.0 == "arca.service" {
+                    let _ = crate::boot_unsettled::retire(&self.cfg, &entry.id);
+                    let _ = crate::boot_unsettled::retire_pending(&self.cfg, &entry.id, now);
+                }
                 removed.push(name);
             } else {
                 left.push(name);
@@ -2101,6 +2160,9 @@ impl TenantHandler {
         }
         for id in &inside {
             let _ = std::fs::remove_dir_all(self.cfg.state_dir.join("secrets").join(&id.0));
+            // Its services' boot records and pending operations go as `service_remove`'s do.
+            let _ = crate::boot_unsettled::retire(&self.cfg, id);
+            let _ = crate::boot_unsettled::retire_pending(&self.cfg, id, now);
         }
         let outcomes = kernel
             .propose(

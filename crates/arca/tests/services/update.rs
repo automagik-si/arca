@@ -5219,7 +5219,7 @@ fn an_owners_stop_after_a_stopped_services_update_began_keeps_it_stopped() {
     assert_eq!(code, "refused", "{message}");
     assert!(
         message.contains("its owner stopped it after the update began")
-            && message.contains("stays stopped as its owner asked"),
+            && message.contains("Arca sent it no start, as its owner asked"),
         "{message}"
     );
     assert_eq!(stopped["changed"], false, "{stopped}");
@@ -5546,4 +5546,553 @@ fn an_uncertain_write_carried_once_is_never_written_back_after_an_operator_clear
     fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).expect("0600");
     put_back();
     assert!(!held(), "not written back");
+}
+
+/// Round 19 (Astra HIGH #1): a service is removed and made again under its name between a digest update's selection
+/// (binding its record and kernel UUID) and its pre-lock UUID reads, so Incus and the kernel both agree on the
+/// replacement's UUID. Because the bound UUID from selection does not match, the update refuses before any mark,
+/// desired-state write, stop, rebuild or start touches the replacement.
+#[test]
+fn a_digest_update_rejects_a_replacement_whose_uuids_agree_before_power_lock() {
+    let key = common::SkKey::from_seed(191);
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = bare_node(&up, Some(&key));
+    rig.template("app", app_template());
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("created");
+    let old_uuid = instance(&rig)["config"]["volatile.uuid"]
+        .as_str()
+        .expect("old uuid")
+        .to_string();
+    let rig = Arc::new(rig);
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    // Slow the digest update's first read of the instance (after Claim + bound_uuid snapshot, before UUID checks).
+    rig.fake.slow_reads(&path, 1, Duration::from_millis(1800));
+    let updating = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            update(
+                &rig,
+                json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+            )
+        })
+    };
+    // Let the digest update take its claim, bind (config, old_uuid), and block on its first instance read.
+    std::thread::sleep(Duration::from_millis(300));
+    // Complete a real service_remove + same-name service_create while the update is paused before its UUID reads.
+    rig.call(
+        "service_remove",
+        json!({ "name": "app", "approval": owner_approval(&key, "app") }),
+    )
+    .expect("removed");
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("recreated");
+    let new_uuid = instance(&rig)["config"]["volatile.uuid"]
+        .as_str()
+        .expect("new uuid")
+        .to_string();
+    assert_ne!(new_uuid, old_uuid, "a fresh replacement container");
+    let rebuilds_before = rig.fake.rebuilds(PROJECT, "app").len();
+    let actions_before = rig.fake.state_actions(PROJECT, "app").len();
+    let refused = updating
+        .join()
+        .expect("update thread")
+        .expect_err("replacement must be refused");
+    assert!(
+        matches!(refused, CallError::Refused { .. }),
+        "expected refusal: {refused:?}"
+    );
+    assert!(!unsettled(&rig), "no boot mark written for the replacement");
+    assert!(
+        !image_unsettled(&rig),
+        "no image mark written for the replacement"
+    );
+    assert_eq!(
+        rig.fake.rebuilds(PROJECT, "app").len(),
+        rebuilds_before,
+        "replacement root untouched"
+    );
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app").len(),
+        actions_before,
+        "replacement power untouched"
+    );
+    assert!(
+        alias_of_record(&rig).ends_with(DIGEST),
+        "replacement keeps its own digest: {}",
+        alias_of_record(&rig)
+    );
+    assert_eq!(instance(&rig)["config"]["volatile.uuid"], new_uuid);
+}
+
+/// Round 19 (Astra HIGH #1): a service is removed and made again under its name AFTER the digest update's pre-lock
+/// UUID check (during the snapshot check, right before acquiring `power_lock`). Under `power_lock`, `bound_now`
+/// re-validates both the logical incarnation and bound UUID before any mark, write, stop, rebuild or start.
+#[test]
+fn a_digest_update_validates_bound_incarnation_under_power_lock_before_first_mark_or_write() {
+    let key = common::SkKey::from_seed(192);
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = bare_node(&up, Some(&key));
+    rig.template("app", app_template());
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("created");
+    let old_uuid = instance(&rig)["config"]["volatile.uuid"]
+        .as_str()
+        .expect("old uuid")
+        .to_string();
+    let rig = Arc::new(rig);
+    // Slow the snapshot listing (which happens after the pre-lock UUID read and right before taking power_lock).
+    rig.fake.slow_reads(
+        "/1.0/instances/app/snapshots",
+        1,
+        Duration::from_millis(1800),
+    );
+    let updating = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            update(
+                &rig,
+                json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+            )
+        })
+    };
+    std::thread::sleep(Duration::from_millis(400));
+    rig.call(
+        "service_remove",
+        json!({ "name": "app", "approval": owner_approval(&key, "app") }),
+    )
+    .expect("removed");
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("recreated");
+    let new_uuid = instance(&rig)["config"]["volatile.uuid"]
+        .as_str()
+        .expect("new uuid")
+        .to_string();
+    assert_ne!(new_uuid, old_uuid);
+    let rebuilds_before = rig.fake.rebuilds(PROJECT, "app").len();
+    let actions_before = rig.fake.state_actions(PROJECT, "app").len();
+    let (_, message) = refusal_words(updating.join().expect("update thread"));
+    assert!(
+        message.contains("removed or made again under its name"),
+        "{message}"
+    );
+    assert!(!unsettled(&rig));
+    assert!(!image_unsettled(&rig));
+    assert_eq!(rig.fake.rebuilds(PROJECT, "app").len(), rebuilds_before);
+    assert_eq!(rig.fake.state_actions(PROJECT, "app").len(), actions_before);
+    assert!(alias_of_record(&rig).ends_with(DIGEST));
+}
+
+/// Round 19 (Astra HIGH #1): a service is replaced between a key (`noNewPrivileges`) update's selection and its
+/// `power_lock` acquisition. Under `power_lock`, `bound_now` rejects the replacement before any mark, desired-state
+/// amendment or restart touches it.
+#[test]
+fn a_key_update_never_touches_a_service_replaced_before_power_lock() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = bare_rig(&up);
+    rig.allow_low_level();
+    rig.template("app", strict_app());
+    let rig = Arc::new(rig);
+    let owner = rig.owner();
+    // Hold power_lock via an owner's slow Stop read so the key update selects `app` and parks at power_lock.
+    rig.fake
+        .slow_reads("/1.0/instances/app", 1, Duration::from_millis(2000));
+    let stopping = std::thread::spawn(move || {
+        owner.run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let updating = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            update(
+                &rig,
+                json!({ "name": "app", "digest": DIGEST, "noNewPrivileges": true }),
+            )
+        })
+    };
+    // The key update has bound the original incarnation + UUID and is waiting for power_lock.
+    std::thread::sleep(Duration::from_millis(500));
+    made_again(&rig.kernel, "app", |_| {});
+    let _ = stopping.join().expect("stop thread");
+    let actions_before = rig.fake.state_actions(PROJECT, "app").len();
+    let (_, message) = refusal_words(updating.join().expect("key update thread"));
+    assert!(
+        message.contains("removed or made again under its name"),
+        "{message}"
+    );
+    assert!(!unsettled(&rig), "no boot mark on the replacement");
+    assert!(!record_flag(&rig), "replacement record was not amended");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app").len(),
+        actions_before,
+        "no restart sent to replacement"
+    );
+}
+
+/// Strips `id` from `service-app`'s persisted record on disk and reopens the kernel over the same directory and fake
+/// Incus (mirroring legacy services created before persisted logical IDs, as in `tests/tenants/status_fields.rs`).
+fn strip_legacy_service_id(mut rig: Rig, healthy: bool) -> Rig {
+    let dir = rig.dir.clone();
+    let fake = Arc::clone(&rig.fake);
+    let cfg = Arc::clone(&rig.cfg);
+    let fail_observe = Arc::clone(&rig.fail_observe);
+    let unknown_create = Arc::clone(&rig.unknown_create);
+    let mut entry = rig
+        .kernel
+        .lock()
+        .expect("kernel")
+        .entries()
+        .iter()
+        .find(|entry| entry.id.0 == "service-app")
+        .cloned()
+        .expect("service-app");
+    entry.config.as_object_mut().expect("object").remove("id");
+    entry.digest = Digest::of(
+        arca_kernel::canon::canonical_json(&entry.config)
+            .expect("canonical")
+            .as_bytes(),
+    );
+    // Prevent the old Rig's Drop from removing `dir`, and release the old kernel's directory lock first.
+    rig.dir = dir.join("not-a-directory-skip-drop");
+    rig.handlers.clear();
+    drop(rig);
+
+    let key = NodeKey::load_or_create(&dir.join("node.key")).expect("node key");
+    let mut store = arca::desired_store::DesiredStore::open(&dir, key).expect("store");
+    store
+        .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW)
+        .expect("legacy record written");
+    drop(store);
+
+    let mut plugins = PluginSet::new();
+    plugins.add::<arca_netproject::NetProject>().expect("net");
+    plugins.add::<Service>().expect("service");
+    let verifier = ApprovalVerifier::new(
+        "node1".into(),
+        OwnerKeys::new(
+            SshSigVerifier::new(vec![]),
+            PasskeyVerifier::refusing(arca_approval::ApprovalRefusal::NoVerifier),
+        ),
+        FileNonces::open(&dir.join("nonces")).expect("nonces"),
+    );
+    let socket = fake.socket().to_path_buf();
+    let secrets = dir.join("secrets");
+    let provider_fail_observe = Arc::clone(&fail_observe);
+    let provider_unknown_create = Arc::clone(&unknown_create);
+    let kernel = Arc::new(Mutex::new(
+        Kernel::open(
+            &dir,
+            NodeKey::load_or_create(&dir.join("node.key")).expect("node key"),
+            plugins,
+            verifier,
+            "node1".into(),
+            None,
+            move |retained| {
+                Ok(Box::new(PausedProvider {
+                    inner: IncusProvider::new(
+                        socket,
+                        Family {
+                            projects: vec![PROJECT.into()],
+                            scratch: false,
+                            droidd_projects: vec!["other".into()],
+                            reserved_cidrs: vec![],
+                        },
+                        secrets,
+                        retained,
+                    )
+                    .expect("provider"),
+                    pause: None,
+                    fail_observe: provider_fail_observe,
+                    unknown_create: provider_unknown_create,
+                }))
+            },
+            NOW,
+        )
+        .expect("reopened kernel"),
+    ));
+    let mut reopened = Rig {
+        dir,
+        fake,
+        kernel,
+        handlers: HashMap::new(),
+        fail_observe,
+        unknown_create,
+        cfg,
+    };
+    handlers_with(
+        &mut reopened,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| healthy),
+    );
+    assert!(
+        reopened
+            .kernel
+            .lock()
+            .expect("kernel")
+            .entries()
+            .iter()
+            .find(|entry| entry.id.0 == "service-app")
+            .expect("app")
+            .config
+            .get("id")
+            .is_none(),
+        "legacy record starts with id: None"
+    );
+    reopened
+}
+
+/// Round 19 (Astra HIGH #3): a legacy service whose persisted record has `id: None` undergoes a digest + template
+/// health update, which migrates `id: None -> Some(derived)` on the first write (`apply_health`). Comparing canonical
+/// IDs (`Kernel::service_id`) ensures both `Run::record` (success) and `Run::roll_back` (failed health) recognize the
+/// same incarnation instead of falsely rejecting it as recreated.
+#[test]
+fn a_legacy_service_without_a_stored_id_completes_and_rolls_back_a_digest_and_health_update() {
+    // Path A: healthy update migrates id: None -> Some(derived) during apply_health, and Run::record succeeds.
+    let ok_rig = strip_legacy_service_id(app_gaining_a_health_port(), true);
+    let done = update(
+        &ok_rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    )
+    .expect("legacy update should succeed");
+    assert_eq!(done["updated"], true, "{done}");
+    assert!(
+        alias_of_record(&ok_rig).ends_with(NEW),
+        "new digest recorded: {}",
+        alias_of_record(&ok_rig)
+    );
+    assert!(
+        ok_rig.service_config("app").id.is_some(),
+        "kernel migrated id to Some(derived)"
+    );
+    assert!(
+        !image_unsettled(&ok_rig),
+        "image settled on confirmed update"
+    );
+
+    // Path B: failed health after apply_health migrated id: None -> Some(derived) rolls back cleanly as same service.
+    let fail_rig = strip_legacy_service_id(app_gaining_a_health_port(), false);
+    let (code, message) = refusal_words(update(
+        &fail_rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(
+        !message.contains("recreated") && !message.contains("removed or made again"),
+        "must not falsely reject migrated legacy id as recreated: {message}"
+    );
+    assert!(
+        alias_of_record(&fail_rig).ends_with(DIGEST),
+        "old digest kept/restored: {}",
+        alias_of_record(&fail_rig)
+    );
+    assert!(
+        fail_rig.service_config("app").health.is_none(),
+        "old health restored"
+    );
+    assert!(
+        fail_rig.service_config("app").id.is_some(),
+        "id migrated during update"
+    );
+    assert!(
+        !image_unsettled(&fail_rig),
+        "image mark settled on rollback"
+    );
+}
+
+/// Round 19 (Astra HIGH #7): when `Run::record` persists the new digest before failing on reconcile and the owner stops
+/// the service during the update, rollback rebuilds the old root, honours the owner's stop on the confirmed-stopped
+/// guest, AND still executes `put_source_back` so desired-state source matches the restored old root.
+#[test]
+fn a_rollback_that_honours_an_owners_stop_still_puts_the_old_source_back_in_the_record() {
+    let mut rig = bare_rig(&Arc::new(AtomicBool::new(true)));
+    let fake = Arc::clone(&rig.fake);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Fail Run::record() AFTER DesiredStore saves NEW digest, and pause rollback's pre-lock same_now read
+                // so the owner's Stop lands cleanly before root_back acquires power_lock.
+                fake.fail_reads("/1.0/network-acls/", 1, 500);
+                fake.pass_reads(&format!("/1.0/instances/app?project={PROJECT}"), 1);
+                fake.slow_reads(
+                    &format!("/1.0/instances/app?project={PROJECT}"),
+                    1,
+                    Duration::from_millis(1800),
+                );
+            }
+            true
+        }),
+    );
+    let rig = Arc::new(rig);
+    let owner = rig.owner();
+    let record_failed = |line: &Value| line["step"] == "record" && line["ok"] == false;
+    let failed_before = rig.journal_count(record_failed);
+    let updating = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            update(
+                &rig,
+                json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+            )
+        })
+    };
+    // Wait until record() saved NEW and failed, so rollback is paused in its pre-lock read.
+    rig.until_journal(failed_before, record_failed);
+    assert!(
+        alias_of_record(&rig).ends_with(NEW),
+        "record() saved NEW before failing: {}",
+        alias_of_record(&rig)
+    );
+    let stopped = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect("owner stop");
+    assert_eq!(stopped["changed"], true, "{stopped}");
+    let (code, message) = refusal_words(updating.join().expect("update thread"));
+    assert_eq!(code, "rolled_back", "{message}");
+    assert!(
+        message.contains("Arca did not start it again, as its owner stopped it"),
+        "{message}"
+    );
+    assert_eq!(instance(&rig)["status"], "Stopped");
+    assert!(
+        alias_of_record(&rig).ends_with(DIGEST),
+        "put_source_back must reconcile desired-state source back to old digest: {}",
+        alias_of_record(&rig)
+    );
+    let end = journal_step(&rig, "end");
+    assert_eq!(end["detail"]["ownerStopped"], true, "{end}");
+    assert_eq!(end["detail"]["sourceRestored"], true, "{end}");
+    assert!(!image_unsettled(&rig), "root matches restored old digest");
+}
+
+/// Round 19 (Astra HIGH #8): a boot-only retry that durably carries an above-watermark uncertain ACL target into
+/// `service-write-open.json` (with ZERO proposal made) advances & persists the accounted watermark — keeping it
+/// unchanged if persistence fails — so once an operator clears the target, neither a subsequent boot-only retry nor a
+/// subsequent proposal resurrects it.
+#[test]
+fn a_boot_only_retry_advances_the_watermark_when_it_carries_an_uncertain_write() {
+    let rig = app_gaining_a_health_port();
+    let record = rig.dir.join(arca::boot_unsettled::WRITE_OPEN_FILE);
+    fs::create_dir(&record).expect("a directory blocking writes");
+    rig.fake.drop_patch_answer("/1.0/network-acls/", false);
+    let _ = update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    );
+    let effect = uncertain_acl_effect(&rig.dir);
+    let app = EntryId("service-app".into());
+    let converged = store_at(&rig, &saved_copy(&rig, "before-retry"))
+        .converged()
+        .iter()
+        .find(|entry| entry.id == app)
+        .cloned()
+        .expect("app converged before the update");
+    let put_back = || {
+        rig.kernel
+            .lock()
+            .expect("the kernel")
+            .propose(
+                vec![arca::desired_store::EntryChange::Put(converged.clone())],
+                NOW,
+            )
+            .expect("saved; app is left as it is")
+    };
+    put_back();
+    // Ensure the boot mark is on and the image mark is off so same-digest update takes the boot-only retry path.
+    let boot = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("boot mark");
+    fs::set_permissions(&boot, fs::Permissions::from_mode(0o600)).expect("0600");
+    let image = rig.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE);
+    let _ = fs::remove_file(&image);
+
+    // 1. While `service-write-open.json` cannot be saved, a boot-only retry fails and does NOT advance the watermark.
+    let blocked = update(&rig, json!({ "name": "app", "digest": DIGEST }))
+        .expect_err("cannot save open write while blocked");
+    assert!(format!("{blocked:?}").contains("open write"), "{blocked:?}");
+    let before_store = store_at(&rig, &saved_copy(&rig, "blocked-retry"));
+    assert!(
+        before_store.accounted().get(&app).copied().unwrap_or(0) < effect,
+        "watermark must stay below {effect} when save_open fails: {:?}",
+        before_store.accounted()
+    );
+    drop(before_store);
+
+    let acl = json!(format!("acl/default//{PROJECT}-svc-app"));
+    let held = || -> bool {
+        fs::read_to_string(&record).is_ok_and(|text| {
+            serde_json::from_str::<Value>(&text).expect("the record")["entries"]["service-app"]
+                .as_array()
+                .is_some_and(|targets| targets.contains(&acl))
+        })
+    };
+
+    // 2. Remove the obstruction and run a boot-only retry (ZERO proposal): it carries the ACL target AND persists watermark.
+    fs::remove_dir(&record).expect("remove blocking dir");
+    let _ = update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    );
+    assert!(held(), "boot-only retry carried the uncertain ACL target");
+    let carried_store = store_at(&rig, &saved_copy(&rig, "after-boot-retry"));
+    assert!(
+        carried_store.accounted().get(&app).copied().unwrap_or(0) >= effect,
+        "boot-only retry must advance & persist watermark over effect {effect}: {:?}",
+        carried_store.accounted()
+    );
+    drop(carried_store);
+
+    // 3. Operator clears the target once Incus is idle.
+    fs::write(
+        &record,
+        json!({ "version": 2, "entries": {}, "unlisted": false }).to_string(),
+    )
+    .expect("cleared");
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    // 4. Neither a subsequent boot-only retry nor a subsequent proposal resurrects the cleared target!
+    let _ = update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    );
+    assert!(
+        !held(),
+        "second boot-only retry must not resurrect cleared target"
+    );
+    put_back();
+    assert!(
+        !held(),
+        "subsequent proposal must not resurrect cleared target"
+    );
 }

@@ -472,6 +472,36 @@ pub(crate) fn retire(cfg: &NodeConfig, entry: &EntryId) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Retires what [`OP_PENDING_FILE`] holds of `entry` once its service was removed, its instance deleted, at `now_ms`.
+/// The entry is keyed by the service's name, which a service made again under it reuses: an operation listed in flight
+/// ([`PendingOp::InFlight`], no time of its send known, which no empty listing ends) would wedge every stop of that
+/// replacement for good. It is bound to the removal instead: [`PendingOp::Unacknowledged`] from `now_ms`, so a send that
+/// may still reach Incus under the name is still waited for, until Incus's empty listing [`UNACKED_SETTLE_MS`] after the
+/// removal proves it ended. One registered or unacknowledged keeps what it says. A record that cannot be trusted is never
+/// written over: an error, and every entry in it stays as it reads.
+pub(crate) fn retire_pending(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    now_ms: u64,
+) -> std::io::Result<()> {
+    let _gate = gate();
+    let path = cfg.state_dir.join(OP_PENDING_FILE);
+    let mut state = match read::<PendingOp>(&path, OP_PENDING_VERSION) {
+        Read::Absent => return Ok(()),
+        Read::Trusted(state) => state,
+        Read::Untrusted => {
+            return Err(std::io::Error::other(
+                "the pending-operation record cannot be trusted",
+            ));
+        }
+    };
+    if state.of(&entry.0) != PendingOp::InFlight {
+        return Ok(());
+    }
+    state.set(&entry.0, PendingOp::Unacknowledged { since_ms: now_ms });
+    write(&cfg.state_dir, OP_PENDING_FILE, &path, &state)
+}
+
 /// The services whose running root may not be the image their record names: one durable file in the state directory,
 /// kept the same way as [`BOOT_UNSETTLED_FILE`] and in its form. A digest rebuild marks it before its first write, and
 /// only a rebuild confirmed done and healthy (or one that never reached the instance) takes it off; a config change
@@ -622,6 +652,44 @@ pub(crate) fn set_op_pending(
         &entry.0,
         pending,
     )
+}
+
+/// Records an unfinished lifecycle operation (`pending`) for `entry` without ever weakening a stricter pending state
+/// already on disk (`InFlight` stays `InFlight`, an `Unacknowledged` keeps the later `since_ms`, and an untrusted
+/// record is never overwritten).
+pub(crate) fn note_op_pending(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    pending: PendingOp,
+) -> std::io::Result<PendingOp> {
+    let _gate = gate();
+    let path = cfg.state_dir.join(OP_PENDING_FILE);
+    let mut state = match read::<PendingOp>(&path, OP_PENDING_VERSION) {
+        Read::Absent => State::empty(OP_PENDING_VERSION, false),
+        Read::Trusted(state) => state,
+        Read::Untrusted => {
+            return Err(std::io::Error::other(
+                "the pending-operation record cannot be trusted",
+            ));
+        }
+    };
+    let before = state.of(&entry.0);
+    let merged = match (before, pending) {
+        (PendingOp::InFlight, _) | (_, PendingOp::InFlight) => PendingOp::InFlight,
+        (PendingOp::Unacknowledged { since_ms: a }, PendingOp::Unacknowledged { since_ms: b }) => {
+            PendingOp::Unacknowledged { since_ms: a.max(b) }
+        }
+        (PendingOp::Unacknowledged { since_ms }, _)
+        | (_, PendingOp::Unacknowledged { since_ms }) => PendingOp::Unacknowledged { since_ms },
+        (PendingOp::Registered, _) | (_, PendingOp::Registered) => PendingOp::Registered,
+        (PendingOp::None, PendingOp::None) => PendingOp::None,
+    };
+    if merged == before {
+        return Ok(before);
+    }
+    state.set(&entry.0, merged);
+    write(&cfg.state_dir, OP_PENDING_FILE, &path, &state)?;
+    Ok(before)
 }
 
 /// One writer at a time in this process: each write reads the file, changes one entry and replaces it whole.

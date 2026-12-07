@@ -873,3 +873,121 @@ fn on_a_node_set_back_to_watch_only_writes_that_would_succeed_are_refused_and_ch
         "tenant B is removed by the approval the refusal left unspent"
     );
 }
+
+/// Round 19 (Astra HIGH #2): `deploy_rollback` acquires each tenant service's `power_lock` before `writes` (strictly
+/// preserving `power_lock -> writes -> kernel`), so it serializes cleanly with a concurrent boot-only recovery's
+/// `/run` emptying and retires the removed service's boot and pending records.
+#[test]
+fn a_deploy_rollback_serializes_with_boot_recovery_under_power_lock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rig = two_tenants(roomy());
+    rig.fake()
+        .set_image_run(&["/run/lock/", "/run/lock/.keep", "/run/motd"]);
+    let mut tmpl: Value = serde_json::from_str(
+        &fs::read_to_string(rig.dir.join("templates/app.json")).expect("app template"),
+    )
+    .expect("json");
+    tmpl["runTmpfs"] = json!(false);
+    fs::write(rig.dir.join("templates/app.json"), tmpl.to_string()).expect("written");
+    by(
+        &rig,
+        "cloud",
+        "service_create",
+        json!({ "name": "web", "template": "app", "tenant": A, "deploy": "d1", "start": false }),
+    )
+    .expect("created web in deploy d1");
+    let entry_id = format!("t-{A}-service-web");
+    let inst_name = format!("web-{A}");
+    let project = format!("arcak-t-{A}");
+    // Flip the record to runTmpfs=true with files still on disk and boot unsettled so recovery empties /run.
+    {
+        let mut kernel = rig.kernel.lock().expect("kernel");
+        let mut entry = kernel
+            .entries()
+            .iter()
+            .find(|entry| entry.id.0 == entry_id)
+            .cloned()
+            .expect("web entry");
+        entry.config["runTmpfs"] = json!(true);
+        entry.digest = arca_kernel::canon::Digest::of(
+            arca_kernel::canon::canonical_json(&entry.config)
+                .expect("canonical")
+                .as_bytes(),
+        );
+        kernel
+            .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW)
+            .expect("saved");
+    }
+    let boot_path = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot_path,
+        json!({ "version": 1, "entries": { &entry_id: true }, "unlisted": false }).to_string(),
+    )
+    .expect("boot mark");
+    fs::set_permissions(&boot_path, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    let rig = Arc::new(rig);
+    // Slow recovery's /files read so recovery holds power_lock while emptying /run.
+    rig.fake().slow_reads(
+        &format!("/1.0/instances/{inst_name}/files"),
+        1,
+        std::time::Duration::from_millis(1600),
+    );
+    let journal_path = rig.dir.join("service-updates.jsonl");
+    let retry = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            rig.call(
+                "service_update",
+                json!({ "name": "web", "tenant": A, "digest": DIGEST }),
+            )
+        })
+    };
+    // Wait until recovery's begin line is journaled (recovery now holds power_lock and is inside empty_run).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let begun = fs::read_to_string(&journal_path).ok().is_some_and(|text| {
+            text.lines().any(|line| {
+                serde_json::from_str::<Value>(line)
+                    .is_ok_and(|row| row["step"] == "begin" && row["detail"]["recovery"] == true)
+            })
+        });
+        if begun {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "recovery did not begin in time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Call deploy_rollback while recovery holds power_lock: it MUST block until recovery finishes empty_run!
+    let t0 = std::time::Instant::now();
+    let rolled = by(
+        &rig,
+        "cloud",
+        "deploy_rollback",
+        json!({ "tenant": A, "deploy": "d1" }),
+    )
+    .expect("deploy_rollback succeeds after power_lock releases");
+    let waited = t0.elapsed();
+    let retry_res = retry.join().expect("retry thread");
+    assert!(
+        waited >= std::time::Duration::from_millis(900),
+        "deploy_rollback must serialize behind recovery's power_lock instead of racing empty_run (waited {waited:?}, retry={retry_res:?}, rolled={rolled})"
+    );
+    assert!(
+        retry_res.is_ok(),
+        "recovery completed its /run emptying cleanly before rollback deleted the instance: {retry_res:?}"
+    );
+    assert!(
+        instance(&rig, A, "web").is_none(),
+        "deploy_rollback deleted web after recovery released power_lock"
+    );
+    assert!(
+        !rig.fake().run_in_memory(&project, &inst_name),
+        "deleted instance has no lingering state"
+    );
+}

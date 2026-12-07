@@ -1086,7 +1086,9 @@ impl ServiceHandler {
                 // record's health says before its boot settles, as an update's retry is: a start owed is never taken
                 // off unverified.
                 let seconds = service_update::health_seconds(args)?;
-                let key = service_update::KeyUpdate::checking(config.health.as_ref(), seconds);
+                // The instance the kernel holds for the service, read under the power lock and the write gate with the
+                // record: the retry holds the service to both.
+                let bound = lock(&self.kernel)?.service_uuid(&entry.id, &config.instance);
                 let digest = config.source["digest"]
                     .as_str()
                     .or_else(|| config.source["fingerprint"].as_str())
@@ -1100,8 +1102,13 @@ impl ServiceHandler {
                     held_power,
                     &entry,
                     &config,
+                    bound.as_deref(),
                     "reconfigure",
-                    Some((key, &digest)),
+                    Some(service_update::Verify {
+                        seconds,
+                        digest: &digest,
+                        from_template: false,
+                    }),
                 )?;
                 return Ok(json!({
                     "reconfigured": false,
@@ -1171,6 +1178,9 @@ impl ServiceHandler {
         journal
             .line("begin", true, names_of(&first.changes))
             .map_err(|_| said("the update journal could not be written"))?;
+        // Whether its boot was already in doubt before this change marks it (an earlier change whose `/run` emptying
+        // Incus refused, a restart whose end was not known): read before the mark, as that doubt is not this call's.
+        let doubted_before = crate::boot_unsettled::unsettled(&self.cfg, &entry.id);
         // The service's boot may not be its config from the first write on: marked durably before it, and before the
         // secrets the plan makes, so nothing is written (not even a secret) when the mark cannot be kept.
         let Ok(mark) = Mark::take(&self.cfg, &entry.id) else {
@@ -1324,7 +1334,15 @@ impl ServiceHandler {
         // stopped, so the start that follows mounts a memory `/run`. A running service is stopped and started for it, in
         // place of the restart; a stopped one has it from its next start. A removal Incus does not take leaves `/run`
         // on the disk, and the answer says so.
-        let to_memory = next.run_tmpfs && !config.run_tmpfs;
+        // A `/run` already memory in the record is no proof of one: an earlier change that gave it one may have had its
+        // emptying refused, and kept the boot in doubt. While that doubt stands, a memory `/run` not proven now (a
+        // stopped instance's `/run` empty on its disk, a live one's emptied by this node since it began) is emptied
+        // as a new one is, so the doubt goes only on evidence, never on the flag alone.
+        let unproven = next.run_tmpfs
+            && config.run_tmpfs
+            && doubted_before
+            && !changer.run_in_memory(&seen).unwrap_or(false);
+        let to_memory = next.run_tmpfs && (!config.run_tmpfs || unproven);
         // Each state change is tracked, so a failure Incus may still be working on is known as such and gets no start,
         // and listed as in flight before it is sent and as its answer says after, so a later update or reconfigure
         // waits on one Incus may still run ([`ServiceHandler::change_listed`]).
@@ -1334,6 +1352,8 @@ impl ServiceHandler {
         // Whether the `/run` emptying a memory `/run` needs was done: one refused or failed leaves the image's files on
         // the disk, and the boot never settles over it.
         let emptied = std::cell::Cell::new(!to_memory);
+        // Whether an emptying was tried: `runEmptied` says true only when one was done, never for one skipped.
+        let tried = std::cell::Cell::new(false);
         let restart = |seen: &arca_incus::InstanceState| -> Result<(), arca_incus::ChangeFailure> {
             if !to_memory {
                 return change(seen, StateAction::Restart).map(|_| ());
@@ -1361,6 +1381,7 @@ impl ServiceHandler {
             } else {
                 seen.clone()
             };
+            tried.set(true);
             let result = changer.empty_run(&stopped);
             journal.step(
                 "empty /run",
@@ -1507,7 +1528,7 @@ impl ServiceHandler {
                     journal.step(
                         "end",
                         false,
-                        json!({ "unsettled": true, "runEmptied": emptied.get() }),
+                        json!({ "unsettled": true, "runEmptied": tried.get() && emptied.get() }),
                     );
                     return Err(service_refused(format!(
                         "reconfigure service {name}: its change was applied and it was restarted for it, but it did not come back healthy: {why}. It stays marked unsettled and still owes a start checked for its health: a reconfigure proposed again (nothing left to write) restarts it and checks it, and service_status and service_logs show how it is.{kept}"
@@ -1567,7 +1588,7 @@ impl ServiceHandler {
                 "startedMeanwhile": started_meanwhile,
                 "stateUnknown": state_unknown,
                 "intentOpen": open,
-                "runEmptied": emptied.get(),
+                "runEmptied": tried.get() && emptied.get(),
                 "startOwed": owed_stopped,
                 "settled": settled,
             }),

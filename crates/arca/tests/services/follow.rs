@@ -1357,13 +1357,14 @@ fn a_follower_key_change_onto_a_service_stopped_before_its_write_is_withdrawn() 
                 .expect("a template");
         strict["noNewPrivileges"] = json!(true);
         fs::write(&template, strict.to_string()).expect("written");
-        // The gate's read and the key route's own read answer the service live; it is stopped for every read after.
+        // The gate's read, the key route's check of the incarnation under the power lock and its own read answer the
+        // service live; it is stopped for every read after.
         let mut live = UnixIncus::new(fake.socket().to_path_buf())
             .get(&read)
             .expect("the instance");
         live["status"] = json!("Running");
         live["status_code"] = json!(103);
-        fake.answer_reads(&read, 2, live);
+        fake.answer_reads(&read, 3, live);
         fake.set_instance_status(PROJECT, "automagik", "Stopped");
     });
     let patches = |rig: &Rig| {
