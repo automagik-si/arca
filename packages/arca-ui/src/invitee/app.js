@@ -164,6 +164,8 @@ function mountInvitee(document) {
   const chatError = byId('chat-error');
   const notified = new Set();
   const notifying = new Set();
+  // A retry resends the same turnId, so the Doctor treats it as the same turn.
+  const newTurnId = () => 'turn-' + view.crypto.randomUUID();
   let invite;
   let challengeId;
   let familyCard;
@@ -455,7 +457,7 @@ function mountInvitee(document) {
       ({ projectId, deployId } = welcome.deployment);
       void startInstall();
     }
-    startTurn = { inviteCode };
+    startTurn = { inviteCode, turnId: newTurnId() };
     void askDoctor(startTurn);
   }
 
@@ -480,7 +482,7 @@ function mountInvitee(document) {
     try {
       const { turnId } = await jsonRequest('/v1/doctor/message', signal, body);
       if (!isToken(turnId)) throw new Error('Invalid Doctor turn');
-      await readEvents('/v1/doctor/stream?turn=' + turnId, signal, (event, value) => {
+      await readEvents('/v1/doctor/stream?' + new URLSearchParams({ turn: turnId, inviteCode }), signal, (event, value) => {
         if (event === 'done') return true;
         if (event === 'error') throw new Error('Doctor stream error');
         if (event === 'text' && typeof value?.text === 'string') {
@@ -524,7 +526,7 @@ function mountInvitee(document) {
     const message = messageInput.value.trim();
     const attachment = audio;
     if (!message && !attachment) return;
-    const body = { inviteCode };
+    const body = { inviteCode, turnId: newTurnId() };
     if (message) body.message = message;
     if (attachment) {
       // Preparing audio must also hold the composer lock.

@@ -101,7 +101,8 @@ async function fixture(t, options = {}) {
         return json(res, 200, { verified: true });
       }
       if (pathname === '/v1/doctor/message') {
-        return json(res, 202, { turnId: 'turn-' + ++turn });
+        // Like the Doctor, keep the caller's turnId and mint one only when it is omitted.
+        return json(res, 202, { turnId: body?.turnId ?? 'turn-' + ++turn });
       }
       if (pathname === '/v1/doctor/stream') {
         sse(res);
@@ -229,6 +230,16 @@ async function fixture(t, options = {}) {
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 const heading = (page, name) => page.getByRole('heading', { name, exact: true });
 const visible = (locator) => locator.waitFor({ state: 'visible' });
+const TURN = /^turn-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function doctorTurns(f) {
+  const messages = f.calls.filter(({ route }) => route === '/v1/doctor/message').map(({ body }) => body);
+  const streams = f.calls.filter(({ route }) => route.startsWith('/v1/doctor/stream')).map(({ route }) => route);
+  for (const { turnId } of messages) assert.match(turnId, TURN);
+  return { messages, streams, ids: messages.map(({ turnId }) => turnId) };
+}
+
+const streamRoute = (turnId) => '/v1/doctor/stream?turn=' + turnId + '&inviteCode=valid';
 
 async function openChat(f) {
   await f.open();
@@ -330,11 +341,44 @@ test('streams Doctor replies and subscribes to an upcoming product with one clic
   await page.getByRole('textbox', { name: 'Mensagem para o Doctor' }).fill('O que posso instalar?');
   await page.getByRole('textbox', { name: 'Mensagem para o Doctor' }).press('Enter');
   await visible(page.getByText('Olá! Posso te ajudar a escolher.', { exact: true }).nth(1));
+  const { ids, streams } = doctorTurns(f);
+  assert.equal(ids.length, 2);
+  assert.notEqual(ids[0], ids[1]);
   assert.deepEqual(f.calls.filter(({ method }) => method === 'POST').map(({ route, body }) => [route, body]), [
-    ['/v1/doctor/message', { inviteCode: 'valid' }],
+    ['/v1/doctor/message', { inviteCode: 'valid', turnId: ids[0] }],
     ['/v1/family/omni/notify', { inviteCode: 'valid' }],
-    ['/v1/doctor/message', { inviteCode: 'valid', message: 'O que posso instalar?' }],
+    ['/v1/doctor/message', { inviteCode: 'valid', turnId: ids[1], message: 'O que posso instalar?' }],
   ]);
+  assert.deepEqual(streams, ids.map(streamRoute));
+  f.clean();
+});
+
+test('retrying the first Doctor turn resends the same turnId and streams with the invite code', async (t) => {
+  let streams = 0;
+  const f = await fixture(t, {
+    doctorStream(res) {
+      if (++streams > 1) return false;
+      res.end(frame('error', {}));
+      return true;
+    },
+  });
+  await f.open();
+  await button(f.page, 'Começar').click();
+  await visible(f.page.getByText('A resposta do Doctor foi interrompida. Tente novamente.'));
+  await button(f.page, 'Tentar novamente').click();
+  await visible(heading(f.page, 'Família Automagik'));
+  assert.equal(await button(f.page, 'Tentar novamente').isHidden(), true);
+  await f.page.getByRole('textbox', { name: 'Mensagem para o Doctor' }).fill('Quero ajuda.');
+  await f.page.getByRole('textbox', { name: 'Mensagem para o Doctor' }).press('Enter');
+  await visible(f.page.getByText('Olá! Posso te ajudar a escolher.', { exact: true }).nth(1));
+  const { messages, ids } = doctorTurns(f);
+  assert.deepEqual(messages, [
+    { inviteCode: 'valid', turnId: ids[0] },
+    { inviteCode: 'valid', turnId: ids[0] },
+    { inviteCode: 'valid', turnId: ids[2], message: 'Quero ajuda.' },
+  ]);
+  assert.notEqual(ids[2], ids[0]);
+  assert.deepEqual(doctorTurns(f).streams, [ids[0], ids[0], ids[2]].map(streamRoute));
   f.clean();
 });
 
@@ -362,6 +406,8 @@ test('records with the local microphone and sends audio through the same-origin 
   await visible(f.page.getByText('Olá! Posso te ajudar a escolher.', { exact: true }).nth(1));
   const messages = f.calls.filter(({ route }) => route === '/v1/doctor/message');
   assert.equal(messages[1].body.inviteCode, 'valid');
+  assert.match(messages[1].body.turnId, TURN);
+  assert.notEqual(messages[1].body.turnId, messages[0].body.turnId);
   assert.match(messages[1].body.audio.mimeType, /^audio\//);
   const length = Buffer.from(messages[1].body.audio.data, 'base64').length;
   assert.ok(length > 0 && length <= 512 * 1024);

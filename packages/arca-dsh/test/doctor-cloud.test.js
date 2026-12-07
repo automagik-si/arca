@@ -42,6 +42,7 @@ function caller(send, { session, name } = {}) {
     submit: (turnId, input) => send('/v1/doctor/message', {
       method: 'POST', headers, body: JSON.stringify({ turnId, ...input }),
     }),
+    send: (path, body) => send(path, { method: 'POST', headers, body }),
     stream: async (id, last = '0') => {
       const response = await send('/v1/doctor/stream?turn=' + id, {
         headers: { ...headers, 'last-event-id': last }, signal: AbortSignal.timeout(5000),
@@ -99,6 +100,38 @@ test('an unavailable or claimed invite falls back to a nameless greeting', async
     assert.equal((await guest.submit('answer', { message: 'Quero ajuda.' })).status, 200)
     assert.equal((await guest.stream('answer')).at(-1).event, 'done')
   }
+})
+
+test('an omitted turnId is minted, a provided one stays idempotent, and a malformed one is refused', async () => {
+  const { client, store } = setup({ cloud: () => new Response(null, { status: 404 }) })
+  const guest = client()
+  const first = await guest.submit(undefined)
+  assert.equal(first.status, 200)
+  const { turnId } = await first.json()
+  assert.match(turnId, /^turn-[0-9a-f]{32}$/)
+  assert.deepEqual((await store.read(thread)).state.turns.map(turn => turn.id), [turnId])
+  assert.deepEqual(await guest.stream(turnId), [
+    { id: '1', event: 'text', data: { text: copy.greetingWithoutName } },
+    { id: '2', event: 'done', data: {} },
+  ])
+  const again = await guest.submit(undefined)
+  assert.equal(again.status, 200)
+  assert.notEqual((await again.json()).turnId, turnId)
+  assert.equal((await guest.stream((await store.read(thread)).state.turns[1].id)).at(-1).event, 'done')
+  for (let round = 0; round < 2; round++) {
+    const response = await guest.submit('explicit-turn', { message: 'Quero ajuda.' })
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), { turnId: 'explicit-turn' })
+  }
+  assert.equal((await store.read(thread)).state.turns.filter(turn => turn.id === 'explicit-turn').length, 1)
+  const before = await store.read(thread)
+  for (const turnId of [null, '', 123, 'bad/id', 'x'.repeat(129)]) {
+    await assertError(await guest.submit(turnId), 400, 'invalid_turn', copy.invalidTurn)
+  }
+  for (const body of ['null', '[]', '"turn"', 'not json']) {
+    await assertError(await guest.send('/v1/doctor/message', body), 400, 'invalid_turn', copy.invalidTurn)
+  }
+  assert.deepEqual(await store.read(thread), before)
 })
 
 test('a signed-in install streamed as a guest finishes without checkpointing progress', async () => {
