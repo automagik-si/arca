@@ -98,7 +98,7 @@ impl PageRig {
     }
 
     fn get(&self) -> Value {
-        let (code, _, rows) = page_request(&self.socket, "GET", "/approve/reach", json!({}));
+        let (code, _, rows) = page_request(&self.socket, "GET", "/approve/reach", None);
         assert_eq!(code, 200);
         assert!(!rows.to_string().contains(LOGIN));
         assert!(!rows.to_string().contains(KEY));
@@ -106,7 +106,8 @@ impl PageRig {
     }
 
     fn post(&self, body: Value) -> (u16, Value) {
-        let (code, _, body) = page_request(&self.socket, "POST", "/approve/reach/sign-in", body);
+        let (code, _, body) =
+            page_request(&self.socket, "POST", "/approve/reach/sign-in", Some(body));
         (code, body)
     }
 

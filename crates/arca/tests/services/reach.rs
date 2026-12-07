@@ -1292,15 +1292,24 @@ fn page_request(
     socket: &std::path::Path,
     method: &str,
     path: &str,
-    body: Value,
+    body: Option<Value>,
 ) -> (u16, String, Value) {
     use std::io::{Read, Write};
-    let body = body.to_string();
+    // The GET route can reply and close as soon as it has the headers. Only
+    // send a body for requests whose handler reads one.
+    let body = body.map(|value| value.to_string()).unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        webauthn::ORIGIN,
+        body.len()
+    );
     let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(20)))
         .unwrap();
-    write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", webauthn::ORIGIN, body.len()).unwrap();
+    stream
+        .write_all(request.as_bytes())
+        .unwrap_or_else(|error| panic!("writing {method} {path}: {error}"));
     let mut raw = String::new();
     stream.read_to_string(&mut raw).unwrap();
     let (head, body) = raw.split_once("\r\n\r\n").unwrap();
@@ -1379,12 +1388,16 @@ fn page_reads_real_connector_status_only_after_passkey_and_never_records_the_lin
         &json!({"BackendState":"NeedsLogin","AuthURL":LOGIN,"AuthKey":KEY}).to_string(),
     ));
     let request = |method, path, body| page_request(&socket, method, path, body);
-    let (code, _, rows) = request("GET", "/approve/reach", json!({}));
+    let (code, _, rows) = request("GET", "/approve/reach", None);
     assert_eq!(code, 200);
     assert_eq!(rows["connectors"][0]["state"], "waiting-sign-in");
     assert!(!rows.to_string().contains(LOGIN));
     assert!(!rows.to_string().contains(KEY));
-    let (_, _, mut pending) = request("POST", "/approve/reach/sign-in", json!({"name":"node-ts"}));
+    let (_, _, mut pending) = request(
+        "POST",
+        "/approve/reach/sign-in",
+        Some(json!({"name":"node-ts"})),
+    );
     assert!(pending.get("signInUrl").is_none());
     let proof = key.proof_value(&Assert::over(
         arca_approval::ARCA_NAMESPACE,
@@ -1393,22 +1406,29 @@ fn page_reads_real_connector_status_only_after_passkey_and_never_records_the_lin
     pending["name"] = json!("node-ts");
     pending["proof"] = proof;
     status(&rig, "NeedsLogin");
-    let (code, head, answer) = request("POST", "/approve/reach/sign-in", pending.clone());
+    let (code, head, answer) = request("POST", "/approve/reach/sign-in", Some(pending.clone()));
     assert_eq!(code, 200);
     assert!(
         head.to_ascii_lowercase()
             .contains("cache-control: no-store")
     );
     assert_eq!(answer, json!({"signInUrl":LOGIN}));
-    assert_eq!(request("POST", "/approve/reach/sign-in", pending).0, 403);
+    assert_eq!(
+        request("POST", "/approve/reach/sign-in", Some(pending)).0,
+        403
+    );
     status(&rig, "Running");
-    let (_, _, mut pending) = request("POST", "/approve/reach/sign-in", json!({"name":"node-ts"}));
+    let (_, _, mut pending) = request(
+        "POST",
+        "/approve/reach/sign-in",
+        Some(json!({"name":"node-ts"})),
+    );
     pending["proof"] = key.proof_value(&Assert::over(
         arca_approval::ARCA_NAMESPACE,
         pending["statement"].as_str().unwrap().as_bytes(),
     ));
     pending["name"] = json!("node-ts");
-    let (code, _, answer) = request("POST", "/approve/reach/sign-in", pending);
+    let (code, _, answer) = request("POST", "/approve/reach/sign-in", Some(pending));
     assert_ne!(code, 200);
     assert!(!answer.to_string().contains(LOGIN));
     let audit = fs::read_to_string(rig.dir.join(arca::service_exec::AUDIT_FILE)).unwrap();

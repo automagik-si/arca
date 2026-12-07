@@ -357,7 +357,7 @@ fn events_of(dir: &Path) -> Vec<AlertEvent> {
         .expect("the events are read")
 }
 
-/// A store that fails or takes too long on demand, and is otherwise the real store.
+/// A real store with controllable failures and reported commit times.
 #[derive(Clone, Default)]
 struct Switches {
     fail: std::sync::Arc<AtomicBool>,
@@ -385,10 +385,21 @@ impl TickStore for Flaky {
         if self.switches.fail.load(Ordering::SeqCst) {
             return Err(StoreError::Io("no space left on device".to_string()));
         }
-        if self.switches.slow.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(1_100));
-        }
         self.inner.commit_tick(at, points, events)
+    }
+
+    fn timed_commit_tick(
+        &mut self,
+        at: u64,
+        points: &[Point],
+        events: &[AlertEvent],
+    ) -> (Result<Vec<u64>, StoreError>, Duration) {
+        let elapsed = if self.switches.slow.load(Ordering::SeqCst) {
+            Duration::from_millis(1_100)
+        } else {
+            Duration::ZERO
+        };
+        (self.commit_tick(at, points, events), elapsed)
     }
 
     fn firing(&self) -> Result<Vec<AlertEvent>, StoreError> {
@@ -397,9 +408,11 @@ impl TickStore for Flaky {
 
     fn rollup(&mut self, now_ms: u64) -> Result<RollupReport, StoreError> {
         let mut report = self.inner.rollup(now_ms)?;
-        if self.switches.slow_rollup.load(Ordering::SeqCst) {
-            report.commit_ms = 1_100;
-        }
+        report.commit_ms = if self.switches.slow_rollup.load(Ordering::SeqCst) {
+            1_100
+        } else {
+            0
+        };
         Ok(report)
     }
 }
@@ -1621,11 +1634,7 @@ mod store_failure {
         let minute = engine.tick(&Inputs::default(), Vec::new(), T0 + 60_000);
         set(&switches.slow_rollup, false);
         assert_eq!(minute.store_slow_commits, 1, "the minute's rollup was slow");
-        assert!(
-            minute.commit_ms.expect("timed") >= 1_100,
-            "{:?}",
-            minute.commit_ms
-        );
+        assert_eq!(minute.commit_ms, Some(1_100));
         assert!(
             minute
                 .firing
@@ -1729,6 +1738,7 @@ mod store_failure {
         set(&switches.slow, true);
         let slow = engine.tick(&many_pools(1, |_| 95, T0 + 60_000), Vec::new(), T0 + 60_000);
         set(&switches.slow, false);
+        assert_eq!(slow.commit_ms, Some(1_100));
         assert_eq!(slow.store_slow_commits, 1, "the slow commit counts as slow");
         assert_eq!(slow.store_write_failures, 0, "and not as a failed write");
         assert!(

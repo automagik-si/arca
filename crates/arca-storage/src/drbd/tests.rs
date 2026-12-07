@@ -851,6 +851,15 @@ fn bootstrap_fresh_thin_replicas(epoch: u64) {
             .authority
             .prepare_rebootstrap(&id, &witness, epoch, || Ok(()))
             .unwrap();
+        let stale = backend.attach_primary(&id, &lease(&id, 1, 2, None));
+        assert!(!backend.volume_binding(&id).unwrap().bootstrap_pending);
+        assert!(matches!(
+            stale,
+            Err(StorageError::DiskNotUpToDate(DiskState::Inconsistent))
+        ));
+        let state = backend.authority.epoch_state(&id).unwrap();
+        assert!(!state.is_bootstrap_epoch(1));
+        assert!(state.is_bootstrap_epoch(epoch));
     }
     assert_eq!(
         backend.attach_primary(&id, &witness).unwrap(),
