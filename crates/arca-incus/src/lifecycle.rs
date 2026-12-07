@@ -334,11 +334,14 @@ impl StateChanger {
             }
         }
         let after = self.read(&seen.project, &seen.name).map_err(sent)?;
-        let wanted = match action {
-            // A guest that says it is ready (`Ready`) runs: a start or restart that ends there is confirmed too.
-            StateAction::Start | StateAction::Restart => after.is_live(),
-            StateAction::Stop => after.is_stopped(),
-        };
+        // Only the instance the change was sent to confirms it: a recreated one under the name says nothing of it.
+        let same = after.uuid == seen.uuid && after.kind == seen.kind;
+        let wanted = same
+            && match action {
+                // A guest that says it is ready (`Ready`) runs: a start or restart that ends there is confirmed too.
+                StateAction::Start | StateAction::Restart => after.is_live(),
+                StateAction::Stop => after.is_stopped(),
+            };
         if !wanted {
             return Err(sent(IncusError::AppliedUnconfirmed(Box::new(
                 crate::read::Unconfirmed {
@@ -347,12 +350,16 @@ impl StateChanger {
                         project: seen.project.clone(),
                         parent: None,
                         name: seen.name.clone(),
-                        uuid: after.uuid.clone(),
+                        uuid: seen.uuid.clone(),
                     },
                     uuid: after.uuid.clone(),
                     owner: None,
-                    reason: "the read-back does not show the state the change asked for"
-                        .to_string(),
+                    reason: if same {
+                        "the read-back does not show the state the change asked for"
+                    } else {
+                        "the instance under the name is not the one the change was sent to"
+                    }
+                    .to_string(),
                 },
             ))));
         }

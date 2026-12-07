@@ -1240,9 +1240,10 @@ impl ServiceHandler {
             // `Ready` is running too: a rollback starts it again.
             was_running: seen.is_live(),
             template: template.as_ref(),
+            target: &seen,
             settle: Cell::new(Settle::Keep),
         };
-        let outcome = run.go(seen);
+        let outcome = run.go(seen.clone());
         match run.settle.get() {
             Settle::Settled => {
                 mark.settle();
@@ -1384,7 +1385,7 @@ impl ServiceHandler {
             let restored = put_back();
             // One read decides: live is running, and only a positively `Stopped` instance is started. Any other
             // status, or a read that fails, is not told as either.
-            let after = Power::recovered(&changer, &config.project, &config.instance);
+            let after = Power::recovered(&changer, &seen);
             let started = after == Power::Live;
             journal.step(
                 "restart",
@@ -1428,14 +1429,21 @@ impl ServiceHandler {
                 journal: &journal,
                 was_running,
                 template: None,
+                target: &seen,
                 settle: Cell::new(Settle::Keep),
             };
             if let Err(failure) = run.healthy() {
                 journal.step("health", false, json!({ "why": failure.why }));
                 let restored = put_back();
+                // Only the instance the update was verified on is restarted: another under the name gets nothing.
                 let restarted = changer
                     .read(&config.project, &config.instance)
                     .and_then(|state| {
+                        if state.uuid != seen.uuid || state.kind != seen.kind {
+                            return Err(IncusError::Refused(
+                                "the instance was recreated since it was read".to_string(),
+                            ));
+                        }
                         // Incus refuses to restart a stopped instance: start it, restart a live one (`Running` or
                         // `Ready`), which a start would be refused for.
                         let action = if state.is_live() {
@@ -1555,18 +1563,20 @@ impl Power {
         }
     }
 
-    /// After a failed restart: one read decides, and only a positively `Stopped` instance is started. Answers the power
-    /// it ends at: [`Power::Live`] once a start is confirmed, [`Power::Stopped`] when the start failed.
-    pub(crate) fn recovered(changer: &StateChanger, project: &str, instance: &str) -> Power {
-        match changer.read(project, instance) {
-            Ok(state) if state.is_live() => Power::Live,
-            Ok(state) if state.is_stopped() => {
-                if changer.change(&state, StateAction::Start).is_ok() {
-                    Power::Live
-                } else {
-                    Power::Stopped
-                }
-            }
+    /// After a failed restart of the instance `seen` was verified as: one read decides, and only that instance, found
+    /// positively `Stopped`, is started. Another instance under the name (another uuid or kind: the one restarted was
+    /// recreated) is [`Power::Unknown`] and gets nothing. Answers the power it ends at: [`Power::Live`] once a start is
+    /// confirmed, [`Power::Stopped`] only when Incus refused or failed the start, so the instance did not start, and
+    /// [`Power::Unknown`] when the start's end is not known (a read-back that did not confirm it, a wait that ran out).
+    pub(crate) fn recovered(changer: &StateChanger, seen: &InstanceState) -> Power {
+        match changer.read(&seen.project, &seen.name) {
+            Ok(now) if now.uuid != seen.uuid || now.kind != seen.kind => Power::Unknown,
+            Ok(now) if now.is_live() => Power::Live,
+            Ok(now) if now.is_stopped() => match changer.change(&now, StateAction::Start) {
+                Ok(_) => Power::Live,
+                Err(IncusError::Status { .. }) => Power::Stopped,
+                Err(_) => Power::Unknown,
+            },
             _ => Power::Unknown,
         }
     }
@@ -1716,6 +1726,10 @@ struct Run<'a> {
     journal: &'a Journal,
     was_running: bool,
     template: Option<&'a TemplateStep>,
+    /// The instance as it was verified before the first write: its uuid and kind are the only ones the run acts on or
+    /// counts as the service, to its end. Another instance under the name (recreated meanwhile) is never started,
+    /// confirmed or rolled back onto.
+    target: &'a InstanceState,
     /// What the run's end says of the service's boot ([`crate::boot_unsettled`]).
     settle: Cell<Settle>,
 }
@@ -1951,6 +1965,11 @@ impl Run<'_> {
         }
     }
 
+    /// Whether `state` is the instance the run was authorized for: the same uuid and kind.
+    fn is_target(&self, state: &InstanceState) -> bool {
+        state.uuid == self.target.uuid && state.kind == self.target.kind
+    }
+
     fn started(&self, instance: &mut InstanceState) -> Result<(), Failure> {
         self.changer
             .change(instance, StateAction::Start)
@@ -1970,7 +1989,7 @@ impl Run<'_> {
             .changer
             .read(&instance.project, &instance.name)
             .map_err(|error| Failure::of("start", &error))?;
-        if now.uuid != instance.uuid || now.kind != instance.kind {
+        if !self.is_target(&now) || now.uuid != instance.uuid || now.kind != instance.kind {
             return Err(Failure::said(
                 "start",
                 "the instance was recreated since it was read".to_string(),
@@ -2062,7 +2081,7 @@ impl Run<'_> {
             return stays_running(seconds, options.pace, || {
                 self.changer
                     .read(&self.config.project, &self.config.instance)
-                    .is_ok_and(|state| state.is_live())
+                    .is_ok_and(|state| state.is_live() && self.is_target(&state))
             });
         };
         let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -2172,10 +2191,21 @@ impl Run<'_> {
             }
             Err(error) => return Err(Failure::of("rebuild back", &error)),
         }
-        *instance = self
+        // Read again, the instance must still be the one the run was authorized for: a rebuild refused because the
+        // instance was recreated, or a replacement made after it, is a rollback that failed. The replacement is never
+        // taken for the service, started, or counted as its old version.
+        let now = self
             .changer
             .read(&instance.project, &instance.name)
             .map_err(|error| Failure::of("read", &error))?;
+        if !self.is_target(&now) {
+            return Err(Failure::said(
+                "rebuild back",
+                "the instance under the service's name is not the one the update was for: it was recreated meanwhile"
+                    .to_string(),
+            ));
+        }
+        *instance = now;
         self.start_again(instance)?;
         let mut answers = true;
         if self.was_running {
@@ -2304,12 +2334,13 @@ impl Run<'_> {
             .changer
             .read(&self.config.project, &self.config.instance)
         {
-            Ok(state) => service_reconfigure::read_back_differs(
+            Ok(state) if self.is_target(&state) => service_reconfigure::read_back_differs(
                 &state,
                 &ready.applied,
                 self.config,
                 &ready.next,
             ),
+            Ok(_) => vec!["(the instance under the name is another one)".to_string()],
             Err(_) => vec!["(the instance could not be read)".to_string()],
         };
         self.journal.step(

@@ -3053,16 +3053,17 @@ its KV verdict are `missing` with `no_trusted_source`. For a local, live replica
     positively `Stopped` before the write and again after it, and its config read back exactly as applied (a
     reconfigure, or an update `withTemplate` that wrote the template's settings): settled, whatever an earlier change
     left;
-  - or when nothing of the change reached the boot (a stale record; a write the node refused and put back on an
-    instance found positively `Stopped` before the write and again, as the same instance, after the record was put
-    back), it was put back whole and restarted on the old config (or left stopped), or it ended well without a whole read back (an update
+  - or when nothing of the change reached the boot (a stale record; a write the node refused and put back exactly, an
+    entrypoint the old record did not name taken off again, on an instance found positively `Stopped` before the write
+    and again, as the same instance with its entrypoint as it was, after the record was put back), it was put back whole and restarted on the old config (or left stopped), or it ended well without a whole read back (an update
     to a digest alone, a `noNewPrivileges` change restarted and healthy or still `Stopped` after the write, a virtual
     machine's pin or settings): the entry is then as it was before the change, settled only if it was settled then.
 
   Everything else keeps it: an instance found `Stopped` that is not positively `Stopped` after the write (an ordinary
   `instance_start` in between boots the config from before, and a status that cannot be read proves nothing); a write
   the node reported refused on an instance that was live, or that is not positively `Stopped` after the record was put
-  back (the node reconciles Incus before its save can fail, so a reported refusal may still have reached the instance);
+  back, or whose entrypoint is not as it was then (journalled `entrypointAsBefore: false`; the node reconciles Incus
+  before its save can fail, so a reported refusal may still have reached the instance);
   a
   restart that failed, even one Incus finished before the read after it failed (the record
   and config put back, but the process may have booted the new config); a final `read back` that failed or differs

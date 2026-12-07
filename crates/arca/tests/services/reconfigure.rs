@@ -1344,6 +1344,21 @@ fn a_reconfigure_whose_read_back_fails_leaves_the_boot_unsettled() {
         boot_unsettled(&rig),
         "an unverified read back never settles"
     );
+    // Astra round 7 medium: a service that was live, whose final read failed, has a power state not known, whatever
+    // it was before: the journal says so.
+    let read_back = fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|line| line["step"] == "read back")
+        .expect("a read back");
+    assert_eq!(read_back["detail"]["stateUnknown"], true, "{read_back}");
+    assert_eq!(
+        read_back["detail"]["startedMeanwhile"], false,
+        "{read_back}"
+    );
+    assert_eq!(read_back["detail"]["settled"], false, "{read_back}");
 }
 
 /// How many reads of `app`'s instance an approved reconfigure of it makes up to and including its first power read: a
@@ -1530,4 +1545,139 @@ fn a_reconfigure_whose_boot_mark_cannot_be_written_makes_no_secret() {
             .get("environment.SESSION")
             .is_none()
     );
+}
+
+/// The template `app` as an engine: an inference marker and an entrypoint the first template does not have.
+fn engine_with_entrypoint() -> Value {
+    let mut engine = first_template();
+    engine["inference"] = json!(true);
+    engine["entrypoint"] = json!(["/usr/bin/app", "serve"]);
+    engine
+}
+
+/// Astra round 7 #1: a stopped service whose record named no entrypoint and no inference marker is reconfigured to an
+/// entrypoint and the marker. The node's write reaches Incus (the instance takes the new entrypoint) and its outcome is
+/// not known, so the write is refused. The record is put back exactly (no entrypoint, the marker false), but the
+/// instance still carries the new entrypoint: the boot mark stays, and the answer says the entrypoint was not put back.
+#[test]
+fn a_refused_reconfigure_that_leaves_a_new_entrypoint_on_the_instance_keeps_its_boot_unsettled() {
+    let key = common::SkKey::from_seed(77);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    assert!(rig.service_config("app").entrypoint.is_none());
+    assert_ne!(rig.service_config("app").inference, Some(true));
+    rig.template("app", engine_with_entrypoint());
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake.drop_patch_answer("/1.0/instances/app", true);
+    rig.fake.set_operations_unreadable(true);
+    let refused = approve_and_run(&rig, &key, &proposed).expect_err("the write is refused");
+    rig.fake.set_operations_unreadable(false);
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("the change was not applied")
+            && message.contains("entrypoint was not put back as it was")
+            && message.contains("stays marked unsettled")
+            && !message.contains("the service was not changed"),
+        "{message}"
+    );
+    // The record is exactly as before; the instance keeps the entrypoint the refused write put on it.
+    assert!(rig.service_config("app").entrypoint.is_none());
+    assert_ne!(rig.service_config("app").inference, Some(true));
+    assert_eq!(
+        instance(&rig, "app")["config"]["oci.entrypoint"],
+        "/usr/bin/app serve"
+    );
+    assert!(
+        boot_unsettled(&rig),
+        "never undone while the new entrypoint remains"
+    );
+    let apply = fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|line| line["step"] == "apply")
+        .expect("an apply step");
+    assert_eq!(apply["detail"]["entrypointAsBefore"], false, "{apply}");
+    assert_eq!(apply["detail"]["bootAsBefore"], false, "{apply}");
+}
+
+/// Astra round 7 #1: the same change, refused before it reached the instance. The record is put back exactly and the
+/// instance's entrypoint is as it was, so the boot is as it was before: the mark goes.
+#[test]
+fn a_refused_reconfigure_whose_entrypoint_never_landed_is_as_before() {
+    let key = common::SkKey::from_seed(78);
+    let rig = node(&key);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    rig.template("app", engine_with_entrypoint());
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake.set_reject_patch("/1.0/instances/app");
+    let refused = approve_and_run(&rig, &key, &proposed).expect_err("the write is refused");
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("the service was not changed") && !message.contains("stays marked"),
+        "{message}"
+    );
+    let config = &instance(&rig, "app")["config"];
+    assert!(config.get("oci.entrypoint").is_none(), "{config}");
+    assert!(config.get("user.arca.entrypoint").is_none(), "{config}");
+    assert!(rig.service_config("app").entrypoint.is_none());
+    assert_ne!(rig.service_config("app").inference, Some(true));
+    assert!(!boot_unsettled(&rig));
+}
+
+/// Astra round 7 #3: the reconfigure's restart is refused because the instance was recreated (another uuid under the
+/// name). Recovery reads the replacement, tells its state as unknown, and sends it nothing.
+#[test]
+fn a_reconfigure_restart_refused_for_a_recreated_instance_starts_nothing() {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let state = "/1.0/instances/app/state";
+    let mut template = first_template();
+    template["env"]["MODE"] = json!("two");
+    // A probe of the same reconfigure: how many reads it makes before its restart.
+    let key = common::SkKey::from_seed(80);
+    let probe = node(&key);
+    probe.template("app", template.clone());
+    let proposed = propose(&probe, json!({ "name": "app" })).expect("proposed");
+    let from = probe.fake.requests().len();
+    approve_and_run(&probe, &key, &proposed).expect("runs");
+    let all = probe.fake.requests();
+    let at = all[from..]
+        .iter()
+        .position(|request| request.method == "PUT" && request.path.starts_with(state))
+        .expect("a restart");
+    let reads = all[from..from + at]
+        .iter()
+        .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+        .count();
+    let reads = u32::try_from(reads).expect("a count");
+
+    let key = common::SkKey::from_seed(81);
+    let rig = node(&key);
+    rig.template("app", template);
+    let mut replacement = instance(&rig, "app");
+    replacement["config"]["volatile.uuid"] = json!("00000000-0000-4000-8000-0000000beef0");
+    replacement["status"] = json!("Stopped");
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    // The restart's own read finds the replacement, and so does every read after it.
+    rig.fake.pass_reads(&path, reads - 1);
+    rig.fake.answer_reads(&path, 10, replacement);
+    let failed = approve_and_run(&rig, &key, &proposed).expect_err("the restart is refused");
+    let message = format!("{failed:?}");
+    assert!(message.contains("the restart failed"), "{message}");
+    assert!(message.contains("could not be told"), "{message}");
+    assert!(
+        rig.fake.state_actions(PROJECT, "app")[before..].is_empty(),
+        "no restart and no start reached either instance"
+    );
+    let restart = fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|line| line["step"] == "restart")
+        .expect("a restart step");
+    assert_eq!(restart["detail"]["power"], "unknown", "{restart}");
+    assert!(boot_unsettled(&rig));
 }

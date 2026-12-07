@@ -2366,3 +2366,156 @@ fn no_existing_verb_asks_for_the_service_project_to_hold_snapshots() {
         assert_eq!(rig.get(APP_SNAPSHOTS), Some(json!([])));
     }
 }
+
+/// The instance `app` as a replacement made under its name would read: its config now, another uuid, and `status`.
+fn replacement_of_app(rig: &Rig, status: &str) -> Value {
+    let mut replacement = instance(rig);
+    replacement["config"]["volatile.uuid"] = json!("00000000-0000-4000-8000-0000000beef0");
+    replacement["status"] = json!(status);
+    replacement
+}
+
+/// How many GETs of `app`'s instance record the requests from `from` on made before the first (or, `last`, the last)
+/// request `wanted` names.
+fn app_reads_before(
+    rig: &Rig,
+    from: usize,
+    last: bool,
+    wanted: impl Fn(&str, &str) -> bool,
+) -> u32 {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let all = rig.fake.requests();
+    let requests = &all[from..];
+    let at = if last {
+        requests
+            .iter()
+            .rposition(|request| wanted(&request.method, &request.path))
+    } else {
+        requests
+            .iter()
+            .position(|request| wanted(&request.method, &request.path))
+    }
+    .expect("the request was made");
+    let reads = requests[..at]
+        .iter()
+        .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+        .count();
+    u32::try_from(reads).expect("a count")
+}
+
+/// The detail of the last journal step named `step`.
+fn journal_detail(rig: &Rig, step: &str) -> Value {
+    fs::read_to_string(rig.dir.join("service-updates.jsonl"))
+        .expect("the journal")
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|line| line["step"] == step)
+        .map(|line| line["detail"].clone())
+        .unwrap_or_else(|| panic!("no {step} step"))
+}
+
+/// Astra round 7 #2: the forward rebuild fails, and by the rollback's rebuild another instance stands under the name
+/// (another uuid). The rollback's rebuild is refused for it, and the replacement is never taken for the service: the
+/// rollback fails honestly, no start is sent to the replacement, and the boot mark stays.
+#[test]
+fn a_rollback_that_finds_a_replacement_under_the_name_fails_and_starts_nothing() {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let is_rebuild = |method: &str, path: &str| {
+        method == "POST" && path.starts_with("/1.0/instances/app/rebuild")
+    };
+    let up = Arc::new(AtomicBool::new(true));
+    // A probe of the same update: how many reads it makes before the rollback's rebuild.
+    let probe = rig(&up);
+    probe.fake.refuse_rebuild(PROJECT, "app");
+    let from = probe.fake.requests().len();
+    assert_eq!(
+        refusal_words(update(&probe, json!({ "name": "app", "digest": NEW }))).0,
+        "rolled_back"
+    );
+    let reads = app_reads_before(&probe, from, true, is_rebuild);
+
+    let node = rig(&up);
+    node.fake.refuse_rebuild(PROJECT, "app");
+    let replacement = replacement_of_app(&node, "Stopped");
+    let before = node.fake.state_actions(PROJECT, "app").len();
+    // The rollback's rebuild reads the replacement (its own read before it), and so does every read after that.
+    node.fake.pass_reads(&path, reads - 1);
+    node.fake.answer_reads(&path, 6, replacement);
+    let (code, message) = refusal_words(update(&node, json!({ "name": "app", "digest": NEW })));
+    assert_eq!(code, "rollback_failed", "{message}");
+    assert!(message.contains("NOT rolled back"), "{message}");
+    assert!(
+        message.contains("not the one the update was for"),
+        "{message}"
+    );
+    assert_eq!(
+        node.fake.state_actions(PROJECT, "app")[before..],
+        ["stop".to_string()],
+        "the forward stop only: no start reaches the replacement"
+    );
+    assert!(
+        arca::boot_unsettled::unsettled(&node.cfg, &EntryId("service-app".into())),
+        "a rollback that failed keeps the mark"
+    );
+}
+
+/// Astra round 7 #3: the key's restart is refused because the instance was recreated (another uuid under the name).
+/// Recovery reads the replacement, tells its state as unknown, and sends it nothing.
+#[test]
+fn a_key_restart_refused_for_a_recreated_instance_starts_nothing() {
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    let is_state =
+        |method: &str, path: &str| method == "PUT" && path.starts_with("/1.0/instances/app/state");
+    let up = Arc::new(AtomicBool::new(true));
+    // A probe of the same key change: how many reads it makes before its restart.
+    let probe = bare_rig(&up);
+    probe.template("app", strict_app());
+    probe.allow_low_level();
+    let from = probe.fake.requests().len();
+    update(&probe, json!({ "name": "app", "digest": DIGEST })).expect("gain");
+    let reads = app_reads_before(&probe, from, false, is_state);
+
+    let node = bare_rig(&up);
+    node.template("app", strict_app());
+    node.allow_low_level();
+    let replacement = replacement_of_app(&node, "Stopped");
+    let before = node.fake.state_actions(PROJECT, "app").len();
+    // The restart's own read finds the replacement, and so does every read after it.
+    node.fake.pass_reads(&path, reads - 1);
+    node.fake.answer_reads(&path, 10, replacement);
+    let (_, message) = refusal_words(update(&node, json!({ "name": "app", "digest": DIGEST })));
+    assert!(message.contains("the restart failed"), "{message}");
+    assert!(message.contains("could not be told"), "{message}");
+    assert!(
+        node.fake.state_actions(PROJECT, "app")[before..].is_empty(),
+        "no restart and no start reached either instance"
+    );
+    assert_eq!(journal_detail(&node, "restart")["power"], "unknown");
+    assert!(arca::boot_unsettled::unsettled(
+        &node.cfg,
+        &EntryId("service-app".into())
+    ));
+}
+
+/// Astra round 7 medium: the key's restart is not confirmed, and recovery's start is not either (Incus ran it, and the
+/// instance read after it is not running). The start may have happened: its state is told as unknown, never stopped.
+#[test]
+fn a_recovery_start_incus_did_not_confirm_is_told_as_unknown_never_stopped() {
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = bare_rig(&up);
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    // Every start exits before the read after it: neither the restart nor the start is confirmed.
+    rig.fake.exit_after_start(PROJECT, "app", 0, "exited");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let (_, message) = refusal_words(update(&rig, json!({ "name": "app", "digest": DIGEST })));
+    assert!(message.contains("the restart failed"), "{message}");
+    assert!(message.contains("could not be told"), "{message}");
+    assert!(!message.contains("The service is stopped"), "{message}");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before..],
+        ["restart".to_string(), "start".to_string()]
+    );
+    assert_eq!(journal_detail(&rig, "restart")["power"], "unknown");
+}

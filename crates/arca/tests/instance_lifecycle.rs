@@ -887,6 +887,83 @@ fn an_instance_recreated_after_it_was_read_is_refused_before_any_write() {
     assert_eq!(rig.status(PROJECT, "api"), "Running");
 }
 
+/// The instance `api` as a replacement made under its name would read: the same name, another uuid.
+fn replacement_of_api(status: &str) -> Value {
+    let mut replacement = instance(PROJECT, "api", status, json!({ MARK: "app-api" }));
+    replacement["config"]["volatile.uuid"] = json!("00000000-0000-4000-8000-0000000beef0");
+    replacement
+}
+
+/// Astra round 7 #4: a change whose read-back finds another instance under the name (another uuid) is not confirmed by
+/// it: the replacement's state says nothing of the instance the change was sent to.
+#[test]
+fn a_change_read_back_from_a_replacement_is_not_confirmed() {
+    let rig = Rig::new("life-replaced-readback");
+    let changer = arca_incus::StateChanger::new(
+        rig.fake.socket().to_path_buf(),
+        ProjectFamily::new([PROJECT], ["droid"]).expect("the family is valid"),
+    );
+    let seen = changer.read(PROJECT, "api").expect("the instance reads");
+    // The writer's own read finds the instance it was given; the read-back after the stop finds a stopped replacement.
+    let path = format!("/1.0/instances/api?project={PROJECT}");
+    rig.fake.pass_reads(&path, 1);
+    rig.fake
+        .answer_reads(&path, 1, replacement_of_api("Stopped"));
+    let unconfirmed = changer.change(&seen, arca_incus::StateAction::Stop);
+    match &unconfirmed {
+        Err(arca_incus::IncusError::AppliedUnconfirmed(unconfirmed)) => {
+            assert!(
+                unconfirmed
+                    .reason
+                    .contains("not the one the change was sent to"),
+                "{unconfirmed:?}"
+            );
+            assert_eq!(unconfirmed.target.uuid, seen.uuid);
+        }
+        other => panic!("expected an unconfirmed change, got {other:?}"),
+    }
+    assert_eq!(rig.fake.state_actions(PROJECT, "api"), ["stop"]);
+}
+
+/// Astra round 7 #4: a restart Incus finishes after the first wait is confirmed only by the instance it was sent to. A
+/// replacement under the name that reads Running is not reported restarted, its uuid is not the action's, and nothing
+/// more is sent.
+#[test]
+fn a_late_restart_read_back_from_a_replacement_is_not_reported_restarted() {
+    let rig = Rig::with_deadline("life-restart-replaced", Duration::from_secs(2));
+    rig.fake
+        .hold_state_ending(PROJECT, "api", Duration::from_millis(2500), None);
+    let proposal = rig
+        .call(
+            Scope::Viewer,
+            "action_propose",
+            json!({ "action": "instance_restart", "args": at(PROJECT, "api") }),
+        )
+        .expect("proposed");
+    // The owner check and the writer's own read find the instance; the read after the late restart finds a replacement.
+    let path = format!("/1.0/instances/api?project={PROJECT}");
+    rig.fake.pass_reads(&path, 2);
+    rig.fake
+        .answer_reads(&path, 1, replacement_of_api("Running"));
+    let (code, message) = refusal(rig.approve_by_card(&proposal));
+    assert_eq!(code, "InstanceRestartUnknown", "{message}");
+    assert!(message.contains("another one"), "{message}");
+    assert!(!message.starts_with("restarted"), "{message}");
+    assert_eq!(rig.fake.state_actions(PROJECT, "api"), ["restart"]);
+    let rows = rig.journal();
+    let end = rows
+        .iter()
+        .find(|row| row["kind"] == "end")
+        .expect("an end row");
+    assert_eq!(end["outcome"], json!("unknown"), "{rows:?}");
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.to_string().contains("0000000beef0")),
+        "the replacement's uuid is never the action's: {rows:?}"
+    );
+}
+
 #[test]
 fn a_proposal_binds_the_call_without_confirm() {
     let rig = Rig::new("life-confirm");

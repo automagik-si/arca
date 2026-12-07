@@ -951,6 +951,16 @@ impl InstanceLifecycle {
                             .read(&seen.project, &seen.name)
                             .or_else(|_| changer.read(&seen.project, &seen.name));
                         match now {
+                            // Only the instance the restart was sent to confirms it: one made under the name since says
+                            // nothing of it, and gets nothing.
+                            Ok(state) if state.uuid != seen.uuid || state.kind != seen.kind => {
+                                return Err(stopped(refused(
+                                    RESTART_UNKNOWN,
+                                    format!(
+                                        "{named} was restarted by Incus ({late}), but the instance under its name now is another one, made since: what became of the one restarted is not known. Arca sent nothing more and forces nothing."
+                                    ),
+                                )));
+                            }
                             Ok(state) if state.is_live() => {
                                 return Ok(Done {
                                     state,
@@ -1081,6 +1091,7 @@ impl InstanceLifecycle {
         if let Ok(state) = now.as_ref()
             && state.is_live()
             && state.uuid == seen.uuid
+            && state.kind == seen.kind
         {
             return Ok(Done {
                 state: state.clone(),
