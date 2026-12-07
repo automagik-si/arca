@@ -61,6 +61,7 @@ pub mod linked;
 mod local_onboard;
 pub mod mcp_oauth;
 pub mod move_preflight;
+pub mod nats_ha;
 pub mod omni;
 pub mod page_gate;
 mod passkey_change;

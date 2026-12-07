@@ -483,7 +483,8 @@ fn every_shipped_template_reads_as_before_with_no_formula() {
         assert!(!text.contains("appUpdate"), "{name}");
         read.push(name.to_string());
     }
-    assert_eq!(read.len(), 17);
+    assert_eq!(read.len(), 18);
+    assert!(read.iter().any(|name| name == "nats-cluster"), "{read:?}");
     // The GitLab CE template, the first app a formula is meant for, ships without one until its own change adds it.
     assert!(read.iter().any(|name| name == "gitlab"), "{read:?}");
 }

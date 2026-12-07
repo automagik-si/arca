@@ -183,13 +183,20 @@ pub(super) fn run_template_in(template: &str, shell: &[&str], env: &[(&str, &str
     )
     .unwrap();
     fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = if shell.get(1) == Some(&"ash") {
+        // Use the image's awk applet with its shell.
+        std::os::unix::fs::symlink(shell[0], work.join("awk")).unwrap();
+        format!("{}:/usr/bin:/bin", work.display())
+    } else {
+        "/usr/bin:/bin".into()
+    };
     let mut command = Command::new(shell[0]);
     command
         .args(&shell[1..])
         .args(["-ec", script.trim_end_matches('\n')])
         .args(&tail)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", path)
         // What the official image sets (PATH and NATS_SERVER, its version: 2.14.10), and two names a script might read
         // by mistake, as writable decoys, so a script that read them would get as far as its exec and fail there.
         .env("NATS_SERVER", "2.14.10")
