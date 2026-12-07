@@ -26,6 +26,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(15);
 pub struct FinalAckStream<S> {
     inner: Option<S>,
     drop_on: Option<MigrateFrame>,
+    drop_after_recv: Option<MigrateFrame>,
 }
 
 impl<S> FinalAckStream<S> {
@@ -33,7 +34,13 @@ impl<S> FinalAckStream<S> {
         Self {
             inner: Some(inner),
             drop_on,
+            drop_after_recv: None,
         }
+    }
+
+    pub fn drop_after_recv(mut self, frame: MigrateFrame) -> Self {
+        self.drop_after_recv = Some(frame);
+        self
     }
 }
 
@@ -41,13 +48,26 @@ impl<S: MigrationStream> MigrationStream for FinalAckStream<S> {
     async fn send(&mut self, frame: MigrateFrame) -> Result<(), TransportError> {
         if self.drop_on.as_ref() == Some(&frame) {
             self.inner.take();
-            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
         }
-        self.inner.as_mut().unwrap().send(frame).await
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or(std::io::ErrorKind::BrokenPipe)
+            .map_err(std::io::Error::from)?;
+        inner.send(frame).await
     }
 
     async fn recv(&mut self) -> Result<MigrateFrame, TransportError> {
-        self.inner.as_mut().unwrap().recv().await
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or(std::io::ErrorKind::BrokenPipe)
+            .map_err(std::io::Error::from)?;
+        let frame = inner.recv().await?;
+        if self.drop_after_recv.as_ref() == Some(&frame) {
+            self.inner.take();
+        }
+        Ok(frame)
     }
 }
 pub struct Temp(pub PathBuf);

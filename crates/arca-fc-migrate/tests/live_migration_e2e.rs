@@ -39,6 +39,7 @@ type Log = Arc<Mutex<Vec<String>>>;
 struct Jail {
     log: Log,
     patch_started: Option<Arc<Notify>>,
+    fail_cleanup: bool,
 }
 impl LiveJail for Jail {
     fn offline_drive_path(&self) -> Result<String, String> {
@@ -55,6 +56,9 @@ impl LiveJail for Jail {
     }
     fn stop_and_clean(&self) -> Result<(), String> {
         self.log.lock().unwrap().push("clean".into());
+        if self.fail_cleanup {
+            return Err("injected stop failure".into());
+        }
         Ok(())
     }
 }
@@ -127,13 +131,20 @@ impl PagerListener for FakeListener {
 enum Fault {
     None,
     Diff,
+    SnapshotSymlink,
     Load,
+    Stop,
+    RetryAfterDemote,
     Balloon,
     Freeze,
     AckLost,
     CompletionLost,
+    SourceDisconnected,
+    ResumedLost,
+    RemoteAfterDisconnect,
     SlowFill,
     PatchRace,
+    Thaw,
 }
 
 fn serve(
@@ -179,7 +190,11 @@ fn serve(
                     (500, "injected diff failure".into())
                 } else {
                     let path = root.join(value["mem_file_path"].as_str().unwrap());
-                    if kind == "Full" {
+                    if matches!(fault, Fault::SnapshotSymlink) {
+                        let fixture = root.join("snapshot-fixture");
+                        fs::write(&fixture, &memory).unwrap();
+                        std::os::unix::fs::symlink(fixture, path).unwrap();
+                    } else if kind == "Full" {
                         fs::write(path, &memory).unwrap();
                     } else {
                         let file = File::create(path).unwrap();
@@ -203,7 +218,7 @@ fn serve(
                     fs::read(root.join(value["snapshot_path"].as_str().unwrap())).unwrap(),
                     b"vm state"
                 );
-                if matches!(fault, Fault::Load) {
+                if matches!(fault, Fault::Load | Fault::Stop | Fault::RetryAfterDemote) {
                     (500, "injected load failure".into())
                 } else {
                     ready.notify_one();
@@ -231,11 +246,20 @@ fn serve(
     })
 }
 
-fn client(root: &Temp, log: Log, patch_started: Option<Arc<Notify>>) -> Arc<UnixLiveFirecracker> {
+fn client(
+    root: &Temp,
+    log: Log,
+    patch_started: Option<Arc<Notify>>,
+    fail_cleanup: bool,
+) -> Arc<UnixLiveFirecracker> {
     Arc::new(UnixLiveFirecracker {
         root: root.0.clone(),
         network_overrides: vec![("eth0".into(), "testtap".into())],
-        jail: Arc::new(Jail { log, patch_started }),
+        jail: Arc::new(Jail {
+            log,
+            patch_started,
+            fail_cleanup,
+        }),
     })
 }
 
@@ -261,8 +285,13 @@ async fn scenario(fault: Fault) {
         ready.clone(),
     );
     let patch_started = matches!(fault, Fault::PatchRace).then(|| Arc::new(Notify::new()));
-    let source_fc = client(&source_dir, source_log.clone(), None);
-    let target_fc = client(&target_dir, target_log.clone(), patch_started.clone());
+    let source_fc = client(&source_dir, source_log.clone(), None, false);
+    let target_fc = client(
+        &target_dir,
+        target_log.clone(),
+        patch_started.clone(),
+        matches!(fault, Fault::Stop),
+    );
     let traffic = Traffic::start().await;
     let route = traffic.route.clone();
     let retries = traffic.retries.clone();
@@ -281,13 +310,16 @@ async fn scenario(fault: Fault) {
     let target_quiesce = GuestQuiesceHook(move |cmd: &str, args: &[&str]| {
         assert_eq!(cmd, "fsthaw");
         assert_eq!(args, ["/data"]);
+        target_hooks.lock().unwrap().push(cmd.into());
+        if matches!(fault, Fault::Thaw) {
+            return Err("injected thaw failure".into());
+        }
         // Wait for a live request to hit the retry bridge during the handoff.
         let start = std::time::Instant::now();
         while retries.load(Ordering::Acquire) == 0 && start.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(retries.load(Ordering::Acquire) > 0);
-        target_hooks.lock().unwrap().push(cmd.into());
         route.store(2, Ordering::Release);
         Ok(())
     });
@@ -309,16 +341,41 @@ async fn scenario(fault: Fault) {
     let id = VolumeId::new("workspace").unwrap();
     let source_lease = || Ok(lease("source"));
     let target_lease = || Ok(lease("target"));
-    let slow_fill = matches!(fault, Fault::SlowFill);
+    let source_disconnects = matches!(
+        fault,
+        Fault::SourceDisconnected | Fault::RemoteAfterDisconnect
+    );
+    let slow_fill = source_disconnects || matches!(fault, Fault::SlowFill | Fault::ResumedLost);
     let timeout = if slow_fill {
         Duration::from_millis(150)
     } else {
         TIMEOUT
     };
     let target_quiesce = Arc::new(target_quiesce);
+    let source_plan = || LiveSource {
+        fc: &*source_fc,
+        quiesce: &source_quiesce,
+        storage: &source_storage,
+        volume: &id,
+        source_lease: &source_lease,
+        release_source_lease: &|| Ok(()),
+        max_precopy_bytes: if matches!(fault, Fault::SourceDisconnected | Fault::ResumedLost) {
+            (PAGES * PAGE) as u64
+        } else {
+            (4 * PAGE) as u64
+        },
+        io_timeout: timeout,
+    };
     let attempt = async |retrying: bool| {
         let (a, b) = tcp_pair().await;
-        let mut a = FramedStream::new(a);
+        if source_disconnects {
+            // Reset the connection on drop so the peer's next write fails.
+            a.set_zero_linger().unwrap();
+        }
+        let mut a = FinalAckStream::new(FramedStream::new(a), None);
+        if source_disconnects {
+            a = a.drop_after_recv(MigrateFrame::Resumed);
+        }
         let receiver = async |mut b| {
             let result = receive_live_migration(
                 &mut b,
@@ -343,20 +400,7 @@ async fn scenario(fault: Fault) {
             result
         };
         let sender = async {
-            let result = execute_live_migration(
-                &mut a,
-                LiveSource {
-                    fc: &*source_fc,
-                    quiesce: &source_quiesce,
-                    storage: &source_storage,
-                    volume: &id,
-                    source_lease: &source_lease,
-                    release_source_lease: &|| Ok(()),
-                    max_precopy_bytes: (4 * PAGE) as u64,
-                    io_timeout: timeout,
-                },
-            )
-            .await;
+            let result = execute_live_migration(&mut a, source_plan()).await;
             drop(a);
             result
         };
@@ -365,13 +409,20 @@ async fn scenario(fault: Fault) {
             match fault {
                 Fault::AckLost => Some(MigrateFrame::MigrationDone),
                 Fault::CompletionLost => Some(MigrateFrame::PostCopyComplete),
+                Fault::ResumedLost => Some(MigrateFrame::Resumed),
                 _ => None,
             },
         ));
         if retrying
             || matches!(
                 fault,
-                Fault::None | Fault::SlowFill | Fault::AckLost | Fault::CompletionLost
+                Fault::None
+                    | Fault::SlowFill
+                    | Fault::AckLost
+                    | Fault::CompletionLost
+                    | Fault::SourceDisconnected
+                    | Fault::ResumedLost
+                    | Fault::RemoteAfterDisconnect
             )
         {
             let (s, t, ()) = tokio::join!(sender, receiver, traffic.across_cutover());
@@ -385,7 +436,15 @@ async fn scenario(fault: Fault) {
     let (source, target) = attempt(false).await;
     if !matches!(
         fault,
-        Fault::Load | Fault::PatchRace | Fault::CompletionLost
+        Fault::Load
+            | Fault::Stop
+            | Fault::RetryAfterDemote
+            | Fault::PatchRace
+            | Fault::CompletionLost
+            | Fault::SourceDisconnected
+            | Fault::ResumedLost
+            | Fault::RemoteAfterDisconnect
+            | Fault::Thaw
     ) {
         assert_no_snapshots(&source_dir.0);
     }
@@ -402,6 +461,22 @@ async fn scenario(fault: Fault) {
         assert_eq!(retry_source.unwrap().status, ServingStatus::Acknowledged);
         assert_eq!(retry_target.unwrap().status, ServingStatus::Acknowledged);
         assert_no_snapshots(&source_dir.0);
+    }
+    if matches!(fault, Fault::RetryAfterDemote) {
+        let original_log = source_log.lock().unwrap().clone();
+        let (a, _peer) = tcp_pair().await;
+        let retry = execute_live_migration(&mut FramedStream::new(a), source_plan()).await;
+        assert!(
+            matches!(retry, Err(MigrateError::Preparation(cause)) if cause.contains("snapshot paths already exist"))
+        );
+        assert_eq!(*source_log.lock().unwrap(), original_log);
+        for file in SNAPSHOTS {
+            assert!(source_dir.0.join(file).exists(), "missing preserved {file}");
+        }
+    }
+    if matches!(fault, Fault::SourceDisconnected | Fault::ResumedLost) {
+        traffic.request().await;
+        assert_eq!(traffic.route.load(Ordering::Acquire), 2);
     }
     source_api.abort();
     target_api.abort();
@@ -454,7 +529,20 @@ async fn scenario(fault: Fault) {
             );
             assert!(target.is_err());
         }
-        Fault::Load => {
+        Fault::SnapshotSymlink => {
+            let expected = io::Error::from_raw_os_error(libc::ELOOP).to_string();
+            assert!(
+                matches!(source, Err(MigrateError::AbortedSourceResumed { cause }) if cause == expected)
+            );
+            assert!(target.is_err());
+            assert_eq!(ownership.primary, Some("source"));
+            assert_eq!(*source_log, ["Paused", "Full", "Resumed"]);
+            assert_eq!(
+                fs::read(source_dir.0.join("snapshot-fixture")).unwrap(),
+                memory
+            );
+        }
+        Fault::Load | Fault::RetryAfterDemote => {
             assert!(
                 matches!(source, Err(MigrateError::TargetFailedAfterDemote { .. })),
                 "{source:?}"
@@ -468,6 +556,17 @@ async fn scenario(fault: Fault) {
             assert_eq!(ownership.target_demotes, 1);
             assert_eq!(*target_log, ["load", "clean"]);
             assert!(!source_log.iter().any(|entry| entry == "fsthaw"));
+        }
+        Fault::Stop => {
+            assert!(
+                matches!(source, Err(MigrateError::TargetStatusUnknownAfterActivate { cause }) if cause.contains("injected stop failure"))
+            );
+            assert!(
+                matches!(target, Err(MigrateError::TargetFailedAfterDemote { cleanup, .. }) if cleanup.iter().any(|error| error.contains("injected stop failure")))
+            );
+            assert_eq!(ownership.primary, Some("target"));
+            assert_eq!(ownership.target_demotes, 0);
+            assert_eq!(*target_log, ["load", "clean"]);
         }
         Fault::PatchRace => {
             assert!(matches!(
@@ -532,16 +631,63 @@ async fn scenario(fault: Fault) {
             assert_eq!(*target_log, ["load", "data", "Resumed", "fsthaw"]);
             assert!(source_dir.0.join("migrate-full.mem").exists());
         }
+        Fault::SourceDisconnected | Fault::ResumedLost => {
+            assert!(matches!(
+                source,
+                Err(MigrateError::TargetStatusUnknownAfterActivate { .. })
+            ));
+            let target = target.unwrap();
+            let lost_frame = if source_disconnects {
+                "KeepAlive"
+            } else {
+                "Resumed"
+            };
+            assert!(
+                matches!(target.status, ServingStatus::ServingUnacknowledged { cause } if cause.contains(lost_frame))
+            );
+            assert_eq!(target.stats.resolved_pages, PAGES as u64);
+            assert_eq!(target.stats.remote_fetches, 0);
+            assert_eq!(ownership.primary, Some("target"));
+            assert_eq!(ownership.target_demotes, 0);
+            assert_eq!(*target_log, ["load", "data", "Resumed", "fsthaw"]);
+        }
+        Fault::RemoteAfterDisconnect => {
+            assert!(matches!(
+                source,
+                Err(MigrateError::TargetStatusUnknownAfterActivate { .. })
+            ));
+            assert!(
+                matches!(target, Err(MigrateError::TargetFailedAfterDemote { cause, .. }) if cause.contains("cannot fetch remote page after control channel loss"))
+            );
+            assert_eq!(ownership.primary, None);
+            assert_eq!(ownership.target_demotes, 1);
+            assert_eq!(*target_log, ["load", "data", "Resumed", "fsthaw", "clean"]);
+        }
+        Fault::Thaw => {
+            assert!(
+                matches!(source, Err(MigrateError::TargetStatusUnknownAfterActivate { cause }) if cause.contains("injected thaw failure"))
+            );
+            let target = target.unwrap();
+            assert!(
+                matches!(target.status, ServingStatus::ServingUnacknowledged { cause } if cause.contains("injected thaw failure"))
+            );
+            assert_eq!(target.stats.resolved_pages, PAGES as u64);
+            assert_eq!(ownership.primary, Some("target"));
+            assert_eq!(ownership.target_demotes, 0);
+            assert_eq!(*target_log, ["load", "data", "Resumed", "fsthaw"]);
+        }
     }
 }
 
+const SNAPSHOTS: [&str; 4] = [
+    "migrate-full.mem",
+    "migrate-full.state",
+    "migrate-diff.mem",
+    "migrate-diff.state",
+];
+
 fn assert_no_snapshots(root: &Path) {
-    for path in [
-        "migrate-full.mem",
-        "migrate-full.state",
-        "migrate-diff.mem",
-        "migrate-diff.state",
-    ] {
+    for path in SNAPSHOTS {
         assert!(!root.join(path).exists(), "{path} survived migration");
     }
 }
@@ -589,4 +735,39 @@ async fn slow_local_fill_keeps_the_source_alive_for_later_remote_fetches() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn target_cleanup_joins_the_in_flight_drive_patch() {
     scenario(Fault::PatchRace).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_disconnect_after_resume_preserves_a_fully_staged_target() {
+    scenario(Fault::SourceDisconnected).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_resumed_send_preserves_a_fully_staged_target() {
+    scenario(Fault::ResumedLost).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_disconnect_rolls_back_when_the_target_needs_remote_pages() {
+    scenario(Fault::RemoteAfterDisconnect).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thaw_failure_preserves_the_resumed_target() {
+    scenario(Fault::Thaw).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unconfirmed_target_stop_leaves_source_uncertain() {
+    scenario(Fault::Stop).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_after_source_demotion_leaves_source_paused() {
+    scenario(Fault::RetryAfterDemote).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejects_symlink_created_as_a_snapshot_file() {
+    scenario(Fault::SnapshotSymlink).await;
 }

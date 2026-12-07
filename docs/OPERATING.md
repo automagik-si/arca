@@ -9449,8 +9449,11 @@ the memory transfer. The final switchover freezes `/data`, sends the dirty
 memory pages and VM state, demotes source storage, and attaches storage at the
 destination with a witness-signed lease. The UFFD pager serves demand faults
 first and fills cold pages in the background, sending keepalives during
-local fills. Deploy matching migration code on both hosts. Source snapshots
-are removed after a pre-demotion abort or confirmed post-copy completion.
+local fills. Deploy matching migration code on both hosts. Use matching
+`io_timeout` values on both hosts so keepalives sent every `io_timeout / 3`
+arrive before the source read timeout, and bound all `GuestQuiesce` hooks.
+Source snapshots are removed after a pre-demotion abort or confirmed post-copy
+completion.
 
 The final switchover targets a pause below 80 ms on the storage fabric.
 Measure the initial snapshot pause separately. The reported final pause
@@ -9493,7 +9496,8 @@ size and full SHA-256 before it accepts activation. Fence the source before
 the destination attaches under its witness lease. Drain buffered traffic
 after the destination is ready. The checksum reads both complete volumes.
 Set `checksum_timeout` for the volume size and throughput, and
-`cutover_boot_timeout` for the destination's cold boot and routing handoff.
+`cutover_boot_timeout` for source fencing, the destination's cold boot, and
+routing handoff.
 If the destination reports `ServingUnacknowledged`, keep it serving and
 verify ownership before further action. If an error leaves source
 ownership uncertain, keep it quiesced until ownership is verified.

@@ -162,7 +162,12 @@ impl<S: MigrationStream> MigrationStream for ChangeDuringTransfer<S> {
         self.inner.send(frame).await
     }
     async fn recv(&mut self) -> Result<MigrateFrame, TransportError> {
-        self.inner.recv().await
+        let frame = self.inner.recv().await?;
+        if self.fault == Fault::SlowCutover && frame == MigrateFrame::Ready {
+            // Delay activation while the receiver is already waiting for it.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        Ok(frame)
     }
 }
 
@@ -400,7 +405,7 @@ async fn move_image(
         assert_eq!(stats.zero_bytes, SIZE as u64);
         if fault == Fault::SlowCutover {
             assert!(
-                stats.cutover_duration >= Duration::from_millis(600),
+                stats.cutover_duration >= Duration::from_millis(900),
                 "{stats:?}"
             );
         }
@@ -500,7 +505,7 @@ async fn dropping_the_final_ack_preserves_the_cluster_target() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn checksum_and_boot_each_outlast_the_frame_timeout() {
+async fn checksum_activation_and_boot_each_outlast_the_frame_timeout() {
     let (a, b) = tcp_pair().await;
     move_image(
         Backend::Ceph,

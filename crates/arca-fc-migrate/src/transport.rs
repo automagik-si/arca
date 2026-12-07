@@ -114,6 +114,7 @@ pub enum MigrateFrame {
     MigrationDone,
     Failed {
         message: String,
+        target_stopped: bool,
     },
     ExtentHeader {
         total_bytes: u64,

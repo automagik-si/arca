@@ -405,9 +405,13 @@ pub async fn receive_cluster_move(
     send(stream, target.config.io_timeout, MigrateFrame::Ready)
         .await
         .map_err(|cause| ClusterMoveError::new(cause, false))?;
-    expect(stream, target.config.io_timeout, MigrateFrame::Activate)
-        .await
-        .map_err(|cause| ClusterMoveError::new(cause, false))?;
+    expect(
+        stream,
+        target.config.cutover_boot_timeout,
+        MigrateFrame::Activate,
+    )
+    .await
+    .map_err(|cause| ClusterMoveError::new(cause, false))?;
 
     let result = (|| {
         let device = target
@@ -565,7 +569,7 @@ pub(crate) async fn recv(
         .map_err(display)?
         .map_err(display)?
     {
-        MigrateFrame::Failed { message } => Err(message),
+        MigrateFrame::Failed { message, .. } => Err(message),
         frame => Ok(frame),
     }
 }
