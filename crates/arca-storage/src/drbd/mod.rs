@@ -10,9 +10,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-pub use config::{DrbdLvmConfig, DrbdNodeSpec, DrbdVolumeBinding, NvmeThinPool};
+pub use config::{DrbdFenceHandlers, DrbdLvmConfig, DrbdNodeSpec, DrbdVolumeBinding, NvmeThinPool};
 
-use config::{Registry, RegistryEntry, resource_name, valid_lvm_name};
+use config::{Registry, RegistryEntry, resource_name, valid_lv_name};
 use netlink::{ConnectionInfo, DrbdClient, DrbdCommand, DrbdReply, NetlinkTransport, PeerInfo};
 
 use crate::{
@@ -85,13 +85,7 @@ impl DrbdLvmBackend {
         self.registry.with_lock(|file| {
             let mut registry: Registry = file.read()?;
             self.config.validate_registry(&registry)?;
-            let entry = registry
-                .remove(id)
-                .ok_or_else(|| StorageError::UnknownVolume(id.clone()))?;
-            if !entry.ready {
-                return Err(StorageError::ProvisioningIncomplete(id.clone()));
-            }
-            Ok(entry.binding)
+            Ok(ready_binding(&mut registry, id)?.clone())
         })
     }
 
@@ -201,6 +195,24 @@ impl DrbdLvmBackend {
         Ok(LiveHealth {
             family,
             suspended: local.suspended,
+            diskless: disk.diskless,
+            fresh_data_peers: self
+                .config
+                .nodes
+                .iter()
+                .filter(|node| {
+                    !node.diskless_tiebreaker && node.drbd_node_id != self.local().drbd_node_id
+                })
+                .all(|node| {
+                    connections
+                        .get(&node.drbd_node_id)
+                        .is_some_and(|state| state.connected && state.role == VolumeRole::Secondary)
+                        && devices.get(&node.drbd_node_id).is_some_and(|state| {
+                            !state.diskless
+                                && state.established
+                                && state.disk == DiskState::Inconsistent
+                        })
+                }),
             health: ReplicationHealth {
                 role: local.role,
                 local_disk: disk.disk,
@@ -327,23 +339,47 @@ impl StorageBackend for DrbdLvmBackend {
         if self.local().diskless_tiebreaker {
             return Err(StorageError::DisklessNode);
         }
-        let binding = self.volume_binding(id)?;
-        self.authority.authorize_promote(id, lease)?;
-        let resource = resource_name(id);
-        let live = self.health(&resource, &binding)?;
-        if !live.health.quorum {
-            return Err(StorageError::QuorumLost);
-        }
-        if live.health.local_disk != DiskState::UpToDate {
-            return Err(StorageError::DiskNotUpToDate(live.health.local_disk));
-        }
-        if live.suspended {
-            return Err(StorageError::PromotionSuspended);
-        }
-        self.authority.check_time(lease)?;
-        self.drbd
-            .configure(live.family, DrbdCommand::Primary, &resource, None)?;
-        Ok(PathBuf::from(format!("/dev/drbd{}", binding.minor)))
+        self.registry.with_lock(|file| {
+            let mut registry: Registry = file.read()?;
+            self.config.validate_registry(&registry)?;
+            let binding = ready_binding(&mut registry, id)?;
+            let resource = resource_name(id);
+            let mut live = self.health(&resource, binding)?;
+            let bootstrap = !binding.initialized
+                && live.health.local_disk == DiskState::Inconsistent
+                && lease.epoch == 1
+                && lease.fence_target_node_id.is_none()
+                && self.authority.last_observed_epoch(id)? == 0;
+            live.check_promotion(bootstrap)?;
+            self.authority.authorize_promote(id, lease)?;
+
+            live = self.health(&resource, binding)?;
+            if bootstrap && live.health.local_disk != DiskState::UpToDate {
+                live.check_promotion(true)?;
+                self.authority.check_time(lease)?;
+                // The new thin LVs are identical. The persisted epoch makes this
+                // one-shot even if the command succeeds and its reply is lost.
+                self.drbdadm(
+                    &self.config.res_dir.join(format!("{resource}.res")),
+                    &[
+                        "new-current-uuid",
+                        "--clear-bitmap",
+                        &format!("{resource}/0"),
+                    ],
+                )?;
+                live = self.health(&resource, binding)?;
+            }
+            live.check_promotion(false)?;
+            self.authority.check_time(lease)?;
+            self.drbd
+                .configure(live.family, DrbdCommand::Primary, &resource, None)?;
+            let path = PathBuf::from(format!("/dev/drbd{}", binding.minor));
+            if !binding.initialized {
+                binding.initialized = true;
+                file.write(&registry)?;
+            }
+            Ok(path)
+        })
     }
 
     fn demote_secondary(&self, id: &VolumeId) -> Result<(), StorageError> {
@@ -391,7 +427,7 @@ impl StorageBackend for DrbdLvmBackend {
         let snap = SnapshotName::new(snap)?;
         let binding = self.volume_binding(id)?;
         let name = format!("{}_snap_{}", binding.lv, snap.as_str());
-        if !valid_lvm_name(&name, 127) {
+        if !valid_lv_name(&name, 127) {
             return Err(StorageError::InvalidInput("LVM snapshot LV name"));
         }
         let origin = format!("{}/{}", binding.vg, binding.lv);
@@ -412,7 +448,46 @@ impl StorageBackend for DrbdLvmBackend {
 struct LiveHealth {
     family: u16,
     suspended: bool,
+    diskless: bool,
+    fresh_data_peers: bool,
     health: ReplicationHealth,
+}
+
+impl LiveHealth {
+    fn check_promotion(&self, bootstrap: bool) -> Result<(), StorageError> {
+        if self.diskless {
+            return Err(StorageError::DisklessNode);
+        }
+        if !self.health.quorum {
+            return Err(StorageError::QuorumLost);
+        }
+        let disk = self.health.local_disk;
+        if !(disk == DiskState::UpToDate
+            || bootstrap
+                && disk == DiskState::Inconsistent
+                && self.health.role == VolumeRole::Secondary
+                && self.fresh_data_peers)
+        {
+            return Err(StorageError::DiskNotUpToDate(disk));
+        }
+        if self.suspended {
+            return Err(StorageError::PromotionSuspended);
+        }
+        Ok(())
+    }
+}
+
+fn ready_binding<'a>(
+    registry: &'a mut Registry,
+    id: &VolumeId,
+) -> Result<&'a mut DrbdVolumeBinding, StorageError> {
+    let entry = registry
+        .get_mut(id)
+        .ok_or_else(|| StorageError::UnknownVolume(id.clone()))?;
+    if !entry.ready {
+        return Err(StorageError::ProvisioningIncomplete(id.clone()));
+    }
+    Ok(&mut entry.binding)
 }
 
 fn insert_peer<T>(

@@ -60,18 +60,34 @@ fn config(directory: &Path) -> DrbdLvmConfig {
         max_minor: 13,
         base_port: 7700,
         max_port: 7703,
+        fence_handlers: None,
     }
 }
 
-fn vm_provisioning() -> [Invocation; 3] {
+fn drbdadm_args<'a>(path: &'a Path, args: &[&'a str]) -> Vec<&'a str> {
+    [&["-c", path.to_str().unwrap()], args].concat()
+}
+
+fn vm_provisioning(config: &DrbdLvmConfig) -> [Invocation; 3] {
     [
         Invocation::ok(
             "lvcreate",
             &["-V", "1048577B", "-T", "vg_nvme0/thin0", "-n", "ws-vm"],
             "",
         ),
-        Invocation::ok("drbdadm", &["create-md", "--force", "arca-vm"], ""),
-        Invocation::ok("drbdadm", &["up", "arca-vm"], ""),
+        Invocation::ok(
+            "drbdadm",
+            &drbdadm_args(
+                &config.res_dir.join("arca-vm.res"),
+                &["create-md", "--force", "arca-vm"],
+            ),
+            "",
+        ),
+        Invocation::ok(
+            "drbdadm",
+            &drbdadm_args(&config.res_dir.join("arca-vm.res"), &["up", "arca-vm"]),
+            "",
+        ),
     ]
 }
 
@@ -96,6 +112,9 @@ fn validates_distinct_nodes_addresses_pools_and_allocation_ranges() {
     let good = config(dir.path());
     assert_eq!(good.validate(&node(2)).unwrap(), 0);
     assert!(good.validate(&node(5)).is_err());
+    let mut fqdn = good.clone();
+    fqdn.nodes[0].hostname = "storage-0.example".into();
+    assert!(fqdn.validate(&node(2)).is_ok());
     for break_config in [
         (|c: &mut DrbdLvmConfig| c.nodes[0].diskless_tiebreaker = true) as fn(&mut DrbdLvmConfig),
         |c| c.nodes[0].node_id = c.nodes[1].node_id.clone(),
@@ -103,6 +122,14 @@ fn validates_distinct_nodes_addresses_pools_and_allocation_ranges() {
         |c| c.nodes[0].drbd_node_id = 32,
         |c| c.nodes[0].hostname = c.nodes[1].hostname.to_uppercase(),
         |c| c.nodes[0].hostname = "unsafe;host".into(),
+        |c| c.nodes[0].hostname = ".storage.example".into(),
+        |c| c.nodes[0].hostname = "storage.example.".into(),
+        |c| c.nodes[0].hostname = "storage..example".into(),
+        |c| c.nodes[0].hostname = "a".repeat(64),
+        |c| c.nodes[0].hostname = vec!["a".repeat(63); 4].join("."),
+        |c| c.nodes.truncate(2),
+        |c| c.nodes[0].stor_addr = "::ffff:192.0.2.10".parse().unwrap(),
+        |c| c.nodes[0].mesh_addr = Some("::ffff:192.0.2.50".parse().unwrap()),
         |c| c.nodes[0].stor_addr = c.nodes[1].stor_addr,
         |c| c.nodes[0].mesh_addr = c.nodes[1].mesh_addr,
         |c| c.nodes[0].mesh_addr = Some(c.nodes[0].stor_addr),
@@ -130,22 +157,55 @@ fn deterministic_thin_placement_and_unique_bindings_survive_restart() {
             &["-V", "1048577B", "-T", "vg_nvme0/thin0", "-n", "ws-a"],
             "",
         ),
-        Invocation::ok("drbdadm", &["create-md", "--force", "arca-a"], ""),
-        Invocation::ok("drbdadm", &["up", "arca-a"], ""),
+        Invocation::ok(
+            "drbdadm",
+            &drbdadm_args(
+                &config.res_dir.join("arca-a.res"),
+                &["create-md", "--force", "arca-a"],
+            ),
+            "",
+        ),
+        Invocation::ok(
+            "drbdadm",
+            &drbdadm_args(&config.res_dir.join("arca-a.res"), &["up", "arca-a"]),
+            "",
+        ),
         Invocation::ok(
             "lvcreate",
             &["-V", "1048577B", "-T", "vg_nvme1/thin1", "-n", "ws-b"],
             "",
         ),
-        Invocation::ok("drbdadm", &["create-md", "--force", "arca-b"], ""),
-        Invocation::ok("drbdadm", &["up", "arca-b"], ""),
+        Invocation::ok(
+            "drbdadm",
+            &drbdadm_args(
+                &config.res_dir.join("arca-b.res"),
+                &["create-md", "--force", "arca-b"],
+            ),
+            "",
+        ),
+        Invocation::ok(
+            "drbdadm",
+            &drbdadm_args(&config.res_dir.join("arca-b.res"), &["up", "arca-b"]),
+            "",
+        ),
         Invocation::ok(
             "lvcreate",
             &["-V", "1048577B", "-T", "vg_nvme1/thin1", "-n", "ws-c"],
             "",
         ),
-        Invocation::ok("drbdadm", &["create-md", "--force", "arca-c"], ""),
-        Invocation::ok("drbdadm", &["up", "arca-c"], ""),
+        Invocation::ok(
+            "drbdadm",
+            &drbdadm_args(
+                &config.res_dir.join("arca-c.res"),
+                &["create-md", "--force", "arca-c"],
+            ),
+            "",
+        ),
+        Invocation::ok(
+            "drbdadm",
+            &drbdadm_args(&config.res_dir.join("arca-c.res"), &["up", "arca-c"]),
+            "",
+        ),
         Invocation::ok(
             "lvcreate",
             &["-s", "-p", "r", "-n", "ws-c_snap_Daily.1", "vg_nvme1/ws-c"],
@@ -186,7 +246,7 @@ fn deterministic_thin_placement_and_unique_bindings_survive_restart() {
         "quorum majority;",
         "on-no-quorum io-error;",
         "auto-promote no;",
-        "fencing resource-and-stonith;",
+        "fencing dont-care;",
         "allow-two-primaries no;",
         "disk /dev/vg_nvme1/ws-c;",
         "meta-disk internal;",
@@ -197,6 +257,7 @@ fn deterministic_thin_placement_and_unique_bindings_survive_restart() {
     ] {
         assert!(rendered.contains(line), "{line}");
     }
+    assert!(!rendered.contains("handlers {"));
     assert_eq!(rendered.matches("connection {").count(), 3);
     assert_eq!(rendered.matches("path {").count(), 6);
     assert_eq!(rendered.matches("disk none;").count(), 1);
@@ -227,17 +288,34 @@ fn failures_roll_back_in_dependency_order_and_reuse_a_confirmed_free_slot() {
         if failing_command == "create-md" {
             script.push(Invocation::failed(
                 "drbdadm",
-                &["create-md", "--force", "arca-vm"],
+                &drbdadm_args(
+                    &config.res_dir.join("arca-vm.res"),
+                    &["create-md", "--force", "arca-vm"],
+                ),
             ));
         } else {
             script.extend([
-                Invocation::ok("drbdadm", &["create-md", "--force", "arca-vm"], ""),
-                Invocation::failed("drbdadm", &["up", "arca-vm"]),
-                Invocation::ok("drbdadm", &["down", "arca-vm"], ""),
+                Invocation::ok(
+                    "drbdadm",
+                    &drbdadm_args(
+                        &config.res_dir.join("arca-vm.res"),
+                        &["create-md", "--force", "arca-vm"],
+                    ),
+                    "",
+                ),
+                Invocation::failed(
+                    "drbdadm",
+                    &drbdadm_args(&config.res_dir.join("arca-vm.res"), &["up", "arca-vm"]),
+                ),
+                Invocation::ok(
+                    "drbdadm",
+                    &drbdadm_args(&config.res_dir.join("arca-vm.res"), &["down", "arca-vm"]),
+                    "",
+                ),
             ]);
         }
         script.push(Invocation::ok("lvremove", &["-f", "vg_nvme0/ws-vm"], ""));
-        script.extend(vm_provisioning());
+        script.extend(vm_provisioning(&config));
         let runner = FakeCommandRunner::new(script);
         let backend = vm_backend(
             config.clone(),
@@ -270,10 +348,27 @@ fn uncertain_cleanup_keeps_the_binding_reserved_and_refuses_access() {
     let dir = TempDir::new();
     let config = config(dir.path());
     let runner = FakeCommandRunner::new([
-        Invocation::ok("lvcreate", &[], ""),
-        Invocation::ok("drbdadm", &["create-md", "--force", "arca-vm"], ""),
-        Invocation::failed("drbdadm", &["up", "arca-vm"]),
-        Invocation::failed("drbdadm", &["down", "arca-vm"]),
+        Invocation::ok(
+            "lvcreate",
+            &["-V", "1048577B", "-T", "vg_nvme0/thin0", "-n", "ws-vm"],
+            "",
+        ),
+        Invocation::ok(
+            "drbdadm",
+            &drbdadm_args(
+                &config.res_dir.join("arca-vm.res"),
+                &["create-md", "--force", "arca-vm"],
+            ),
+            "",
+        ),
+        Invocation::failed(
+            "drbdadm",
+            &drbdadm_args(&config.res_dir.join("arca-vm.res"), &["up", "arca-vm"]),
+        ),
+        Invocation::failed(
+            "drbdadm",
+            &drbdadm_args(&config.res_dir.join("arca-vm.res"), &["down", "arca-vm"]),
+        ),
     ]);
     let backend = vm_backend(
         config.clone(),
@@ -301,7 +396,11 @@ fn uncertain_cleanup_keeps_the_binding_reserved_and_refuses_access() {
 fn diskless_tiebreaker_runs_only_drbd_up_and_cannot_promote_or_snapshot() {
     let dir = TempDir::new();
     let config = config(dir.path());
-    let runner = FakeCommandRunner::new([Invocation::ok("drbdadm", &["up", "arca-vm"], "")]);
+    let runner = FakeCommandRunner::new([Invocation::ok(
+        "drbdadm",
+        &drbdadm_args(&config.res_dir.join("arca-vm.res"), &["up", "arca-vm"]),
+        "",
+    )]);
     let transport = FakeNetlinkTransport::new(KernelState::default());
     let backend = DrbdLvmBackend::new(
         config.clone(),
@@ -370,15 +469,11 @@ fn promotion_checks_quorum_disk_and_suspension_then_requests_no_force() {
         ),
     ] {
         let dir = TempDir::new();
-        let runner = FakeCommandRunner::new(vm_provisioning());
+        let config = config(dir.path());
+        let runner = FakeCommandRunner::new(vm_provisioning(&config));
         let transport = FakeNetlinkTransport::new(state);
-        let backend = vm_backend(config(dir.path()), runner.clone(), transport.clone());
+        let backend = vm_backend(config, runner.clone(), transport.clone());
         backend.create_volume(&id, &spec(Some("vg_nvme0"))).unwrap();
-        assert!(matches!(
-            backend.attach_primary(&id, &lease(&id, 2, 2, Some(3))),
-            Err(StorageError::FenceRequired { .. })
-        ));
-        assert!(transport.commands.lock().unwrap().is_empty());
         match (expected, backend.attach_primary(&id, &bootstrap)) {
             (None, Ok(path)) => assert_eq!(path, Path::new("/dev/drbd10")),
             (Some("quorum"), Err(StorageError::QuorumLost)) => {}
@@ -395,29 +490,35 @@ fn promotion_checks_quorum_disk_and_suspension_then_requests_no_force() {
             (Some("kernel"), Err(StorageError::DrbdKernel(164))) => {}
             case => panic!("unexpected promotion result {case:?}"),
         }
-        assert!(matches!(
-            backend.attach_primary(&id, &bootstrap),
-            Err(StorageError::StaleEpoch { .. })
-        ));
-        let promotes = [Request {
+        let dispatched = expected.is_none() || expected == Some("kernel");
+        assert_eq!(
+            backend.authority.last_observed_epoch(&id).unwrap(),
+            u64::from(dispatched)
+        );
+        assert_eq!(
+            backend.volume_binding(&id).unwrap().initialized,
+            expected.is_none()
+        );
+
+        let requests = transport.commands.lock().unwrap();
+        let expected_reads = if dispatched { 8 } else { 4 };
+        assert_eq!(
+            requests[..expected_reads]
+                .iter()
+                .map(|request| request.command)
+                .collect::<Vec<_>>(),
+            [30, 31, 32, 33].repeat(expected_reads / 4)
+        );
+        let promote = Request {
             command: 14,
             resource: "arca-vm".into(),
             peer: None,
             force: Some(false),
-        }];
-        let requests = transport.commands.lock().unwrap();
+        };
         assert_eq!(
-            requests
-                .iter()
-                .map(|request| request.command)
-                .take(4)
-                .collect::<Vec<_>>(),
-            [30, 31, 32, 33]
-        );
-        assert_eq!(
-            &requests[4..],
-            if expected.is_none() || expected == Some("kernel") {
-                promotes.as_slice()
+            &requests[expected_reads..],
+            if dispatched {
+                std::slice::from_ref(&promote)
             } else {
                 &[]
             }
@@ -428,10 +529,11 @@ fn promotion_checks_quorum_disk_and_suspension_then_requests_no_force() {
 
 #[test]
 fn fencing_requires_both_hook_and_kernel_and_health_includes_tiebreaker() {
-    for (hook_fails, disconnect_code) in [(true, 101), (false, 158), (false, 101)] {
+    for (hook_fails, disconnect_code) in [(true, 101), (false, 1), (false, 158), (false, 101)] {
         let dir = TempDir::new();
         let id = volume("vm");
-        let runner = FakeCommandRunner::new(vm_provisioning());
+        let config = config(dir.path());
+        let runner = FakeCommandRunner::new(vm_provisioning(&config));
         let transport = FakeNetlinkTransport::new(KernelState {
             disconnect_code,
             ..KernelState::default()
@@ -442,7 +544,7 @@ fn fencing_requires_both_hook_and_kernel_and_health_includes_tiebreaker() {
         });
         let authority = memory_authority(2);
         let backend = DrbdLvmBackend::new(
-            config(dir.path()),
+            config,
             authority.clone(),
             runner.clone(),
             transport.clone(),
@@ -460,6 +562,15 @@ fn fencing_requires_both_hook_and_kernel_and_health_includes_tiebreaker() {
             backend.attach_primary(&id, &takeover),
             Err(StorageError::FenceRequired { .. })
         ));
+        assert!(
+            transport
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| request.command >= 30)
+        );
+        transport.commands.lock().unwrap().clear();
         let result = backend.fence_peer(&id, &node(3), &takeover);
         assert_eq!(*hook.calls.lock().unwrap(), [(id.clone(), node(3), 2)]);
         if hook_fails {
@@ -510,6 +621,274 @@ fn fencing_requires_both_hook_and_kernel_and_health_includes_tiebreaker() {
                 15
             );
         }
+        runner.assert_complete();
+    }
+}
+
+#[test]
+fn resource_config_renders_both_fencing_modes() {
+    let dir = TempDir::new();
+    let mut config = config(dir.path());
+    let binding = config
+        .allocate(&Registry::new(), &volume("vm"), &spec(Some("vg_nvme0")))
+        .unwrap();
+    let golden = "resource arca-vm {
+  protocol C;
+  options { quorum majority; on-no-quorum io-error; auto-promote no; }
+  net { fencing dont-care; allow-two-primaries no; }
+  on storage-0 {
+    device /dev/drbd10;
+    disk /dev/vg_nvme0/ws-vm;
+    meta-disk internal;
+    node-id 0;
+  }
+  on storage-1 {
+    device /dev/drbd10;
+    disk /dev/vg_nvme0/ws-vm;
+    meta-disk internal;
+    node-id 1;
+  }
+  on storage-2 {
+    device /dev/drbd10;
+    disk none;
+    node-id 2;
+  }
+  connection {
+    path {
+      host storage-0 address ipv4 192.0.2.10:7700;
+      host storage-1 address ipv4 192.0.2.11:7700;
+    }
+    path {
+      host storage-0 address ipv6 [2001:db8::10]:7700;
+      host storage-1 address ipv6 [2001:db8::11]:7700;
+    }
+  }
+  connection {
+    path {
+      host storage-0 address ipv4 192.0.2.10:7700;
+      host storage-2 address ipv4 192.0.2.12:7700;
+    }
+    path {
+      host storage-0 address ipv6 [2001:db8::10]:7700;
+      host storage-2 address ipv6 [2001:db8::12]:7700;
+    }
+  }
+  connection {
+    path {
+      host storage-1 address ipv4 192.0.2.11:7700;
+      host storage-2 address ipv4 192.0.2.12:7700;
+    }
+    path {
+      host storage-1 address ipv6 [2001:db8::11]:7700;
+      host storage-2 address ipv6 [2001:db8::12]:7700;
+    }
+  }
+}
+";
+    assert_eq!(config.render("arca-vm", &binding), golden);
+
+    let helpers = DrbdFenceHandlers {
+        fence_peer: "/usr/libexec/fence-peer".into(),
+        unfence_peer: "/usr/libexec/unfence-peer".into(),
+    };
+    config.fence_handlers = Some(helpers.clone());
+    assert!(config.validate(&node(2)).is_ok());
+    assert_eq!(config.render("arca-vm", &binding), golden.replace(
+        "  net { fencing dont-care; allow-two-primaries no; }",
+        "  net { fencing resource-and-stonith; allow-two-primaries no; }\n  handlers {\n    fence-peer \"/usr/libexec/fence-peer\";\n    unfence-peer \"/usr/libexec/unfence-peer\";\n  }",
+    ));
+
+    for path in [
+        "fence-peer",
+        "/a b",
+        "/a;b",
+        "/a'b",
+        "/a\"b",
+        "/a\nb",
+        "/a$(b)",
+    ] {
+        config.fence_handlers = Some(DrbdFenceHandlers {
+            fence_peer: path.into(),
+            ..helpers.clone()
+        });
+        assert!(matches!(
+            config.validate(&node(2)),
+            Err(StorageError::InvalidInput(_))
+        ));
+        config.fence_handlers = Some(DrbdFenceHandlers {
+            unfence_peer: path.into(),
+            ..helpers.clone()
+        });
+        assert!(matches!(
+            config.validate(&node(2)),
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn rejects_lvm_reserved_volume_names_before_provisioning() {
+    let dir = TempDir::new();
+    let runner = FakeCommandRunner::new([]);
+    let backend = vm_backend(
+        config(dir.path()),
+        runner.clone(),
+        FakeNetlinkTransport::new(KernelState::default()),
+    );
+    for part in [
+        "_tmeta", "_tdata", "_rimage", "_mlog", "_cdata", "_cmeta", "_pmspare", "_vorigin",
+        "snapshot", "pvmove",
+    ] {
+        let id = volume(&format!("vm{part}"));
+        assert!(matches!(
+            backend.create_volume(&id, &spec(None)),
+            Err(StorageError::InvalidInput("LVM volume name"))
+        ));
+    }
+    assert!(runner.calls().is_empty());
+}
+
+struct BootstrapRunner {
+    runner: Arc<FakeCommandRunner>,
+    transport: Arc<FakeNetlinkTransport>,
+    authority: LeaseAuthority,
+}
+
+impl CommandRunner for BootstrapRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<crate::CommandOutput, StorageError> {
+        let result = self.runner.run(program, args)?;
+        if args.get(2) == Some(&"new-current-uuid") {
+            assert_eq!(
+                self.authority.last_observed_epoch(&volume("vm")).unwrap(),
+                1
+            );
+            assert!(
+                self.transport
+                    .commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|request| request.command >= 30)
+            );
+            let mut state = self.transport.state.lock().unwrap();
+            state.disk = 9;
+            state.peer_disk = 9;
+        }
+        Ok(result)
+    }
+}
+
+#[test]
+fn bootstrap_initializes_fresh_thin_replicas_once_and_promotes_without_force() {
+    let dir = TempDir::new();
+    let config = config(dir.path());
+    let id = volume("vm");
+    let witness = lease(&id, 1, 2, None);
+    let authority = memory_authority(2);
+    let transport = FakeNetlinkTransport::new(KernelState {
+        disk: 5,
+        peer_disk: 5,
+        ..KernelState::default()
+    });
+    let runner =
+        FakeCommandRunner::new(vm_provisioning(&config).into_iter().chain([Invocation::ok(
+            "drbdadm",
+            &drbdadm_args(
+                &config.res_dir.join("arca-vm.res"),
+                &["new-current-uuid", "--clear-bitmap", "arca-vm/0"],
+            ),
+            "",
+        )]));
+    let backend = DrbdLvmBackend::new(
+        config.clone(),
+        authority.clone(),
+        Arc::new(BootstrapRunner {
+            runner: runner.clone(),
+            transport: transport.clone(),
+            authority,
+        }),
+        transport.clone(),
+        Arc::new(FakeFence::default()),
+    )
+    .unwrap();
+    backend.create_volume(&id, &spec(Some("vg_nvme0"))).unwrap();
+    assert!(!backend.volume_binding(&id).unwrap().initialized);
+    assert_eq!(
+        backend.attach_primary(&id, &witness).unwrap(),
+        Path::new("/dev/drbd10")
+    );
+    runner.assert_complete();
+    assert_eq!(
+        transport.commands.lock().unwrap().last().unwrap(),
+        &Request {
+            command: 14,
+            resource: "arca-vm".into(),
+            peer: None,
+            force: Some(false),
+        }
+    );
+
+    drop(backend);
+    let backend = vm_backend(config, runner, transport.clone());
+    assert!(backend.volume_binding(&id).unwrap().initialized);
+    let mut state = transport.state.lock().unwrap();
+    state.disk = 5;
+    state.peer_disk = 5;
+    drop(state);
+    // A persisted initialized flag also prevents bootstrap with a fresh ledger.
+    assert!(matches!(
+        backend.attach_primary(&id, &witness),
+        Err(StorageError::DiskNotUpToDate(DiskState::Inconsistent))
+    ));
+    assert_eq!(backend.authority.last_observed_epoch(&id).unwrap(), 0);
+}
+
+#[test]
+fn inconsistent_disk_cannot_bootstrap_with_nonfresh_peers_or_outside_first_epoch() {
+    let id = volume("vm");
+    for (peer_disk, epoch, observed, fence) in [
+        (9, 1, false, None), // UpToDate
+        (8, 1, false, None), // Consistent
+        (7, 1, false, None), // Unknown
+        (6, 1, false, None), // Outdated
+        (0, 1, false, None), // Unexpectedly diskless data peer
+        (5, 2, false, Some(3)),
+        (5, 1, false, Some(3)),
+        (5, 1, true, None),
+    ] {
+        let dir = TempDir::new();
+        let config = config(dir.path());
+        let runner = FakeCommandRunner::new(vm_provisioning(&config));
+        let transport = FakeNetlinkTransport::new(KernelState {
+            disk: 5,
+            peer_disk,
+            ..KernelState::default()
+        });
+        let backend = vm_backend(config, runner.clone(), transport.clone());
+        backend.create_volume(&id, &spec(Some("vg_nvme0"))).unwrap();
+        if observed {
+            backend
+                .authority
+                .authorize_promote(&id, &lease(&id, 1, 2, None))
+                .unwrap();
+        }
+        assert!(matches!(
+            backend.attach_primary(&id, &lease(&id, epoch, 2, fence)),
+            Err(StorageError::DiskNotUpToDate(DiskState::Inconsistent))
+        ));
+        assert_eq!(
+            backend.authority.last_observed_epoch(&id).unwrap(),
+            u64::from(observed)
+        );
+        assert!(!backend.volume_binding(&id).unwrap().initialized);
+        assert!(
+            transport
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| request.command >= 30)
+        );
         runner.assert_complete();
     }
 }

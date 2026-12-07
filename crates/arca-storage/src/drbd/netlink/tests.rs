@@ -9,6 +9,7 @@ const SEQ: u32 = 55;
 pub(in crate::drbd) struct KernelState {
     pub quorum: bool,
     pub disk: u32,
+    pub peer_disk: u32,
     pub suspended_quorum: bool,
     pub suspended_fence: bool,
     pub primary_code: i32,
@@ -20,9 +21,10 @@ impl Default for KernelState {
         Self {
             quorum: true,
             disk: 9,
+            peer_disk: 9,
             suspended_quorum: false,
             suspended_fence: false,
-            primary_code: 101,
+            primary_code: 1,
             disconnect_code: 101,
         }
     }
@@ -37,14 +39,14 @@ pub(in crate::drbd) struct Request {
 }
 
 pub(in crate::drbd) struct FakeNetlinkTransport {
-    pub state: KernelState,
+    pub state: Mutex<KernelState>,
     pub commands: Mutex<Vec<Request>>,
 }
 
 impl FakeNetlinkTransport {
     pub(in crate::drbd) fn new(state: KernelState) -> Arc<Self> {
         Arc::new(Self {
-            state,
+            state: Mutex::new(state),
             commands: Mutex::new(Vec::new()),
         })
     }
@@ -114,10 +116,11 @@ impl NetlinkTransport for FakeNetlinkTransport {
             }
             replies.push(message(FAMILY, NLM_F_MULTI, header.sequence, &bytes));
         };
+        let state = *self.state.lock().unwrap();
         let mutating = match command {
-            11 => Some(self.state.disconnect_code),
-            14 => Some(self.state.primary_code),
-            15 => Some(101),
+            11 => Some(state.disconnect_code),
+            14 => Some(state.primary_code),
+            15 => Some(1),
             30 => {
                 add(
                     u32::MAX,
@@ -127,8 +130,8 @@ impl NetlinkTransport for FakeNetlinkTransport {
                     15,
                     &[
                         (1, &2u32.to_ne_bytes()),
-                        (4, &[u8::from(self.state.suspended_fence)]),
-                        (5, &[u8::from(self.state.suspended_quorum)]),
+                        (4, &[u8::from(state.suspended_fence)]),
+                        (5, &[u8::from(state.suspended_quorum)]),
                     ],
                 );
                 None
@@ -144,8 +147,8 @@ impl NetlinkTransport for FakeNetlinkTransport {
                     None,
                     16,
                     &[
-                        (1, &self.state.disk.to_ne_bytes()),
-                        (3, &[u8::from(self.state.quorum)]),
+                        (1, &state.disk.to_ne_bytes()),
+                        (3, &[u8::from(state.quorum)]),
                     ],
                 );
                 None
@@ -171,7 +174,10 @@ impl NetlinkTransport for FakeNetlinkTransport {
                     Some(0),
                     Some(1),
                     18,
-                    &[(1, &10u32.to_ne_bytes()), (2, &9u32.to_ne_bytes())],
+                    &[
+                        (1, &10u32.to_ne_bytes()),
+                        (2, &state.peer_disk.to_ne_bytes()),
+                    ],
                 );
                 add(
                     10,
@@ -348,12 +354,18 @@ fn ack_errno_multipart_and_driver_return_codes_are_distinct() {
     ));
     assert!(matches!(
         DrbdReply::parse(
-            &drbd_body(14, u32::MAX, ERR_DATA_NOT_CURRENT),
-            DrbdCommand::Primary
+            &drbd_body(25, u32::MAX, ERR_DATA_NOT_CURRENT),
+            DrbdCommand::Outdate
         ),
         Err(StorageError::DiskNotUpToDate(_))
     ));
-    for code in [ERR_RES_NOT_KNOWN, ERR_RES_IN_USE, ERR_NEED_ALLOW_TWO_PRI, 0] {
+    for code in [
+        ERR_RES_NOT_KNOWN,
+        ERR_RES_IN_USE,
+        ERR_NEED_ALLOW_TWO_PRI,
+        ERR_DATA_NOT_CURRENT,
+        0,
+    ] {
         assert!(
             matches!(DrbdReply::parse(&drbd_body(14, u32::MAX, code), DrbdCommand::Primary), Err(StorageError::DrbdKernel(actual)) if actual == code)
         );
@@ -405,5 +417,65 @@ fn linux_transport_reads_the_kernel_controller() {
             .string(2)
             .unwrap(),
         "nlctrl"
+    );
+}
+
+#[test]
+fn role_changes_accept_state_success_codes_but_disconnect_and_outdate_do_not() {
+    for code in [1, 2, 3, 4, 101] {
+        for command in [DrbdCommand::Primary, DrbdCommand::Secondary] {
+            assert!(DrbdReply::parse(&drbd_body(command as u8, u32::MAX, code), command).is_ok());
+        }
+        for command in [DrbdCommand::Disconnect, DrbdCommand::Outdate] {
+            let body = drbd_body(command as u8, u32::MAX, code);
+            if code == 101 {
+                assert!(DrbdReply::parse(&body, command).is_ok());
+            } else {
+                assert!(
+                    matches!(DrbdReply::parse(&body, command), Err(StorageError::DrbdKernel(value)) if value == code)
+                );
+            }
+        }
+    }
+    for (code, expected) in [
+        (-1, StorageError::DrbdTwoPrimaries),
+        (-2, StorageError::DiskNotUpToDate(DiskState::Unknown)),
+        (-7, StorageError::DrbdPeerNotOutdated),
+        (-25, StorageError::QuorumLost),
+        (-99, StorageError::DrbdKernel(-99)),
+        (5, StorageError::DrbdKernel(5)),
+    ] {
+        for command in [DrbdCommand::Primary, DrbdCommand::Secondary] {
+            let body = drbd_body(command as u8, u32::MAX, code);
+            let result = DrbdReply::parse(&body, command)
+                .err()
+                .expect("role change failed");
+            assert_eq!(result.to_string(), expected.to_string());
+        }
+    }
+}
+
+#[test]
+fn interrupted_netlink_calls_retry_within_the_original_deadline() {
+    let mut attempts = 0;
+    let result = retry_interrupted(Instant::now(), Duration::from_secs(1), |_| {
+        attempts += 1;
+        if attempts == 1 {
+            Err(Errno::INTR)
+        } else {
+            Ok(42)
+        }
+    });
+    assert_eq!(result.unwrap(), 42);
+    assert_eq!(attempts, 2);
+    assert!(
+        retry_interrupted(
+            Instant::now(),
+            Duration::ZERO,
+            |_| -> rustix::io::Result<()> {
+                panic!("expired exchange must not issue another syscall")
+            }
+        )
+        .is_err()
     );
 }

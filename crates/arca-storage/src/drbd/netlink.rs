@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rustix::io::Errno;
 use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, bind,
     netlink::{self, SocketAddrNetlink},
@@ -25,6 +26,12 @@ const DRBD_GENL_F_SET_DEFAULTS: i32 = 1;
 const RESOURCE_MINOR: u32 = u32::MAX;
 const NO_ERROR: i32 = 101;
 const ERR_DATA_NOT_CURRENT: i32 = 150;
+const SS_SUCCESS: i32 = 1;
+const SS_CW_NO_NEED: i32 = 4;
+const SS_TWO_PRIMARIES: i32 = -1;
+const SS_NO_UP_TO_DATE_DISK: i32 = -2;
+const SS_PRIMARY_NOP: i32 = -7;
+const SS_NO_QUORUM: i32 = -25;
 // Other driver failures preserve the exact UAPI return code in DrbdKernel.
 #[cfg(test)]
 const ERR_RES_NOT_KNOWN: i32 = 158;
@@ -137,6 +144,13 @@ impl NetlinkTransport for LinuxNetlinkTransport {
     fn exchange(&self, request: &[u8]) -> Result<Vec<Vec<u8>>> {
         let header = Header::parse(request)?;
         let mut exchange = Exchange::new(header);
+        let timeout = if header.kind != GENL_ID_CTRL
+            && request.get(HEADER_SIZE) == Some(&(DrbdCommand::Primary as u8))
+        {
+            self.timeout.max(Duration::from_secs(10))
+        } else {
+            self.timeout
+        };
 
         let start = Instant::now();
         let socket = socket_with(
@@ -147,20 +161,21 @@ impl NetlinkTransport for LinuxNetlinkTransport {
         )?;
         let kernel = SocketAddrNetlink::new(0, 0);
         bind(&socket, &kernel)?;
-        set_socket_timeout(&socket, Timeout::Send, Some(self.timeout))?;
-        if sendto(&socket, request, SendFlags::empty(), &kernel)? != request.len() {
+        let sent = retry_interrupted(start, timeout, |remaining| {
+            set_socket_timeout(&socket, Timeout::Send, Some(remaining))?;
+            sendto(&socket, request, SendFlags::empty(), &kernel)
+        })?;
+        if sent != request.len() {
             return Err(protocol("short netlink send"));
         }
 
         let mut packets = Vec::new();
         let mut receive = vec![0; MAX_PACKET_BYTES];
         while !exchange.complete() {
-            let remaining = self.timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                return Err(protocol("netlink deadline exceeded"));
-            }
-            set_socket_timeout(&socket, Timeout::Recv, Some(remaining))?;
-            let (_, length, from) = recvfrom(&socket, receive.as_mut_slice(), RecvFlags::TRUNC)?;
+            let (_, length, from) = retry_interrupted(start, timeout, |remaining| {
+                set_socket_timeout(&socket, Timeout::Recv, Some(remaining))?;
+                recvfrom(&socket, receive.as_mut_slice(), RecvFlags::TRUNC)
+            })?;
             let from = from
                 .and_then(|addr| SocketAddrNetlink::try_from(addr).ok())
                 .ok_or_else(|| protocol("missing netlink sender address"))?;
@@ -172,6 +187,23 @@ impl NetlinkTransport for LinuxNetlinkTransport {
             packets.push(packet.to_vec());
         }
         Ok(packets)
+    }
+}
+
+fn retry_interrupted<T>(
+    start: Instant,
+    timeout: Duration,
+    mut call: impl FnMut(Duration) -> rustix::io::Result<T>,
+) -> Result<T> {
+    loop {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(protocol("netlink deadline exceeded"));
+        }
+        match call(remaining) {
+            Err(Errno::INTR) => continue,
+            result => return result.map_err(StorageError::from),
+        }
     }
 }
 
@@ -300,9 +332,19 @@ impl<'a> DrbdReply<'a> {
             return Err(protocol("unexpected DRBD reply header"));
         }
         let code = read_i32(&body[8..12])?;
+        let role_change = matches!(command, DrbdCommand::Primary | DrbdCommand::Secondary);
         match code {
             NO_ERROR => {}
-            ERR_DATA_NOT_CURRENT => return Err(StorageError::DiskNotUpToDate(DiskState::Unknown)),
+            SS_SUCCESS..=SS_CW_NO_NEED if role_change => {}
+            SS_TWO_PRIMARIES if role_change => return Err(StorageError::DrbdTwoPrimaries),
+            SS_NO_UP_TO_DATE_DISK if role_change => {
+                return Err(StorageError::DiskNotUpToDate(DiskState::Unknown));
+            }
+            SS_PRIMARY_NOP if role_change => return Err(StorageError::DrbdPeerNotOutdated),
+            SS_NO_QUORUM if role_change => return Err(StorageError::QuorumLost),
+            ERR_DATA_NOT_CURRENT if !role_change => {
+                return Err(StorageError::DiskNotUpToDate(DiskState::Unknown));
+            }
             _ => return Err(StorageError::DrbdKernel(code)),
         }
         Ok(Self {
@@ -336,10 +378,12 @@ impl<'a> DrbdReply<'a> {
     pub(super) fn device_info(&self) -> Result<DeviceInfo> {
         let attrs = self.attrs.nested(DRBD_NLA_DEVICE_INFO)?;
         attrs.optional_string(BACKING_DEV_PATH)?;
-        attrs.optional_bool(IS_INTENTIONAL_DISKLESS)?;
         attrs.optional_bool(DEV_IS_OPEN)?;
         Ok(DeviceInfo {
             disk: disk(attrs.u32(DEV_DISK_STATE)?)?,
+            diskless: attrs
+                .optional_bool(IS_INTENTIONAL_DISKLESS)?
+                .unwrap_or(false),
             quorum: attrs.bool(DEV_HAS_QUORUM)?,
         })
     }
@@ -404,6 +448,7 @@ pub(super) struct ResourceInfo {
 
 pub(super) struct DeviceInfo {
     pub(super) disk: DiskState,
+    pub(super) diskless: bool,
     pub(super) quorum: bool,
 }
 

@@ -28,6 +28,12 @@ pub struct DrbdNodeSpec {
 }
 
 #[derive(Clone, Debug)]
+pub struct DrbdFenceHandlers {
+    pub fence_peer: PathBuf,
+    pub unfence_peer: PathBuf,
+}
+
+#[derive(Clone, Debug)]
 pub struct DrbdLvmConfig {
     pub thin_pools: Vec<NvmeThinPool>,
     pub nodes: Vec<DrbdNodeSpec>,
@@ -37,6 +43,8 @@ pub struct DrbdLvmConfig {
     pub max_minor: u32,
     pub base_port: u16,
     pub max_port: u16,
+    /// Optional DRBD kernel fencing helpers. By default Arca fences out of band.
+    pub fence_handlers: Option<DrbdFenceHandlers>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -47,6 +55,8 @@ pub struct DrbdVolumeBinding {
     pub lv: String,
     pub minor: u32,
     pub port: u16,
+    #[serde(default)]
+    pub initialized: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,6 +70,11 @@ pub(super) type Registry = BTreeMap<VolumeId, RegistryEntry>;
 
 impl DrbdLvmConfig {
     pub(super) fn validate(&self, local: &NodeId) -> Result<usize, StorageError> {
+        if self.fence_handlers.as_ref().is_some_and(|handlers| {
+            !valid_handler_path(&handlers.fence_peer) || !valid_handler_path(&handlers.unfence_peer)
+        }) {
+            return Err(StorageError::InvalidInput("DRBD fencing handler path"));
+        }
         if self.base_minor > self.max_minor
             || self.max_minor > MAX_MINOR
             || self.base_port == 0
@@ -71,21 +86,22 @@ impl DrbdLvmConfig {
         if self.thin_pools.is_empty()
             || self.thin_pools.iter().any(|pool| {
                 !valid_lvm_name(&pool.vg, 63)
-                    || !valid_lvm_name(&pool.thin_pool, 63)
+                    || !valid_lv_name(&pool.thin_pool, 63)
                     || !vgs.insert(&pool.vg)
             })
         {
             return Err(StorageError::InvalidInput("per-NVMe LVM thin pools"));
         }
-        if self
-            .nodes
-            .iter()
-            .filter(|node| !node.diskless_tiebreaker)
-            .count()
-            < 2
+        if self.nodes.len() < 3
+            || self
+                .nodes
+                .iter()
+                .filter(|node| !node.diskless_tiebreaker)
+                .count()
+                < 2
         {
             return Err(StorageError::InvalidInput(
-                "DRBD topology needs at least two data nodes",
+                "DRBD majority quorum needs at least three nodes, including two data nodes",
             ));
         }
         let mut ids = BTreeSet::new();
@@ -105,11 +121,9 @@ impl DrbdLvmConfig {
                 || !hostnames.insert(node.hostname.to_ascii_lowercase())
                 || node.stor_addr.is_ipv4() != storage_v4
                 || !valid_unicast(node.stor_addr)
-                || !ips.insert(node.stor_addr.to_canonical())
+                || !ips.insert(node.stor_addr)
                 || node.mesh_addr.is_some_and(|ip| {
-                    !valid_unicast(ip)
-                        || Some(ip.is_ipv4()) != mesh_family
-                        || !ips.insert(ip.to_canonical())
+                    !valid_unicast(ip) || Some(ip.is_ipv4()) != mesh_family || !ips.insert(ip)
                 })
             {
                 return Err(StorageError::InvalidInput(
@@ -154,6 +168,10 @@ impl DrbdLvmConfig {
         id: &VolumeId,
         spec: &VolumeSpec,
     ) -> Result<DrbdVolumeBinding, StorageError> {
+        let lv = lv_name(id);
+        if !valid_lv_name(&lv, 127) {
+            return Err(StorageError::InvalidInput("LVM volume name"));
+        }
         let pool = if let Some(hint) = &spec.pool_hint {
             self.thin_pools
                 .iter()
@@ -182,16 +200,31 @@ impl DrbdLvmConfig {
         Ok(DrbdVolumeBinding {
             vg: pool.vg.clone(),
             thin_pool: pool.thin_pool.clone(),
-            lv: lv_name(id),
+            lv,
             minor,
             port,
+            initialized: false,
         })
     }
 
     pub(super) fn render(&self, resource: &str, binding: &DrbdVolumeBinding) -> String {
         let mut config = format!(
-            "resource {resource} {{\n  protocol C;\n  options {{ quorum majority; on-no-quorum io-error; auto-promote no; }}\n  net {{ fencing resource-and-stonith; allow-two-primaries no; }}\n"
+            "resource {resource} {{\n  protocol C;\n  options {{ quorum majority; on-no-quorum io-error; auto-promote no; }}\n"
         );
+        if let Some(handlers) = &self.fence_handlers {
+            config.push_str("  net { fencing resource-and-stonith; allow-two-primaries no; }\n");
+            writeln!(
+                config,
+                "  handlers {{\n    fence-peer \"{}\";\n    unfence-peer \"{}\";\n  }}",
+                handlers.fence_peer.display(),
+                handlers.unfence_peer.display()
+            )
+            .unwrap();
+        } else {
+            // Arca's witness and PeerFenceHook fence out of band. Majority quorum
+            // protects I/O without suspending it for an unconfigured DRBD helper.
+            config.push_str("  net { fencing dont-care; allow-two-primaries no; }\n");
+        }
         let mut nodes: Vec<_> = self.nodes.iter().collect();
         nodes.sort_unstable_by_key(|node| node.drbd_node_id);
         for node in &nodes {
@@ -240,7 +273,7 @@ fn lv_name(id: &VolumeId) -> String {
     format!("ws-{id}")
 }
 
-pub(super) fn valid_lvm_name(name: &str, max_len: usize) -> bool {
+fn valid_lvm_name(name: &str, max_len: usize) -> bool {
     (1..=max_len).contains(&name.len())
         && !name.starts_with('-')
         && !matches!(name, "." | "..")
@@ -249,22 +282,39 @@ pub(super) fn valid_lvm_name(name: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"+_.-".contains(&b))
 }
 
+pub(super) fn valid_lv_name(name: &str, max_len: usize) -> bool {
+    const RESERVED: &[&str] = &[
+        "_tmeta", "_tdata", "_rimage", "_mlog", "_cdata", "_cmeta", "_pmspare", "_vorigin",
+        "snapshot", "pvmove",
+    ];
+    valid_lvm_name(name, max_len) && !RESERVED.iter().any(|part| name.contains(part))
+}
+
+fn valid_handler_path(path: &std::path::Path) -> bool {
+    path.is_absolute()
+        && path.to_str().is_some_and(|path| {
+            // DRBD passes handler strings to a shell. Allow literal path bytes only.
+            path.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/_.-+".contains(&b))
+        })
+}
+
 fn valid_hostname(name: &str) -> bool {
-    name.len() <= 63
-        && name
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && name
-            .as_bytes()
-            .last()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            let label = label.as_bytes();
+            label.len() <= 63
+                && label.first().is_some_and(u8::is_ascii_alphanumeric)
+                && label.last().is_some_and(u8::is_ascii_alphanumeric)
+                && label
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        })
 }
 
 fn valid_unicast(ip: IpAddr) -> bool {
-    let ip = ip.to_canonical();
-    !ip.is_unspecified()
+    ip == ip.to_canonical()
+        && !ip.is_unspecified()
         && !ip.is_multicast()
         && !ip.is_loopback()
         && ip != IpAddr::V4(std::net::Ipv4Addr::BROADCAST)

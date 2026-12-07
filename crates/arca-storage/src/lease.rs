@@ -185,7 +185,7 @@ impl LeaseAuthority {
     }
 
     /// The caller must have confirmed physical isolation before recording it.
-    pub fn record_fence(
+    pub(crate) fn record_fence(
         &self,
         id: &VolumeId,
         epoch: u64,
@@ -201,6 +201,10 @@ impl LeaseAuthority {
                 .insert(dead_node.to_string());
             Ok(())
         })
+    }
+
+    pub(crate) fn last_observed_epoch(&self, id: &VolumeId) -> Result<u64, StorageError> {
+        Ok(self.store.read(id)?.last_observed_epoch)
     }
 
     pub fn authorize_promote(

@@ -44,6 +44,9 @@ impl Default for CephRbdConfig {
     }
 }
 
+/// RBD watcher and address fencing applies to the configured Ceph cluster.
+/// Cross-cluster snapshot-mirror takeover requires separate isolation of the
+/// old primary's clients on the remote cluster before using a takeover lease.
 pub struct CephRbdBackend {
     config: CephRbdConfig,
     authority: LeaseAuthority,
@@ -139,7 +142,8 @@ impl CephRbdBackend {
     }
 
     fn mapped_device(&self, image: &str) -> Result<Option<PathBuf>, StorageError> {
-        let mappings: Vec<MappedDevice> = self.rbd_json(&["device", "list", "--format", "json"])?;
+        let mappings: Vec<MappedDevice> =
+            serde_json::from_str(&self.command("rbd", &["device", "list", "--format", "json"])?)?;
         let mut matches = mappings.iter().filter(|device| {
             device.pool == self.config.pool
                 && device.namespace == self.config.namespace
@@ -158,7 +162,20 @@ impl CephRbdBackend {
     }
 
     fn mirror_status(&self, image: &str) -> Result<MirrorStatus, StorageError> {
-        self.rbd_json(&["mirror", "image", "status", image, "--format", "json"])
+        let status: MirrorStatus =
+            self.rbd_json(&["mirror", "image", "status", image, "--format", "json"])?;
+        if status.name != image {
+            return Err(StorageError::InvalidResponse("unexpected RBD mirror image"));
+        }
+        Ok(status)
+    }
+
+    fn image_info(&self, image: &str) -> Result<ImageInfo, StorageError> {
+        let info: ImageInfo = self.rbd_json(&["info", image, "--format", "json"])?;
+        if info.size == 0 || info.name.as_deref() != Some(image) {
+            return Err(StorageError::InvalidResponse("unexpected RBD image info"));
+        }
+        Ok(info)
     }
 }
 
@@ -192,7 +209,7 @@ impl StorageBackend for CephRbdBackend {
         ])?;
         if let Some(interval) = &self.config.mirror_interval {
             let setup = self
-                .rbd(&["mirror", "image", "enable", &locator, "snapshot"])
+                .rbd(&["mirror", "image", "enable", &image, "snapshot"])
                 .and_then(|_| {
                     self.command(
                         "rbd",
@@ -248,19 +265,17 @@ impl StorageBackend for CephRbdBackend {
         }
         let status: WatcherStatus =
             self.rbd_json(&["status", &self.image(id), "--format", "json"])?;
-        let mut matching = BTreeSet::new();
+        // A port and nonce of zero cover remaps from this storage address.
+        let mut matching = BTreeSet::from([CephAddress {
+            ip: peer_ip,
+            port: 0,
+            nonce: 0,
+        }]);
         for watcher in status.watchers {
             let address = CephAddress::parse(&watcher.address)?;
             if address.ip == peer_ip {
                 matching.insert(address);
             }
-        }
-        if matching.is_empty() {
-            matching.insert(CephAddress {
-                ip: peer_ip,
-                port: 0,
-                nonce: 0,
-            });
         }
         let expiry = self.config.blocklist_expire_secs.to_string();
         for address in &matching {
@@ -276,8 +291,8 @@ impl StorageBackend for CephRbdBackend {
         let entries = blocklist
             .entries()
             .into_iter()
-            .map(|entry| CephAddress::parse(&entry.addr))
-            .collect::<Result<BTreeSet<_>, _>>()?;
+            .filter_map(|entry| CephAddress::parse(entry.get("addr")?.as_str()?).ok())
+            .collect::<BTreeSet<_>>();
         if !matching.is_subset(&entries) {
             return Err(StorageError::FenceUnconfirmed);
         }
@@ -287,10 +302,15 @@ impl StorageBackend for CephRbdBackend {
 
     fn attach_primary(&self, id: &VolumeId, lease: &SignedLease) -> Result<PathBuf, StorageError> {
         let _guard = self.lock()?;
-        self.authority.authorize_promote(id, lease)?;
         let image = self.image(id);
+        let info = self.image_info(&image)?;
+        if self.config.mirror_interval.is_some() {
+            info.mirror_role()?;
+        }
+        let mapped = self.mapped_device(&image)?;
+        self.authority.authorize_promote(id, lease)?;
         if self.config.mirror_interval.is_some()
-            && self.mirror_status(&image)?.local.role() != VolumeRole::Primary
+            && self.image_info(&image)?.mirror_role()? == VolumeRole::Secondary
         {
             self.authority.check_time(lease)?;
             let mut args = vec!["mirror", "image", "promote", &image];
@@ -299,7 +319,6 @@ impl StorageBackend for CephRbdBackend {
             }
             self.rbd(&args)?;
         }
-        let mapped = self.mapped_device(&image)?;
         self.authority.check_time(lease)?;
         if let Some(path) = mapped {
             return Ok(path);
@@ -312,7 +331,10 @@ impl StorageBackend for CephRbdBackend {
         let _guard = self.lock()?;
         let image = self.image(id);
         if let Some(path) = self.mapped_device(&image)? {
-            self.rbd(&["unmap", path.to_str().expect("validated ASCII path")])?;
+            self.command(
+                "rbd",
+                &["unmap", path.to_str().expect("validated ASCII path")],
+            )?;
             if self.mapped_device(&image)?.is_some() {
                 return Err(StorageError::InvalidResponse(
                     "RBD image is still mapped after unmap",
@@ -338,12 +360,9 @@ impl StorageBackend for CephRbdBackend {
 
     fn sync_status(&self, id: &VolumeId) -> Result<ReplicationHealth, StorageError> {
         let image = self.image(id);
+        let info = self.image_info(&image)?;
         if self.config.mirror_interval.is_some() {
-            return Ok(self.mirror_status(&image)?.health());
-        }
-        let info: ImageInfo = self.rbd_json(&["info", &image, "--format", "json"])?;
-        if info.size == 0 || info.name.as_deref().is_some_and(|name| name != image) {
-            return Err(StorageError::InvalidResponse("unexpected RBD image info"));
+            return Ok(self.mirror_status(&image)?.health(info.mirror_role()?));
         }
         Ok(ReplicationHealth {
             role: if self.mapped_device(&image)?.is_some() {
@@ -367,9 +386,11 @@ fn valid_interval(interval: &str) -> bool {
         return false;
     };
     (b'1'..=b'9').contains(first)
-        && b"smhd".contains(unit)
+        && b"mhd".contains(unit)
         && bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit)
-        && interval[..interval.len() - 1].parse::<u64>().is_ok()
+        && interval[..interval.len() - 1]
+            .parse::<u32>()
+            .is_ok_and(|count| (1..=1_000_000).contains(&count))
 }
 
 fn device_path(value: &str) -> Result<PathBuf, StorageError> {
@@ -398,6 +419,33 @@ struct MappedDevice {
 struct ImageInfo {
     name: Option<String>,
     size: u64,
+    mirroring: Option<ImageMirroring>,
+}
+
+#[derive(Deserialize)]
+struct ImageMirroring {
+    primary: Option<bool>,
+    state: String,
+    mode: String,
+}
+
+impl ImageInfo {
+    fn mirror_role(&self) -> Result<VolumeRole, StorageError> {
+        match &self.mirroring {
+            Some(mirror) if mirror.state == "enabled" && mirror.mode == "snapshot" => {
+                match mirror.primary {
+                    Some(true) => Ok(VolumeRole::Primary),
+                    Some(false) => Ok(VolumeRole::Secondary),
+                    None => Err(StorageError::InvalidResponse(
+                        "RBD mirror image has no primary flag",
+                    )),
+                }
+            }
+            _ => Err(StorageError::InvalidResponse(
+                "RBD image is not enabled for snapshot mirroring",
+            )),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -413,21 +461,16 @@ struct Watcher {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Blocklist {
-    List(Vec<BlocklistEntry>),
-    Object { blocklist: Vec<BlocklistEntry> },
+    List(Vec<serde_json::Value>),
+    Object { blocklist: Vec<serde_json::Value> },
 }
 
 impl Blocklist {
-    fn entries(self) -> Vec<BlocklistEntry> {
+    fn entries(self) -> Vec<serde_json::Value> {
         match self {
             Self::List(entries) | Self::Object { blocklist: entries } => entries,
         }
     }
-}
-
-#[derive(Deserialize)]
-struct BlocklistEntry {
-    addr: String,
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
@@ -470,120 +513,185 @@ impl CephAddress {
 
 impl std::fmt::Display for CephAddress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.port != 0 || self.nonce != 0 {
-            return write!(f, "{}/{}", SocketAddr::new(self.ip, self.port), self.nonce);
-        }
-        match self.ip {
-            IpAddr::V4(ip) => write!(f, "{ip}/0"),
-            IpAddr::V6(ip) => write!(f, "[{ip}]/0"),
-        }
+        write!(f, "{}/{}", SocketAddr::new(self.ip, self.port), self.nonce)
     }
 }
 
 #[derive(Deserialize)]
 struct MirrorStatus {
+    name: String,
     #[serde(flatten)]
     local: MirrorSite,
     #[serde(default)]
-    peer_sites: Vec<MirrorSite>,
+    peer_sites: Vec<MirrorPeer>,
+}
+
+#[derive(Deserialize)]
+struct MirrorPeer {
+    site_name: String,
+    #[serde(default)]
+    mirror_uuids: MirrorUuids,
+    #[serde(flatten)]
+    status: MirrorSite,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum MirrorUuids {
+    One(String),
+    Many(Vec<String>),
+    #[default]
+    Missing,
+}
+
+impl MirrorUuids {
+    fn first(self) -> Option<String> {
+        match self {
+            Self::One(uuid) => (!uuid.is_empty()).then_some(uuid),
+            Self::Many(uuids) => uuids.into_iter().find(|uuid| !uuid.is_empty()),
+            Self::Missing => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 struct MirrorSite {
-    state: String,
+    // Ceph can omit the local status fields when there is no daemon status.
+    state: Option<String>,
     description: Option<String>,
     last_update: Option<String>,
-    up: Option<bool>,
-    primary: Option<bool>,
-    mirror_uuid: Option<String>,
-    site_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReplayProgress {
+    replay_state: Option<String>,
     lag_bytes: Option<u64>,
+    bytes_per_snapshot: Option<f64>,
+    bytes_per_second: Option<f64>,
+    seconds_until_synced: Option<u64>,
+}
+
+impl ReplayProgress {
+    fn in_sync(&self) -> bool {
+        matches!(self.replay_state.as_deref(), Some("idle") | None)
+            && self.lag_bytes.is_none_or(|lag| lag == 0)
+    }
+
+    fn lag_bytes(&self) -> Option<u64> {
+        self.lag_bytes.or_else(|| {
+            if self.replay_state.as_deref() != Some("syncing") {
+                return None;
+            }
+            // Ceph reports a rolling average snapshot size. Use it only as an
+            // estimate during active replay if the backlog estimate is absent.
+            let estimate = self
+                .seconds_until_synced
+                .zip(self.bytes_per_second)
+                .map(|(seconds, rate)| seconds as f64 * rate)
+                .or(self.bytes_per_snapshot)?;
+            (estimate.is_finite() && estimate >= 0.0 && estimate < u64::MAX as f64)
+                .then(|| estimate.ceil() as u64)
+        })
+    }
 }
 
 impl MirrorSite {
-    fn is_up(&self) -> bool {
-        self.up.unwrap_or_else(|| self.state.starts_with("up+")) && !self.state.starts_with("down+")
+    fn state(&self) -> &str {
+        self.state.as_deref().unwrap_or("down+unknown")
     }
 
-    fn condition(&self) -> &str {
-        self.state
-            .split_once('+')
-            .map_or(&self.state, |(_, state)| state)
-    }
-
-    fn role(&self) -> VolumeRole {
-        use VolumeRole::*;
-        if self.degraded_reason().is_some() {
-            return Unknown;
-        }
-        match (self.primary, self.condition()) {
-            (Some(true), _) | (None, "stopped") => Primary,
-            (Some(false), _) | (None, "replaying") => Secondary,
-            _ => Unknown,
+    fn peer_role(&self) -> VolumeRole {
+        match self.state() {
+            "up+stopped" if self.description.as_deref() == Some("local image is primary") => {
+                VolumeRole::Primary
+            }
+            "up+replaying" => VolumeRole::Secondary,
+            _ => VolumeRole::Unknown,
         }
     }
 
-    fn degraded_reason(&self) -> Option<String> {
-        let condition = self.condition();
-        let split_brain = self.description.as_deref().is_some_and(|s| {
-            let s = s.to_ascii_lowercase();
-            s.contains("split-brain") || s.contains("split brain")
-        });
-        if split_brain || condition == "split-brain" {
+    fn degraded_reason(&self, role: VolumeRole) -> Option<String> {
+        let description = self
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if description.contains("split-brain")
+            || description.contains("split brain")
+            || self.state().ends_with("+split-brain")
+        {
             return Some("RBD mirror split-brain".into());
         }
-        if !self.is_up() || !matches!(condition, "stopped" | "replaying") {
-            return Some(match &self.description {
-                Some(description) => format!("{}: {description}", self.state),
-                None => self.state.clone(),
-            });
+        if !description.contains("error")
+            && (self.state() == "up+replaying"
+                || self.state() == "up+stopped" && role == VolumeRole::Primary)
+        {
+            return None;
         }
-        None
+        Some(match &self.description {
+            Some(description) => format!("{}: {description}", self.state()),
+            None => self.state().into(),
+        })
     }
 
-    fn disk(&self) -> DiskState {
-        if self.role() == VolumeRole::Primary
-            || self.lag_bytes == Some(0) && self.role() == VolumeRole::Secondary
-        {
-            DiskState::UpToDate
-        } else if self.role() == VolumeRole::Secondary {
-            DiskState::Consistent
-        } else {
-            DiskState::Unknown
+    fn replay_progress(&self) -> Option<ReplayProgress> {
+        let description = self.description.as_deref()?;
+        let json = &description[description.find('{')?..];
+        serde_json::from_str(json).ok()
+    }
+
+    fn disk(role: VolumeRole, in_sync: bool) -> DiskState {
+        match role {
+            VolumeRole::Primary => DiskState::UpToDate,
+            VolumeRole::Secondary if in_sync => DiskState::UpToDate,
+            VolumeRole::Secondary => DiskState::Consistent,
+            VolumeRole::Unknown => DiskState::Unknown,
         }
     }
 }
 
 impl MirrorStatus {
-    fn health(self) -> ReplicationHealth {
+    fn health(self, role: VolumeRole) -> ReplicationHealth {
         let peers: Vec<_> = self
             .peer_sites
             .into_iter()
-            .map(|site| PeerSyncStatus {
-                role: site.role(),
-                disk: site.disk(),
-                connected: site.is_up(),
-                in_sync: site.degraded_reason().is_none() && site.lag_bytes == Some(0),
-                lag_bytes: site.lag_bytes,
-                degraded_reason: site.degraded_reason(),
-                peer_id: site.mirror_uuid.or(site.site_name).unwrap_or_default(),
-                last_update: site.last_update,
-                diskless_tiebreaker: false,
+            .map(|peer| {
+                let mut role = peer.status.peer_role();
+                let degraded_reason = peer.status.degraded_reason(role);
+                if degraded_reason.is_some() {
+                    role = VolumeRole::Unknown;
+                }
+                let progress = peer.status.replay_progress();
+                let in_sync = degraded_reason.is_none()
+                    && progress.as_ref().is_none_or(ReplayProgress::in_sync);
+                PeerSyncStatus {
+                    role,
+                    disk: MirrorSite::disk(role, in_sync),
+                    connected: peer.status.state().starts_with("up+"),
+                    in_sync,
+                    lag_bytes: progress.as_ref().and_then(ReplayProgress::lag_bytes),
+                    degraded_reason,
+                    peer_id: peer.mirror_uuids.first().unwrap_or(peer.site_name),
+                    last_update: peer.status.last_update,
+                    diskless_tiebreaker: false,
+                }
             })
             .collect();
-        let degraded_reason = self
-            .local
-            .degraded_reason()
-            .or_else(|| peers.iter().find_map(|peer| peer.degraded_reason.clone()));
+        let local_degraded = self.local.degraded_reason(role);
+        let quorum = local_degraded.is_none();
+        let progress = self.local.replay_progress();
+        let local_in_sync = quorum && progress.as_ref().is_none_or(ReplayProgress::in_sync);
+        let degraded_reason =
+            local_degraded.or_else(|| peers.iter().find_map(|peer| peer.degraded_reason.clone()));
         ReplicationHealth {
-            role: self.local.role(),
-            local_disk: self.local.disk(),
-            quorum: self.local.is_up() && self.local.degraded_reason().is_none(),
-            in_sync: degraded_reason.is_none()
-                && (self.local.role() == VolumeRole::Primary || self.local.lag_bytes == Some(0))
-                && !peers.is_empty()
+            role,
+            local_disk: MirrorSite::disk(role, local_in_sync),
+            quorum,
+            // A receiving site can report its own replay without peer_sites.
+            in_sync: local_in_sync
+                && (role == VolumeRole::Secondary || !peers.is_empty())
                 && peers.iter().all(|peer| peer.in_sync),
-            lag_bytes: self.local.lag_bytes,
+            lag_bytes: progress.as_ref().and_then(ReplayProgress::lag_bytes),
             peers,
             degraded_reason,
         }

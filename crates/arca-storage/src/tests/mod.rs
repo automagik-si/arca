@@ -109,7 +109,7 @@ impl TempDir {
             let path = std::env::temp_dir()
                 .join(format!("arca-storage-test-{}-{seq}", std::process::id()));
             match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
+                Ok(()) => return Self(fs::canonicalize(path).unwrap()),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => panic!("create test directory: {err}"),
             }
@@ -129,15 +129,15 @@ impl Drop for TempDir {
 
 pub(crate) struct Invocation {
     program: &'static str,
-    suffix: Vec<&'static str>,
+    expected: Vec<String>,
     output: Result<CommandOutput, StorageError>,
 }
 
 impl Invocation {
-    pub(crate) fn ok(program: &'static str, suffix: &[&'static str], stdout: &str) -> Self {
+    pub(crate) fn ok(program: &'static str, expected: &[&str], stdout: &str) -> Self {
         Self {
             program,
-            suffix: suffix.into(),
+            expected: expected.iter().map(|arg| (*arg).into()).collect(),
             output: Ok(CommandOutput {
                 status_code: 0,
                 stdout: stdout.into(),
@@ -146,10 +146,10 @@ impl Invocation {
         }
     }
 
-    pub(crate) fn failed(program: &'static str, suffix: &[&'static str]) -> Self {
+    pub(crate) fn failed(program: &'static str, expected: &[&str]) -> Self {
         Self {
             program,
-            suffix: suffix.into(),
+            expected: expected.iter().map(|arg| (*arg).into()).collect(),
             output: Ok(CommandOutput {
                 status_code: 5,
                 stdout: String::new(),
@@ -200,11 +200,7 @@ impl CommandRunner for FakeCommandRunner {
             .pop_front()
             .unwrap_or_else(|| panic!("unexpected {program} {args:?}"));
         assert_eq!(invocation.program, program);
-        assert!(
-            args.ends_with(&invocation.suffix),
-            "expected suffix {:?}, got {args:?}",
-            invocation.suffix
-        );
+        assert_eq!(args, invocation.expected);
         invocation.output
     }
 }

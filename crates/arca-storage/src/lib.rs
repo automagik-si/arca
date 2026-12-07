@@ -13,7 +13,8 @@ use std::path::PathBuf;
 pub use arca_witness::SignedLease;
 pub use ceph::{CephRbdBackend, CephRbdConfig};
 pub use drbd::{
-    DrbdLvmBackend, DrbdLvmConfig, DrbdNodeSpec, DrbdVolumeBinding, NvmeThinPool, PeerFenceHook,
+    DrbdFenceHandlers, DrbdLvmBackend, DrbdLvmConfig, DrbdNodeSpec, DrbdVolumeBinding,
+    NvmeThinPool, PeerFenceHook,
 };
 pub use lease::{
     Clock, EpochState, EpochStore, FakeClock, FileEpochStore, LeaseAuthority, MemoryEpochStore,

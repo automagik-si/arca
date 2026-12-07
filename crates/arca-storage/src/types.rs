@@ -222,6 +222,8 @@ pub enum StorageError {
     Json(serde_json::Error),
     NetlinkProtocol(&'static str),
     NetlinkKernel(i32),
+    DrbdTwoPrimaries,
+    DrbdPeerNotOutdated,
     DrbdKernel(i32),
     Persistence(&'static str),
     Io(io::Error),
@@ -279,6 +281,10 @@ impl fmt::Display for StorageError {
                 write!(f, "invalid Generic Netlink exchange: {reason}")
             }
             Self::NetlinkKernel(errno) => write!(f, "netlink kernel error {errno}"),
+            Self::DrbdTwoPrimaries => f.write_str("DRBD would have two primaries"),
+            Self::DrbdPeerNotOutdated => {
+                f.write_str("DRBD cannot promote while the peer disk is not outdated")
+            }
             Self::DrbdKernel(code) => write!(f, "DRBD kernel return code {code}"),
             Self::Persistence(reason) => write!(f, "storage persistence error: {reason}"),
             Self::Io(err) => write!(f, "storage I/O error: {err}"),

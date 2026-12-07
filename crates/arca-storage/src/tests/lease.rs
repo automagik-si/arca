@@ -5,7 +5,8 @@ use super::*;
 #[test]
 fn bootstrap_is_single_use_and_later_epochs_need_exact_confirmed_fence() {
     let id = volume("vm");
-    let authority = memory_authority(2);
+    let store = Arc::new(MemoryEpochStore::default());
+    let authority = authority(2, Arc::new(FakeClock::new(NOW)), store.clone());
     let first = lease(&id, 1, 2, None);
     assert_eq!(authority.authorize_promote(&id, &first).unwrap(), 1);
     assert!(matches!(
@@ -40,6 +41,10 @@ fn bootstrap_is_single_use_and_later_epochs_need_exact_confirmed_fence() {
         .unwrap();
     authority.record_fence(&id, epoch, &node(3)).unwrap();
     assert_eq!(authority.authorize_promote(&id, &second).unwrap(), 2);
+    assert_eq!(
+        store.read(&id).unwrap().fenced_peers,
+        [(3, [node(3).to_string()].into())].into()
+    );
     assert!(matches!(
         authority.record_fence(&id, 2, &node(3)),
         Err(StorageError::StaleEpoch { .. })
@@ -166,13 +171,36 @@ fn file_store_survives_reopen_and_refuses_corrupt_or_missing_state() {
 
 #[test]
 fn concurrent_attach_can_dispatch_only_once_across_store_instances() {
+    use super::ceph::{IMAGE, INFO, MAPPINGS, cluster, scoped};
+
+    struct ConcurrentRunner(Arc<FakeCommandRunner>);
+
+    impl CommandRunner for ConcurrentRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, StorageError> {
+            assert_eq!(program, "rbd");
+            let stdout = if args == scoped(INFO) {
+                IMAGE
+            } else if args == cluster(MAPPINGS) {
+                "[]"
+            } else {
+                return self.0.run(program, args);
+            };
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        }
+    }
+
     let dir = TempDir::new();
     let id = volume("vm");
     let lease = lease(&id, 1, 2, None);
-    let runner = FakeCommandRunner::new([
-        Invocation::ok("rbd", &["device", "list", "--format", "json"], "[]"),
-        Invocation::ok("rbd", &["map", "ws-vm"], "/dev/rbd42\n"),
-    ]);
+    let runner = Arc::new(ConcurrentRunner(FakeCommandRunner::new([Invocation::ok(
+        "rbd",
+        &scoped(&["map", "ws-vm"]),
+        "/dev/rbd42\n",
+    )])));
     let barrier = Barrier::new(8);
     let results = thread::scope(|scope| {
         let handles: Vec<_> = (0..8)
@@ -207,6 +235,6 @@ fn concurrent_attach_can_dispatch_only_once_across_store_instances() {
             .count(),
         7
     );
-    runner.assert_complete();
-    assert_eq!(runner.calls().len(), 2);
+    runner.0.assert_complete();
+    assert_eq!(runner.0.calls().len(), 1);
 }

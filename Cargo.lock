@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "arca-storage"
-version = "0.89.0"
+version = "0.90.0"
 dependencies = [
  "arca-witness",
  "base64 0.23.1",

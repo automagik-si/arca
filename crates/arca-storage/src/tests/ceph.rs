@@ -2,7 +2,7 @@ use super::*;
 
 fn config(mirrored: bool) -> CephRbdConfig {
     CephRbdConfig {
-        mirror_interval: mirrored.then(|| "10s".into()),
+        mirror_interval: mirrored.then(|| "1m".into()),
         peer_storage_ips: [(node(3), "192.0.2.3".parse().unwrap())].into(),
         local_storage_ip: Some("192.0.2.2".parse().unwrap()),
         ..CephRbdConfig::default()
@@ -21,13 +21,7 @@ const CREATE: &[&str] = &[
     "layering,exclusive-lock",
     "ws-vm",
 ];
-const ENABLE: &[&str] = &[
-    "mirror",
-    "image",
-    "enable",
-    "incus/arca-workspaces/ws-vm",
-    "snapshot",
-];
+const ENABLE: &[&str] = &["mirror", "image", "enable", "ws-vm", "snapshot"];
 const SCHEDULE: &[&str] = &[
     "mirror",
     "snapshot",
@@ -39,12 +33,14 @@ const SCHEDULE: &[&str] = &[
     "arca-workspaces",
     "--image",
     "ws-vm",
-    "10s",
+    "1m",
 ];
 const STATUS: &[&str] = &["status", "ws-vm", "--format", "json"];
 const BLOCKLIST: &[&str] = &["osd", "blocklist", "ls", "--format", "json"];
+pub(super) const INFO: &[&str] = &["info", "ws-vm", "--format", "json"];
+pub(super) const IMAGE: &str = r#"{"name":"ws-vm","id":"10412ae8944a","size":2097152,"objects":1,"order":22,"object_size":4194304,"block_name_prefix":"rbd_data.10412ae8944a","format":2,"features":["layering","exclusive-lock"],"op_features":[],"flags":[],"create_timestamp":"Thu Jan  1 00:00:00 2026"}"#;
 const MIRROR: &[&str] = &["mirror", "image", "status", "ws-vm", "--format", "json"];
-const MAPPINGS: &[&str] = &["device", "list", "--format", "json"];
+pub(super) const MAPPINGS: &[&str] = &["device", "list", "--format", "json"];
 const MAPPED: &str =
     r#"[{"pool":"incus","namespace":"arca-workspaces","name":"ws-vm","device":"/dev/rbd7"}]"#;
 const WRONG_MAPPINGS: &str = r#"[
@@ -52,8 +48,17 @@ const WRONG_MAPPINGS: &str = r#"[
  {"pool":"others","namespace":"arca-workspaces","name":"ws-vm","device":"/dev/rbd2"},
  {"pool":"incus","namespace":"arca-workspaces","name":"ws-vm-similar","device":"/dev/rbd3"}
 ]"#;
-const SECONDARY: &str =
-    r#"{"state":"up+replaying","last_update":"2026-01-01 00:00:00","up":true,"primary":false}"#;
+// Fields emitted by Ceph Squid's rbd info and mirror image status formatters.
+const PRIMARY_INFO: &str = r#"{"name":"ws-vm","id":"10412ae8944a","size":2097152,"format":2,"mirroring":{"mode":"snapshot","state":"enabled","global_id":"ec3459d8-a8c0-44c0-8d9c-61a973a61544","primary":true}}"#;
+const SECONDARY_INFO: &str = r#"{"name":"ws-vm","id":"10412ae8944a","size":2097152,"format":2,"mirroring":{"mode":"snapshot","state":"enabled","global_id":"ec3459d8-a8c0-44c0-8d9c-61a973a61544","primary":false}}"#;
+
+pub(super) fn cluster<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    [&["--cluster", "ceph", "--id", "arca-workspaces"], args].concat()
+}
+
+pub(super) fn scoped<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    cluster(&[&["--pool", "incus", "--namespace", "arca-workspaces"], args].concat())
+}
 
 #[test]
 fn validates_ceph_config_and_creates_with_exact_scope() {
@@ -68,7 +73,10 @@ fn validates_ceph_config_and_creates_with_exact_scope() {
         );
     }
     for bad in [
-        "0s",
+        "10s",
+        "0m",
+        "1000001d",
+        "9999999999999999999d",
         "01h",
         "-1s",
         "20fortnights",
@@ -85,7 +93,7 @@ fn validates_ceph_config_and_creates_with_exact_scope() {
             CephRbdBackend::new(config, memory_authority(2), FakeCommandRunner::new([])).is_err()
         );
     }
-    let runner = FakeCommandRunner::new([Invocation::ok("rbd", CREATE, "")]);
+    let runner = FakeCommandRunner::new([Invocation::ok("rbd", &scoped(CREATE), "")]);
     let backend = backend(config(false), runner.clone());
     assert!(backend.create_volume(&id, &spec(Some("other"))).is_err());
     let handle = backend.create_volume(&id, &spec(Some("incus"))).unwrap();
@@ -111,19 +119,19 @@ fn validates_ceph_config_and_creates_with_exact_scope() {
 fn mirrored_create_enables_schedules_and_rolls_back_failures() {
     let id = volume("vm");
     for failure in [None, Some("enable"), Some("schedule")] {
-        let mut script = vec![Invocation::ok("rbd", CREATE, "")];
+        let mut script = vec![Invocation::ok("rbd", &scoped(CREATE), "")];
         if failure == Some("enable") {
-            script.push(Invocation::failed("rbd", ENABLE));
+            script.push(Invocation::failed("rbd", &scoped(ENABLE)));
         } else {
-            script.push(Invocation::ok("rbd", ENABLE, ""));
+            script.push(Invocation::ok("rbd", &scoped(ENABLE), ""));
             script.push(if failure == Some("schedule") {
-                Invocation::failed("rbd", SCHEDULE)
+                Invocation::failed("rbd", &cluster(SCHEDULE))
             } else {
-                Invocation::ok("rbd", SCHEDULE, "")
+                Invocation::ok("rbd", &cluster(SCHEDULE), "")
             });
         }
         if failure.is_some() {
-            script.push(Invocation::ok("rbd", &["rm", "ws-vm"], ""));
+            script.push(Invocation::ok("rbd", &scoped(&["rm", "ws-vm"]), ""));
         }
         let runner = FakeCommandRunner::new(script);
         let backend = backend(config(true), runner.clone());
@@ -139,36 +147,42 @@ fn mirrored_create_enables_schedules_and_rolls_back_failures() {
 fn takeover_blocklists_every_matching_watcher_and_confirms_before_forced_promotion() {
     let id = volume("vm");
     let next = lease(&id, 2, 2, Some(3));
-    let runner = FakeCommandRunner::new([
+    let precheck = || {
+        [
+            Invocation::ok("rbd", &scoped(INFO), SECONDARY_INFO),
+            Invocation::ok("rbd", &cluster(MAPPINGS), WRONG_MAPPINGS),
+        ]
+    };
+    let mut script = Vec::from(precheck());
+    script.extend([
         Invocation::ok(
-            "rbd",
-            STATUS,
+            "rbd", &scoped(STATUS),
             r#"{"watchers":[{"address":"192.0.2.3:0/20"},{"address":"v2:192.0.2.3:3300/10"},{"address":"192.0.2.30:0/20"}]}"#,
         ),
-        Invocation::ok(
+    ]);
+    for address in ["192.0.2.3:0/0", "192.0.2.3:0/20", "192.0.2.3:3300/10"] {
+        script.push(Invocation::ok(
             "ceph",
-            &["osd", "blocklist", "add", "192.0.2.3:0/20", "86400"],
+            &cluster(&["osd", "blocklist", "add", address, "86400"]),
             "",
-        ),
-        Invocation::ok(
-            "ceph",
-            &["osd", "blocklist", "add", "192.0.2.3:3300/10", "86400"],
-            "",
-        ),
-        Invocation::ok(
-            "ceph",
-            BLOCKLIST,
-            r#"{"blocklist":[{"addr":"192.0.2.3:0/20"},{"addr":"192.0.2.3:3300/10"}],"range_blocklist":[]}"#,
-        ),
-        Invocation::ok("rbd", MIRROR, SECONDARY),
+        ));
+    }
+    script.push(Invocation::ok(
+        "ceph", &cluster(BLOCKLIST),
+        r#"{"blocklist":[{"addr":"any:192.0.2.3:0/0"},{"addr":"192.0.2.3:0/20"},{"addr":"192.0.2.3:3300/10"},{"addr":"unrelated-incompatible-format"}],"range_blocklist":[]}"#,
+    ));
+    script.extend(precheck());
+    script.extend([
+        Invocation::ok("rbd", &scoped(INFO), SECONDARY_INFO),
         Invocation::ok(
             "rbd",
-            &["mirror", "image", "promote", "ws-vm", "--force"],
+            &scoped(&["mirror", "image", "promote", "ws-vm", "--force"]),
             "",
         ),
-        Invocation::ok("rbd", MAPPINGS, WRONG_MAPPINGS),
-        Invocation::ok("rbd", &["map", "ws-vm"], "/dev/rbd0\n"),
+        Invocation::ok("rbd", &scoped(&["map", "ws-vm"]), "/dev/rbd0\n"),
     ]);
+    script.extend(precheck());
+    let runner = FakeCommandRunner::new(script);
     let backend = backend(config(true), runner.clone());
     assert!(matches!(
         backend.attach_primary(&id, &next),
@@ -211,20 +225,36 @@ fn fence_checks_unknown_peer_self_addresses_and_unconfirmed_entries() {
     ));
 
     for (ip, address, absent) in [
-        ("192.0.2.3", "192.0.2.3/0", r#"[{"addr":"192.0.2.30:0/0"}]"#),
+        (
+            "192.0.2.3",
+            "192.0.2.3:0/0",
+            r#"[{"addr":"192.0.2.30:0/0"}]"#,
+        ),
         (
             "2001:db8::3",
-            "[2001:db8::3]/0",
-            r#"{"blocklist":[],"range_blocklist":[{"addr":"[2001:db8::3]/0"}]}"#,
+            "[2001:db8::3]:0/0",
+            r#"{"blocklist":[],"range_blocklist":[{"addr":"[2001:db8::3]:0/0"}]}"#,
         ),
     ] {
         let runner = FakeCommandRunner::new([
-            Invocation::ok("rbd", STATUS, r#"{"watchers":[]}"#),
-            Invocation::ok("ceph", &["osd", "blocklist", "add", address, "86400"], ""),
-            Invocation::ok("ceph", BLOCKLIST, absent),
-            Invocation::ok("rbd", STATUS, r#"{"watchers":[]}"#),
-            Invocation::ok("ceph", &["osd", "blocklist", "add", address, "86400"], ""),
-            Invocation::ok("ceph", BLOCKLIST, &format!(r#"[{{"addr":"{address}"}}]"#)),
+            Invocation::ok("rbd", &scoped(STATUS), r#"{"watchers":[]}"#),
+            Invocation::ok(
+                "ceph",
+                &cluster(&["osd", "blocklist", "add", address, "86400"]),
+                "",
+            ),
+            Invocation::ok("ceph", &cluster(BLOCKLIST), absent),
+            Invocation::ok("rbd", &scoped(STATUS), r#"{"watchers":[]}"#),
+            Invocation::ok(
+                "ceph",
+                &cluster(&["osd", "blocklist", "add", address, "86400"]),
+                "",
+            ),
+            Invocation::ok(
+                "ceph",
+                &cluster(BLOCKLIST),
+                &format!(r#"[{{"addr":"{address}"}}]"#),
+            ),
         ]);
         let mut config = config(false);
         config.peer_storage_ips.insert(node(3), ip.parse().unwrap());
@@ -249,9 +279,10 @@ fn bootstrap_never_forces_and_bad_device_paths_consume_the_accepted_epoch() {
     let id = volume("vm");
     let lease = lease(&id, 1, 2, None);
     let runner = FakeCommandRunner::new([
-        Invocation::ok("rbd", MIRROR, SECONDARY),
-        Invocation::ok("rbd", &["mirror", "image", "promote", "ws-vm"], ""),
-        Invocation::ok("rbd", MAPPINGS, MAPPED),
+        Invocation::ok("rbd", &scoped(INFO), SECONDARY_INFO),
+        Invocation::ok("rbd", &cluster(MAPPINGS), MAPPED),
+        Invocation::ok("rbd", &scoped(INFO), SECONDARY_INFO),
+        Invocation::ok("rbd", &scoped(&["mirror", "image", "promote", "ws-vm"]), ""),
     ]);
     assert_eq!(
         backend(config(true), runner.clone())
@@ -279,8 +310,11 @@ fn bootstrap_never_forces_and_bad_device_paths_consume_the_accepted_epoch() {
         "/dev/rbd1\n\n",
     ] {
         let runner = FakeCommandRunner::new([
-            Invocation::ok("rbd", MAPPINGS, "[]"),
-            Invocation::ok("rbd", &["map", "ws-vm"], path),
+            Invocation::ok("rbd", &scoped(INFO), IMAGE),
+            Invocation::ok("rbd", &cluster(MAPPINGS), "[]"),
+            Invocation::ok("rbd", &scoped(&["map", "ws-vm"]), path),
+            Invocation::ok("rbd", &scoped(INFO), IMAGE),
+            Invocation::ok("rbd", &cluster(MAPPINGS), "[]"),
         ]);
         let backend = backend(config(false), runner.clone());
         assert!(
@@ -303,24 +337,24 @@ fn demote_requires_verified_unmap_and_snapshot_names_are_checked() {
     let id = volume("vm");
     for still_mapped in [false, true] {
         let mut script = vec![
-            Invocation::ok("rbd", MAPPINGS, MAPPED),
-            Invocation::ok("rbd", &["unmap", "/dev/rbd7"], ""),
+            Invocation::ok("rbd", &cluster(MAPPINGS), MAPPED),
+            Invocation::ok("rbd", &cluster(&["unmap", "/dev/rbd7"]), ""),
             Invocation::ok(
                 "rbd",
-                MAPPINGS,
+                &cluster(MAPPINGS),
                 if still_mapped { MAPPED } else { WRONG_MAPPINGS },
             ),
         ];
         if !still_mapped {
             script.push(Invocation::ok(
                 "rbd",
-                &["mirror", "image", "demote", "ws-vm"],
+                &scoped(&["mirror", "image", "demote", "ws-vm"]),
                 "",
             ));
         }
         script.push(Invocation::ok(
             "rbd",
-            &["snap", "create", "ws-vm@Snap.1"],
+            &scoped(&["snap", "create", "ws-vm@Snap.1"]),
             "",
         ));
         let runner = FakeCommandRunner::new(script);
@@ -337,65 +371,161 @@ fn demote_requires_verified_unmap_and_snapshot_names_are_checked() {
     }
 }
 
+// Adapted from the recorded snapshot-mirror status in the Ceph Storage 4
+// Block Device Guide, using Ceph Squid's JSON field names.
+const PRIMARY_STATUS: &str = r#"{
+    "name":"ws-vm",
+    "global_id":"47fd1aae-5f19-4193-a5df-562b5c644ea7",
+    "state":"up+stopped",
+    "description":"local image is primary",
+    "last_update":"2022-01-20 12:42:54",
+    "peer_sites":[{
+        "site_name":"site-b",
+        "mirror_uuids":"bfd09289-c9c9-40c8-b2d3-ead9b6a99a45",
+        "state":"up+replaying",
+        "description":"replaying, {\"bytes_per_second\":0.0,\"bytes_per_snapshot\":0.0,\"local_snapshot_timestamp\":1642693094,\"remote_snapshot_timestamp\":1642693094,\"replay_state\":\"idle\"}",
+        "last_update":"2022-01-20 12:42:59"
+    }]
+}"#;
+const DOWN_STATUS: &str = r#"{"name":"ws-vm","global_id":"ec3459d8-a8c0-44c0-8d9c-61a973a61544","state":"down+unknown","description":"status not found","last_update":"2022-01-20 12:42:54"}"#;
+
 #[test]
-fn sync_status_parses_ceph_state_without_assuming_zero_snapshot_lag() {
-    let id = volume("vm");
+fn idle_secondary_without_peer_rows_reports_healthy_replay() {
+    // Sanitized Ceph Octopus image record from verbose mirror pool status.
+    let status = r#"{
+        "name":"ws-vm",
+        "global_id":"ec3459d8-a8c0-44c0-8d9c-61a973a61544",
+        "state":"up+replaying",
+        "description":"replaying, {\"bytes_per_second\":0.0,\"bytes_per_snapshot\":1613010944.0,\"local_snapshot_timestamp\":1671100623,\"remote_snapshot_timestamp\":1671100623,\"replay_state\":\"idle\"}",
+        "daemon_service":{"service_id":"1","instance_id":"2","daemon_id":"mirror","hostname":"storage.example"},
+        "last_update":"2023-01-12 11:57:41"
+    }"#;
     let runner = FakeCommandRunner::new([
-        Invocation::ok(
-            "rbd",
-            MIRROR,
-            r#"{"state":"up+stopped","description":"local image is primary","peer_sites":[{"mirror_uuid":"uuid","state":"up+replaying","last_update":"2026-01-01 00:00:00","lag_bytes":0}]}"#,
-        ),
-        Invocation::ok("rbd", MIRROR, SECONDARY),
-        Invocation::ok(
-            "rbd",
-            MIRROR,
-            r#"{"state":"up+error","description":"split-brain detected"}"#,
-        ),
-        Invocation::ok("rbd", MIRROR, r#"{"state":"error","up":true}"#),
-        Invocation::ok("rbd", MIRROR, r#"{"state":"down+unknown","up":false}"#),
-        Invocation::ok(
-            "rbd",
-            MIRROR,
-            r#"{"state":"up+stopped","peer_sites":["invalid"]}"#,
-        ),
+        Invocation::ok("rbd", &scoped(INFO), SECONDARY_INFO),
+        Invocation::ok("rbd", &scoped(MIRROR), status),
     ]);
-    let mirror = backend(config(true), runner.clone());
-    let primary = mirror.sync_status(&id).unwrap();
-    assert_eq!(primary.role, VolumeRole::Primary);
-    assert!(primary.in_sync);
-    assert_eq!(primary.peers[0].peer_id, "uuid");
-    assert_eq!(
-        primary.peers[0].last_update.as_deref(),
-        Some("2026-01-01 00:00:00")
+    let health = backend(config(true), runner.clone())
+        .sync_status(&volume("vm"))
+        .unwrap();
+    assert_eq!(health.role, VolumeRole::Secondary);
+    assert!(health.in_sync);
+    assert_eq!(health.lag_bytes, None);
+    runner.assert_complete();
+}
+
+#[test]
+fn mirror_health_uses_snapshot_progress_and_authoritative_role() {
+    let id = volume("vm");
+    let healthy = PRIMARY_STATUS;
+    let uuid = "bfd09289-c9c9-40c8-b2d3-ead9b6a99a45";
+    let array_uuid = healthy.replace(&format!("\"{uuid}\""), &format!("[\"{uuid}\",\"other\"]"));
+    let no_uuid = healthy.replace(&format!("\"{uuid}\""), "[]");
+    let syncing = healthy.replace(r#"\"idle\""#, r#"\"syncing\""#).replace(
+        r#"\"bytes_per_snapshot\":0.0"#,
+        r#"\"bytes_per_snapshot\":262144.25"#,
     );
-    let secondary = mirror.sync_status(&id).unwrap();
-    assert_eq!(secondary.role, VolumeRole::Secondary);
-    assert!(!secondary.in_sync);
-    for problem in ["split-brain", "error", "down+unknown"] {
+    let split_brain = healthy
+        .replace("up+replaying", "up+error")
+        .replace("replaying, ", "split-brain detected, ");
+    let error = healthy.replace("up+stopped", "up+error");
+    let runner = FakeCommandRunner::new(
+        [
+            healthy,
+            &array_uuid,
+            &no_uuid,
+            &syncing,
+            &split_brain,
+            &error,
+            DOWN_STATUS,
+        ]
+        .into_iter()
+        .flat_map(|status| {
+            [
+                Invocation::ok("rbd", &scoped(INFO), PRIMARY_INFO),
+                Invocation::ok("rbd", &scoped(MIRROR), status),
+            ]
+        }),
+    );
+    let mirror = backend(config(true), runner.clone());
+    for expected_id in [uuid, uuid, "site-b"] {
+        let primary = mirror.sync_status(&id).unwrap();
+        assert_eq!(primary.role, VolumeRole::Primary);
+        assert!(primary.in_sync);
+        assert_eq!(primary.peers[0].peer_id, expected_id);
+        assert_eq!(
+            primary.peers[0].last_update.as_deref(),
+            Some("2022-01-20 12:42:59")
+        );
+        assert_eq!(primary.peers[0].lag_bytes, None);
+    }
+    let replay = mirror.sync_status(&id).unwrap();
+    assert!(!replay.in_sync && !replay.peers[0].in_sync);
+    assert_eq!(replay.peers[0].disk, DiskState::Consistent);
+    assert_eq!(replay.peers[0].lag_bytes, Some(262145));
+    for problem in ["split-brain", "up+error", "down+unknown"] {
         let unhealthy = mirror.sync_status(&id).unwrap();
-        assert_eq!(unhealthy.role, VolumeRole::Unknown);
-        assert!(!unhealthy.quorum && !unhealthy.in_sync);
+        assert_eq!(unhealthy.role, VolumeRole::Primary);
+        assert!(!unhealthy.in_sync);
         assert!(unhealthy.degraded_reason.unwrap().contains(problem));
     }
-    assert!(matches!(
-        mirror.sync_status(&id),
-        Err(StorageError::Json(_))
-    ));
     runner.assert_complete();
+}
 
+#[test]
+fn already_primary_image_is_mapped_while_mirror_daemon_is_down() {
+    let id = volume("vm");
     let runner = FakeCommandRunner::new([
-        Invocation::ok(
-            "rbd",
-            &["info", "ws-vm", "--format", "json"],
-            r#"{"name":"ws-vm","size":2097152}"#,
-        ),
-        Invocation::ok("rbd", MAPPINGS, MAPPED),
+        Invocation::ok("rbd", &scoped(INFO), PRIMARY_INFO),
+        Invocation::ok("rbd", &scoped(MIRROR), DOWN_STATUS),
+        Invocation::ok("rbd", &scoped(INFO), PRIMARY_INFO),
+        Invocation::ok("rbd", &cluster(MAPPINGS), WRONG_MAPPINGS),
+        Invocation::ok("rbd", &scoped(INFO), PRIMARY_INFO),
+        Invocation::ok("rbd", &scoped(&["map", "ws-vm"]), "/dev/rbd8\n"),
     ]);
-    let standalone = backend(config(false), runner.clone())
-        .sync_status(&id)
-        .unwrap();
-    assert_eq!(standalone.role, VolumeRole::Primary);
-    assert_eq!(standalone.local_disk, DiskState::UpToDate);
+    let backend = backend(config(true), runner.clone());
+    assert_eq!(backend.sync_status(&id).unwrap().role, VolumeRole::Primary);
+    assert_eq!(
+        backend
+            .attach_primary(&id, &lease(&id, 1, 2, None))
+            .unwrap(),
+        Path::new("/dev/rbd8")
+    );
+    runner.assert_complete();
+}
+
+#[test]
+fn transient_ceph_precheck_failures_leave_the_promotion_epoch_available() {
+    let id = volume("vm");
+    let runner = FakeCommandRunner::new([
+        Invocation::failed("rbd", &scoped(INFO)),
+        Invocation::ok("rbd", &scoped(INFO), r#"{"name":"ws-vm","size":0}"#),
+        Invocation::ok("rbd", &scoped(INFO), IMAGE),
+        Invocation::failed("rbd", &cluster(MAPPINGS)),
+        Invocation::ok("rbd", &scoped(INFO), IMAGE),
+        Invocation::ok("rbd", &cluster(MAPPINGS), MAPPED),
+        Invocation::ok("rbd", &scoped(INFO), IMAGE),
+        Invocation::ok("rbd", &cluster(MAPPINGS), MAPPED),
+    ]);
+    let backend = backend(config(false), runner.clone());
+    let token = lease(&id, 1, 2, None);
+    assert!(matches!(
+        backend.attach_primary(&id, &token),
+        Err(StorageError::CommandFailed { .. })
+    ));
+    assert!(matches!(
+        backend.attach_primary(&id, &token),
+        Err(StorageError::InvalidResponse(_))
+    ));
+    assert!(matches!(
+        backend.attach_primary(&id, &token),
+        Err(StorageError::CommandFailed { .. })
+    ));
+    assert_eq!(
+        backend.attach_primary(&id, &token).unwrap(),
+        Path::new("/dev/rbd7")
+    );
+    let health = backend.sync_status(&id).unwrap();
+    assert_eq!(health.role, VolumeRole::Primary);
+    assert_eq!(health.local_disk, DiskState::UpToDate);
     runner.assert_complete();
 }
