@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arca_incus::image::{ImageWriter, SOURCE_PROJECT};
 use arca_incus::write::{IMAGE_PROTOCOL, IMAGE_SERVER};
 use arca_incus::{
     FakeIncus, FakeState, IncusError, IncusRead, Owned, ProjectFamily, Reading, Target,
@@ -19,7 +20,7 @@ use arca_incus::{
 };
 use arca_kernel::canon::Digest;
 use arca_kernel::desired::{EntryId, PluginId};
-use arca_kernel::ownership::{IncusKind, ObjectRef, OwnerClass};
+use arca_kernel::ownership::{IncusKind, ObjectRef, OwnerClass, tenant_project};
 use serde_json::{Value, json};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state.json");
@@ -172,6 +173,60 @@ fn raw_write(
             body.len()
         ),
     )
+}
+
+#[test]
+fn image_copy_requires_a_valid_source_protocol() {
+    let project = tenant_project(&"a".repeat(8), false);
+    let dir = Scratch::new("image-copy-protocol");
+    let mut state = fixture();
+    for name in [SOURCE_PROJECT, &project] {
+        state.projects.push(json!({
+            "name": name, "config": { "features.images": "true" }
+        }));
+    }
+    let fake = FakeIncus::start(&dir.0, state).unwrap();
+    let fingerprint = fake.add_image(SOURCE_PROJECT, "source");
+    let socket = fake.socket().to_path_buf();
+    let reader = UnixIncus::new(socket.clone());
+    let writer = ImageWriter::new(socket.clone(), &project, &fingerprint, "imported").unwrap();
+    let path = format!("/1.0/images?project={project}");
+    let source = json!({ "type": "image", "fingerprint": fingerprint, "project": SOURCE_PROJECT });
+
+    for protocol in [None, Some("unknown")] {
+        let mut body = json!({ "source": source });
+        if let Some(protocol) = protocol {
+            body["source"]["protocol"] = json!(protocol);
+        }
+        let reply = raw_write(&socket, "POST", &path, None, &body);
+        assert!(reply.starts_with("HTTP/1.1 202 "), "{reply}");
+        let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+        let operation: Value = serde_json::from_str(body).unwrap();
+        let operation = operation["operation"].as_str().unwrap();
+        let result = reader
+            .get(&format!("{operation}/wait?project={project}"))
+            .unwrap();
+        assert_eq!(result["status"], "Failure");
+        assert_eq!(
+            result["err"],
+            format!("Invalid protocol: {}", protocol.unwrap_or_default())
+        );
+        assert!(writer.image().unwrap().is_none());
+    }
+
+    let sent_protocol = Arc::new(Mutex::new(Value::Null));
+    let captured = Arc::clone(&sent_protocol);
+    let proxy = Canned::start_with_body("image-copy-wire", move |method, path, body| {
+        let body: Value = serde_json::from_slice(body).unwrap();
+        *captured.lock().unwrap() = body["source"]["protocol"].clone();
+        raw_write(&socket, method, path, None, &body).into_bytes()
+    });
+    let sender =
+        ImageWriter::new(proxy.socket.clone(), &project, &fingerprint, "imported").unwrap();
+    let operation = sender.copy(&json!({})).unwrap().expect("a copy operation");
+    writer.wait(&operation).expect("the copy succeeds");
+    assert_eq!(*sent_protocol.lock().unwrap(), "incus");
+    assert_eq!(writer.image().unwrap().unwrap()["fingerprint"], fingerprint);
 }
 
 /// The fake's write log is checked for a count that does not move, so a refused call is seen as sending nothing.
