@@ -567,6 +567,23 @@ fn entrypoint_words(entrypoint: Option<&str>) -> String {
 /// The longest entrypoint a card shows whole.
 const ENTRYPOINT_SHOWN: usize = 160;
 
+/// What a rollback found the live data volume's size to be, against the size the old record names. Only a read-back
+/// proves anything about the disk, so a failed one is said as such and never as a volume left unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RollbackDataSize {
+    /// No grow was requested, or the live volume read back no larger than the old record: `old.data` is restored.
+    Unchanged,
+    /// The live volume read back at this size, larger than the old record: the record keeps it (a volume cannot be
+    /// shrunk).
+    Grown(String),
+    /// The live volume's size could not be read back (no answer, no explicit size, or one Arca cannot read), so whether the
+    /// grow landed before the failure is not known: `old.data` is restored, never a size nobody verified.
+    Unknown,
+}
+
+/// What a rollback answer says when [`RollbackDataSize::Unknown`]: the disk is never called unchanged when it was not read.
+const UNVERIFIED_DATA_SIZE: &str = "the data volume's live size could not be read back, so Arca could not verify whether the volume grew before the failure (a volume cannot be shrunk); the record keeps its old size.";
+
 /// Reads the live custom data volume's `config.size` from Incus. Returns `Ok(None)` when the volume carries no `size`
 /// cap (for example on an uncapped directory pool).
 fn read_live_volume_size(
@@ -916,35 +933,43 @@ impl ServiceHandler {
     }
 
     /// Like [`Self::put_plan_back`], and when `preserve_grown_data` is true (this reconfigure actually requested a
-    /// disk volume grow), reads the live volume and preserves its grown size on the desired record only when live
-    /// readback confirms `live_bytes > old_bytes`. If live readback fails or shows no growth, `old.data` is restored
-    /// as-is so the record is never falsely left ahead of the disk; reconcile treats `wanted <= existing` as a safe
-    /// no-op, so rollback never emits a shrink PATCH even if the live volume grew. Returns `(restored, kept_data_size)`.
+    /// disk volume grow), reads the live volume back and says what it found ([`RollbackDataSize`]). Only a read-back
+    /// that confirms `live_bytes > old_bytes` keeps the grown size on the desired record. On a read-back that shows no
+    /// growth, or one that fails, `old.data` is restored as-is, so the record is never left ahead of a disk nobody
+    /// verified; reconcile treats `wanted <= existing` as a safe no-op, so rollback never emits a shrink PATCH even if
+    /// the live volume grew. Returns `(restored, data_size)`.
     fn put_plan_back_with_data(
         &self,
         entry_id: &str,
         old: &ServiceConfig,
         exactly: bool,
         preserve_grown_data: bool,
-    ) -> (bool, bool) {
+    ) -> (bool, RollbackDataSize) {
         let mut old = old.clone();
         old.environment_patch = None;
-        let mut kept_data_size = false;
-        if preserve_grown_data
-            && old.data.is_some()
-            && let Ok(Some(live)) = read_live_volume_size(&self.cfg, &old, "reconfigure")
-            && let (Some(live_bytes), Some(old_data)) =
-                (crate::service::size_bytes(&live), old.data.as_mut())
-        {
-            let old_bytes = old_data
-                .size
-                .as_deref()
-                .and_then(crate::service::size_bytes)
-                .unwrap_or(0);
-            if live_bytes > old_bytes {
-                old_data.size = Some(live);
-                kept_data_size = true;
-            }
+        let mut data_size = RollbackDataSize::Unchanged;
+        if preserve_grown_data && old.data.is_some() {
+            let live = read_live_volume_size(&self.cfg, &old, "reconfigure")
+                .ok()
+                .flatten()
+                .and_then(|live| Some((crate::service::size_bytes(&live)?, live)));
+            data_size = match (live, old.data.as_mut()) {
+                (Some((live_bytes, live)), Some(old_data)) => {
+                    let old_bytes = old_data
+                        .size
+                        .as_deref()
+                        .and_then(crate::service::size_bytes)
+                        .unwrap_or(0);
+                    if live_bytes > old_bytes {
+                        old_data.size = Some(live.clone());
+                        RollbackDataSize::Grown(live)
+                    } else {
+                        RollbackDataSize::Unchanged
+                    }
+                }
+                // No read, no explicit live size, or one Arca cannot read: whether the grow landed is not known.
+                _ => RollbackDataSize::Unknown,
+            };
         }
         let restored = self
             .amend_under_gate(entry_id, &old.name, |record| {
@@ -954,7 +979,7 @@ impl ServiceHandler {
                 }
             })
             .is_ok();
-        (restored, kept_data_size)
+        (restored, data_size)
     }
 
     /// `service_reconfigure`: makes the service `name` what its template says now, exactly as the approved card
@@ -1063,22 +1088,25 @@ impl ServiceHandler {
                 )));
             }
             Written::Refused(why) => {
-                let (restored, kept_data_size) = put_back();
+                let (restored, data_size) = put_back();
                 journal.step("apply", false, json!({ "restored": restored }));
                 journal.step("end", false, json!({ "restored": restored }));
                 return Err(service_refused(format!(
                     "reconfigure service {name}: the change was not applied: {why}. {}",
-                    if restored && kept_data_size {
-                        format!(
-                            "The service's record and its instance's config are as they were, except the data volume, which keeps its new size (a volume cannot be shrunk).{kept}"
-                        )
-                    } else if restored {
-                        format!(
+                    match (restored, &data_size) {
+                        (false, _) => {
+                            "The service's record could not be put back: service_status shows what it says"
+                                .to_string()
+                        }
+                        (true, RollbackDataSize::Grown(size)) => format!(
+                            "The service's record and its instance's config are as they were, except the data volume, which keeps its new size of {size} (a volume cannot be shrunk).{kept}"
+                        ),
+                        (true, RollbackDataSize::Unknown) => format!(
+                            "The service's record and its container settings are as they were, but {UNVERIFIED_DATA_SIZE}{kept}"
+                        ),
+                        (true, RollbackDataSize::Unchanged) => format!(
                             "The service's record is as it was, and the service was not changed.{kept}"
-                        )
-                    } else {
-                        "The service's record could not be put back: service_status shows what it says"
-                            .to_string()
+                        ),
                     }
                 )));
             }
@@ -1120,7 +1148,7 @@ impl ServiceHandler {
             let _ = restart(&seen);
         }
         if should_restart && let Err(error) = restart(&seen) {
-            let (restored, kept_data_size) = put_back();
+            let (restored, data_size) = put_back();
             let started = changer
                 .read(&config.project, &config.instance)
                 .is_ok_and(|state| {
@@ -1136,16 +1164,29 @@ impl ServiceHandler {
                 config.entrypoint.is_none() && first.changes.get("entrypoint").is_some();
             return Err(service_refused(format!(
                 "reconfigure service {name}: the restart failed ({error}). {} {}",
-                if restored && kept_entrypoint && kept_data_size {
-                    "The service's record and its instance's config are as they were, except the template's entrypoint (Arca does not take an entrypoint off an instance) and the data volume size (a volume cannot be shrunk)."
-                } else if restored && kept_entrypoint {
-                    "The service's record and its instance's config are as they were, but for the template's entrypoint, which both keep: Arca does not take an entrypoint off an instance."
-                } else if restored && kept_data_size {
-                    "The service's record and its instance's config are as they were, except the data volume, which keeps its new size (a volume cannot be shrunk)."
-                } else if restored {
-                    "The service's record and its instance's config are as they were."
-                } else {
-                    "The service's record could not be put back: service_status shows what it says."
+                match (restored, kept_entrypoint, &data_size) {
+                    (false, _, _) => {
+                        "The service's record could not be put back: service_status shows what it says.".to_string()
+                    }
+                    (true, true, RollbackDataSize::Grown(size)) => format!(
+                        "The service's record and its instance's config are as they were, except the template's entrypoint (Arca does not take an entrypoint off an instance) and the data volume size, which keeps its new size of {size} (a volume cannot be shrunk)."
+                    ),
+                    (true, true, RollbackDataSize::Unknown) => format!(
+                        "The service's record and its container settings are as they were, except the template's entrypoint (Arca does not take an entrypoint off an instance), but {UNVERIFIED_DATA_SIZE}"
+                    ),
+                    (true, true, RollbackDataSize::Unchanged) => {
+                        "The service's record and its instance's config are as they were, but for the template's entrypoint, which both keep: Arca does not take an entrypoint off an instance.".to_string()
+                    }
+                    (true, false, RollbackDataSize::Grown(size)) => format!(
+                        "The service's record and its instance's config are as they were, except the data volume, which keeps its new size of {size} (a volume cannot be shrunk)."
+                    ),
+                    (true, false, RollbackDataSize::Unknown) => format!(
+                        "The service's record and its container settings are as they were, but {UNVERIFIED_DATA_SIZE}"
+                    ),
+                    (true, false, RollbackDataSize::Unchanged) => {
+                        "The service's record and its instance's config are as they were."
+                            .to_string()
+                    }
                 },
                 if started {
                     "The service is running."

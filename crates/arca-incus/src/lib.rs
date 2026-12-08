@@ -42,6 +42,8 @@ pub mod run_dir;
 #[cfg(feature = "write")]
 pub mod runner_vm;
 pub mod shim;
+/// Sizes as Arca reads them: the one parser every crate compares a size Incus holds with.
+pub mod size;
 #[cfg(feature = "write")]
 pub mod snapshot;
 /// The writer of an instance import: one virtual machine moved in from an outside hypervisor, with its volumes and ACLs.
@@ -79,6 +81,7 @@ pub use read::{
     running_operations, wait_operation, writing_on,
 };
 pub use shim::{RecordingShim, ShimHandle, ShimSummary};
+pub use size::size_bytes;
 #[cfg(feature = "write")]
 pub use snapshot::{
     FS_UUID_KEY, LateReport, PoolSource, Progress, SNAPSHOT_POOL_DESCRIPTION, SNAPSHOT_PROJECT,

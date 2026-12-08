@@ -4282,19 +4282,12 @@ fn nic_mac(body: &Value, name: &str, device: &Map<String, Value>) -> Option<Stri
 }
 
 /// An instance's state: its status and, while it runs, each NIC's MAC and the IPv4 its device pins or its MAC leases.
-/// A size as Incus writes one: plain bytes, or a number with `B`, `KiB`, `MiB`, `GiB` or `TiB`.
+/// A size as Incus takes one: plain bytes, or a number with a unit Arca's own parser ([`crate::size::size_bytes`]) reads.
 fn size_bytes(text: &str) -> Option<u64> {
-    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    let unit = &text[digits.len()..];
-    let shift = match unit {
-        "" | "B" => 0,
-        "KiB" => 10,
-        "MiB" => 20,
-        "GiB" => 30,
-        "TiB" => 40,
-        _ => return None,
-    };
-    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+    match text.parse::<u64>() {
+        Ok(bytes) => Some(bytes),
+        Err(_) => u64::try_from(crate::size::size_bytes(text)?).ok(),
+    }
 }
 
 /// The EUI-64 address of `mac` in the /64 `prefix` (four groups), as Incus derives it on a bridge with SLAAC.

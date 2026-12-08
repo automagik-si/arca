@@ -1965,12 +1965,25 @@ fn list_words(list: &Value) -> String {
     }
 }
 
-/// Whether a `service_reconfigure` diff only changes the custom data volume size (no container config changes, so no
-/// container restart is needed).
+/// Whether a `service_reconfigure` diff grows (or syncs) the custom data volume size and changes nothing the container
+/// takes, so no container restart is needed. The card and the approved run both ask this, so what the card says is what
+/// the run does. Besides `dataSize`, only a secret the template merely declares has no container effect: it has no value
+/// yet, none is generated and none is removed, so the container's config stays as it is. Every other section keeps the one
+/// restart a reconfigure makes for it: `environment`, `ports`, `limits`, `rawLxc`, `noNewPrivileges`, `runTmpfs`,
+/// `entrypoint`, a generated or removed secret, `inference` (restarted for as it is without a data volume change) and any
+/// section this does not know.
 pub fn is_hot_data_size_only(changes: &Value) -> bool {
-    changes
-        .as_object()
-        .is_some_and(|map| map.len() == 1 && map.contains_key("dataSize"))
+    changes.as_object().is_some_and(|map| {
+        map.contains_key("dataSize")
+            && map.iter().all(|(section, change)| match section.as_str() {
+                "dataSize" => true,
+                "secrets" => change.as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .all(|row| row["change"].as_str() == Some("declared"))
+                }),
+                _ => false,
+            })
+    })
 }
 
 /// Whether `changes["dataSize"]` only syncs the desired record upward to an already-grown live volume (zero Incus
@@ -4447,5 +4460,66 @@ mod tests {
             sync_undo.contains("disk itself is unchanged"),
             "{sync_undo}"
         );
+    }
+
+    #[test]
+    fn a_declared_secret_beside_a_data_volume_grow_keeps_the_card_online_and_any_container_change_restarts()
+     {
+        let grow = json!({ "from": "10GiB", "to": "50GiB" });
+        let declared = json!({ "name": "NEW_TOKEN", "change": "declared" });
+        let changes = json!({ "dataSize": grow, "secrets": [declared] });
+        assert!(is_hot_data_size_only(&changes));
+        let args = json!({ "name": "app", "changes": changes });
+        let summary = ActionKind::ServiceReconfigure.summary(&args);
+        assert!(
+            summary.contains("online without restarting it"),
+            "{summary}"
+        );
+        assert!(!summary.contains("restarting it once"), "{summary}");
+        let effect = ActionKind::ServiceReconfigure
+            .details(&args)
+            .into_iter()
+            .find(|row| row.label == "Effect")
+            .expect("Effect row");
+        assert!(
+            effect.value.contains("online without restarting"),
+            "{}",
+            effect.value
+        );
+        let undo = ActionKind::ServiceReconfigure.undo_words_for(&args);
+        assert!(!undo.contains("if the restart fails"), "{undo}");
+
+        // A secret that is generated or removed, beside a declared one or alone, changes the container.
+        for change in ["generated", "removed"] {
+            let other = json!({ "name": "OTHER", "change": change });
+            for rows in [json!([other]), json!([declared, other])] {
+                let with = json!({ "dataSize": grow, "secrets": rows });
+                assert!(!is_hot_data_size_only(&with), "{with}");
+            }
+        }
+        // Every other section keeps the restart, and so does one this does not know.
+        for section in [
+            "environment",
+            "ports",
+            "limits",
+            "rawLxc",
+            "noNewPrivileges",
+            "runTmpfs",
+            "entrypoint",
+            "inference",
+            "somethingNew",
+        ] {
+            let mut with = json!({ "dataSize": grow, "secrets": [declared] });
+            with[section] = json!({ "from": "a", "to": "b" });
+            assert!(!is_hot_data_size_only(&with), "{section}");
+        }
+        // A declared secret alone is no data volume change, and malformed secret rows are not trusted.
+        assert!(!is_hot_data_size_only(&json!({ "secrets": [declared] })));
+        assert!(!is_hot_data_size_only(
+            &json!({ "dataSize": grow, "secrets": { "name": "NEW_TOKEN" } })
+        ));
+        assert!(!is_hot_data_size_only(
+            &json!({ "dataSize": grow, "secrets": [{ "name": "NEW_TOKEN" }] })
+        ));
     }
 }

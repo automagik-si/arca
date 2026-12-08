@@ -1844,3 +1844,266 @@ fn changing_template_data_size_between_propose_and_approve_is_refused() {
         Some("10GiB")
     );
 }
+
+#[test]
+fn declared_secret_without_value_and_disk_grow_skips_restart() {
+    // A secret the template only declares (no value yet, none generated) has no container effect, so a disk grow beside it
+    // stays online: the card says so, and the approved run grows the volume without restarting the service.
+    let key = common::SkKey::from_seed(96);
+    let rig = node_with_data(&key, Some("10GiB"));
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+    let mut template = data_template(Some("50GiB"), "one");
+    template["secrets"] = json!(["API_KEY", "NEW_TOKEN"]);
+    template["env"]["NEW_TOKEN"] = json!("{{secret:NEW_TOKEN}}");
+    rig.template("app", template);
+
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    assert_eq!(
+        proposed["args"]["changes"],
+        json!({
+            "dataSize": { "from": "10GiB", "to": "50GiB" },
+            "secrets": [{ "name": "NEW_TOKEN", "change": "declared" }]
+        }),
+        "{proposed}"
+    );
+    conforms_to_the_door("service_reconfigure", &proposed);
+    let summary = proposed["summary"].as_str().expect("summary");
+    assert!(
+        summary.contains("online without restarting it"),
+        "{summary}"
+    );
+    assert!(!summary.contains("restarting it once"), "{summary}");
+    let effect = row(&proposed["details"], "Effect").expect("Effect row");
+    assert!(effect.contains("online without restarting"), "{effect}");
+
+    let vol_path = data_volume_path(&rig, "app");
+    let writes_before = rig.fake.writes().len();
+    let reqs_before = rig.fake.requests().len();
+    let state_before = rig.fake.state_actions(PROJECT, "app").len();
+    let done = approve_and_run(&rig, &key, &proposed).expect("the grow succeeds");
+    assert_eq!(done["reconfigured"], true, "{done}");
+    assert_eq!(done["restarted"], false, "{done}");
+    assert_eq!(done["running"], true, "{done}");
+    assert_eq!(done["readBack"], json!({ "matches": true, "differs": [] }));
+
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app").len(),
+        state_before,
+        "a declared secret beside a disk grow never restarts the service"
+    );
+    assert!(
+        rig.fake.requests()[reqs_before..]
+            .iter()
+            .all(|req| !(req.method == "PUT" && req.path.contains("/state"))),
+        "zero /state actions"
+    );
+    let volume_patches: Vec<_> = rig.fake.writes()[writes_before..]
+        .iter()
+        .filter(|w| w.method == "PATCH" && w.path == vol_path)
+        .map(|w| w.config_keys.clone())
+        .collect();
+    assert_eq!(volume_patches, vec![vec!["size".to_string()]]);
+    assert_eq!(data_volume(&rig, "app")["config"]["size"], "50GiB");
+    assert_eq!(
+        rig.service_config("app")
+            .data
+            .as_ref()
+            .and_then(|d| d.size.as_deref()),
+        Some("50GiB")
+    );
+    assert!(
+        instance(&rig, "app")["config"]
+            .get("environment.NEW_TOKEN")
+            .is_none(),
+        "a declared secret with no value reaches no container"
+    );
+}
+
+/// How a test arms a node to fail.
+type Arm = dyn Fn(&Rig);
+/// Whether a recorded request, by method and path, is the failure a test armed.
+type Failed = dyn Fn(&str, &str) -> bool;
+
+/// The GETs of the data volume an approved grow-and-env reconfigure sends before its rollback reads the volume back. A twin
+/// node, armed by `arm` to fail the same way, runs the same change; its rollback's read is the first volume GET after the
+/// request `failed` names. The real node passes that many reads, so the read a test then fails is the rollback's.
+fn volume_reads_before_rollback(
+    key: &common::SkKey,
+    arm: impl Fn(&Rig),
+    failed: impl Fn(&str, &str) -> bool,
+) -> u32 {
+    let twin = node_with_data(key, Some("10GiB"));
+    twin.template("app", data_template(Some("50GiB"), "two"));
+    let proposed = propose(&twin, json!({ "name": "app" })).expect("proposed");
+    let vol_path = data_volume_path(&twin, "app");
+    arm(&twin);
+    let from = twin.fake.requests().len();
+    approve_and_run(&twin, key, &proposed).expect_err("the twin fails as armed");
+    let requests = &twin.fake.requests()[from..];
+    let is_volume_read = |method: &str, path: &str| method == "GET" && path.starts_with(&vol_path);
+    let failure = requests
+        .iter()
+        .position(|r| failed(&r.method, &r.path))
+        .expect("the twin met the armed failure");
+    let rollback = failure
+        + requests[failure..]
+            .iter()
+            .position(|r| is_volume_read(&r.method, &r.path))
+            .expect("the twin's rollback reads the volume back");
+    let before = requests[..rollback]
+        .iter()
+        .filter(|r| is_volume_read(&r.method, &r.path))
+        .count();
+    u32::try_from(before).expect("a small count")
+}
+
+#[test]
+fn rollback_with_an_unreadable_volume_read_back_never_claims_the_service_was_not_changed() {
+    // The volume grows, then the container write is refused (or the restart fails), and the rollback cannot read the
+    // volume back. Whether the disk grew is then unknown: the record keeps its old size, the container settings are put
+    // back, and the answer says the volume size could not be verified, never that the service was not changed.
+    let key = common::SkKey::from_seed(97);
+    let reject_instance = |rig: &Rig| rig.fake.set_reject_patch("/1.0/instances/app");
+    let refused_instance_patch =
+        |method: &str, path: &str| method == "PATCH" && path.starts_with("/1.0/instances/app?");
+    let refuse_start = |rig: &Rig| rig.fake.refuse_start_once(PROJECT, "app");
+    let restart =
+        |method: &str, path: &str| method == "PUT" && path.starts_with("/1.0/instances/app/state");
+    let cases: [(&str, &Arm, &Failed); 2] = [
+        (
+            "the change was not applied",
+            &reject_instance,
+            &refused_instance_patch,
+        ),
+        ("the restart failed", &refuse_start, &restart),
+    ];
+    for (said, arm, failed) in cases {
+        let before = volume_reads_before_rollback(&key, arm, failed);
+        let rig = node_with_data(&key, Some("10GiB"));
+        rig.template("app", data_template(Some("50GiB"), "two"));
+        let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+        let vol_path = data_volume_path(&rig, "app");
+        arm(&rig);
+        rig.fake.pass_reads(&vol_path, before);
+        rig.fake.fail_reads(&vol_path, 1, 500);
+
+        let err = approve_and_run(&rig, &key, &proposed).expect_err("the reconfigure fails");
+        let msg = format!("{err:?}");
+        assert!(msg.contains(said), "{msg}");
+        assert!(
+            msg.contains("container settings are as they were")
+                && msg.contains("live size could not be read back")
+                && msg.contains("could not verify whether the volume grew"),
+            "{msg}"
+        );
+        assert!(!msg.contains("was not changed"), "{msg}");
+        assert!(!msg.contains("keeps its new size"), "{msg}");
+        // The armed fault met the rollback's read and no other.
+        assert_eq!(
+            rig.fake
+                .requests()
+                .iter()
+                .filter(|r| r.method == "GET" && r.path.starts_with(&vol_path) && r.status == 500)
+                .count(),
+            1,
+            "{said}"
+        );
+
+        // The record is never put ahead of a disk nobody verified. The disk did grow, and reconcile never shrinks it.
+        let record = rig.service_config("app");
+        assert_eq!(
+            record.data.as_ref().and_then(|d| d.size.as_deref()),
+            Some("10GiB"),
+            "{said}"
+        );
+        assert_eq!(
+            data_volume(&rig, "app")["config"]["size"],
+            "50GiB",
+            "{said}"
+        );
+        assert_eq!(
+            record.environment.get("MODE").map(String::as_str),
+            Some("one"),
+            "{said}"
+        );
+        assert_eq!(
+            instance(&rig, "app")["config"]["environment.MODE"],
+            "one",
+            "{said}"
+        );
+    }
+}
+
+/// Applies `config` through the service plugin as [`Rig::apply`] does, and returns the data volume effects its reconcile
+/// journalled: what reconcile itself chose to change, before the provider judged it. `journal_list` shows each of them.
+fn volume_effects_of_apply(
+    rig: &Rig,
+    config: &service::ServiceConfig,
+) -> Vec<arca_kernel::journal::EffectRecord> {
+    use arca_kernel::journal::{Journal, MemJournal};
+    use arca_kernel::plugin::{Ctx, Plugin};
+    let mut provider = IncusProvider::new(
+        rig.fake.socket().into(),
+        Family {
+            projects: vec![PROJECT.into()],
+            scratch: false,
+            droidd_projects: vec!["other".into()],
+            reserved_cidrs: vec![],
+        },
+        rig.dir.join("secrets"),
+        arca_providers::incus::RetainedSet::empty(),
+    )
+    .expect("the provider");
+    let mut journal = Journal::open(MemJournal::default()).expect("the journal");
+    let entry = EntryId(format!("service-{}", config.name));
+    Service::apply(
+        &mut Ctx::new(
+            entry.clone(),
+            &Service::manifest(),
+            &mut provider,
+            &mut journal,
+            NOW,
+        ),
+        config,
+    )
+    .expect("reconcile succeeds");
+    journal
+        .live(&entry)
+        .into_iter()
+        .filter(|record| record.target.kind == IncusKind::Volume)
+        .collect()
+}
+
+#[test]
+fn reconcile_proposes_a_volume_effect_only_when_the_live_volume_is_strictly_smaller() {
+    // The provider guards the write itself, so no shrink reaches Incus whatever reconcile asks. Reconcile still decides
+    // first: a live volume as large or larger, one whose size it cannot read, or one with no size gets no effect at all, so
+    // no needless effect is journalled. Only a live volume strictly smaller than the record gets one, and it grows.
+    let key = common::SkKey::from_seed(98);
+    let cases: [(Option<&str>, Option<&str>, &str, usize); 5] = [
+        (Some("10GiB"), Some("50GiB"), "10GiB", 0),
+        (Some("10GiB"), None, "10GiB", 0),
+        (Some("10GiB"), Some("53687091200"), "10GiB", 0),
+        (None, None, "10GiB", 0),
+        (Some("10GiB"), None, "50GiB", 1),
+    ];
+    for (made, out_of_band, wanted, effects) in cases {
+        let case = format!("made {made:?}, out of band {out_of_band:?}, wanted {wanted}");
+        let rig = node_with_data(&key, made);
+        if let Some(size) = out_of_band {
+            resize_volume_out_of_band(&rig, "app", size);
+        }
+        let live_before = data_volume(&rig, "app")["config"]["size"].clone();
+        let mut record = rig.service_config("app");
+        record.data.as_mut().expect("data").size = Some(wanted.to_string());
+
+        let proposed = volume_effects_of_apply(&rig, &record);
+        assert_eq!(proposed.len(), effects, "{case}: {proposed:?}");
+        let live_after = data_volume(&rig, "app")["config"]["size"].clone();
+        if effects == 0 {
+            assert_eq!(live_after, live_before, "{case}");
+        } else {
+            assert_eq!(live_after, json!(wanted), "{case}");
+        }
+    }
+}
