@@ -143,7 +143,7 @@ fn native_copy(rig: &Rig, project: &str, fingerprint: &str) {
         rig,
         "POST",
         &format!("/1.0/images?project={project}"),
-        json!({ "source": { "type": "image", "fingerprint": fingerprint }, "profiles": [] }),
+        json!({ "source": { "type": "image", "protocol": "incus", "fingerprint": fingerprint }, "profiles": [] }),
     );
 }
 

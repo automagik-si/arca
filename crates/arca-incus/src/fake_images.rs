@@ -108,6 +108,17 @@ pub(super) fn copy(
             else {
                 return bad(404, "source image missing");
             };
+            // Incus validates the source protocol in the transaction that creates the new image.
+            let proto = source["protocol"].as_str().unwrap_or_default();
+            if !matches!(proto, "incus" | "direct" | "simplestreams" | "oci") {
+                return answered(
+                    shared,
+                    store,
+                    "image",
+                    "POST",
+                    Err((400, format!("Invalid protocol: {proto}"))),
+                );
+            }
             let mut image = original.body.clone();
             image["project"] = json!(home);
             image["aliases"] = json!([]);

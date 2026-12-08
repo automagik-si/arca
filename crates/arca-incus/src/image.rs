@@ -141,7 +141,7 @@ impl ImageWriter {
 
     pub fn copy(&self, properties: &Value) -> Result<Option<String>, IncusError> {
         self.send("POST", &format!("/1.0/images?project={}", self.project), Some(&json!({
-            "source": { "type": "image", "fingerprint": self.fingerprint, "project": SOURCE_PROJECT },
+            "source": { "type": "image", "protocol": "incus", "fingerprint": self.fingerprint, "project": SOURCE_PROJECT },
             "properties": properties, "profiles": [], "public": false, "auto_update": false
         })))
     }
