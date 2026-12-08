@@ -1,15 +1,17 @@
 //! The node's Tailscale OAuth client. Credentials go only to the fixed HTTPS origin.
 use std::time::Duration;
 
+use arca_metrics::rfc3339_ms;
 use reqwest::{RequestBuilder, header::CONTENT_TYPE};
-use serde::{Deserialize, Deserializer};
-use serde_json::json;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
 
 use crate::github_api::Secret;
 
 const TAILSCALE_API: &str = "https://api.tailscale.com/api/v2";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY: usize = 1024 * 1024;
+const CLOCK_SKEW_MS: u64 = 120_000;
 pub(crate) const DEFAULT_TAG: &str = "tag:arca-workspace";
 pub(crate) const DEFAULT_TAILNET: &str = "-";
 
@@ -80,6 +82,34 @@ pub(crate) struct MintedKey {
     pub(crate) expires: String,
 }
 
+impl MintedKey {
+    pub(crate) fn window(&self, minted_at: u64) -> Result<MintWindow, Error> {
+        let expires_at = rfc3339_ms(&self.expires)
+            .filter(|&expires_at| expires_at >= minted_at)
+            .ok_or(Error::Response("minting an auth key"))?;
+        Ok(MintWindow {
+            minted_at,
+            expires_at,
+        })
+    }
+}
+
+/// Both timestamps are Unix milliseconds.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct MintWindow {
+    minted_at: u64,
+    expires_at: u64,
+}
+
+impl MintWindow {
+    fn contains(&self, created: u64) -> bool {
+        (self.minted_at.saturating_sub(CLOCK_SKEW_MS)
+            ..=self.expires_at.saturating_add(CLOCK_SKEW_MS))
+            .contains(&created)
+    }
+}
+
 #[derive(Deserialize)]
 struct Token {
     #[serde(deserialize_with = "read_secret")]
@@ -98,6 +128,8 @@ struct Device {
     #[serde(default)]
     hostname: String,
     tags: Option<Vec<String>>,
+    #[serde(default)]
+    created: Value,
 }
 
 #[derive(Default)]
@@ -173,6 +205,22 @@ impl Client {
         tag: &str,
         instance: &str,
     ) -> Result<MintedKey, Error> {
+        tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            self.mint_key(client_id, client_secret, tailnet, tag, instance),
+        )
+        .await
+        .map_err(|_| Error::Request("minting an auth key"))?
+    }
+
+    async fn mint_key(
+        &self,
+        client_id: &str,
+        client_secret: &Secret,
+        tailnet: &str,
+        tag: &str,
+        instance: &str,
+    ) -> Result<MintedKey, Error> {
         let doing = "minting an auth key";
         let token = self.token(client_id, client_secret).await?;
         let body = json!({
@@ -183,7 +231,7 @@ impl Client {
                 "tags": [tag],
             } } },
             "expirySeconds": 900,
-            "description": format!("arca:{instance}"),
+            "description": key_description(instance),
         });
         let key: MintedKey = response(
             self.http
@@ -221,6 +269,7 @@ impl Client {
         tailnet: &str,
         tag: &str,
         instance: &str,
+        windows: &[MintWindow],
     ) -> Cleanup {
         let mut summary = Cleanup::default();
         // One budget for the whole cleanup, including all matching deletes.
@@ -235,12 +284,18 @@ impl Client {
             .await?;
             let mut complete = true;
             for device in devices.devices {
-                // A matching MagicDNS name alone is insufficient: the device must still report this hostname.
                 if device
                     .tags
                     .as_ref()
                     .is_some_and(|tags| tags.iter().any(|t| t == tag))
                     && device.hostname.eq_ignore_ascii_case(instance)
+                    && device
+                        .created
+                        .as_str()
+                        .and_then(rfc3339_ms)
+                        .is_some_and(|created| {
+                            windows.iter().any(|window| window.contains(created))
+                        })
                 {
                     if !id_ok(&device.id) {
                         complete = false;
@@ -265,6 +320,14 @@ impl Client {
         );
         summary
     }
+}
+
+fn key_description(instance: &str) -> String {
+    instance
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-'))
+        .take(50)
+        .collect()
 }
 
 fn id_ok(id: &str) -> bool {
@@ -308,6 +371,23 @@ async fn response<T: serde::de::DeserializeOwned>(
 mod tests {
     use super::*;
     use axum::{Router, body::Body, http::StatusCode, response::Response, routing::post};
+
+    #[test]
+    fn key_description_preserves_the_longest_tenant_instance_and_filters_other_input() {
+        let instance = crate::service::instance_name(Some("abcdefgh"), &"a".repeat(40));
+        let description = key_description(&instance);
+        assert_eq!(description.len(), 49);
+        assert_eq!(description, instance);
+        assert!(
+            regex::Regex::new(r"^[A-Za-z0-9 -]{1,50}$")
+                .unwrap()
+                .is_match(&description)
+        );
+        assert_eq!(
+            key_description(&format!("é:A-b {}", "c".repeat(60))),
+            format!("A-b {}", "c".repeat(46))
+        );
+    }
 
     #[test]
     fn validates_configuration_at_path_and_tag_boundaries() {

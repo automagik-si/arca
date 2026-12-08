@@ -20,7 +20,7 @@ use crate::{
     handlers::secret_dir,
     local_onboard::atomic_private,
     service::ServiceConfig,
-    tailscale_api::{self, Client, MintedKey},
+    tailscale_api::{self, Client, MintWindow, MintedKey},
 };
 
 // A name that the service entry and provider secret reference grammars cannot name.
@@ -30,6 +30,7 @@ const METADATA_FILE: &str = "tailscale-oauth.json";
 const MINTED_FILE: &str = "tailscale-minted.json";
 const MAX_OAUTH_FILE: usize = 8192;
 const MAX_MINTED_FILE: usize = 4 * 1024 * 1024;
+const MAX_MINT_WINDOWS: usize = 16;
 pub(crate) const DEFAULT_KEY: &str = "TAILSCALE_AUTHKEY";
 
 #[derive(Deserialize)]
@@ -76,6 +77,19 @@ struct MintRecord {
     tailnet: String,
     default_tailnet_client: Option<String>,
     minted_at: u64,
+    // Older records have no expiration and cannot authorize a device deletion.
+    #[serde(default)]
+    windows: Vec<MintWindow>,
+}
+
+impl MintRecord {
+    fn matches(&self, service: &ServiceConfig, service_id: &str, oauth: &OAuth) -> bool {
+        self.service_id == service_id
+            && self.instance == service.instance
+            && self.tag == oauth.tag
+            && self.tailnet == oauth.tailnet
+            && self.default_tailnet_client == oauth.default_tailnet_client()
+    }
 }
 
 type MintRecords = BTreeMap<String, MintRecord>;
@@ -398,6 +412,7 @@ impl Mint {
         key: &str,
         now: u64,
     ) -> Result<(String, Value), CallError> {
+        let window = self.key.window(now).map_err(api_error)?;
         let owner = service.entry_id();
         let dir = secret_dir(cfg, &owner)?;
         let value = self.key.key.expose();
@@ -412,6 +427,15 @@ impl Mint {
             }
         };
         let tenant = service.tenant.as_ref().map(|t| t.id.clone());
+        let mut windows = self
+            .records
+            .remove(&owner)
+            .filter(|record| record.matches(service, &service_id, &self.oauth))
+            .map(|record| record.windows)
+            .unwrap_or_default();
+        windows.push(window);
+        let excess = windows.len().saturating_sub(MAX_MINT_WINDOWS);
+        windows.drain(..excess);
         self.records.insert(
             owner.clone(),
             MintRecord {
@@ -424,6 +448,7 @@ impl Mint {
                 tailnet: self.oauth.tailnet.clone(),
                 default_tailnet_client: self.oauth.default_tailnet_client(),
                 minted_at: now,
+                windows,
             },
         );
         if write_records(&cfg.state_dir, &self.records).is_err() {
@@ -459,12 +484,7 @@ pub(crate) fn cleanup(
     let record = records.remove(&service.entry_id())?;
     let attempt = || {
         let oauth = read_oauth(cfg).ok()??;
-        if record.service_id != service_id
-            || record.instance != service.instance
-            || record.tag != oauth.tag
-            || record.tailnet != oauth.tailnet
-            || record.default_tailnet_client != oauth.default_tailnet_client()
-        {
+        if !record.matches(service, service_id, &oauth) || record.windows.is_empty() {
             return None;
         }
         let client = client(api).ok()?;
@@ -474,6 +494,7 @@ pub(crate) fn cleanup(
             &oauth.tailnet,
             &oauth.tag,
             &service.instance,
+            &record.windows,
         )))
     };
     let summary = attempt().unwrap_or_default();

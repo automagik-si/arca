@@ -6,7 +6,10 @@ use std::{
     net::{Ipv4Addr, TcpListener},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use arca::{
@@ -54,6 +57,7 @@ struct Replies {
     token_error: Option<StatusCode>,
     mint_error: Option<StatusCode>,
     list_error: Option<StatusCode>,
+    expires: Option<String>,
     devices: Vec<Value>,
     requests: Vec<Request>,
 }
@@ -130,10 +134,25 @@ async fn mock_request(
     };
     match (method, path) {
         (Method::POST, "/oauth/token") => reply(state.token_error, json!({"access_token": ACCESS})),
-        (Method::POST, "/tailnet/-/keys") => reply(
-            state.mint_error,
-            json!({"id":"fixture-key-id", "key": KEY, "expires": EXPIRY}),
-        ),
+        (Method::POST, "/tailnet/-/keys") => {
+            let valid = serde_json::from_slice::<Value>(&state.requests.last().unwrap().body)
+                .ok()
+                .and_then(|body| body["description"].as_str().map(str::to_owned))
+                .is_some_and(|description| {
+                    description.len() <= 50
+                        && description
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-'))
+                });
+            if !valid {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let expires = state.expires.as_deref().unwrap_or(EXPIRY);
+            reply(
+                state.mint_error,
+                json!({"id":"fixture-key-id", "key":KEY, "expires":expires}),
+            )
+        }
         (Method::GET, "/tailnet/-/devices") => {
             reply(state.list_error, json!({"devices":state.devices}))
         }
@@ -153,10 +172,12 @@ fn runtime() -> tokio::runtime::Runtime {
 
 struct Rig {
     server: Arc<Server>,
+    kernel: Arc<Mutex<Kernel>>,
     runtime: tokio::runtime::Runtime,
     key: common::SkKey,
     _incus: FakeIncus,
     scratch: common::Scratch,
+    now: Arc<AtomicU64>,
 }
 
 impl Rig {
@@ -227,7 +248,11 @@ impl Rig {
             )
             .unwrap(),
         ));
-        let clock: arca::handlers::Clock = Arc::new(|| common::NOW);
+        let now = Arc::new(AtomicU64::new(common::NOW));
+        let clock: arca::handlers::Clock = {
+            let now = now.clone();
+            Arc::new(move || now.load(Ordering::Relaxed))
+        };
         let dir = scratch.dir.join("tokens");
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -241,16 +266,18 @@ impl Rig {
         )
         .into_iter()
         .chain(tailscale_oauth_handlers(&kernel, cfg.clone()))
-        .chain(tenant_handlers(kernel, clock, cfg))
+        .chain(tenant_handlers(kernel.clone(), clock, cfg))
         {
             server = server.handle(verb, handler);
         }
         let rig = Self {
             server: Arc::new(server),
+            kernel,
             runtime: runtime(),
             key,
             _incus: incus,
             scratch,
+            now,
         };
         rig.write_template(
             "vm",
@@ -288,6 +315,10 @@ impl Rig {
         args: Value,
     ) -> Result<Value, arca_mcp::CallError> {
         let request = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name,"arguments":args}});
+        self.dispatch(caller, request)
+    }
+
+    fn dispatch(&self, caller: &Caller, request: Value) -> Result<Value, arca_mcp::CallError> {
         let reply = self
             .runtime
             .block_on(arca_mcp::jsonrpc::dispatch(
@@ -330,9 +361,11 @@ impl Rig {
             }
             None => name.to_owned(),
         };
+        let now = self.now.load(Ordering::Relaxed);
         let statement = canonical_json(&json!({
             "host": common::HOST, "action":"delete", "target":target, "paramsDigest":params_digest(&args).unwrap(),
-            "issuedAt":"2026-10-30T12:00:00.000Z", "expiresAt":"2026-10-30T12:05:00.000Z",
+            "issuedAt":arca_runners::time::format_rfc3339(now),
+            "expiresAt":arca_runners::time::format_rfc3339(now + 300_000),
             "nonce":nonce.to_string().repeat(64)
         })).unwrap();
         args["approval"] = json!(common::approve_statement(&self.key, &statement));
@@ -432,7 +465,7 @@ fn assert_mint_requests(requests: &[Request], instance: &str) {
             "capabilities":{"devices":{"create":{
                 "reusable":false, "ephemeral":false, "preauthorized":true, "tags":[TAG]
             }}},
-            "expirySeconds":900, "description":format!("arca:{instance}")
+            "expirySeconds":900, "description":instance
         })
     );
 }
@@ -523,21 +556,16 @@ fn oauth_is_write_only_private_and_refuses_unsafe_input_or_files() {
 }
 
 #[test]
-fn mint_stores_only_private_keys_for_the_node_service_and_bound_tenant_vm() {
+fn node_doctor_mints_into_node_and_tenant_vm_private_stores() {
     let mock = Mock::start();
     let rig = Rig::new(&mock);
     let tenant = "a".repeat(8);
-    let other = "b".repeat(8);
-    let mut cloud = caller(Scope::Doctor);
-    cloud.limits.tenant = Some(tenant.clone());
-    cloud.tools = Some(vec!["tailscale_key_mint".into()]);
+    let name = "a".repeat(40);
     let mut creator = caller(Scope::Doctor);
     creator.tools = Some(vec!["tenant_create".into()]);
-    for id in [&tenant, &other] {
-        answer(rig.rpc(&creator, "tenant_create", json!({"id":id})));
-    }
+    answer(rig.rpc(&creator, "tenant_create", json!({"id":tenant})));
     rig.create("demo", None);
-    rig.create("demo", Some(&tenant));
+    rig.create(&name, Some(&tenant));
     refused(
         rig.call("tailscale_key_mint", json!({"name":"demo"})),
         "tailscale_unconfigured",
@@ -554,14 +582,6 @@ fn mint_stores_only_private_keys_for_the_node_service_and_bound_tenant_vm() {
         "refused",
     );
     rig.set_oauth();
-    refused(
-        rig.rpc(
-            &cloud,
-            "tailscale_key_mint",
-            json!({"name":"demo","tenant":other}),
-        ),
-        "OutsideTokenTenant",
-    );
     assert!(mock.requests().is_empty());
     let expected = json!({
         "ok":true, "service":"demo", "instance":"demo", "secretKey":SECRET_NAME,
@@ -577,21 +597,124 @@ fn mint_stores_only_private_keys_for_the_node_service_and_bound_tenant_vm() {
     assert_mint_requests(&mock.requests(), "demo");
 
     let mut expected = expected;
-    let instance = service::instance_name(Some(&tenant), "demo");
+    let instance = service::instance_name(Some(&tenant), &name);
+    expected["service"] = json!(name);
     expected["instance"] = json!(instance);
     expected["tenant"] = json!(tenant);
     assert_eq!(
-        answer(rig.rpc(&cloud, "tailscale_key_mint", json!({"name":"demo"}))),
+        answer(rig.call("tailscale_key_mint", json!({"name":name,"tenant":tenant}))),
         expected
     );
     assert_mint_requests(&mock.requests(), &instance);
 
     let paths = [
         read_key(&rig.secrets(None, "demo")),
-        read_key(&rig.secrets(Some(&tenant), "demo")),
+        read_key(&rig.secrets(Some(&tenant), &name)),
     ];
     assert_eq!(mode(&rig.scratch.dir.join("tailscale-minted.json")), 0o600);
     assert_private_tree(&rig.scratch.dir, &paths);
+}
+
+#[test]
+fn tenant_doctor_cannot_list_or_call_tailscale_key_mint() {
+    let mock = Mock::start();
+    let rig = Rig::new(&mock);
+    let tenant = "aaaaaaaa";
+    let mut creator = caller(Scope::Doctor);
+    creator.tools = Some(vec!["tenant_create".into()]);
+    answer(rig.rpc(&creator, "tenant_create", json!({"id":tenant})));
+    rig.create("demo", Some(tenant));
+    rig.set_oauth();
+
+    let mut customer = caller(Scope::Doctor);
+    customer.limits.tenant = Some(tenant.into());
+    customer.tools = Some(vec!["service_list".into(), "tailscale_key_mint".into()]);
+    let reply = rig
+        .dispatch(
+            &customer,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .unwrap();
+    let names: Vec<_> = reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["service_list"]);
+    for args in [
+        json!({"name":"demo"}),
+        json!({"name":"demo","tenant":tenant}),
+    ] {
+        refused(
+            rig.rpc(&customer, "tailscale_key_mint", args),
+            "OutsideTokenTenant",
+        );
+    }
+    assert!(mock.requests().is_empty());
+    assert!(!rig.secrets(Some(tenant), "demo").exists());
+}
+
+#[test]
+fn container_mint_accepts_a_direct_env_reference_but_refuses_combined_values_and_exports() {
+    let mock = Mock::start();
+    let rig = Rig::new(&mock);
+    rig.set_oauth();
+    let pattern = format!("{{{{secret:{SECRET_NAME}}}}}");
+    for (name, env, exported, refusal) in [
+        ("direct", pattern.clone(), false, None),
+        (
+            "combined",
+            format!("prefix-{pattern}"),
+            false,
+            Some("the template must use the Tailscale key by itself"),
+        ),
+        (
+            "exported",
+            pattern.clone(),
+            true,
+            Some("the template must keep the Tailscale key in this service"),
+        ),
+    ] {
+        let mut template = json!({
+            "name":name, "kind":"oci", "image":"docker.io/library/app",
+            "digest":format!("sha256:{}", "a".repeat(64)), "ports":[8080],
+            "secrets":[SECRET_NAME], "env":{"TS_AUTHKEY":env}
+        });
+        if exported {
+            template["provides"] = json!({"env":{"TS_AUTHKEY":pattern}});
+        }
+        rig.write_template(name, template);
+        answer(rig.call(
+            "service_create",
+            json!({"name":name,"template":name,"start":false}),
+        ));
+        let reply = rig.call("tailscale_key_mint", json!({"name":name}));
+        if let Some(message) = refusal {
+            assert!(reply.to_string().contains(message), "{reply}");
+            assert!(mock.requests().is_empty());
+            assert!(!rig.secrets(None, name).exists());
+        } else {
+            assert_eq!(answer(reply)["secretKey"], SECRET_NAME);
+            assert_mint_requests(&mock.requests(), name);
+            let path = read_key(&rig.secrets(None, name));
+            let reference = format!(
+                "arca-secret:service-{name}/{}",
+                path.file_name().unwrap().to_str().unwrap()
+            );
+            let kernel = rig.kernel.lock().unwrap();
+            let id = service::entry_id(None, name);
+            let entry = kernel
+                .entries()
+                .iter()
+                .find(|entry| entry.id.0 == id)
+                .unwrap();
+            let config: service::ServiceConfig =
+                serde_json::from_value(entry.config.clone()).unwrap();
+            assert_eq!(config.environment["TS_AUTHKEY"], reference);
+            assert_eq!(config.secret_refs[SECRET_NAME], reference);
+        }
+    }
 }
 
 #[test]
@@ -621,19 +744,27 @@ fn api_failures_do_not_expose_credentials_or_store_a_key() {
 }
 
 #[test]
-fn removal_only_deletes_devices_with_both_the_tag_and_the_instance_hostname() {
+fn removal_requires_the_tag_hostname_and_creation_time_in_the_mint_window() {
     let mock = Mock::start();
     let rig = Rig::new(&mock);
     rig.set_oauth();
     rig.create("demo", None);
     answer(rig.call("tailscale_key_mint", json!({"name":"demo"})));
     mock.requests();
+    let inside = "2026-10-30T12:01:00.123456789Z";
     mock.state.lock().unwrap().devices = vec![
-        json!({"id":"matching", "hostname":"DEMO", "name":"demo.invalid", "tags":[TAG]}),
-        json!({"id":"untagged", "hostname":"demo", "tags":null}),
-        json!({"id":"other-tag", "hostname":"demo", "tags":[format!("{TAG}-other")]}),
-        json!({"id":"other-host", "hostname":"other", "name":"demo.invalid", "tags":[TAG]}),
-        json!({"id":"missing-host", "name":"demo.invalid", "tags":[TAG]}),
+        json!({"id":"matching", "hostname":"DEMO", "tags":[TAG], "created":inside}),
+        json!({"id":"early-skew", "hostname":"demo", "tags":[TAG], "created":"2026-10-30T12:58:00+01:00"}),
+        json!({"id":"late-skew", "hostname":"demo", "tags":[TAG], "created":"2026-10-30T12:17:00Z"}),
+        json!({"id":"other-node-early", "hostname":"demo", "tags":[TAG], "created":"2026-10-30T11:57:59.999Z"}),
+        json!({"id":"other-node-late", "hostname":"demo", "tags":[TAG], "created":"2026-10-30T12:17:00.001Z"}),
+        json!({"id":"missing-time", "hostname":"demo", "tags":[TAG]}),
+        json!({"id":"bad-time", "hostname":"demo", "tags":[TAG], "created":"2026-10-32T12:01:00Z"}),
+        json!({"id":"wrong-type", "hostname":"demo", "tags":[TAG], "created":common::NOW}),
+        json!({"id":"untagged", "hostname":"demo", "tags":null, "created":inside}),
+        json!({"id":"other-tag", "hostname":"demo", "tags":[format!("{TAG}-other")], "created":inside}),
+        json!({"id":"other-host", "hostname":"other", "name":"demo.invalid", "tags":[TAG], "created":inside}),
+        json!({"id":"missing-host", "name":"demo.invalid", "tags":[TAG], "created":inside}),
     ];
     let reply = rig.remove("demo", None, 'a');
     let paths = mock
@@ -646,14 +777,118 @@ fn removal_only_deletes_devices_with_both_the_tag_and_the_instance_hostname() {
         [
             (Method::POST, "/oauth/token".into()),
             (Method::GET, "/tailnet/-/devices".into()),
-            (Method::DELETE, "/device/matching".into())
+            (Method::DELETE, "/device/matching".into()),
+            (Method::DELETE, "/device/early-skew".into()),
+            (Method::DELETE, "/device/late-skew".into()),
         ]
     );
     assert_eq!(
         reply,
-        json!({"removed":true, "tailscaleCleanup":{"deleted":1, "complete":true}})
+        json!({"removed":true, "tailscaleCleanup":{"deleted":3, "complete":true}})
     );
     assert!(!rig.secrets(None, "demo").exists());
+    assert_ledger_empty(&rig);
+}
+
+#[test]
+fn removal_uses_the_last_sixteen_mint_windows_for_the_same_service() {
+    let mock = Mock::start();
+    let rig = Rig::new(&mock);
+    rig.set_oauth();
+    rig.create("demo", None);
+    rig.create("other", None);
+    let window_start = |mint: u64| common::NOW + mint * 3_600_000;
+    for mint in 0..18 {
+        let now = window_start(mint);
+        rig.now.store(now, Ordering::Relaxed);
+        mock.state.lock().unwrap().expires =
+            Some(arca_runners::time::format_rfc3339(now + 900_000));
+        let name = if mint < 17 { "demo" } else { "other" };
+        answer(rig.call("tailscale_key_mint", json!({"name":name})));
+    }
+    mock.requests();
+    let records = ledger(&rig);
+    let windows = records["service-demo"]["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 16);
+    assert_eq!(
+        windows[0],
+        json!({"mintedAt":window_start(1), "expiresAt":window_start(1) + 900_000})
+    );
+    assert_eq!(windows[15]["mintedAt"], window_start(16));
+    mock.state.lock().unwrap().devices = [
+        ("evicted", 0),
+        ("earlier", 1),
+        ("latest", 16),
+        ("other-service", 17),
+    ]
+    .into_iter()
+    .map(|(id, mint)| {
+        json!({"id":id,"hostname":"demo","tags":[TAG],
+            "created":arca_runners::time::format_rfc3339(window_start(mint) + 60_000)
+        })
+    })
+    .collect();
+    assert_eq!(
+        rig.remove("demo", None, 'a'),
+        json!({"removed":true,"tailscaleCleanup":{"deleted":2,"complete":true}})
+    );
+    let deleted: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == Method::DELETE)
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(deleted, ["/device/earlier", "/device/latest"]);
+    assert_eq!(
+        ledger(&rig),
+        json!({"service-other":records["service-other"]})
+    );
+}
+
+#[test]
+fn removal_skips_cleanup_when_the_default_tailnet_client_changes() {
+    let mock = Mock::start();
+    let rig = Rig::new(&mock);
+    rig.set_oauth();
+    rig.create("demo", None);
+    answer(rig.call("tailscale_key_mint", json!({"name":"demo"})));
+    mock.requests();
+    answer(rig.call(
+        "tailscale_oauth_set",
+        json!({"clientId":"fixture-client-b","clientSecret":CLIENT_SECRET,"tailnet":"-"}),
+    ));
+    let result = rig.remove("demo", None, 'a');
+    assert!(mock.requests().is_empty());
+    assert_eq!(
+        result,
+        json!({"removed":true,"tailscaleCleanup":{"deleted":0,"complete":false}})
+    );
+    assert_ledger_empty(&rig);
+}
+
+#[test]
+fn removal_skips_legacy_records_without_mint_windows() {
+    let mock = Mock::start();
+    let rig = Rig::new(&mock);
+    rig.set_oauth();
+    rig.create("demo", None);
+    answer(rig.call("tailscale_key_mint", json!({"name":"demo"})));
+    mock.requests();
+    let mut records = ledger(&rig);
+    records["service-demo"]
+        .as_object_mut()
+        .unwrap()
+        .remove("windows");
+    fs::write(
+        rig.scratch.dir.join("tailscale-minted.json"),
+        records.to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        rig.remove("demo", None, 'a'),
+        json!({"removed":true, "tailscaleCleanup":{"deleted":0,"complete":false}})
+    );
+    assert!(mock.requests().is_empty());
     assert_ledger_empty(&rig);
 }
 
@@ -678,8 +913,10 @@ fn a_tailscale_api_error_does_not_fail_removal_and_the_record_is_forgotten() {
 }
 
 fn assert_ledger_empty(rig: &Rig) {
-    let records: Value =
-        serde_json::from_slice(&fs::read(rig.scratch.dir.join("tailscale-minted.json")).unwrap())
-            .unwrap();
-    assert_eq!(records, json!({}));
+    assert_eq!(ledger(rig), json!({}));
+}
+
+fn ledger(rig: &Rig) -> Value {
+    serde_json::from_slice(&fs::read(rig.scratch.dir.join("tailscale-minted.json")).unwrap())
+        .unwrap()
 }

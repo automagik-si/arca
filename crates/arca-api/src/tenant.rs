@@ -8,7 +8,7 @@ use crate::Verb;
 pub const OUTSIDE_TENANT: &str = "OutsideTokenTenant";
 
 /// The reviewed verbs that accept a tenant. A new verb is refused until it is reviewed here too.
-const TENANT_VERBS: [&str; 22] = [
+const TENANT_VERBS: [&str; 21] = [
     "service_create",
     "service_list",
     "service_status",
@@ -20,7 +20,6 @@ const TENANT_VERBS: [&str; 22] = [
     "service_connect",
     "service_disconnect",
     "service_secret_set",
-    "tailscale_key_mint",
     "service_labels_set",
     "snapshot_create",
     "snapshot_list",

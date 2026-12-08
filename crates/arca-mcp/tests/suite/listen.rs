@@ -276,6 +276,7 @@ fn a_viewer_on_the_loopback_listener_lists_only_its_tools() {
             "function_list",
             "function_runs",
             "registry_list",
+            "tailscale_oauth_status",
             "instance_move_preflight",
             "instance_move_plan",
             "instance_move_status",
@@ -1211,7 +1212,7 @@ fn serve_services_refuses_a_path_or_a_directory_another_user_could_take() {
     // A directory that a group or others may write to: another user could put a socket of its own at the path while
     // the server is down, and be sent a service's token.
     for mode in [0o770, 0o707, 0o777] {
-        let scratch = Scratch::new("services-open");
+        let scratch = Scratch::for_services_socket("services-open");
         fs::set_permissions(scratch.path(), Permissions::from_mode(mode))
             .expect("open the directory");
         let path = scratch.at("services.sock");
@@ -1224,7 +1225,7 @@ fn serve_services_refuses_a_path_or_a_directory_another_user_could_take() {
     }
     // A directory above the socket's own that a group or others may write to: whoever can rename the socket's
     // directory can put another in its place. Reaching the directory through a symlink changes nothing.
-    let scratch = Scratch::new("services-above");
+    let scratch = Scratch::for_services_socket("services-above");
     let loose = scratch.at("loose");
     let inner = loose.join("inner");
     fs::create_dir_all(&inner).expect("the directories");
@@ -1268,7 +1269,7 @@ fn serve_services_refuses_a_path_or_a_directory_another_user_could_take() {
 /// are not there.
 #[test]
 fn the_services_socket_gives_its_peer_only_what_the_token_gives_and_serves_no_approval_page() {
-    let scratch = Scratch::new("services");
+    let scratch = Scratch::for_services_socket("services");
     let tools = vec!["plan_list".to_string(), "action_propose".to_string()];
     let (listed, text) = arca_mcp::mint_with_tools(Scope::Doctor, Some(&tools));
     let hashes = scratch.at("tokens");
