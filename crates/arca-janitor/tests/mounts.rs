@@ -127,15 +127,16 @@ fn main() {
         return;
     }
 
-    // The libtest arguments cargo passes on: name filters, --exact, --list, --skip; the rest is ignored.
+    // The libtest arguments cargo and nextest pass on: name filters, --exact, --list, --ignored, --skip; the rest is ignored.
     let mut filters = Vec::new();
     let mut skips = Vec::new();
-    let (mut exact, mut list) = (false, false);
+    let (mut exact, mut list, mut ignored_only) = (false, false, false);
     let mut rest = args.iter();
     while let Some(a) = rest.next() {
         match a.as_str() {
             "--exact" => exact = true,
             "--list" => list = true,
+            "--ignored" => ignored_only = true,
             "--skip" => skips.extend(rest.next().cloned()),
             "--test-threads" | "--format" | "--color" | "--logfile" | "-Z" => {
                 rest.next();
@@ -158,14 +159,25 @@ fn main() {
         .collect();
     let filtered = CASES.len() - selected.len();
     if list {
-        for c in &selected {
-            println!("{}: test", c.name);
+        // Under libtest / cargo-nextest, `--list --ignored` lists only cases that will be skipped.
+        // Report these cases as ignored only when user namespaces are unavailable, so hosts with
+        // namespaces run them under nextest and hosts without namespaces still skip them instead of
+        // reporting a false pass.
+        if !ignored_only || !namespaces_work() {
+            for c in &selected {
+                println!("{}: test", c.name);
+            }
         }
         return;
     }
 
     let start = Instant::now();
     let ns = namespaces_work();
+    let (selected, filtered) = if ignored_only && ns {
+        (Vec::new(), CASES.len())
+    } else {
+        (selected, filtered)
+    };
     println!("\nrunning {} tests", selected.len());
     let (mut passed, mut ignored) = (0, 0);
     let mut failed = Vec::new();

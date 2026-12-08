@@ -3110,8 +3110,8 @@ const REFUSED: [(&str, &str); 60] = [
     ("a tag in a line", "CHANGELOG.md gains a line with a <"),
 ];
 
-fn assert_publish_refused(twist: &str, words: &str) {
-    let lab = Lab::new("twist");
+fn assert_publish_refused(tag: &str, twist: &str, words: &str) {
+    let lab = Lab::new(tag);
     let before = lab.remote(&["rev-parse", "dev"]);
     lab.hand_over("0.8.0", twist);
     let (_, check) = lab.check("cut", "0.8.0");
@@ -3134,12 +3134,14 @@ fn assert_publish_refused(twist: &str, words: &str) {
 const REFUSED_SHARDS: usize = 8;
 
 fn assert_refused_shard(shard: usize) {
+    let tag = format!("twist-{shard}");
     for &(twist, words) in REFUSED.iter().skip(shard).step_by(REFUSED_SHARDS) {
-        assert_publish_refused(twist, words);
+        assert_publish_refused(&tag, twist, words);
     }
 }
 
-fn assert_node_package_refused(package: &str) {
+fn assert_node_package_refused(idx: usize, package: &str) {
+    let tag = format!("pkg-{idx}");
     for (twist, words) in [
         (
             "a file turned into a submodule entry",
@@ -3154,9 +3156,10 @@ fn assert_node_package_refused(package: &str) {
             "does not change exactly the eight files",
         ),
     ] {
-        assert_publish_refused(&format!("{package}: {twist}"), words);
+        assert_publish_refused(&tag, &format!("{package}: {twist}"), words);
     }
     assert_publish_refused(
+        &tag,
         &format!("{package}: a script changed"),
         &format!("{package}/package.json changes something other than its version line"),
     );
@@ -3166,6 +3169,7 @@ fn assert_node_package_refused(package: &str) {
         "a dependency's lock version",
     ] {
         assert_publish_refused(
+            &tag,
             &format!("{package}: {twist}"),
             &format!(
                 "{package}/package-lock.json changes something other than its two version lines"
@@ -3218,12 +3222,12 @@ const _: () = assert!(NODE_PACKAGES.len() == 2);
 
 #[test]
 fn the_publishing_job_refuses_node_package_twists_arca_ui() {
-    assert_node_package_refused(NODE_PACKAGES[0].0);
+    assert_node_package_refused(0, NODE_PACKAGES[0].0);
 }
 
 #[test]
 fn the_publishing_job_refuses_node_package_twists_arca_dsh() {
-    assert_node_package_refused(NODE_PACKAGES[1].0);
+    assert_node_package_refused(1, NODE_PACKAGES[1].0);
 }
 
 #[test]

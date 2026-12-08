@@ -115,8 +115,8 @@ jobs:
           # Compute changed paths; fail-open to all suites if git diff fails or returns empty.
           changed=""
           if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
-            changed=$(git -c core.quotepath=false diff --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null \
-              || git -c core.quotepath=false diff --name-only "$BASE_SHA..$HEAD_SHA" 2>/dev/null \
+            changed=$(git -c core.quotepath=false diff --no-renames --no-ext-diff --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null \
+              || git -c core.quotepath=false diff --no-renames --no-ext-diff --name-only "$BASE_SHA..$HEAD_SHA" 2>/dev/null \
               || true)
           fi
           if [ -z "$changed" ]; then

@@ -847,8 +847,10 @@ mod size_estimate {
                     ])
                     .expect("the series is inserted");
             }
-            // Insert the exact same 125 * (10_080 + 2_160) rows via set-based SQL CTEs inside the
-            // transaction so we measure identical SQLite B-tree storage without 1.53M FFI crossings.
+            // Insert the exact same 1,530,000 rows, values, and timestamps (125 * (10_080 + 2_160))
+            // via set-based SQL CTEs inside the transaction without 1.53M FFI crossings. Separating
+            // tier 1 and tier 2 inserts changes B-tree page fill slightly (~70 MiB vs the 128 MiB
+            // ceiling) while keeping the size measurement conservative.
             tx.execute(
                 "WITH RECURSIVE
                    s(id) AS (VALUES(1) UNION ALL SELECT id + 1 FROM s WHERE id < ?1),
