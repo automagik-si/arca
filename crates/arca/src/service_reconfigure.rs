@@ -429,108 +429,72 @@ pub(super) fn plan(
             changes.insert("limits".into(), Value::Object(limit_changes.clone()));
         }
         let mut data_changed = false;
-        match (&config.data, &template.data) {
-            (None, None) => {}
-            (None, Some(_)) => {
-                return Err(service_refused(format!(
-                    "{verb} service {name}: cannot add a data volume to an existing service. Nothing was changed"
-                )));
-            }
-            (Some(_), None) => {
-                return Err(service_refused(format!(
-                    "{verb} service {name}: cannot remove a service's data volume. Nothing was changed"
-                )));
-            }
-            (Some(held), Some(wanted)) => {
-                if held.path != wanted.path || held.uid != wanted.uid || held.gid != wanted.gid {
+        // Preserve base behavior for legacy services, structural data mismatches, and uncapped
+        // records: leave `next.data` untouched with no refusal and no live volume GET so unrelated
+        // reconfigures (env, limits, ports, secrets, etc.) keep working.
+        if let (Some(held), Some(wanted)) = (&config.data, &template.data)
+            && held.path == wanted.path
+            && held.uid == wanted.uid
+            && held.gid == wanted.gid
+            && let Some(rec_str) = held.size.as_deref()
+        {
+            match wanted.size.as_deref() {
+                None => {
                     return Err(service_refused(format!(
-                        "{verb} service {name}: cannot change a data volume's path, uid or gid (only growing data.size is supported). Nothing was changed"
+                        "{verb} service {name}: cannot clear data volume size. Nothing was changed"
                     )));
                 }
-                match (held.size.as_deref(), wanted.size.as_deref()) {
-                    (None, None) => {}
-                    (Some(_), None) => {
+                Some(target_str) => {
+                    let target_bytes = crate::service::size_bytes(target_str)
+                        .filter(|bytes| *bytes > 0)
+                        .ok_or_else(|| {
+                            service_refused(format!(
+                                "{verb} service {name}: invalid data volume size {target_str:?}. Nothing was changed"
+                            ))
+                        })?;
+                    let rec_bytes = crate::service::size_bytes(rec_str)
+                        .filter(|bytes| *bytes > 0)
+                        .ok_or_else(|| {
+                            service_refused(format!(
+                                "{verb} service {name}: current data volume size {rec_str:?} is unreadable. Nothing was changed"
+                            ))
+                        })?;
+                    if target_bytes < rec_bytes {
                         return Err(service_refused(format!(
-                            "{verb} service {name}: cannot clear data volume size. Nothing was changed"
+                            "{verb} service {name}: data volume can only grow, never shrink (current {rec_str}, requested {target_str}). Nothing was changed"
                         )));
                     }
-                    (_, Some(target_str)) => {
-                        let target_bytes = crate::service::size_bytes(target_str)
+                    // Only read the live Incus volume when the template strictly grows past the
+                    // recorded size: equal-byte spellings and unchanged sizes are a no-op with
+                    // zero live GET, so unrelated reconfigures after an out-of-band grow succeed.
+                    if target_bytes > rec_bytes {
+                        let live_str = read_live_volume_size(node, config, verb)?.ok_or_else(|| {
+                            service_refused(format!(
+                                "{verb} service {name}: live data volume has no explicit size, so Arca cannot safely verify it before growing. Nothing was changed"
+                            ))
+                        })?;
+                        let live_bytes = crate::service::size_bytes(&live_str)
                             .filter(|bytes| *bytes > 0)
                             .ok_or_else(|| {
                                 service_refused(format!(
-                                    "{verb} service {name}: invalid data volume size {target_str:?}. Nothing was changed"
+                                    "{verb} service {name}: live data volume size {live_str:?} is unreadable. Nothing was changed"
                                 ))
                             })?;
-                        let record_bytes = held
-                            .size
-                            .as_deref()
-                            .map(|size| {
-                                crate::service::size_bytes(size)
-                                    .filter(|bytes| *bytes > 0)
-                                    .ok_or_else(|| {
-                                        service_refused(format!(
-                                            "{verb} service {name}: current data volume size {size:?} is unreadable. Nothing was changed"
-                                        ))
-                                    })
-                            })
-                            .transpose()?;
-                        let live_size = read_live_volume_size(node, config, verb)?;
-                        let live_bytes = live_size
-                            .as_deref()
-                            .map(|size| {
-                                crate::service::size_bytes(size)
-                                    .filter(|bytes| *bytes > 0)
-                                    .ok_or_else(|| {
-                                        service_refused(format!(
-                                            "{verb} service {name}: live data volume size {size:?} is unreadable. Nothing was changed"
-                                        ))
-                                    })
-                            })
-                            .transpose()?;
-                        let current_bytes = match (live_bytes, record_bytes) {
-                            (Some(live), Some(record)) => Some(live.max(record)),
-                            (Some(live), None) => Some(live),
-                            (None, Some(record)) => Some(record),
-                            (None, None) => None,
-                        };
-                        if let Some(current) = current_bytes
-                            && target_bytes < current
-                        {
-                            let current_label = match (live_bytes, record_bytes) {
-                                (Some(live), Some(record)) if live >= record => {
-                                    live_size.as_deref().unwrap_or("unknown")
-                                }
-                                (Some(_), None) => live_size.as_deref().unwrap_or("unknown"),
-                                _ => held.size.as_deref().unwrap_or("unknown"),
-                            };
+                        if target_bytes < live_bytes {
                             return Err(service_refused(format!(
-                                "{verb} service {name}: data volume can only grow, never shrink (current {current_label}, requested {target_str}). Nothing was changed"
+                                "{verb} service {name}: data volume can only grow, never shrink (current {live_str}, requested {target_str}). Nothing was changed"
                             )));
                         }
-                        let needs_change = match current_bytes {
-                            None => true,
-                            Some(current) => {
-                                target_bytes > current
-                                    || record_bytes != Some(target_bytes)
-                                    || live_bytes.is_some_and(|live| live < target_bytes)
-                            }
+                        let mut next_data = held.clone();
+                        next_data.size = Some(target_str.to_string());
+                        next.data = Some(next_data);
+                        let change = if target_bytes == live_bytes {
+                            json!({ "from": rec_str, "to": target_str, "sync": true })
+                        } else {
+                            json!({ "from": rec_str, "to": target_str })
                         };
-                        if needs_change {
-                            let from = if record_bytes != Some(target_bytes) {
-                                held.size.as_deref()
-                            } else {
-                                live_size.as_deref()
-                            };
-                            let mut next_data = held.clone();
-                            next_data.size = Some(target_str.to_string());
-                            next.data = Some(next_data);
-                            changes.insert(
-                                "dataSize".into(),
-                                json!({ "from": from, "to": target_str }),
-                            );
-                            data_changed = true;
-                        }
+                        changes.insert("dataSize".into(), change);
+                        data_changed = true;
                     }
                 }
             }
@@ -946,59 +910,51 @@ impl ServiceHandler {
     /// Puts the planned fields of `old` back into the service's record; its environment applies whole. Whether that
     /// worked. A record that named no entrypoint keeps the one the plan set, unless `exactly`: then it names none
     /// again, and the node takes the entrypoint it wrote off the instance ([`crate::service::ENTRYPOINT_KEY`]).
-    /// A custom data volume that already grew on Incus cannot be shrunk back, so rollback preserves the grown
-    /// `data.size` on the desired record rather than attempting a destructive shrink.
     pub(super) fn put_plan_back(&self, entry_id: &str, old: &ServiceConfig, exactly: bool) -> bool {
+        self.put_plan_back_with_data(entry_id, old, exactly, false)
+            .0
+    }
+
+    /// Like [`Self::put_plan_back`], and when `preserve_grown_data` is true (this reconfigure actually requested a
+    /// disk volume grow), reads the live volume and preserves its grown size on the desired record only when live
+    /// readback confirms `live_bytes > old_bytes`. If live readback fails or shows no growth, `old.data` is restored
+    /// as-is so the record is never falsely left ahead of the disk; reconcile treats `wanted <= existing` as a safe
+    /// no-op, so rollback never emits a shrink PATCH even if the live volume grew. Returns `(restored, kept_data_size)`.
+    fn put_plan_back_with_data(
+        &self,
+        entry_id: &str,
+        old: &ServiceConfig,
+        exactly: bool,
+        preserve_grown_data: bool,
+    ) -> (bool, bool) {
         let mut old = old.clone();
         old.environment_patch = None;
-        let live_checked = if old.data.is_some() {
-            match read_live_volume_size(&self.cfg, &old, "reconfigure") {
-                Ok(Some(live)) => {
-                    if let (Some(live_bytes), Some(old_data)) =
-                        (crate::service::size_bytes(&live), old.data.as_mut())
-                    {
-                        let old_bytes = old_data
-                            .size
-                            .as_deref()
-                            .and_then(crate::service::size_bytes)
-                            .unwrap_or(0);
-                        if live_bytes > old_bytes {
-                            old_data.size = Some(live);
-                        }
-                    }
-                    true
+        let mut kept_data_size = false;
+        if preserve_grown_data
+            && old.data.is_some()
+            && let Ok(Some(live)) = read_live_volume_size(&self.cfg, &old, "reconfigure")
+            && let (Some(live_bytes), Some(old_data)) =
+                (crate::service::size_bytes(&live), old.data.as_mut())
+        {
+            let old_bytes = old_data
+                .size
+                .as_deref()
+                .and_then(crate::service::size_bytes)
+                .unwrap_or(0);
+            if live_bytes > old_bytes {
+                old_data.size = Some(live);
+                kept_data_size = true;
+            }
+        }
+        let restored = self
+            .amend_under_gate(entry_id, &old.name, |record| {
+                fields(record, &old);
+                if exactly {
+                    record.entrypoint = old.entrypoint.clone();
                 }
-                Ok(None) => true,
-                Err(_) => false,
-            }
-        } else {
-            true
-        };
-        self.amend_under_gate(entry_id, &old.name, |record| {
-            let kept_data = if !live_checked {
-                record.data.clone()
-            } else {
-                None
-            };
-            fields(record, &old);
-            if let Some(current_data) = kept_data
-                && let (Some(cur_size), Some(rec_data)) =
-                    (current_data.size.as_deref(), record.data.as_mut())
-                && let Some(cur_bytes) = crate::service::size_bytes(cur_size)
-                && cur_bytes
-                    > rec_data
-                        .size
-                        .as_deref()
-                        .and_then(crate::service::size_bytes)
-                        .unwrap_or(0)
-            {
-                rec_data.size = Some(cur_size.to_string());
-            }
-            if exactly {
-                record.entrypoint = old.entrypoint.clone();
-            }
-        })
-        .is_ok()
+            })
+            .is_ok();
+        (restored, kept_data_size)
     }
 
     /// `service_reconfigure`: makes the service `name` what its template says now, exactly as the approved card
@@ -1089,7 +1045,9 @@ impl ServiceHandler {
         } = self.ready_plan(Doing::Reconfigure, &entries, &config, &first, &journal)?;
         // The node saves the record before it writes the instance, so a refused write leaves the new record saved:
         // it is put back, and the answer says whether that worked. The old record's environment applies whole.
-        let put_back = || self.put_plan_back(&entry.id.0, &config, false);
+        let data_sync = crate::action_proposal::is_data_size_sync(&first.changes);
+        let grew_data = first.changes.get("dataSize").is_some() && !data_sync;
+        let put_back = || self.put_plan_back_with_data(&entry.id.0, &config, false, grew_data);
         match self.write_plan(&entry.id.0, &config, &next) {
             Written::Done => {}
             // A stale record was left as it is, so it is never put back, even when the node refused to save it:
@@ -1105,19 +1063,9 @@ impl ServiceHandler {
                 )));
             }
             Written::Refused(why) => {
-                let restored = put_back();
+                let (restored, kept_data_size) = put_back();
                 journal.step("apply", false, json!({ "restored": restored }));
                 journal.step("end", false, json!({ "restored": restored }));
-                let kept_data_size = first.changes.get("dataSize").is_some()
-                    && read_live_volume_size(&self.cfg, &config, "reconfigure")
-                        .ok()
-                        .flatten()
-                        .and_then(|size| crate::service::size_bytes(&size))
-                        > config
-                            .data
-                            .as_ref()
-                            .and_then(|data| data.size.as_deref())
-                            .and_then(crate::service::size_bytes);
                 return Err(service_refused(format!(
                     "reconfigure service {name}: the change was not applied: {why}. {}",
                     if restored && kept_data_size {
@@ -1172,7 +1120,7 @@ impl ServiceHandler {
             let _ = restart(&seen);
         }
         if should_restart && let Err(error) = restart(&seen) {
-            let restored = put_back();
+            let (restored, kept_data_size) = put_back();
             let started = changer
                 .read(&config.project, &config.instance)
                 .is_ok_and(|state| {
@@ -1186,7 +1134,6 @@ impl ServiceHandler {
             journal.step("end", false, json!({ "restored": restored }));
             let kept_entrypoint =
                 config.entrypoint.is_none() && first.changes.get("entrypoint").is_some();
-            let kept_data_size = first.changes.get("dataSize").is_some();
             return Err(service_refused(format!(
                 "reconfigure service {name}: the restart failed ({error}). {} {}",
                 if restored && kept_entrypoint && kept_data_size {
@@ -1253,7 +1200,9 @@ impl ServiceHandler {
             "readBack": { "matches": differs.is_empty(), "differs": differs },
             "message": format!(
                 "service {name} is what its template says now{}; {}",
-                if hot_only {
+                if hot_only && data_sync {
+                    ", with its desired record synced to the live data volume size and no restart"
+                } else if hot_only {
                     ", with its data volume grown online and no restart"
                 } else if should_restart {
                     ", and was restarted once for it"

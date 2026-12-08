@@ -7567,6 +7567,7 @@ fn template_changes_schema(who: &str) -> Value {
         "properties": {
             "dataSize": params(vec![
                 ("from", true, nullable(string())),
+                ("sync", false, boolean()),
                 ("to", true, string())
             ]),
             "entrypoint": { "type": "object" },
@@ -7589,7 +7590,7 @@ fn template_changes_schema(who: &str) -> Value {
             "runTmpfs": { "type": "object" },
             "secrets": { "items": { "type": "object" }, "type": "array" }
         },
-        "description": format!("The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {{from, to}} for each changed limit; null means default), dataSize (grow-only custom data volume size {{from, to}}; null means previously uncapped), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({{from, to}} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). {who}"),
+        "description": format!("The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {{from, to}} for each changed limit; null means default), dataSize (grow-only custom data volume size {{from, to, sync?}}; sync is true when the live volume is already at that size and only the desired record is updated), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({{from, to}} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). {who}"),
         "type": "object"
     })
 }

@@ -310,6 +310,12 @@ impl ActionKind {
             return "If the service does not come back healthy, Arca puts the old setting back by itself. To go back after a good change, change the setting in the template and ask your assistant to update the service to the digest it already runs.";
         }
         if self == Self::ServiceReconfigure && args["changes"].get("dataSize").is_some() {
+            if is_data_size_sync(&args["changes"]) {
+                if is_hot_data_size_only(&args["changes"]) {
+                    return "This only records the live data volume's already-grown size; the disk itself is unchanged (volumes can only grow, never shrink).";
+                }
+                return "The live data volume is unchanged (only its recorded size is synced). Change the template's other settings back and ask your assistant to reconfigure the service again to undo those; if the restart fails, Arca puts the old settings back by itself.";
+            }
             if is_hot_data_size_only(&args["changes"]) {
                 return "Growing a data volume cannot be undone: volumes can only grow, never shrink.";
             }
@@ -1331,8 +1337,13 @@ impl ActionKind {
             Self::ServiceReconfigure => {
                 let changes = &args["changes"];
                 if is_hot_data_size_only(changes) {
+                    let how = if is_data_size_sync(changes) {
+                        "updating the record without restarting it"
+                    } else {
+                        "online without restarting it"
+                    };
                     format!(
-                        "Reconfigure the service {} as its template says now: {} (online without restarting it)",
+                        "Reconfigure the service {} as its template says now: {} ({how})",
                         text("name"),
                         reconfigure_count(changes)
                     )
@@ -1864,7 +1875,11 @@ fn reconfigure_count(changes: &Value) -> String {
     if let Some(size) = changes.get("dataSize") {
         let from = size["from"].as_str().unwrap_or("default");
         let to = size["to"].as_str().unwrap_or_default();
-        parts.push(format!("Data volume: {from} -> {to}"));
+        if is_data_size_sync(changes) {
+            parts.push(format!("Data volume (record sync): {from} -> {to}"));
+        } else {
+            parts.push(format!("Data volume: {from} -> {to}"));
+        }
     }
     if changes.get("rawLxc").is_some() || changes.get("noNewPrivileges").is_some() {
         parts.push("its low-level container settings".to_string());
@@ -1950,12 +1965,18 @@ fn list_words(list: &Value) -> String {
     }
 }
 
-/// Whether a `service_reconfigure` diff grows only the custom data volume (no container config changes, so no
+/// Whether a `service_reconfigure` diff only changes the custom data volume size (no container config changes, so no
 /// container restart is needed).
 pub fn is_hot_data_size_only(changes: &Value) -> bool {
     changes
         .as_object()
         .is_some_and(|map| map.len() == 1 && map.contains_key("dataSize"))
+}
+
+/// Whether `changes["dataSize"]` only syncs the desired record upward to an already-grown live volume (zero Incus
+/// volume resize).
+pub fn is_data_size_sync(changes: &Value) -> bool {
+    changes["dataSize"]["sync"].as_bool() == Some(true)
 }
 
 /// The rows of a reconfigure's card: the service, how many changes, then one row for each environment key, each
@@ -1971,9 +1992,17 @@ fn reconfigure_rows(args: &Value) -> Vec<ActionDetail> {
     let changes = &args["changes"];
     rows.extend(template_rows("Changes", changes));
     let effect = if is_hot_data_size_only(changes) {
-        "Arca grows the service's data volume online without restarting the service, then reads the volume's size back. Growing a data volume is one-way (volumes cannot be shrunk). Its image and existing data are untouched."
+        if is_data_size_sync(changes) {
+            "Arca syncs the service's desired record to the live data volume's already-grown size without changing the disk or restarting the service, then reads the volume's size back. Its image and existing data are untouched."
+        } else {
+            "Arca grows the service's data volume online without restarting the service, then reads the volume's size back. Growing a data volume is one-way (volumes cannot be shrunk). Its image and existing data are untouched."
+        }
     } else if changes.get("dataSize").is_some() {
-        "Arca grows the service's data volume online, writes these settings into the service and restarts it once if it runs, which interrupts it; a stopped service takes them at its next start. Then it reads the service's settings and data volume size back. Growing a data volume is one-way (volumes cannot be shrunk). Its image and existing data are untouched, and no secret value is shown here."
+        if is_data_size_sync(changes) {
+            "Arca syncs the service's desired record to the live data volume's already-grown size, writes these settings into the service and restarts it once if it runs, which interrupts it; a stopped service takes them at its next start. Then it reads the service's settings and data volume size back. Its image and existing data are untouched, and no secret value is shown here."
+        } else {
+            "Arca grows the service's data volume online, writes these settings into the service and restarts it once if it runs, which interrupts it; a stopped service takes them at its next start. Then it reads the service's settings and data volume size back. Growing a data volume is one-way (volumes cannot be shrunk). Its image and existing data are untouched, and no secret value is shown here."
+        }
     } else {
         "Arca writes these into the service and restarts it once if it runs, which interrupts it; a stopped service takes them at its next start. Then it reads the service's settings back. Its image and its data are not touched, and no secret value is shown here."
     };
@@ -2033,7 +2062,12 @@ fn template_rows(label: &str, changes: &Value) -> Vec<ActionDetail> {
     if let Some(size) = changes.get("dataSize") {
         let from = size["from"].as_str().unwrap_or("default");
         let to = size["to"].as_str().unwrap_or_default();
-        rows.push(row("Data volume".into(), format!("{from} -> {to}")));
+        let value = if is_data_size_sync(changes) {
+            format!("{from} -> {to} (record sync to live size)")
+        } else {
+            format!("{from} -> {to}")
+        };
+        rows.push(row("Data volume".into(), value));
     }
     if let Some(ports) = changes.get("ports") {
         rows.push(row(
@@ -4368,6 +4402,50 @@ mod tests {
         assert!(
             combined_undo.contains("keeping the grown volume size"),
             "{combined_undo}"
+        );
+
+        let sync_changes = json!({ "dataSize": { "from": "50GiB", "to": "80GiB", "sync": true } });
+        assert!(is_hot_data_size_only(&sync_changes));
+        assert!(is_data_size_sync(&sync_changes));
+        assert!(!is_data_size_sync(&hot_changes));
+        let sync_args = json!({ "name": "app", "changes": sync_changes });
+        let sync_summary = ActionKind::ServiceReconfigure.summary(&sync_args);
+        assert!(
+            sync_summary.contains("Data volume (record sync): 50GiB -> 80GiB"),
+            "{sync_summary}"
+        );
+        assert!(
+            sync_summary.contains("updating the record without restarting it"),
+            "{sync_summary}"
+        );
+        assert!(!sync_summary.contains("grows"), "{sync_summary}");
+        let sync_rows = ActionKind::ServiceReconfigure.details(&sync_args);
+        assert!(sync_rows.iter().any(|row| {
+            row.label == "Data volume" && row.value == "50GiB -> 80GiB (record sync to live size)"
+        }));
+        let sync_effect = sync_rows
+            .iter()
+            .find(|row| row.label == "Effect")
+            .expect("Effect row");
+        assert!(
+            sync_effect
+                .value
+                .contains("syncs the service's desired record")
+                && sync_effect.value.contains("without changing the disk"),
+            "{}",
+            sync_effect.value
+        );
+        assert!(
+            !sync_effect
+                .value
+                .contains("grows the service's data volume"),
+            "{}",
+            sync_effect.value
+        );
+        let sync_undo = ActionKind::ServiceReconfigure.undo_words_for(&sync_args);
+        assert!(
+            sync_undo.contains("disk itself is unchanged"),
+            "{sync_undo}"
         );
     }
 }

@@ -2345,19 +2345,25 @@ difference from its record, which it writes into the proposal as `changes`:
   `CPUs: 2 -> 4` or `Memory: default -> 8GiB`. An omitted limit returns to the profile or Incus default. For a tenant
   service, an increase must fit the tenant's caps with the replacement counted once and stopped services still counted.
   The node checks capacity when the card is made and again under the write gate before applying the approved change.
-- `dataSize`: `{from, to}` when an existing managed data volume's `data.size` grows (for example `Data volume: 10GiB -> 50GiB`).
-  Data volume resize is strictly grow-only and one-way: shrinking below the effective current size (`max(live, record)`),
-  clearing `data.size`, adding or removing a data volume, or changing `data.path`, `data.uid` or `data.gid` is refused.
-  If the live Incus volume was already expanded out of band, a template matching that live size can sync the desired
-  record upward without shrinking. For a tenant service, growing `data.size` is checked against the tenant's disk cap
-  (`limits.disk`) at proposal time and again under the write gate before apply. When `dataSize` is the only change,
-  Arca patches the custom storage volume online (`PATCH /1.0/storage-pools/{pool}/volumes/custom/{name}?project={project}`)
-  with **zero container restart** (`restarted: false`), and reads the live volume's `config.size` back into `readBack`.
-  When combined with container config changes, Arca grows the volume and patches container config, restarts once if
-  running, and reads back both; if the container write or restart fails after the volume already grew, rollback restores
-  the old container settings while preserving the grown `data.size` on the desired record (block/ext4 volumes cannot be
-  shrunk). Like `limits`, `dataSize` is handled by `service_reconfigure` only (`service_update` with `withTemplate: true`
-  leaves `data.size` untouched).
+- `dataSize`: `{from, to}` (plus `sync: true` when syncing the desired record to an already-grown live volume) when an
+  existing sized managed data volume's `data.size` grows (for example `Data volume: 10GiB -> 50GiB`). Data volume resize
+  is strictly grow-only and one-way: shrinking below the recorded or live size, clearing `data.size`, or requesting a
+  zero/unparseable size is refused. Structural/legacy `data` differences (a legacy service without a data volume whose
+  template later added `data`, a template omitting `data`, differing `path`/`uid`/`gid`, or an uncapped record) and an
+  unchanged `data.size` (including equal-byte spellings like `1024MiB` vs `1GiB`) are left untouched with no live volume
+  read so unrelated reconfigures (env, limits, ports, secrets) continue to work, including after an out-of-band grow.
+  Reconcile itself never shrinks an out-of-band grown volume or blindly caps an uncapped volume (`wanted <= existing`,
+  uncapped existing volumes and a live size it cannot read are safe no-ops with zero volume `PATCH`). If the live Incus volume was already expanded
+  out of band, a template matching that live size syncs the desired record upward (`sync: true`, zero volume `PATCH`,
+  zero restart). For a tenant service, growing `data.size` is checked against the tenant's disk cap (`limits.disk`) at
+  proposal time and again under the write gate before apply. When `dataSize` is the only change, Arca patches the custom
+  storage volume online (`PATCH /1.0/storage-pools/{pool}/volumes/custom/{name}?project={project}`) with **zero
+  container restart** (`restarted: false`), and reads the live volume's `config.size` back into `readBack`. When
+  combined with container config changes, Arca grows the volume and patches container config, restarts once if running,
+  and reads back both; if the container write or restart fails after live readback confirms the volume already grew,
+  rollback restores the old container settings while preserving the confirmed grown `data.size` on the desired record
+  (block/ext4 volumes cannot be shrunk). Like `limits`, `dataSize` is handled by `service_reconfigure` only
+  (`service_update` with `withTemplate: true` leaves `data.size` untouched).
 - `ports`, `rawLxc` and `noNewPrivileges`: `{from, to}` when the template says otherwise; `rawLxc` is the container's
   `raw.lxc` lines whole, `lxc.no_new_privs=1` among them when it is set. A tenant's service keeps its low-level
   container settings.

@@ -1638,22 +1638,17 @@ impl Plugin for Service {
                             .and_then(Value::as_str)
                             .filter(|size| !size.is_empty());
                         let should_grow = match existing_size {
-                            Some(current) => {
-                                let current_bytes = size_bytes(current)
-                                    .filter(|bytes| *bytes > 0)
-                                    .ok_or_else(|| {
-                                        PluginError::Config(format!(
-                                            "existing data volume size {current:?} is unreadable"
-                                        ))
-                                    })?;
-                                if wanted_bytes < current_bytes {
-                                    return Err(PluginError::Config(format!(
-                                        "data volume can only grow, never shrink (current {current}, wanted {wanted})"
-                                    )));
-                                }
-                                wanted_bytes > current_bytes
-                            }
-                            None => true,
+                            // Never shrink: when `wanted_bytes <= current_bytes` (including after an
+                            // out-of-band grow), reconcile is a safe no-op with zero volume PATCH. A live
+                            // size Arca cannot read (Incus also takes plain bytes, such as `53687091200`)
+                            // cannot be proven smaller than `wanted`, so it is a no-op too, never an error.
+                            Some(current) => size_bytes(current)
+                                .filter(|bytes| *bytes > 0)
+                                .is_some_and(|current_bytes| wanted_bytes > current_bytes),
+                            // An existing volume without an explicit `config.size` inherits an implicit
+                            // pool/driver default on block pools (e.g. Ceph/LVM) that could exceed
+                            // `wanted`, so reconcile treats it as a no-op rather than risking a shrink.
+                            None => false,
                         };
                         if should_grow {
                             ctx.effect(EffectOp::IncusPatchConfig {
