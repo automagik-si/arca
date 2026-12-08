@@ -2979,3 +2979,65 @@ fn a_changed_reconfigure_on_doubted_live_service_with_proven_memory_run_requires
         "boot mark must clear once health succeeds"
     );
 }
+
+/// Round 21 (Astra #5c, Fix 4a): when the live Incus instance and its `InFlight` pending marker agree on UUID B
+/// while the kernel still holds UUID A, a changed reconfigure MUST verify live identity against the kernel BEFORE
+/// evaluating stale-marker clearing — refusing as not the instance Arca created AND leaving UUID B's `InFlight`
+/// marker and `opUuid` completely untouched!
+#[test]
+fn reconfigure_identity_refusal_keeps_live_incarnations_pending_marker() {
+    let key = common::SkKey::from_seed(214);
+    let rig = Rig::with_key(
+        FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![],
+            networks: vec![],
+            pools: vec![("pool1".into(), json!({}))],
+        },
+        vec![PROJECT.to_string()],
+        Some("192.0.2.0/24"),
+        Some(&key),
+    );
+    let mut tmpl = first_template();
+    rig.template("app", tmpl.clone());
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("create");
+    rig.allow_low_level();
+
+    // Prepare a changed reconfigure card while kernel still holds original UUID A.
+    tmpl["env"]["MODE"] = json!("two");
+    rig.template("app", tmpl);
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+
+    // Live Incus instance and its InFlight pending marker both agree on UUID B ("replacement-for-review").
+    let live_b = "replacement-for-review";
+    rig.fake
+        .set_instance_config(PROJECT, "app", "volatile.uuid", live_b);
+    let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    let expected_pending = json!({
+        "version": 2,
+        "entries": { "service-app": { "kind": "inFlight" } },
+        "opUuids": { "service-app": live_b },
+        "unlisted": false
+    });
+    fs::write(&pending_path, expected_pending.to_string()).expect("pending file");
+    fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    let err = approve_and_run(&rig, &key, &proposed)
+        .expect_err("reconfigure must refuse when live Incus UUID differs from kernel UUID");
+    assert!(
+        format!("{err:?}").contains("its instance is not the one Arca created for it"),
+        "{err:?}"
+    );
+    let after: Value =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("read pending"))
+            .expect("json");
+    assert_eq!(
+        after, expected_pending,
+        "reconfigure identity refusal MUST preserve the live incarnation's InFlight marker and opUuid"
+    );
+}

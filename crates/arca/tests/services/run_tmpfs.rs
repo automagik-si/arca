@@ -1708,3 +1708,246 @@ fn service_remove_uses_completion_timestamp_for_retire_pending_and_incarnation_b
         "InFlight bound to matching uuid_b must STILL refuse Stop fail-closed"
     );
 }
+
+/// Round 21 (Astra #6, Fix 1a): when a live service owes a UUID-bound `resume` start and the initial target read
+/// succeeds, if the writer's final identity re-read inside `StateChanger::change_tracked` returns HTTP 503 with ZERO
+/// Stop sends, `Stop` returns `InstanceStopFailed` AND preserves BOTH `resume` AND `owner_seq` untouched!
+#[test]
+fn stop_preserves_resume_and_owner_seq_on_writer_final_reread_503() {
+    let (rig, uuid) = owing_a_start();
+    // Service is running while still carrying the UUID-bound owed `resume` start.
+    rig.fake.set_instance_status(PROJECT, "app", "Running");
+    assert_eq!(
+        boot_record(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "resume owed before Stop"
+    );
+    // Let initial target() GET succeed, then fail the writer's final identity re-read with HTTP 503!
+    rig.fake.pass_reads("/1.0/instances/app", 1);
+    rig.fake.fail_reads("/1.0/instances/app", 1, 503);
+    let before_actions = rig.fake.state_actions(PROJECT, "app").len();
+    let owner = rig.owner();
+    let err = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("writer final identity re-read 503 must fail Stop");
+    assert!(
+        matches!(&err, CallError::Refused { code, .. } if code == "InstanceStopFailed"),
+        "{err:?}"
+    );
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app").len(),
+        before_actions,
+        "zero Stop sends may be issued when the writer's final identity re-read fails"
+    );
+    assert_eq!(
+        boot_record(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "confirmed-unsent Stop (writer final re-read 503) MUST preserve resume"
+    );
+    // Verify `owner_seq` was also NOT bumped to Stop: a digest update whose health check fails while a 503-unsent
+    // Stop runs still starts the old version on rollback (never treats the unsent 503 Stop as `ownerStopped`).
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let before_retry = rig.fake.state_actions(PROJECT, "app").len();
+    let _ = rig.call("service_update", json!({ "name": "app", "digest": DIGEST }));
+    assert!(
+        rig.fake.state_actions(PROJECT, "app")[before_retry..]
+            .iter()
+            .any(|action| action == "start"),
+        "boot-only retry must still honour the preserved resume start: {:?}",
+        &rig.fake.state_actions(PROJECT, "app")[before_retry..]
+    );
+}
+
+/// Round 21 (Astra #6, Fix 1b): when a same-name stopped instance in Incus has a UUID differing from the kernel's
+/// recorded incarnation UUID, `Stop` MUST refuse (never return `already_stopped`) AND preserve the original UUID's
+/// `resume` obligation untouched!
+#[test]
+fn stop_refuses_and_keeps_resume_when_live_uuid_differs_from_recorded_incarnation() {
+    let (rig, uuid) = owing_a_start();
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+    assert_eq!(boot_record(&rig)["resume"], json!({ "service-app": uuid }));
+    // Replace the live Incus instance's UUID so it differs from the kernel's recorded incarnation UUID.
+    rig.fake.set_instance_config(
+        PROJECT,
+        "app",
+        "volatile.uuid",
+        "00000000-0000-4000-8000-000000000099",
+    );
+    let owner = rig.owner();
+    let err = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err(
+            "Stop on a different incarnation UUID must refuse, never report already_stopped",
+        );
+    assert!(
+        matches!(&err, CallError::Refused { code, .. } if code == "InstanceChanged"),
+        "{err:?}"
+    );
+    assert_eq!(
+        boot_record(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "refused Stop on mismatched UUID MUST preserve the original incarnation's resume obligation"
+    );
+}
+
+/// Round 21 (Astra #5a, Fix 2): when a recovery `Start` loses its reply and leaves `Unacknowledged` on disk, a
+/// subsequent owner `Start` must NOT erase the earlier operation's uncertainty — a `Stop` 1 ms later inside the 30 s
+/// settlement window MUST still be refused!
+#[test]
+fn completed_start_preserves_previous_lost_operations_uncertainty() {
+    let (rig, _uuid) = owing_a_start_still_pending();
+    let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    let before: Value =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("pending before"))
+            .expect("json");
+    assert_eq!(
+        before["entries"]["service-app"]["kind"], "unacknowledged",
+        "earlier lost recovery start left unacknowledged: {before}"
+    );
+
+    let owner = rig.owner();
+    // A second owner Start inside the settlement window must either refuse OR leave the earlier marker intact.
+    let start_res = owner.run(
+        arca_incus::StateAction::Start,
+        PROJECT,
+        "app",
+        "doctor",
+        None,
+        NOW + 1,
+    );
+    assert!(
+        matches!(&start_res, Err(CallError::Refused { code, .. }) if code == "InstanceStateUnavailable"),
+        "Start over an unsettled operation must refuse rather than clearing it: {start_res:?}"
+    );
+    let after_start: Value =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("pending after start"))
+            .expect("json");
+    assert_eq!(
+        after_start["entries"]["service-app"]["kind"], "unacknowledged",
+        "earlier unacknowledged marker must remain on disk: {after_start}"
+    );
+
+    // Subsequent Stop 1 ms later inside the 30-second settlement window MUST STILL be refused!
+    let stop_err = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW + 2,
+        )
+        .expect_err("Stop 1 ms later inside 30 s settlement window must still be refused");
+    assert!(
+        matches!(&stop_err, CallError::Refused { code, .. } if code == "InstanceStateUnavailable"),
+        "{stop_err:?}"
+    );
+}
+
+/// Round 21 (Astra #2b, Fix 5b): on the raw signed-approval `service_remove` path, expiry MUST be verified against
+/// current time sampled AFTER waiting for `power_lock` + `writes`, NOT a stale pre-wait timestamp!
+#[test]
+fn signed_approval_expiry_uses_post_wait_clock() {
+    let key = common::SkKey::from_seed(215);
+    let clock_ms = Arc::new(AtomicU64::new(NOW));
+    let mut rig = Rig::with_key(
+        FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![],
+            networks: vec![],
+            pools: vec![("pool1".into(), json!({}))],
+        },
+        vec![PROJECT.to_string()],
+        Some("192.0.2.0/24"),
+        Some(&key),
+    );
+    let clock_clone = Arc::clone(&clock_ms);
+    rig.handlers = arca::handlers::service_handlers_updating(
+        rig.kernel.clone(),
+        Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+        rig.cfg.clone(),
+        None,
+        arca::handlers::UpdateOptions::default(),
+    )
+    .into_iter()
+    .collect();
+    rig.template("app", template("app"));
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("created");
+    let uuid = instance(&rig, "app")["config"]["volatile.uuid"]
+        .as_str()
+        .expect("uuid")
+        .to_string();
+
+    // Hold power_lock via a slow owner Start on running `app`.
+    let rig = Arc::new(rig);
+    rig.fake.slow_reads(
+        "/1.0/instances/app",
+        1,
+        std::time::Duration::from_millis(800),
+    );
+    let holder = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            rig.owner().run(
+                arca_incus::StateAction::Start,
+                PROJECT,
+                "app",
+                "doctor",
+                None,
+                NOW,
+            )
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    // Signed approval is valid at NOW (TTL = 5 min = 300_000 ms), so pre-wait clock would accept it!
+    let approval = owner_approval(&key, "app");
+    let remover = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            rig.call(
+                "service_remove",
+                json!({ "name": "app", "approval": approval }),
+            )
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    // Advance the node clock past expiresAt (+301 s) while `service_remove` is waiting on `power_lock`!
+    clock_ms.store(NOW + 301_000, Ordering::SeqCst);
+
+    holder.join().expect("holder").expect("already running");
+    let err = remover
+        .join()
+        .expect("remover")
+        .expect_err("signed approval that expired while waiting on power_lock MUST be rejected");
+    assert!(
+        matches!(&err, CallError::Refused { code, message }
+            if code == "owner_approval" && message.to_lowercase().contains("expir")),
+        "expected expired owner_approval refusal, got: {err:?}"
+    );
+    // Service MUST remain completely intact in Incus!
+    assert_eq!(
+        instance(&rig, "app")["config"]["volatile.uuid"].as_str(),
+        Some(uuid.as_str()),
+        "expired signed approval must leave service untouched"
+    );
+}

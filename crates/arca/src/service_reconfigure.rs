@@ -1147,12 +1147,8 @@ impl ServiceHandler {
             }));
         }
         let changer = state_changer_for(&self.cfg, &config)?;
-        // A start, stop, restart or rebuild an update or an earlier reconfigure sent may still be running in Incus: the
-        // reconfigure's PATCH and restart are never sent over it ([`ServiceHandler::pending_gate`]), under the claim.
-        self.pending_gate(&changer, &config, &entry.id, &said)?;
-        // A write an earlier call left open in the kernel is saved before this call proposes anything: a retry of the
-        // settings the kernel last applied would let it take the entry for converged and list nothing open.
-        self.open_saved_first(&entry.id.0, &said)?;
+        // Verify live Incus instance identity against the kernel BEFORE the pending gate so a mismatched instance
+        // never triggers stale-marker clearing on the live incarnation's pending entry.
         let seen = changer
             .read(&config.project, &config.instance)
             .map_err(|_| said("its instance was not read"))?;
@@ -1160,6 +1156,12 @@ impl ServiceHandler {
         if seen.kind != "container" || journalled.is_none() || journalled != seen.uuid {
             return Err(said("its instance is not the one Arca created for it"));
         }
+        // A start, stop, restart or rebuild an update or an earlier reconfigure sent may still be running in Incus: the
+        // reconfigure's PATCH and restart are never sent over it ([`ServiceHandler::pending_gate_for`]), under the claim.
+        self.pending_gate_for(&changer, &config, &entry.id, seen.uuid.as_deref(), &said)?;
+        // A write an earlier call left open in the kernel is saved before this call proposes anything: a retry of the
+        // settings the kernel last applied would let it take the entry for converged and list nothing open.
+        self.open_saved_first(&entry.id.0, &said)?;
         // Only a positively stopped instance takes the change at its next start, and only a live one (`Running` or
         // `Ready`) is restarted for it: one that is starting, stopping, frozen or failed is neither, and gets nothing.
         if !seen.is_stopped() && !seen.is_live() {

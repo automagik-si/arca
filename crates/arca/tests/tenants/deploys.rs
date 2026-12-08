@@ -1210,7 +1210,7 @@ fn queued_direct_service_remove_refuses_when_replaced_before_power_lock() {
     rig.fake().slow_reads(
         &format!("/1.0/instances/{inst_name}"),
         1,
-        std::time::Duration::from_millis(1400),
+        std::time::Duration::from_millis(2000),
     );
     let holder = {
         let project = project.clone();
@@ -1268,8 +1268,9 @@ fn queued_direct_service_remove_refuses_when_replaced_before_power_lock() {
         .to_string();
     assert_ne!(uuid_a, uuid_b, "replacement B has a distinct UUID");
 
-    // Release `power_lock` and let queued `service_remove` proceed.
-    holder.join().expect("holder").expect("already running");
+    // Release `power_lock` and let queued `service_remove` proceed. (`holder`'s delayed GET may land during the
+    // removal/recreation window under heavy parallel load, which is fine — its only role is holding `power_lock`.)
+    let _ = holder.join().expect("holder");
     let remove_err = remover.join().expect("remover").expect_err(
         "queued service_remove MUST refuse when selected incarnation A was replaced by B",
     );
@@ -1293,5 +1294,240 @@ fn queued_direct_service_remove_refuses_when_replaced_before_power_lock() {
             .as_deref(),
         Some(uuid_b.as_str()),
         "replacement B's kernel binding must be untouched"
+    );
+}
+
+/// Round 21 (Astra #5c, Fix 4b): during tenant removal, if instance deletion succeeds and ACL deletion fails
+/// (partial removal: every instance is removed, ACL remains), the removed service's legacy unbound `InFlight`
+/// pending marker MUST be retired (both immediately once its instance is verified absent AND across an ACL-only
+/// retry where `inside` is already empty), never surviving as `inFlight` after `removed=true`!
+#[test]
+fn tenant_removal_retires_legacy_unbound_in_flight_marker_across_acl_only_retry() {
+    let rig = two_tenants(roomy());
+    by(
+        &rig,
+        "cloud",
+        "service_create",
+        json!({ "name": "alpha", "template": "app", "tenant": A, "start": false }),
+    )
+    .expect("created alpha");
+
+    let alpha_entry = format!("t-{A}-service-alpha");
+    let alpha_acl = format!("arcak-t-{A}-svc-alpha");
+    let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    let legacy_in_flight = json!({
+        "version": 2,
+        "entries": { &alpha_entry: { "kind": "inFlight" } },
+        "unlisted": false
+    });
+    fs::write(&pending_path, legacy_in_flight.to_string()).expect("legacy inFlight");
+    fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    // Block ONLY ACL deletion so instance deletion succeeds while ACL deletion fails!
+    rig.fake().set_reject_delete(&alpha_acl);
+    let first = rig
+        .approved("tenant_remove", json!({ "id": A }))
+        .expect_err("first tenant_remove must report partial removal when ACL delete fails");
+    assert!(
+        format!("{first:?}").contains("every instance is removed; a firewall rule set"),
+        "{first:?}"
+    );
+    assert!(
+        instance(&rig, A, "alpha").is_none(),
+        "alpha instance was deleted during first attempt"
+    );
+    let after_first: Value =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("read pending"))
+            .expect("json");
+    assert_ne!(
+        after_first["entries"][&alpha_entry]["kind"], "inFlight",
+        "verified-absent instance must immediately retire legacy inFlight on partial teardown: {after_first}"
+    );
+
+    // Also re-seed the legacy unbound InFlight marker right before the ACL-only retry (when `inside` is ALREADY
+    // empty!) to prove the ACL-only retry path itself also retires leftover markers for the removed tenant!
+    fs::write(&pending_path, legacy_in_flight.to_string()).expect("re-seed legacy inFlight");
+    fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).expect("0600");
+    rig.fake().clear_reject_delete();
+    let final_res = rig
+        .approved("tenant_remove", json!({ "id": A }))
+        .expect("ACL-only retry must succeed once ACL recovers");
+    assert_eq!(final_res["removed"], true, "{final_res}");
+    let after_retry: Value =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("read pending"))
+            .expect("json");
+    assert_ne!(
+        after_retry["entries"][&alpha_entry]["kind"], "inFlight",
+        "ACL-only retry must NOT leave legacy unbound inFlight surviving on disk: {after_retry}"
+    );
+    assert_eq!(
+        after_retry["entries"][&alpha_entry]["kind"], "unacknowledged",
+        "retired marker must be unacknowledged so an empty listing settles it after 30 s: {after_retry}"
+    );
+}
+
+/// Round 21 (Astra #2b, Fix 5a): when a queued direct `service_remove` with a one-shot executable card grant is
+/// blocked on `power_lock` while the selected service A is replaced by B under the same name, `service_remove`
+/// MUST refuse before consuming the one-shot grant — leaving replacement B intact AND leaving the original one-shot
+/// grant unspent!
+#[test]
+fn replaced_service_preserves_unspent_removal_grant() {
+    let rig = Arc::new(two_tenants(roomy()));
+    by(
+        &rig,
+        "cloud",
+        "service_create",
+        json!({ "name": "web", "template": "app", "tenant": A, "deploy": "d1" }),
+    )
+    .expect("created A");
+    let project = format!("arcak-t-{A}");
+    let inst_name = format!("web-{A}");
+    let entry_id = arca_kernel::desired::EntryId(format!("t-{A}-service-web"));
+    let uuid_a = instance(&rig, A, "web").expect("A live")["config"]["volatile.uuid"]
+        .as_str()
+        .expect("uuid A")
+        .to_string();
+
+    let proposed = rig
+        .call(
+            "action_propose",
+            json!({ "action": "service_remove", "args": { "name": "web", "tenant": A } }),
+        )
+        .expect("proposed");
+    let prop_id = proposed["id"].as_str().expect("id");
+    let digest = proposed["argsDigest"].as_str().expect("digest");
+    let nonce = format!("{:064x}", rig.nonce.fetch_add(1, Ordering::SeqCst) + 1);
+    let statement = arca::handlers::action_statement(
+        "node1",
+        prop_id,
+        "service_remove",
+        digest,
+        rig.now(),
+        &nonce,
+    )
+    .expect("statement");
+    let approval = common::approve_statement(&rig.key, &statement);
+    let approved = arca::handlers::approve_action(
+        &mut rig.kernel.lock().expect("kernel"),
+        &json!({ "plan": prop_id, "approval": approval }),
+        rig.now(),
+    )
+    .expect("approved");
+    assert!(
+        rig.kernel
+            .lock()
+            .expect("kernel")
+            .action_grant_id(&approved.grant)
+            .is_some(),
+        "one-shot grant must exist before execution"
+    );
+
+    // Hold `power_lock` via a slow owner Start on running service A.
+    let owner = arca::lifecycle::InstanceLifecycle::new(
+        rig.cfg.incus.socket.clone(),
+        ProjectFamily::new(
+            rig.cfg
+                .kernel
+                .projects
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(project.as_str())),
+            rig.cfg.kernel.droidd_projects.iter().map(String::as_str),
+        )
+        .expect("family"),
+        {
+            let kernel = Arc::clone(&rig.kernel);
+            move || {
+                kernel
+                    .lock()
+                    .map_err(|_| "poisoned".to_string())?
+                    .retained_entries()
+                    .map_err(|error| error.to_string())
+            }
+        },
+        &rig.dir,
+    )
+    .with_workspace(Arc::clone(&rig.cfg), Arc::clone(&rig.kernel));
+    rig.fake().slow_reads(
+        &format!("/1.0/instances/{inst_name}"),
+        1,
+        std::time::Duration::from_millis(2000),
+    );
+    let holder = {
+        let project = project.clone();
+        let inst_name = inst_name.clone();
+        std::thread::spawn(move || {
+            owner.run(
+                arca_incus::StateAction::Start,
+                &project,
+                &inst_name,
+                "cloud",
+                None,
+                NOW,
+            )
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    let remover = {
+        let rig = Arc::clone(&rig);
+        let action = approved.action.clone();
+        let args = approved.args.clone();
+        let grant = approved.grant.clone();
+        std::thread::spawn(move || {
+            ActionExecutor::new(
+                rig.handlers
+                    .iter()
+                    .map(|(verb, handler)| (*verb, Arc::clone(handler))),
+            )
+            .run(&action, &args, &grant)
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    // Replace service A with B while `service_remove` is queued on `power_lock`.
+    {
+        let mut kernel = rig.kernel.lock().expect("kernel");
+        let spent = kernel.spend_service_removal_authorized(&entry_id);
+        let removed = kernel.remove_service_spent(spent, NOW).expect("removed A");
+        assert!(removed.run.is_ok());
+    }
+    rig.clock.store(NOW + 5_000, Ordering::SeqCst);
+    by(
+        &rig,
+        "cloud",
+        "service_create",
+        json!({ "name": "web", "template": "app", "tenant": A, "deploy": "d2" }),
+    )
+    .expect("created replacement B");
+    let uuid_b = instance(&rig, A, "web").expect("B live")["config"]["volatile.uuid"]
+        .as_str()
+        .expect("uuid B")
+        .to_string();
+    assert_ne!(uuid_a, uuid_b);
+
+    let _ = holder.join().expect("holder");
+    let remove_err = remover
+        .join()
+        .expect("remover")
+        .expect_err("queued service_remove MUST refuse when selected incarnation A was replaced");
+    assert!(
+        format!("{remove_err:?}").contains("replaced"),
+        "{remove_err:?}"
+    );
+
+    // Replacement B MUST remain intact AND the one-shot grant MUST still be unspent!
+    assert_eq!(
+        instance(&rig, A, "web").expect("B live")["config"]["volatile.uuid"].as_str(),
+        Some(uuid_b.as_str()),
+        "replacement B must be untouched"
+    );
+    assert!(
+        rig.kernel
+            .lock()
+            .expect("kernel")
+            .action_grant_id(&approved.grant)
+            .is_some(),
+        "the one-shot grant MUST NOT be spent before incarnation verification refuses replacement"
     );
 }

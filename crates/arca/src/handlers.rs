@@ -8931,12 +8931,13 @@ impl ServiceHandler {
         {
             return Err(only_looks());
         }
+        // Direct `service_remove` defers one-shot grant consumption until AFTER target selection and incarnation
+        // verification under `power_lock` + `writes`, so a replacement while queued never spends the original grant.
         let preapproved = ingress_approved
             || database_approval.is_some()
             || matches!(
                 self.verb,
                 "service_create"
-                    | "service_remove"
                     | "service_update"
                     | "service_reconfigure"
                     | "service_publish"
@@ -8953,6 +8954,15 @@ impl ServiceHandler {
                 .is_some_and(|grant| {
                     lock(&self.kernel)
                         .map(|mut kernel| kernel.consume_action_grant(self.verb, &args, grant))
+                        .unwrap_or(false)
+                });
+        let removal_grant_present = self.verb == "service_remove"
+            && args
+                .get("approval")
+                .and_then(Value::as_str)
+                .is_some_and(|grant| {
+                    lock(&self.kernel)
+                        .map(|kernel| kernel.has_action_grant(self.verb, &args, grant))
                         .unwrap_or(false)
                 });
         if self.verb == "service_rebind" && !preapproved {
@@ -9132,7 +9142,7 @@ impl ServiceHandler {
             &read,
             None,
             &subject,
-            nothing_changed(self.verb, preapproved),
+            nothing_changed(self.verb, preapproved || removal_grant_present),
         )?;
         let mut entries = {
             let kernel = lock(&self.kernel)?;
@@ -9570,8 +9580,11 @@ impl ServiceHandler {
                 // read, before the write gate is waited for. The kernel checks again under its own lock.
                 // A removal that runs from an approved card has used that approval up by now, and says so.
                 if tenant.is_none()
-                    && let Some(refusal) =
-                        function_handlers::linked_service_refusal(&all_entries, &name, preapproved)
+                    && let Some(refusal) = function_handlers::linked_service_refusal(
+                        &all_entries,
+                        &name,
+                        preapproved || removal_grant_present,
+                    )
                 {
                     return Err(refusal);
                 }
@@ -9581,13 +9594,14 @@ impl ServiceHandler {
                         "remove service {name}: the service was removed or replaced since it was selected; nothing was changed"
                     ))
                 };
-                // Acquire `power_lock` -> `writes` (strict lock order) BEFORE spending approval or executing any
-                // removal side effect, and re-verify both the logical incarnation and expected kernel UUID under them.
+                // Acquire `power_lock` -> `writes` (strict lock order) BEFORE consuming any one-shot grant or
+                // spending a signed approval, re-verify the bound incarnation under both locks, and sample current
+                // time AFTER waiting for the locks when checking signed-approval expiry.
                 let power = service_update::power_lock(&self.cfg, &id);
                 let _power = power.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut write = Some(self.writes.lock().map_err(|_| internal())?);
-                let (fresh_entries, rebound) = {
-                    let kernel = lock(&self.kernel)?;
+                let (fresh_entries, rebound, spent) = {
+                    let mut kernel = lock(&self.kernel)?;
                     if !kernel.removal_binding_matches(&id, &binding) {
                         return Err(replaced_refusal());
                     }
@@ -9596,7 +9610,48 @@ impl ServiceHandler {
                     } else {
                         kernel.entries().to_vec()
                     };
-                    (scoped, kernel.service_has_binding(&id))
+                    let rebound = kernel.service_has_binding(&id);
+                    let spent = if preapproved
+                        || (self.verb == "service_remove"
+                            && kernel.consume_action_grant(self.verb, &args, approval))
+                    {
+                        kernel
+                            .spend_service_removal_authorized_bound(&id, binding.clone())
+                            .map_err(|error| match error {
+                                crate::kernel::ServiceRemovalError::Replaced => replaced_refusal(),
+                                _ => internal(),
+                            })?
+                    } else {
+                        // A removal in a tenant names the tenant in what the owner signs.
+                        let (target, signed) = match tenant_id {
+                            Some(tenant) => (
+                                format!("tenant.{tenant}.{name}"),
+                                json!({"name": name, "tenant": tenant}),
+                            ),
+                            None => (name.clone(), json!({"name": name})),
+                        };
+                        let verify_now = (self.clock)();
+                        kernel
+                            .spend_service_removal_bound(
+                                &id,
+                                binding.clone(),
+                                &target,
+                                &signed,
+                                approval,
+                                verify_now,
+                            )
+                            .map_err(|error| match error {
+                                crate::kernel::ServiceRemovalError::Approval(refusal) => {
+                                    CallError::Refused {
+                                        code: "owner_approval".into(),
+                                        message: refusal.to_string(),
+                                    }
+                                }
+                                crate::kernel::ServiceRemovalError::Replaced => replaced_refusal(),
+                                _ => internal(),
+                            })?
+                    };
+                    (scoped, rebound, spent)
                 };
                 let removal_refused = |record_removed| {
                     if rebound {
@@ -9604,42 +9659,6 @@ impl ServiceHandler {
                     } else {
                         service_removal_refused(&read, &config)
                     }
-                };
-                let spent = if preapproved {
-                    lock(&self.kernel)?
-                        .spend_service_removal_authorized_bound(&id, binding.clone())
-                        .map_err(|error| match error {
-                            crate::kernel::ServiceRemovalError::Replaced => replaced_refusal(),
-                            _ => internal(),
-                        })?
-                } else {
-                    // A removal in a tenant names the tenant in what the owner signs.
-                    let (target, signed) = match tenant_id {
-                        Some(tenant) => (
-                            format!("tenant.{tenant}.{name}"),
-                            json!({"name": name, "tenant": tenant}),
-                        ),
-                        None => (name.clone(), json!({"name": name})),
-                    };
-                    lock(&self.kernel)?
-                        .spend_service_removal_bound(
-                            &id,
-                            binding.clone(),
-                            &target,
-                            &signed,
-                            approval,
-                            now,
-                        )
-                        .map_err(|error| match error {
-                            crate::kernel::ServiceRemovalError::Approval(refusal) => {
-                                CallError::Refused {
-                                    code: "owner_approval".into(),
-                                    message: refusal.to_string(),
-                                }
-                            }
-                            crate::kernel::ServiceRemovalError::Replaced => replaced_refusal(),
-                            _ => internal(),
-                        })?
                 };
                 let reach_edge = if self.verb == "reach_disconnect" {
                     // `disconnect_reach` acquires `self.writes` internally; release and reacquire under `_power`.
@@ -9698,8 +9717,9 @@ impl ServiceHandler {
                     }
                     crate::workspace::remove(&self.cfg, &config)?;
                 }
+                let remove_now = (self.clock)();
                 let removal = lock(&self.kernel)?
-                    .remove_service_spent(spent, now)
+                    .remove_service_spent(spent, remove_now)
                     .map_err(|error| match error {
                         crate::kernel::ServiceRemovalError::Approval(refusal) => {
                             CallError::Refused {

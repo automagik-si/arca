@@ -5946,8 +5946,8 @@ fn a_rollback_that_honours_an_owners_stop_still_puts_the_old_source_back_in_the_
     );
     let rig = Arc::new(rig);
     let owner = rig.owner();
-    let record_failed = |line: &Value| line["step"] == "record" && line["ok"] == false;
-    let failed_before = rig.journal_count(record_failed);
+    let health_ok = |line: &Value| line["step"] == "health" && line["ok"] == true;
+    let health_before = rig.journal_count(health_ok);
     let updating = {
         let rig = Arc::clone(&rig);
         std::thread::spawn(move || {
@@ -5957,13 +5957,11 @@ fn a_rollback_that_honours_an_owners_stop_still_puts_the_old_source_back_in_the_
             )
         })
     };
-    // Wait until record() saved NEW and failed, so rollback is paused in its pre-lock read.
-    rig.until_journal(failed_before, record_failed);
-    assert!(
-        alias_of_record(&rig).ends_with(NEW),
-        "record() saved NEW before failing: {}",
-        alias_of_record(&rig)
-    );
+    // Wait until forward health passes and `record()` enters its pre-lock `same_now` read (paused by `slow_reads`
+    // while `power_lock` is NOT held), then run owner `Stop` cleanly before `record()` fails and `roll_back()` takes
+    // `power_lock`.
+    rig.until_journal(health_before, health_ok);
+    std::thread::sleep(Duration::from_millis(150));
     let stopped = owner
         .run(
             arca_incus::StateAction::Stop,
@@ -6386,4 +6384,149 @@ fn digest_and_key_rollbacks_gate_on_pending_ops_before_compensating_writes_or_se
             "key rollback must preserve owner's pending marker: {pending_json}"
         );
     }
+}
+
+/// Round 21 (Astra #5b, Fix 3a): during key rollback, if `bound_check` hits a transient HTTP 503 identity read error,
+/// rollback MUST abort immediately (`update_unsettled`) — NEVER skipping the pending gate, NEVER reverting
+/// `no_new_privileges`, NEVER sending a rollback Restart, and NEVER clearing the owner's pending marker!
+#[test]
+fn key_rollback_aborts_immediately_on_transient_identity_read_error_without_skipping_pending_gate()
+{
+    let mut rig = bare_node(&Arc::new(AtomicBool::new(false)), None);
+    rig.template("app", app_template());
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("create");
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    let owner = rig.owner();
+    let fake = Arc::clone(&rig.fake);
+    let injected = Arc::new(AtomicBool::new(false));
+    let injected_clone = Arc::clone(&injected);
+    let actions_after_inject = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let actions_clone = Arc::clone(&actions_after_inject);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| {
+            if !injected_clone.swap(true, Ordering::SeqCst) {
+                // During health check: owner Restart loses its reply -> Unacknowledged marker on disk.
+                fake.drop_state_answer(PROJECT, "app", "Running");
+                let _ = owner.run(
+                    arca_incus::StateAction::Restart,
+                    PROJECT,
+                    "app",
+                    "doctor",
+                    None,
+                    NOW,
+                );
+                actions_clone.store(fake.state_actions(PROJECT, "app").len(), Ordering::SeqCst);
+                // Arm ONE transient 503 so `bound_check` fails to read the instance on rollback entry!
+                fake.fail_reads("/1.0/instances/app", 1, 503);
+            }
+            false
+        }),
+    );
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert!(injected.load(Ordering::SeqCst), "health probe ran");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app").len(),
+        actions_after_inject.load(Ordering::SeqCst),
+        "key rollback must send ZERO power actions after transient identity read error"
+    );
+    assert!(
+        rig.service_config("app").no_new_privileges,
+        "key rollback must NOT revert no_new_privileges after transient identity read error"
+    );
+    let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    let pending_json: Value =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("pending file"))
+            .expect("json");
+    assert_eq!(
+        pending_json["entries"]["service-app"]["kind"], "unacknowledged",
+        "key rollback must preserve owner's pending marker on transient identity read error: {pending_json}"
+    );
+}
+
+/// Round 21 (Astra #5b, Fix 3b): during digest rollback, after the old image's health check runs with `power_lock`
+/// released, rollback MUST reacquire `power_lock` and recheck BOTH incarnation identity AND pending state BEFORE
+/// post-health `put_source_back` and `image_settled`! If an owner `Restart` lost its reply during the old image's
+/// health check, rollback MUST refuse (`rollback_failed`, `rolledBack=false`, `sourceRestored` absent), keep the
+/// new digest in the record (and image unsettled), and preserve the owner's `unacknowledged` marker untouched!
+#[test]
+fn digest_rollback_rechecks_identity_and_pending_under_power_before_post_health_source_restore() {
+    let mut rig = bare_node(&Arc::new(AtomicBool::new(false)), None);
+    let mut tmpl = app_template();
+    tmpl.as_object_mut().unwrap().remove("lan");
+    tmpl["health"] = json!({ "port": 8080 });
+    rig.template("app", tmpl);
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("create");
+    let owner = rig.owner();
+    let fake = Arc::clone(&rig.fake);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&calls);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| {
+            let call = calls_clone.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                // Forward health succeeds, then `record()` writes NEW to the desired record and hits ACL read 500
+                // so rollback runs with the record already naming NEW (so `put_source_back` would restore it!).
+                fake.fail_reads("/1.0/network-acls/", 1, 500);
+            } else if call == 1 {
+                // During the OLD image's health check (power_lock released!), owner Restart loses its reply!
+                fake.drop_state_answer(PROJECT, "app", "Running");
+                let _ = owner.run(
+                    arca_incus::StateAction::Restart,
+                    PROJECT,
+                    "app",
+                    "doctor",
+                    None,
+                    NOW,
+                );
+            }
+            true
+        }),
+    );
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    ));
+    assert!(
+        calls.load(Ordering::SeqCst) >= 2,
+        "both forward and old image health probes ran"
+    );
+    assert_eq!(code, "rollback_failed", "{message}");
+    let end = journal_step(&rig, "end");
+    assert_eq!(end["detail"]["rolledBack"], false, "{end}");
+    assert_ne!(end["detail"]["sourceRestored"], json!(true), "{end}");
+    assert_eq!(end["detail"]["sourceKept"], true, "{end}");
+    assert_eq!(
+        rig.service_config("app").source["alias"],
+        json!(format!("app@{NEW}")),
+        "put_source_back must NOT amend desired source over a pending owner op"
+    );
+    assert!(
+        image_unsettled(&rig),
+        "outstanding image-unsettled reconciliation obligation must be preserved"
+    );
+    let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    let pending_json: Value =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("pending file"))
+            .expect("json");
+    assert_eq!(
+        pending_json["entries"]["service-app"]["kind"], "unacknowledged",
+        "digest rollback must preserve owner's pending marker: {pending_json}"
+    );
 }

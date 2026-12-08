@@ -2178,15 +2178,15 @@ impl TenantHandler {
         }
         // What is said is what was read: the instances the project still holds, by name.
         let names = left(read)?;
-        // Also retire any `inside` service whose instance was already absent (no pending plan) and is confirmed gone,
-        // even if another service in the tenant failed teardown.
+        // Also retire any `inside` service whose instance is verified absent (no pending plan and not listed in
+        // Incus), even if its class-A ACL cleanup or another service in the tenant failed teardown.
         let still_pending: BTreeSet<EntryId> = kernel
             .pending_plans()
             .into_iter()
             .map(|plan| plan.entry)
             .collect();
         for id in &inside {
-            if retired.contains(id) || failed_entries.contains(id) || still_pending.contains(id) {
+            if retired.contains(id) || still_pending.contains(id) {
                 continue;
             }
             let still_live = instance_names
@@ -2196,6 +2196,22 @@ impl TenantHandler {
                 retire_one(id);
                 retired.insert(id.clone());
             }
+        }
+        // Once every instance in the tenant's project is verified absent and no service delete plan remains for it
+        // (including on an ACL-only retry where `inside` is already empty), retire any leftover boot/pending markers
+        // for this tenant's removed services so legacy/unbound `InFlight` entries are never stranded.
+        let service_plans_left = kernel.pending_plans().into_iter().any(|plan| {
+            plan.entry != entry
+                && plan
+                    .objects
+                    .iter()
+                    .any(|object| object.project == scope.project)
+        });
+        if names.is_empty() && !service_plans_left {
+            let prefix = format!("t-{}-service-", scope.id);
+            let retired_at = (self.clock)();
+            let _ = crate::boot_unsettled::retire_prefix(&self.cfg, &prefix);
+            let _ = crate::boot_unsettled::retire_pending_prefix(&self.cfg, &prefix, retired_at);
         }
         if failed || !names.is_empty() {
             return Err(partial(if names.is_empty() {

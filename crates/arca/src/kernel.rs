@@ -895,6 +895,20 @@ impl Kernel {
         })
     }
 
+    /// Whether a matching one-shot grant is currently live for `(action, args, token)`, without consuming it.
+    pub fn has_action_grant(&self, action: &str, args: &Value, token: &str) -> bool {
+        let mut bare = args.clone();
+        if let Some(object) = bare.as_object_mut() {
+            object.remove("approval");
+        }
+        let Some(digest) = action_args_digest(action, &bare) else {
+            return false;
+        };
+        self.action_grants.iter().any(|grant| {
+            grant.token == token && grant.action == action && grant.args_digest == digest
+        })
+    }
+
     /// Consumes the one-shot grant that lets an approved action's own handler skip its inline approval. The handler's
     /// arguments may still carry the grant under `approval`; that key is not part of the digest.
     pub fn consume_action_grant(&mut self, action: &str, args: &Value, token: &str) -> bool {

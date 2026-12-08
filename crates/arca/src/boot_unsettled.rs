@@ -518,6 +518,12 @@ fn boot_state(path: &Path) -> std::io::Result<Option<State<bool>>> {
     }
 }
 
+/// Verifies the boot record can be read and trusted without mutating it.
+pub(crate) fn check_resume_readable(cfg: &NodeConfig) -> std::io::Result<()> {
+    let _gate = gate();
+    boot_state(&path_in(&cfg.state_dir)).map(|_| ())
+}
+
 /// Binds `entry` to be started again on its instance `uuid` ([`resume_live`]), or takes it off (`None`), keeping every
 /// other entry and mark. A file that cannot be read or trusted is never written over here and is an error either way:
 /// an obligation that cannot be read is never told as taken off.
@@ -567,6 +573,36 @@ pub(crate) fn retire(cfg: &NodeConfig, entry: &EntryId) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Retires every entry in [`BOOT_UNSETTLED_FILE`] whose id starts with `prefix` (used once every instance of a
+/// removed tenant is verified absent, including across an ACL-only retry).
+pub(crate) fn retire_prefix(cfg: &NodeConfig, prefix: &str) -> std::io::Result<()> {
+    let _gate = gate();
+    let path = path_in(&cfg.state_dir);
+    let Some(mut state) = boot_state(&path)? else {
+        return Ok(());
+    };
+    let keys: Vec<String> = state
+        .entries
+        .keys()
+        .chain(state.resume.keys())
+        .filter(|id| id.starts_with(prefix))
+        .cloned()
+        .collect();
+    let mut changed = false;
+    for key in keys {
+        if state.entries.remove(&key).is_some() {
+            changed = true;
+        }
+        if state.resume.remove(&key).is_some() {
+            changed = true;
+        }
+    }
+    if changed {
+        write(&cfg.state_dir, BOOT_UNSETTLED_FILE, &path, &state)?;
+    }
+    Ok(())
+}
+
 /// Retires what [`OP_PENDING_FILE`] holds of `entry` once its service was removed, its instance deleted, at `now_ms`.
 /// The entry is keyed by the service's name, which a service made again under it reuses: an operation listed in flight
 /// ([`PendingOp::InFlight`], no time of its send known, which no empty listing ends) would wedge every stop of that
@@ -594,6 +630,40 @@ pub(crate) fn retire_pending(
         return Ok(());
     }
     state.set(&entry.0, PendingOp::Unacknowledged { since_ms: now_ms });
+    write(&cfg.state_dir, OP_PENDING_FILE, &path, &state)
+}
+
+/// Retires every [`PendingOp::InFlight`] entry in [`OP_PENDING_FILE`] whose id starts with `prefix` (binding each to
+/// `now_ms` as [`PendingOp::Unacknowledged`]), used once all instances of a removed tenant are verified absent so an
+/// ACL-only retry never strands a removed service's legacy or unbound `InFlight` marker.
+pub(crate) fn retire_pending_prefix(
+    cfg: &NodeConfig,
+    prefix: &str,
+    now_ms: u64,
+) -> std::io::Result<()> {
+    let _gate = gate();
+    let path = cfg.state_dir.join(OP_PENDING_FILE);
+    let mut state = match read::<PendingOp>(&path, OP_PENDING_VERSION) {
+        Read::Absent => return Ok(()),
+        Read::Trusted(state) => state,
+        Read::Untrusted => {
+            return Err(std::io::Error::other(
+                "the pending-operation record cannot be trusted",
+            ));
+        }
+    };
+    let keys: Vec<String> = state
+        .entries
+        .iter()
+        .filter(|(id, op)| id.starts_with(prefix) && **op == PendingOp::InFlight)
+        .map(|(id, _)| id.clone())
+        .collect();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    for key in keys {
+        state.set(&key, PendingOp::Unacknowledged { since_ms: now_ms });
+    }
     write(&cfg.state_dir, OP_PENDING_FILE, &path, &state)
 }
 

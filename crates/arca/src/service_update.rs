@@ -326,6 +326,13 @@ pub(super) enum NotAmended {
     Failed,
 }
 
+/// Outcome of verifying a bound incarnation against both the kernel and live Incus.
+enum BoundCheck {
+    Holds,
+    Replaced,
+    Unreadable(String),
+}
+
 /// The service's record under `id` as the kernel holds it now, when it is the incarnation `original` was read from: the
 /// same logical id, creation time, project and instance. A service removed and made again under its name has another id
 /// and creation time. The ids compared are the canonical ones ([`crate::kernel::Kernel::service_id`]): an older record
@@ -1180,6 +1187,41 @@ impl ServiceHandler {
     }
 
     /// Whether the service under `entry` is still the incarnation `config` was read from ([`same_incarnation`]) with
+    /// the instance `bound` that the kernel held for it then: distinguishes a confirmed match (`Holds`), an observed
+    /// replacement (`Replaced`), and an unreadable kernel or Incus state (`Unreadable`).
+    fn bound_check(
+        &self,
+        entry: &EntryId,
+        config: &ServiceConfig,
+        bound: Option<&str>,
+        changer: &StateChanger,
+    ) -> BoundCheck {
+        let Some(bound) = bound else {
+            return BoundCheck::Replaced;
+        };
+        let kernel = match lock(&self.kernel) {
+            Ok(kernel) => kernel,
+            Err(_) => return BoundCheck::Unreadable("the service record could not be read".into()),
+        };
+        let recorded = same_incarnation(&kernel, entry, config).is_some()
+            && kernel.service_uuid(entry, &config.instance).as_deref() == Some(bound);
+        drop(kernel);
+        if !recorded {
+            return BoundCheck::Replaced;
+        }
+        match changer.read(&config.project, &config.instance) {
+            Ok(now) if now.uuid.as_deref() == Some(bound) && now.kind == "container" => {
+                BoundCheck::Holds
+            }
+            Ok(_) => BoundCheck::Replaced,
+            Err(error) => BoundCheck::Unreadable(format!(
+                "its instance could not be read ({})",
+                incus_words(&error)
+            )),
+        }
+    }
+
+    /// Whether the service under `entry` is still the incarnation `config` was read from ([`same_incarnation`]) with
     /// the instance `bound` that the kernel held for it then: the kernel holds that same instance for it now, and Incus
     /// answers that same container under its name. The caller holds the service's power lock, which a removal takes
     /// first, so the answer holds until it lets go. No bound instance, a kernel or an instance that cannot be read, is
@@ -1191,17 +1233,10 @@ impl ServiceHandler {
         bound: Option<&str>,
         changer: &StateChanger,
     ) -> bool {
-        let Some(bound) = bound else {
-            return false;
-        };
-        let recorded = lock(&self.kernel).is_ok_and(|kernel| {
-            same_incarnation(&kernel, entry, config).is_some()
-                && kernel.service_uuid(entry, &config.instance).as_deref() == Some(bound)
-        });
-        recorded
-            && changer
-                .read(&config.project, &config.instance)
-                .is_ok_and(|now| now.uuid.as_deref() == Some(bound) && now.kind == "container")
+        matches!(
+            self.bound_check(entry, config, bound, changer),
+            BoundCheck::Holds
+        )
     }
 
     pub(super) fn amend_under_gate(
@@ -1699,7 +1734,7 @@ impl ServiceHandler {
         if !self.bound_now(&entry.id, &config, bound_uuid.as_deref(), &changer) {
             return Err(said(REPLACED_SINCE));
         }
-        self.pending_gate(&changer, &config, &entry.id, &said)?;
+        self.pending_gate_for(&changer, &config, &entry.id, bound_uuid.as_deref(), &said)?;
         self.open_saved_first(&entry.id.0, &said)?;
         let journal = Journal {
             path: self.cfg.state_dir.join(SERVICE_UPDATES_FILE),
@@ -1833,20 +1868,9 @@ impl ServiceHandler {
     /// cannot be read; while it is listed as in flight (no answer to it was recorded, so no time of its send is known);
     /// and while it is listed as unacknowledged (its answer was lost, so Incus may not have registered it yet) and less
     /// than [`crate::boot_unsettled::UNACKED_SETTLE_MS`] have passed since the lost answer. Otherwise an empty listing
-    /// proves it ended, and takes it off. A reconfigure checks it too, under its own claim.
-    pub(super) fn pending_gate(
-        &self,
-        changer: &StateChanger,
-        config: &ServiceConfig,
-        entry: &EntryId,
-        said: &dyn Fn(&str) -> CallError,
-    ) -> Result<(), CallError> {
-        let live_uuid = lock(&self.kernel)
-            .ok()
-            .and_then(|kernel| kernel.service_uuid(entry, &config.instance));
-        self.pending_gate_for(changer, config, entry, live_uuid.as_deref(), said)
-    }
-
+    /// proves it ended, and takes it off. `live_uuid` MUST be the live Incus instance UUID already verified to match the
+    /// kernel's recorded UUID (or `None` if unverified), so a stale-incarnation check never erases a live instance's
+    /// marker.
     pub(super) fn pending_gate_for<E>(
         &self,
         changer: &StateChanger,
@@ -2002,7 +2026,7 @@ impl ServiceHandler {
         }
         // A start, stop or rebuild an earlier update sent may still be running in Incus: the key's PATCH and restart
         // are never sent over it, exactly as a digest's rebuild is not.
-        self.pending_gate(&changer, config, &entry.id, &unchanged)?;
+        self.pending_gate_for(&changer, config, &entry.id, bound, &unchanged)?;
         self.open_saved_first(&entry.id.0, &unchanged)?;
         let stops = owner_seq(&self.cfg, &entry.id);
         let seen = changer
@@ -2353,48 +2377,82 @@ impl ServiceHandler {
                 // The rollback's decision, its put-back and its start are made under the power lock again: an owner's
                 // stop or start lands wholly before or after them, and one that landed during the health check is seen.
                 let again = power.lock().unwrap_or_else(PoisonError::into_inner);
-                // Before the first compensating write or power send, verify incarnation and run the pending gate: an
-                // owner restart that became pending during the health check must NOT be overwritten or cleared.
-                if self.bound_now(&entry.id, config, seen.uuid.as_deref(), &changer)
-                    && let Err(why) = self.pending_gate_for(
-                        &changer,
-                        config,
-                        &entry.id,
-                        seen.uuid.as_deref(),
-                        &|why| why.to_string(),
-                    )
-                {
-                    drop(again);
+                // Before the first compensating write or power send, verify incarnation and run the pending gate:
+                // an unreadable/unverified identity MUST abort rollback immediately (never skipping the pending gate
+                // and never proceeding to `amend_same` or power sends!), and an owner operation that became pending
+                // during the health check must NOT be overwritten or cleared.
+                let bound_status =
+                    self.bound_check(&entry.id, config, seen.uuid.as_deref(), &changer);
+                let abort_unsettled = |why: String, op_pending: bool| {
+                    let targets = self.write_targets(&entry.id.0, before.as_ref());
+                    let saved = self.carry_open(&entry.id.0, &targets).is_ok();
+                    let open = !targets.is_empty()
+                        || !saved
+                        || run.open.get()
+                        || self.open_effect(&entry.id.0);
+                    if open {
+                        self.carry_kernel_open(&entry.id.0);
+                    }
                     journal.step(
                         "end",
                         false,
                         json!({
                             "rolledBack": false,
                             "unsettled": true,
-                            "opPending": true,
+                            "opPending": op_pending,
+                            "intentOpen": open,
                             "why": why,
                         }),
                     );
-                    return Err(CallError::Refused {
+                    CallError::Refused {
                         code: "update_unsettled".into(),
                         message: format!(
                             "update service {name}: it did not come back healthy with no-new-privileges {}: {}. Nothing was rolled back over it: {why}",
                             if wanted { "on" } else { "off" },
                             failure.why,
                         ),
-                    });
+                    }
+                };
+                match &bound_status {
+                    BoundCheck::Unreadable(why) => {
+                        let op_pending = crate::boot_unsettled::op_pending(&self.cfg, &entry.id)
+                            != crate::boot_unsettled::PendingOp::None;
+                        if op_pending {
+                            drop(again);
+                            return Err(abort_unsettled(why.clone(), true));
+                        }
+                    }
+                    BoundCheck::Holds => {
+                        if let Err(why) = self.pending_gate_for(
+                            &changer,
+                            config,
+                            &entry.id,
+                            seen.uuid.as_deref(),
+                            &|why| why.to_string(),
+                        ) {
+                            drop(again);
+                            return Err(abort_unsettled(why, true));
+                        }
+                    }
+                    BoundCheck::Replaced => {}
                 }
                 let owner_stopped =
                     owner_since(&self.cfg, &entry.id, stops) == Some(OwnerPower::Stop);
-                // The record is put back only on the service the update was made on: one removed and made again under
-                // its name (another record, another instance) is never written, nor started or stopped: nothing more is
-                // sent once that check fails.
-                let amended =
-                    self.amend_same(&entry.id.0, config, Some((&changer, &seen)), |record| {
-                        record.no_new_privileges = !wanted;
-                        record.health.clone_from(&config.health);
-                    });
+                // The record is put back only on the service the update was made on, and only once its identity was
+                // verified above (`BoundCheck::Holds`): a replaced or unreadable instance gets no write and no
+                // restart or start, and never skips the pending gate.
+                let amended = match &bound_status {
+                    BoundCheck::Holds => {
+                        self.amend_same(&entry.id.0, config, Some((&changer, &seen)), |record| {
+                            record.no_new_privileges = !wanted;
+                            record.health.clone_from(&config.health);
+                        })
+                    }
+                    BoundCheck::Replaced => Err(NotAmended::Replaced),
+                    BoundCheck::Unreadable(_) => Err(NotAmended::Failed),
+                };
                 let made_again = matches!(amended, Err(NotAmended::Replaced));
+                let unreadable = matches!(bound_status, BoundCheck::Unreadable(_));
                 let restored = amended.is_ok();
                 // Only the instance the update was verified on is restarted: another under the name gets nothing.
                 let unsent = |error| ChangeFailure {
@@ -2404,6 +2462,10 @@ impl ServiceHandler {
                 };
                 let recovery = if made_again {
                     Err(unsent(IncusError::Refused(RECREATED.to_string())))
+                } else if unreadable {
+                    Err(unsent(IncusError::Refused(
+                        "its instance could not be read".to_string(),
+                    )))
                 } else {
                     changer
                         .read(&config.project, &config.instance)
@@ -2652,8 +2714,8 @@ impl ServiceHandler {
                 verify.digest,
             )
         });
-        self.pending_gate(&changer, config, &entry.id, &said)?;
-        self.open_saved_first(&entry.id.0, &said)?;
+        // Verify live Incus instance identity against the kernel BEFORE the pending gate so a mismatched instance
+        // never triggers stale-marker clearing on the live incarnation's pending entry.
         let seen = changer
             .read(&config.project, &config.instance)
             .map_err(|error| {
@@ -2670,6 +2732,8 @@ impl ServiceHandler {
         {
             return Err(said("its instance is not the one Arca created for it"));
         }
+        self.pending_gate_for(&changer, config, &entry.id, seen.uuid.as_deref(), &said)?;
+        self.open_saved_first(&entry.id.0, &said)?;
         if !seen.is_stopped() && !seen.is_live() {
             return Err(said(&format!(
                 "its instance is {}, neither running nor stopped",
@@ -4337,24 +4401,58 @@ impl Run<'_> {
                 record,
             ));
         }
-        match self.root_back(instance, record, held) {
+        match self.root_back(instance, record, &power, held) {
             // The record names the old image again only once the old root is confirmed back on the instance the run
             // was for: a record step whose save failed after the node saved the document leaves the new digest
             // recorded, and a later update to it would be told it runs already. A rollback that did not confirm the
             // old root, or saw another instance under the name, leaves the record as it is, since the new root may
-            // still be the one in place.
-            Ok(mut back) => {
+            // still be the one in place. `_held_post` is the reacquired power lock, held continuously across the
+            // post-health identity & pending recheck, `put_source_back`, and `image_settled`.
+            Ok((mut back, _held_post)) => {
                 if back.same == Some(true) {
-                    back.source = self.put_source_back();
-                    if back.source.is_some() {
-                        // The put-back reconciles the instance: identity, config and power are read again after it,
-                        // so what the answer tells is the state it left.
-                        let end = self.end_read(instance, back.replaced);
-                        back.same = end.same;
-                        back.power = end.power;
-                        back.config_differs = end.config_differs;
-                        back.config_as_before = end.config_as_before;
-                        back.intent_open = end.intent_open;
+                    let kernel_same = match lock(&self.handler.kernel) {
+                        Ok(kernel) => {
+                            same_incarnation(&kernel, &self.entry.id, self.config).is_some()
+                                && kernel.service_uuid(&self.entry.id, &self.config.instance)
+                                    == self.target.uuid
+                        }
+                        Err(_) => {
+                            return Err((
+                                Failure {
+                                    step: "put source back",
+                                    why: "the service record could not be read".to_string(),
+                                    unsettled: true,
+                                },
+                                record,
+                            ));
+                        }
+                    };
+                    if !kernel_same {
+                        self.made_again.set(true);
+                        back.same = Some(false);
+                        back.source_kept = self.stored_source().as_ref() == Some(self.new_source)
+                            && !same_image(self.new_source, &self.config.source);
+                    } else {
+                        self.handler
+                            .pending_gate_for(
+                                self.changer,
+                                self.config,
+                                &self.entry.id,
+                                self.target.uuid.as_deref(),
+                                &pending_err,
+                            )
+                            .map_err(|failure| (failure, record))?;
+                        back.source = self.put_source_back();
+                        if back.source.is_some() {
+                            // The put-back reconciles the instance: identity, config and power are read again after it,
+                            // so what the answer tells is the state it left.
+                            let end = self.end_read(instance, back.replaced);
+                            back.same = end.same;
+                            back.power = end.power;
+                            back.config_differs = end.config_differs;
+                            back.config_as_before = end.config_as_before;
+                            back.intent_open = end.intent_open;
+                        }
                     }
                 } else {
                     back.source_kept = self.stored_source().as_ref() == Some(self.new_source)
@@ -4385,12 +4483,13 @@ impl Run<'_> {
         crate::boot_unsettled::set_image_unsettled(&self.handler.cfg, &self.entry.id, false).is_ok()
     }
 
-    fn root_back(
+    fn root_back<'p>(
         &self,
         instance: &mut InstanceState,
         record: Option<bool>,
-        held: MutexGuard<'_, ()>,
-    ) -> Result<Rolled, Failure> {
+        power: &'p Mutex<()>,
+        held: MutexGuard<'p, ()>,
+    ) -> Result<(Rolled, MutexGuard<'p, ()>), Failure> {
         // `held` is the service's power lock, held continuously from `roll_back`'s incarnation & pending checks through
         // the stop, rebuild, `/run` emptying and start; it is let go before the old version's health is watched.
         let now = self
@@ -4462,20 +4561,24 @@ impl Run<'_> {
             self.journal
                 .step("old answers", answers, json!({ "replaced": replaced }));
         }
+        let held_post = power.lock().unwrap_or_else(PoisonError::into_inner);
         let end = self.end_read(instance, replaced);
-        Ok(Rolled {
-            power: end.power,
-            answers,
-            record,
-            source: None,
-            same: end.same,
-            config_as_before: end.config_as_before,
-            config_differs: end.config_differs,
-            intent_open: end.intent_open,
-            replaced,
-            source_kept: false,
-            owner_stopped,
-        })
+        Ok((
+            Rolled {
+                power: end.power,
+                answers,
+                record,
+                source: None,
+                same: end.same,
+                config_as_before: end.config_as_before,
+                config_differs: end.config_differs,
+                intent_open: end.intent_open,
+                replaced,
+                source_kept: false,
+                owner_stopped,
+            },
+            held_post,
+        ))
     }
 
     /// Reads the instance once more at the rollback's end: only the instance the run was for, carrying the whole managed

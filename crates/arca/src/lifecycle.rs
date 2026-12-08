@@ -120,6 +120,38 @@ enum OpenSend {
     Unanswered,
 }
 
+/// The service record and recorded incarnation bound to an instance lifecycle action.
+struct ServiceEntry {
+    node: Arc<crate::config::NodeConfig>,
+    entry: arca_kernel::desired::EntryId,
+    canonical_id: String,
+    created: u64,
+    expected_kind: &'static str,
+    expected_uuid: Option<String>,
+    adopted: bool,
+}
+
+impl ServiceEntry {
+    fn same_incarnation(&self, other: &Self) -> bool {
+        self.entry == other.entry
+            && self.canonical_id == other.canonical_id
+            && self.created == other.created
+            && self.expected_kind == other.expected_kind
+            && self.expected_uuid == other.expected_uuid
+    }
+
+    fn matches_incarnation(&self, seen: &InstanceState) -> bool {
+        if seen.kind != self.expected_kind {
+            return false;
+        }
+        if self.adopted {
+            self.expected_uuid.is_none() || seen.uuid == self.expected_uuid
+        } else {
+            self.expected_uuid.is_some() && seen.uuid == self.expected_uuid
+        }
+    }
+}
+
 #[derive(Default)]
 struct WorkspaceIntent {
     pending: Option<(StateAction, Vec<String>)>,
@@ -396,20 +428,13 @@ impl InstanceLifecycle {
             }))
     }
 
-    /// The node's config, entry id, and creation timestamp of the service whose instance is `instance` in `project`,
+    /// The node's config and bound incarnation of the service whose instance is `instance` in `project`,
     /// when it is one.
     fn service_entry(
         &self,
         project: &str,
         instance: &str,
-    ) -> Result<
-        Option<(
-            Arc<crate::config::NodeConfig>,
-            arca_kernel::desired::EntryId,
-            u64,
-        )>,
-        CallError,
-    > {
+    ) -> Result<Option<ServiceEntry>, CallError> {
         let Some((node, kernel)) = &self.workspace else {
             return Ok(None);
         };
@@ -419,7 +444,19 @@ impl InstanceLifecycle {
         Ok(crate::handlers::service_entries(kernel.entries())
             .into_iter()
             .find(|(_, config)| config.project == project && config.instance == instance)
-            .map(|(entry, config)| (Arc::clone(node), entry.id.clone(), config.created)))
+            .map(|(entry, config)| ServiceEntry {
+                node: Arc::clone(node),
+                canonical_id: kernel.service_id(&entry.id, &config),
+                expected_kind: if config.vm.is_some() {
+                    crate::service::VM_KIND
+                } else {
+                    "container"
+                },
+                expected_uuid: kernel.service_uuid(&entry.id, &config.instance),
+                adopted: config.adopted,
+                entry: entry.id,
+                created: config.created,
+            }))
     }
 
     pub(crate) fn workspace_import(
@@ -668,10 +705,22 @@ impl InstanceLifecycle {
         };
         let power = service
             .as_ref()
-            .map(|(node, id, _)| crate::handlers::service_update::power_lock(node, id));
+            .map(|svc| crate::handlers::service_update::power_lock(&svc.node, &svc.entry));
         let mut held_power = power
             .as_ref()
             .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Some(initial) = &service {
+            let current = self.service_entry(project, instance)?;
+            if !current
+                .as_ref()
+                .is_some_and(|now| now.same_incarnation(initial))
+            {
+                return Err(changed_refusal(
+                    &format!("the instance {instance} in project {project}"),
+                    "the service was removed or replaced since it was selected",
+                ));
+            }
+        }
         let writes = if sampled.is_some() {
             let (_, kernel) = self.workspace.as_ref().expect("workspace record");
             Some(
@@ -716,9 +765,19 @@ impl InstanceLifecycle {
             .transpose()?;
         if workspace.is_some()
             && action == StateAction::Stop
-            && let Some((node, entry, created)) = &service
+            && let Some(svc) = &service
         {
-            self.nothing_pending(node, entry, project, instance, None, *created, None, now_ms)?;
+            self.nothing_pending(
+                &svc.node,
+                &svc.entry,
+                project,
+                instance,
+                None,
+                svc.created,
+                None,
+                now_ms,
+                action,
+            )?;
         }
         let take_lifecycle = || self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let mut last = take_lifecycle();
@@ -748,9 +807,9 @@ impl InstanceLifecycle {
         // `set_resume_live(None)` and `owner_acted(Stop)`.
         if workspace.is_some()
             && action == StateAction::Stop
-            && let Some((node, entry, _)) = &service
+            && let Some(svc) = &service
         {
-            if crate::boot_unsettled::set_resume_live(node, entry, None).is_err() {
+            if crate::boot_unsettled::set_resume_live(&svc.node, &svc.entry, None).is_err() {
                 let end = json!({
                     "kind": "end",
                     "id": id,
@@ -768,8 +827,8 @@ impl InstanceLifecycle {
                 ));
             }
             crate::handlers::service_update::owner_acted(
-                node,
-                entry,
+                &svc.node,
+                &svc.entry,
                 crate::handlers::service_update::OwnerPower::Stop,
             );
         }
@@ -855,15 +914,15 @@ impl InstanceLifecycle {
         // taken off stays bound to this instance, which runs, and the answer says so: never a clean cancellation.
         let mut not_cancelled = false;
         if action != StateAction::Stop
-            && let (Ok(done), Some((node, id, _))) = (&outcome, &service)
+            && let (Ok(done), Some(svc)) = (&outcome, &service)
         {
             crate::handlers::service_update::owner_acted(
-                node,
-                id,
+                &svc.node,
+                &svc.entry,
                 crate::handlers::service_update::OwnerPower::Start,
             );
             not_cancelled = done.state.is_live()
-                && crate::boot_unsettled::set_resume_live(node, id, None).is_err();
+                && crate::boot_unsettled::set_resume_live(&svc.node, &svc.entry, None).is_err();
         }
         // The gate is not held while a guest is waited for: another instance's action need not wait for it.
         drop(lifecycle);
@@ -1025,6 +1084,7 @@ impl InstanceLifecycle {
         service_created: u64,
         exclude_id: Option<&str>,
         now_ms: u64,
+        action: StateAction,
     ) -> Result<(), CallError> {
         use crate::boot_unsettled::PendingOp;
         let (pending, pending_uuid) = crate::boot_unsettled::op_pending_entry(node, id);
@@ -1037,12 +1097,16 @@ impl InstanceLifecycle {
             self.unfinished_start_begin(project, instance, service_created, exclude_id);
         let has_unfinished_begin = !matches!(unfinished_begin, Ok(None));
         let busy = |why: &str| {
-            refused(
-                "InstanceStateUnavailable",
+            let reason = if action == StateAction::Stop {
                 format!(
                     "a start, stop, restart or rebuild an update or a reconfigure sent for this service may still be running in Incus ({why}), so it could still start the service after a stop: nothing was sent. Ask again once it has ended"
-                ),
-            )
+                )
+            } else {
+                format!(
+                    "an earlier start, stop, restart or rebuild sent for this service may still be running in Incus ({why}), so nothing was sent over it. Ask again once it has ended"
+                )
+            };
+            refused("InstanceStateUnavailable", reason)
         };
         match self.changer().operations_on(project, instance) {
             // An operation Incus runs on the instance (a start or restart an earlier call sent among them, listed here or
@@ -1106,11 +1170,7 @@ impl InstanceLifecycle {
         project: &str,
         instance: &str,
         id: &str,
-        service: Option<&(
-            Arc<crate::config::NodeConfig>,
-            arca_kernel::desired::EntryId,
-            u64,
-        )>,
+        service: Option<&ServiceEntry>,
         now_ms: u64,
         began: std::time::Instant,
     ) -> Result<Done, Stopped> {
@@ -1138,29 +1198,37 @@ impl InstanceLifecycle {
                 });
             }
             (StateAction::Stop, "Stopped") => {
-                // Target read, ownership and supported state are validated; now check pending gate and commit
-                // stop cancellation before acknowledging `already_stopped`.
-                if let Some((node, entry, created)) = service {
+                // Bind cancellation strictly to the recorded service incarnation (kernel UUID & kind): never report
+                // `already_stopped` or clear an owed start on a same-name instance with a different UUID/kind.
+                if let Some(svc) = service {
+                    if !svc.matches_incarnation(&seen) {
+                        return Err(stop_refused(changed_refusal(
+                            &named,
+                            "the instance under its name is not the one Arca created for this service",
+                        )));
+                    }
                     self.nothing_pending(
-                        node,
-                        entry,
+                        &svc.node,
+                        &svc.entry,
                         project,
                         instance,
                         seen.uuid.as_deref(),
-                        *created,
+                        svc.created,
                         Some(id),
                         now_ms,
+                        action,
                     )
                     .map_err(&stop_refused)?;
-                    if crate::boot_unsettled::set_resume_live(node, entry, None).is_err() {
+                    if crate::boot_unsettled::set_resume_live(&svc.node, &svc.entry, None).is_err()
+                    {
                         return Err(stop_refused(refused(
                             "InstanceStateUnavailable",
                             "Arca could not record that this service is stopped by its owner (its boot record, which may hold a start a recovery left to make, could not be read or written), so nothing was sent",
                         )));
                     }
                     crate::handlers::service_update::owner_acted(
-                        node,
-                        entry,
+                        &svc.node,
+                        &svc.entry,
                         crate::handlers::service_update::OwnerPower::Stop,
                     );
                 }
@@ -1175,29 +1243,33 @@ impl InstanceLifecycle {
                 (StateAction::Start, format!("started {named}"), "started")
             }
             (StateAction::Stop, "Running" | "Ready") => {
-                if let Some((node, entry, created)) = service {
+                if let Some(svc) = service {
+                    if !svc.matches_incarnation(&seen) {
+                        return Err(stop_refused(changed_refusal(
+                            &named,
+                            "the instance under its name is not the one Arca created for this service",
+                        )));
+                    }
                     self.nothing_pending(
-                        node,
-                        entry,
+                        &svc.node,
+                        &svc.entry,
                         project,
                         instance,
                         seen.uuid.as_deref(),
-                        *created,
+                        svc.created,
                         Some(id),
                         now_ms,
+                        action,
                     )
                     .map_err(&stop_refused)?;
-                    if crate::boot_unsettled::set_resume_live(node, entry, None).is_err() {
+                    // Verify the boot record is readable & trusted before sending, without clearing `resume` or
+                    // bumping `owner_seq` yet: both are committed ONLY once the stop request is actually sent.
+                    if crate::boot_unsettled::check_resume_readable(&svc.node).is_err() {
                         return Err(stop_refused(refused(
                             "InstanceStateUnavailable",
                             "Arca could not record that this service is stopped by its owner (its boot record, which may hold a start a recovery left to make, could not be read or written), so nothing was sent",
                         )));
                     }
-                    crate::handlers::service_update::owner_acted(
-                        node,
-                        entry,
-                        crate::handlers::service_update::OwnerPower::Stop,
-                    );
                 }
                 (StateAction::Stop, format!("stopped {named}"), "stopped")
             }
@@ -1226,13 +1298,31 @@ impl InstanceLifecycle {
                 });
             }
         };
-        // Persist incarnation-bound `InFlight` in `service-op-pending.json` BEFORE sending `Start`/`Restart` so a
-        // crash or a failed post-send marker write after a lost reply still leaves durable uncertainty on disk.
+        // Gate `Start`/`Restart` sends on prior pending uncertainty (never sending over or erasing an earlier
+        // unsettled operation), then persist incarnation-bound `InFlight` BEFORE sending to Incus.
         let pre_pending = if send != StateAction::Stop
-            && let Some((node, entry, _)) = service
+            && let Some(svc) = service
         {
-            match crate::boot_unsettled::begin_op_pending(node, entry, seen.uuid.as_deref()) {
-                Ok(before) => Some((node, entry, before)),
+            self.nothing_pending(
+                &svc.node,
+                &svc.entry,
+                project,
+                instance,
+                svc.matches_incarnation(&seen)
+                    .then_some(seen.uuid.as_deref())
+                    .flatten(),
+                svc.created,
+                Some(id),
+                now_ms,
+                action,
+            )
+            .map_err(&stop_refused)?;
+            match crate::boot_unsettled::begin_op_pending(
+                &svc.node,
+                &svc.entry,
+                seen.uuid.as_deref(),
+            ) {
+                Ok(before) => Some((&svc.node, &svc.entry, before)),
                 Err(_) => {
                     return Err(stop_refused(refused(
                         "InstanceStateUnavailable",
@@ -1249,67 +1339,118 @@ impl InstanceLifecycle {
         let result = if send == StateAction::Restart {
             self.restart(&seen, &named, id)
         } else {
-            match self.changer().change(&seen, send) {
-                Ok(state) => Ok(Done {
-                    state,
-                    changed: true,
-                    outcome,
-                    message: changed_words,
-                }),
-                // The writer refused before it sent the change: the instance was recreated after the owner check. Nothing was
-                // sent, so this is a refusal and not a failed change.
-                Err(IncusError::Refused(why)) => Err(Stopped {
-                    refusal: Box::new(changed_refusal(&named, &why)),
-                    uuid: seen.uuid.clone(),
-                    was: Some(seen.status.clone()),
-                    open: None,
-                }),
-                Err(error) => {
-                    // What the instance is now is read again, so the refusal says what is true and not what was asked.
-                    let now = self
-                        .changer()
-                        .read(project, instance)
-                        .map(|state| shown_status(&state.status))
-                        .unwrap_or_else(|_| "in an unknown state".to_string());
-                    let verb = match action {
-                        StateAction::Start => "started",
-                        StateAction::Stop => "stopped",
-                        StateAction::Restart => "restarted",
-                    };
-                    let grace = if send == StateAction::Start {
-                        String::new()
-                    } else {
-                        format!(
-                            " Arca gives it {GRACE_SECONDS} seconds to shut down and forces nothing."
-                        )
-                    };
-                    Err(Stopped {
-                        refusal: Box::new(refused(
-                            match action {
-                                StateAction::Start => "InstanceStartFailed",
-                                StateAction::Stop => "InstanceStopFailed",
-                                StateAction::Restart => "InstanceRestartFailed",
-                            },
-                            format!("{named} was not {verb}: {error}. It is {now} now.{grace}"),
-                        )),
-                        uuid: seen.uuid.clone(),
-                        was: Some(seen.status.clone()),
-                        // A start sent whose answer was lost (no answer in time, a reply cut or lost) may still run.
-                        open: (send == StateAction::Start
-                            && crate::handlers::service_update::outcome_unknown(&error))
-                        .then_some(OpenSend::Unanswered),
+            match self.changer().change_tracked(&seen, send) {
+                Ok(state) => {
+                    if send == StateAction::Stop
+                        && let Some(svc) = service
+                    {
+                        crate::handlers::service_update::owner_acted(
+                            &svc.node,
+                            &svc.entry,
+                            crate::handlers::service_update::OwnerPower::Stop,
+                        );
+                        if crate::boot_unsettled::set_resume_live(&svc.node, &svc.entry, None)
+                            .is_err()
+                        {
+                            return Err(Stopped {
+                                refusal: Box::new(refused(
+                                    "InstanceStateUnavailable",
+                                    format!(
+                                        "{changed_words}. It is {} now, but Arca could not take off the start a recovery left to make of it (its boot record could not be read or written), so that start was not cancelled: a later retry may still start it",
+                                        shown_status(&state.status)
+                                    ),
+                                )),
+                                uuid: state.uuid.clone(),
+                                was: Some(state.status.clone()),
+                                open: None,
+                            });
+                        }
+                    }
+                    Ok(Done {
+                        state,
+                        changed: true,
+                        outcome,
+                        message: changed_words,
                     })
+                }
+                // Confirmed-unsent failures (`!failure.sent`, including writer's final identity re-read 503 or
+                // recreated-instance refusal) preserve `resume` and `owner_seq` untouched!
+                Err(failure) => {
+                    if send == StateAction::Stop
+                        && failure.sent
+                        && let Some(svc) = service
+                    {
+                        let _ = crate::boot_unsettled::set_resume_live(&svc.node, &svc.entry, None);
+                        crate::handlers::service_update::owner_acted(
+                            &svc.node,
+                            &svc.entry,
+                            crate::handlers::service_update::OwnerPower::Stop,
+                        );
+                    }
+                    match failure.error {
+                        // The writer refused before it sent the change: the instance was recreated after the owner
+                        // check. Nothing was sent, so this is a refusal and not a failed change.
+                        IncusError::Refused(why) => Err(Stopped {
+                            refusal: Box::new(changed_refusal(&named, &why)),
+                            uuid: seen.uuid.clone(),
+                            was: Some(seen.status.clone()),
+                            open: None,
+                        }),
+                        error => {
+                            // What the instance is now is read again, so the refusal says what is true and not what
+                            // was asked.
+                            let now = self
+                                .changer()
+                                .read(project, instance)
+                                .map(|state| shown_status(&state.status))
+                                .unwrap_or_else(|_| "in an unknown state".to_string());
+                            let verb = match action {
+                                StateAction::Start => "started",
+                                StateAction::Stop => "stopped",
+                                StateAction::Restart => "restarted",
+                            };
+                            let grace = if send == StateAction::Start {
+                                String::new()
+                            } else {
+                                format!(
+                                    " Arca gives it {GRACE_SECONDS} seconds to shut down and forces nothing."
+                                )
+                            };
+                            Err(Stopped {
+                                refusal: Box::new(refused(
+                                    match action {
+                                        StateAction::Start => "InstanceStartFailed",
+                                        StateAction::Stop => "InstanceStopFailed",
+                                        StateAction::Restart => "InstanceRestartFailed",
+                                    },
+                                    format!(
+                                        "{named} was not {verb}: {error}. It is {now} now.{grace}"
+                                    ),
+                                )),
+                                uuid: seen.uuid.clone(),
+                                was: Some(seen.status.clone()),
+                                // A start sent whose answer was lost (no answer in time, a reply cut or lost) may
+                                // still run.
+                                open: (failure.sent
+                                    && send == StateAction::Start
+                                    && crate::handlers::service_update::outcome_unknown(&error))
+                                .then_some(OpenSend::Unanswered),
+                            })
+                        }
+                    }
                 }
             }
         };
         if let Some((node, entry, before)) = pre_pending {
             match &result {
                 Ok(_) => {
+                    // Never clear a pre-existing pending state on completion of a later operation: restore `before`
+                    // (`PendingOp::None` when nothing was pending before, or preserve prior uncertainty).
                     if let Err(error) = crate::boot_unsettled::set_op_pending_for(
                         node,
                         entry,
-                        crate::boot_unsettled::PendingOp::None,
-                        None,
+                        before.0,
+                        before.1.as_deref(),
                     ) {
                         eprintln!(
                             "arca: the completed {} of instance action {id} could not clear service-op-pending.json ({error}); InFlight stays",
