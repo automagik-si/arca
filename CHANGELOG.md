@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.104.0 (2026-12-08)
+
+- feat(elastic): add per-replica host cgroup signals and replica_signals verb (#507)
+
 ## 0.103.0 (2026-12-08)
 
 - perf(ci): path-gate ci.yml, tune dev dep opt-level, adopt nextest, and cut slow test bottlenecks (#504)
