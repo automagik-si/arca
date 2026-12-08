@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.102.0 (2026-12-08)
+
+- fix(firecracker): enable CONFIG_BLK_DEV_WRITE_MOUNTED for loop mounts (#503)
+
 ## 0.101.0 (2026-12-08)
 
 - fix(runners): reset job runner umask to 022 and restart journald (#502)
