@@ -542,7 +542,7 @@ fn no_output_of_a_refused_load_carries_a_secret() {
     let both = format!("{stdout}\n{stderr}");
     assert!(out.status.success(), "the child test succeeded: {both}");
     assert!(
-        stdout.contains("1 passed"),
+        stdout.contains("test result: ok. 1 passed"),
         "the child test actually ran: {stdout}"
     );
     assert!(

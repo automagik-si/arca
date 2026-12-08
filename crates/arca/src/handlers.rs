@@ -6732,6 +6732,7 @@ pub fn service_handlers_with_reach(
 
 /// [`service_handlers`] using a caller-constructed [`crate::service_exec::ServiceExec`] handle (for tests injecting
 /// bounded exec budgets while keeping production defaults unchanged).
+#[doc(hidden)]
 pub fn service_handlers_with_exec(
     kernel: Arc<Mutex<Kernel>>,
     clock: Clock,

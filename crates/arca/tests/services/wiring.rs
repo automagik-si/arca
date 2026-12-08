@@ -1122,7 +1122,7 @@ fn g5_tailnet_is_pinned_and_invalid_serve_names_refuse_before_exec() {
 #[test]
 fn service_remove_logs_a_running_services_node_out_before_it_deletes_it() {
     for failure in ["none", "exit", "post", "held"] {
-        let (rig, key) = signed_rig_with_exec_cap(Duration::from_millis(250));
+        let (rig, key) = signed_rig_with_exec_cap(Duration::from_secs(1));
         system(&rig, "dash");
         let before = rig.fake.requests().len();
         if failure == "none" {
@@ -1769,7 +1769,7 @@ fn g5_bad_removal_approval_runs_no_exec_and_other_verbs_answer_during_logout() {
 
 #[test]
 fn g5_publish_clears_key_directory_after_a_timed_out_join() {
-    let (rig, key) = signed_rig_with_exec_cap(Duration::from_millis(250));
+    let (rig, key) = signed_rig_with_exec_cap(Duration::from_secs(1));
     system(&rig, "dash");
     for cmd in [
         C::TailscaleVersion,
@@ -1794,6 +1794,14 @@ fn g5_publish_clears_key_directory_after_a_timed_out_join() {
     let commands = commands(&rig);
     let index = commands.iter().position(|c| c == &join.argv()).unwrap();
     assert_eq!(commands[index + 1], C::ClearKeyDir.argv());
+    assert_eq!(
+        commands[index + 1..]
+            .iter()
+            .filter(|c| **c == C::ClearKeyDir.argv())
+            .count(),
+        2,
+        "both post-join and error-path ClearKeyDir commands must run after a timed-out join"
+    );
     assert!(rig.fake.service_files().is_empty());
     assert_eq!(rig.fake.recordings(), 0);
     assert!(rig.service_config("dash").published.is_none());

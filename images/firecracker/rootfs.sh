@@ -8,10 +8,11 @@
 # table, no firmware, no boot loader, the kernel outside it. AGENT is the static `arca-fc-agent` binary
 # (crates/arca-fc-agent), installed with its systemd unit.
 #
-# The toolset is the image's, byte for byte (the same `ubuntu-latest` programs and caches): only what a microVM boots
-# without is left out (/boot, the firmware, the kernel's modules) and what would fight Firecracker is turned off
-# (cloud-init, netplan's DHCP, systemd-resolved's stub, the timers that would run apt in a job). The agent sets the
-# address, the DNS servers, the hostname, the machine-id and the clock of each job machine after its restore.
+# The toolset starts from the image's (`ubuntu-latest` programs and caches) with the pre-baked CI packages, Chromium
+# runtime libraries, and pinned `cargo-nextest` added: only what a microVM boots without is left out (/boot, the
+# firmware, the kernel's modules) and what would fight Firecracker is turned off (cloud-init, netplan's DHCP,
+# systemd-resolved's stub, the timers that would run apt in a job). The agent sets the address, the DNS servers, the
+# hostname, the machine-id and the clock of each job machine after its restore.
 #
 # With OUT.ext4 already there, only the last step (the pre-baked CI packages/tools, the agent and the settings) runs
 # again: `ARCA_ROOTFS_REDO=1` makes the file again from SOURCE.
@@ -62,7 +63,6 @@ fi
 SOURCE=$1 OUT=$2 AGENT=$3
 [ -x "$AGENT" ] || { echo "rootfs: $AGENT is not an executable" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "rootfs: run it as root (it mounts file systems)" >&2; exit 2; }
-[ "$(uname -m)" = "x86_64" ] || { echo "rootfs: only x86_64 images are supported" >&2; exit 2; }
 
 work=$(mktemp -d /tmp/arca-rootfs.XXXXXX)
 src=$work/src dst=$work/dst
@@ -133,10 +133,10 @@ if [ "${#missing_pkgs[@]}" -gt 0 ]; then
   else
     printf 'nameserver 1.1.1.1\n' >"$r/etc/resolv.conf"
   fi
-  mount --bind /proc "$r/proc"
-  mount --bind /sys "$r/sys"
-  mount --bind /dev "$r/dev"
-  mount --bind /dev/pts "$r/dev/pts"
+  mount --bind /proc "$r/proc" && mount --make-rslave "$r/proc"
+  mount --bind /sys "$r/sys" && mount --make-rslave "$r/sys"
+  mount --bind /dev "$r/dev" && mount --make-rslave "$r/dev"
+  mount --bind /dev/pts "$r/dev/pts" && mount --make-rslave "$r/dev/pts"
   chroot "$r" env DEBIAN_FRONTEND=noninteractive apt-get update -q
   chroot "$r" env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends "${missing_pkgs[@]}"
   chroot "$r" apt-get clean
@@ -144,9 +144,9 @@ if [ "${#missing_pkgs[@]}" -gt 0 ]; then
   unmount_chroot_fs
 fi
 
-# Pre-bake pinned cargo-nextest (verified by SHA-256) into /usr/local/bin/cargo-nextest.
-if [ ! -x "$r/usr/local/bin/cargo-nextest" ] ||
-  [ "$(chroot "$r" /usr/local/bin/cargo-nextest --version 2>/dev/null | awk 'NR == 1 { print $2 }')" != "$NEXTEST_VERSION" ]; then
+# Pre-bake pinned cargo-nextest (verified by SHA-256) into /usr/local/bin/cargo-nextest on x86_64.
+if [ "$(uname -m)" = "x86_64" ] && { [ ! -x "$r/usr/local/bin/cargo-nextest" ] ||
+  [ "$(chroot "$r" /usr/local/bin/cargo-nextest --version 2>/dev/null | awk 'NR == 1 { print $2 }')" != "$NEXTEST_VERSION" ]; }; then
   curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$work/cargo-nextest.tar.gz" "$NEXTEST_URL"
   printf '%s  %s\n' "$NEXTEST_SHA256" "$work/cargo-nextest.tar.gz" | sha256sum -c - >/dev/null
   tar -xzf "$work/cargo-nextest.tar.gz" -C "$work" cargo-nextest

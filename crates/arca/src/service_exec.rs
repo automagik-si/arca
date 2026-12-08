@@ -297,11 +297,13 @@ impl ServiceExec {
         self
     }
     /// Caps a single closed-list command's wait budget. Production leaves this unset (`None`).
+    #[doc(hidden)]
     pub fn with_command_budget_cap(mut self, cap: Duration) -> Self {
         self.command_budget_cap = Some(cap);
         self
     }
     /// The configured command wait budget cap, if any (`None` in production).
+    #[doc(hidden)]
     pub fn command_budget_cap(&self) -> Option<Duration> {
         self.command_budget_cap
     }

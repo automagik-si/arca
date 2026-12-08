@@ -357,7 +357,7 @@ fn kill_then_restart(case: Option<(usize, Phase)>) {
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(status.success(), "the uninterrupted child succeeds");
             assert!(
-                stdout.contains("1 passed"),
+                stdout.contains("test result: ok. 1 passed"),
                 "the uninterrupted child test actually ran: {stdout}"
             );
         }
