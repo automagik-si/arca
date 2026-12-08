@@ -398,7 +398,16 @@ pub(crate) fn stop_locked(
 pub(crate) fn stop_locked_tracked(
     node: &NodeConfig,
     config: &ServiceConfig,
+    lock: &File,
+) -> Result<arca_microvm::stop::StopOutcome, WorkspaceStopFailure> {
+    stop_locked_tracked_before_send(node, config, lock, || Ok(()))
+}
+
+pub(crate) fn stop_locked_tracked_before_send(
+    node: &NodeConfig,
+    config: &ServiceConfig,
     _lock: &File,
+    before_send: impl FnMut() -> Result<(), arca_runners::launcher::LaunchError>,
 ) -> Result<arca_microvm::stop::StopOutcome, WorkspaceStopFailure> {
     let pre_send = |error| WorkspaceStopFailure {
         error,
@@ -414,7 +423,7 @@ pub(crate) fn stop_locked_tracked(
         kernel: &runner.kernel,
         id,
     }
-    .stop_tracked()
+    .stop_tracked_before_send(before_send)
     .map_err(|failure| WorkspaceStopFailure {
         error: refused(failure.error),
         sent_or_stopped: failure.sent_or_stopped,

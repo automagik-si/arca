@@ -1735,6 +1735,33 @@ impl ServiceHandler {
             return Err(said(REPLACED_SINCE));
         }
         self.pending_gate_for(&changer, &config, &entry.id, bound_uuid.as_deref(), &said)?;
+        // Re-read the bound instance's power state AFTER establishing that the backend is idle so an owner stop that
+        // completed during the pending gate is never overridden by a stale pre-idle `Running` reading.
+        let seen = changer
+            .read(&config.project, &config.instance)
+            .map_err(|error| {
+                said(&format!(
+                    "its instance was not read ({})",
+                    incus_words(&error)
+                ))
+            })?;
+        let journalled = lock(&self.kernel)?.service_uuid(&entry.id, &config.instance);
+        if seen.kind != "container"
+            || journalled.is_none()
+            || journalled != seen.uuid
+            || journalled != bound_uuid
+        {
+            return Err(said("its instance is not the one Arca created for it"));
+        }
+        if follow.is_some() && !seen.is_live() {
+            return Err(follow_withdrawn(
+                &name,
+                &format!(
+                    "the service is {} now, and the follower does not start a service its owner stopped",
+                    seen.status.to_lowercase()
+                ),
+            ));
+        }
         self.open_saved_first(&entry.id.0, &said)?;
         let journal = Journal {
             path: self.cfg.state_dir.join(SERVICE_UPDATES_FILE),
@@ -2727,6 +2754,25 @@ impl ServiceHandler {
             return Err(said("its instance is not the one Arca created for it"));
         }
         self.pending_gate_for(&changer, config, &entry.id, seen.uuid.as_deref(), &said)?;
+        // Re-read the bound instance's power state AFTER establishing that the backend is idle so an owner stop
+        // (or any other operation) that finished before the idle listing is never overridden by a stale pre-idle
+        // `Running` reading firing a restart and compensating start.
+        let seen = changer
+            .read(&config.project, &config.instance)
+            .map_err(|error| {
+                said(&format!(
+                    "its instance was not read ({})",
+                    incus_words(&error)
+                ))
+            })?;
+        let journalled = lock(&self.kernel)?.service_uuid(&entry.id, &config.instance);
+        if seen.kind != "container"
+            || journalled.is_none()
+            || journalled != seen.uuid
+            || journalled.as_deref() != bound
+        {
+            return Err(said("its instance is not the one Arca created for it"));
+        }
         self.open_saved_first(&entry.id.0, &said)?;
         if !seen.is_stopped() && !seen.is_live() {
             return Err(said(&format!(

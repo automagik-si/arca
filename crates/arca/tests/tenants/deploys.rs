@@ -1703,3 +1703,82 @@ fn tenant_removal_preserves_settled_exception_and_clears_resume_in_unlisted_boot
         "resume binding for removed service must be cleared: {after}"
     );
 }
+
+/// Round 23 (Observation 8): `clear_tenant_teardown`'s `Result` MUST NOT be discarded — if clearing
+/// `tenant-teardown.json` fails (e.g. `state_dir` is read-only when removing the ledger entry),
+/// `tenant_remove` MUST fail with a retryable partial-removal refusal rather than returning
+/// `removed=true` with a stale ledger entry, and retrying after storage recovers MUST succeed and
+/// remove the ledger entry.
+#[test]
+fn tenant_removal_surfaces_clear_teardown_failure_and_clears_ledger_on_retry() {
+    let rig = two_tenants(roomy());
+    let teardown_path = rig.dir.join(arca::boot_unsettled::TENANT_TEARDOWN_FILE);
+    let alpha_entry = format!("t-{A}-service-alpha");
+
+    // Seed a trusted teardown ledger entry for tenant A (as left by an earlier partial removal whose
+    // service instances and ACLs are already gone).
+    fs::write(
+        &teardown_path,
+        json!({
+            "version": 1,
+            "tenants": { A: [&alpha_entry] }
+        })
+        .to_string(),
+    )
+    .expect("write teardown ledger");
+    fs::set_permissions(&teardown_path, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    // Propose and approve `tenant_remove` while `state_dir` is writable, then make `state_dir`
+    // read-only (`0500`) right before executing the approved grant so reading `tenant-teardown.json`
+    // succeeds, boot/pending retirement has nothing to write, and unlinking `tenant-teardown.json`
+    // in `clear_tenant_teardown` fails.
+    let proposed = rig
+        .call(
+            "action_propose",
+            json!({ "action": "tenant_remove", "args": { "id": A } }),
+        )
+        .expect("propose tenant_remove");
+    let id = proposed["id"].as_str().expect("proposal id");
+    let digest = proposed["argsDigest"].as_str().expect("digest");
+    let nonce = format!("{:064x}", 0x2308u64);
+    let statement =
+        arca::handlers::action_statement("node1", id, "tenant_remove", digest, rig.now(), &nonce)
+            .expect("statement");
+    let approval = common::approve_statement(&rig.key, &statement);
+    let approved = arca::handlers::approve_action(
+        &mut rig.kernel.lock().expect("kernel"),
+        &json!({ "plan": id, "approval": approval }),
+        rig.now(),
+    )
+    .expect("approve tenant_remove");
+
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o500)).expect("0500");
+    let blocked = ActionExecutor::new(
+        rig.handlers
+            .iter()
+            .map(|(verb, handler)| (*verb, std::sync::Arc::clone(handler))),
+    )
+    .run(&approved.action, &approved.args, &approved.grant);
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o700)).expect("restore 0700");
+
+    let err = blocked.expect_err("clear_tenant_teardown failure must NOT return removed=true");
+    assert!(
+        matches!(&err, CallError::Refused { message, .. }
+            if message.contains("tenant teardown record could not be cleared")),
+        "expected retryable teardown-clear refusal, got: {err:?}"
+    );
+    assert!(
+        teardown_path.exists(),
+        "stale teardown ledger entry remains until retry clears it"
+    );
+
+    // Once permissions recover, retrying `tenant_remove` succeeds cleanly and removes the ledger file.
+    let final_res = rig
+        .approved("tenant_remove", json!({ "id": A }))
+        .expect("retry after permissions restore must succeed");
+    assert_eq!(final_res["removed"], true, "{final_res}");
+    assert!(
+        !teardown_path.exists(),
+        "teardown ledger must be durably cleared once retry succeeds"
+    );
+}

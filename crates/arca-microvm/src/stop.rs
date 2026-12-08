@@ -38,60 +38,78 @@ impl Workspace<'_> {
     }
 
     pub fn stop_tracked(&self) -> Result<StopOutcome, StopFailure> {
-        self.stop_with_guest_timeout_tracked(GUEST_STOP_TIMEOUT)
+        self.stop_tracked_before_send(|| Ok(()))
+    }
+
+    pub fn stop_tracked_before_send(
+        &self,
+        before_send: impl FnMut() -> Result<(), LaunchError>,
+    ) -> Result<StopOutcome, StopFailure> {
+        self.stop_with_guest_timeout_tracked(GUEST_STOP_TIMEOUT, before_send)
     }
 
     #[cfg(test)]
     fn stop_with_guest_timeout(&self, timeout: Duration) -> Result<StopOutcome, LaunchError> {
-        self.stop_with_guest_timeout_tracked(timeout)
+        self.stop_with_guest_timeout_tracked(timeout, || Ok(()))
             .map_err(|failure| failure.error)
     }
 
     fn stop_with_guest_timeout_tracked(
         &self,
         timeout: Duration,
+        before_send: impl FnMut() -> Result<(), LaunchError>,
     ) -> Result<StopOutcome, StopFailure> {
-        self.stop_with_tracked(|root| {
-            api::agent_with_deadline(&root.join(VSOCK_SOCKET), &Request::WorkspaceStop, timeout)?;
-            Ok(())
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn stop_with(
-        &self,
-        shutdown: impl FnOnce(&Path) -> Result<(), LaunchError>,
-    ) -> Result<StopOutcome, LaunchError> {
-        self.stop_with_tracked(shutdown)
-            .map_err(|failure| failure.error)
-    }
-
-    pub(crate) fn stop_with_tracked(
-        &self,
-        shutdown: impl FnOnce(&Path) -> Result<(), LaunchError>,
-    ) -> Result<StopOutcome, StopFailure> {
+        let mut admit = Admit::new(before_send);
         let live = self.inspect().map_err(|error| StopFailure {
             error,
             sent_or_stopped: false,
         })?;
+        let mut sent_or_stopped = false;
         let outcome = if !live.running {
+            admit.once().map_err(|error| StopFailure {
+                error,
+                sent_or_stopped: false,
+            })?;
             StopOutcome::AlreadyStopped
-        } else if (shutdown(&live.root).is_ok() && self.wait_for_exit().is_ok_and(|exited| exited))
-            || !self
-                .inspect()
-                .map_err(|error| StopFailure {
-                    error,
-                    sent_or_stopped: true,
-                })?
-                .running
-        {
-            StopOutcome::Guest
         } else {
-            self.stop_through_firecracker(&live.root)
-                .map_err(|error| StopFailure {
+            let guest_ok = match api::agent_with_deadline_tracked_before_send(
+                &live.root.join(VSOCK_SOCKET),
+                &Request::WorkspaceStop,
+                timeout,
+                || admit.once(),
+            ) {
+                Ok(_) => {
+                    sent_or_stopped = true;
+                    true
+                }
+                Err(failure) => {
+                    sent_or_stopped |= failure.sent;
+                    if admit.failed {
+                        return Err(StopFailure {
+                            error: failure.error,
+                            sent_or_stopped,
+                        });
+                    }
+                    false
+                }
+            };
+            if guest_ok && self.wait_for_exit().is_ok_and(|exited| exited) {
+                StopOutcome::Guest
+            } else {
+                let after = self.inspect().map_err(|error| StopFailure {
                     error,
-                    sent_or_stopped: true,
-                })?
+                    sent_or_stopped,
+                })?;
+                if !after.running {
+                    admit.once().map_err(|error| StopFailure {
+                        error,
+                        sent_or_stopped,
+                    })?;
+                    StopOutcome::Guest
+                } else {
+                    self.stop_through_firecracker(&live.root, &mut sent_or_stopped, &mut admit)?
+                }
+            }
         };
         let clean = self.command(WorkspaceCommand::Clean(self.id.into()));
         match (outcome, clean) {
@@ -108,30 +126,122 @@ impl Workspace<'_> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn stop_with(
+        &self,
+        shutdown: impl FnOnce(&Path) -> Result<(), LaunchError>,
+    ) -> Result<StopOutcome, LaunchError> {
+        let live = self.inspect()?;
+        let outcome = if !live.running {
+            StopOutcome::AlreadyStopped
+        } else if (shutdown(&live.root).is_ok() && self.wait_for_exit().is_ok_and(|exited| exited))
+            || !self.inspect()?.running
+        {
+            StopOutcome::Guest
+        } else {
+            let mut sent_or_stopped = true;
+            let mut admit = Admit::new(|| Ok(()));
+            self.stop_through_firecracker(&live.root, &mut sent_or_stopped, &mut admit)
+                .map_err(|failure| failure.error)?
+        };
+        let clean = self.command(WorkspaceCommand::Clean(self.id.into()));
+        match (outcome, clean) {
+            (StopOutcome::Killed, Err(error)) => Err(LaunchError(format!(
+                "sent SIGKILL to Firecracker; workspace cleanup failed: {error}"
+            ))),
+            (_, result) => result.map(|()| outcome),
+        }
+    }
+
     fn wait_for_exit(&self) -> Result<bool, LaunchError> {
         self.helper.wait_for_workspace_exit(self.id)
     }
 
-    fn stop_through_firecracker(&self, root: &Path) -> Result<StopOutcome, LaunchError> {
-        // A lost API response can still mean Firecracker received the request.
-        let _ = api::call_waiting(
+    fn stop_through_firecracker<F: FnMut() -> Result<(), LaunchError>>(
+        &self,
+        root: &Path,
+        sent_or_stopped: &mut bool,
+        admit: &mut Admit<F>,
+    ) -> Result<StopOutcome, StopFailure> {
+        // A lost API response can still mean Firecracker received the request; a pre-connect failure
+        // (such as ENOENT or ECONNREFUSED before any bytes were written) leaves `sent_or_stopped` unchanged.
+        match api::call_waiting_tracked_before_send(
             &root.join(API_SOCKET),
             "PUT",
             "/actions",
             Some(&json!({"action_type": "SendCtrlAltDel"})),
             FIRECRACKER_ACTION_TIMEOUT,
-        );
-        if self.wait_for_exit()? {
+            || admit.once(),
+        ) {
+            Ok(_) => *sent_or_stopped = true,
+            Err(failure) => {
+                *sent_or_stopped |= failure.sent;
+                if admit.failed {
+                    return Err(StopFailure {
+                        error: failure.error,
+                        sent_or_stopped: *sent_or_stopped,
+                    });
+                }
+            }
+        }
+        if self.wait_for_exit().map_err(|error| StopFailure {
+            error,
+            sent_or_stopped: *sent_or_stopped,
+        })? {
+            admit.once().map_err(|error| StopFailure {
+                error,
+                sent_or_stopped: *sent_or_stopped,
+            })?;
+            *sent_or_stopped = true;
             return Ok(StopOutcome::Firecracker);
         }
+        admit.once().map_err(|error| StopFailure {
+            error,
+            sent_or_stopped: *sent_or_stopped,
+        })?;
+        *sent_or_stopped = true;
         let answer = self
             .helper
-            .run(&Command::Workspace(WorkspaceCommand::Kill(self.id.into())))?;
+            .run(&Command::Workspace(WorkspaceCommand::Kill(self.id.into())))
+            .map_err(|error| StopFailure {
+                error,
+                sent_or_stopped: true,
+            })?;
         match answer.trim() {
             "true" => Ok(StopOutcome::Killed),
             "false" => Ok(StopOutcome::Firecracker),
-            _ => Err(LaunchError("invalid workspace kill response".into())),
+            _ => Err(StopFailure {
+                error: LaunchError("invalid workspace kill response".into()),
+                sent_or_stopped: true,
+            }),
         }
+    }
+}
+
+struct Admit<F> {
+    before_send: F,
+    admitted: bool,
+    failed: bool,
+}
+
+impl<F: FnMut() -> Result<(), LaunchError>> Admit<F> {
+    fn new(before_send: F) -> Self {
+        Self {
+            before_send,
+            admitted: false,
+            failed: false,
+        }
+    }
+
+    fn once(&mut self) -> Result<(), LaunchError> {
+        if !self.admitted {
+            if let Err(error) = (self.before_send)() {
+                self.failed = true;
+                return Err(error);
+            }
+            self.admitted = true;
+        }
+        Ok(())
     }
 }
 

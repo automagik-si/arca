@@ -350,6 +350,21 @@ impl StateChanger {
         seen: &InstanceState,
         action: StateAction,
     ) -> Result<InstanceState, ChangeFailure> {
+        self.change_tracked_before_send(seen, action, |_| Ok(()))
+    }
+
+    /// [`StateChanger::change_tracked`], running `before_send` after the final identity re-read confirms the bound
+    /// instance and immediately before sending the `PUT /state` request. Any error returned by `before_send` aborts
+    /// with `sent: false` and zero state-change requests sent.
+    pub fn change_tracked_before_send<F>(
+        &self,
+        seen: &InstanceState,
+        action: StateAction,
+        before_send: F,
+    ) -> Result<InstanceState, ChangeFailure>
+    where
+        F: FnOnce(&InstanceState) -> Result<(), IncusError>,
+    {
         let failed = |error| ChangeFailure {
             error,
             unfinished: None,
@@ -374,6 +389,7 @@ impl StateChanger {
                 json!({ "action": action.as_str(), "timeout": GRACE_SECONDS, "force": false })
             }
         };
+        before_send(&fresh).map_err(failed)?;
         // A request that never left (the socket refused the connect) is not sent: Incus took nothing.
         let envelope = self
             .send_tracked("PUT", &url, Some(&body))

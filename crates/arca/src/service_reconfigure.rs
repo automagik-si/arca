@@ -1159,6 +1159,15 @@ impl ServiceHandler {
         // A start, stop, restart or rebuild an update or an earlier reconfigure sent may still be running in Incus: the
         // reconfigure's PATCH and restart are never sent over it ([`ServiceHandler::pending_gate_for`]), under the claim.
         self.pending_gate_for(&changer, &config, &entry.id, seen.uuid.as_deref(), &said)?;
+        // Re-read the bound instance's power state AFTER establishing that the backend is idle so an owner stop that
+        // finished before the idle listing is never overridden by a stale pre-idle `Running` reading.
+        let seen = changer
+            .read(&config.project, &config.instance)
+            .map_err(|_| said("its instance was not read"))?;
+        let journalled = lock(&self.kernel)?.service_uuid(&entry.id, &config.instance);
+        if seen.kind != "container" || journalled.is_none() || journalled != seen.uuid {
+            return Err(said("its instance is not the one Arca created for it"));
+        }
         // A write an earlier call left open in the kernel is saved before this call proposes anything: a retry of the
         // settings the kernel last applied would let it take the entry for converged and list nothing open.
         self.open_saved_first(&entry.id.0, &said)?;

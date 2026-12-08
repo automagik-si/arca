@@ -518,23 +518,31 @@ fn boot_state(path: &Path) -> std::io::Result<Option<State<bool>>> {
     }
 }
 
-/// Removes and returns any start owed to `entry` ([`resume_live`]) in one durable write before a stop is sent.
-/// Returns `Ok(None)` when no start is owed (or no boot record exists), `Ok(Some(uuid))` once the owed start has been
-/// durably cleared on disk, or `Err` if the boot record cannot be read, trusted or written — leaving the file as it was
-/// so nothing is sent.
+/// Unconditionally validates that the boot record is trusted (or absent) and that `state_dir` accepts durable atomic
+/// replacement plus parent-directory sync BEFORE a stop sends anything, without erasing any owed `resume` UUID yet.
+/// Fails closed on an untrusted boot record, read-only `state_dir` (`0500`), or unreadable `state_dir` (`0300`), even
+/// when `resume` is empty or the boot record does not yet exist.
+pub(crate) fn preflight_stop(cfg: &NodeConfig) -> std::io::Result<()> {
+    let _gate = gate();
+    let path = path_in(&cfg.state_dir);
+    let state = boot_state(&path)?.unwrap_or_else(|| State::empty(VERSION, false));
+    write(&cfg.state_dir, BOOT_UNSETTLED_FILE, &path, &state)
+}
+
+/// Removes and returns any start owed to `entry` ([`resume_live`]) in one durable write immediately before a stop is
+/// sent (or recorded as already stopped). Always writes and syncs the boot record — even when `resume` is empty or no
+/// boot record existed yet — so a read-only (`0500`) or unreadable (`0300`) state directory refuses before any stop is
+/// sent. Returns `Ok(None)` when no start was owed, `Ok(Some(uuid))` once the owed start has been durably cleared on
+/// disk, or `Err` if the boot record cannot be read, trusted or written — leaving the file as it was so nothing is sent.
 pub(crate) fn take_resume_live(
     cfg: &NodeConfig,
     entry: &EntryId,
 ) -> std::io::Result<Option<String>> {
     let _gate = gate();
     let path = path_in(&cfg.state_dir);
-    let Some(mut state) = boot_state(&path)? else {
-        return Ok(None);
-    };
+    let mut state = boot_state(&path)?.unwrap_or_else(|| State::empty(VERSION, false));
     let prev = state.resume.remove(&entry.0);
-    if prev.is_some() {
-        write(&cfg.state_dir, BOOT_UNSETTLED_FILE, &path, &state)?;
-    }
+    write(&cfg.state_dir, BOOT_UNSETTLED_FILE, &path, &state)?;
     Ok(prev)
 }
 
@@ -793,8 +801,9 @@ pub(crate) fn clear_tenant_teardown(cfg: &NodeConfig, tenant_id: &str) -> std::i
         return Ok(());
     }
     if state.tenants.is_empty() {
+        let dir_fd = open_dir_for_sync(&cfg.state_dir)?;
         match fs::remove_file(&path) {
-            Ok(()) => File::open(&cfg.state_dir)?.sync_all(),
+            Ok(()) => dir_fd.sync_all(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
@@ -1185,6 +1194,14 @@ fn write<V: Listed>(dir: &Path, file: &str, path: &Path, state: &State<V>) -> st
     write_bytes(dir, file, path, &bytes)
 }
 
+fn open_dir_for_sync(dir: &Path) -> std::io::Result<File> {
+    let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(dir)
+}
+
 fn write_bytes(dir: &Path, file: &str, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     // A file the reader would refuse as too large is never published: the change that needed it does not go on.
@@ -1193,6 +1210,9 @@ fn write_bytes(dir: &Path, file: &str, path: &Path, bytes: &[u8]) -> std::io::Re
             "the boot record would be larger than a reader accepts",
         ));
     }
+    // Open the parent directory fd BEFORE creating or renaming the temporary file so an unreadable directory
+    // (for example mode `0300`) fails before replacing the visible target file.
+    let dir_fd = open_dir_for_sync(dir)?;
     let temporary = dir.join(format!(
         ".{file}.{}.{}",
         std::process::id(),
@@ -1210,7 +1230,7 @@ fn write_bytes(dir: &Path, file: &str, path: &Path, bytes: &[u8]) -> std::io::Re
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
-        File::open(dir)?.sync_all()
+        dir_fd.sync_all()
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);

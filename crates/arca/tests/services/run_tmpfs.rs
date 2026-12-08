@@ -2142,3 +2142,354 @@ fn start_on_already_running_mismatched_uuid_refuses_without_clearing_resume_or_b
         &rig.fake.state_actions(PROJECT, "app")[before_retry..]
     );
 }
+
+/// Round 23 (Astra HIGH #6, Item 1a): when an accepted owner Stop loses its reply, Stop MUST
+/// record a durable incarnation-bound `unacknowledged` entry in `service-op-pending.json` (and
+/// clear `resume`), so a same-digest retry that reads `Running` while the backend finishes stopping
+/// never fires a restart + compensating start and leaves the container `Stopped`.
+#[test]
+fn stop_lost_reply_persists_pending_op_and_same_digest_retry_honors_stopped_container() {
+    use std::time::{Duration, Instant};
+
+    let (rig, uuid) = owing_a_start();
+    rig.fake.set_instance_status(PROJECT, "app", "Running");
+    let before_stop = rig.fake.state_actions(PROJECT, "app").len();
+    let before_requests = rig.fake.requests().len();
+    rig.fake.drop_state_answer(PROJECT, "app", "Running");
+    let stop = rig.owner().run(
+        arca_incus::StateAction::Stop,
+        PROJECT,
+        "app",
+        "doctor",
+        None,
+        NOW,
+    );
+    assert!(stop.is_err(), "{stop:?}");
+    assert!(
+        boot_record(&rig).get("resume").is_none(),
+        "accepted stop must clear resume durably before sending"
+    );
+    let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    let pending: Value = serde_json::from_str(
+        &fs::read_to_string(&pending_path).expect("pending op file written on lost Stop reply"),
+    )
+    .expect("json");
+    assert_eq!(
+        pending["entries"]["service-app"]["kind"], "unacknowledged",
+        "lost Stop reply must persist unacknowledged pending op: {pending}"
+    );
+    assert_eq!(
+        pending["opUuids"]["service-app"], uuid,
+        "pending Stop op must be bound to the incarnation UUID: {pending}"
+    );
+    let requests = rig.fake.requests();
+    assert!(
+        requests[before_requests..]
+            .iter()
+            .any(|r| r.method == "PUT" && r.path.starts_with("/1.0/instances/app/state?")),
+        "Stop did not reach fake Incus: {:?}",
+        &requests[before_requests..]
+    );
+    let after_stop = requests.len();
+    // The backend completes the accepted Stop after the retry reads Running and before its idle check returns.
+    rig.fake
+        .slow_reads("/1.0/operations", 1, Duration::from_millis(650));
+    let fake = Arc::clone(&rig.fake);
+    let backend = std::thread::spawn(move || {
+        let limit = Instant::now() + Duration::from_secs(4);
+        while fake.requests()[after_stop..]
+            .iter()
+            .filter(|r| r.method == "GET" && r.path.starts_with("/1.0/instances/app?"))
+            .count()
+            < 2
+        {
+            assert!(
+                Instant::now() < limit,
+                "did not observe the two instance reads"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        fake.set_instance_status(PROJECT, "app", "Stopped");
+    });
+    let retry = rig.call(
+        "service_update",
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    );
+    backend.join().unwrap();
+    let actions = rig.fake.state_actions(PROJECT, "app");
+    assert!(
+        retry.is_err(),
+        "same-digest retry inside the unacknowledged Stop window must refuse: {retry:?}"
+    );
+    assert_eq!(
+        &actions[before_stop..],
+        &[] as &[String],
+        "retry must not restart or compensating-start after lost Stop reply (retry={retry:?})"
+    );
+    assert_eq!(
+        instance(&rig, "app")["status"],
+        "Stopped",
+        "a same-digest retry must honor the accepted owner Stop"
+    );
+}
+
+/// Round 23 (Astra HIGH #6, Item 1b): even after a pending owner Stop settles on an empty
+/// `/1.0/operations` listing (e.g. `Registered`), `restart_to_settle` MUST re-read the bound
+/// instance's power state AFTER establishing that Incus is idle — never using a stale pre-idle
+/// `Running` reading to fire a `restart` and compensating `start`.
+#[test]
+fn same_digest_retry_rereads_power_after_pending_stop_settles_and_never_restarts() {
+    use std::time::{Duration, Instant};
+
+    let (rig, uuid) = owing_a_start();
+    rig.fake.set_instance_status(PROJECT, "app", "Running");
+    // Simulate a prior owner Stop that cleared `resume` and left a `Registered` pending op on disk.
+    boot_unsettled_marked(&rig);
+    let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    fs::write(
+        &pending_path,
+        json!({
+            "version": 2,
+            "entries": { "service-app": { "kind": "registered" } },
+            "unlisted": false,
+            "opUuids": { "service-app": uuid }
+        })
+        .to_string(),
+    )
+    .expect("seed registered pending op");
+    fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    let before_actions = rig.fake.state_actions(PROJECT, "app").len();
+    let after_seed = rig.fake.requests().len();
+    // Backend completes the Stop between the pre-idle Running reads and `/1.0/operations` returning empty.
+    rig.fake
+        .slow_reads("/1.0/operations", 1, Duration::from_millis(450));
+    let fake = Arc::clone(&rig.fake);
+    let backend = std::thread::spawn(move || {
+        let limit = Instant::now() + Duration::from_secs(4);
+        while fake.requests()[after_seed..]
+            .iter()
+            .filter(|r| r.method == "GET" && r.path.starts_with("/1.0/instances/app?"))
+            .count()
+            < 2
+        {
+            assert!(
+                Instant::now() < limit,
+                "did not observe pre-idle instance reads"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        fake.set_instance_status(PROJECT, "app", "Stopped");
+    });
+
+    let retry = rig
+        .call(
+            "service_update",
+            json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+        )
+        .expect("same-digest retry settles cleanly against the stopped container");
+    backend.join().unwrap();
+    assert_eq!(retry["restarted"], false, "{retry}");
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "app")[before_actions..],
+        &[] as &[String],
+        "post-idle re-read must see Stopped and issue zero restart/start actions"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+}
+
+/// Round 23 (Astra HIGH #6, Item 2): if the writer's final Incus identity GET times out while
+/// `state_dir` becomes read-only (`0500`) mid-flight, zero Stop requests are sent, the owed
+/// `resume` UUID stays intact on disk, and after storage recovers a same-digest retry still sends
+/// the owed start and leaves the container `Running`.
+#[test]
+fn stop_preserves_owed_start_when_state_dir_becomes_readonly_during_final_identity_get() {
+    use std::time::{Duration, Instant};
+
+    let (rig, uuid) = owing_a_start();
+    rig.fake.set_instance_status(PROJECT, "app", "Running");
+    let before_reqs = rig.fake.requests().len();
+    rig.fake.pass_reads("/1.0/instances/app", 1);
+    rig.fake.unanswered_reads("/1.0/instances/app", 1);
+    let owner = rig.owner();
+    let count = rig.fake.state_actions(PROJECT, "app").len();
+    let action = std::thread::spawn(move || {
+        owner.run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+    });
+    // Wait until the final identity GET (2nd GET on `/1.0/instances/app`) is in flight, then make state_dir 0500.
+    let limit = Instant::now() + Duration::from_secs(5);
+    while rig.fake.requests()[before_reqs..]
+        .iter()
+        .filter(|r| r.method == "GET" && r.path.starts_with("/1.0/instances/app?"))
+        .count()
+        < 2
+    {
+        assert!(
+            Instant::now() < limit,
+            "final identity GET was not observed"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let res = action.join().unwrap();
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(res.is_err(), "{res:?}");
+    assert_eq!(count, rig.fake.state_actions(PROJECT, "app").len());
+    assert_eq!(
+        boot_record(&rig)["resume"]["service-app"],
+        uuid,
+        "owed start must remain intact on disk across mid-GET read-only state_dir"
+    );
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let _retry = rig.call("service_update", json!({ "name": "app", "digest": DIGEST }));
+    assert_eq!(
+        instance(&rig, "app")["status"],
+        "Running",
+        "the owed start must survive a confirmed-unsent Stop"
+    );
+}
+
+/// Round 23 (Astra HIGH #6, Item 3): on a mode-`0300` (writable+searchable, unreadable) `state_dir`,
+/// atomic boot-record replacement MUST open the parent directory fd BEFORE renaming, so Stop
+/// refuses with `InstanceStateUnavailable`, sends zero requests, and NEVER replaces the visible
+/// boot record or drops the owed UUID.
+#[test]
+fn stop_refuses_on_unreadable_0300_state_dir_without_replacing_boot_record() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (rig, uuid) = owing_a_start();
+    let boot_path = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    let ino_before = fs::metadata(&boot_path).unwrap().ino();
+    rig.fake.set_instance_status(PROJECT, "app", "Running");
+    let count = rig.fake.state_actions(PROJECT, "app").len();
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o300)).unwrap();
+    let result = rig.owner().run(
+        arca_incus::StateAction::Stop,
+        PROJECT,
+        "app",
+        "doctor",
+        None,
+        NOW,
+    );
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(result, Err(CallError::Refused { ref code, .. }) if code == "InstanceStateUnavailable"),
+        "{result:?}"
+    );
+    assert_eq!(count, rig.fake.state_actions(PROJECT, "app").len());
+    assert_eq!(
+        fs::metadata(&boot_path).unwrap().ino(),
+        ino_before,
+        "rename must not replace the visible boot record before opening parent dir for sync"
+    );
+    assert_eq!(
+        boot_record(&rig)["resume"]["service-app"],
+        uuid,
+        "visible boot record must not lose the owed UUID on unreadable dir"
+    );
+
+    // Also verify the direct `take_resume_live` path (already-stopped Stop) never replaces the
+    // visible file or drops the owed UUID when `state_dir` is mode `0300`.
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o300)).unwrap();
+    let stopped_res = rig.owner().run(
+        arca_incus::StateAction::Stop,
+        PROJECT,
+        "app",
+        "doctor",
+        None,
+        NOW + 1,
+    );
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(stopped_res, Err(CallError::Refused { ref code, .. }) if code == "InstanceStateUnavailable"),
+        "{stopped_res:?}"
+    );
+    assert_eq!(
+        boot_record(&rig)["resume"]["service-app"],
+        uuid,
+        "already-stopped Stop must not drop the owed UUID before opening parent dir for sync"
+    );
+}
+
+/// Round 23 (Astra HIGH #6, Item 4): with a read-only `state_dir` (`0500`) and a writable `0600`
+/// journal, Stop MUST unconditionally refuse with `InstanceStateUnavailable` and zero sends BOTH
+/// when `resume` is empty in a trusted boot record AND when the boot record is completely absent
+/// (for both running and already-stopped instances).
+#[test]
+fn stop_refuses_on_readonly_state_dir_even_when_resume_is_empty_or_boot_record_absent() {
+    // Case A: trusted boot record with NO owed start (`resume` empty) on a Running instance.
+    let (rig, _) = owing_a_start();
+    rig.fake.set_instance_status(PROJECT, "app", "Running");
+    boot_unsettled_marked(&rig);
+    let journal = rig.dir.join(arca::lifecycle::INSTANCE_ACTIONS_FILE);
+    fs::write(&journal, "").unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let count = rig.fake.state_actions(PROJECT, "app").len();
+    let result_empty = rig.owner().run(
+        arca_incus::StateAction::Stop,
+        PROJECT,
+        "app",
+        "doctor",
+        None,
+        NOW,
+    );
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(result_empty, Err(CallError::Refused { ref code, .. }) if code == "InstanceStateUnavailable"),
+        "read-only preflight with empty resume must refuse with InstanceStateUnavailable: {result_empty:?}"
+    );
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "app")[count..],
+        &[] as &[String],
+        "zero sends on read-only state_dir with empty resume"
+    );
+
+    // Case B: boot record completely absent on a Running instance.
+    fs::remove_file(rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE)).unwrap();
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let count_absent = rig.fake.state_actions(PROJECT, "app").len();
+    let result_absent = rig.owner().run(
+        arca_incus::StateAction::Stop,
+        PROJECT,
+        "app",
+        "doctor",
+        None,
+        NOW + 1,
+    );
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(result_absent, Err(CallError::Refused { ref code, .. }) if code == "InstanceStateUnavailable"),
+        "read-only preflight with absent boot record must refuse with InstanceStateUnavailable: {result_absent:?}"
+    );
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "app")[count_absent..],
+        &[] as &[String],
+        "zero sends on read-only state_dir with absent boot record"
+    );
+
+    // Case C: boot record absent on an already-stopped instance.
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let result_stopped_absent = rig.owner().run(
+        arca_incus::StateAction::Stop,
+        PROJECT,
+        "app",
+        "doctor",
+        None,
+        NOW + 2,
+    );
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(result_stopped_absent, Err(CallError::Refused { ref code, .. }) if code == "InstanceStateUnavailable"),
+        "read-only preflight on stopped instance with absent boot record must refuse: {result_stopped_absent:?}"
+    );
+}

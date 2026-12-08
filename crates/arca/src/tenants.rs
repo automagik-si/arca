@@ -2278,6 +2278,16 @@ impl TenantHandler {
                 "every instance is removed; {why}, so removed services' state was not retired and its project stands"
             )));
         }
+        // Every instance is verified absent and every tracked service's boot/pending state is durably retired, so
+        // durably clear this tenant from the teardown ledger BEFORE removing the tenant entry and project. Failing
+        // closed here leaves the tenant project retryable instead of returning `removed=true` with a stale ledger entry.
+        if crate::boot_unsettled::clear_tenant_teardown(&self.cfg, &scope.id).is_err() {
+            drop(kernel);
+            return Err(partial(
+                "every instance is removed; the tenant teardown record could not be cleared, and its project stands"
+                    .to_string(),
+            ));
+        }
         let outcomes = kernel
             .propose(
                 vec![crate::desired_store::EntryChange::Remove(entry.clone())],
@@ -2313,7 +2323,6 @@ impl TenantHandler {
                 )
             }));
         }
-        let _ = crate::boot_unsettled::clear_tenant_teardown(&self.cfg, &scope.id);
         Ok(json!({ "removed": true }))
     }
 }

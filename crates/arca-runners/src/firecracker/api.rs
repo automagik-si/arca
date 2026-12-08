@@ -14,6 +14,16 @@ use crate::launcher::LaunchError;
 /// How long one API or agent call may take.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Error from a Firecracker API or guest agent call, together with whether any request bytes may
+/// have been transmitted over a connected socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportError {
+    pub error: LaunchError,
+    /// `false` only when the call failed before any request bytes were written (for example
+    /// `ENOENT` or `ECONNREFUSED` on `connect`, or a `before_send` refusal).
+    pub sent: bool,
+}
+
 fn connect(socket: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
     let stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(timeout))?;
@@ -56,32 +66,61 @@ pub fn call_waiting(
     body: Option<&Value>,
     timeout: Duration,
 ) -> Result<String, LaunchError> {
+    call_waiting_tracked_before_send(socket, method, path, body, timeout, || Ok(()))
+        .map_err(|failure| failure.error)
+}
+
+/// [`call_waiting`], running `before_send` after `connect` succeeds and immediately before writing
+/// any request bytes, and reporting whether any request bytes may have been sent on failure.
+pub fn call_waiting_tracked_before_send<F>(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+    before_send: F,
+) -> Result<String, TransportError>
+where
+    F: FnOnce() -> Result<(), LaunchError>,
+{
     let failed =
         |error: std::io::Error| LaunchError(format!("Firecracker {method} {path}: {error}"));
-    let mut stream = connect(socket, timeout).map_err(failed)?;
+    let unsent = |error: LaunchError| TransportError { error, sent: false };
+    let sent = |error: LaunchError| TransportError { error, sent: true };
+    let mut stream = connect(socket, timeout).map_err(failed).map_err(unsent)?;
     let body = body.map(Value::to_string).unwrap_or_default();
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(request.as_bytes()).map_err(failed)?;
+    before_send().map_err(unsent)?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(failed)
+        .map_err(sent)?;
     let mut reader = BufReader::new(stream);
     let mut status = String::new();
-    reader.read_line(&mut status).map_err(failed)?;
+    reader
+        .read_line(&mut status)
+        .map_err(failed)
+        .map_err(sent)?;
     let code: u16 = status
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| {
-            LaunchError(format!(
+            sent(LaunchError(format!(
                 "Firecracker {method} {path}: no status in {status:?}"
-            ))
+            )))
         })?;
     let mut length = 0usize;
     loop {
         let mut header = String::new();
-        reader.read_line(&mut header).map_err(failed)?;
+        reader
+            .read_line(&mut header)
+            .map_err(failed)
+            .map_err(sent)?;
         let header = header.trim_end();
         if header.is_empty() {
             break;
@@ -93,14 +132,17 @@ pub fn call_waiting(
         }
     }
     let mut answer = vec![0u8; length.min(1 << 20)];
-    reader.read_exact(&mut answer).map_err(failed)?;
+    reader
+        .read_exact(&mut answer)
+        .map_err(failed)
+        .map_err(sent)?;
     let answer = String::from_utf8_lossy(&answer).into_owned();
     if (200..300).contains(&code) {
         Ok(answer)
     } else {
-        Err(LaunchError(format!(
+        Err(sent(LaunchError(format!(
             "Firecracker {method} {path} answered {code}: {answer}"
-        )))
+        ))))
     }
 }
 
@@ -125,7 +167,29 @@ pub fn agent_with_deadline(
     request: &Request,
     timeout: Duration,
 ) -> Result<(Response, Option<Vec<u8>>), LaunchError> {
-    require_agent_ok(agent_reply(vsock, request, timeout)?)
+    agent_with_deadline_tracked_before_send(vsock, request, timeout, || Ok(()))
+        .map_err(|failure| failure.error)
+}
+
+/// [`agent_with_deadline`], running `before_send` after connecting and completing the Firecracker
+/// vsock handshake and immediately before writing the guest request bytes, and reporting whether
+/// any guest request bytes may have been sent on failure.
+pub fn agent_with_deadline_tracked_before_send<F>(
+    vsock: &Path,
+    request: &Request,
+    timeout: Duration,
+    before_send: F,
+) -> Result<(Response, Option<Vec<u8>>), TransportError>
+where
+    F: FnOnce() -> Result<(), LaunchError>,
+{
+    require_agent_ok(agent_reply_tracked_before_send(
+        vsock,
+        request,
+        timeout,
+        before_send,
+    )?)
+    .map_err(|error| TransportError { error, sent: true })
 }
 
 fn require_agent_ok(
@@ -147,6 +211,26 @@ pub fn agent_reply(
     request: &Request,
     timeout: Duration,
 ) -> Result<(Response, Option<Vec<u8>>), LaunchError> {
+    agent_reply_tracked_before_send(vsock, request, timeout, || Ok(()))
+        .map_err(|failure| failure.error)
+}
+
+/// [`agent_reply`], running `before_send` after connecting and completing the vsock handshake and
+/// immediately before writing the guest request bytes, and reporting whether any guest request
+/// bytes may have been sent on failure.
+pub fn agent_reply_tracked_before_send<F>(
+    vsock: &Path,
+    request: &Request,
+    timeout: Duration,
+    before_send: F,
+) -> Result<(Response, Option<Vec<u8>>), TransportError>
+where
+    F: FnOnce() -> Result<(), LaunchError>,
+{
+    let unsent = |error: io::Error| TransportError {
+        error: agent_io(error),
+        sent: false,
+    };
     let until = Instant::now() + timeout;
     // A full Unix listen queue must fail immediately instead of blocking in connect.
     let fd = net::socket_with(
@@ -156,16 +240,16 @@ pub fn agent_reply(
         None,
     )
     .map_err(io::Error::from)
-    .map_err(agent_io)?;
+    .map_err(unsent)?;
     let addr = SocketAddrUnix::new(vsock)
         .map_err(io::Error::from)
-        .map_err(agent_io)?;
+        .map_err(unsent)?;
     net::connect(&fd, &addr)
         .map_err(io::Error::from)
-        .map_err(agent_io)?;
+        .map_err(unsent)?;
     let stream = UnixStream::from(fd);
-    stream.set_nonblocking(false).map_err(agent_io)?;
-    agent_exchange(AgentStream { stream, until }, request)
+    stream.set_nonblocking(false).map_err(unsent)?;
+    agent_exchange_tracked_before_send(AgentStream { stream, until }, request, before_send)
 }
 
 fn agent_io(error: io::Error) -> LaunchError {
@@ -173,33 +257,49 @@ fn agent_io(error: io::Error) -> LaunchError {
 }
 
 fn agent_exchange(
-    mut stream: impl Read + Write,
+    stream: impl Read + Write,
     request: &Request,
 ) -> Result<(Response, Option<Vec<u8>>), LaunchError> {
+    agent_exchange_tracked_before_send(stream, request, || Ok(())).map_err(|failure| failure.error)
+}
+
+fn agent_exchange_tracked_before_send<F>(
+    mut stream: impl Read + Write,
+    request: &Request,
+    before_send: F,
+) -> Result<(Response, Option<Vec<u8>>), TransportError>
+where
+    F: FnOnce() -> Result<(), LaunchError>,
+{
+    let unsent = |error: LaunchError| TransportError { error, sent: false };
     stream
         .write_all(format!("CONNECT {}\n", arca_fc_agent::PORT).as_bytes())
-        .map_err(agent_io)?;
+        .map_err(agent_io)
+        .map_err(unsent)?;
     // Firecracker answers `OK <host port>\n` once the guest accepted, byte by byte so nothing past it is read.
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     while line.len() < 64 {
-        match stream.read(&mut byte).map_err(agent_io)? {
+        match stream.read(&mut byte).map_err(agent_io).map_err(unsent)? {
             0 => {
-                return Err(LaunchError(
+                return Err(unsent(LaunchError(
                     "the guest agent is not listening yet".to_string(),
-                ));
+                )));
             }
             _ if byte[0] == b'\n' => break,
             _ => line.push(byte[0]),
         }
     }
     if !line.starts_with(b"OK ") {
-        return Err(LaunchError(format!(
+        return Err(unsent(LaunchError(format!(
             "Firecracker's vsock answered {:?}",
             String::from_utf8_lossy(&line)
-        )));
+        ))));
     }
-    arca_fc_agent::call(stream, request).map_err(agent_io)
+    before_send().map_err(unsent)?;
+    arca_fc_agent::call(stream, request)
+        .map_err(agent_io)
+        .map_err(|error| TransportError { error, sent: true })
 }
 
 struct AgentStream {

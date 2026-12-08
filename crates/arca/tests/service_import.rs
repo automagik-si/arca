@@ -2092,3 +2092,295 @@ fn stop_on_imported_service_refuses_mismatched_uuid_using_adoption_record() {
         "matching imported UUID Stop clears resume: {boot_after_stop}"
     );
 }
+
+/// Round 23 (Observation 7a): an unreadable, untrusted (`0644`), or corrupt `adoptions.jsonl` MUST
+/// fail closed with `InstanceStateUnavailable` (NEVER collapsing into `None` and accepting any
+/// UUID!), without mutating power, `resume`, or `owner_seq`.
+#[test]
+fn stop_on_imported_service_fails_closed_when_adoption_record_unreadable_or_corrupt() {
+    use arca::adoptions::{ADOPTIONS_FILE, AdoptionRecord, Phase};
+    use arca_kernel::desired::EntryId;
+    use arca_kernel::ownership::KERNEL_ENTRY_KEY;
+    use std::os::unix::fs::PermissionsExt;
+
+    const UUID: &str = "00000000-0000-4000-8000-000000000301";
+    const MARK: &str = "service-db1";
+
+    let adopted_instance = json!({
+        "name": "db1",
+        "project": "app1",
+        "type": "container",
+        "status": "Running",
+        "profiles": ["default"],
+        "config": {
+            KERNEL_ENTRY_KEY: MARK,
+            "volatile.uuid": UUID
+        },
+        "devices": {}
+    });
+    let rig = Rig::new("import-stop-unreadable", vec![adopted_instance], json!([]));
+    let node = rig.node();
+    {
+        let mut adoptions = AdoptionRecord::open(&rig.state_dir()).expect("open adoptions");
+        adoptions
+            .import(arca::adoptions::ImportEvent {
+                name: "db1".into(),
+                project: "app1".into(),
+                uuid: UUID.into(),
+                pre_image:
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+                phase: Phase::Done,
+                why: None,
+            })
+            .expect("record import event");
+        let cfg = json!({
+            "name": "db1",
+            "template": "postgres-autopg",
+            "instance": "db1",
+            "project": "app1",
+            "ipv4": "198.51.100.10",
+            "gateway": "198.51.100.1",
+            "ports": [5432],
+            "created": NOW,
+            "source": {},
+            "pool": "pool1",
+            "bridge": "appbr0",
+            "adopted": true
+        });
+        let entry = arca::handlers::service_entry("service-db1", "arca.service", cfg);
+        let mut kernel = node.kernel.lock().expect("kernel");
+        kernel
+            .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW)
+            .expect("propose adopted service entry");
+        assert_eq!(
+            kernel.service_uuid(&EntryId("service-db1".into()), "db1"),
+            None
+        );
+    }
+
+    let boot_path = rig
+        .state_dir()
+        .join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot_path,
+        json!({
+            "version": 1,
+            "entries": { "service-db1": true },
+            "unlisted": false,
+            "resume": { "service-db1": UUID }
+        })
+        .to_string(),
+    )
+    .expect("write boot record");
+    fs::set_permissions(&boot_path, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    let adoptions_path = rig.state_dir().join(ADOPTIONS_FILE);
+    let valid_adoptions = fs::read_to_string(&adoptions_path).expect("read adoptions");
+
+    let lifecycle = arca::lifecycle::InstanceLifecycle::new(
+        node.cfg.incus.socket.clone(),
+        arca_incus::ProjectFamily::new([PROJECT, "app1"], []).expect("family"),
+        {
+            let kernel = Arc::clone(&node.kernel);
+            move || {
+                kernel
+                    .lock()
+                    .map_err(|_| "poisoned".to_string())?
+                    .retained_entries()
+                    .map_err(|error| error.to_string())
+            }
+        },
+        &rig.state_dir(),
+    )
+    .with_workspace(Arc::clone(&node.cfg), Arc::clone(&node.kernel));
+
+    // Case A: untrusted mode (0644) on adoptions.jsonl -> fail closed with InstanceStateUnavailable.
+    fs::set_permissions(&adoptions_path, fs::Permissions::from_mode(0o644)).expect("0644");
+    let before_actions = rig.fake.state_actions("app1", "db1").len();
+    let err_mode = lifecycle
+        .run(
+            arca_incus::StateAction::Stop,
+            "app1",
+            "db1",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("untrusted adoptions.jsonl must refuse Stop fail-closed");
+    assert!(
+        matches!(&err_mode, CallError::Refused { code, .. } if code == "InstanceStateUnavailable"),
+        "{err_mode:?}"
+    );
+    assert_eq!(rig.fake.state_actions("app1", "db1").len(), before_actions);
+    let boot_after_mode: Value =
+        serde_json::from_str(&fs::read_to_string(&boot_path).unwrap()).unwrap();
+    assert_eq!(boot_after_mode["resume"], json!({ "service-db1": UUID }));
+
+    // Case B: corrupt JSON line in 0600 adoptions.jsonl -> fail closed with InstanceStateUnavailable.
+    fs::write(&adoptions_path, "{corrupt\n").expect("write corrupt adoptions");
+    fs::set_permissions(&adoptions_path, fs::Permissions::from_mode(0o600)).expect("0600");
+    let err_corrupt = lifecycle
+        .run(
+            arca_incus::StateAction::Stop,
+            "app1",
+            "db1",
+            "doctor",
+            None,
+            NOW + 1,
+        )
+        .expect_err("corrupt adoptions.jsonl must refuse Stop fail-closed");
+    assert!(
+        matches!(&err_corrupt, CallError::Refused { code, .. } if code == "InstanceStateUnavailable"),
+        "{err_corrupt:?}"
+    );
+    assert_eq!(rig.fake.state_actions("app1", "db1").len(), before_actions);
+    let boot_after_corrupt: Value =
+        serde_json::from_str(&fs::read_to_string(&boot_path).unwrap()).unwrap();
+    assert_eq!(boot_after_corrupt["resume"], json!({ "service-db1": UUID }));
+
+    // Restoring the valid adoptions.jsonl lets Stop succeed cleanly and clear resume.
+    fs::write(&adoptions_path, valid_adoptions).expect("restore valid adoptions");
+    fs::set_permissions(&adoptions_path, fs::Permissions::from_mode(0o600)).expect("0600");
+    let ok = lifecycle
+        .run(
+            arca_incus::StateAction::Stop,
+            "app1",
+            "db1",
+            "doctor",
+            None,
+            NOW + 2,
+        )
+        .expect("Stop succeeds once adoptions.jsonl is restored");
+    assert_eq!(ok["status"], "Stopped");
+    let boot_after_ok: Value =
+        serde_json::from_str(&fs::read_to_string(&boot_path).unwrap()).unwrap();
+    assert!(boot_after_ok.get("resume").is_none(), "{boot_after_ok}");
+}
+
+/// Round 23 (Observation 7b): when an imported service lives in a configured `droiddProjects`
+/// project (as `cmd_serve` builds `ProjectFamily` for normal serving), the normal lifecycle entry
+/// point MUST refuse Stop outside the writable family without mutating power or `resume`.
+#[test]
+fn stop_on_imported_service_in_configured_droidd_project_refuses_through_serving_family() {
+    use arca::adoptions::{AdoptionRecord, Phase};
+    use arca_kernel::ownership::KERNEL_ENTRY_KEY;
+    use std::os::unix::fs::PermissionsExt;
+
+    const UUID: &str = "00000000-0000-4000-8000-000000000302";
+    const MARK: &str = "service-db1";
+
+    let adopted_instance = json!({
+        "name": "db1",
+        "project": "app1",
+        "type": "container",
+        "status": "Running",
+        "profiles": ["default"],
+        "config": {
+            KERNEL_ENTRY_KEY: MARK,
+            "volatile.uuid": UUID
+        },
+        "devices": {}
+    });
+    let rig = Rig::new("import-stop-droidd-proj", vec![adopted_instance], json!([]));
+    let node = rig.node();
+    {
+        let mut adoptions = AdoptionRecord::open(&rig.state_dir()).expect("open adoptions");
+        adoptions
+            .import(arca::adoptions::ImportEvent {
+                name: "db1".into(),
+                project: "app1".into(),
+                uuid: UUID.into(),
+                pre_image:
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+                phase: Phase::Done,
+                why: None,
+            })
+            .expect("record import event");
+        let cfg = json!({
+            "name": "db1",
+            "template": "postgres-autopg",
+            "instance": "db1",
+            "project": "app1",
+            "ipv4": "198.51.100.10",
+            "gateway": "198.51.100.1",
+            "ports": [5432],
+            "created": NOW,
+            "source": {},
+            "pool": "pool1",
+            "bridge": "appbr0",
+            "adopted": true
+        });
+        let entry = arca::handlers::service_entry("service-db1", "arca.service", cfg);
+        let mut kernel = node.kernel.lock().expect("kernel");
+        kernel
+            .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW)
+            .expect("propose adopted service entry");
+    }
+    let boot_path = rig
+        .state_dir()
+        .join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot_path,
+        json!({
+            "version": 1,
+            "entries": { "service-db1": true },
+            "unlisted": false,
+            "resume": { "service-db1": UUID }
+        })
+        .to_string(),
+    )
+    .expect("write boot record");
+    fs::set_permissions(&boot_path, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    // Normal serving configuration (matching cmd_serve.rs): `projects` holds writable kernel projects
+    // and `droidd_projects` holds the import project `app1`.
+    let family = arca_incus::ProjectFamily::new(
+        node.cfg.kernel.projects.iter().map(String::as_str),
+        node.cfg.kernel.droidd_projects.iter().map(String::as_str),
+    )
+    .expect("serving project family");
+    assert!(
+        node.cfg.kernel.droidd_projects.iter().any(|p| p == "app1"),
+        "fixture must configure app1 in droiddProjects"
+    );
+    let lifecycle = arca::lifecycle::InstanceLifecycle::new(
+        node.cfg.incus.socket.clone(),
+        family,
+        {
+            let kernel = Arc::clone(&node.kernel);
+            move || {
+                kernel
+                    .lock()
+                    .map_err(|_| "poisoned".to_string())?
+                    .retained_entries()
+                    .map_err(|error| error.to_string())
+            }
+        },
+        &rig.state_dir(),
+    )
+    .with_workspace(Arc::clone(&node.cfg), Arc::clone(&node.kernel));
+
+    let before_actions = rig.fake.state_actions("app1", "db1").len();
+    let err = lifecycle
+        .run(
+            arca_incus::StateAction::Stop,
+            "app1",
+            "db1",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("Stop on droiddProjects import project must refuse through serving family");
+    assert!(
+        matches!(&err, CallError::Refused { code, message }
+            if code == "InstanceNotArca" && message.contains("outside the kernel's project family")),
+        "{err:?}"
+    );
+    assert_eq!(rig.fake.state_actions("app1", "db1").len(), before_actions);
+    let boot_after: Value = serde_json::from_str(&fs::read_to_string(&boot_path).unwrap()).unwrap();
+    assert_eq!(
+        boot_after["resume"],
+        json!({ "service-db1": UUID }),
+        "refused droiddProjects Stop must preserve resume"
+    );
+}

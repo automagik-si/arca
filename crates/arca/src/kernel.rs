@@ -459,23 +459,25 @@ impl Kernel {
 
     /// Recorded incarnation identity of a service: the newest live class-B instance effect, falling back for imported
     /// services (which create no class-B effect) to their recorded import UUID in the same project, never from a fresh
-    /// Incus listing.
+    /// Incus listing. Propagates adoption-record read/trust/parse errors so callers fail closed instead of treating an
+    /// unreadable record as an unbound legacy service.
     pub fn recorded_service_uuid(
         &self,
         entry: &EntryId,
         config: &crate::service::ServiceConfig,
-    ) -> Option<String> {
-        self.service_uuid(entry, &config.instance).or_else(|| {
-            if !config.adopted || config.instance != config.name {
-                return None;
-            }
-            // Imports create no class-B effect. Use their recorded identity in this same project, never the listing.
-            crate::adoptions::AdoptionRecord::open(&self.state_dir)
-                .ok()?
-                .imported(&config.name)
-                .filter(|import| import.project == config.project)
-                .map(|import| import.uuid)
-        })
+    ) -> Result<Option<String>, crate::Failure> {
+        if let Some(uuid) = self.service_uuid(entry, &config.instance) {
+            return Ok(Some(uuid));
+        }
+        if !config.adopted || config.instance != config.name {
+            return Ok(None);
+        }
+        // Imports create no class-B effect. Use their recorded identity in this same project, never the listing.
+        let record = crate::adoptions::AdoptionRecord::open(&self.state_dir)?;
+        Ok(record
+            .imported(&config.name)
+            .filter(|import| import.project == config.project)
+            .map(|import| import.uuid))
     }
 
     pub(crate) fn service_id(
@@ -497,7 +499,7 @@ impl Kernel {
     ) -> Value {
         let mut view = crate::service::view(config, live);
         view["id"] = json!(self.service_id(entry, config));
-        let uuid = self.recorded_service_uuid(entry, config);
+        let uuid = self.recorded_service_uuid(entry, config).ok().flatten();
         view["uuid"] = json!(uuid);
         view["createdAt"] = json!(crate::handlers::iso_utc(config.created));
         view["startedAt"] = json!(live.and_then(crate::service::started_at));
