@@ -472,6 +472,24 @@ fn a_tenant_that_may_fill_its_block_is_never_given_the_block_without_the_broadca
 }
 
 #[test]
+fn a_capacity_above_what_one_incus_size_holds_loads_and_admits_ordinary_caps() {
+    // The capacity budgets every tenant together, not one Incus size, so `8EiB` (above signed 64-bit bytes) is a budget
+    // the node loads, and ordinary caps fit under it.
+    let mut vast = policy();
+    vast["capacity"] = json!({ "instances": 40, "cpu": 64, "memory": "8EiB", "disk": "8EiB" });
+    let rig = Rig::new(Some(vast));
+    arca::config::check(&rig.cfg).expect("an 8EiB aggregate budget loads");
+    rig.create_tenant(json!({ "id": A }))
+        .expect("the default caps fit the budget");
+    let ordinary = json!({ "instances": 4, "containers": 4, "virtualMachines": 1, "cpu": 8,
+        "memory": "16GiB", "disk": "64GiB" });
+    let created = rig
+        .create_tenant(json!({ "id": B, "caps": ordinary }))
+        .expect("a 64GiB tenant fits the budget");
+    assert_eq!(created["caps"]["disk"], "64GiB");
+}
+
+#[test]
 fn the_policys_limits_refuse_in_plain_words_that_name_the_limit() {
     let mut tight = policy();
     tight["maxTenants"] = json!(2);

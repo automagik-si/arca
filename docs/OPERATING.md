@@ -2348,7 +2348,7 @@ difference from its record, which it writes into the proposal as `changes`:
 - `dataSize`: `{from, to}` (plus `sync: true` when syncing the desired record to an already-grown live volume) when an
   existing sized managed data volume's `data.size` grows (for example `Data volume: 10GiB -> 50GiB`). Data volume resize
   is strictly grow-only and one-way: shrinking below the recorded or live size, clearing `data.size`, or requesting a
-  zero/unparseable size or one larger than Incus holds (signed 64-bit bytes, so `8EiB` and up) is refused. Structural/legacy `data` differences (a legacy service without a data volume whose
+  zero/unparseable size or a volume size larger than Incus holds (signed 64-bit bytes, so `8EiB` and up) is refused. Structural/legacy `data` differences (a legacy service without a data volume whose
   template later added `data`, a template omitting `data`, differing `path`/`uid`/`gid`, or an uncapped record) and an
   unchanged `data.size` (including equal-byte spellings like `1024MiB` vs `1GiB`) are left untouched with no live volume
   read so unrelated reconfigures (env, limits, ports, secrets) continue to work, including after an out-of-band grow.
@@ -8807,7 +8807,7 @@ given a `tenant`, answers "this node has no tenants". The key needs `kernel.serv
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `capacity` | yes | What all tenants may hold together. The sum of every tenant's caps never passes it. |
+| `capacity` | yes | What all tenants may hold together. The sum of every tenant's caps never passes it. Its `memory` and `disk` are a budget, not one Incus size, so they may be `8EiB` or more. |
 | `maxTenants` | yes | How many tenants the node holds, 1 to 30. |
 | `defaultCaps` | yes | The caps of a tenant whose create names none: `instances` (1 to 16), `containers`, `virtualMachines`, `cpu`, `memory`, `disk`. They must fit inside `capacity`. |
 | `createRate` | yes | At most `count` tenants are created in any `perSeconds` seconds. The creates are counted from the journal, so a restart does not reset the count, and a tenant that was removed still counts. |

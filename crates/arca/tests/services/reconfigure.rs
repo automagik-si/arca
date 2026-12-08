@@ -1579,8 +1579,8 @@ fn data_volume_reconfigure_refuses_shrink_clear_invalid_and_live_larger_than_tem
         "{err:?}"
     );
 
-    // 3. Invalid or zero size refused.
-    for bad in ["0GiB", "0", "not-a-size", "50"] {
+    // 3. Invalid or zero size refused, and so is one above what Incus holds in signed 64-bit bytes.
+    for bad in ["0GiB", "0", "not-a-size", "50", "8EiB"] {
         rig.template("app", data_template(Some(bad), "one"));
         let err = propose(&rig, json!({ "name": "app" })).expect_err("invalid size refused");
         let msg = format!("{err:?}");

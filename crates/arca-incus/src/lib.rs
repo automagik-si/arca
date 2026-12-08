@@ -81,7 +81,7 @@ pub use read::{
     running_operations, wait_operation, writing_on,
 };
 pub use shim::{RecordingShim, ShimHandle, ShimSummary};
-pub use size::size_bytes;
+pub use size::{incus_size_bytes, size_bytes};
 #[cfg(feature = "write")]
 pub use snapshot::{
     FS_UUID_KEY, LateReport, PoolSource, Progress, SNAPSHOT_POOL_DESCRIPTION, SNAPSHOT_PROJECT,

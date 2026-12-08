@@ -1629,7 +1629,7 @@ impl Plugin for Service {
                 }
                 Some(existing) => {
                     if let Some(wanted) = &data.size {
-                        let wanted_bytes = size_bytes(wanted)
+                        let wanted_bytes = incus_size_bytes(wanted)
                             .filter(|bytes| *bytes > 0)
                             .ok_or_else(|| {
                                 PluginError::Config(format!("invalid data volume size {wanted:?}"))
@@ -1643,7 +1643,7 @@ impl Plugin for Service {
                             // out-of-band grow), reconcile is a safe no-op with zero volume PATCH. A live
                             // size Arca cannot read (Incus also takes plain bytes, such as `53687091200`)
                             // cannot be proven smaller than `wanted`, so it is a no-op too, never an error.
-                            Some(current) => size_bytes(current)
+                            Some(current) => incus_size_bytes(current)
                                 .filter(|bytes| *bytes > 0)
                                 .is_some_and(|current_bytes| wanted_bytes > current_bytes),
                             // An existing volume without an explicit `config.size` inherits an implicit
@@ -3159,9 +3159,14 @@ pub fn size_ok(value: &str) -> bool {
 }
 
 /// The bytes a size string names, as Incus reads its units: `kB` to `EB` are powers of 1000, `KiB` to `EiB` powers of
-/// 1024. `None` for a string [`size_ok`] refuses, or a number too large to hold. It is the parser the Incus provider guards a
-/// volume's grow with, so the node and the provider never read one size two ways.
+/// 1024. `None` for a string [`size_ok`] refuses, or a number too large to hold. A budget across many objects, such as
+/// `kernel.tenants.capacity`, is read with it, so it may name more than one Incus size holds.
 pub use arca_incus::size::size_bytes;
+
+/// The bytes of one size Incus takes, such as a data volume's `size`: [`size_bytes`], and `None` above `i64::MAX` bytes
+/// (`8EiB` and up), which Incus refuses. It is the parser the Incus provider guards a volume's grow with, so the node and
+/// the provider never read one size two ways.
+pub use arca_incus::size::incus_size_bytes;
 
 fn env_name_ok(name: &str) -> bool {
     !name.is_empty()

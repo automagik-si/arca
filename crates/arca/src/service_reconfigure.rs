@@ -445,14 +445,14 @@ pub(super) fn plan(
                     )));
                 }
                 Some(target_str) => {
-                    let target_bytes = crate::service::size_bytes(target_str)
+                    let target_bytes = crate::service::incus_size_bytes(target_str)
                         .filter(|bytes| *bytes > 0)
                         .ok_or_else(|| {
                             service_refused(format!(
                                 "{verb} service {name}: invalid data volume size {target_str:?}. Nothing was changed"
                             ))
                         })?;
-                    let rec_bytes = crate::service::size_bytes(rec_str)
+                    let rec_bytes = crate::service::incus_size_bytes(rec_str)
                         .filter(|bytes| *bytes > 0)
                         .ok_or_else(|| {
                             service_refused(format!(
@@ -473,7 +473,7 @@ pub(super) fn plan(
                                 "{verb} service {name}: live data volume has no explicit size, so Arca cannot safely verify it before growing. Nothing was changed"
                             ))
                         })?;
-                        let live_bytes = crate::service::size_bytes(&live_str)
+                        let live_bytes = crate::service::incus_size_bytes(&live_str)
                             .filter(|bytes| *bytes > 0)
                             .ok_or_else(|| {
                                 service_refused(format!(
@@ -969,13 +969,13 @@ impl ServiceHandler {
             let live = read_live_volume_size(&self.cfg, &old, "reconfigure")
                 .ok()
                 .flatten()
-                .and_then(|live| Some((crate::service::size_bytes(&live)?, live)));
+                .and_then(|live| Some((crate::service::incus_size_bytes(&live)?, live)));
             data_size = match (live, old.data.as_mut()) {
                 (Some((live_bytes, live)), Some(old_data)) => {
                     let old_bytes = old_data
                         .size
                         .as_deref()
-                        .and_then(crate::service::size_bytes)
+                        .and_then(crate::service::incus_size_bytes)
                         .unwrap_or(0);
                     if live_bytes > old_bytes {
                         old_data.size = Some(live.clone());
@@ -1231,9 +1231,9 @@ impl ServiceHandler {
         {
             match read_live_volume_size(&self.cfg, &next, "reconfigure") {
                 Ok(Some(actual))
-                    if crate::service::size_bytes(&actual)
-                        == crate::service::size_bytes(wanted_size)
-                        && crate::service::size_bytes(wanted_size).is_some() => {}
+                    if crate::service::incus_size_bytes(&actual)
+                        == crate::service::incus_size_bytes(wanted_size)
+                        && crate::service::incus_size_bytes(wanted_size).is_some() => {}
                 Ok(_) => differs.push("data.size".to_string()),
                 Err(_) => differs.push("(the data volume could not be read)".to_string()),
             }

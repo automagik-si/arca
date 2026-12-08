@@ -2005,10 +2005,11 @@ fn check_patch_keys(
     Ok(())
 }
 
-/// The bytes of a positive size with a unit, read by the one parser the node reads sizes with ([`arca_incus::size_bytes`]).
-/// `None` for no size, zero, plain bytes, or text it cannot read.
+/// The bytes of a positive size with a unit, read by the one parser the node reads a volume's size with
+/// ([`arca_incus::incus_size_bytes`]). `None` for no size, zero, plain bytes, a size above what Incus holds, or text it
+/// cannot read.
 fn positive_size(text: Option<&str>) -> Option<u128> {
-    arca_incus::size_bytes(text?).filter(|bytes| *bytes > 0)
+    arca_incus::incus_size_bytes(text?).filter(|bytes| *bytes > 0)
 }
 
 /// The changes a patch sends once a volume's `size` is held to grow only. `current` is the config of the read whose ETag the

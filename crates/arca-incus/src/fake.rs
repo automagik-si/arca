@@ -4287,11 +4287,12 @@ fn nic_mac(body: &Value, name: &str, device: &Map<String, Value>) -> Option<Stri
 }
 
 /// An instance's state: its status and, while it runs, each NIC's MAC and the IPv4 its device pins or its MAC leases.
-/// A size as Incus takes one: plain bytes, or a number with a unit Arca's own parser ([`crate::size::size_bytes`]) reads.
+/// A size as Incus takes one: plain bytes, or a number with a unit Arca's own parser ([`crate::size::incus_size_bytes`])
+/// reads, never above `i64::MAX` bytes, as Incus 7.6.0 holds a size as signed 64-bit bytes.
 fn size_bytes(text: &str) -> Option<u64> {
-    match text.parse::<u64>() {
-        Ok(bytes) => Some(bytes),
-        Err(_) => u64::try_from(crate::size::size_bytes(text)?).ok(),
+    match text.parse::<i64>() {
+        Ok(bytes) => u64::try_from(bytes).ok(),
+        Err(_) => u64::try_from(crate::size::incus_size_bytes(text)?).ok(),
     }
 }
 
