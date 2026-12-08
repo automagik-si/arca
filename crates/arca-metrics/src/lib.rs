@@ -4,6 +4,7 @@
 //! answered at the latest sample, with a `None` for each read that failed, the newest latency probe round, and the incus-osd
 //! update and Secure Boot reading.
 
+pub mod cgroup;
 pub mod gpu;
 mod incus;
 mod mode;
@@ -17,6 +18,7 @@ mod sample;
 mod smart;
 pub mod usage;
 
+pub use cgroup::{CgroupReplicaReading, CpuStat, MissingReason, Signal, read_replica_with};
 pub use gpu::{
     FakeNvidia, GpuCard, GpuCardSample, GpuInventory, GpuOwner, GpuProcess, GpuSection,
     GpuTelemetry, GpuUse, INVENTORY_REASON, InstanceKey, NO_READING_YET, NOT_MEASURABLE,

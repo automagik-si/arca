@@ -436,6 +436,28 @@ impl Rig {
     fn entries(&self) -> Vec<arca_kernel::desired::Entry> {
         self.kernel.lock().expect("kernel").entries().to_vec()
     }
+
+    /// The service's record as one made before the `inference` marker was kept: the marker taken out, all else as is.
+    fn forget_inference(&self, name: &str) {
+        let mut kernel = self.kernel.lock().expect("kernel");
+        let entry = kernel
+            .entries()
+            .iter()
+            .find(|entry| entry.id.0 == format!("service-{name}"))
+            .expect("the service's record")
+            .clone();
+        let mut config = entry.config.clone();
+        config
+            .as_object_mut()
+            .expect("a record")
+            .remove("inference");
+        let entry = arca::handlers::service_entry(&entry.id.0, "arca.service", config);
+        kernel
+            .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW)
+            .expect("the older record is saved");
+        drop(kernel);
+        assert_eq!(self.service_config(name).inference, None);
+    }
 }
 
 impl Drop for Rig {
@@ -744,6 +766,29 @@ fn an_io_limited_create_does_not_claim_data_left_by_an_earlier_attempt() {
     assert_eq!(rig.fake.writes().len(), before);
     assert_eq!(rig.get(&path), Some(previous));
     assert_eq!(rig.kernel.lock().unwrap().pending_plans(), plans);
+}
+
+#[test]
+fn a_create_records_the_approved_templates_inference_marker_and_a_later_edit_leaves_it() {
+    let rig = Rig::new();
+    let mut engine = nats_template();
+    engine["name"] = json!("engine");
+    engine["inference"] = json!(true);
+    rig.template("engine", engine.clone());
+    rig.template("nats", nats_template());
+    rig.call(
+        "service_create",
+        json!({"name":"engine","template":"engine"}),
+    )
+    .expect("an inference create");
+    rig.call("service_create", json!({"name":"nats","template":"nats"}))
+        .expect("an ordinary create");
+    assert_eq!(rig.service_config("engine").inference, Some(true));
+    assert_eq!(rig.service_config("nats").inference, Some(false));
+    // The template file edited on disk after the deploy: the record keeps what was approved.
+    engine.as_object_mut().unwrap().remove("inference");
+    rig.template("engine", engine);
+    assert_eq!(rig.service_config("engine").inference, Some(true));
 }
 
 #[test]
@@ -1190,6 +1235,7 @@ fn node_status_answers_while_the_kernel_is_locked_and_after_it_is_poisoned() {
             mode: HostMode::Local,
             reason: "the test names the local mode".to_string(),
             provisional: false,
+            verified: true,
         })),
         approval: None,
         loopback: None,
@@ -1286,6 +1332,7 @@ fn source_template(kind: &str, image: &str, digest: Option<&str>) -> service::Te
         connector: None,
         update: None,
         app_update: None,
+        inference: false,
     }
 }
 

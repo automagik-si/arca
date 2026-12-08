@@ -280,6 +280,15 @@ pub fn cut(verb: &Verb, limit: &ServiceLimit, args: &Value, mut value: Value) ->
             cut_links(&mut value, limit, tenant);
             Some(value)
         }
+        // Each row names its own service and tenant, so a row is kept only for a listed service of that same place.
+        "replica_signals" => {
+            retain(&mut value, "replicas", |row| {
+                let text = |key: &str| row.get(key).and_then(Value::as_str);
+                text("service").is_some_and(|service| limit.allows(text("tenant"), service))
+                    && text("tenant") == tenant
+            });
+            Some(value)
+        }
         "snapshot_list" => {
             retain(&mut value, "snapshots", |row| {
                 let text = |key: &str| row.get(key).and_then(Value::as_str);
@@ -576,6 +585,37 @@ mod tests {
                 verb.name
             );
         }
+    }
+
+    #[test]
+    fn replica_signals_keeps_only_listed_services_of_the_called_place() {
+        let list = limit("dev,abcdefgh/web");
+        let answer = || {
+            json!({"maxAgeSeconds": 15, "replicas": [
+                {"service": "dev", "replica": "dev"},
+                {"service": "secret-db", "replica": "secret-db"},
+                {"service": "web", "tenant": "abcdefgh", "replica": "web-abcdefgh"},
+                {"service": "web", "tenant": "ijklmnop", "replica": "web-ijklmnop"},
+                {"replica": "unnamed"}
+            ]})
+        };
+        let own = cut(v("replica_signals"), &list, &json!({}), answer()).unwrap();
+        assert_eq!(
+            own["replicas"],
+            json!([{"service": "dev", "replica": "dev"}])
+        );
+        let tenant = cut(
+            v("replica_signals"),
+            &list,
+            &json!({"tenant": "abcdefgh"}),
+            answer(),
+        )
+        .unwrap();
+        assert_eq!(
+            tenant["replicas"],
+            json!([{"service": "web", "tenant": "abcdefgh", "replica": "web-abcdefgh"}])
+        );
+        assert_eq!(own["maxAgeSeconds"], 15);
     }
 
     #[test]

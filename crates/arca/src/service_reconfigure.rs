@@ -386,7 +386,17 @@ pub(super) fn plan(
         }
         changes.insert("entrypoint".into(), change);
     }
+    // Whether the replica may hold a KV cache, as the template says now. Every difference is a card row, a record that
+    // says nothing yet (one made before the marker was kept, `from` null) included: the owner approves the marker the
+    // record will hold, so a reconfigure may record it alone, and no other change writes it off the card.
+    if config.inference != Some(template.inference) {
+        changes.insert(
+            "inference".into(),
+            json!({ "from": config.inference, "to": template.inference }),
+        );
+    }
     let mut next = config.clone();
+    next.inference = Some(template.inference);
     if matches!(doing, Doing::Reconfigure) {
         let mut limits = config.limits.clone().unwrap_or_default();
         let mut limit_changes = Map::new();
@@ -507,6 +517,7 @@ pub(super) fn names_of(changes: &Value) -> Value {
         "noNewPrivileges": changes.get("noNewPrivileges").is_some(),
         "runTmpfs": changes.get("runTmpfs").is_some(),
         "entrypoint": changes.get("entrypoint").is_some(),
+        "inference": changes.get("inference").is_some(),
     })
 }
 
@@ -574,6 +585,7 @@ fn fields(record: &mut ServiceConfig, from: &ServiceConfig) {
     record.raw_lxc = from.raw_lxc.clone();
     record.no_new_privileges = from.no_new_privileges;
     record.run_tmpfs = from.run_tmpfs;
+    record.inference = from.inference;
     // An entrypoint is set, never taken off: putting back a record that named none leaves the one the
     // instance now carries in the record too, so the two stay alike.
     if from.entrypoint.is_some() {
@@ -593,6 +605,7 @@ fn planned(record: &ServiceConfig) -> Option<Value> {
         record.no_new_privileges,
         record.run_tmpfs,
         &record.entrypoint,
+        record.inference,
     ))
     .ok()
 }
@@ -645,6 +658,35 @@ pub(super) fn read_back_differs(
     differs
 }
 
+/// Why [`ServiceHandler::ready_plan`] stopped before anything was written.
+pub(super) enum NotReady {
+    /// The plan worked out again is not the card's.
+    Moved(CallError),
+    /// A secret, a stored value or the plan itself could not be made.
+    Failed(CallError),
+}
+
+impl NotReady {
+    fn moved_or_not_ready(&self) -> &'static str {
+        match self {
+            NotReady::Moved(_) => "the plan moved",
+            NotReady::Failed(_) => "not ready",
+        }
+    }
+
+    fn into_error(self) -> CallError {
+        match self {
+            NotReady::Moved(error) | NotReady::Failed(error) => error,
+        }
+    }
+}
+
+impl From<CallError> for NotReady {
+    fn from(error: CallError) -> Self {
+        NotReady::Failed(error)
+    }
+}
+
 impl ServiceHandler {
     /// Makes the secrets the template generates, as a create makes them, works the plan out again with them, and puts
     /// each value that holds a secret or comes from a link behind a reference. A plan that moved since `first` is
@@ -657,6 +699,26 @@ impl ServiceHandler {
         first: &Plan,
         journal: &Journal,
     ) -> Result<Ready, CallError> {
+        let ready = self.ready_plan_inner(doing, entries, config, first);
+        // Nothing was written to the instance or the record yet: a refusal ends the journal's run, so the service is
+        // never left looking as if an update were under way (`service_update::journal_unsettled`).
+        if let Err(why) = &ready {
+            journal.step(
+                "end",
+                false,
+                json!({ "why": why.moved_or_not_ready(), "changedAnything": false }),
+            );
+        }
+        ready.map_err(NotReady::into_error)
+    }
+
+    fn ready_plan_inner(
+        &self,
+        doing: Doing,
+        entries: &[Entry],
+        config: &ServiceConfig,
+        first: &Plan,
+    ) -> Result<Ready, NotReady> {
         let name = &config.name;
         let owner = config.entry_id();
         let secrets_dir = self.cfg.state_dir.join("secrets");
@@ -678,12 +740,11 @@ impl ServiceHandler {
         };
         let made = plan(doing, &self.cfg, entries, config, &generated)?;
         if made.changes != first.changes || !made.generate.is_empty() {
-            journal.step("end", false, json!({ "why": "the plan moved" }));
-            return Err(service_refused(format!(
+            return Err(NotReady::Moved(service_refused(format!(
                 "{} service {name}: the service changed while it was {}: propose it again. The service was not changed.{kept}",
                 doing.verb(),
                 doing.done(),
-            )));
+            ))));
         }
         let applied = made.next.environment.clone();
         let mut next = made.next;
@@ -831,6 +892,7 @@ impl ServiceHandler {
             path: self.cfg.state_dir.join(SERVICE_UPDATES_FILE),
             id: format!("reconfigure-{}-{}", entry.id.0, (self.clock)()),
             service: name.clone(),
+            entry: Some(entry.id.0.clone()),
             clock: self.clock.clone(),
         };
         journal
@@ -861,6 +923,7 @@ impl ServiceHandler {
             Written::Refused(why) => {
                 let restored = put_back();
                 journal.step("apply", false, json!({ "restored": restored }));
+                journal.step("end", false, json!({ "restored": restored }));
                 return Err(service_refused(format!(
                     "reconfigure service {name}: the change was not applied: {why}. {}",
                     if restored {
@@ -920,6 +983,7 @@ impl ServiceHandler {
                 false,
                 json!({ "restored": restored, "running": started }),
             );
+            journal.step("end", false, json!({ "restored": restored }));
             return Err(service_refused(format!(
                 "reconfigure service {name}: the restart failed ({error}). {} {}",
                 if restored

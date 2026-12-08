@@ -530,6 +530,12 @@ pub struct ServiceConfig {
     /// The connector kind named by its template. Older records fall back to their template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connector: Option<String>,
+    /// Set from the approved template's `inference` when the service is created or reconfigured: whether its replica
+    /// may hold a KV cache. `replica_signals` reads this record, never the template file installed now, so a template
+    /// edited on disk after the deploy cannot change it. Absent on a record made before it existed, or from a live
+    /// instance: such a replica's `kv_cache_usage_pct` stays missing until a reconfigure records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1896,6 +1902,11 @@ pub struct Template {
     /// kind sets it. Its own name, apart from `update`, which is a virtual machine's pinned version.
     #[serde(default)]
     pub app_update: Option<crate::app_formula::AppUpdate>,
+    /// Marks an inference-engine template: its replica may hold a KV cache. `replica_signals` reports
+    /// `kv_cache_usage_pct` not applicable only on a replica whose template does not say `true` and whose host config
+    /// attaches no GPU or other passthrough device; on any other it is missing, never filled in.
+    #[serde(default)]
+    pub inference: bool,
 }
 
 /// The port the node checks after starting a container during an image update.

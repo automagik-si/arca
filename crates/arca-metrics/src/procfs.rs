@@ -249,8 +249,9 @@ fn meminfo_bytes(text: &str, key: &str) -> Option<u64> {
     })
 }
 
-/// The `avg10` of the pressure line of one kind (`some` or `full`).
-fn avg10(text: &str, kind: &str) -> Option<f64> {
+/// The `avg10` of the pressure line of one kind (`some` or `full`). The host-wide `/proc/pressure` files and a cgroup's
+/// `memory.pressure` share this line format, so [`crate::cgroup`] reads a replica's pressure through it too.
+pub(crate) fn avg10(text: &str, kind: &str) -> Option<f64> {
     let line = text
         .lines()
         .find(|line| line.split_whitespace().next() == Some(kind))?;

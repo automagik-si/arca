@@ -903,6 +903,7 @@ fn an_unreadable_trust_file_adds_no_key_and_arca_status_says_why() {
             mode: HostMode::Local,
             reason: "the test names the local mode".to_string(),
             provisional: false,
+            verified: true,
         })),
         approval: Some(ApprovalStatus {
             linked_hosts: Vec::new(),
@@ -1509,6 +1510,7 @@ fn status_of(node: &str) -> StatusHandler {
             mode: HostMode::Local,
             reason: "the test names the local mode".to_string(),
             provisional: false,
+            verified: true,
         })),
         approval: None,
         loopback: None,
