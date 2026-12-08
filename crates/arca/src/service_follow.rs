@@ -387,6 +387,7 @@ impl Follower {
                 exec,
                 functions: None,
                 update,
+                tailscale_api: None,
             },
             groups,
             edges,

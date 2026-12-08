@@ -3290,7 +3290,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of service_remove: Remove a service, its links, its ACL and its secrets, with the owner's signed approval. Example: {\"name\":\"nats\"}",
+                "description": "The args of service_remove: Remove a service, its links, its ACL and its secrets, with the owner's signed approval. If Arca minted a Tailscale key for the instance, also attempt to remove devices matching its hostname and the configured tag. Example: {\"name\":\"nats\"}",
                 "examples": [
                   {
                     "name": "nats"
@@ -9771,6 +9771,24 @@
             "removed": {
               "const": true,
               "type": "boolean"
+            },
+            "tailscaleCleanup": {
+              "additionalProperties": false,
+              "description": "Present for a service with a minted key record. Reports how many device deletions Tailscale confirmed and whether cleanup ran to completion.",
+              "properties": {
+                "complete": {
+                  "type": "boolean"
+                },
+                "deleted": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "deleted",
+                "complete"
+              ],
+              "type": "object"
             }
           },
           "required": [
@@ -9779,7 +9797,7 @@
           "type": "object"
         }
       },
-      "summary": "Remove a service, its links, its ACL and its secrets, with the owner's signed approval.",
+      "summary": "Remove a service, its links, its ACL and its secrets, with the owner's signed approval. If Arca minted a Tailscale key for the instance, also attempt to remove devices matching its hostname and the configured tag.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -16908,6 +16926,241 @@
         }
       },
       "summary": "Remove the credential this node holds for a registry. Images already fetched stay, and Incus still holds the credential with each of them until that image is removed with its last function or service; the next fetch from that registry is made without a credential.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
+    },
+    {
+      "name": "tailscale_oauth_set",
+      "params": [
+        {
+          "name": "clientId",
+          "required": true,
+          "schema": {
+            "description": "The Tailscale OAuth client ID.",
+            "pattern": "^[!-~]{1,128}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "clientSecret",
+          "required": true,
+          "schema": {
+            "description": "The Tailscale OAuth client secret. Write-only.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        {
+          "name": "tag",
+          "required": false,
+          "schema": {
+            "default": "tag:arca-workspace",
+            "pattern": "^tag:[a-z0-9][a-z0-9-]{0,62}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "tailnet",
+          "required": false,
+          "schema": {
+            "default": "-",
+            "description": "Tailnet ID, or - for the OAuth client's tailnet. Consecutive dots are refused.",
+            "pattern": "^[A-Za-z0-9._-]{1,128}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "additionalProperties": false,
+          "properties": {
+            "clientIdPrefix": {
+              "type": "string"
+            },
+            "ok": {
+              "const": true,
+              "type": "boolean"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "tailnet": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ok",
+            "clientIdPrefix",
+            "tag",
+            "tailnet"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Store this node's Tailscale OAuth client and the tag and tailnet it manages. The client secret is write-only.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
+    },
+    {
+      "name": "tailscale_oauth_status",
+      "params": [
+        {
+          "name": "node",
+          "required": false,
+          "schema": {
+            "description": "Ask a linked node instead of this kernel: the name of one of its linked hosts (arca_status lists them under approval.linkedHosts). Your own access is checked here first; the call then runs on that node and its answer comes back as that node gave it, with linkedNode naming it (a proposal waits on that node, and this kernel's approval page shows it with the node named). A name that is not linked, or a node that does not answer, is an error, never this kernel's answer. Absent: this kernel.",
+            "maxLength": 253,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "additionalProperties": false,
+          "properties": {
+            "clientIdPrefix": {
+              "type": "string"
+            },
+            "configured": {
+              "type": "boolean"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "tailnet": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "configured"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Show whether this node has a Tailscale OAuth client, its client ID prefix, tag and tailnet.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": true,
+      "x-arca-scope": "viewer",
+      "x-arca-writes": false
+    },
+    {
+      "name": "tailscale_oauth_remove",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "additionalProperties": false,
+          "properties": {
+            "ok": {
+              "const": true,
+              "type": "boolean"
+            },
+            "removed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "ok",
+            "removed"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Remove this node's stored Tailscale OAuth client and report whether a locally stored credential was removed.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
+    },
+    {
+      "name": "tailscale_key_mint",
+      "params": [
+        {
+          "name": "name",
+          "required": true,
+          "schema": {
+            "description": "The service name (1-40 of a-z, 0-9 and inner \"-\", starting with a letter).",
+            "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "key",
+          "required": false,
+          "schema": {
+            "default": "TAILSCALE_AUTHKEY",
+            "description": "The secret's name, one of the template's secrets.",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "tenant",
+          "required": false,
+          "schema": {
+            "description": "Optional. The tenant to act in: the verb then sees and changes only that tenant's project. Left out, it acts in the token's bound tenant, or in the node's own project when the token has no tenant binding. A node without kernel.tenants has no tenants.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "additionalProperties": false,
+          "properties": {
+            "expiresAt": {
+              "type": "string"
+            },
+            "instance": {
+              "type": "string"
+            },
+            "keyId": {
+              "type": "string"
+            },
+            "ok": {
+              "const": true,
+              "type": "boolean"
+            },
+            "secretKey": {
+              "type": "string"
+            },
+            "service": {
+              "type": "string"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "tenant": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ok",
+            "service",
+            "instance",
+            "secretKey",
+            "keyId",
+            "tag",
+            "expiresAt"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Mint a single-use, pre-authorized, tagged Tailscale auth key into a secret declared by the service's template. The answer shows the key's ID and expiry. The key itself stays in the service's private secret store.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,

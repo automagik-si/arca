@@ -115,7 +115,7 @@ pub const LINKED_NODE: &str = "linkedNode";
 /// The verbs that take [`NODE`]: the MCP door's linked reads and `action_propose`. The `owner_approval_*` verbs address
 /// the kernel that owns the requests. The approval page calls that kernel directly with its relay token.
 /// Not the `support_*` verbs either: a report is filed, read and picked up on the node it is filed with.
-pub const NODE_VERBS: [&str; 34] = [
+pub const NODE_VERBS: [&str; 35] = [
     "arca_status",
     "node_metrics",
     "watch_report",
@@ -140,6 +140,7 @@ pub const NODE_VERBS: [&str; 34] = [
     "function_list",
     "function_runs",
     "registry_list",
+    "tailscale_oauth_status",
     "instance_move_preflight",
     "instance_move_plan",
     "instance_move_status",
@@ -175,7 +176,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 117] = [
+static VERBS: [Verb; 121] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -598,7 +599,7 @@ static VERBS: [Verb; 117] = [
     },
     Verb {
         name: "service_remove",
-        summary: "Remove a service, its links, its ACL and its secrets, with the owner's signed approval.",
+        summary: "Remove a service, its links, its ACL and its secrets, with the owner's signed approval. If Arca minted a Tailscale key for the instance, also attempt to remove devices matching its hostname and the configured tag.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -1243,7 +1244,7 @@ static VERBS: [Verb; 117] = [
         summary_text: summary_service_remove,
         cut: no_cut,
         params: tenant_remove_params,
-        result: service_remove_result,
+        result: removed_service_result,
         target: Target::Node,
     },
     Verb {
@@ -1440,6 +1441,66 @@ static VERBS: [Verb; 117] = [
         params: registry_server_params,
         result: registry_result,
         target: Target::Node,
+    },
+    Verb {
+        name: "tailscale_oauth_set",
+        summary: "Store this node's Tailscale OAuth client and the tag and tailnet it manages. The client secret is write-only.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_tailscale_oauth_set,
+        cut: no_cut,
+        params: tailscale_oauth_set_params,
+        result: tailscale_oauth_set_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "tailscale_oauth_status",
+        summary: "Show whether this node has a Tailscale OAuth client, its client ID prefix, tag and tailnet.",
+        class: VerbClass::L,
+        min_scope: Scope::Viewer,
+        writes: false,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_tailscale_oauth_status,
+        cut: no_cut,
+        params: on_node!(empty_params),
+        result: tailscale_oauth_status_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "tailscale_oauth_remove",
+        summary: "Remove this node's stored Tailscale OAuth client and report whether a locally stored credential was removed.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_tailscale_oauth_remove,
+        cut: no_cut,
+        params: empty_params,
+        result: tailscale_oauth_remove_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "tailscale_key_mint",
+        summary: "Mint a single-use, pre-authorized, tagged Tailscale auth key into a secret declared by the service's template. The answer shows the key's ID and expiry. The key itself stays in the service's private secret store.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_tailscale_key_mint,
+        cut: no_cut,
+        params: tailscale_key_mint_params,
+        result: tailscale_key_mint_result,
+        target: Target::Service("name"),
     },
     Verb {
         name: "host_network_restore",
@@ -3700,6 +3761,128 @@ fn registry_result() -> Value {
         ("ok", false, boolean()),
         ("removed", false, boolean()),
     ])
+}
+
+fn tailscale_oauth_set_params() -> Value {
+    params(vec![
+        (
+            "clientId",
+            true,
+            json!({
+                "description": "The Tailscale OAuth client ID.",
+                "type": "string", "pattern": "^[!-~]{1,128}$"
+            }),
+        ),
+        (
+            "clientSecret",
+            true,
+            json!({
+                "description": "The Tailscale OAuth client secret. Write-only.",
+                "type": "string", "minLength": 1, "maxLength": 512
+            }),
+        ),
+        (
+            "tag",
+            false,
+            json!({
+                "type": "string", "pattern": "^tag:[a-z0-9][a-z0-9-]{0,62}$",
+                "default": "tag:arca-workspace"
+            }),
+        ),
+        (
+            "tailnet",
+            false,
+            json!({
+                "description": "Tailnet ID, or - for the OAuth client's tailnet. Consecutive dots are refused.",
+                "type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$", "default": "-"
+            }),
+        ),
+    ])
+}
+
+fn tailscale_oauth_view(flag: &'static str, configured: bool) -> Value {
+    object_of(
+        vec![
+            (
+                flag,
+                true,
+                if configured {
+                    json!({"type": "boolean", "const": true})
+                } else {
+                    boolean()
+                },
+            ),
+            ("clientIdPrefix", configured, string()),
+            ("tag", configured, string()),
+            ("tailnet", configured, string()),
+        ],
+        true,
+    )
+}
+
+fn tailscale_oauth_set_result() -> Value {
+    tailscale_oauth_view("ok", true)
+}
+
+fn tailscale_oauth_status_result() -> Value {
+    tailscale_oauth_view("configured", false)
+}
+
+fn tailscale_oauth_remove_result() -> Value {
+    object_of(
+        vec![
+            ("ok", true, json!({"type":"boolean", "const":true})),
+            ("removed", true, boolean()),
+        ],
+        true,
+    )
+}
+
+fn tailscale_key_mint_params() -> Value {
+    let mut schema = service_secret_set_params();
+    schema["properties"]
+        .as_object_mut()
+        .expect("properties")
+        .remove("value");
+    schema["properties"]["key"]["default"] = json!("TAILSCALE_AUTHKEY");
+    schema["required"] = json!(["name"]);
+    schema
+}
+
+fn tailscale_key_mint_result() -> Value {
+    object_of(
+        vec![
+            ("ok", true, json!({"type":"boolean", "const":true})),
+            ("service", true, string()),
+            ("tenant", false, string()),
+            ("instance", true, string()),
+            ("secretKey", true, string()),
+            ("keyId", true, string()),
+            ("tag", true, string()),
+            ("expiresAt", true, string()),
+        ],
+        true,
+    )
+}
+
+fn summary_tailscale_oauth_set(_: &Value) -> String {
+    "Tailscale OAuth client saved".into()
+}
+
+fn summary_tailscale_oauth_status(v: &Value) -> String {
+    if v["configured"].as_bool() == Some(true) {
+        "Tailscale OAuth client configured".into()
+    } else {
+        "Tailscale OAuth client absent".into()
+    }
+}
+
+fn summary_tailscale_oauth_remove(_: &Value) -> String {
+    "Tailscale OAuth client removed if present".into()
+}
+
+fn summary_tailscale_key_mint(_: &Value) -> String {
+    "Tailscale key stored in the service's secret store".into()
 }
 
 fn registry_list_result() -> Value {
@@ -7757,6 +7940,21 @@ fn service_update_result() -> Value {
 }
 
 fn service_remove_result() -> Value {
+    let mut schema = removed_service_result();
+    schema["properties"]["tailscaleCleanup"] = object_of(
+        vec![
+            ("deleted", true, at_least(0)),
+            ("complete", true, boolean()),
+        ],
+        true,
+    );
+    schema["properties"]["tailscaleCleanup"]["description"] = json!(
+        "Present for a service with a minted key record. Reports how many device deletions Tailscale confirmed and whether cleanup ran to completion."
+    );
+    schema
+}
+
+fn removed_service_result() -> Value {
     json!({
         "additionalProperties": false,
         "properties": {
