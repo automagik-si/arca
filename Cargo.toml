@@ -93,3 +93,41 @@ wit-parser = "=0.261.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Compile heavy SQLite, crypto, WASM JIT, and QUIC dependencies with opt-level = 2 in dev/test builds.
+# They are compiled once into the target cache and reused across test runs while keeping workspace crates fast to compile.
+[profile.dev.package.rusqlite]
+opt-level = 2
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.dev.package.ring]
+opt-level = 2
+
+[profile.dev.package.rsa]
+opt-level = 2
+
+[profile.dev.package.p256]
+opt-level = 2
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 2
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.wasmtime]
+opt-level = 2
+
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+
+[profile.dev.package.wit-component]
+opt-level = 2
+
+[profile.dev.package.iroh]
+opt-level = 2

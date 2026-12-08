@@ -192,7 +192,11 @@ impl Link {
     }
     /// Exchange full membership snapshots; unreachable members never fail a sync.
     pub async fn sync_peers(&self) -> Result<()> {
-        mesh::sync(&self.endpoint, &self.state, &self.named).await?;
+        self.sync_peers_within(mesh::EXCHANGE_TIMEOUT).await
+    }
+    /// Like [`Self::sync_peers`], bounding each per-peer exchange by `peer_timeout`.
+    pub async fn sync_peers_within(&self, peer_timeout: Duration) -> Result<()> {
+        mesh::sync_within(&self.endpoint, &self.state, &self.named, peer_timeout).await?;
         self.refresh.notify_one();
         Ok(())
     }

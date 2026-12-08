@@ -847,24 +847,36 @@ mod size_estimate {
                     ])
                     .expect("the series is inserted");
             }
-            let mut points = tx
-                .prepare("INSERT INTO points (tier, at, series_id, avg, min, max) VALUES (?1, ?2, ?3, ?4, ?4, ?4)")
-                .expect("prepare");
-            for id in 1..=SERIES_COUNT {
-                let value = |k: u64| 0.5 + k as f64 * 0.37 + id as f64 * 0.01;
-                for k in 0..10_080u64 {
-                    let at = (NOW - 7 * DAY + k * MINUTE) as i64;
-                    points
-                        .execute(rusqlite::params![1, at, id, value(k)])
-                        .expect("a minute row");
-                }
-                for k in 0..2_160u64 {
-                    let at = (NOW - 90 * DAY + k * HOUR) as i64;
-                    points
-                        .execute(rusqlite::params![2, at, id, value(k)])
-                        .expect("an hour row");
-                }
-            }
+            // Insert the exact same 1,530,000 rows, values, and timestamps (125 * (10_080 + 2_160))
+            // via set-based SQL CTEs inside the transaction without 1.53M FFI crossings. Separating
+            // tier 1 and tier 2 inserts changes B-tree page fill slightly (~70 MiB vs the 128 MiB
+            // ceiling) while keeping the size measurement conservative.
+            tx.execute(
+                "WITH RECURSIVE
+                   s(id) AS (VALUES(1) UNION ALL SELECT id + 1 FROM s WHERE id < ?1),
+                   k(k) AS (VALUES(0) UNION ALL SELECT k + 1 FROM k WHERE k < 10079)
+                 INSERT INTO points (tier, at, series_id, avg, min, max)
+                 SELECT 1, ?2 + k.k * ?3, s.id,
+                        0.5 + k.k * 0.37 + s.id * 0.01,
+                        0.5 + k.k * 0.37 + s.id * 0.01,
+                        0.5 + k.k * 0.37 + s.id * 0.01
+                 FROM s CROSS JOIN k",
+                rusqlite::params![SERIES_COUNT, (NOW - 7 * DAY) as i64, MINUTE as i64],
+            )
+            .expect("minute rows");
+            tx.execute(
+                "WITH RECURSIVE
+                   s(id) AS (VALUES(1) UNION ALL SELECT id + 1 FROM s WHERE id < ?1),
+                   k(k) AS (VALUES(0) UNION ALL SELECT k + 1 FROM k WHERE k < 2159)
+                 INSERT INTO points (tier, at, series_id, avg, min, max)
+                 SELECT 2, ?2 + k.k * ?3, s.id,
+                        0.5 + k.k * 0.37 + s.id * 0.01,
+                        0.5 + k.k * 0.37 + s.id * 0.01,
+                        0.5 + k.k * 0.37 + s.id * 0.01
+                 FROM s CROSS JOIN k",
+                rusqlite::params![SERIES_COUNT, (NOW - 90 * DAY) as i64, HOUR as i64],
+            )
+            .expect("hour rows");
         }
         tx.commit().expect("commit");
         let rows: i64 = conn

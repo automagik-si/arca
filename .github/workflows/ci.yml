@@ -46,6 +46,10 @@ jobs:
     outputs:
       standard: ${{ steps.choose.outputs.standard }}
       large: ${{ steps.choose.outputs.large }}
+      rust: ${{ steps.changes.outputs.rust }}
+      ui: ${{ steps.changes.outputs.ui }}
+      dsh: ${{ steps.changes.outputs.dsh }}
+      brand: ${{ steps.changes.outputs.brand }}
     steps:
       - name: Our pool for the events we trust, GitHub's runners for everything else
         id: choose
@@ -80,10 +84,105 @@ jobs:
           echo "standard=$standard" >>"$GITHUB_OUTPUT"
           echo "large=$large" >>"$GITHUB_OUTPUT"
           echo "trusted event: $TRUSTED; small jobs on $standard, builds on $large"
+      - name: Check out repository for pull request path gating
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide which suites need to run (fail-open)
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          emit() {
+            echo "rust=$1" >>"$GITHUB_OUTPUT"
+            echo "ui=$2" >>"$GITHUB_OUTPUT"
+            echo "dsh=$3" >>"$GITHUB_OUTPUT"
+            echo "brand=$4" >>"$GITHUB_OUTPUT"
+            echo "suites: rust=$1 ui=$2 dsh=$3 brand=$4 ($5)"
+          }
+
+          # Non-PR events (push to dev, merge_group, workflow_dispatch) always run every suite.
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            emit true true true true "event=$EVENT_NAME"
+            exit 0
+          fi
+
+          # Compute changed paths; fail-open to all suites if git diff fails or returns empty.
+          changed=""
+          if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            changed=$(git -c core.quotepath=false diff --no-renames --no-ext-diff --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null \
+              || git -c core.quotepath=false diff --no-renames --no-ext-diff --name-only "$BASE_SHA..$HEAD_SHA" 2>/dev/null \
+              || true)
+          fi
+          if [ -z "$changed" ]; then
+            emit true true true true "fail-open: empty or unavailable diff"
+            exit 0
+          fi
+
+          rust=false
+          ui=false
+          dsh=false
+          brand=false
+
+          while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            case "$path" in
+              # Shared workflows, CI/release scripts, and workspace configs always trigger all suites.
+              .github/workflows/* | \
+              scripts/ci-setup.sh | scripts/version.sh | scripts/build-portable.sh | \
+              Cargo.toml | Cargo.lock | rust-toolchain.toml | .cargo/*)
+                rust=true; ui=true; dsh=true; brand=true
+                ;;
+              # Brand copy: docs/brand/ is also consumed by packages/arca-ui build and tests.
+              docs/brand/*)
+                brand=true; ui=true
+                ;;
+              .claude/skills/automagik-brand/* | scripts/brand-sync.mjs | packages/arca-ci-analysis/*)
+                brand=true
+                ;;
+              # arca-ui: dist/ is embedded by crates/arca/build.rs; package*.json are checked by release_scripts.rs.
+              packages/arca-ui/dist/* | packages/arca-ui/package.json | packages/arca-ui/package-lock.json)
+                ui=true; rust=true
+                ;;
+              packages/arca-ui/*)
+                ui=true
+                ;;
+              # arca-dsh: package*.json are checked by release_scripts.rs.
+              packages/arca-dsh/package.json | packages/arca-dsh/package-lock.json)
+                dsh=true; rust=true
+                ;;
+              packages/arca-dsh/*)
+                dsh=true
+                ;;
+              # Rust crates and every non-crate path embedded or read by Rust builds or tests.
+              crates/* | templates/* | schema/* | wit/* | ontology/* | deploy/* | .config/* | \
+              scripts/* | \
+              images/arca-edge/* | images/firecracker/workspace/* | \
+              docs/OWNERSHIP.md | docs/OPERATING.md | docs/QUICKSTART.md | README.md | CHANGELOG.md)
+                rust=true
+                ;;
+              # Explicitly inert paths verified not read by any Rust, UI, dsh, or brand check.
+              docs/* | images/firecracker/* | images/github-runner/* | assets/* | \
+              LICENSE | NOTICE | AGENTS.md | .gitignore)
+                ;;
+              # Any unknown or new root path fails open to all suites.
+              *)
+                rust=true; ui=true; dsh=true; brand=true
+                ;;
+            esac
+          done <<<"$changed"
+
+          emit "$rust" "$ui" "$dsh" "$brand" "pull_request path-gating"
 
   fmt:
     name: cargo fmt
     needs: runners
+    if: needs.runners.outputs.rust == 'true'
     runs-on: ${{ fromJSON(needs.runners.outputs.standard) }}
     timeout-minutes: 15
     env:
@@ -105,6 +204,7 @@ jobs:
   brand:
     name: brand copy
     needs: runners
+    if: needs.runners.outputs.brand == 'true'
     runs-on: ${{ fromJSON(needs.runners.outputs.standard) }}
     timeout-minutes: 5
     steps:
@@ -126,6 +226,7 @@ jobs:
   clippy:
     name: cargo clippy
     needs: runners
+    if: needs.runners.outputs.rust == 'true'
     runs-on: ${{ fromJSON(needs.runners.outputs.large) }}
     timeout-minutes: 15
     env:
@@ -143,6 +244,7 @@ jobs:
   test:
     name: cargo test
     needs: runners
+    if: needs.runners.outputs.rust == 'true'
     runs-on: ${{ fromJSON(needs.runners.outputs.large) }}
     timeout-minutes: 30
     env:
@@ -164,7 +266,7 @@ jobs:
       # `store-commit-slow`), which a golden text reads. Straight after a build the disk still owes the build's
       # gigabytes, and an fsync waits behind them: a golden text once came out "wrong" that way, with nothing wrong.
       - name: Build the tests
-        run: cargo test --workspace --no-run
+        run: cargo nextest run --workspace --no-run
       - name: Write out what the build left, and time a small write before and after
         run: |
           probe() {
@@ -184,8 +286,10 @@ jobs:
           sync
           echo "sync took $(( $(date +%s) - start )) s"
           probe "after sync"
-      - name: cargo test
-        run: cargo test --workspace
+      - name: cargo nextest
+        run: cargo nextest run --workspace --no-fail-fast
+      - name: cargo test --doc
+        run: cargo test --workspace --doc
       # Printed on every run, also a red one: where the tests wrote, and what the job's memory held at the end. A
       # write that fails for want of memory or room shows here; so does a job that sits at its slot's limit.
       - name: Where the tests wrote and what the job's memory held
@@ -204,6 +308,7 @@ jobs:
   ui:
     name: arca-ui build and test
     needs: runners
+    if: needs.runners.outputs.ui == 'true'
     runs-on: ${{ fromJSON(needs.runners.outputs.standard) }}
     timeout-minutes: 15
     env:
@@ -247,6 +352,7 @@ jobs:
   arca-dsh:
     name: arca-dsh node --test
     needs: runners
+    if: needs.runners.outputs.dsh == 'true'
     runs-on: ${{ fromJSON(needs.runners.outputs.standard) }}
     timeout-minutes: 10
     defaults:
@@ -270,6 +376,8 @@ jobs:
   # arm64 runner, never on our pool (which is x64), whoever caused the event.
   portable-aarch64:
     name: portable aarch64 build
+    needs: runners
+    if: needs.runners.outputs.rust == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
@@ -295,3 +403,55 @@ jobs:
           binary=$(sed -n 's/^binary: *//p' build.log)
           file "${binary}"
           "${binary}" --version | grep -F 'aarch64-unknown-linux-gnu'
+
+  # Thin required aggregator: stays green when path-gating skips irrelevant suites on a pull request, and fails if any
+  # upstream job failed or was cancelled (or if `runners` did not succeed).
+  ci-result:
+    name: ci result
+    needs: [runners, fmt, brand, clippy, test, ui, arca-dsh, portable-aarch64]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RESULT_RUNNERS: ${{ needs.runners.result }}
+      RESULT_FMT: ${{ needs.fmt.result }}
+      RESULT_BRAND: ${{ needs.brand.result }}
+      RESULT_CLIPPY: ${{ needs.clippy.result }}
+      RESULT_TEST: ${{ needs.test.result }}
+      RESULT_UI: ${{ needs.ui.result }}
+      RESULT_DSH: ${{ needs.arca-dsh.result }}
+      RESULT_AARCH64: ${{ needs.portable-aarch64.result }}
+    steps:
+      - name: Summarize and gate
+        run: |
+          set -euo pipefail
+          failed=0
+          for pair in \
+            "runners:$RESULT_RUNNERS" \
+            "fmt:$RESULT_FMT" \
+            "brand:$RESULT_BRAND" \
+            "clippy:$RESULT_CLIPPY" \
+            "test:$RESULT_TEST" \
+            "ui:$RESULT_UI" \
+            "arca-dsh:$RESULT_DSH" \
+            "portable-aarch64:$RESULT_AARCH64"
+          do
+            name=${pair%%:*}
+            res=${pair#*:}
+            printf '%-18s %s\n' "$name" "$res"
+            if [ "$name" = "runners" ]; then
+              if [ "$res" != "success" ]; then
+                echo "::error::job '$name' ended with '$res' (expected 'success')"
+                failed=1
+              fi
+            else
+              case "$res" in
+                success | skipped) ;;
+                *)
+                  echo "::error::job '$name' ended with '$res'"
+                  failed=1
+                  ;;
+              esac
+            fi
+          done
+          exit "$failed"

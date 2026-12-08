@@ -132,16 +132,15 @@ fn a_committed_binding_reopens_with_new_instance_volume_and_patch_inverse() {
 #[test]
 fn before_the_append_and_after_a_torn_append_the_old_binding_stays_current() {
     let line = format!("{}\n", event());
+    let scratch = Scratch::new();
+    seed(&scratch.0);
+    let before = fs::read(&scratch.0).unwrap();
+    let mut torn = Vec::with_capacity(before.len() + line.len());
     for cut in 0..line.len() {
-        let scratch = Scratch::new();
-        seed(&scratch.0);
-        let before = fs::read(&scratch.0).unwrap();
-        OpenOptions::new()
-            .append(true)
-            .open(&scratch.0)
-            .unwrap()
-            .write_all(&line.as_bytes()[..cut])
-            .unwrap();
+        torn.clear();
+        torn.extend_from_slice(&before);
+        torn.extend_from_slice(&line.as_bytes()[..cut]);
+        fs::write(&scratch.0, &torn).unwrap();
         let journal = Journal::open(FileJournal::open(&scratch.0).unwrap()).unwrap();
         assert_eq!(
             removal(&journal, &EntryId("service-sample".into()), 30)
