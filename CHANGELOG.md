@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.107.0 (2026-12-08)
+
+- feat(service): support hot online data volume growth in service_reconfigure (#509)
+
 ## 0.106.0 (2026-12-08)
 
 - feat(witness): add cosign-signed arca-witness OCI image and workflow (#510)
