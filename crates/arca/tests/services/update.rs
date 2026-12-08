@@ -6590,3 +6590,99 @@ fn key_rollback_returns_update_unsettled_on_identity_read_503_without_pending_ma
         "reconciliation obligation (boot unsettled mark) must be retained"
     );
 }
+
+/// Round 24 (Astra HIGH #1): with `root_in_doubt` active, an owner Stop whose reply was dropped leaves the container
+/// `Stopped` and `op_pending` `unacknowledged`. Once the settle window expires, a same-digest `service_update` MUST
+/// honor the owner's stopped intent (no owed `resume` start): it may rebuild the uncertain root while stopped, MUST
+/// send zero `start` actions, and MUST leave the container `Stopped`. Conversely, if a stopped container with
+/// `root_in_doubt` DOES owe a start (`resume` holds its UUID), same-digest recovery MUST still start it.
+#[test]
+fn same_digest_retry_with_root_in_doubt_honors_stopped_container_after_lost_stop_reply() {
+    let mut rig = bare_rig(&Arc::new(AtomicBool::new(true)));
+    root_in_doubt(&rig);
+    rig.fake.drop_state_answer(PROJECT, "app", "Stopped");
+    let req = rig.fake.requests().len();
+    let stop = rig.owner().run(
+        arca_incus::StateAction::Stop,
+        PROJECT,
+        "app",
+        "doctor",
+        None,
+        NOW,
+    );
+    assert!(stop.is_err());
+    assert!(
+        rig.fake.requests()[req..]
+            .iter()
+            .any(|r| r.method == "PUT" && r.path.contains("/state"))
+    );
+    assert_eq!(instance(&rig)["status"], "Stopped");
+    assert_eq!(pending_of(&rig).unwrap()["kind"], "unacknowledged");
+    let sent = rig.fake.state_actions(PROJECT, "app").len();
+    let rebuilt = rig.fake.rebuilds(PROJECT, "app").len();
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW + 2 * arca::boot_unsettled::UNACKED_SETTLE_MS),
+        Arc::new(|_, _, _, _, _| true),
+    );
+    let retry = update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    )
+    .expect(
+        "same-digest root recovery on owner-stopped container succeeds while keeping it stopped",
+    );
+    let actions = rig.fake.state_actions(PROJECT, "app")[sent..].to_vec();
+    let power = instance(&rig)["status"].clone();
+    let rebuilds = rig.fake.rebuilds(PROJECT, "app").len() - rebuilt;
+    assert!(
+        !actions.iter().any(|act| act == "start") && power == "Stopped",
+        "same-digest after lost Stop and expired grace must keep container stopped: rebuilds={rebuilds}, actions={actions:?}, final={power}, retry={retry:?}"
+    );
+    assert_eq!(rebuilds, 1, "root rebuild still ran while stopped");
+    assert_eq!(retry["restarted"], false, "{retry}");
+    assert_eq!(retry["running"], false, "{retry}");
+    assert!(
+        !image_unsettled(&rig),
+        "root mark settled after confirmed rebuild"
+    );
+    assert!(
+        !unsettled(&rig),
+        "boot mark settled when config matches and stopped"
+    );
+
+    // Control: when `root_in_doubt` is active on a stopped container that DOES owe a start (`resume`
+    // holds its UUID), same-digest recovery MUST still start it.
+    let uuid = instance(&rig)["config"]["volatile.uuid"]
+        .as_str()
+        .expect("uuid")
+        .to_string();
+    root_in_doubt(&rig);
+    let boot_path = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot_path,
+        json!({
+            "version": 1,
+            "entries": { "service-app": true },
+            "unlisted": false,
+            "resume": { "service-app": uuid },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&boot_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let sent2 = rig.fake.state_actions(PROJECT, "app").len();
+    let resumed = update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    )
+    .expect("owed start with root in doubt must rebuild and start");
+    assert_eq!(resumed["updated"], true, "{resumed}");
+    assert!(
+        rig.fake.state_actions(PROJECT, "app")[sent2..]
+            .iter()
+            .any(|act| act == "start"),
+        "owed start must start the stopped container"
+    );
+    assert_eq!(instance(&rig)["status"], "Running");
+}

@@ -1762,6 +1762,21 @@ impl ServiceHandler {
                 ),
             ));
         }
+        // On a same-digest recovery rebuild (when the root image is in doubt), preserve an owner's
+        // stopped intent: if the bound instance read positively `Stopped` after the idle gate and
+        // does not owe a start (`!resume_live`), rebuild the root disk while keeping the container
+        // stopped instead of starting it unconditionally.
+        let keep_stopped = if same_image(&new_source, &config.source) && seen.is_stopped() {
+            let uuid = seen.uuid.as_deref().unwrap_or_default();
+            let Ok(owed) = crate::boot_unsettled::resume_live(&self.cfg, &entry.id, uuid) else {
+                return Err(said(
+                    "its boot record cannot be read or trusted, so whether a start is owed to it is not known",
+                ));
+            };
+            !owed
+        } else {
+            false
+        };
         self.open_saved_first(&entry.id.0, &said)?;
         let journal = Journal {
             path: self.cfg.state_dir.join(SERVICE_UPDATES_FILE),
@@ -1846,6 +1861,8 @@ impl ServiceHandler {
             journal: &journal,
             // `Ready` is running too: a rollback starts it again.
             was_running: seen.is_live(),
+            keep_stopped,
+            run_emptied_ok: Cell::new(true),
             template: template.as_ref(),
             target: &seen,
             settle: Cell::new(Settle::Keep),
@@ -2387,6 +2404,8 @@ impl ServiceHandler {
                 registry: None,
                 journal: &journal,
                 was_running,
+                keep_stopped: false,
+                run_emptied_ok: Cell::new(true),
                 template: None,
                 target: &seen,
                 settle: Cell::new(Settle::Keep),
@@ -2967,6 +2986,8 @@ impl ServiceHandler {
                 registry: None,
                 journal: &journal,
                 was_running: live_wanted,
+                keep_stopped: false,
+                run_emptied_ok: Cell::new(true),
                 template: None,
                 target: &seen,
                 settle: Cell::new(Settle::Keep),
@@ -3101,6 +3122,8 @@ impl ServiceHandler {
             registry: None,
             journal,
             was_running: true,
+            keep_stopped: false,
+            run_emptied_ok: Cell::new(true),
             template: None,
             target: seen,
             settle: Cell::new(Settle::Keep),
@@ -3473,6 +3496,12 @@ struct Run<'a> {
     registry: Option<&'a arca_incus::RegistryCredential>,
     journal: &'a Journal,
     was_running: bool,
+    /// Same-digest recovery of a root in doubt on a bound instance found positively `Stopped` with
+    /// no owed start (`!resume_live`): rebuild the root disk and keep the instance stopped instead
+    /// of reversing the owner's Stop.
+    keep_stopped: bool,
+    /// Whether `/run` is ready for memory mount (true when not `run_tmpfs` or `empty_run` succeeded).
+    run_emptied_ok: Cell<bool>,
     template: Option<&'a TemplateStep>,
     /// The instance as it was verified before the first write: its uuid and kind are the only ones the run acts on or
     /// counts as the service, to its end. Another instance under the name (recreated meanwhile) is never started,
@@ -3527,6 +3556,75 @@ impl Run<'_> {
         let failure = match self.forward(&mut instance, &mut rebuild_attempted) {
             Ok(()) => {
                 let Some(template) = self.template else {
+                    if self.keep_stopped {
+                        let read = self
+                            .changer
+                            .read(&self.config.project, &self.config.instance);
+                        let now = read.as_ref().ok().filter(|now| self.is_target(now));
+                        let confirmed = now.is_some();
+                        let running = now.map(InstanceState::is_live);
+                        let stopped = now.is_some_and(InstanceState::is_stopped);
+                        let image_settled = confirmed && self.image_settled();
+                        let open = self
+                            .handler
+                            .account_open(&self.entry.id.0, self.before.as_ref())
+                            || self.open.get();
+                        let differs = now
+                            .map(|now| {
+                                service_reconfigure::boot_differs(
+                                    &self.handler.cfg,
+                                    now,
+                                    self.config,
+                                )
+                            })
+                            .unwrap_or_default();
+                        let config_back = confirmed && differs.is_empty();
+                        let run_back = self.run_emptied_ok.get();
+                        let settle = if confirmed && stopped && config_back && run_back && !open {
+                            Settle::Settled
+                        } else {
+                            Settle::Keep
+                        };
+                        let settled = settle == Settle::Settled && self.settle_mark();
+                        self.settle.set(settle);
+                        self.journal.step(
+                            "end",
+                            confirmed && stopped,
+                            json!({
+                                "digest": self.digest,
+                                "intentOpen": open,
+                                "settled": settled,
+                                "sameInstance": read.as_ref().ok().map(|now| self.is_target(now)),
+                                "running": running,
+                                "imageConfirmed": confirmed,
+                                "imageSettled": image_settled,
+                            }),
+                        );
+                        let mut answer = json!({
+                            "updated": true,
+                            "service": name,
+                            "digest": self.digest,
+                            "snapshot": null,
+                            "restarted": false,
+                            "running": running,
+                            "imageConfirmed": confirmed,
+                            "message": if confirmed && stopped {
+                                format!(
+                                    "service {name} was rebuilt for {} and kept stopped; it will run this image at its next start",
+                                    self.digest,
+                                )
+                            } else {
+                                format!(
+                                    "service {name} was rebuilt for {} while stopped, but its final state could not be confirmed stopped: service_status shows how it is",
+                                    self.digest,
+                                )
+                            },
+                        });
+                        if self.config.run_tmpfs {
+                            say_run(&self.handler.cfg, self.config, &mut answer);
+                        }
+                        return Ok(answer);
+                    }
                     // Rebuilt, started, healthy and recorded on the instance the run was for: the running root is the
                     // record's image.
                     self.image_settled();
@@ -3565,8 +3663,14 @@ impl Run<'_> {
                 // the journal says whether the mark was taken off, not only whether it was due.
                 let confirmed = same == Some(true);
                 let image_settled = confirmed && self.image_settled();
-                // Running on the final read too: only then is the boot told as the template's, and the digest as run.
+                // Running on the final read too (or still stopped when `keep_stopped` kept the owner's stop):
+                // only then is the boot told as the template's.
                 let runs = confirmed && running == Some(true);
+                let power_ok = if self.keep_stopped {
+                    confirmed && running == Some(false) && self.run_emptied_ok.get()
+                } else {
+                    runs
+                };
                 // A write that may still land, this run's or an earlier call's, is never settled over. An earlier
                 // call's is taken off only when this run's own write landed and converged after it.
                 let open = self
@@ -3574,12 +3678,12 @@ impl Run<'_> {
                     .account_open(&self.entry.id.0, self.before.as_ref())
                     || self.open.get()
                     || template.open.get();
-                // Started from stopped with the template's settings, read back as applied and running, nothing open:
-                // settled. Nothing written (a secret alone differed) was not read back: as before, unless a write is
-                // still open. A read back that failed or differs, another instance, a service not running on the final
-                // read, or a write still open: kept.
+                // Started from stopped with the template's settings, read back as applied and running (or kept
+                // stopped when honoring an owner stop), nothing open: settled. Nothing written (a secret alone
+                // differed) was not read back: as before, unless a write is still open. A read back that failed or
+                // differs, another instance, unexpected power on the final read, or a write still open: kept.
                 let settle = match (&template.ready, differs.is_empty()) {
-                    _ if !runs => Settle::Keep,
+                    _ if !power_ok => Settle::Keep,
                     (Some(_), true) if !open => Settle::Settled,
                     (None, _) if !open => Settle::AsBefore,
                     _ => Settle::Keep,
@@ -3589,7 +3693,7 @@ impl Run<'_> {
                 self.settle.set(settle);
                 self.journal.step(
                     "end",
-                    differs.is_empty() && runs,
+                    differs.is_empty() && power_ok,
                     json!({
                         "digest": self.digest,
                         "intentOpen": open,
@@ -3604,7 +3708,17 @@ impl Run<'_> {
                     "service {name} was rebuilt for the new image and its template's settings, started once for both, and {}",
                     self.reach.success(self.seconds),
                 );
-                let runs_words = if runs && differs.is_empty() {
+                let runs_words = if self.keep_stopped && confirmed && running == Some(false) {
+                    format!(
+                        "service {name} was rebuilt for {} and its template's settings and kept stopped; it will run them at its next start",
+                        self.digest,
+                    )
+                } else if self.keep_stopped {
+                    format!(
+                        "service {name} was rebuilt for {} and its template's settings while stopped, but its final state could not be confirmed stopped: service_status shows how it is",
+                        self.digest,
+                    )
+                } else if runs && differs.is_empty() {
                     format!(
                         "service {name} runs {} and what its template says now, started once for both, and {}",
                         self.digest,
@@ -3948,6 +4062,7 @@ impl Run<'_> {
     fn run_emptied(&self, instance: &InstanceState, memory: bool) {
         if memory {
             let emptied = self.changer.empty_run(instance);
+            self.run_emptied_ok.set(emptied.is_ok());
             self.journal.step(
                 "empty /run",
                 emptied.is_ok(),
@@ -4190,6 +4305,14 @@ impl Run<'_> {
         self.apply_template()?;
         self.apply_health()?;
         self.run_emptied(instance, self.memory_run());
+        if self.keep_stopped {
+            drop(held);
+            self.journal
+                .step("start", true, json!({ "skipped": true, "stopped": true }));
+            self.record()?;
+            self.journal.step("record", true, json!({}));
+            return Ok(());
+        }
         self.started(instance)?;
         drop(held);
         self.journal.step("start", true, json!({}));

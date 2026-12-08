@@ -199,14 +199,17 @@ impl Workspace<'_> {
             error,
             sent_or_stopped: *sent_or_stopped,
         })?;
-        *sent_or_stopped = true;
         let answer = self
             .helper
-            .run(&Command::Workspace(WorkspaceCommand::Kill(self.id.into())))
-            .map_err(|error| StopFailure {
-                error,
-                sent_or_stopped: true,
+            .run_tracked(&Command::Workspace(WorkspaceCommand::Kill(self.id.into())))
+            .map_err(|failure| {
+                *sent_or_stopped |= failure.started;
+                StopFailure {
+                    error: failure.error,
+                    sent_or_stopped: *sent_or_stopped,
+                }
             })?;
+        *sent_or_stopped = true;
         match answer.trim() {
             "true" => Ok(StopOutcome::Killed),
             "false" => Ok(StopOutcome::Firecracker),

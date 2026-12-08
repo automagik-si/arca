@@ -87,6 +87,7 @@ where
         |error: std::io::Error| LaunchError(format!("Firecracker {method} {path}: {error}"));
     let unsent = |error: LaunchError| TransportError { error, sent: false };
     let sent = |error: LaunchError| TransportError { error, sent: true };
+    let until = Instant::now() + timeout;
     let mut stream = connect(socket, timeout).map_err(failed).map_err(unsent)?;
     let body = body.map(Value::to_string).unwrap_or_default();
     let request = format!(
@@ -95,6 +96,15 @@ where
         body.len()
     );
     before_send().map_err(unsent)?;
+    let left = remaining_until(until).map_err(failed).map_err(unsent)?;
+    stream
+        .set_write_timeout(Some(left))
+        .map_err(failed)
+        .map_err(unsent)?;
+    stream
+        .set_read_timeout(Some(left))
+        .map_err(failed)
+        .map_err(unsent)?;
     stream
         .write_all(request.as_bytes())
         .map_err(failed)
@@ -249,22 +259,47 @@ where
         .map_err(unsent)?;
     let stream = UnixStream::from(fd);
     stream.set_nonblocking(false).map_err(unsent)?;
-    agent_exchange_tracked_before_send(AgentStream { stream, until }, request, before_send)
+    agent_exchange_tracked_before_send(AgentStream::new(stream, until), request, before_send)
+}
+
+fn remaining_until(until: Instant) -> io::Result<Duration> {
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(io::ErrorKind::TimedOut.into())
+    } else {
+        Ok(left)
+    }
 }
 
 fn agent_io(error: io::Error) -> LaunchError {
     LaunchError(format!("the guest agent: {error}"))
 }
 
+trait GuestStream: Read + Write {
+    /// Checks any remaining deadline and arms guest-request write tracking right after
+    /// `before_send` and immediately before writing the guest request bytes. An error here
+    /// guarantees zero guest request bytes were attempted (`sent == false`).
+    fn begin_request(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Whether the underlying socket `write` was actually attempted for guest request bytes.
+    fn request_write_attempted(&self) -> bool {
+        true
+    }
+}
+
+impl GuestStream for UnixStream {}
+
 fn agent_exchange(
-    stream: impl Read + Write,
+    stream: impl GuestStream,
     request: &Request,
 ) -> Result<(Response, Option<Vec<u8>>), LaunchError> {
     agent_exchange_tracked_before_send(stream, request, || Ok(())).map_err(|failure| failure.error)
 }
 
 fn agent_exchange_tracked_before_send<F>(
-    mut stream: impl Read + Write,
+    mut stream: impl GuestStream,
     request: &Request,
     before_send: F,
 ) -> Result<(Response, Option<Vec<u8>>), TransportError>
@@ -297,24 +332,48 @@ where
         ))));
     }
     before_send().map_err(unsent)?;
-    arca_fc_agent::call(stream, request)
-        .map_err(agent_io)
-        .map_err(|error| TransportError { error, sent: true })
+    stream.begin_request().map_err(agent_io).map_err(unsent)?;
+    match arca_fc_agent::call(&mut stream, request) {
+        Ok(reply) => Ok(reply),
+        Err(error) => Err(TransportError {
+            error: agent_io(error),
+            sent: stream.request_write_attempted(),
+        }),
+    }
 }
 
 struct AgentStream {
     stream: UnixStream,
     until: Instant,
+    sending_request: bool,
+    request_write_attempted: bool,
 }
 
 impl AgentStream {
-    fn remaining(&self) -> io::Result<Duration> {
-        let left = self.until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            Err(io::ErrorKind::TimedOut.into())
-        } else {
-            Ok(left)
+    fn new(stream: UnixStream, until: Instant) -> Self {
+        Self {
+            stream,
+            until,
+            sending_request: false,
+            request_write_attempted: false,
         }
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        remaining_until(self.until)
+    }
+}
+
+impl GuestStream for AgentStream {
+    fn begin_request(&mut self) -> io::Result<()> {
+        let left = self.remaining()?;
+        self.stream.set_write_timeout(Some(left))?;
+        self.sending_request = true;
+        Ok(())
+    }
+
+    fn request_write_attempted(&self) -> bool {
+        self.request_write_attempted
     }
 }
 
@@ -327,11 +386,62 @@ impl Read for AgentStream {
 
 impl Write for AgentStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        let left = self.remaining()?;
+        self.stream.set_write_timeout(Some(left))?;
+        if self.sending_request && !buf.is_empty() {
+            self.request_write_attempted = true;
+        }
         self.stream.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn call_waiting_tracked_before_send_deadline_expired_during_admission_reports_unsent() {
+        let path = std::env::temp_dir().join(format!(
+            "arca-r24-http-deadline-{}-{}.sock",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let receiver = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut bytes = Vec::new();
+            socket.read_to_end(&mut bytes).unwrap();
+            bytes.len()
+        });
+        let mut admitted = false;
+        let failure = call_waiting_tracked_before_send(
+            &path,
+            "PUT",
+            "/actions",
+            Some(&serde_json::json!({"action_type": "SendCtrlAltDel"})),
+            Duration::from_millis(150),
+            || {
+                admitted = true;
+                std::thread::sleep(Duration::from_millis(250));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        let received = receiver.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            admitted && received == 0,
+            "admitted={admitted} request_bytes={received}"
+        );
+        assert!(
+            !failure.sent,
+            "Firecracker received {received} HTTP bytes, deadline expired before write: {failure:?}"
+        );
     }
 }

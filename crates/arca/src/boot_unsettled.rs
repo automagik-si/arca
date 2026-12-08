@@ -529,21 +529,74 @@ pub(crate) fn preflight_stop(cfg: &NodeConfig) -> std::io::Result<()> {
     write(&cfg.state_dir, BOOT_UNSETTLED_FILE, &path, &state)
 }
 
+/// Failure from [`take_resume_live`], distinguishing clean pre-send refusals (where any prior owed
+/// `resume` binding is still durably on disk) from an ambiguous publication where `fs::rename`
+/// already removed an owed UUID from the visible boot record, parent `dir_fd.sync_all()` failed,
+/// AND immediately restoring that prior state also failed.
+#[derive(Debug)]
+pub(crate) struct TakeResumeError {
+    pub(crate) error: std::io::Error,
+    /// `true` when `fs::rename` already replaced the visible boot record without an owed `resume`
+    /// UUID and immediately restoring the prior state also failed. Callers MUST keep `op_pending`
+    /// fail-closed (`PendingOp::InFlight`) rather than restoring it to empty.
+    pub(crate) ambiguous_publication: bool,
+}
+
+impl std::fmt::Display for TakeResumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
 /// Removes and returns any start owed to `entry` ([`resume_live`]) in one durable write immediately before a stop is
 /// sent (or recorded as already stopped). Always writes and syncs the boot record — even when `resume` is empty or no
 /// boot record existed yet — so a read-only (`0500`) or unreadable (`0300`) state directory refuses before any stop is
 /// sent. Returns `Ok(None)` when no start was owed, `Ok(Some(uuid))` once the owed start has been durably cleared on
-/// disk, or `Err` if the boot record cannot be read, trusted or written — leaving the file as it was so nothing is sent.
+/// disk, or `Err(TakeResumeError)` if the boot record cannot be read, trusted or written.
+///
+/// If `fs::rename` already replaced the visible file (removing an owed UUID) and the subsequent parent
+/// `dir_fd.sync_all()` fails:
+/// 1. Immediately attempts to durably restore the prior boot state (with the owed UUID back on disk). On a transient
+///    single `EIO`, the restore succeeds cleanly and returns `ambiguous_publication: false`.
+/// 2. If restoring the prior state also fails, returns `ambiguous_publication: true` so the caller keeps
+///    `PendingOp::InFlight` fail-closed rather than clearing it back to empty.
 pub(crate) fn take_resume_live(
     cfg: &NodeConfig,
     entry: &EntryId,
-) -> std::io::Result<Option<String>> {
+) -> Result<Option<String>, TakeResumeError> {
     let _gate = gate();
     let path = path_in(&cfg.state_dir);
-    let mut state = boot_state(&path)?.unwrap_or_else(|| State::empty(VERSION, false));
-    let prev = state.resume.remove(&entry.0);
-    write(&cfg.state_dir, BOOT_UNSETTLED_FILE, &path, &state)?;
-    Ok(prev)
+    let prior = boot_state(&path).map_err(|error| TakeResumeError {
+        error,
+        ambiguous_publication: false,
+    })?;
+    let mut next = prior
+        .clone()
+        .unwrap_or_else(|| State::empty(VERSION, false));
+    let prev = next.resume.remove(&entry.0);
+    match write_checked(&cfg.state_dir, BOOT_UNSETTLED_FILE, &path, &next) {
+        Ok(()) => Ok(prev),
+        Err(WriteError::BeforeRename(error)) => Err(TakeResumeError {
+            error,
+            ambiguous_publication: false,
+        }),
+        Err(WriteError::AfterRenameSync(error)) => {
+            if prev.is_some() {
+                let restored_state = prior.expect("prev came from prior state");
+                let restored =
+                    write_checked(&cfg.state_dir, BOOT_UNSETTLED_FILE, &path, &restored_state)
+                        .is_ok();
+                return Err(TakeResumeError {
+                    error,
+                    ambiguous_publication: !restored,
+                });
+            }
+            Err(TakeResumeError {
+                error,
+                ambiguous_publication: false,
+            })
+        }
+    }
 }
 
 /// Binds `entry` to be started again on its instance `uuid` ([`resume_live`]), or takes it off (`None`), keeping every
@@ -1189,9 +1242,35 @@ fn set_in<V: Listed>(
     Ok(before)
 }
 
+/// Distinguishes pre-rename I/O errors (visible target file untouched) from post-rename parent
+/// directory sync errors (visible target file already replaced, durability unconfirmed).
+enum WriteError {
+    BeforeRename(std::io::Error),
+    AfterRenameSync(std::io::Error),
+}
+
+impl WriteError {
+    fn into_io(self) -> std::io::Error {
+        match self {
+            Self::BeforeRename(error) | Self::AfterRenameSync(error) => error,
+        }
+    }
+}
+
 fn write<V: Listed>(dir: &Path, file: &str, path: &Path, state: &State<V>) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
-    write_bytes(dir, file, path, &bytes)
+    write_checked(dir, file, path, state).map_err(WriteError::into_io)
+}
+
+fn write_checked<V: Listed>(
+    dir: &Path,
+    file: &str,
+    path: &Path,
+    state: &State<V>,
+) -> Result<(), WriteError> {
+    let bytes = serde_json::to_vec(state)
+        .map_err(std::io::Error::other)
+        .map_err(WriteError::BeforeRename)?;
+    write_bytes_checked(dir, file, path, &bytes)
 }
 
 fn open_dir_for_sync(dir: &Path) -> std::io::Result<File> {
@@ -1202,23 +1281,138 @@ fn open_dir_for_sync(dir: &Path) -> std::io::Result<File> {
         .open(dir)
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SyncFault {
+    /// Fail `count` post-rename `dir_fd.sync_all()` calls with `EIO` after skipping `skip` writes.
+    PostRenameEio { skip: usize, count: usize },
+    /// Fail 1 post-rename `dir_fd.sync_all()` with `EIO` after skipping `skip` writes, then fail
+    /// subsequent writes before `fs::rename` with `EIO` (simulating storage turning unwritable
+    /// immediately after the cancellation rename, leaving the visible file without the owed UUID).
+    PostRenameThenUnwritable { skip: usize },
+}
+
+#[cfg(test)]
+enum SyncFaultState {
+    PostRenameEio { skip: usize, remaining: usize },
+    PostRenameThenUnwritable { skip: usize, armed_unwritable: bool },
+}
+
+#[cfg(test)]
+fn sync_faults() -> &'static Mutex<BTreeMap<(PathBuf, String), SyncFaultState>> {
+    static FAULTS: std::sync::OnceLock<Mutex<BTreeMap<(PathBuf, String), SyncFaultState>>> =
+        std::sync::OnceLock::new();
+    FAULTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn inject_sync_fault(dir: &Path, file: &str, fault: SyncFault) {
+    let state = match fault {
+        SyncFault::PostRenameEio { skip, count } => SyncFaultState::PostRenameEio {
+            skip,
+            remaining: count,
+        },
+        SyncFault::PostRenameThenUnwritable { skip } => SyncFaultState::PostRenameThenUnwritable {
+            skip,
+            armed_unwritable: false,
+        },
+    };
+    sync_faults()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert((dir.to_path_buf(), file.to_string()), state);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_sync_fault(dir: &Path, file: &str) {
+    sync_faults()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&(dir.to_path_buf(), file.to_string()));
+}
+
+#[cfg(test)]
+fn take_pre_rename_fault(dir: &Path, file: &str) -> std::io::Result<()> {
+    let mut map = sync_faults().lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(SyncFaultState::PostRenameThenUnwritable {
+        armed_unwritable: true,
+        ..
+    }) = map.get_mut(&(dir.to_path_buf(), file.to_string()))
+    {
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn take_post_rename_sync_fault(dir: &Path, file: &str) -> std::io::Result<()> {
+    let mut map = sync_faults().lock().unwrap_or_else(PoisonError::into_inner);
+    let key = (dir.to_path_buf(), file.to_string());
+    let mut remove = false;
+    let outcome = match map.get_mut(&key) {
+        Some(SyncFaultState::PostRenameEio { skip, remaining }) => {
+            if *skip > 0 {
+                *skip -= 1;
+                Ok(())
+            } else if *remaining > 0 {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    remove = true;
+                }
+                Err(std::io::Error::from_raw_os_error(5))
+            } else {
+                remove = true;
+                Ok(())
+            }
+        }
+        Some(SyncFaultState::PostRenameThenUnwritable {
+            skip,
+            armed_unwritable,
+        }) => {
+            if *skip > 0 {
+                *skip -= 1;
+                Ok(())
+            } else {
+                *armed_unwritable = true;
+                Err(std::io::Error::from_raw_os_error(5))
+            }
+        }
+        None => Ok(()),
+    };
+    if remove {
+        map.remove(&key);
+    }
+    outcome
+}
+
 fn write_bytes(dir: &Path, file: &str, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_bytes_checked(dir, file, path, bytes).map_err(WriteError::into_io)
+}
+
+fn write_bytes_checked(
+    dir: &Path,
+    file: &str,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), WriteError> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     // A file the reader would refuse as too large is never published: the change that needed it does not go on.
     if bytes.len() as u64 > MAX_BYTES {
-        return Err(std::io::Error::other(
+        return Err(WriteError::BeforeRename(std::io::Error::other(
             "the boot record would be larger than a reader accepts",
-        ));
+        )));
     }
+    #[cfg(test)]
+    take_pre_rename_fault(dir, file).map_err(WriteError::BeforeRename)?;
     // Open the parent directory fd BEFORE creating or renaming the temporary file so an unreadable directory
     // (for example mode `0300`) fails before replacing the visible target file.
-    let dir_fd = open_dir_for_sync(dir)?;
+    let dir_fd = open_dir_for_sync(dir).map_err(WriteError::BeforeRename)?;
     let temporary = dir.join(format!(
         ".{file}.{}.{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let written = (|| {
+    let renamed = (|| {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1229,13 +1423,15 @@ fn write_bytes(dir: &Path, file: &str, path: &Path, bytes: &[u8]) -> std::io::Re
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        dir_fd.sync_all()
+        fs::rename(&temporary, path)
     })();
-    if written.is_err() {
+    if let Err(error) = renamed {
         let _ = fs::remove_file(&temporary);
+        return Err(WriteError::BeforeRename(error));
     }
-    written
+    #[cfg(test)]
+    take_post_rename_sync_fault(dir, file).map_err(WriteError::AfterRenameSync)?;
+    dir_fd.sync_all().map_err(WriteError::AfterRenameSync)
 }
 
 /// The mark a live change of one service took before its first write, and what the entry read before it.
@@ -1910,6 +2106,66 @@ mod tests {
         fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(op_pending_entry(&cfg, &a), (PendingOp::InFlight, None));
         assert!(begin_op_pending(&cfg, &a, Some("uuid-a")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Round 24 (Astra HIGH #2): a post-rename `dir_fd.sync_all()` EIO in `take_resume_live`
+    /// MUST restore the prior owed UUID on a transient single EIO (`ambiguous_publication == false`),
+    /// and MUST report `ambiguous_publication == true` when restoring the prior state also fails.
+    #[test]
+    fn take_resume_live_recovers_transient_post_rename_sync_eio_and_marks_persistent_ambiguous() {
+        let (dir, cfg) = node("r24-post-rename-sync");
+        let a = id("service-a");
+        set_resume_live(&cfg, &a, Some("uuid-a")).unwrap();
+
+        // Case A: transient single EIO after rename -> immediately restores uuid-a cleanly.
+        inject_sync_fault(
+            &dir,
+            BOOT_UNSETTLED_FILE,
+            SyncFault::PostRenameEio { skip: 0, count: 1 },
+        );
+        let err = take_resume_live(&cfg, &a).unwrap_err();
+        assert!(
+            !err.ambiguous_publication,
+            "transient single EIO restored prior state cleanly: {err:?}"
+        );
+        assert!(
+            resume_live(&cfg, &a, "uuid-a").unwrap(),
+            "owed UUID must be durably back on disk after transient post-rename EIO"
+        );
+
+        // Case B: post-rename EIO followed by unwritable storage -> visible file lacks uuid-a AND
+        // restore fails -> ambiguous_publication MUST be true.
+        inject_sync_fault(
+            &dir,
+            BOOT_UNSETTLED_FILE,
+            SyncFault::PostRenameThenUnwritable { skip: 0 },
+        );
+        let err = take_resume_live(&cfg, &a).unwrap_err();
+        clear_sync_fault(&dir, BOOT_UNSETTLED_FILE);
+        assert!(
+            err.ambiguous_publication,
+            "persistent post-rename failure must report ambiguous_publication=true: {err:?}"
+        );
+        assert!(
+            !resume_live(&cfg, &a, "uuid-a").unwrap(),
+            "visible file lost uuid-a because rename succeeded before storage failed"
+        );
+
+        // Case C: persistent post-rename EIO on both cancellation AND restore -> ambiguous_publication=true.
+        set_resume_live(&cfg, &a, Some("uuid-a")).unwrap();
+        inject_sync_fault(
+            &dir,
+            BOOT_UNSETTLED_FILE,
+            SyncFault::PostRenameEio { skip: 0, count: 2 },
+        );
+        let err = take_resume_live(&cfg, &a).unwrap_err();
+        clear_sync_fault(&dir, BOOT_UNSETTLED_FILE);
+        assert!(
+            err.ambiguous_publication,
+            "persistent EIO on both cancellation and restore must report ambiguous_publication=true: {err:?}"
+        );
+
         fs::remove_dir_all(dir).unwrap();
     }
 }
