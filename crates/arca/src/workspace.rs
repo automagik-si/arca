@@ -374,6 +374,11 @@ pub(crate) fn start(
     }
 }
 
+pub(crate) struct WorkspaceStopFailure {
+    pub(crate) error: CallError,
+    pub(crate) sent_or_stopped: bool,
+}
+
 pub(crate) fn stop(
     node: &NodeConfig,
     config: &ServiceConfig,
@@ -385,9 +390,35 @@ pub(crate) fn stop(
 pub(crate) fn stop_locked(
     node: &NodeConfig,
     config: &ServiceConfig,
-    _lock: &File,
+    lock: &File,
 ) -> Result<arca_microvm::stop::StopOutcome, CallError> {
-    with(node, config, |workspace| workspace.stop())
+    stop_locked_tracked(node, config, lock).map_err(|failure| failure.error)
+}
+
+pub(crate) fn stop_locked_tracked(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+    _lock: &File,
+) -> Result<arca_microvm::stop::StopOutcome, WorkspaceStopFailure> {
+    let pre_send = |error| WorkspaceStopFailure {
+        error,
+        sent_or_stopped: false,
+    };
+    let runner = runner(node).map_err(pre_send)?;
+    let helper = ExecHelper::new(runner.helper.clone())
+        .map_err(refused)
+        .map_err(pre_send)?;
+    let id = id(config).map_err(pre_send)?;
+    Workspace {
+        helper: &helper,
+        kernel: &runner.kernel,
+        id,
+    }
+    .stop_tracked()
+    .map_err(|failure| WorkspaceStopFailure {
+        error: refused(failure.error),
+        sent_or_stopped: failure.sent_or_stopped,
+    })
 }
 
 pub(crate) fn update_now(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {

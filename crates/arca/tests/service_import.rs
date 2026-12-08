@@ -1943,3 +1943,152 @@ fn through_the_door_the_import_and_the_release_run_once_with_their_grant_and_mee
         json!([])
     );
 }
+
+/// Round 22 (Astra Fix 6b): for an imported service without a class-B effect, `InstanceLifecycle::run` MUST verify the
+/// live instance's UUID against the recorded adoption/import UUID (`AdoptionRecord::imported`) on `Stop` (and `Start`).
+/// A mismatched live UUID refuses with `InstanceChanged`, sends zero stop requests, and preserves the owed `resume`
+/// binding untouched; matching UUID succeeds and clears `resume`.
+#[test]
+fn stop_on_imported_service_refuses_mismatched_uuid_using_adoption_record() {
+    // An adopted/imported service in `app1` with `adopted: true`, NO class-B effect in the kernel journal, and
+    // its original UUID recorded in `AdoptionRecord`.
+    let adopted_instance = json!({
+        "name": "db1",
+        "project": "app1",
+        "type": "container",
+        "status": "Running",
+        "profiles": ["default"],
+        "config": {
+            KERNEL_ENTRY_KEY: MARK,
+            "volatile.uuid": UUID
+        },
+        "devices": {}
+    });
+    let rig = Rig::new("import-stop-incarnation", vec![adopted_instance], json!([]));
+    let node = rig.node();
+    {
+        let mut adoptions = AdoptionRecord::open(&rig.state_dir()).expect("open adoptions");
+        adoptions
+            .import(arca::adoptions::ImportEvent {
+                name: "db1".into(),
+                project: "app1".into(),
+                uuid: UUID.into(),
+                pre_image: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    .into(),
+                phase: Phase::Done,
+                why: None,
+            })
+            .expect("record import event");
+        let cfg = json!({
+            "name": "db1",
+            "template": "postgres-autopg",
+            "instance": "db1",
+            "project": "app1",
+            "ipv4": "198.51.100.10",
+            "gateway": "198.51.100.1",
+            "ports": [5432],
+            "created": NOW,
+            "source": {},
+            "pool": "pool1",
+            "bridge": "appbr0",
+            "adopted": true
+        });
+        let entry = arca::handlers::service_entry("service-db1", "arca.service", cfg);
+        let mut kernel = node.kernel.lock().expect("kernel");
+        kernel
+            .propose(vec![arca::desired_store::EntryChange::Put(entry)], NOW)
+            .expect("propose adopted service entry");
+        // Confirm there is NO class-B effect UUID, yet `recorded_service_uuid` resolves the adoption UUID!
+        assert_eq!(
+            kernel.service_uuid(&EntryId("service-db1".into()), "db1"),
+            None
+        );
+    }
+
+    // Seed an owed resume start for the imported service `service-db1`.
+    let boot_path = rig
+        .state_dir()
+        .join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot_path,
+        json!({
+            "version": 1,
+            "entries": { "service-db1": true },
+            "unlisted": false,
+            "resume": { "service-db1": UUID }
+        })
+        .to_string(),
+    )
+    .expect("write boot record");
+    fs::set_permissions(&boot_path, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    // Replace the live Incus instance's UUID so it differs from the recorded adoption UUID!
+    rig.fake
+        .set_instance_config("app1", "db1", "volatile.uuid", OTHER_UUID);
+
+    let lifecycle = arca::lifecycle::InstanceLifecycle::new(
+        node.cfg.incus.socket.clone(),
+        arca_incus::ProjectFamily::new([PROJECT, "app1"], []).expect("family"),
+        {
+            let kernel = Arc::clone(&node.kernel);
+            move || {
+                kernel
+                    .lock()
+                    .map_err(|_| "poisoned".to_string())?
+                    .retained_entries()
+                    .map_err(|error| error.to_string())
+            }
+        },
+        &rig.state_dir(),
+    )
+    .with_workspace(Arc::clone(&node.cfg), Arc::clone(&node.kernel));
+
+    let before_actions = rig.fake.state_actions("app1", "db1").len();
+    let err = lifecycle
+        .run(
+            arca_incus::StateAction::Stop,
+            "app1",
+            "db1",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("Stop on imported service with mismatched live UUID must refuse");
+    assert!(
+        matches!(&err, CallError::Refused { code, .. } if code == "InstanceChanged"),
+        "{err:?}"
+    );
+    assert_eq!(
+        rig.fake.state_actions("app1", "db1").len(),
+        before_actions,
+        "zero stop actions may be sent on mismatched imported UUID"
+    );
+    let boot_after_refusal: Value =
+        serde_json::from_str(&fs::read_to_string(&boot_path).expect("read boot")).expect("json");
+    assert_eq!(
+        boot_after_refusal["resume"],
+        json!({ "service-db1": UUID }),
+        "refused Stop on mismatched imported UUID must preserve resume"
+    );
+
+    // Restoring the original recorded adoption UUID lets Stop succeed and clear `resume`.
+    rig.fake
+        .set_instance_config("app1", "db1", "volatile.uuid", UUID);
+    let ok = lifecycle
+        .run(
+            arca_incus::StateAction::Stop,
+            "app1",
+            "db1",
+            "doctor",
+            None,
+            NOW + 1,
+        )
+        .expect("Stop on matching imported UUID succeeds");
+    assert_eq!(ok["status"], "Stopped");
+    let boot_after_stop: Value =
+        serde_json::from_str(&fs::read_to_string(&boot_path).expect("read boot")).expect("json");
+    assert!(
+        boot_after_stop.get("resume").is_none(),
+        "matching imported UUID Stop clears resume: {boot_after_stop}"
+    );
+}

@@ -2398,6 +2398,7 @@ impl ServiceHandler {
                         false,
                         json!({
                             "rolledBack": false,
+                            "restarted": false,
                             "unsettled": true,
                             "opPending": op_pending,
                             "intentOpen": open,
@@ -2417,10 +2418,8 @@ impl ServiceHandler {
                     BoundCheck::Unreadable(why) => {
                         let op_pending = crate::boot_unsettled::op_pending(&self.cfg, &entry.id)
                             != crate::boot_unsettled::PendingOp::None;
-                        if op_pending {
-                            drop(again);
-                            return Err(abort_unsettled(why.clone(), true));
-                        }
+                        drop(again);
+                        return Err(abort_unsettled(why.clone(), op_pending));
                     }
                     BoundCheck::Holds => {
                         if let Err(why) = self.pending_gate_for(
@@ -2439,8 +2438,8 @@ impl ServiceHandler {
                 let owner_stopped =
                     owner_since(&self.cfg, &entry.id, stops) == Some(OwnerPower::Stop);
                 // The record is put back only on the service the update was made on, and only once its identity was
-                // verified above (`BoundCheck::Holds`): a replaced or unreadable instance gets no write and no
-                // restart or start, and never skips the pending gate.
+                // verified above (`BoundCheck::Holds`): a replaced instance gets no write and no restart or start,
+                // and an unreadable identity already aborted above as `update_unsettled`.
                 let amended = match &bound_status {
                     BoundCheck::Holds => {
                         self.amend_same(&entry.id.0, config, Some((&changer, &seen)), |record| {
@@ -2449,10 +2448,9 @@ impl ServiceHandler {
                         })
                     }
                     BoundCheck::Replaced => Err(NotAmended::Replaced),
-                    BoundCheck::Unreadable(_) => Err(NotAmended::Failed),
+                    BoundCheck::Unreadable(_) => unreachable!("unreadable identity returned above"),
                 };
                 let made_again = matches!(amended, Err(NotAmended::Replaced));
-                let unreadable = matches!(bound_status, BoundCheck::Unreadable(_));
                 let restored = amended.is_ok();
                 // Only the instance the update was verified on is restarted: another under the name gets nothing.
                 let unsent = |error| ChangeFailure {
@@ -2462,10 +2460,6 @@ impl ServiceHandler {
                 };
                 let recovery = if made_again {
                     Err(unsent(IncusError::Refused(RECREATED.to_string())))
-                } else if unreadable {
-                    Err(unsent(IncusError::Refused(
-                        "its instance could not be read".to_string(),
-                    )))
                 } else {
                     changer
                         .read(&config.project, &config.instance)

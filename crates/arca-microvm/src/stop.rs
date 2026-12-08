@@ -24,38 +24,87 @@ pub enum StopOutcome {
     Killed,
 }
 
+/// Failure from stopping a workspace microVM, together with whether the workspace was already
+/// confirmed stopped or a shutdown request was sent before the failure occurred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopFailure {
+    pub error: LaunchError,
+    pub sent_or_stopped: bool,
+}
+
 impl Workspace<'_> {
     pub fn stop(&self) -> Result<StopOutcome, LaunchError> {
-        self.stop_with_guest_timeout(GUEST_STOP_TIMEOUT)
+        self.stop_tracked().map_err(|failure| failure.error)
     }
 
+    pub fn stop_tracked(&self) -> Result<StopOutcome, StopFailure> {
+        self.stop_with_guest_timeout_tracked(GUEST_STOP_TIMEOUT)
+    }
+
+    #[cfg(test)]
     fn stop_with_guest_timeout(&self, timeout: Duration) -> Result<StopOutcome, LaunchError> {
-        self.stop_with(|root| {
+        self.stop_with_guest_timeout_tracked(timeout)
+            .map_err(|failure| failure.error)
+    }
+
+    fn stop_with_guest_timeout_tracked(
+        &self,
+        timeout: Duration,
+    ) -> Result<StopOutcome, StopFailure> {
+        self.stop_with_tracked(|root| {
             api::agent_with_deadline(&root.join(VSOCK_SOCKET), &Request::WorkspaceStop, timeout)?;
             Ok(())
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn stop_with(
         &self,
         shutdown: impl FnOnce(&Path) -> Result<(), LaunchError>,
     ) -> Result<StopOutcome, LaunchError> {
-        let live = self.inspect()?;
+        self.stop_with_tracked(shutdown)
+            .map_err(|failure| failure.error)
+    }
+
+    pub(crate) fn stop_with_tracked(
+        &self,
+        shutdown: impl FnOnce(&Path) -> Result<(), LaunchError>,
+    ) -> Result<StopOutcome, StopFailure> {
+        let live = self.inspect().map_err(|error| StopFailure {
+            error,
+            sent_or_stopped: false,
+        })?;
         let outcome = if !live.running {
             StopOutcome::AlreadyStopped
         } else if (shutdown(&live.root).is_ok() && self.wait_for_exit().is_ok_and(|exited| exited))
-            || !self.inspect()?.running
+            || !self
+                .inspect()
+                .map_err(|error| StopFailure {
+                    error,
+                    sent_or_stopped: true,
+                })?
+                .running
         {
             StopOutcome::Guest
         } else {
-            self.stop_through_firecracker(&live.root)?
+            self.stop_through_firecracker(&live.root)
+                .map_err(|error| StopFailure {
+                    error,
+                    sent_or_stopped: true,
+                })?
         };
         let clean = self.command(WorkspaceCommand::Clean(self.id.into()));
         match (outcome, clean) {
-            (StopOutcome::Killed, Err(error)) => Err(LaunchError(format!(
-                "sent SIGKILL to Firecracker; workspace cleanup failed: {error}"
-            ))),
-            (_, result) => result.map(|()| outcome),
+            (StopOutcome::Killed, Err(error)) => Err(StopFailure {
+                error: LaunchError(format!(
+                    "sent SIGKILL to Firecracker; workspace cleanup failed: {error}"
+                )),
+                sent_or_stopped: true,
+            }),
+            (_, result) => result.map(|()| outcome).map_err(|error| StopFailure {
+                error,
+                sent_or_stopped: true,
+            }),
         }
     }
 

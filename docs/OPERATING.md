@@ -1264,8 +1264,9 @@ service removed and made again under its name owes nothing (the removal retires 
 the old instance). The retry reads that record, empties `/run` and sends every stop and start under the service's power
 lock, as an owner's `instance_start`, `instance_stop` and `instance_restart` do. Under that lock the retry reads the
 service's record again: a service removed or made again under its name since the call began is refused before its
-`/run` is touched or anything is sent. An owner's `instance_stop` takes the record off first, and refuses with nothing
-sent (`InstanceStateUnavailable`) when the boot record cannot be read or trusted, or while a start a retry sent may
+`/run` is touched or anything is sent. An owner's `instance_stop` takes the record off first (restoring it only when the
+stop is confirmed never sent), and refuses with nothing
+sent (`InstanceStateUnavailable`) when the boot record cannot be read, trusted or written, or while a start a retry sent may
 still land (Incus lists an operation on the instance, the start was sent and not answered, or an empty listing has not
 yet come 30 seconds after its answer was lost): the instance may read stopped while that start runs, so the stop is
 never answered as already done; asked again once Incus is idle, it stops the service and takes the record off. An

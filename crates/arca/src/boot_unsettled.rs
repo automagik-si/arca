@@ -518,10 +518,24 @@ fn boot_state(path: &Path) -> std::io::Result<Option<State<bool>>> {
     }
 }
 
-/// Verifies the boot record can be read and trusted without mutating it.
-pub(crate) fn check_resume_readable(cfg: &NodeConfig) -> std::io::Result<()> {
+/// Removes and returns any start owed to `entry` ([`resume_live`]) in one durable write before a stop is sent.
+/// Returns `Ok(None)` when no start is owed (or no boot record exists), `Ok(Some(uuid))` once the owed start has been
+/// durably cleared on disk, or `Err` if the boot record cannot be read, trusted or written — leaving the file as it was
+/// so nothing is sent.
+pub(crate) fn take_resume_live(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+) -> std::io::Result<Option<String>> {
     let _gate = gate();
-    boot_state(&path_in(&cfg.state_dir)).map(|_| ())
+    let path = path_in(&cfg.state_dir);
+    let Some(mut state) = boot_state(&path)? else {
+        return Ok(None);
+    };
+    let prev = state.resume.remove(&entry.0);
+    if prev.is_some() {
+        write(&cfg.state_dir, BOOT_UNSETTLED_FILE, &path, &state)?;
+    }
+    Ok(prev)
 }
 
 /// Binds `entry` to be started again on its instance `uuid` ([`resume_live`]), or takes it off (`None`), keeping every
@@ -573,27 +587,36 @@ pub(crate) fn retire(cfg: &NodeConfig, entry: &EntryId) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Retires every entry in [`BOOT_UNSETTLED_FILE`] whose id starts with `prefix` (used once every instance of a
-/// removed tenant is verified absent, including across an ACL-only retry).
-pub(crate) fn retire_prefix(cfg: &NodeConfig, prefix: &str) -> std::io::Result<()> {
+/// Retires every entry in [`BOOT_UNSETTLED_FILE`] matching `prefix` plus every explicitly tracked `removed` service id
+/// (used once every instance of a removed tenant is verified absent, including across an ACL-only retry). Always settles
+/// through the default-aware [`State::set`] and clears `resume`, preserving explicit `false` exceptions when
+/// `unlisted == true`.
+pub(crate) fn retire_tenant_boot(
+    cfg: &NodeConfig,
+    prefix: &str,
+    removed: &[EntryId],
+) -> std::io::Result<()> {
     let _gate = gate();
     let path = path_in(&cfg.state_dir);
     let Some(mut state) = boot_state(&path)? else {
         return Ok(());
     };
-    let keys: Vec<String> = state
+    let mut keys: BTreeSet<String> = state
         .entries
         .keys()
         .chain(state.resume.keys())
         .filter(|id| id.starts_with(prefix))
         .cloned()
         .collect();
+    for id in removed {
+        keys.insert(id.0.clone());
+    }
     let mut changed = false;
     for key in keys {
-        if state.entries.remove(&key).is_some() {
-            changed = true;
-        }
-        if state.resume.remove(&key).is_some() {
+        let before = (state.of(&key), state.resume.contains_key(&key));
+        state.set(&key, false);
+        state.resume.remove(&key);
+        if before != (false, false) {
             changed = true;
         }
     }
@@ -630,15 +653,18 @@ pub(crate) fn retire_pending(
         return Ok(());
     }
     state.set(&entry.0, PendingOp::Unacknowledged { since_ms: now_ms });
+    state.op_uuids.remove(&entry.0);
     write(&cfg.state_dir, OP_PENDING_FILE, &path, &state)
 }
 
-/// Retires every [`PendingOp::InFlight`] entry in [`OP_PENDING_FILE`] whose id starts with `prefix` (binding each to
-/// `now_ms` as [`PendingOp::Unacknowledged`]), used once all instances of a removed tenant are verified absent so an
-/// ACL-only retry never strands a removed service's legacy or unbound `InFlight` marker.
-pub(crate) fn retire_pending_prefix(
+/// Retires every effective [`PendingOp::InFlight`] entry in [`OP_PENDING_FILE`] matching `prefix` or listed in
+/// `removed` (binding each to `now_ms` as [`PendingOp::Unacknowledged`], including entries that inherit `InFlight` via
+/// `unlisted == true` in v1 or v2 records), used once all instances of a removed tenant are verified absent so an
+/// ACL-only retry never strands an implicit or explicit `InFlight` marker.
+pub(crate) fn retire_tenant_pending(
     cfg: &NodeConfig,
     prefix: &str,
+    removed: &[EntryId],
     now_ms: u64,
 ) -> std::io::Result<()> {
     let _gate = gate();
@@ -652,19 +678,130 @@ pub(crate) fn retire_pending_prefix(
             ));
         }
     };
-    let keys: Vec<String> = state
+    let mut keys: BTreeSet<String> = state
         .entries
-        .iter()
-        .filter(|(id, op)| id.starts_with(prefix) && **op == PendingOp::InFlight)
-        .map(|(id, _)| id.clone())
+        .keys()
+        .filter(|id| id.starts_with(prefix))
+        .cloned()
         .collect();
-    if keys.is_empty() {
+    for id in removed {
+        keys.insert(id.0.clone());
+    }
+    let mut changed = false;
+    for key in keys {
+        if state.of(&key) == PendingOp::InFlight {
+            state.set(&key, PendingOp::Unacknowledged { since_ms: now_ms });
+            state.op_uuids.remove(&key);
+            changed = true;
+        }
+    }
+    if !changed {
         return Ok(());
     }
-    for key in keys {
-        state.set(&key, PendingOp::Unacknowledged { since_ms: now_ms });
-    }
     write(&cfg.state_dir, OP_PENDING_FILE, &path, &state)
+}
+
+/// Durable record of service entry IDs being retired by an in-progress tenant teardown so partial removals (e.g.
+/// ACL-only retries or temporary state-file errors) never lose the exact removed service IDs before retirement succeeds.
+pub const TENANT_TEARDOWN_FILE: &str = "tenant-teardown.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct TenantTeardown {
+    version: u32,
+    tenants: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn read_tenant_teardown(path: &Path) -> std::io::Result<Option<TenantTeardown>> {
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 || meta.len() > MAX_BYTES {
+        return Err(std::io::Error::other(
+            "the tenant teardown record cannot be trusted",
+        ));
+    }
+    let mut text = String::new();
+    file.take(MAX_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err(std::io::Error::other(
+            "the tenant teardown record is too large",
+        ));
+    }
+    let parsed: TenantTeardown = serde_json::from_str(&text)
+        .map_err(|_| std::io::Error::other("the tenant teardown record cannot be parsed"))?;
+    if parsed.version != VERSION {
+        return Err(std::io::Error::other(
+            "the tenant teardown record has an unknown version",
+        ));
+    }
+    Ok(Some(parsed))
+}
+
+/// Merges `entries` into the durable teardown list for `tenant_id` and returns the full set of tracked service entry IDs
+/// for `tenant_id`. Fails closed if an existing teardown record cannot be read, trusted or updated.
+pub(crate) fn record_tenant_teardown(
+    cfg: &NodeConfig,
+    tenant_id: &str,
+    entries: &[EntryId],
+) -> std::io::Result<BTreeSet<EntryId>> {
+    let _gate = gate();
+    let path = cfg.state_dir.join(TENANT_TEARDOWN_FILE);
+    let mut state = read_tenant_teardown(&path)?.unwrap_or(TenantTeardown {
+        version: VERSION,
+        tenants: BTreeMap::new(),
+    });
+    let mut changed = false;
+    if !entries.is_empty() {
+        let tracked = state.tenants.entry(tenant_id.to_string()).or_default();
+        for entry in entries {
+            if tracked.insert(entry.0.clone()) {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let bytes = serde_json::to_vec(&state).map_err(std::io::Error::other)?;
+        write_bytes(&cfg.state_dir, TENANT_TEARDOWN_FILE, &path, &bytes)?;
+    }
+    Ok(state
+        .tenants
+        .get(tenant_id)
+        .into_iter()
+        .flatten()
+        .cloned()
+        .map(EntryId)
+        .collect())
+}
+
+/// Removes `tenant_id` from the durable teardown list once all of its service retirements and project deletion have
+/// succeeded. Removes the file when no tenants remain tracked.
+pub(crate) fn clear_tenant_teardown(cfg: &NodeConfig, tenant_id: &str) -> std::io::Result<()> {
+    let _gate = gate();
+    let path = cfg.state_dir.join(TENANT_TEARDOWN_FILE);
+    let Some(mut state) = read_tenant_teardown(&path)? else {
+        return Ok(());
+    };
+    if state.tenants.remove(tenant_id).is_none() {
+        return Ok(());
+    }
+    if state.tenants.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => File::open(&cfg.state_dir)?.sync_all(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    } else {
+        let bytes = serde_json::to_vec(&state).map_err(std::io::Error::other)?;
+        write_bytes(&cfg.state_dir, TENANT_TEARDOWN_FILE, &path, &bytes)
+    }
 }
 
 /// The services whose running root may not be the image their record names: one durable file in the state directory,
@@ -1044,8 +1181,12 @@ fn set_in<V: Listed>(
 }
 
 fn write<V: Listed>(dir: &Path, file: &str, path: &Path, state: &State<V>) -> std::io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
+    write_bytes(dir, file, path, &bytes)
+}
+
+fn write_bytes(dir: &Path, file: &str, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     // A file the reader would refuse as too large is never published: the change that needed it does not go on.
     if bytes.len() as u64 > MAX_BYTES {
         return Err(std::io::Error::other(
@@ -1066,7 +1207,7 @@ fn write<V: Listed>(dir: &Path, file: &str, path: &Path, state: &State<V>) -> st
             .open(&temporary)?;
         // The process umask may take bits away from the create's mode: the file is set to exactly 0600.
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
         File::open(dir)?.sync_all()

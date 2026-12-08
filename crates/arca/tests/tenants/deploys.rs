@@ -1531,3 +1531,175 @@ fn replaced_service_preserves_unspent_removal_grant() {
         "the one-shot grant MUST NOT be spent before incarnation verification refuses replacement"
     );
 }
+
+/// Round 22 (Astra HIGH #5c, Fix 4a): an ACL-only tenant-removal retry with a trusted v1 pending file expressing
+/// implicit indefinite `InFlight` (`{"entries":{},"unlisted":true,"version":1}`) MUST preserve the exact removed
+/// service ID across retries and durably retire its effective pending state (never leaving it inheriting `InFlight`).
+#[test]
+fn tenant_removal_acl_only_retry_retires_implicit_v1_unlisted_inflight() {
+    let rig = two_tenants(roomy());
+    by(
+        &rig,
+        "cloud",
+        "service_create",
+        json!({ "name": "alpha", "template": "app", "tenant": A, "start": false }),
+    )
+    .expect("created alpha");
+
+    let alpha_entry = format!("t-{A}-service-alpha");
+    let alpha_acl = format!("arcak-t-{A}-svc-alpha");
+    let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+
+    // Block ACL deletion on the first attempt so `alpha` is deleted from desired state & Incus while ACL remains.
+    rig.fake().set_reject_delete(&alpha_acl);
+    let first = rig
+        .approved("tenant_remove", json!({ "id": A }))
+        .expect_err("first tenant_remove must report partial removal when ACL delete fails");
+    assert!(
+        format!("{first:?}").contains("every instance is removed; a firewall rule set"),
+        "{first:?}"
+    );
+    assert!(instance(&rig, A, "alpha").is_none());
+
+    // Now seed a trusted v1 pending file with `unlisted: true` and empty `entries` (implicit indefinite InFlight!).
+    let v1_unlisted = json!({
+        "entries": {},
+        "unlisted": true,
+        "version": 1
+    });
+    fs::write(&pending_path, v1_unlisted.to_string()).expect("write v1 unlisted pending");
+    fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    // ACL recovers -> retry tenant_remove (`inside` is already empty!).
+    rig.fake().clear_reject_delete();
+    let final_res = rig
+        .approved("tenant_remove", json!({ "id": A }))
+        .expect("ACL-only retry must succeed");
+    assert_eq!(final_res["removed"], true, "{final_res}");
+
+    let after: Value =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("read pending"))
+            .expect("json");
+    assert_eq!(
+        after["unlisted"], true,
+        "other tenants' unlisted=true default must be preserved: {after}"
+    );
+    assert_eq!(
+        after["entries"][&alpha_entry]["kind"], "unacknowledged",
+        "removed service must have an explicit retired (unacknowledged) entry, not inherit InFlight: {after}"
+    );
+}
+
+/// Round 22 (Astra HIGH #5c, Fix 4b): when `service-op-pending.json` is temporarily untrusted/unreadable during an
+/// ACL-only tenant-removal retry, `tenant_remove` MUST fail and retain retryable cleanup (NOT return `removed=true`).
+/// Once permissions are restored, the retry succeeds and durably retires the explicit unbound `InFlight` marker.
+#[test]
+fn tenant_removal_acl_only_retry_refuses_while_pending_file_untrusted_and_retires_on_recovery() {
+    let rig = two_tenants(roomy());
+    by(
+        &rig,
+        "cloud",
+        "service_create",
+        json!({ "name": "alpha", "template": "app", "tenant": A, "start": false }),
+    )
+    .expect("created alpha");
+
+    let alpha_entry = format!("t-{A}-service-alpha");
+    let alpha_acl = format!("arcak-t-{A}-svc-alpha");
+    let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+
+    // Block ACL deletion on the first attempt so `alpha` is deleted while its ACL remains.
+    rig.fake().set_reject_delete(&alpha_acl);
+    rig.approved("tenant_remove", json!({ "id": A }))
+        .expect_err("first tenant_remove hits ACL failure");
+    assert!(instance(&rig, A, "alpha").is_none());
+
+    // Seed explicit unbound InFlight AND make the file untrusted (`0644`) while ACL recovers.
+    let explicit_in_flight = json!({
+        "entries": { &alpha_entry: { "kind": "inFlight" } },
+        "unlisted": false,
+        "version": 2
+    });
+    fs::write(&pending_path, explicit_in_flight.to_string()).expect("write pending");
+    fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o644)).expect("untrusted 0644");
+    rig.fake().clear_reject_delete();
+
+    // Second attempt MUST refuse (NOT silently swallow the error and return removed=true!).
+    let blocked = rig
+        .approved("tenant_remove", json!({ "id": A }))
+        .expect_err("tenant_remove must refuse while pending-operation record is untrusted");
+    assert!(
+        format!("{blocked:?}").contains("pending-operation record"),
+        "{blocked:?}"
+    );
+
+    // Restore permissions to 0600 -> third attempt succeeds AND durably retires the marker!
+    fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).expect("restore 0600");
+    let final_res = rig
+        .approved("tenant_remove", json!({ "id": A }))
+        .expect("retry after restoring pending file permissions must succeed");
+    assert_eq!(final_res["removed"], true, "{final_res}");
+
+    let after: Value =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("read pending"))
+            .expect("json");
+    assert_eq!(
+        after["entries"][&alpha_entry]["kind"], "unacknowledged",
+        "explicit unbound InFlight must be durably retired before removed=true: {after}"
+    );
+}
+
+/// Round 22 (Astra HIGH #5c, Fix 5): for a valid boot file with `unlisted=true`, tenant removal MUST settle each
+/// removed service with an explicit `false` exception (NEVER wiping it in the prefix sweep) and clear its `resume`
+/// binding while keeping `unlisted=true` for other tenants.
+#[test]
+fn tenant_removal_preserves_settled_exception_and_clears_resume_in_unlisted_boot_file() {
+    let rig = two_tenants(roomy());
+    by(
+        &rig,
+        "cloud",
+        "service_create",
+        json!({ "name": "alpha", "template": "app", "tenant": A, "start": false }),
+    )
+    .expect("created alpha");
+
+    let alpha_entry = format!("t-{A}-service-alpha");
+    let other_entry = format!("t-{B}-service-other");
+    let boot_path = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    let boot_doc = json!({
+        "entries": {},
+        "unlisted": true,
+        "version": 1,
+        "resume": { &alpha_entry: "00000000-0000-4000-8000-000000000001" }
+    });
+    fs::write(&boot_path, boot_doc.to_string()).expect("write unlisted boot file");
+    fs::set_permissions(&boot_path, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    let res = rig
+        .approved("tenant_remove", json!({ "id": A }))
+        .expect("tenant removal succeeds");
+    assert_eq!(res["removed"], true, "{res}");
+
+    assert!(
+        !arca::boot_unsettled::unsettled(
+            &rig.cfg,
+            &arca_kernel::desired::EntryId(alpha_entry.clone()),
+        ),
+        "removed service effective boot state must be settled (false)"
+    );
+    assert!(
+        arca::boot_unsettled::unsettled(&rig.cfg, &arca_kernel::desired::EntryId(other_entry)),
+        "other tenant's unlisted service must still inherit unsettled=true"
+    );
+    let after: Value =
+        serde_json::from_str(&fs::read_to_string(&boot_path).expect("read boot file"))
+            .expect("json");
+    assert_eq!(
+        after["entries"][&alpha_entry], false,
+        "explicit settled false exception must be preserved when unlisted=true: {after}"
+    );
+    assert!(
+        after.get("resume").is_none() || after["resume"].get(&alpha_entry).is_none(),
+        "resume binding for removed service must be cleared: {after}"
+    );
+}

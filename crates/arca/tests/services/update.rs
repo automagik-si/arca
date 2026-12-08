@@ -3202,7 +3202,7 @@ fn a_port_that_answers_while_the_instance_cannot_be_read_does_not_pass_health() 
         &rig,
         json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
     ));
-    assert_eq!(code, "rolled_back", "{message}");
+    assert_eq!(code, "update_unsettled", "{message}");
     assert!(message.contains("did not come back healthy"), "{message}");
     assert!(!journal(&rig).contains(&("health".to_string(), true)));
     assert!(
@@ -6528,5 +6528,65 @@ fn digest_rollback_rechecks_identity_and_pending_under_power_before_post_health_
     assert_eq!(
         pending_json["entries"]["service-app"]["kind"], "unacknowledged",
         "digest rollback must preserve owner's pending marker: {pending_json}"
+    );
+}
+
+/// Round 22 (Astra HIGH #5b, Fix 3): during key rollback with NO pending owner marker, an unreadable instance identity
+/// (HTTP 503) leaves `no_new_privileges` in place and MUST return `update_unsettled` (NEVER `rolled_back`), recording
+/// `opPending: false`, `rolledBack: false`, `restarted: false`, and retaining the unsettled reconciliation obligation!
+#[test]
+fn key_rollback_returns_update_unsettled_on_identity_read_503_without_pending_marker() {
+    let mut rig = bare_node(&Arc::new(AtomicBool::new(false)), None);
+    rig.template("app", app_template());
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("create");
+    rig.template("app", strict_app());
+    rig.allow_low_level();
+    let fake = Arc::clone(&rig.fake);
+    let injected = Arc::new(AtomicBool::new(false));
+    let injected_clone = Arc::clone(&injected);
+    let actions_after_inject = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let actions_clone = Arc::clone(&actions_after_inject);
+    handlers_with(
+        &mut rig,
+        Arc::new(|| NOW),
+        Arc::new(move |_, _, _, _, _| {
+            if !injected_clone.swap(true, Ordering::SeqCst) {
+                // NO pending owner operation at all — only ONE transient 503 on rollback identity read!
+                actions_clone.store(fake.state_actions(PROJECT, "app").len(), Ordering::SeqCst);
+                fake.fail_reads("/1.0/instances/app", 1, 503);
+            }
+            false
+        }),
+    );
+    let (code, message) = refusal_words(update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    ));
+    assert_eq!(code, "update_unsettled", "{message}");
+    assert!(injected.load(Ordering::SeqCst), "health probe ran");
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app").len(),
+        actions_after_inject.load(Ordering::SeqCst),
+        "key rollback must send ZERO power actions on unreadable identity"
+    );
+    assert!(
+        rig.service_config("app").no_new_privileges,
+        "new no_new_privileges setting stays in place when rollback cannot verify identity"
+    );
+    let end = journal_step(&rig, "end");
+    assert_eq!(end["detail"]["opPending"], false, "{end}");
+    assert_eq!(end["detail"]["rolledBack"], false, "{end}");
+    assert_eq!(end["detail"]["restarted"], false, "{end}");
+    assert_eq!(end["detail"]["unsettled"], true, "{end}");
+    assert!(
+        arca::boot_unsettled::unsettled(
+            &rig.cfg,
+            &arca_kernel::desired::EntryId("service-app".into()),
+        ),
+        "reconciliation obligation (boot unsettled mark) must be retained"
     );
 }

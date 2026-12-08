@@ -1951,3 +1951,194 @@ fn signed_approval_expiry_uses_post_wait_clock() {
         "expired signed approval must leave service untouched"
     );
 }
+
+/// Round 22 (Astra HIGH #6, Fix 1a): with a readable boot record holding an owed start, a writable existing instance
+/// action journal, and a temporarily read-only state directory (`0500`), Stop MUST refuse with
+/// `InstanceStateUnavailable` BEFORE sending `stop` (preserving `resume`, `owner_seq`, and live status). Once storage
+/// recovers (`0700`) and Stop succeeds, a subsequent same-digest update MUST NEVER restart the owner-stopped service.
+#[test]
+fn stop_refuses_before_send_when_state_dir_is_readonly_and_recovery_never_restarts_after_stop() {
+    let (rig, uuid) = owing_a_start();
+    rig.fake.set_instance_status(PROJECT, "app", "Running");
+    let journal_path = rig.dir.join(arca::lifecycle::INSTANCE_ACTIONS_FILE);
+    fs::write(&journal_path, "").expect("existing writable journal");
+    fs::set_permissions(&journal_path, fs::Permissions::from_mode(0o600)).expect("0600 journal");
+    assert_eq!(boot_record(&rig)["resume"], json!({ "service-app": uuid }));
+
+    let before_actions = rig.fake.state_actions(PROJECT, "app").len();
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o500)).expect("readonly state dir");
+    let owner = rig.owner();
+    let refused = owner.run(
+        arca_incus::StateAction::Stop,
+        PROJECT,
+        "app",
+        "doctor",
+        None,
+        NOW,
+    );
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o700)).expect("restore state dir");
+
+    let err = refused.expect_err("Stop must refuse when boot record cannot be replaced");
+    assert!(
+        matches!(&err, CallError::Refused { code, .. } if code == "InstanceStateUnavailable"),
+        "{err:?}"
+    );
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app").len(),
+        before_actions,
+        "zero stop requests may be sent when pre-send resume cancellation fails"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+    assert_eq!(
+        boot_record(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "refused unsent Stop must preserve the owed start"
+    );
+
+    // Once storage is writable again, Stop succeeds and durably cancels the owed start so recovery never restarts it.
+    owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW + 1,
+        )
+        .expect("Stop succeeds once state dir is writable");
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+    assert!(
+        boot_record(&rig).get("resume").is_none(),
+        "resume must be cleared on disk: {}",
+        boot_record(&rig)
+    );
+
+    let before_retry = rig.fake.state_actions(PROJECT, "app").len();
+    let _ = rig.call("service_update", json!({ "name": "app", "digest": DIGEST }));
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "app")[before_retry..],
+        &[] as &[String],
+        "same-digest update must NEVER restart an owner-stopped service"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+}
+
+/// Round 22 (Astra HIGH #6, Fix 1b): once Stop is accepted/sent by Incus, the owed start is ALREADY durably cleared on
+/// disk — so even if the state dir becomes read-only mid-flight (post-send save failure) or the process crashes before
+/// reply handling, recovery / a same-digest update NEVER restarts the owner-stopped service!
+#[test]
+fn stop_accepted_clears_resume_durably_across_midflight_readonly_state_dir_and_crash() {
+    let (rig, uuid) = owing_a_start();
+    rig.fake.set_instance_status(PROJECT, "app", "Running");
+    let journal_path = rig.dir.join(arca::lifecycle::INSTANCE_ACTIONS_FILE);
+    fs::write(&journal_path, "").expect("existing writable journal");
+    fs::set_permissions(&journal_path, fs::Permissions::from_mode(0o600)).expect("0600 journal");
+    assert_eq!(boot_record(&rig)["resume"], json!({ "service-app": uuid }));
+
+    let op = rig.fake.hold_state(PROJECT, "app");
+    let before_actions = rig.fake.state_actions(PROJECT, "app").len();
+    let owner = rig.owner();
+    let stop_thread = std::thread::spawn(move || {
+        owner.run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+    });
+
+    // Wait until Incus has accepted the `stop` request and is holding the operation mid-flight.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rig.fake.state_actions(PROJECT, "app").len() == before_actions {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for Stop send"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app")[before_actions..],
+        vec!["stop".to_string()]
+    );
+
+    // Mid-flight (simulating crash right after Incus accepted `stop`): `resume` is ALREADY durably cleared on disk!
+    assert!(
+        boot_record(&rig).get("resume").is_none(),
+        "resume must already be durably cleared before Stop reply arrives (crash-safe): {}",
+        boot_record(&rig)
+    );
+
+    // Now make state_dir read-only BEFORE releasing the Stop reply so any post-reply file creation would fail!
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o500)).expect("readonly mid-flight");
+    rig.fake.release_operation(&op);
+    let stop_res = stop_thread.join().expect("stop thread");
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o700)).expect("restore state dir");
+
+    stop_res.expect("Stop completes cleanly without needing a post-reply boot record rewrite");
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+    assert!(
+        boot_record(&rig).get("resume").is_none(),
+        "resume stays cleared after storage recovers"
+    );
+
+    let before_retry = rig.fake.state_actions(PROJECT, "app").len();
+    let _ = rig.call("service_update", json!({ "name": "app", "digest": DIGEST }));
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "app")[before_retry..],
+        &[] as &[String],
+        "same-digest update after storage recovery must NEVER restart the owner-stopped service"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+}
+
+/// Round 22 (Astra Fix 6a): calling `Start` on an already-running same-name instance whose live UUID differs from the
+/// recorded service incarnation MUST refuse with `InstanceChanged` BEFORE advancing `owner_seq` or clearing `resume`!
+#[test]
+fn start_on_already_running_mismatched_uuid_refuses_without_clearing_resume_or_bumping_owner_seq() {
+    let (rig, uuid) = owing_a_start();
+    // Simulate a running replacement instance under the same name with a DIFFERENT UUID.
+    rig.fake.set_instance_status(PROJECT, "app", "Running");
+    rig.fake.set_instance_config(
+        PROJECT,
+        "app",
+        "volatile.uuid",
+        "00000000-0000-4000-8000-000000000077",
+    );
+    assert_eq!(boot_record(&rig)["resume"], json!({ "service-app": uuid }));
+
+    let owner = rig.owner();
+    let err = owner
+        .run(
+            arca_incus::StateAction::Start,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("Start on already-running mismatched UUID must refuse");
+    assert!(
+        matches!(&err, CallError::Refused { code, .. } if code == "InstanceChanged"),
+        "{err:?}"
+    );
+    assert_eq!(
+        boot_record(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "mismatched-UUID Start must NOT clear the original incarnation's resume obligation"
+    );
+    // Restore the original instance UUID & stopped status and confirm the owed start is still honoured!
+    rig.fake
+        .set_instance_config(PROJECT, "app", "volatile.uuid", &uuid);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let before_retry = rig.fake.state_actions(PROJECT, "app").len();
+    let _ = rig.call("service_update", json!({ "name": "app", "digest": DIGEST }));
+    assert!(
+        rig.fake.state_actions(PROJECT, "app")[before_retry..]
+            .iter()
+            .any(|action| action == "start"),
+        "original incarnation's preserved resume start must still run: {:?}",
+        &rig.fake.state_actions(PROJECT, "app")[before_retry..]
+    );
+}

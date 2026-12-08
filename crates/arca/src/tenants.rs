@@ -2087,10 +2087,16 @@ impl TenantHandler {
     ) -> Result<Value, CallError> {
         let scope = scope_of(&self.cfg, id_arg(args)?, entries)?;
         check_no_groups(entries, &scope.id)?;
+        let prefix = format!("t-{}-service-", scope.id);
         let inside: Vec<EntryId> = entries
             .iter()
             .filter(|entry| record_project(entry) == Some(scope.project.as_str()))
             .map(|entry| entry.id.clone())
+            .collect();
+        let inside_services: Vec<EntryId> = service_entries(entries)
+            .into_iter()
+            .filter(|(_, config)| config.project == scope.project)
+            .map(|(entry, _)| entry.id)
             .collect();
         let instance_names: BTreeMap<EntryId, String> = service_entries(entries)
             .into_iter()
@@ -2103,6 +2109,23 @@ impl TenantHandler {
                 scope.id
             ))
         };
+        let mut tracked_services =
+            crate::boot_unsettled::record_tenant_teardown(&self.cfg, &scope.id, &inside_services)
+                .map_err(|_| {
+                partial(
+                    "the tenant teardown record could not be read or written; its project stands"
+                        .to_string(),
+                )
+            })?;
+        if let Ok((records, _)) = arca_kernel::journal::read_journal(
+            &self.cfg.state_dir.join(crate::kernel::JOURNAL_FILE),
+        ) {
+            for record in records {
+                if record.entry.0.starts_with(&prefix) {
+                    tracked_services.insert(record.entry);
+                }
+            }
+        }
         let left = |read: &UnixIncus| -> Result<Vec<String>, CallError> {
             Ok(tenant_rows(read, &scope)?
                 .iter()
@@ -2129,6 +2152,17 @@ impl TenantHandler {
             }
         }
         let mut kernel = lock(&self.kernel)?;
+        for plan in kernel.pending_plans() {
+            if plan.entry != entry
+                && (plan.entry.0.starts_with(&prefix)
+                    || plan
+                        .objects
+                        .iter()
+                        .any(|object| object.project == scope.project))
+            {
+                tracked_services.insert(plan.entry);
+            }
+        }
         let mut failed = false;
         let mut failed_entries: BTreeSet<EntryId> = BTreeSet::new();
         let mut retired: BTreeSet<EntryId> = BTreeSet::new();
@@ -2198,8 +2232,8 @@ impl TenantHandler {
             }
         }
         // Once every instance in the tenant's project is verified absent and no service delete plan remains for it
-        // (including on an ACL-only retry where `inside` is already empty), retire any leftover boot/pending markers
-        // for this tenant's removed services so legacy/unbound `InFlight` entries are never stranded.
+        // (including on an ACL-only retry where `inside` is already empty), durably retire every tracked removed
+        // service's effective boot and pending state before removing the tenant project or returning `removed=true`.
         let service_plans_left = kernel.pending_plans().into_iter().any(|plan| {
             plan.entry != entry
                 && plan
@@ -2207,11 +2241,29 @@ impl TenantHandler {
                     .iter()
                     .any(|object| object.project == scope.project)
         });
+        let mut retire_error: Option<&'static str> = None;
         if names.is_empty() && !service_plans_left {
-            let prefix = format!("t-{}-service-", scope.id);
+            let all_removed: Vec<EntryId> = tracked_services.into_iter().collect();
             let retired_at = (self.clock)();
-            let _ = crate::boot_unsettled::retire_prefix(&self.cfg, &prefix);
-            let _ = crate::boot_unsettled::retire_pending_prefix(&self.cfg, &prefix, retired_at);
+            if crate::boot_unsettled::retire_tenant_boot(&self.cfg, &prefix, &all_removed).is_err()
+            {
+                retire_error = Some("the boot record could not be read or written");
+            }
+            if crate::boot_unsettled::retire_tenant_pending(
+                &self.cfg,
+                &prefix,
+                &all_removed,
+                retired_at,
+            )
+            .is_err()
+            {
+                retire_error = Some(match retire_error {
+                    Some(_) => {
+                        "the boot and pending-operation records could not be read or written"
+                    }
+                    None => "the pending-operation record could not be read or written",
+                });
+            }
         }
         if failed || !names.is_empty() {
             return Err(partial(if names.is_empty() {
@@ -2219,6 +2271,12 @@ impl TenantHandler {
             } else {
                 format!("instances remain: {}; its project stands", names.join(", "))
             }));
+        }
+        if let Some(why) = retire_error {
+            drop(kernel);
+            return Err(partial(format!(
+                "every instance is removed; {why}, so removed services' state was not retired and its project stands"
+            )));
         }
         let outcomes = kernel
             .propose(
@@ -2255,6 +2313,7 @@ impl TenantHandler {
                 )
             }));
         }
+        let _ = crate::boot_unsettled::clear_tenant_teardown(&self.cfg, &scope.id);
         Ok(json!({ "removed": true }))
     }
 }
