@@ -363,9 +363,10 @@ helper runs whatever binaries its settings name, so a host is set up with this s
 made by scripts in [`images/firecracker/`](../images/firecracker/): `kernel.sh` builds kernel.org's longterm 6.18
 (Firecracker supports 6.18 guests to 2028) from Firecracker's own guest config with Docker's needs merged on top
 (overlayfs, cgroup v2, netfilter and NAT, bridge, veth, vsock, VMGenID) and checks each one held, the same bytes from
-the same inputs; `rootfs.sh` turns the runner image's root partition into one ext4 file, with the same `ubuntu-latest`
-toolset byte for byte, no partition table, firmware, boot loader or kernel, and cloud-init, netplan's DHCP and apt's
-timers off. A small static agent, `arca-fc-agent` (crates/arca-fc-agent), is the one program Arca adds to the guest.
+the same inputs; `rootfs.sh` turns the runner image's root partition into one ext4 file, starting from the
+`ubuntu-latest` toolset with the pre-baked CI packages, Chromium runtime libraries, and pinned `cargo-nextest` added,
+no partition table, firmware, boot loader or kernel, and cloud-init, netplan's DHCP and apt's timers off. A small
+static agent, `arca-fc-agent` (crates/arca-fc-agent), runs inside the guest alongside those pre-baked tools.
 
 **Per class: the snapshot.** At the pool's start, for each class, the launcher asks the helper for the class's snapshot
 key: a hash of the Firecracker binary, the kernel file and the root file (each by path, size and modification time;

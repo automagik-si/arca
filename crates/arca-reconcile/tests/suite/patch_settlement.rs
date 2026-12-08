@@ -1,8 +1,8 @@
 //! Lost PATCH answers must settle from Incus and leave the running node usable.
-mod common;
 
 use std::collections::BTreeMap;
 
+use crate::common::*;
 use arca_incus::FakeIncus;
 use arca_kernel::desired::{DesiredStateGate, EntryId, PluginId};
 use arca_kernel::journal::{EffectClass, EffectState, FileJournal, Journal, JournalStore};
@@ -10,7 +10,6 @@ use arca_kernel::ownership::{IncusKind, ObjectRef};
 use arca_kernel::plugin::{Ctx, EffectOp, Manifest, Plugin, PluginError};
 use arca_providers::incus::RetainedSet;
 use arca_reconcile::{Outcome, PluginSet, Reconciler};
-use common::*;
 use serde::Deserialize;
 use serde_json::json;
 

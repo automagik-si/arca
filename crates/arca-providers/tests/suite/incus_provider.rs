@@ -1425,7 +1425,7 @@ const GARAGE_ENTRY: &str = "service-objects";
 
 fn garage_create(secrets: &Path, token: &str) -> (EffectOp, Value) {
     let template: Value =
-        serde_json::from_str(include_str!("../../../templates/garage.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../templates/garage.json")).unwrap();
     let mut config = serde_json::Map::from_iter([("user.arca.template".into(), json!("garage"))]);
     for (key, value) in template["env"].as_object().unwrap() {
         if !value.as_str().unwrap().starts_with("{{secret:") {

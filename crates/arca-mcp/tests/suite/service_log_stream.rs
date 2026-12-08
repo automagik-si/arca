@@ -1,8 +1,6 @@
-mod common;
-
+use crate::common::{Scratch, connect_unix, exchange, wait_for_socket, write_hash_file};
 use arca_api::{Scope, verbs};
 use arca_mcp::{CallError, Caller, Server, TokenStore, ToolHandler, mint, serve_unix};
-use common::{Scratch, connect_unix, exchange, wait_for_socket, write_hash_file};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},

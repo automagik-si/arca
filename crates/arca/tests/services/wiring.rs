@@ -30,6 +30,26 @@ fn configure(rig: &mut Rig, host: Option<&str>, tailnet: Option<&str>) {
         .into_iter()
         .collect();
 }
+fn signed_rig_with_exec_cap(cap: Duration) -> (Rig, common::SkKey) {
+    let (mut rig, key) = signed_rig();
+    let cfg: NodeConfig = serde_json::from_value(json!({"stateDir":rig.dir,"incus":{"socket":rig.fake.socket()},"listen":{"unix":rig.dir.join("arca.sock")},"tokens":{"hashDir":rig.dir.join("tokens")},"kernel":{"projects":[PROJECT],"droiddProjects":["other"],"serviceCidr":"192.0.2.0/24"},"serveHost":"host.example.ts.net","tailnet":"example"})).unwrap();
+    let cfg = Arc::new(cfg);
+    let default_exec = ServiceExec::new(cfg.clone());
+    assert!(
+        default_exec.command_budget_cap().is_none(),
+        "production ServiceExec must not cap command timeouts"
+    );
+    let exec = Arc::new(
+        default_exec
+            .with_clock(Arc::new(|| NOW))
+            .with_command_budget_cap(cap),
+    );
+    rig.handlers =
+        arca::handlers::service_handlers_with_exec(rig.kernel.clone(), Arc::new(|| NOW), cfg, exec)
+            .into_iter()
+            .collect();
+    (rig, key)
+}
 fn op(rig: &Rig, verb: &str, args: Value) -> Result<Value, CallError> {
     rig.handlers[verb].call(
         args,
@@ -1102,7 +1122,7 @@ fn g5_tailnet_is_pinned_and_invalid_serve_names_refuse_before_exec() {
 #[test]
 fn service_remove_logs_a_running_services_node_out_before_it_deletes_it() {
     for failure in ["none", "exit", "post", "held"] {
-        let (rig, key) = signed_rig();
+        let (rig, key) = signed_rig_with_exec_cap(Duration::from_secs(1));
         system(&rig, "dash");
         let before = rig.fake.requests().len();
         if failure == "none" {
@@ -1749,7 +1769,7 @@ fn g5_bad_removal_approval_runs_no_exec_and_other_verbs_answer_during_logout() {
 
 #[test]
 fn g5_publish_clears_key_directory_after_a_timed_out_join() {
-    let (rig, key) = signed_rig();
+    let (rig, key) = signed_rig_with_exec_cap(Duration::from_secs(1));
     system(&rig, "dash");
     for cmd in [
         C::TailscaleVersion,
@@ -1774,6 +1794,14 @@ fn g5_publish_clears_key_directory_after_a_timed_out_join() {
     let commands = commands(&rig);
     let index = commands.iter().position(|c| c == &join.argv()).unwrap();
     assert_eq!(commands[index + 1], C::ClearKeyDir.argv());
+    assert_eq!(
+        commands[index + 1..]
+            .iter()
+            .filter(|c| **c == C::ClearKeyDir.argv())
+            .count(),
+        2,
+        "both post-join and error-path ClearKeyDir commands must run after a timed-out join"
+    );
     assert!(rig.fake.service_files().is_empty());
     assert_eq!(rig.fake.recordings(), 0);
     assert!(rig.service_config("dash").published.is_none());

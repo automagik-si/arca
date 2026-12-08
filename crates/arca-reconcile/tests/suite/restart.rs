@@ -2,14 +2,13 @@
 //! simulated by a provider that unwinds after its write has landed or before it starts, so the journal holds exactly the records
 //! a killed process would have written. Every case runs on the fake Incus through the real provider.
 
-mod common;
-
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::common::*;
 use arca_incus::{Appears, FakeIncus};
 use arca_kernel::KernelError;
 use arca_kernel::canon::Digest;
@@ -26,7 +25,6 @@ use arca_kernel::plugin::{
 use arca_providers::incus::{IncusProvider, RetainedSet};
 use arca_reconcile::toy::Toy;
 use arca_reconcile::{Outcome, PlanRun, PluginSet, Reconciler};
-use common::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

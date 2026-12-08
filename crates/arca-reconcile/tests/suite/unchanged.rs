@@ -1,8 +1,7 @@
 //! A converged, unchanged entry is skipped unless its plugin opts into being reconciled every pass. The service project's
 //! network plugin repairs its proxy allowance from live state, so it opts in.
 
-mod common;
-
+use crate::common::*;
 use arca_incus::{FakeIncus, FakeState};
 use arca_kernel::{
     desired::{DesiredStateGate, Entry, EntryId},
@@ -13,7 +12,6 @@ use arca_kernel::{
 use arca_netproject::{NetProject, PROJECT};
 use arca_providers::incus::{Family, IncusProvider, RetainedSet};
 use arca_reconcile::{Outcome, PluginSet, Reconciler};
-use common::*;
 use serde_json::{Value, json};
 
 const ENTRY: &str = "net-arcak-svc";

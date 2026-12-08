@@ -263,6 +263,9 @@ pub struct ServiceExec {
     /// The node's clock in milliseconds, which a hung mark's age is read from.
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     journal_reads: AtomicUsize,
+    /// Optional upper bound on a single closed-list command's Incus wait budget, for tests exercising timeout paths
+    /// without waiting through production's 60-120s deadlines. `None` in production.
+    command_budget_cap: Option<Duration>,
     pub publish_gate: tokio::sync::Mutex<()>,
 }
 
@@ -282,6 +285,7 @@ impl ServiceExec {
             hung: Mutex::new(Marks::default()),
             clock: Arc::new(now),
             journal_reads: AtomicUsize::new(0),
+            command_budget_cap: None,
             publish_gate: tokio::sync::Mutex::new(()),
         };
         seam.sweep();
@@ -291,6 +295,17 @@ impl ServiceExec {
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.clock = clock;
         self
+    }
+    /// Caps a single closed-list command's wait budget. Production leaves this unset (`None`).
+    #[doc(hidden)]
+    pub fn with_command_budget_cap(mut self, cap: Duration) -> Self {
+        self.command_budget_cap = Some(cap);
+        self
+    }
+    /// The configured command wait budget cap, if any (`None` in production).
+    #[doc(hidden)]
+    pub fn command_budget_cap(&self) -> Option<Duration> {
+        self.command_budget_cap
     }
     pub fn journal_permit(&self) -> Option<JournalPermit<'_>> {
         self.journal_reads
@@ -441,6 +456,9 @@ impl ServiceExec {
         let budget = until.map_or(limit, |end| {
             limit.min(end.saturating_duration_since(Instant::now()))
         });
+        let budget = self
+            .command_budget_cap
+            .map_or(budget, |cap| budget.min(cap));
         let writer = self.writer(target, budget)?.with_operation_deadline(budget);
         let mut op = None;
         let mut exit = None;

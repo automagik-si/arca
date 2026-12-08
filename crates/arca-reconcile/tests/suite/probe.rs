@@ -3,12 +3,11 @@
 //! aborts at one effect boundary. The parent then restarts the reconciler on the same journal, and checks that the journal and the
 //! fake agree once the probe completes.
 
-mod common;
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::common::*;
 use arca_approval::{ApprovalVerifier, FileNonces, SshSigVerifier};
 use arca_kernel::KernelError;
 use arca_kernel::canon::Digest;
@@ -24,7 +23,6 @@ use arca_reconcile::probe::{
     DEFAULT_PROBE_IMAGE, PROBE_BRIDGE, PROBE_PLUGIN, ProbeOutcome, ProbeSpec, kind_name,
 };
 use arca_reconcile::{PluginSet, Reconciler};
-use common::*;
 use serde_json::{Value, json};
 
 /// The scratch project the probe makes. Its name carries the scratch prefix the family requires.
@@ -311,11 +309,10 @@ fn kill_then_restart(case: Option<(usize, Phase)>) {
 
     let mut command = Command::new(std::env::current_exe().expect("the test binary is known"));
     command
-        .args(["probe_child", "--exact", "--nocapture"])
+        .args(["probe::probe_child", "--exact", "--nocapture"])
         .env("ARCA_PROBE_DIR", &scratch.dir)
         .env("ARCA_PROBE_SOCKET", fake.socket())
         .env("ARCA_PROBE_JOURNAL", &journal)
-        .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some((index, phase)) = case {
         let phase = if phase == Phase::Before {
@@ -327,7 +324,8 @@ fn kill_then_restart(case: Option<(usize, Phase)>) {
     } else {
         command.env("ARCA_PROBE_CRASH", format!("{CREATES}:before"));
     }
-    let status = command.status().expect("the child runs");
+    let output = command.output().expect("the child runs");
+    let status = output.status;
 
     match case {
         Some((index, phase)) => {
@@ -355,7 +353,14 @@ fn kill_then_restart(case: Option<(usize, Phase)>) {
                 }
             }
         }
-        None => assert!(status.success(), "the uninterrupted child succeeds"),
+        None => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(status.success(), "the uninterrupted child succeeds");
+            assert!(
+                stdout.contains("test result: ok. 1 passed"),
+                "the uninterrupted child test actually ran: {stdout}"
+            );
+        }
     }
 
     // Restart on the same journal. The probe completes, and the journal and the fake agree.

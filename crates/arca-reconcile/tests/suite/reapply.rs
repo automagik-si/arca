@@ -1,12 +1,10 @@
 //! An entry that is removed and then put back, and an apply that failed, are both applied again. Runs on the fake Incus through the
 //! real provider.
 
-mod common;
-
+use crate::common::*;
 use arca_kernel::desired::EntryId;
 use arca_providers::incus::RetainedSet;
 use arca_reconcile::Outcome;
-use common::*;
 use serde_json::json;
 
 const ENTRY: &str = "toy-scratch";

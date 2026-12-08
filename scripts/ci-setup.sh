@@ -160,8 +160,8 @@ setup_rust() {
     toolchain || die "the toolchain of rust-toolchain.toml could not be installed"
   fi
   if [ "$mode" = test ]; then
-    if [ "$(cargo-nextest --version 2>/dev/null | awk 'NR == 1 { print $2 }')" != "$NEXTEST_VERSION" ] ||
-      [ "$(type -P cargo-nextest)" != "$CARGO_HOME/bin/cargo-nextest" ]; then
+    if ! type -P cargo-nextest >/dev/null ||
+      [ "$(cargo-nextest --version 2>/dev/null | awk 'NR == 1 { print $2 }')" != "$NEXTEST_VERSION" ]; then
       nextest_init
     fi
     cargo-nextest --version >/dev/null || die "cargo-nextest $NEXTEST_VERSION does not run"

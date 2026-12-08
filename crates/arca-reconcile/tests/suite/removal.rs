@@ -1,15 +1,13 @@
 //! The removal suite, run on the fake Incus through the real provider and the real owner-approval verifier. A toy entry makes one
 //! ACL (class A) and one instance (class B) in a scratch project. Each case is its own test.
 
-mod common;
-
+use crate::common::*;
 use arca_kernel::canon::Digest;
 use arca_kernel::desired::{DesiredStateGate, DocRefusal, EntryId};
 use arca_kernel::journal::{DeletePlan, EffectClass, FileJournal, Journal, JournalSink};
 use arca_kernel::ownership::{IncusKind, ObjectRef};
 use arca_providers::incus::RetainedSet;
 use arca_reconcile::{Outcome, PluginSet, Reconciler};
-use common::*;
 
 const ENTRY: &str = "toy-scratch";
 

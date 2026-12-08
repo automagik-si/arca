@@ -1,10 +1,9 @@
 //! Every refusal the reconciler makes, each with its own test: the gate's refusals, the plugin and config refusals, the retained set,
 //! the approval checks on a run, and a declined plan. Each runs on the fake Incus through the real provider and verifier.
 
-mod common;
-
 use std::collections::BTreeMap;
 
+use crate::common::*;
 use arca_approval::{ApprovalRefusal, ApprovalVerifier, FileNonces, RefuseAll};
 use arca_kernel::KernelError;
 use arca_kernel::canon::Digest;
@@ -18,7 +17,6 @@ use arca_kernel::plugin::{EffectOp, EffectRefusal, Provider};
 use arca_providers::incus::RetainedSet;
 use arca_reconcile::toy::Toy;
 use arca_reconcile::{Outcome, PluginSet, Reconciler};
-use common::*;
 use serde_json::json;
 
 fn toy_entry_id() -> EntryId {

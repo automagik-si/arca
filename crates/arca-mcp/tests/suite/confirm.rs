@@ -3,13 +3,11 @@
 //! that is not a boolean is refused by the params schema. The result each handler answers is checked by the door against
 //! the verb's result schema, so an accepted call is a whole round trip.
 
-mod common;
-
 use std::sync::{Arc, Mutex};
 
+use crate::common::{Scratch, bearer, connect_unix, mint_into, post, rpc, wait_for_socket};
 use arca_api::{Scope, conforms, verb, verbs};
 use arca_mcp::{CallError, Caller, Server, TokenStore, ToolHandler, serve_unix};
-use common::{Scratch, bearer, connect_unix, mint_into, post, rpc, wait_for_socket};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 

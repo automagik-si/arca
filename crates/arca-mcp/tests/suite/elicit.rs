@@ -6,23 +6,21 @@
 //! client answers with a second `POST` that gets `202`, and the stream ends with the call's own reply. `2026-07-28` uses
 //! the multi round-trip pattern: an `input_required` result, answered by sending the call again.
 
-mod common;
-
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::common::{
+    Reply, Scratch, bearer, connect_unix, mint_into, post, post_bytes, rpc, wait_for_socket,
+};
 use arca_api::{Scope, conforms, verb, verbs};
 use arca_mcp::{
     CallError, Caller, PendingPlan, Server, TerminalApprover, TokenStore, ToolHandler, serve_unix,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use common::{
-    Reply, Scratch, bearer, connect_unix, mint_into, post, post_bytes, rpc, wait_for_socket,
-};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 

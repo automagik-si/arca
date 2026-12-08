@@ -2404,6 +2404,7 @@ const RESULT_MESSAGE_MAX: usize = 1024;
 pub struct ActionProposalStore {
     path: PathBuf,
     waiting: Vec<ActionProposal>,
+    compact_after: u64,
 }
 
 /// Why a proposal was not recorded. A refusal is not a kernel failure.
@@ -2432,10 +2433,20 @@ impl ActionProposalStore {
                 Vec::new()
             }
         };
-        let mut store = Self { path, waiting };
+        let mut store = Self {
+            path,
+            waiting,
+            compact_after: MAX_COMPACT_BYTES,
+        };
         store.waiting.retain(|proposal| !proposal.expired(now));
         store.compact();
         store
+    }
+
+    #[cfg(test)]
+    fn with_compact_after(mut self, bytes: u64) -> Self {
+        self.compact_after = bytes;
+        self
     }
 
     /// Writes each waiting import's `Ceph` row again as `row_of` gives it for the import's arguments and the row it shows
@@ -2786,7 +2797,7 @@ impl ActionProposalStore {
     /// Compacts the journal in place once it has outgrown [`MAX_COMPACT_BYTES`]. A failed compaction is logged and the
     /// journal keeps its events, so the next append tries again.
     fn compact_if_large(&mut self) {
-        let large = fs::metadata(&self.path).is_ok_and(|meta| meta.len() > MAX_COMPACT_BYTES);
+        let large = fs::metadata(&self.path).is_ok_and(|meta| meta.len() > self.compact_after);
         if large {
             self.compact();
         }
@@ -3814,7 +3825,13 @@ mod tests {
     fn the_journal_compacts_after_it_passes_its_size_threshold() {
         let dir = Temp::new("threshold");
         let path = dir.0.join(ACTION_PROPOSALS_FILE);
-        let mut store = ActionProposalStore::open(&dir.0, 1_000, None);
+        let default_store = ActionProposalStore::open(&dir.0, 1_000, None);
+        assert_eq!(
+            default_store.compact_after, MAX_COMPACT_BYTES,
+            "production store uses MAX_COMPACT_BYTES"
+        );
+        let threshold = 4 * 1024;
+        let mut store = default_store.with_compact_after(threshold);
         let mut appended = 0u64;
         let mut compacted = false;
         for index in 0..6_000u32 {
@@ -3843,7 +3860,7 @@ mod tests {
             appended = appended.saturating_add(approved.saturating_sub(after));
         }
         assert!(
-            appended > MAX_COMPACT_BYTES / 2,
+            appended > threshold / 2,
             "the journal grew through many appended events"
         );
         assert!(
@@ -3859,6 +3876,15 @@ mod tests {
         for proposal in store.waiting() {
             assert!(text.contains(&proposal.id));
         }
+        let reopened = ActionProposalStore::open(&dir.0, 1_000, None);
+        assert_eq!(
+            reopened.waiting().len(),
+            store.waiting().len(),
+            "reopening after compaction keeps the exact waiting set"
+        );
+        for proposal in store.waiting() {
+            assert!(reopened.get(&proposal.id).is_some());
+        }
     }
 
     #[test]
@@ -3870,6 +3896,7 @@ mod tests {
         let mut store = ActionProposalStore {
             path: path.clone(),
             waiting: Vec::new(),
+            compact_after: MAX_COMPACT_BYTES,
         };
         let fresh = store
             .propose(ActionKind::ServiceCreate, create_args("fresh"), 2_000, None)

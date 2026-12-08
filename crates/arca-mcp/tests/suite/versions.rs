@@ -4,15 +4,13 @@
 //! and none added. What did change for them is pinned here too: `server/discover` answers, and a version the server
 //! does not know is refused.
 
-mod common;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::common::{Reply, Scratch, bearer, connect_unix, mint_into, post, rpc, wait_for_socket};
 use arca_api::{Scope, verbs};
 use arca_mcp::{CallError, Caller, Server, TokenStore, ToolHandler, serve_unix};
-use common::{Reply, Scratch, bearer, connect_unix, mint_into, post, rpc, wait_for_socket};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 

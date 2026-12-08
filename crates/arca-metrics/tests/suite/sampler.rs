@@ -588,10 +588,55 @@ fn history_is_the_window_before_the_latest_sample() {
 
 #[test]
 fn the_ring_keeps_sixty_minutes_of_five_second_samples() {
+    struct StaticIncus;
+    impl arca_incus::IncusRead for StaticIncus {
+        fn get(&self, path: &str) -> Result<Value, arca_incus::IncusError> {
+            match path {
+                INSTANCES => Ok(json!([
+                    { "name": "a1", "project": "apps", "status": "Running" },
+                    { "name": "a2", "project": "apps", "status": "Stopped" },
+                    { "name": "b1", "project": "svc", "status": "Running" }
+                ])),
+                POOLS => Ok(json!([
+                    {
+                        "name": "default",
+                        "resources": {
+                            "space": { "used": 1_073_741_824u64, "total": 10_737_418_240u64 },
+                            "inodes": { "used": 1200, "total": 1_048_576 }
+                        }
+                    }
+                ])),
+                STATE_A1 | STATE_B1 => Ok(json!({})),
+                "/1.0/resources" => Ok(json!({})),
+                _ => Err(arca_incus::IncusError::Status {
+                    code: 404,
+                    message: "not found".to_string(),
+                }),
+            }
+        }
+
+        fn get_within(
+            &self,
+            path: &str,
+            _timeout: std::time::Duration,
+        ) -> Result<Value, arca_incus::IncusError> {
+            self.get(path)
+        }
+    }
+
     let scratch = Scratch::new("ring");
     write_first_tree(scratch.path());
-    let fake = FakeIncus::start(scratch.path(), fake_state()).expect("start the fake Incus");
-    let mut sampler = sampler_for(scratch.path(), fake.socket(), &[], 5_000, 60);
+    let cfg = SamplerConfig {
+        proc_root: scratch.path().join("proc"),
+        sys_root: scratch.path().join("sys"),
+        pools: Vec::new(),
+        interval_ms: 5_000,
+        history_minutes: 60,
+        incus_local: true,
+        mode_retry: None,
+    };
+    let mut sampler = Sampler::new(cfg, StaticIncus)
+        .with_nvidia(std::sync::Arc::new(arca_metrics::FakeNvidia::default()));
     // 730 samples at 5 s: the ring keeps 60 * 60000 / 5000 = 720, the first 10 are gone.
     for i in 0..730u64 {
         sampler.sample(i * 5_000);
