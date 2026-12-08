@@ -584,4 +584,182 @@ mod tests {
         assert_eq!(launcher.kind(), Some("incus"));
         assert_eq!(AnyLauncher::Incus(Box::new(launcher)).kind(), Some("incus"));
     }
+
+    #[test]
+    fn guest_script_resets_umask_for_runner_session() {
+        use std::fs;
+        use std::io::Write as _;
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        use std::process::{Command, Stdio};
+
+        // Top-level script stays restrictive (077) before creating $OUT so root logs and archives stay 0700/0600.
+        let umask_077 = GUEST_SCRIPT
+            .find("\numask 077\n")
+            .expect("top-level umask 077");
+        let mkdir_out = GUEST_SCRIPT
+            .find("\nmkdir -p \"$OUT\"\n")
+            .expect("mkdir -p \"$OUT\"");
+        assert!(
+            umask_077 < mkdir_out,
+            "top-level umask 077 must precede mkdir -p \"$OUT\""
+        );
+
+        // Extract the single-quoted command passed to `runuser -l "$RUNNER_USER" ... -c '...'`.
+        let runuser_start = GUEST_SCRIPT
+            .find("runuser -l \"$RUNNER_USER\"")
+            .expect("runuser invocation");
+        let journald_restart = GUEST_SCRIPT
+            .find("\nsystemctl restart systemd-journald.service >/dev/null 2>&1 || true\n")
+            .expect("systemd-journald.service restart");
+        assert!(
+            journald_restart < runuser_start,
+            "systemd-journald.service restart must precede runuser invocation"
+        );
+        let after_runuser = &GUEST_SCRIPT[runuser_start..];
+        let cmd_start = after_runuser
+            .find("-c '")
+            .expect("single-quoted -c command")
+            + "-c '".len();
+        let rest = &after_runuser[cmd_start..];
+        let cmd_end = rest.find('\'').expect("closing quote for -c command");
+        let runner_cmd = &rest[..cmd_end];
+
+        assert!(
+            runner_cmd.starts_with("umask 022;"),
+            "runuser -c command must reset umask to 022 first, got: {runner_cmd:?}"
+        );
+        // Outer script must not relax umask outside the runuser command.
+        assert_eq!(
+            GUEST_SCRIPT.matches("umask 022").count(),
+            1,
+            "umask 022 must appear only inside the runuser command"
+        );
+
+        // Syntax-check the entire guest script with bash -n.
+        let mut syntax = Command::new("bash")
+            .env_remove("BASH_ENV")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn bash -n");
+        syntax
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(GUEST_SCRIPT.as_bytes())
+            .expect("write script to bash -n");
+        let syntax_out = syntax.wait_with_output().expect("wait bash -n");
+        assert!(
+            syntax_out.status.success(),
+            "bash -n failed: {}",
+            String::from_utf8_lossy(&syntax_out.stderr)
+        );
+
+        struct TempDirGuard {
+            path: std::path::PathBuf,
+            cleaned: bool,
+        }
+
+        impl TempDirGuard {
+            fn new(prefix: &str) -> Self {
+                let base = std::env::temp_dir();
+                for _ in 0..32 {
+                    let mut rand_bytes = [0u8; 8];
+                    getrandom::fill(&mut rand_bytes).expect("random");
+                    let path = base.join(format!(
+                        "{prefix}-{}-{:016x}",
+                        std::process::id(),
+                        u64::from_le_bytes(rand_bytes)
+                    ));
+                    match fs::DirBuilder::new().mode(0o700).create(&path) {
+                        Ok(()) => {
+                            return Self {
+                                path,
+                                cleaned: false,
+                            };
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => panic!("create temp dir {}: {err}", path.display()),
+                    }
+                }
+                panic!("failed to create unique temp dir after 32 attempts");
+            }
+
+            fn path(&self) -> &std::path::Path {
+                &self.path
+            }
+
+            fn close(mut self) -> std::io::Result<()> {
+                self.cleaned = true;
+                fs::remove_dir_all(&self.path)
+            }
+        }
+
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                if !self.cleaned {
+                    let _ = fs::remove_dir_all(&self.path);
+                }
+            }
+        }
+
+        // Run the extracted runuser command in a subshell under outer umask 077 against a stub Runner.Listener.
+        let temp_dir = TempDirGuard::new("arca-guest-umask");
+        let dir = temp_dir.path();
+        let bin_dir = dir.join("bin");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&bin_dir)
+            .expect("create stub runner bin dir");
+        let listener = bin_dir.join("Runner.Listener");
+        fs::write(
+            &listener,
+            "#!/bin/bash\numask > \"$ARCA_RUNNER_DIR/runner.umask\"\n: > \"$ARCA_RUNNER_DIR/runner.file\"\n",
+        )
+        .expect("write stub Runner.Listener");
+        fs::set_permissions(&listener, fs::Permissions::from_mode(0o755))
+            .expect("chmod Runner.Listener");
+
+        let subshell = Command::new("bash")
+            .env_remove("BASH_ENV")
+            .arg("-c")
+            .arg(
+                "unset BASH_ENV\n\
+                 umask 077\n\
+                 umask > \"$1/outer.before\"\n\
+                 ARCA_RUNNER_DIR=\"$1\" bash -c \"$2\"\n\
+                 umask > \"$1/outer.after\"\n\
+                 : > \"$1/outer.file\"\n",
+            )
+            .arg("_")
+            .arg(dir)
+            .arg(runner_cmd)
+            .output()
+            .expect("run umask subshell");
+
+        let outer_before = fs::read_to_string(dir.join("outer.before")).unwrap_or_default();
+        let runner_umask = fs::read_to_string(dir.join("runner.umask")).unwrap_or_default();
+        let outer_after = fs::read_to_string(dir.join("outer.after")).unwrap_or_default();
+        let runner_mode = fs::metadata(dir.join("runner.file"))
+            .map(|m| m.permissions().mode() & 0o777)
+            .ok();
+        let outer_mode = fs::metadata(dir.join("outer.file"))
+            .map(|m| m.permissions().mode() & 0o777)
+            .ok();
+
+        assert!(
+            subshell.status.success(),
+            "subshell failed: {}",
+            String::from_utf8_lossy(&subshell.stderr)
+        );
+        assert_eq!(outer_before.trim(), "0077");
+        assert_eq!(runner_umask.trim(), "0022");
+        assert_eq!(outer_after.trim(), "0077");
+        assert_eq!(runner_mode, Some(0o644));
+        assert_eq!(outer_mode, Some(0o600));
+
+        temp_dir.close().expect("remove stub runner temp dir");
+    }
 }

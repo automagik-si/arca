@@ -48,6 +48,8 @@ finish() {
 : >"$OUT/runner.log"
 # The image's own one-job service would wait for ever for a configuration that never comes its way.
 systemctl stop arca-runner.service >/dev/null 2>&1 || true
+# Restart journald so it picks up the fresh /etc/machine-id written after a snapshot restore.
+systemctl restart systemd-journald.service >/dev/null 2>&1 || true
 
 if [ ! -s "$JIT_FILE" ]; then
   say "no runner configuration at $JIT_FILE"
@@ -68,10 +70,11 @@ tries=0 updates=0
 while :; do
   say "runner starting"
   # The folder reaches the login shell as a variable, never spliced into the command, so any path works.
+  # Reset the outer script's umask 077 inside the runner session so job steps see 0022, matching GitHub-hosted runners.
   # shellcheck disable=SC2016 # the login shell expands it
   ACTIONS_RUNNER_INPUT_JITCONFIG="$jit" ARCA_RUNNER_DIR="$RUNNER_DIR" runuser -l "$RUNNER_USER" \
     -w ACTIONS_RUNNER_INPUT_JITCONFIG,ARCA_RUNNER_DIR \
-    -c 'set -a; [ -r /etc/environment ] && . /etc/environment; set +a
+    -c 'umask 022; set -a; [ -r /etc/environment ] && . /etc/environment; set +a
         cd "$ARCA_RUNNER_DIR" && exec ./bin/Runner.Listener run' >>"$OUT/runner.log" 2>&1
   code=$?
   say "runner exited $code"
