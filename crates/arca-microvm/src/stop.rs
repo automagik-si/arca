@@ -79,7 +79,10 @@ impl Workspace<'_> {
             .helper
             .run(&Command::Workspace(WorkspaceCommand::Kill(self.id.into())))?;
         match answer.trim() {
-            "true" => Ok(StopOutcome::Killed),
+            "true" => {
+                self.wait_for_exit()?;
+                Ok(StopOutcome::Killed)
+            }
             "false" => Ok(StopOutcome::Firecracker),
             _ => Err(LaunchError("invalid workspace kill response".into())),
         }
@@ -103,6 +106,7 @@ mod tests {
 
     enum WaitResult {
         Exited,
+        ExitsAfterKill,
         TimedOut,
         Failed,
     }
@@ -125,12 +129,13 @@ mod tests {
                 "kill" => {
                     calls.push("kill");
                     assert!(*running);
-                    *running = false;
                     Ok("true".into())
                 }
                 "clean" => {
                     calls.push("clean");
-                    assert!(!*running);
+                    if *running {
+                        return Err(LaunchError("workspace test-id is still running".into()));
+                    }
                     Ok(String::new())
                 }
                 _ => panic!("unexpected helper command: {args:?}"),
@@ -141,14 +146,15 @@ mod tests {
             assert_eq!(id, "test-id");
             let mut state = self.state.lock().unwrap();
             let (running, calls) = &mut *state;
+            let killed = calls.contains(&"kill");
             calls.push("wait");
-            match self.wait_result {
-                WaitResult::Exited => {
+            match (&self.wait_result, killed) {
+                (WaitResult::Exited, _) | (WaitResult::ExitsAfterKill, true) => {
                     *running = false;
                     Ok(true)
                 }
-                WaitResult::TimedOut => Ok(false),
-                WaitResult::Failed => Err(LaunchError("could not read cgroup.procs".into())),
+                (WaitResult::TimedOut | WaitResult::ExitsAfterKill, _) => Ok(false),
+                (WaitResult::Failed, _) => Err(LaunchError("could not read cgroup.procs".into())),
             }
         }
     }
@@ -276,12 +282,24 @@ mod tests {
     }
 
     #[test]
-    fn graceful_timeout_kills_then_cleans() {
+    fn graceful_timeout_kills_and_waits_for_exit_before_cleanup() {
+        assert_fallback(
+            GuestReply::Refuses,
+            WaitResult::ExitsAfterKill,
+            Ok(StopOutcome::Killed),
+            &["guest refused", "graceful", "wait", "kill", "wait", "clean"],
+        );
+    }
+
+    #[test]
+    fn cleanup_refuses_a_workspace_still_running_after_kill_and_wait() {
         assert_fallback(
             GuestReply::Refuses,
             WaitResult::TimedOut,
-            Ok(StopOutcome::Killed),
-            &["guest refused", "graceful", "wait", "kill", "clean"],
+            Err(
+                "sent SIGKILL to Firecracker; workspace cleanup failed: workspace test-id is still running",
+            ),
+            &["guest refused", "graceful", "wait", "kill", "wait", "clean"],
         );
     }
 

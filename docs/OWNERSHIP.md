@@ -1380,7 +1380,9 @@ state without a new approval. It uses the workspace's service ID to match action
 the same per-workspace lock as the instance verbs. An explicit Stop takes precedence over a prior boot.
 Before a cold boot, helper cleanup refuses a populated cgroup and preserves the workspace's data volume.
 Source: `scoped_entries`, `scoped_rows` and `tenant_arg` in `crates/arca/src/tenants.rs`; `ServiceHandler::call` and
-`PostgresHandler::call` (the refusal) in `crates/arca/src/handlers.rs`; `Kernel::remove_service_spent` in `crates/arca/src/kernel.rs`.
+`PostgresHandler::call` (the refusal) in `crates/arca/src/handlers.rs`; `Kernel::remove_service_spent` in `crates/arca/src/kernel.rs`;
+`InstanceLifecycle::recover_workspaces` in `crates/arca/src/lifecycle.rs` and `workspace::intended_running` in
+`crates/arca/src/workspace.rs`.
 Tests `each_side_sees_and_changes_only_its_own_services`, `a_link_joins_two_services_of_one_tenant_and_opens_one_port`
 and `the_database_verbs_refuse_a_tenant_and_name_the_service_route` in
 `crates/arca/tests/tenants/isolation.rs`, `usage_reports_what_each_instance_is_allowed_and_the_instance_verbs_act_in_one_tenant`
