@@ -500,6 +500,10 @@ async fn three_members_mesh_tickets_allow_guest_to_guest_forwarding() {
 #[tokio::test]
 async fn offline_member_startup_catches_joins_and_removals_without_resurrection() {
     timeout(Duration::from_secs(60), async {
+        // Offline local peers drop UDP on loopback until the per-peer exchange timeout fires;
+        // live loopback exchanges finish in milliseconds, so 750 ms gives wide headroom while
+        // keeping offline-peer syncs fast.
+        let peer_timeout = Duration::from_millis(750);
         let (a, b, c, d) = (Temp::new(), Temp::new(), Temp::new(), Temp::new());
         let echo_task = tokio::spawn(echo(UnixListener::bind(a.0.join("echo.sock")).unwrap()));
         let first = node(&a, "first", true).await;
@@ -512,9 +516,9 @@ async fn offline_member_startup_catches_joins_and_removals_without_resurrection(
         paired(&a, &first, &third).await;
         let fourth = node(&d, "fourth", false).await;
         // Explicit exchanges finish asynchronous startup catch-up deterministically.
-        fourth.sync_peers().await.unwrap();
-        second.sync_peers().await.unwrap();
-        third.sync_peers().await.unwrap();
+        fourth.sync_peers_within(peer_timeout).await.unwrap();
+        second.sync_peers_within(peer_timeout).await.unwrap();
+        third.sync_peers_within(peer_timeout).await.unwrap();
         assert_members(&d, &[&first, &second, &third]);
         assert_members(&b, &[&first, &third, &fourth]);
         assert_members(&c, &[&first, &second, &fourth]);
@@ -536,8 +540,8 @@ async fn offline_member_startup_catches_joins_and_removals_without_resurrection(
         );
         assert!(connection.closed().await.to_string().contains("not paired"));
         assert!(recv.read_exact(&mut bytes).await.is_err());
-        first.sync_peers().await.unwrap();
-        third.sync_peers().await.unwrap();
+        first.sync_peers_within(peer_timeout).await.unwrap();
+        third.sync_peers_within(peer_timeout).await.unwrap();
         assert!(
             !c.state()
                 .peers()
@@ -546,16 +550,16 @@ async fn offline_member_startup_catches_joins_and_removals_without_resurrection(
                 .any(|p| p.name == "second")
         );
         let fourth = node(&d, "fourth", false).await;
-        fourth.sync_peers().await.unwrap();
+        fourth.sync_peers_within(peer_timeout).await.unwrap();
         assert_members(&d, &[&first, &third]);
         assert!(fs::read(d.0.join("removed.json")).unwrap().len() > 2);
         // A removed member cannot use an old snapshot to reintroduce itself.
-        second.sync_peers().await.unwrap();
-        fourth.sync_peers().await.unwrap();
+        second.sync_peers_within(peer_timeout).await.unwrap();
+        fourth.sync_peers_within(peer_timeout).await.unwrap();
         assert_members(&d, &[&first, &third]);
         fourth.shutdown().await;
         let fourth = node(&d, "fourth", false).await;
-        fourth.sync_peers().await.unwrap();
+        fourth.sync_peers_within(peer_timeout).await.unwrap();
         assert_members(&d, &[&first, &third]);
         first.shutdown().await;
         second.shutdown().await;
@@ -570,6 +574,7 @@ async fn offline_member_startup_catches_joins_and_removals_without_resurrection(
 #[tokio::test]
 async fn mesh_introductions_cross_a_member_that_is_not_the_pairing_host() {
     timeout(Duration::from_secs(80), async {
+        let peer_timeout = Duration::from_millis(750);
         let (a, b, c, d) = (Temp::new(), Temp::new(), Temp::new(), Temp::new());
         let second = node(&b, "second", false).await;
         let third = node(&c, "third", false).await;
@@ -579,7 +584,7 @@ async fn mesh_introductions_cross_a_member_that_is_not_the_pairing_host() {
         let fourth = node(&d, "fourth", false).await;
         paired(&a, &first, &fourth).await;
         paired(&a, &first, &second).await;
-        second.sync_peers().await.unwrap();
+        second.sync_peers_within(peer_timeout).await.unwrap();
         assert!(
             b.state()
                 .peers()
@@ -597,7 +602,7 @@ async fn mesh_introductions_cross_a_member_that_is_not_the_pairing_host() {
             second.endpoint().id().to_string()
         );
         let third = node(&c, "third", false).await;
-        third.sync_peers().await.unwrap();
+        third.sync_peers_within(peer_timeout).await.unwrap();
         let peers = c.state().peers().unwrap();
         assert_eq!(peers.len(), 3);
         for name in ["first", "second", "fourth"] {

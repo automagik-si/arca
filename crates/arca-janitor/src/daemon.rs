@@ -176,7 +176,7 @@ impl Daemon {
                 .name("janitor-accept".into())
                 .spawn(move || {
                     for stream in listener.incoming() {
-                        if inner.stop.load(Ordering::Relaxed) {
+                        if inner.stop.load(Ordering::Acquire) {
                             break;
                         }
                         if let Ok(stream) = stream {
@@ -223,11 +223,16 @@ impl Inner {
     }
 
     fn shutdown(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(r) = lock(&self.running).as_ref() {
-            r.cancel.store(true, Ordering::Relaxed);
+        // Hold the queue lock while publishing `stop` so `work()` cannot observe `stop == false`
+        // and then enter `wake.wait(queue)` after `notify_all()` has already fired.
+        {
+            let _queue = lock(&self.queue);
+            self.stop.store(true, Ordering::Release);
+            self.wake.notify_all();
         }
-        self.wake.notify_all();
+        if let Some(r) = lock(&self.running).as_ref() {
+            r.cancel.store(true, Ordering::Release);
+        }
         // Wake the accept loop.
         let _ = UnixStream::connect(&self.opts.socket);
     }
@@ -325,7 +330,7 @@ impl Inner {
     }
 
     fn submit(&self, params: JobParams, budget_min: Option<u64>) -> Response {
-        if self.stop.load(Ordering::Relaxed) {
+        if self.stop.load(Ordering::Acquire) {
             return Response::err("the daemon is stopping");
         }
         let p = &self.opts.priority;
@@ -396,7 +401,7 @@ impl Inner {
             let id = {
                 let mut queue = lock(&self.queue);
                 loop {
-                    if self.stop.load(Ordering::Relaxed) {
+                    if self.stop.load(Ordering::Acquire) {
                         return;
                     }
                     if let Some(id) = queue.pop_front() {

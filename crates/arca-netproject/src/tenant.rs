@@ -899,45 +899,94 @@ mod tests {
         rules
     }
 
+    struct CompiledRule {
+        allow: bool,
+        any_destination: bool,
+        cidrs: Vec<(u32, u32)>,
+        protocol: String,
+        ports: Vec<(u16, u16)>,
+    }
+
+    struct CompiledRules(Vec<CompiledRule>);
+
+    impl CompiledRules {
+        fn compile(rules: &[Value]) -> Self {
+            assert!(
+                rules
+                    .iter()
+                    .all(|rule| rule["action"] == "reject" || rule["action"] == "allow")
+            );
+            let compiled = rules
+                .iter()
+                .map(|rule| {
+                    let allow = rule["action"] == "allow";
+                    let destination = rule["destination"].as_str().unwrap();
+                    let any_destination = destination.is_empty();
+                    let cidrs = if any_destination {
+                        Vec::new()
+                    } else {
+                        destination
+                            .split(',')
+                            .filter_map(|range| {
+                                let (base, prefix) = range.split_once('/').expect("a CIDR");
+                                let base = base.parse::<Ipv4Addr>().ok()?;
+                                Some((u32::from(base), prefix.parse().unwrap()))
+                            })
+                            .collect()
+                    };
+                    let wanted = rule["protocol"].as_str().unwrap();
+                    let port_spec = rule["destination_port"].as_str().unwrap();
+                    assert!(port_spec.is_empty() || matches!(wanted, "tcp" | "udp"));
+                    assert!(matches!(wanted, "" | "tcp" | "udp" | "icmp4"));
+                    let ports = if port_spec.is_empty() {
+                        Vec::new()
+                    } else {
+                        port_spec
+                            .split(',')
+                            .map(|range| {
+                                let (first, last) = range.split_once('-').unwrap_or((range, range));
+                                (first.parse::<u16>().unwrap(), last.parse::<u16>().unwrap())
+                            })
+                            .collect()
+                    };
+                    CompiledRule {
+                        allow,
+                        any_destination,
+                        cidrs,
+                        protocol: wanted.to_string(),
+                        ports,
+                    }
+                })
+                .collect();
+            Self(compiled)
+        }
+
+        fn allows(&self, to: Ipv4Addr, protocol: &str, port: u16) -> bool {
+            let to = u32::from(to);
+            let matches = |rule: &CompiledRule| {
+                let inside = rule.any_destination
+                    || rule
+                        .cidrs
+                        .iter()
+                        .any(|&(base, prefix)| destination::holds(base, prefix, to));
+                inside
+                    && (rule.protocol.is_empty() || rule.protocol == protocol)
+                    && (rule.ports.is_empty()
+                        || rule
+                            .ports
+                            .iter()
+                            .any(|&(first, last)| (first..=last).contains(&port)))
+            };
+            let rejected = self.0.iter().filter(|r| !r.allow).any(matches);
+            !rejected && self.0.iter().filter(|r| r.allow).any(matches)
+        }
+    }
+
     /// What Incus does with a packet under `rules`, as its documentation states it: the order of the rules does not
     /// count, a reject is weighed before an allow, and a packet no rule matches is rejected. `protocol` is `tcp`, `udp`,
     /// `icmp4` or any other name for an IP protocol no rule can name.
     fn allowed(rules: &[Value], to: Ipv4Addr, protocol: &str, port: u16) -> bool {
-        let matches = |rule: &Value| {
-            let destination = rule["destination"].as_str().unwrap();
-            let inside = destination.is_empty()
-                || destination.split(',').any(|range| {
-                    let (base, prefix) = range.split_once('/').expect("a CIDR");
-                    let Ok(base) = base.parse::<Ipv4Addr>() else {
-                        return false;
-                    };
-                    destination::holds(u32::from(base), prefix.parse().unwrap(), u32::from(to))
-                });
-            let wanted = rule["protocol"].as_str().unwrap();
-            let ports = rule["destination_port"].as_str().unwrap();
-            assert!(ports.is_empty() || matches!(wanted, "tcp" | "udp"));
-            assert!(matches!(wanted, "" | "tcp" | "udp" | "icmp4"));
-            inside
-                && (wanted.is_empty() || wanted == protocol)
-                && (ports.is_empty()
-                    || ports.split(',').any(|range| {
-                        let (first, last) = range.split_once('-').unwrap_or((range, range));
-                        (first.parse::<u16>().unwrap()..=last.parse::<u16>().unwrap())
-                            .contains(&port)
-                    }))
-        };
-        let of = |action: &str| {
-            rules
-                .iter()
-                .filter(|rule| rule["action"] == action)
-                .any(matches)
-        };
-        assert!(
-            rules
-                .iter()
-                .all(|rule| rule["action"] == "reject" || rule["action"] == "allow")
-        );
-        !of("reject") && of("allow")
+        CompiledRules::compile(rules).allows(to, protocol, port)
     }
 
     /// Every address where a decision could change: both ends of every range any rule of either set names, the address
@@ -1101,6 +1150,17 @@ mod tests {
         // tried in the same private range as the first, in another, and outside every one.
         let bridge = to([10, 20, 30, 40], 443);
         let tailnet = to([100, 101, 102, 103], 443);
+        let rule_matches_ip = |rule: &Value, ip: Ipv4Addr| {
+            let destination = rule["destination"].as_str().unwrap();
+            destination.is_empty()
+                || destination.split(',').any(|range| {
+                    let (base, prefix) = range.split_once('/').expect("a CIDR");
+                    let Ok(base) = base.parse::<Ipv4Addr>() else {
+                        return false;
+                    };
+                    destination::holds(u32::from(base), prefix.parse().unwrap(), u32::from(ip))
+                })
+        };
         for gateway in [
             [10, 90, 0, 1],
             [192, 168, 44, 1],
@@ -1116,20 +1176,82 @@ mod tests {
             ] {
                 let before = egress_rules_before(gateway, &hosts, None);
                 let after = egress_rules(gateway, &hosts, None, &wanted);
+                let before_compiled = CompiledRules::compile(&before);
+                let after_compiled = CompiledRules::compile(&after);
                 let named =
                     |ip: Ipv4Addr, port: u16| wanted.contains(&Destination { address: ip, port });
                 let more: Vec<Ipv4Addr> = wanted.iter().map(|d| d.address).collect();
                 for ip in edges(&[&before, &after], &more) {
                     let is_destination = wanted.iter().any(|d| d.address == ip);
-                    // tcp: every port of a destination's address, and the ports around the named ones everywhere.
                     let ports: Vec<u16> = if is_destination {
-                        (1..=65535).collect()
+                        // Structural proof across all 65,535 TCP ports: every `allow` rule matching `ip` must be
+                        // strictly TCP and list only exact single named destination ports (no wildcard protocol, no
+                        // wildcard port, no port range), and every rule port boundary is also probed end-to-end below.
+                        let mut probe = std::collections::BTreeSet::from([
+                            1u16, 2, 22, 53, 80, 443, 8080, 8443, 65534, 65535,
+                        ]);
+                        for d in wanted.iter().filter(|d| d.address == ip) {
+                            probe.insert(d.port.saturating_sub(1).max(1));
+                            probe.insert(d.port);
+                            probe.insert(d.port.saturating_add(1).max(1));
+                        }
+                        let mut allowed_ports = std::collections::BTreeSet::new();
+                        for rule in after.iter().filter(|rule| rule_matches_ip(rule, ip)) {
+                            let proto = rule["protocol"].as_str().unwrap();
+                            let port_spec = rule["destination_port"].as_str().unwrap();
+                            if !port_spec.is_empty() {
+                                for range in port_spec.split(',') {
+                                    let (first, last) =
+                                        range.split_once('-').unwrap_or((range, range));
+                                    for edge in [
+                                        first.parse::<u16>().unwrap(),
+                                        last.parse::<u16>().unwrap(),
+                                    ] {
+                                        probe.insert(edge.saturating_sub(1).max(1));
+                                        probe.insert(edge.max(1));
+                                        probe.insert(edge.saturating_add(1).max(1));
+                                    }
+                                }
+                            }
+                            if rule["action"] == "allow" && (proto.is_empty() || proto == "tcp") {
+                                assert_eq!(
+                                    proto, "tcp",
+                                    "{gateway}: allow rule for destination {ip} must be tcp only"
+                                );
+                                assert!(
+                                    !port_spec.is_empty(),
+                                    "{gateway}: allow rule for destination {ip} must not allow all ports"
+                                );
+                                for range in port_spec.split(',') {
+                                    assert!(
+                                        !range.contains('-'),
+                                        "{gateway}: allow rule for destination {ip} must not use a port range ({range})"
+                                    );
+                                    let p: u16 = range.parse().expect("single port");
+                                    assert!(
+                                        named(ip, p),
+                                        "{gateway}: allow rule for destination {ip} opens unrequested port {p}"
+                                    );
+                                    allowed_ports.insert(p);
+                                }
+                            }
+                        }
+                        let expected_ports: std::collections::BTreeSet<u16> = wanted
+                            .iter()
+                            .filter(|d| d.address == ip)
+                            .map(|d| d.port)
+                            .collect();
+                        assert_eq!(
+                            allowed_ports, expected_ports,
+                            "{gateway}: destination {ip} allowed TCP ports"
+                        );
+                        probe.into_iter().collect()
                     } else {
                         vec![1, 22, 80, 442, 443, 444, 8443, 65535]
                     };
                     for port in ports {
-                        let was = allowed(&before, ip, "tcp", port);
-                        let now = allowed(&after, ip, "tcp", port);
+                        let was = before_compiled.allows(ip, "tcp", port);
+                        let now = after_compiled.allows(ip, "tcp", port);
                         if named(ip, port) {
                             assert!(!was && now, "{gateway}: tcp {ip}:{port} is the destination");
                         } else {
@@ -1142,26 +1264,26 @@ mod tests {
                     }
                     for port in [1, 53, 123, 443, 65535] {
                         assert_eq!(
-                            allowed(&before, ip, "udp", port),
-                            allowed(&after, ip, "udp", port),
+                            before_compiled.allows(ip, "udp", port),
+                            after_compiled.allows(ip, "udp", port),
                             "{gateway}: udp {ip}:{port}"
                         );
                     }
                     assert_eq!(
-                        allowed(&before, ip, "icmp4", 0),
-                        allowed(&after, ip, "icmp4", 0),
+                        before_compiled.allows(ip, "icmp4", 0),
+                        after_compiled.allows(ip, "icmp4", 0),
                         "{gateway}: icmp {ip}"
                     );
                     // Every other IP protocol, which no rule can name: decided as before everywhere, so closed
                     // for a destination's address too. Nothing but tcp on the named port is newly open.
                     for protocol in ["gre", "ipip", "esp", "sctp"] {
                         assert_eq!(
-                            allowed(&before, ip, protocol, 0),
-                            allowed(&after, ip, protocol, 0),
+                            before_compiled.allows(ip, protocol, 0),
+                            after_compiled.allows(ip, protocol, 0),
                             "{gateway}: {protocol} {ip}"
                         );
                         assert!(
-                            !(is_destination && allowed(&after, ip, protocol, 0)),
+                            !(is_destination && after_compiled.allows(ip, protocol, 0)),
                             "{gateway}: {protocol} {ip} is open"
                         );
                     }

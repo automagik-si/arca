@@ -3110,65 +3110,120 @@ const REFUSED: [(&str, &str); 60] = [
     ("a tag in a line", "CHANGELOG.md gains a line with a <"),
 ];
 
+fn assert_publish_refused(twist: &str, words: &str) {
+    let lab = Lab::new("twist");
+    let before = lab.remote(&["rev-parse", "dev"]);
+    lab.hand_over("0.8.0", twist);
+    let (_, check) = lab.check("cut", "0.8.0");
+    assert_eq!(check.code, Some(1), "{twist} is refused: {}", check.said);
+    let errors: Vec<&str> = check
+        .said
+        .lines()
+        .filter(|line| line.starts_with("::error::"))
+        .collect();
+    assert!(
+        errors.last().is_some_and(|line| line.contains(words)),
+        "{twist} is caught by its own check ({words}), not: {}",
+        check.said
+    );
+    assert!(!check.outputs.contains_key("commit"), "{twist}");
+    assert_eq!(lab.remote(&["rev-parse", "dev"]), before, "{twist}");
+    assert!(!lab.remote_has_tag("v0.8.0"), "{twist}");
+}
+
+const REFUSED_SHARDS: usize = 8;
+
+fn assert_refused_shard(shard: usize) {
+    for &(twist, words) in REFUSED.iter().skip(shard).step_by(REFUSED_SHARDS) {
+        assert_publish_refused(twist, words);
+    }
+}
+
+fn assert_node_package_refused(package: &str) {
+    for (twist, words) in [
+        (
+            "a file turned into a submodule entry",
+            "changes a file's kind or mode",
+        ),
+        (
+            "a manifest left at the old version",
+            "does not change exactly the eight files",
+        ),
+        (
+            "a lock left at the old version",
+            "does not change exactly the eight files",
+        ),
+    ] {
+        assert_publish_refused(&format!("{package}: {twist}"), words);
+    }
+    assert_publish_refused(
+        &format!("{package}: a script changed"),
+        &format!("{package}/package.json changes something other than its version line"),
+    );
+    for twist in [
+        "an integrity changed",
+        "a resolved address changed",
+        "a dependency's lock version",
+    ] {
+        assert_publish_refused(
+            &format!("{package}: {twist}"),
+            &format!(
+                "{package}/package-lock.json changes something other than its two version lines"
+            ),
+        );
+    }
+}
+
 #[test]
-fn the_publishing_job_refuses_what_is_not_exactly_a_release_and_says_which_check() {
-    let refused = |twist: &str, words: &str| {
-        let lab = Lab::new("twist");
-        let before = lab.remote(&["rev-parse", "dev"]);
-        lab.hand_over("0.8.0", twist);
-        let (_, check) = lab.check("cut", "0.8.0");
-        assert_eq!(check.code, Some(1), "{twist} is refused: {}", check.said);
-        let errors: Vec<&str> = check
-            .said
-            .lines()
-            .filter(|line| line.starts_with("::error::"))
-            .collect();
-        assert!(
-            errors.last().is_some_and(|line| line.contains(words)),
-            "{twist} is caught by its own check ({words}), not: {}",
-            check.said
-        );
-        assert!(!check.outputs.contains_key("commit"), "{twist}");
-        assert_eq!(lab.remote(&["rev-parse", "dev"]), before, "{twist}");
-        assert!(!lab.remote_has_tag("v0.8.0"), "{twist}");
-    };
-    for (twist, words) in REFUSED {
-        refused(twist, words);
-    }
-    for (package, _) in NODE_PACKAGES {
-        for (twist, words) in [
-            (
-                "a file turned into a submodule entry",
-                "changes a file's kind or mode",
-            ),
-            (
-                "a manifest left at the old version",
-                "does not change exactly the eight files",
-            ),
-            (
-                "a lock left at the old version",
-                "does not change exactly the eight files",
-            ),
-        ] {
-            refused(&format!("{package}: {twist}"), words);
-        }
-        refused(
-            &format!("{package}: a script changed"),
-            &format!("{package}/package.json changes something other than its version line"),
-        );
-        for twist in [
-            "an integrity changed",
-            "a resolved address changed",
-            "a dependency's lock version",
-        ] {
-            refused(
-                &format!("{package}: {twist}"),
-                &format!(
-                    "{package}/package-lock.json changes something other than its two version lines"
-                ),
-            );
-        }
-    }
+fn the_publishing_job_refuses_handover_twists_shard_1() {
+    assert_refused_shard(0);
+}
+
+#[test]
+fn the_publishing_job_refuses_handover_twists_shard_2() {
+    assert_refused_shard(1);
+}
+
+#[test]
+fn the_publishing_job_refuses_handover_twists_shard_3() {
+    assert_refused_shard(2);
+}
+
+#[test]
+fn the_publishing_job_refuses_handover_twists_shard_4() {
+    assert_refused_shard(3);
+}
+
+#[test]
+fn the_publishing_job_refuses_handover_twists_shard_5() {
+    assert_refused_shard(4);
+}
+
+#[test]
+fn the_publishing_job_refuses_handover_twists_shard_6() {
+    assert_refused_shard(5);
+}
+
+#[test]
+fn the_publishing_job_refuses_handover_twists_shard_7() {
+    assert_refused_shard(6);
+}
+
+#[test]
+fn the_publishing_job_refuses_handover_twists_shard_8() {
+    assert_refused_shard(7);
+}
+
+const _: () = assert!(NODE_PACKAGES.len() == 2);
+
+#[test]
+fn the_publishing_job_refuses_node_package_twists_arca_ui() {
+    assert_node_package_refused(NODE_PACKAGES[0].0);
+}
+
+#[test]
+fn the_publishing_job_refuses_node_package_twists_arca_dsh() {
+    assert_node_package_refused(NODE_PACKAGES[1].0);
 }
 
 #[test]

@@ -30,11 +30,14 @@ pub(crate) async fn receive(
     Ok(changed)
 }
 
+pub(crate) const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn exchange(
     endpoint: Endpoint,
     state: State,
     named: Hints,
     peer: crate::Peer,
+    peer_timeout: Duration,
 ) -> Result<bool> {
     let operation = async {
         let connection = runtime(
@@ -56,11 +59,21 @@ async fn exchange(
         connection.close(0u32.into(), b"done");
         result
     };
-    runtime(timeout(Duration::from_secs(10), operation).await)?
+    runtime(timeout(peer_timeout, operation).await)?
 }
 
 /// Try each member, including newly learned members, once. Offline peers are harmless.
 pub(crate) async fn sync(endpoint: &Endpoint, state: &State, named: &Hints) -> Result<bool> {
+    sync_within(endpoint, state, named, EXCHANGE_TIMEOUT).await
+}
+
+/// Like [`sync`], bounding each per-peer exchange by `peer_timeout`.
+pub(crate) async fn sync_within(
+    endpoint: &Endpoint,
+    state: &State,
+    named: &Hints,
+    peer_timeout: Duration,
+) -> Result<bool> {
     let mut attempted = BTreeSet::new();
     let mut changed = false;
     loop {
@@ -82,6 +95,7 @@ pub(crate) async fn sync(endpoint: &Endpoint, state: &State, named: &Hints) -> R
                 state.clone(),
                 named.clone(),
                 peer,
+                peer_timeout,
             ));
         }
         while let Some(result) = tasks.join_next().await {

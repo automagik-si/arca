@@ -118,13 +118,13 @@ impl Node {
         self.scratch.path("relay.secret")
     }
 
-    fn template(&self, name: &str, health: bool) {
+    fn template_on_port(&self, name: &str, health: bool, port: u16) {
         let mut template = json!({
             "name": name, "kind": "system", "image": "images:debian/13",
-            "ports": [8080], "autostart": true,
+            "ports": [port], "autostart": true,
         });
         if health {
-            template["health"] = json!({"port": 8080});
+            template["health"] = json!({"port": port});
         }
         fs::write(
             self.scratch.path(&format!("templates/{name}.json")),
@@ -323,10 +323,19 @@ fn two_kernels_form_only_with_matching_records_and_keep_membership_local() {
     let mut b = Node::new("node-b");
     a.configure(&b, &ssh, &passkey);
     b.configure(&a, &ssh, &passkey);
-    a.template("app", true);
-    a.template("plain", false);
-    b.template("app", true);
-    b.template("other", true);
+    // Use loopback services with a closed ephemeral port so the declared health probe returns
+    // immediate ECONNREFUSED (`healthy: false`) instead of waiting 2s per call against TEST-NET-1.
+    a.loopback_services();
+    b.loopback_services();
+    let closed_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    a.template_on_port("app", true, closed_port);
+    a.template_on_port("plain", false, closed_port);
+    b.template_on_port("app", true, closed_port);
+    b.template_on_port("other", true, closed_port);
     a.start();
     b.start();
 
@@ -597,8 +606,15 @@ fn approvals_only_link_does_not_hide_an_offline_group_peer() {
         Some("owner_approval_list"),
     );
     a.add_link(&approvals_only);
-    a.template("app", true);
-    b.template("app", true);
+    a.loopback_services();
+    b.loopback_services();
+    let closed_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    a.template_on_port("app", true, closed_port);
+    b.template_on_port("app", true, closed_port);
     a.start();
     b.start();
     assert_eq!(
