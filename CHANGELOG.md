@@ -4,6 +4,11 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.105.0 (2026-12-08)
+
+- perf(ci): cut wiring/sampler/compaction test timeouts, consolidate remaining test binaries, and pre-bake runner deps (#508)
+- perf(ci): consolidate integration test binaries and shard nextest in ci.yml (#505)
+
 ## 0.104.0 (2026-12-08)
 
 - feat(elastic): add per-replica host cgroup signals and replica_signals verb (#507)
