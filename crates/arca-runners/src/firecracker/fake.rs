@@ -24,7 +24,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::helper::{
     API_SOCKET, Command, FIRECRACKER_LOG, Helper, ROOT_DISK, SNAPSHOT_MEMORY, SNAPSHOT_STATE,
-    VSOCK_SOCKET,
+    VSOCK_SOCKET, WorkspaceCommand,
 };
 use crate::fake::FakeGitHub;
 use crate::launcher::LaunchError;
@@ -551,11 +551,70 @@ impl Helper for FakeHelper {
 }
 
 impl FakeHelper {
+    fn workspace(&self, command: &WorkspaceCommand) -> Result<String, LaunchError> {
+        let id = match command {
+            WorkspaceCommand::Create(id)
+            | WorkspaceCommand::Inspect(id)
+            | WorkspaceCommand::Boot { id, .. }
+            | WorkspaceCommand::Clean(id)
+            | WorkspaceCommand::Remove(id) => id,
+            _ => return Err(LaunchError("unsupported fake workspace command".into())),
+        };
+        let name = format!("ws-{id}");
+        let root = self.jail_root(&name);
+        let jail = root.parent().expect("a jail root has a parent");
+        let disk = self.dir.join("workspace-disks").join(&name);
+        let running = lock(&self.world)
+            .jails
+            .get(&name)
+            .is_some_and(|vm| !vm.stopped.load(Ordering::SeqCst));
+        let io = |error: std::io::Error| LaunchError(error.to_string());
+        match command {
+            WorkspaceCommand::Create(_) => {
+                fs::create_dir_all(disk.parent().expect("a workspace disk has a parent"))
+                    .map_err(io)?;
+                fs::File::create_new(disk).map_err(io)?;
+            }
+            WorkspaceCommand::Inspect(_) => {
+                return Ok(json!({ "root": root, "running": running }).to_string());
+            }
+            WorkspaceCommand::Boot { .. } => {
+                match fs::create_dir(jail) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err(LaunchError(format!("the jail {name} exists already")));
+                    }
+                    Err(error) => return Err(io(error)),
+                }
+                fs::File::open(disk).map_err(io)?;
+                fs::create_dir(&root).map_err(io)?;
+                self.spawn(&name, &root, 0).map_err(LaunchError)?;
+                return Ok(json!({ "root": root }).to_string());
+            }
+            WorkspaceCommand::Clean(_) | WorkspaceCommand::Remove(_) => {
+                if running {
+                    return Err(LaunchError(format!("the jail {name} is still running")));
+                }
+                match fs::remove_dir_all(jail) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io(error)),
+                }
+                lock(&self.world).jails.remove(&name);
+                if matches!(command, WorkspaceCommand::Remove(_)) {
+                    fs::remove_file(disk).map_err(io)?;
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(String::new())
+    }
+
     fn answer(&self, command: &Command) -> Result<String, LaunchError> {
         lock(&self.world).commands.push(command.clone());
         let refused = |why: String| LaunchError(format!("the fake helper: {why}"));
         match command {
-            Command::Workspace(_) => Err(LaunchError("not a runner command".into())),
+            Command::Workspace(command) => self.workspace(command),
             Command::NetUp { .. } | Command::NetDown { .. } | Command::Reconcile { .. } => {
                 Ok(String::new())
             }

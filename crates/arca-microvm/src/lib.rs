@@ -106,6 +106,7 @@ mod tests {
     use std::sync::Mutex;
 
     use arca_fc_agent::{Identity, Request, WorkspaceStart};
+    use arca_runners::firecracker::fake::FakeHelper;
     use serde_json::json;
 
     use super::*;
@@ -113,20 +114,15 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         calls: Mutex<Vec<&'static str>>,
-        stopped: bool,
     }
 
     impl Helper for Fake {
         fn run(&self, command: &Command) -> Result<String, LaunchError> {
             let mut calls = self.calls.lock().unwrap();
             match command {
-                Command::Workspace(WorkspaceCommand::Boot { .. }) => {
-                    calls.push("map and jail");
-                    Ok(json!({"root":"/jail/root"}).to_string())
-                }
                 Command::Workspace(WorkspaceCommand::Inspect(_)) => {
                     calls.push("inspect");
-                    Ok(json!({"root":"/jail/root","running":!self.stopped}).to_string())
+                    Ok(json!({"root":"/jail/root","running":true}).to_string())
                 }
                 Command::Workspace(WorkspaceCommand::Clean(_)) => {
                     calls.push("wait for exit, clean and unmap");
@@ -142,8 +138,9 @@ mod tests {
     }
 
     #[test]
-    fn cold_boot_then_identity_then_application_and_readiness() {
-        let fake = Fake::default();
+    fn dead_jail_cleanup_precedes_cold_boot_and_live_jails_are_refused() {
+        let dir = crate::test_socket::socket_dir();
+        let fake = FakeHelper::new(&dir);
         let workspace = Workspace {
             helper: &fake,
             id: "test-id",
@@ -152,15 +149,30 @@ mod tests {
         let steps = RefCell::new(Vec::new());
         let address = "192.0.2.10".parse().unwrap();
         let dns = "192.0.2.1".parse().unwrap();
-        let start = workspace
-            .start_with(
+        let network = WorkspaceNetwork {
+            address,
+            dns,
+            ingress: vec![],
+            egress: vec![],
+        };
+        let boot = Command::Workspace(WorkspaceCommand::Boot {
+            id: workspace.id.into(),
+            kernel: workspace.kernel.into(),
+            rootfs: "workspace.ext4".into(),
+            network: network.clone(),
+        });
+        let clean = Command::Workspace(WorkspaceCommand::Clean(workspace.id.into()));
+        let inspect = Command::Workspace(WorkspaceCommand::Inspect(workspace.id.into()));
+        workspace.create().unwrap();
+        let volume = dir.join("workspace-disks/ws-test-id");
+        std::fs::write(&volume, "retained").unwrap();
+        fake.run(&clean).unwrap();
+        fake.run(&clean).unwrap();
+        fake.run(&boot).unwrap();
+        let start = || {
+            workspace.start_with(
                 "workspace.ext4",
-                WorkspaceNetwork {
-                    address,
-                    dns,
-                    ingress: vec![],
-                    egress: vec![],
-                },
+                network.clone(),
                 Identity {
                     hostname: "workspace".into(),
                     machine_id: "1".repeat(32),
@@ -175,7 +187,6 @@ mod tests {
                     secrets: Default::default(),
                 },
                 |_, _| {
-                    assert_eq!(*fake.calls.lock().unwrap(), ["map and jail"]);
                     steps.borrow_mut().push("boot");
                     Ok(())
                 },
@@ -189,19 +200,38 @@ mod tests {
                     Ok(())
                 },
             )
-            .unwrap();
+        };
+        let before = fake.commands().len();
+        assert!(
+            matches!(start(), Err(LaunchError(message)) if message == "the workspace is already running")
+        );
+        assert_eq!(&fake.commands()[before..], std::slice::from_ref(&inspect));
+        assert!(fake.run(&clean).unwrap_err().0.contains("still running"));
+        assert!(workspace.inspect().unwrap().running);
+
+        fake.crash("ws-test-id");
+        assert_eq!(
+            fake.run(&boot).unwrap_err().0,
+            "the jail ws-test-id exists already"
+        );
+        let before = fake.commands().len();
+        let start = start().unwrap();
+        assert_eq!(fake.commands()[before..], [inspect, clean, boot]);
+        assert_eq!(std::fs::read_to_string(volume).unwrap(), "retained");
         assert_eq!(
             *steps.borrow(),
             ["boot", "agent", "identity", "settings and start"]
         );
         let error = start
             .wait_with(|root, request| {
-                assert_eq!(root, std::path::Path::new("/jail/root"));
+                assert_eq!(root, dir.join("jails/ws-test-id/root"));
                 assert!(matches!(request, Request::WorkspaceReady));
                 Err(LaunchError("guest failed to become ready".into()))
             })
             .unwrap_err();
         assert_eq!(error.0, "guest failed to become ready");
+        fake.crash("ws-test-id");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Node-side lifecycle for the Cloud workspace backend.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -27,6 +28,7 @@ use crate::service::{ServiceBackend, ServiceConfig};
 pub(crate) mod import;
 
 const TEMPLATE: &str = "cloud-automagik-workspace";
+const DESIRED_STATE: &str = "desired_state";
 
 fn selected(
     opt_in: Option<&WorkspaceMicrovm>,
@@ -116,6 +118,57 @@ fn state_dir(node: &NodeConfig, config: &ServiceConfig) -> PathBuf {
     node.state_dir
         .join("workspace-microvms")
         .join(config.entry_id())
+}
+
+pub(crate) fn intended_running(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+) -> Result<bool, CallError> {
+    let dir = state_dir(node, config);
+    match fs::read(dir.join(DESIRED_STATE)) {
+        Ok(state) if state == b"running" => Ok(true),
+        Ok(state) if state == b"stopped" => Ok(false),
+        Ok(_) => Err(refused("invalid workspace desired power state")),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            dir.join("started").try_exists().map_err(refused)
+        }
+        Err(error) => Err(refused(error)),
+    }
+}
+
+/// Record power intent while holding the workspace's start lock.
+pub(crate) fn set_intended_running(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+    _lock: &File,
+    running: bool,
+) -> Result<(), CallError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let dir = state_dir(node, config);
+    let temp = dir.join(".desired_state.tmp");
+    let save = || -> std::io::Result<()> {
+        match fs::remove_file(&temp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(if running { b"running" } else { b"stopped" })?;
+        file.sync_all()?;
+        fs::rename(&temp, dir.join(DESIRED_STATE))?;
+        File::open(&dir)?.sync_all()?;
+        // The first start can also have created the workspace directory and its parent.
+        File::open(node.state_dir.join("workspace-microvms"))?.sync_all()?;
+        File::open(&node.state_dir)?.sync_all()
+    };
+    save().map_err(refused)
 }
 
 /// Take this workspace's lock without waiting under the node's write gate.
@@ -332,6 +385,7 @@ pub(crate) fn start(
     };
     let dir = state_dir(node, config);
     let progress = dir.join("progress");
+    set_intended_running(node, config, &lock, true)?;
     start_progress(&progress, "working")?;
     let result = with(node, config, |workspace| {
         let current = node
@@ -379,7 +433,9 @@ pub(crate) fn stop(
     config: &ServiceConfig,
 ) -> Result<arca_microvm::stop::StopOutcome, CallError> {
     let lock = start_lock(node, config)?;
-    stop_locked(node, config, &lock)
+    let outcome = stop_locked(node, config, &lock)?;
+    set_intended_running(node, config, &lock, false)?;
+    Ok(outcome)
 }
 
 pub(crate) fn stop_locked(

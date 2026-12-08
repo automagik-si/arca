@@ -1375,6 +1375,10 @@ a tenant's snapshot. Inside a tenant,
 `instance_start`, `instance_stop` and `instance_restart` need no approval, from a token whose tool allowlist names the
 verb: a stop is reversible, and each action is journaled with the token and the tenant. Outside a tenant a stop and a
 restart still run only from an approved proposal.
+At startup, the lifecycle writer may restore a recorded Firecracker workspace to its intended running
+state without a new approval. It uses the workspace's service ID to match action-journal entries and holds
+the same per-workspace lock as the instance verbs. An explicit Stop takes precedence over a prior boot.
+Before a cold boot, helper cleanup refuses a populated cgroup and preserves the workspace's data volume.
 Source: `scoped_entries`, `scoped_rows` and `tenant_arg` in `crates/arca/src/tenants.rs`; `ServiceHandler::call` and
 `PostgresHandler::call` (the refusal) in `crates/arca/src/handlers.rs`; `Kernel::remove_service_spent` in `crates/arca/src/kernel.rs`.
 Tests `each_side_sees_and_changes_only_its_own_services`, `a_link_joins_two_services_of_one_tenant_and_opens_one_port`

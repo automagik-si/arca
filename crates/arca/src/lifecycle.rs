@@ -111,6 +111,8 @@ struct Stopped {
 struct WorkspaceIntent {
     pending: Option<(StateAction, Vec<String>)>,
     superseded: Vec<String>,
+    settled_running: Option<bool>,
+    repair_aborted: bool,
 }
 
 impl InstanceLifecycle {
@@ -204,16 +206,35 @@ impl InstanceLifecycle {
             }))
             .map_err(workspace::refused)?;
         }
-        let Some((action, mut pending)) = intent.pending else {
-            eprintln!("arca: workspace {} has no unfinished action", record.name);
-            return Ok(());
+        let (action, mut pending) = match intent.pending {
+            Some(pending) => pending,
+            None => {
+                if intent.repair_aborted {
+                    return Ok(());
+                }
+                let intended_running = match intent.settled_running {
+                    Some(running) => running,
+                    None => workspace::intended_running(node, &record)?,
+                };
+                if !intended_running {
+                    return Ok(());
+                }
+                (StateAction::Start, Vec::new())
+            }
         };
         workspace::import::check_lifecycle(node, &record)?;
         let lock = workspace::start_lock(node, &record)?;
         drop(lifecycle);
         drop(write);
 
-        let ready = workspace::readiness(node, &record)?;
+        let ready = if pending.is_empty() {
+            if workspace::running(node, &record)? {
+                return Ok(());
+            }
+            None
+        } else {
+            workspace::readiness(node, &record)?
+        };
         let mut write = Some(take_write());
         let mut lifecycle = Some(take_lifecycle());
         let Some(record) = current_record()? else {
@@ -221,6 +242,7 @@ impl InstanceLifecycle {
         };
         let (outcome, status, error) = match ready {
             Some(true) => {
+                workspace::set_intended_running(node, &record, &lock, true)?;
                 if action == StateAction::Stop {
                     eprintln!(
                         "arca: workspace {} is ready; leaving the interrupted stop unapplied",
@@ -342,11 +364,26 @@ impl InstanceLifecycle {
         let mut pending = Vec::new();
         let mut superseded = Vec::new();
         let mut action = None;
+        let mut settled_running = None;
+        let mut repair_aborted = false;
         for (id, request) in begins {
             match ends.get(&id).map(|outcome| outcome.as_deref()) {
-                Some(Some("stopped" | "already_stopped" | "started" | "restarted")) => {
+                Some(Some(
+                    outcome @ ("stopped" | "already_stopped" | "started" | "restarted"
+                    | "recovered_running"),
+                )) => {
                     superseded.append(&mut pending);
                     action = None;
+                    settled_running = Some(!matches!(outcome, "stopped" | "already_stopped"));
+                    repair_aborted = false;
+                }
+                Some(Some("already_running")) => {
+                    // An idempotent start need not mean an earlier start finished.
+                    settled_running = Some(true);
+                    repair_aborted = false;
+                }
+                Some(Some("recovery_aborted")) if id.starts_with(RECOVERY_ACTION_PREFIX) => {
+                    repair_aborted = true;
                 }
                 Some(_) => {}
                 None => {
@@ -358,6 +395,8 @@ impl InstanceLifecycle {
         Ok(WorkspaceIntent {
             pending: action.map(|action| (action, pending)),
             superseded,
+            settled_running,
+            repair_aborted,
         })
     }
 
@@ -421,6 +460,7 @@ impl InstanceLifecycle {
         let (changed, outcome, shutdown) = match action {
             StateAction::Stop => {
                 let shutdown = crate::workspace::stop_locked(node, record, &lock)?;
+                crate::workspace::set_intended_running(node, record, &lock, false)?;
                 let changed = shutdown != StopOutcome::AlreadyStopped;
                 (
                     changed,
@@ -435,6 +475,7 @@ impl InstanceLifecycle {
             StateAction::Start => {
                 let state = Self::workspace_state(node, record)?;
                 if state.status == "Running" {
+                    crate::workspace::set_intended_running(node, record, &lock, true)?;
                     return Ok(Done {
                         message: format!(
                             "the instance {} in project {} is already running; nothing was started",
@@ -1435,7 +1476,7 @@ mod tests {
             "id": "svc_0123456789abcdef0123456789abcdef", "name": "workspace",
             "template": "cloud-automagik-workspace", "instance": "workspace", "project": "arcak-svc",
             "ipv4": "192.0.2.2", "gateway": "192.0.2.1", "ports": [3082], "created": 0,
-            "source": {}, "pool": "pool1", "bridge": "arca-svc",
+            "source": {}, "pool": "pool1", "bridge": "arca-svc", "start": false,
             "backend": {"type": "firecracker", "rootfs": "workspace.ext4"},
             "vm": {"rootSize": "20GiB", "settings": {"reach": "cloud"}}
         });
@@ -1539,7 +1580,15 @@ mod tests {
                     printf '{"root":"%s","running":%s}' "$dir" "$running";;
                 'workspace rootfs-exists')
                     if [ -f "$dir/$3" ]; then printf true; else printf false; fi;;
+                'workspace clean')
+                    printf 'clean\n' >> "$dir/calls"
+                    rm -f "$dir/jail";;
                 'workspace boot')
+                    if [ -e "$dir/jail" ]; then
+                        printf 'the jail ws-%s exists already\n' "$3" >&2
+                        exit 1
+                    fi
+                    printf 'boot\n' >> "$dir/calls"
                     printf '%s' "$5" > "$dir/booted"
                     printf '{"root":"%s"}' "$dir";;
                 *) exit 1;;
@@ -1550,6 +1599,8 @@ mod tests {
             rootfs: rootfs.into(),
         });
         fs::write(dir.join("current.ext4"), []).unwrap();
+        fs::write(dir.join("jail"), []).unwrap();
+        fs::write(dir.join("volume"), "retained").unwrap();
 
         let api = UnixListener::bind(dir.join(API_SOCKET)).unwrap();
         let api = std::thread::spawn(move || {
@@ -1635,14 +1686,21 @@ mod tests {
             }
             (gates_were_free, competing)
         });
-        let answer = lifecycle
-            .run(
-                StateAction::Start,
-                &record.project,
-                &record.instance,
-                "test",
-                None,
-                now_ms(),
+        let handler = LifecycleHandler {
+            action: ActionKind::InstanceStart,
+            kernel: Arc::clone(&kernel),
+            clock: Arc::new(now_ms),
+            lifecycle: Some(Arc::clone(&lifecycle)),
+        };
+        let answer = handler
+            .call(
+                json!({"project": record.project, "instance": record.instance}),
+                &Caller {
+                    scope: Scope::Doctor,
+                    token_id: "test".into(),
+                    tools: None,
+                    limits: Default::default(),
+                },
             )
             .unwrap();
         assert_eq!(answer["status"], "Running");
@@ -1654,6 +1712,11 @@ mod tests {
             assert!(matches!(result, Err(CallError::Refused { code, message })
                 if code == "WorkspaceMicrovm" && message.contains("still starting")));
         }
+        assert_eq!(
+            fs::read_to_string(dir.join("calls")).unwrap(),
+            "clean\nboot\n"
+        );
+        assert_eq!(fs::read_to_string(dir.join("volume")).unwrap(), "retained");
         assert_eq!(fs::read_to_string(dir.join("booted")).unwrap(), expected);
         assert_eq!(
             kernel.lock().unwrap().entries()[0].config["backend"]["rootfs"],
@@ -1687,13 +1750,60 @@ mod tests {
     }
 
     #[test]
-    fn startup_recovery_skips_a_ready_guest_without_an_action() {
+    fn startup_recovery_leaves_a_ready_guest_running() {
         assert_startup_recovery("settled-ready", None, Some(0), "", None);
     }
 
     #[test]
-    fn startup_recovery_skips_an_unready_guest_without_an_action() {
+    fn startup_recovery_leaves_a_live_unready_guest_running() {
         assert_startup_recovery("settled-unready", None, None, "", None);
+    }
+
+    #[test]
+    fn startup_recovers_settled_running_after_a_host_crash() {
+        assert_startup_recovery("post-crash-settled", None, None, "clean\nboot\n", None);
+    }
+
+    #[test]
+    fn startup_recovers_legacy_started_workspace_without_a_journal() {
+        assert_startup_recovery("post-crash-legacy", None, None, "clean\nboot\n", None);
+    }
+
+    #[test]
+    fn startup_recovers_running_marker_without_a_journal() {
+        assert_startup_recovery("post-crash-marker", None, None, "clean\nboot\n", None);
+    }
+
+    #[test]
+    fn startup_preserves_a_workspace_that_was_explicitly_stopped() {
+        assert_startup_recovery("post-crash-stopped", None, None, "", None);
+    }
+
+    #[test]
+    fn startup_preserves_a_workspace_that_was_never_started() {
+        assert_startup_recovery("post-crash-never", None, None, "", None);
+    }
+
+    #[test]
+    fn startup_recovers_other_workspaces_after_one_fails() {
+        assert_startup_recovery(
+            "post-crash-isolation",
+            None,
+            None,
+            "clean\nclean\nboot\n",
+            None,
+        );
+    }
+
+    #[test]
+    fn startup_does_not_repeat_an_interrupted_automatic_start() {
+        assert_startup_recovery(
+            "post-crash-aborted",
+            Some("start"),
+            None,
+            "",
+            Some("recovery_aborted"),
+        );
     }
 
     #[test]
@@ -1713,7 +1823,7 @@ mod tests {
             "start",
             Some("start"),
             None,
-            "stop\nclean\nboot\n",
+            "stop\nclean\nclean\nboot\n",
             Some("restarted"),
         );
     }
@@ -1777,8 +1887,13 @@ mod tests {
         outcome: &str,
     ) {
         let dir = std::env::temp_dir().join(format!("arca-wss-{}-{tag}", std::process::id()));
-        let (incus, node, kernel, record) =
-            workspace_fixture(&dir, r#"touch "$1/helper-called"; exit 1"#);
+        let (incus, node, kernel, record) = workspace_fixture(
+            &dir,
+            r#"case "$2 $3" in
+                'workspace inspect') printf '%s' '{"root":"/jail/root","running":true}';;
+                *) touch "$1/helper-changed"; exit 1;;
+            esac"#,
+        );
         let lifecycle = InstanceLifecycle::new(
             incus.socket().into(),
             ProjectFamily::new(["arcak-svc"], []).unwrap(),
@@ -1805,13 +1920,13 @@ mod tests {
         lifecycle.recover_workspaces();
         lifecycle.recover_workspaces();
 
-        let helper_called = dir.join("helper-called").exists();
+        let helper_changed = dir.join("helper-changed").exists();
         let journal = fs::read_to_string(&lifecycle.journal).unwrap();
         drop(incus);
         fs::remove_dir_all(&dir).unwrap();
         assert!(
-            !helper_called,
-            "superseded actions must never reach the helper"
+            !helper_changed,
+            "superseded actions must never change the guest"
         );
         let rows: Vec<Value> = journal
             .lines()
@@ -1836,7 +1951,7 @@ mod tests {
             "already-running",
             Some("start"),
             None,
-            "stop\nclean\nboot\n",
+            "stop\nclean\nclean\nboot\n",
             Some("restarted"),
         );
     }
@@ -1854,7 +1969,9 @@ mod tests {
                 case "$1 $2" in
                     'workspace inspect')
                         running=false
-                        if [ -f "$dir/up" ]; then running=true; fi
+                        if [ -f "$dir/up" ] && { [ ! -s "$dir/up" ] || [ "$3" = "$(cat "$dir/up")" ]; }; then
+                            running=true
+                        fi
                         printf '{"root":"%s","running":%s}' "$dir" "$running";;
                     'workspace wait')
                         test ! -e "$dir/up";;
@@ -1863,18 +1980,81 @@ mod tests {
                         rm -f "$dir/mapped"
                         printf 'clean\n' >> "$dir/calls";;
                     'workspace boot')
-                        test ! -e "$dir/up" && test ! -e "$dir/mapped" || exit 1
-                        touch "$dir/up" "$dir/ready" "$dir/mapped"
+                        if [ -e "$dir/up" ] || [ -e "$dir/mapped" ]; then
+                            printf 'the jail ws-%s exists already\n' "$3" >&2
+                            exit 1
+                        fi
+                        if [ -f "$dir/fail" ] && [ "$3" = "$(cat "$dir/fail")" ]; then
+                            printf 'the workspace could not boot\n' >&2
+                            exit 1
+                        fi
+                        printf '%s' "$3" > "$dir/up"
+                        touch "$dir/ready" "$dir/mapped"
                         printf 'boot\n' >> "$dir/calls"
                         printf '{"root":"%s"}' "$dir";;
+                    'workspace remove'|'workspace kill')
+                        printf '%s\n' "$2" >> "$dir/calls"; exit 1;;
                     *) exit 1;;
                 esac"#;
-        let (incus, node, kernel, record) = workspace_fixture(&dir, helper);
-        if tag != "superseded" {
+        let (incus, node, mut kernel, record) = workspace_fixture(&dir, helper);
+        let post_crash = tag.starts_with("post-crash-");
+        if (!post_crash && tag != "superseded") || tag == "post-crash-stopped" {
             fs::write(dir.join("up"), []).unwrap();
+        }
+        if tag != "superseded" && tag != "post-crash-never" {
             fs::write(dir.join("mapped"), []).unwrap();
         }
+        if matches!(tag, "settled-ready" | "post-crash-stopped") {
+            fs::write(dir.join("ready"), []).unwrap();
+        }
         fs::write(dir.join("calls"), []).unwrap();
+        fs::write(dir.join("volume"), "retained").unwrap();
+        let mut isolation_records = Vec::new();
+        if tag == "post-crash-isolation" {
+            let mut other = record.clone();
+            other.name = "workspace-other".into();
+            other.instance = other.name.clone();
+            other.id = Some(format!("svc_{}", "1".repeat(32)));
+            other.ipv4 = "192.0.2.3".into();
+            kernel
+                .propose(
+                    vec![EntryChange::Put(service_entry(
+                        &other.entry_id(),
+                        "arca.service",
+                        serde_json::to_value(&other).unwrap(),
+                    ))],
+                    now_ms(),
+                )
+                .unwrap();
+            isolation_records = crate::handlers::service_entries(kernel.entries())
+                .into_iter()
+                .map(|(_, record)| record)
+                .collect();
+            assert_eq!(isolation_records.len(), 2);
+            fs::write(
+                dir.join("fail"),
+                isolation_records[0].id.as_deref().unwrap(),
+            )
+            .unwrap();
+        }
+        let state = dir.join("workspace-microvms").join(record.entry_id());
+        if matches!(tag, "post-crash-legacy" | "post-crash-stopped") {
+            fs::create_dir_all(&state).unwrap();
+            fs::write(state.join("started"), "previous boot").unwrap();
+        }
+        let set_marker = |record: &ServiceConfig, running| {
+            let lock = crate::workspace::start_lock(&node, record).unwrap();
+            crate::workspace::set_intended_running(&node, record, &lock, running).unwrap();
+        };
+        if tag == "post-crash-marker" {
+            set_marker(&record, true);
+        }
+        if tag == "post-crash-settled" {
+            set_marker(&record, false);
+        }
+        for record in &isolation_records {
+            set_marker(record, true);
+        }
         let kernel = Arc::new(Mutex::new(kernel));
         let writes = kernel.lock().unwrap().write_gate();
         let lifecycle = Arc::new(
@@ -1886,7 +2066,7 @@ mod tests {
             )
             .with_workspace(Arc::new(node), kernel),
         );
-        let id = if tag == "repair" {
+        let id = if matches!(tag, "repair" | "post-crash-aborted") {
             "ia-recovery-test"
         } else {
             "interrupted"
@@ -1903,6 +2083,19 @@ mod tests {
         if tag == "stop" {
             begin("older", "start", record.id.as_deref());
             fs::rename(&lifecycle.journal, lifecycle.rotated_journal()).unwrap();
+        }
+        if matches!(
+            tag,
+            "settled-ready"
+                | "settled-unready"
+                | "post-crash-settled"
+                | "post-crash-stopped"
+                | "post-crash-aborted"
+        ) {
+            begin("settled", "start", record.id.as_deref());
+            lifecycle
+                .append(&json!({"kind": "end", "id": "settled", "outcome": "started"}))
+                .unwrap();
         }
         if let Some(action) = action {
             begin(id, action, record.id.as_deref().filter(|_| tag != "legacy"));
@@ -1996,7 +2189,43 @@ mod tests {
             }
         });
 
+        if tag == "post-crash-stopped" {
+            let answer = lifecycle
+                .run(
+                    StateAction::Stop,
+                    &record.project,
+                    &record.instance,
+                    "test",
+                    None,
+                    now_ms(),
+                )
+                .unwrap();
+            assert_eq!(answer["status"], "Stopped");
+            assert_eq!(answer["changed"], true);
+            assert_eq!(fs::read(state.join("desired_state")).unwrap(), b"stopped");
+            assert_eq!(
+                fs::read_to_string(dir.join("calls")).unwrap(),
+                "stop\nclean\n"
+            );
+            fs::write(dir.join("calls"), []).unwrap();
+        }
         lifecycle.recover_workspaces();
+        if tag == "post-crash-aborted" {
+            lifecycle.recover_workspaces();
+        }
+        if tag == "post-crash-stopped" {
+            assert!(
+                !dir.join("up").exists(),
+                "a settled stop must prevent recovery"
+            );
+            fs::rename(&lifecycle.journal, dir.join("saved-journal")).unwrap();
+            lifecycle.recover_workspaces();
+            assert!(
+                !dir.join("up").exists(),
+                "a stopped marker must prevent recovery without a journal"
+            );
+            fs::rename(dir.join("saved-journal"), &lifecycle.journal).unwrap();
+        }
 
         drop(UnixStream::connect(dir.join(VSOCK_SOCKET)));
         drop(UnixStream::connect(dir.join(API_SOCKET)));
@@ -2006,24 +2235,60 @@ mod tests {
         let calls = fs::read_to_string(dir.join("calls")).unwrap();
         let running = dir.join("up").exists();
         let mapped = dir.join("mapped").exists();
+        let volume = fs::read_to_string(dir.join("volume")).unwrap();
+        if expected.contains("boot") {
+            let started = isolation_records.last().unwrap_or(&record);
+            let (node, _) = lifecycle.workspace.as_ref().unwrap();
+            assert_eq!(
+                InstanceLifecycle::workspace_state(node, started)
+                    .unwrap()
+                    .status,
+                "Running"
+            );
+            if let Some(failed) = isolation_records.first() {
+                assert_eq!(
+                    InstanceLifecycle::workspace_state(node, failed)
+                        .unwrap()
+                        .status,
+                    "Stopped"
+                );
+            }
+            let marker = dir
+                .join("workspace-microvms")
+                .join(started.entry_id())
+                .join("desired_state");
+            assert_eq!(fs::read(&marker).unwrap(), b"running");
+            assert_eq!(
+                fs::metadata(marker).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let journal = fs::read_to_string(lifecycle.rotated_journal()).unwrap_or_default()
             + &fs::read_to_string(&lifecycle.journal).unwrap_or_default();
         drop(incus);
         fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(calls, expected, "{tag}");
+        assert_eq!(volume, "retained");
         assert_eq!(
             running,
-            tag != "superseded" && expected != "stop\nclean\n",
+            expected.contains("boot")
+                || (!post_crash && tag != "superseded" && expected != "stop\nclean\n"),
             "{tag}"
         );
-        assert_eq!(mapped, running, "{tag}");
+        assert_eq!(mapped, running || tag == "post-crash-aborted", "{tag}");
         match tag {
             "start" | "stop" | "already-running" => {
                 assert!(probes_before_stop.unwrap() >= 2, "{tag}");
             }
             "transient" => assert_eq!(probes, 2, "{tag}"),
             "repair" => assert!(probes >= 2, "{tag}"),
+            "post-crash-settled"
+            | "post-crash-legacy"
+            | "post-crash-marker"
+            | "post-crash-isolation" => {
+                assert_eq!(probes, 1, "{tag}");
+            }
             _ => assert_eq!(probes, 0, "{tag}"),
         }
         assert!(
@@ -2042,6 +2307,38 @@ mod tests {
         assert_eq!(end(id), outcome, "{tag}");
         if tag == "stop" {
             assert_eq!(end("older"), outcome, "{tag}");
+        }
+        if post_crash {
+            let recovery: Vec<_> = rows
+                .iter()
+                .filter(|row| {
+                    row["kind"] == "begin"
+                        && row["id"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with(RECOVERY_ACTION_PREFIX)
+                })
+                .collect();
+            let assert_recovery = |row: &Value, record: &ServiceConfig, outcome| {
+                assert_eq!(row["workspace_id"], record.id.as_deref().unwrap());
+                assert_eq!(row["action"], "start");
+                assert!(row.get("proposal").is_none());
+                assert!(row.get("token_id").is_none());
+                assert_eq!(end(row["id"].as_str().unwrap()), Some(outcome));
+            };
+            match tag {
+                "post-crash-settled" | "post-crash-legacy" | "post-crash-marker" => {
+                    assert_eq!(recovery.len(), 1);
+                    assert_recovery(recovery[0], &record, "started");
+                }
+                "post-crash-isolation" => {
+                    assert_eq!(recovery.len(), 2);
+                    assert_recovery(recovery[0], &isolation_records[0], "recovery_failed");
+                    assert_recovery(recovery[1], &isolation_records[1], "started");
+                }
+                "post-crash-aborted" => assert_eq!(recovery.len(), 1),
+                _ => assert!(recovery.is_empty()),
+            }
         }
     }
 
