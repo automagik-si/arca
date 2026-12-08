@@ -6724,11 +6724,41 @@ pub fn service_handlers_with_reach(
     functions: Option<Arc<crate::function_run::FunctionRunner>>,
     update: service_update::UpdateOptions,
 ) -> ServiceHandlersWithReach {
-    // One gate for every handler that picks an address or a block: the kernel's own.
-    let writes = write_gate(&kernel);
     // The node's clock ages a hung mark: after a while a journal read may try the instance again (Rule 82).
     let exec =
         Arc::new(crate::service_exec::ServiceExec::new(cfg.clone()).with_clock(clock.clone()));
+    service_handlers_with_reach_and_exec(kernel, clock, cfg, functions, update, exec)
+}
+
+/// [`service_handlers`] using a caller-constructed [`crate::service_exec::ServiceExec`] handle (for tests injecting
+/// bounded exec budgets while keeping production defaults unchanged).
+pub fn service_handlers_with_exec(
+    kernel: Arc<Mutex<Kernel>>,
+    clock: Clock,
+    cfg: Arc<NodeConfig>,
+    exec: Arc<crate::service_exec::ServiceExec>,
+) -> ServiceHandlers {
+    service_handlers_with_reach_and_exec(
+        kernel,
+        clock,
+        cfg,
+        None,
+        service_update::UpdateOptions::default(),
+        exec,
+    )
+    .0
+}
+
+fn service_handlers_with_reach_and_exec(
+    kernel: Arc<Mutex<Kernel>>,
+    clock: Clock,
+    cfg: Arc<NodeConfig>,
+    functions: Option<Arc<crate::function_run::FunctionRunner>>,
+    update: service_update::UpdateOptions,
+    exec: Arc<crate::service_exec::ServiceExec>,
+) -> ServiceHandlersWithReach {
+    // One gate for every handler that picks an address or a block: the kernel's own.
+    let writes = write_gate(&kernel);
     let reach = crate::reach::page_reads(kernel.clone(), cfg.clone(), exec.clone());
     let function_verbs: &[&'static str] = if functions.is_some() {
         &FUNCTION_VERBS
