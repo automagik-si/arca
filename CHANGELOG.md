@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.106.0 (2026-12-08)
+
+- feat(witness): add cosign-signed arca-witness OCI image and workflow (#510)
+
 ## 0.105.0 (2026-12-08)
 
 - perf(ci): cut wiring/sampler/compaction test timeouts, consolidate remaining test binaries, and pre-bake runner deps (#508)
