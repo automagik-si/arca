@@ -1971,15 +1971,20 @@ fn list_words(list: &Value) -> String {
 /// yet, none is generated and none is removed, so the container's config stays as it is. Every other section keeps the one
 /// restart a reconfigure makes for it: `environment`, `ports`, `limits`, `rawLxc`, `noNewPrivileges`, `runTmpfs`,
 /// `entrypoint`, a generated or removed secret, `inference` (restarted for as it is without a data volume change) and any
-/// section this does not know.
+/// section this does not know. A secret row counts as declared only when it also names its secret with non-empty text.
 pub fn is_hot_data_size_only(changes: &Value) -> bool {
     changes.as_object().is_some_and(|map| {
         map.contains_key("dataSize")
             && map.iter().all(|(section, change)| match section.as_str() {
                 "dataSize" => true,
                 "secrets" => change.as_array().is_some_and(|rows| {
-                    rows.iter()
-                        .all(|row| row["change"].as_str() == Some("declared"))
+                    rows.iter().all(|row| {
+                        row["change"].as_str() == Some("declared")
+                            && row
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|name| !name.is_empty())
+                    })
                 }),
                 _ => false,
             })
@@ -4521,5 +4526,18 @@ mod tests {
         assert!(!is_hot_data_size_only(
             &json!({ "dataSize": grow, "secrets": [{ "name": "NEW_TOKEN" }] })
         ));
+        // A declared row must name its secret with non-empty text: a missing, empty or non-text name is not trusted, alone
+        // or beside a well-formed row.
+        for malformed in [
+            json!({ "change": "declared" }),
+            json!({ "name": "", "change": "declared" }),
+            json!({ "name": 123, "change": "declared" }),
+            json!({ "name": null, "change": "declared" }),
+        ] {
+            for rows in [json!([malformed]), json!([declared, malformed])] {
+                let with = json!({ "dataSize": grow, "secrets": rows });
+                assert!(!is_hot_data_size_only(&with), "{with}");
+            }
+        }
     }
 }

@@ -13,7 +13,7 @@ pub fn decimal(value: &str) -> bool {
 
 /// The bytes a size string names, as Incus reads its units: `kB` to `EB` are powers of 1000, `KiB` to `EiB` powers of
 /// 1024. `None` for a string without one of those units (plain bytes such as `53687091200` included), a number that is
-/// not [`decimal`], or a number too large to hold.
+/// not [`decimal`], or a size above [`MAX_BYTES`], which Incus refuses.
 pub fn size_bytes(value: &str) -> Option<u128> {
     const UNITS: [(&str, u128); 13] = [
         ("KiB", 1 << 10),
@@ -36,8 +36,13 @@ pub fn size_bytes(value: &str) -> Option<u128> {
     if !decimal(number) {
         return None;
     }
-    number.parse::<u128>().ok()?.checked_mul(scale)
+    let bytes = number.parse::<u128>().ok()?.checked_mul(scale)?;
+    (bytes <= MAX_BYTES).then_some(bytes)
 }
+
+/// The largest size Incus takes: it holds a size as signed 64-bit bytes (`ParseByteSizeString` in Incus 7.6.0's
+/// `shared/units/units.go`) and refuses any larger one, so `8EiB` is already too large.
+pub const MAX_BYTES: u128 = i64::MAX as u128;
 
 #[cfg(test)]
 mod tests {
@@ -62,5 +67,22 @@ mod tests {
             assert_eq!(size_bytes(refused), None, "{refused}");
         }
         assert_eq!(size_bytes("99999999999999999999999EiB"), None);
+    }
+
+    #[test]
+    fn a_size_above_what_incus_holds_in_signed_64_bit_bytes_is_refused() {
+        assert_eq!(MAX_BYTES, 9_223_372_036_854_775_807);
+        assert_eq!(size_bytes("7EiB"), Some(7 << 60));
+        assert_eq!(size_bytes("9EB"), Some(9_000_000_000_000_000_000));
+        assert_eq!(size_bytes("9223372036854775807B"), Some(MAX_BYTES));
+        for refused in [
+            "8EiB",
+            "10EB",
+            "9223372036854775808B",
+            "8192PiB",
+            "18446744073709551616B",
+        ] {
+            assert_eq!(size_bytes(refused), None, "{refused}");
+        }
     }
 }

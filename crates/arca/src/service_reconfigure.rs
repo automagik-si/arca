@@ -584,6 +584,23 @@ enum RollbackDataSize {
 /// What a rollback answer says when [`RollbackDataSize::Unknown`]: the disk is never called unchanged when it was not read.
 const UNVERIFIED_DATA_SIZE: &str = "the data volume's live size could not be read back, so Arca could not verify whether the volume grew before the failure (a volume cannot be shrunk); the record keeps its old size.";
 
+/// What a rollback answer says when the service's record could not be put back. What the rollback's read of the data
+/// volume found is said too, on its own: a grow it saw, or a size it could not read. It never says which record was
+/// finally saved, since the failed restore may have left either.
+fn record_not_put_back(data_size: &RollbackDataSize) -> String {
+    const NOT_PUT_BACK: &str =
+        "The service's record could not be put back: service_status shows what it says.";
+    match data_size {
+        RollbackDataSize::Unchanged => NOT_PUT_BACK.to_string(),
+        RollbackDataSize::Grown(size) => format!(
+            "{NOT_PUT_BACK} The data volume read back at {size}, larger than before, and keeps that size (a volume cannot be shrunk)."
+        ),
+        RollbackDataSize::Unknown => format!(
+            "{NOT_PUT_BACK} Separately, the data volume's live size could not be read back, so Arca could not verify whether the volume grew before the failure (a volume cannot be shrunk)."
+        ),
+    }
+}
+
 /// Reads the live custom data volume's `config.size` from Incus. Returns `Ok(None)` when the volume carries no `size`
 /// cap (for example on an uncapped directory pool).
 fn read_live_volume_size(
@@ -1094,10 +1111,7 @@ impl ServiceHandler {
                 return Err(service_refused(format!(
                     "reconfigure service {name}: the change was not applied: {why}. {}",
                     match (restored, &data_size) {
-                        (false, _) => {
-                            "The service's record could not be put back: service_status shows what it says"
-                                .to_string()
-                        }
+                        (false, _) => record_not_put_back(&data_size),
                         (true, RollbackDataSize::Grown(size)) => format!(
                             "The service's record and its instance's config are as they were, except the data volume, which keeps its new size of {size} (a volume cannot be shrunk).{kept}"
                         ),
@@ -1165,9 +1179,7 @@ impl ServiceHandler {
             return Err(service_refused(format!(
                 "reconfigure service {name}: the restart failed ({error}). {} {}",
                 match (restored, kept_entrypoint, &data_size) {
-                    (false, _, _) => {
-                        "The service's record could not be put back: service_status shows what it says.".to_string()
-                    }
+                    (false, _, _) => record_not_put_back(&data_size),
                     (true, true, RollbackDataSize::Grown(size)) => format!(
                         "The service's record and its instance's config are as they were, except the template's entrypoint (Arca does not take an entrypoint off an instance) and the data volume size, which keeps its new size of {size} (a volume cannot be shrunk)."
                     ),
@@ -1265,5 +1277,48 @@ impl ServiceHandler {
             service_update::say_run(&self.cfg, &next, &mut answer);
         }
         Ok(answer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_that_could_not_be_put_back_is_said_beside_what_the_volume_read_found() {
+        // Both rollback answers (a refused write and a failed restart) say this when the record's restore failed.
+        let not_put_back =
+            "The service's record could not be put back: service_status shows what it says.";
+        assert_eq!(
+            record_not_put_back(&RollbackDataSize::Unchanged),
+            not_put_back
+        );
+
+        let unknown = record_not_put_back(&RollbackDataSize::Unknown);
+        assert!(unknown.starts_with(not_put_back), "{unknown}");
+        assert!(
+            unknown.contains("live size could not be read back")
+                && unknown.contains("could not verify whether the volume grew"),
+            "{unknown}"
+        );
+
+        let grown = record_not_put_back(&RollbackDataSize::Grown("50GiB".to_string()));
+        assert!(grown.starts_with(not_put_back), "{grown}");
+        assert!(
+            grown.contains("50GiB") && grown.contains("a volume cannot be shrunk"),
+            "{grown}"
+        );
+
+        // Neither names the record that was finally saved, nor calls the service unchanged.
+        for said in [&unknown, &grown] {
+            for claim in [
+                "record keeps",
+                "was not changed",
+                "are as they were",
+                "is as it was",
+            ] {
+                assert!(!said.contains(claim), "{claim}: {said}");
+            }
+        }
     }
 }

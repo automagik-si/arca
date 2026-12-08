@@ -2348,7 +2348,7 @@ difference from its record, which it writes into the proposal as `changes`:
 - `dataSize`: `{from, to}` (plus `sync: true` when syncing the desired record to an already-grown live volume) when an
   existing sized managed data volume's `data.size` grows (for example `Data volume: 10GiB -> 50GiB`). Data volume resize
   is strictly grow-only and one-way: shrinking below the recorded or live size, clearing `data.size`, or requesting a
-  zero/unparseable size is refused. Structural/legacy `data` differences (a legacy service without a data volume whose
+  zero/unparseable size or one larger than Incus holds (signed 64-bit bytes, so `8EiB` and up) is refused. Structural/legacy `data` differences (a legacy service without a data volume whose
   template later added `data`, a template omitting `data`, differing `path`/`uid`/`gid`, or an uncapped record) and an
   unchanged `data.size` (including equal-byte spellings like `1024MiB` vs `1GiB`) are left untouched with no live volume
   read so unrelated reconfigures (env, limits, ports, secrets) continue to work, including after an out-of-band grow.
@@ -2359,7 +2359,8 @@ difference from its record, which it writes into the proposal as `changes`:
   out of band, a template matching that live size syncs the desired record upward (`sync: true`, zero volume `PATCH`,
   zero restart). For a tenant service, growing `data.size` is checked against the tenant's disk cap (`limits.disk`) at
   proposal time and again under the write gate before apply. When `dataSize` is the only change, Arca patches the custom
-  storage volume online (`PATCH /1.0/storage-pools/{pool}/volumes/custom/{name}?project={project}`) with **zero
+  storage volume online (`PATCH /1.0/storage-pools/{pool}/volumes/custom/{name}?project={project}`, which also sends
+  back the volume's description as read, since Incus stores an omitted one as empty) with **zero
   container restart** (`restarted: false`), then reads the live volume's `config.size` and compares it with the approved
   size: `readBack` reports `matches`, and `differs` lists `data.size` when the live size is not the approved one (the size
   itself is not returned). A secret the template only declares (no value yet, none generated) has no container effect,
@@ -2368,7 +2369,10 @@ difference from its record, which it writes into the proposal as `changes`:
   and reads back both; if the container write or restart fails after live readback confirms the volume already grew,
   rollback restores the old container settings while preserving the confirmed grown `data.size` on the desired record
   (block/ext4 volumes cannot be shrunk). If that rollback read-back fails, the record keeps its old `data.size` and the
-  error says the live data volume size could not be verified, never that the service was not changed. Like `limits`, `dataSize` is handled by `service_reconfigure` only
+  error says the live data volume size could not be verified, never that the service was not changed. If the record
+  cannot be put back either, the error says both, each on its own: that the record could not be put back
+  (`service_status` shows it), and the grown size the rollback confirmed or that it could not verify the live size. It
+  never says which record was finally saved. Like `limits`, `dataSize` is handled by `service_reconfigure` only
   (`service_update` with `withTemplate: true` leaves `data.size` untouched).
 - `ports`, `rawLxc` and `noNewPrivileges`: `{from, to}` when the template says otherwise; `rawLxc` is the container's
   `raw.lxc` lines whole, `lxc.no_new_privs=1` among them when it is set. A tenant's service keeps its low-level

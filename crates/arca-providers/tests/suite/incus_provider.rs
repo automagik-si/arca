@@ -2400,6 +2400,8 @@ fn a_volume_patch_that_clears_or_names_an_invalid_size_is_refused_before_any_rea
         Some("53687091200"),
         Some("lots"),
         Some(""),
+        // Above what Incus holds in signed 64-bit bytes, so Incus would refuse it.
+        Some("8EiB"),
     ] {
         let requests = fake.requests().len();
         let op = patch(volume.clone(), &[("size", size)]);

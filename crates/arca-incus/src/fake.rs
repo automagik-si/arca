@@ -3300,7 +3300,9 @@ fn put(
 
 /// Changes an object from a PATCH. A stale `If-Match` is 412 and changes nothing. An empty string in `config` removes its key.
 /// A project's PATCH replaces its whole config (see [`write_project`]). An ACL's PATCH merges only config;
-/// description and both rule arrays are replaced, including empty defaults for omitted fields (Incus v7.5.1/v7.6.0).
+/// description and both rule arrays are replaced, including empty defaults for omitted fields (Incus v7.5.1/v7.6.0). A custom
+/// volume's PATCH merges only config too: its description is the one sent, and an omitted one is stored as empty, as Incus
+/// 7.6.0 decodes the body into an empty `StorageVolumePut` and stores the description it holds.
 fn patch(
     shared: &Shared,
     store: &mut Store,
@@ -3384,6 +3386,9 @@ fn patch(
         ] {
             changes.entry(field).or_insert(empty);
         }
+    }
+    if store.objects[index].kind == "volume" {
+        changes.entry("description").or_insert(json!(""));
     }
     let devices = (store.objects[index].kind == "instance")
         .then(|| changes.remove("devices"))

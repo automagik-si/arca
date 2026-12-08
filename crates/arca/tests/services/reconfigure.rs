@@ -1406,6 +1406,61 @@ fn hot_only_data_volume_grow_skips_restart_and_verifies_readback() {
 }
 
 #[test]
+fn hot_data_volume_grow_keeps_the_operator_volume_description() {
+    // Incus 7.6.0 stores an omitted description as empty on a custom volume's PATCH, and the fake answers the same way, so a
+    // size-only grow must send the description back or it erases what the operator wrote on the volume.
+    let key = common::SkKey::from_seed(99);
+    let rig = node_with_data(&key, Some("10GiB"));
+    let vol_path = data_volume_path(&rig, "app");
+    let note = "orders archive: ask the operator before moving it";
+    rig.edit(
+        "PATCH",
+        &vol_path,
+        json!({ "config": {}, "description": note }),
+    );
+    let before = data_volume(&rig, "app");
+    assert_eq!(before["description"], note);
+    assert_eq!(before["config"]["size"], "10GiB");
+    assert_eq!(before["config"][KERNEL_ENTRY_KEY], "service-app");
+
+    rig.template("app", data_template(Some("50GiB"), "one"));
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    assert_eq!(
+        proposed["args"]["changes"],
+        json!({ "dataSize": { "from": "10GiB", "to": "50GiB" } }),
+        "{proposed}"
+    );
+    let writes_before = rig.fake.writes().len();
+    let done = approve_and_run(&rig, &key, &proposed).expect("hot grow succeeds");
+    assert_eq!(done["restarted"], false, "{done}");
+    assert_eq!(done["readBack"], json!({ "matches": true, "differs": [] }));
+    let volume_patches = rig.fake.writes()[writes_before..]
+        .iter()
+        .filter(|w| w.method == "PATCH" && w.path == vol_path)
+        .count();
+    assert_eq!(volume_patches, 1);
+
+    let after = data_volume(&rig, "app");
+    assert_eq!(after["config"]["size"], "50GiB");
+    assert_eq!(
+        after["description"], note,
+        "the grow keeps the operator's description: {after}"
+    );
+    // Every Arca mark on the volume is as it was.
+    let marks = |volume: &Value| -> Vec<(String, Value)> {
+        volume["config"]
+            .as_object()
+            .expect("config")
+            .iter()
+            .filter(|(key, _)| key.starts_with("user.arca"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+    assert!(!marks(&before).is_empty(), "{before}");
+    assert_eq!(marks(&after), marks(&before));
+}
+
+#[test]
 fn combined_data_volume_grow_and_env_change_restarts_once_and_reads_both_back() {
     let key = common::SkKey::from_seed(72);
     let rig = node_with_data(&key, Some("10GiB"));
@@ -2032,6 +2087,60 @@ fn rollback_with_an_unreadable_volume_read_back_never_claims_the_service_was_not
             "{said}"
         );
     }
+}
+
+#[test]
+fn rollback_whose_record_restore_also_fails_discloses_both_the_record_and_the_unverified_volume_size()
+ {
+    // The volume grows, the restart fails, the rollback cannot read the volume back, and putting the record back fails too.
+    // The answer says both, each on its own: the record could not be put back, and the live data volume size could not be
+    // verified. It never claims which record was saved, that the record keeps its old size, or that nothing changed.
+    let key = common::SkKey::from_seed(100);
+    let refuse_start = |rig: &Rig| rig.fake.refuse_start_once(PROJECT, "app");
+    let restart =
+        |method: &str, path: &str| method == "PUT" && path.starts_with("/1.0/instances/app/state");
+    let before = volume_reads_before_rollback(&key, refuse_start, restart);
+    let rig = node_with_data(&key, Some("10GiB"));
+    rig.template("app", data_template(Some("50GiB"), "two"));
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    let vol_path = data_volume_path(&rig, "app");
+    refuse_start(&rig);
+    rig.fake.pass_reads(&vol_path, before);
+    // The rollback's read of the volume, then the read the record's restore makes of it.
+    rig.fake.fail_reads(&vol_path, 2, 500);
+
+    let err = approve_and_run(&rig, &key, &proposed).expect_err("the reconfigure fails");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("the restart failed"), "{msg}");
+    assert!(
+        msg.contains("record could not be put back")
+            && msg.contains("service_status shows what it says"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("live size could not be read back")
+            && msg.contains("could not verify whether the volume grew"),
+        "{msg}"
+    );
+    for claim in [
+        "was not changed",
+        "keeps its new size",
+        "the record keeps its old size",
+        "are as they were",
+    ] {
+        assert!(!msg.contains(claim), "{claim}: {msg}");
+    }
+    assert_eq!(
+        rig.fake
+            .requests()
+            .iter()
+            .filter(|r| r.method == "GET" && r.path.starts_with(&vol_path) && r.status == 500)
+            .count(),
+        2,
+        "both armed faults were met"
+    );
+    // The disk did grow, and nothing shrank it.
+    assert_eq!(data_volume(&rig, "app")["config"]["size"], "50GiB");
 }
 
 /// Applies `config` through the service plugin as [`Rig::apply`] does, and returns the data volume effects its reconcile
