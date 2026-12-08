@@ -630,6 +630,7 @@ mod tests {
 
         // Syntax-check the entire guest script with bash -n.
         let mut syntax = Command::new("bash")
+            .env_remove("BASH_ENV")
             .arg("-n")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -649,16 +650,59 @@ mod tests {
             String::from_utf8_lossy(&syntax_out.stderr)
         );
 
+        struct TempDirGuard {
+            path: std::path::PathBuf,
+            cleaned: bool,
+        }
+
+        impl TempDirGuard {
+            fn new(prefix: &str) -> Self {
+                let base = std::env::temp_dir();
+                for _ in 0..32 {
+                    let mut rand_bytes = [0u8; 8];
+                    getrandom::fill(&mut rand_bytes).expect("random");
+                    let path = base.join(format!(
+                        "{prefix}-{}-{:016x}",
+                        std::process::id(),
+                        u64::from_le_bytes(rand_bytes)
+                    ));
+                    match fs::create_dir(&path) {
+                        Ok(()) => {
+                            return Self {
+                                path,
+                                cleaned: false,
+                            };
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => panic!("create temp dir {}: {err}", path.display()),
+                    }
+                }
+                panic!("failed to create unique temp dir after 32 attempts");
+            }
+
+            fn path(&self) -> &std::path::Path {
+                &self.path
+            }
+
+            fn close(mut self) -> std::io::Result<()> {
+                self.cleaned = true;
+                fs::remove_dir_all(&self.path)
+            }
+        }
+
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                if !self.cleaned {
+                    let _ = fs::remove_dir_all(&self.path);
+                }
+            }
+        }
+
         // Run the extracted runuser command in a subshell under outer umask 077 against a stub Runner.Listener.
-        let mut rand_bytes = [0u8; 4];
-        getrandom::fill(&mut rand_bytes).expect("random");
-        let dir = std::env::temp_dir().join(format!(
-            "arca-guest-umask-{}-{:08x}",
-            std::process::id(),
-            u32::from_le_bytes(rand_bytes)
-        ));
+        let temp_dir = TempDirGuard::new("arca-guest-umask");
+        let dir = temp_dir.path();
         let bin_dir = dir.join("bin");
-        fs::create_dir_all(&bin_dir).expect("create stub runner dir");
+        fs::create_dir(&bin_dir).expect("create stub runner bin dir");
         let listener = bin_dir.join("Runner.Listener");
         fs::write(
             &listener,
@@ -669,16 +713,18 @@ mod tests {
             .expect("chmod Runner.Listener");
 
         let subshell = Command::new("bash")
+            .env_remove("BASH_ENV")
             .arg("-c")
             .arg(
-                "umask 077\n\
+                "unset BASH_ENV\n\
+                 umask 077\n\
                  umask > \"$1/outer.before\"\n\
                  ARCA_RUNNER_DIR=\"$1\" bash -c \"$2\"\n\
                  umask > \"$1/outer.after\"\n\
                  : > \"$1/outer.file\"\n",
             )
             .arg("_")
-            .arg(&dir)
+            .arg(dir)
             .arg(runner_cmd)
             .output()
             .expect("run umask subshell");
@@ -693,8 +739,6 @@ mod tests {
             .map(|m| m.permissions().mode() & 0o777)
             .ok();
 
-        let _ = fs::remove_dir_all(&dir);
-
         assert!(
             subshell.status.success(),
             "subshell failed: {}",
@@ -705,5 +749,7 @@ mod tests {
         assert_eq!(outer_after.trim(), "0077");
         assert_eq!(runner_mode, Some(0o644));
         assert_eq!(outer_mode, Some(0o600));
+
+        temp_dir.close().expect("remove stub runner temp dir");
     }
 }
