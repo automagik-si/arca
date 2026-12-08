@@ -2,7 +2,7 @@
 //! plan another token proposed, with nobody typing in it? Ignored, so `cargo test` never runs it; run it with
 //!
 //! ```text
-//! ARCA_LIVE_DIR=<an empty private directory> cargo test -p arca --test owner_session_live -- --ignored --nocapture
+//! ARCA_LIVE_DIR=<an empty private directory> cargo test -p arca --test auth owner_session_live:: -- --ignored --nocapture
 //! ```
 //!
 //! It serves the MCP door, the approval page and the OAuth routes as `serve` merges them, on `127.0.0.1` (port

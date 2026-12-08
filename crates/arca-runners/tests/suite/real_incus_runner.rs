@@ -29,7 +29,7 @@
 //! `https://example.com`). The gateway is the pool bridge's own address; its port 8443 must answer from the host too.
 //! The throwaway machine is driven with the `incus` command line, which must reach the same Incus.
 //!
-//! `cargo test -p arca-runners --test real_incus_runner -- --ignored --nocapture --test-threads=1` prints the measured
+//! `cargo test -p arca-runners --test suite real_incus_runner:: -- --ignored --nocapture --test-threads=1` prints the measured
 //! times.
 //!
 //! Both tests refuse to start when the pool already has machines in the project, so a live pool's name never loses its

@@ -17,7 +17,7 @@ use arca_janitor::store::Store;
 use arca_janitor::testutil::{TempDir, age_tree};
 
 const DIR: &str = "JANITOR_TEST_GIT_BUDGET_DIR";
-const TEST: &str = "a_slow_git_check_stops_at_the_job_budget";
+const TEST: &str = "git_budget::a_slow_git_check_stops_at_the_job_budget";
 const BUDGET: Duration = Duration::from_secs(2);
 
 fn real_git() -> Option<PathBuf> {
@@ -223,11 +223,12 @@ fn a_slow_git_check_stops_at_the_job_budget() {
         .env("PATH", path)
         .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
     assert!(
-        out.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        stdout.contains("1 passed"),
+        "child must execute the test body, got:\n{stdout}\n{stderr}"
     );
 }
 

@@ -441,7 +441,7 @@ fn bound_the_file() {
             std::thread::sleep(Duration::from_secs(FILE_SECONDS));
             eprintln!(
                 "the runner pool tests were still running after {FILE_SECONDS} seconds: a wait in \
-                 crates/arca/tests/runner_pool.rs has no bound. Ending the controllers and the tests"
+                 crates/arca/tests/pools/runner_pool.rs has no bound. Ending the controllers and the tests"
             );
             let running = CONTROLLERS
                 .lock()

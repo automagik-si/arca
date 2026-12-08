@@ -14,7 +14,7 @@
 //! It needs Chromium and `openssl`, so it is ignored by default. Run it with:
 //!
 //! ```text
-//! cargo test -p arca --test browser_passkey -- --ignored --nocapture
+//! cargo test -p arca --test ops browser_passkey:: -- --ignored --nocapture
 //! ```
 //!
 //! `ARCA_TEST_CHROME` names another Chromium binary (default `/usr/bin/google-chrome`). Every secret stays in the scratch
@@ -667,7 +667,7 @@ fn instance_exists(fake: &FakeIncus, name: &str) -> bool {
 }
 
 #[test]
-#[ignore = "drives a real Chromium; run with: cargo test -p arca --test browser_passkey -- --ignored"]
+#[ignore = "drives a real Chromium; run with: cargo test -p arca --test ops browser_passkey:: -- --ignored"]
 fn g8_a_real_browser_registers_two_passkeys_and_approves_a_request_and_a_delete_plan_on_the_page() {
     let chrome_binary = std::env::var(CHROME_ENV).unwrap_or_else(|_| DEFAULT_CHROME.to_string());
     let scratch = Scratch::new("browser");
@@ -1076,7 +1076,7 @@ fn g8_a_real_browser_registers_two_passkeys_and_approves_a_request_and_a_delete_
 /// TLS front. A real Chromium saves the first passkey there with the setup code `arca setup-code` prints on a machine
 /// with no screen, approves a change an assistant proposed, and is refused both at the same page under the IP address.
 #[test]
-#[ignore = "drives a real Chromium; run with: cargo test -p arca --test browser_passkey -- --ignored"]
+#[ignore = "drives a real Chromium; run with: cargo test -p arca --test ops browser_passkey:: -- --ignored"]
 fn g9_a_real_browser_at_http_localhost_saves_the_first_passkey_with_the_terminals_code_and_approves_a_change()
  {
     first_passkey_and_first_approved_change("browser-local", false, false);
@@ -1086,7 +1086,7 @@ fn g9_a_real_browser_at_http_localhost_saves_the_first_passkey_with_the_terminal
 /// do: the page offers ES256 and RS256, the device takes RS256, and the page's own script saves that passkey and approves
 /// the change with it.
 #[test]
-#[ignore = "drives a real Chromium; run with: cargo test -p arca --test browser_passkey -- --ignored"]
+#[ignore = "drives a real Chromium; run with: cargo test -p arca --test ops browser_passkey:: -- --ignored"]
 fn a_real_browser_with_an_rs256_only_device_saves_its_passkey_and_approves_a_change() {
     first_passkey_and_first_approved_change("browser-rs256", false, true);
 }
@@ -1095,7 +1095,7 @@ fn a_real_browser_with_an_rs256_only_device_saves_its_passkey_and_approves_a_cha
 /// looks, and `arca init --enable-changes` is what lets it change things and names its approval page. Then the same
 /// walk as above: the terminal's code, the first passkey, one proposal approved.
 #[test]
-#[ignore = "drives a real Chromium; run with: cargo test -p arca --test browser_passkey -- --ignored"]
+#[ignore = "drives a real Chromium; run with: cargo test -p arca --test ops browser_passkey:: -- --ignored"]
 fn g10_from_the_installers_node_arca_init_then_the_first_passkey_and_the_first_approved_change() {
     first_passkey_and_first_approved_change("browser-init", true, false);
 }
@@ -1105,7 +1105,7 @@ fn g10_from_the_installers_node_arca_init_then_the_first_passkey_and_the_first_a
 /// so Safari keeps the tap's gesture), and a card proposed after the page loaded shows up within one refresh, without a
 /// reload.
 #[test]
-#[ignore = "drives a real Chromium; run with: cargo test -p arca --test browser_passkey -- --ignored"]
+#[ignore = "drives a real Chromium; run with: cargo test -p arca --test ops browser_passkey:: -- --ignored"]
 fn separate_approval_links_each_use_the_passkey_on_the_click_and_run_their_own_action() {
     let chrome_binary = std::env::var(CHROME_ENV).unwrap_or_else(|_| DEFAULT_CHROME.to_string());
     let scratch = Scratch::new("browser-two");
@@ -1282,7 +1282,7 @@ fn separate_approval_links_each_use_the_passkey_on_the_click_and_run_their_own_a
 
 /// A focused browser approval stays bound to its own proposal even as another node adds a card.
 #[test]
-#[ignore = "drives a real Chromium; run with: cargo test -p arca --test browser_passkey -- --ignored"]
+#[ignore = "drives a real Chromium; run with: cargo test -p arca --test ops browser_passkey:: -- --ignored"]
 fn the_linked_approval_uses_its_own_host_and_refuses_an_expired_statement_before_a_fresh_tap() {
     let chrome_binary = std::env::var(CHROME_ENV).unwrap_or_else(|_| DEFAULT_CHROME.to_string());
     let scratch = Scratch::new("browser-keep");
