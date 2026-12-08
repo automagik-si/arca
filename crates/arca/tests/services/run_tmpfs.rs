@@ -2070,17 +2070,32 @@ fn stop_accepted_clears_resume_durably_across_midflight_readonly_state_dir_and_c
         boot_record(&rig)
     );
 
-    // Now make state_dir read-only BEFORE releasing the Stop reply so any post-reply file creation would fail!
+    // Now make state_dir read-only BEFORE releasing the Stop reply so post-reply pending-record cleanup fails!
     fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o500)).expect("readonly mid-flight");
     rig.fake.release_operation(&op);
     let stop_res = stop_thread.join().expect("stop thread");
     fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o700)).expect("restore state dir");
 
-    stop_res.expect("Stop completes cleanly without needing a post-reply boot record rewrite");
+    // Stop cleared `resume` before sending and stopped the instance, and surfaces `InstanceStateUnavailable`
+    // (instead of silent `Ok`) because `service-op-pending.json` could not be cleared while state_dir was read-only.
+    assert!(
+        matches!(&stop_res, Err(CallError::Refused { code, message })
+            if code == "InstanceStateUnavailable" && message.contains("service-op-pending.json")),
+        "mid-flight read-only state_dir must surface pending-record cleanup failure instead of silent Ok: {stop_res:?}"
+    );
     assert_eq!(instance(&rig, "app")["status"], "Stopped");
     assert!(
         boot_record(&rig).get("resume").is_none(),
         "resume stays cleared after storage recovers"
+    );
+    let pending_json: Value = serde_json::from_str(
+        &fs::read_to_string(rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE))
+            .expect("read pending"),
+    )
+    .expect("json");
+    assert_eq!(
+        pending_json["entries"]["service-app"]["kind"], "inFlight",
+        "InFlight stays fail-closed on disk when post-stop clear fails: {pending_json}"
     );
 
     let before_retry = rig.fake.state_actions(PROJECT, "app").len();

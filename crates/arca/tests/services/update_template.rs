@@ -1691,6 +1691,36 @@ fn stopped_template_recovery_case(
                 sample["status"] = json!("Running");
                 sample["config"]["oci.entrypoint"] = json!("review-fixture-entrypoint");
             }
+            "tmpfs" => {
+                assert_eq!(sample["config"][service::RUN_TMPFS_KEY], "true");
+                sample["config"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(service::RUN_TMPFS_KEY);
+            }
+            "device" => {
+                assert_eq!(sample["devices"]["data"]["path"], "/data");
+                sample["devices"].as_object_mut().unwrap().remove("data");
+            }
+            "data_path" => {
+                assert_eq!(sample["devices"]["data"]["path"], "/data");
+                sample["devices"]["data"]["path"] = json!("/wrong-data");
+            }
+            "root_size" => {
+                sample["devices"]["root"]["size"] = json!("999GiB");
+            }
+            "eth0_acl" => {
+                sample["devices"]["eth0"]["security.acls"] = json!("wrong-acl");
+            }
+            "other" => {
+                sample["config"]["volatile.uuid"] = json!("different-instance");
+            }
+            "stopping" => {
+                sample["status"] = json!("Stopping");
+            }
+            "unknown" => {
+                sample["status"] = json!("Unknown");
+            }
             other => panic!("unexpected override kind {other}"),
         }
         rig.fake.pass_reads(&path, pass);
@@ -1866,4 +1896,228 @@ fn stopped_template_recovery_card_qualifies_restart_wording() {
     assert_eq!(state["status"], "Stopped");
     assert_eq!(end["detail"]["settled"], true, "{end}");
     assert!(!boot, "clean stopped recovery settles: {done}");
+}
+
+fn template_readback_matrix_case(
+    stopped: bool,
+    writes: bool,
+    field: Option<&str>,
+    seed: u8,
+    previous: Option<(u32, Value)>,
+) -> (u32, Value, Value, bool) {
+    let key = common::SkKey::from_seed(seed);
+    let rig = node(&Arc::new(AtomicBool::new(true)), &key, false);
+    if stopped {
+        rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+        root_in_doubt(&rig);
+    }
+    if writes {
+        rig.template("app", second());
+    }
+    let payload = json!({
+        "name": "app",
+        "digest": if stopped { DIGEST } else { NEW },
+        "withTemplate": true,
+        "timeoutSeconds": 1,
+    });
+    let proposed = propose_update(&rig, payload).unwrap();
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    if let Some((pass, mut state)) = previous {
+        state["config"]["volatile.uuid"] = instance(&rig)["config"]["volatile.uuid"].clone();
+        match field.unwrap() {
+            "cpu" => state["config"]["limits.cpu"] = json!("9"),
+            "tmpfs" => {
+                assert_eq!(state["config"][service::RUN_TMPFS_KEY], "true");
+                state["config"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(service::RUN_TMPFS_KEY);
+            }
+            "device" => {
+                assert_eq!(state["devices"]["data"]["path"], "/data");
+                state["devices"].as_object_mut().unwrap().remove("data");
+            }
+            other => panic!("unexpected field {other}"),
+        }
+        rig.fake.pass_reads(&path, pass);
+        rig.fake.answer_reads(&path, 1, state);
+    }
+    let from = rig.fake.requests().len();
+    let done = approve(&rig, &key, &proposed).unwrap();
+    let count = rig.fake.requests()[from..]
+        .iter()
+        .filter(|r| r.method == "GET" && r.path.starts_with(&path))
+        .count();
+    let pass = super::super::reconfigure::reads_before_read_back(count, &done);
+    if !writes {
+        assert_eq!(done["changes"], json!({}), "{done}");
+    }
+    (pass, instance(&rig), done, unsettled(&rig))
+}
+
+/// Round 26 (Astra HIGH #1): `boot_differs` and template readback must check ALL writer-owned
+/// config keys (`user.arca.runtmpfs`, etc.) AND all managed devices (`data`, `root`, `eth0`,
+/// etc.) and their properties across every combination of stopped/running and write/no-write.
+#[test]
+fn template_readback_detects_runtmpfs_and_managed_device_drift_across_stopped_running_and_nowrite()
+{
+    let (pass, state, _, clean, end, mark) = stopped_template_recovery_case(202, None);
+    assert!(!mark && clean["readBack"]["matches"] == true && end["detail"]["stopped"] == true);
+
+    for (seed, mode, expected_key) in [
+        (203, "tmpfs", service::RUN_TMPFS_KEY),
+        (204, "device", "device.data"),
+        (205, "data_path", "device.data.path"),
+        (206, "root_size", "device.root.size"),
+        (207, "eth0_acl", "device.eth0.security.acls"),
+    ] {
+        let (_, _, _, done, end, boot) =
+            stopped_template_recovery_case(seed, Some((pass, state.clone(), mode)));
+        assert!(
+            boot && done["readBack"]["matches"] == false && end["detail"]["settled"] == false,
+            "mode={mode} boot={boot} done={done} end={end}"
+        );
+        assert!(
+            done["readBack"]["differs"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|k| k == expected_key)),
+            "mode={mode} must list {expected_key} in readBack.differs: {done}"
+        );
+    }
+
+    for (stopped, writes, seed_base) in
+        [(false, true, 210), (false, false, 214), (true, false, 218)]
+    {
+        let (pass, state, done, _) =
+            template_readback_matrix_case(stopped, writes, None, seed_base, None);
+        assert_eq!(done["readBack"]["matches"], true, "control: {done}");
+        for (offset, (field, expected_key)) in [
+            ("cpu", "limits.cpu"),
+            ("tmpfs", service::RUN_TMPFS_KEY),
+            ("device", "device.data"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (_, _, done, boot) = template_readback_matrix_case(
+                stopped,
+                writes,
+                Some(field),
+                seed_base + 1 + offset as u8,
+                Some((pass, state.clone())),
+            );
+            assert!(
+                boot && done["readBack"]["matches"] == false,
+                "stopped={stopped} writes={writes} field={field} boot={boot} done={done}"
+            );
+            assert!(
+                done["readBack"]["differs"]
+                    .as_array()
+                    .is_some_and(|keys| keys.iter().any(|k| k == expected_key)),
+                "stopped={stopped} writes={writes} field={field} must list {expected_key}: {done}"
+            );
+        }
+    }
+}
+
+/// Round 26 (Astra MEDIUM #7): `ReadBack.stopped` must be `Option<bool>` so an unobserved /
+/// replaced target journals `"sameInstance": false, "running": null, "stopped": null, "settled": false`
+/// while indeterminate observed states (`Stopping`, `Unknown`) journal `"stopped": false`.
+#[test]
+fn stopped_template_readback_journals_null_stopped_for_unobserved_target_and_false_for_indeterminate()
+ {
+    let (pass, state, _, clean, end, mark) = stopped_template_recovery_case(222, None);
+    assert!(!mark && clean["readBack"]["matches"] == true && end["detail"]["stopped"] == true);
+
+    let (_, _, _, done_other, end_other, boot_other) =
+        stopped_template_recovery_case(223, Some((pass, state.clone(), "other")));
+    assert_eq!(end_other["detail"]["sameInstance"], false, "{end_other}");
+    assert_eq!(end_other["detail"]["settled"], false, "{end_other}");
+    assert!(boot_other && done_other["running"].is_null());
+    assert!(
+        end_other["detail"]["stopped"].is_null(),
+        "unobserved/replaced target must journal stopped: null: {end_other}"
+    );
+    assert!(
+        !done_other["message"]
+            .as_str()
+            .unwrap()
+            .contains("kept stopped"),
+        "{done_other}"
+    );
+
+    for (seed, mode) in [(224, "stopping"), (225, "unknown")] {
+        let (_, _, _, done, end, boot) =
+            stopped_template_recovery_case(seed, Some((pass, state.clone(), mode)));
+        assert!(
+            boot && end["detail"]["settled"] == false && end["detail"]["stopped"] == false,
+            "mode={mode} boot={boot} end={end}"
+        );
+        assert!(
+            !done["message"].as_str().unwrap().contains("kept stopped"),
+            "mode={mode} must not claim kept stopped: {done}"
+        );
+    }
+}
+
+/// Round 26 (Astra MEDIUM #8): the `withTemplate` approval card `summary` and `Effect` row must
+/// qualify BOTH owner-stopped-with-no-start-owed and known-rollback-image conditions, verified on
+/// a stopped service that owes a start (where approval starts it and returns `running: true`).
+#[test]
+fn with_template_approval_card_qualifies_owed_start_and_known_rollback_image() {
+    let key = common::SkKey::from_seed(226);
+    let rig = node(&Arc::new(AtomicBool::new(true)), &key, false);
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    rig.template("app", second());
+    root_in_doubt(&rig);
+    let uuid = instance(&rig)["config"]["volatile.uuid"].clone();
+    let path = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &path,
+        json!({
+            "version": 1,
+            "entries": { "service-app": true },
+            "unlisted": false,
+            "resume": { "service-app": uuid },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let card = propose_update(
+        &rig,
+        json!({
+            "name": "app",
+            "digest": DIGEST,
+            "withTemplate": true,
+            "timeoutSeconds": 1,
+        }),
+    )
+    .unwrap();
+    let from = rig.fake.state_actions(PROJECT, "app").len();
+    let done = approve(&rig, &key, &card).unwrap();
+    let actions = &rig.fake.state_actions(PROJECT, "app")[from..];
+    assert!(
+        actions.iter().any(|a| a == "start") && done["running"] == true,
+        "owed start must start the stopped service: actions={actions:?} done={done}"
+    );
+    let summary = card["summary"].as_str().unwrap();
+    assert!(
+        !summary.contains("kept stopped on same-digest recovery if already stopped"),
+        "summary must not unconditionally promise kept stopped if already stopped: {summary}"
+    );
+    assert!(
+        summary.contains("no start owed") && summary.contains("stopped by its owner"),
+        "summary must qualify owner-stopped and no-start-owed conditions: {summary}"
+    );
+    let effect = row(&card["details"], "Effect").expect("Effect row");
+    assert!(
+        effect.contains("no start is owed") && effect.contains("stopped by its owner"),
+        "Effect must qualify owner-stopped and no-start-owed conditions: {effect}"
+    );
+    assert!(
+        effect.contains("when the old image is known"),
+        "Effect must qualify automatic image rollback on known old image: {effect}"
+    );
 }

@@ -82,6 +82,8 @@ pub struct InstanceState {
     pub own_config: BTreeMap<String, String>,
     /// The names of the instance's own devices (not the profiles'), from the same read.
     pub own_devices: BTreeSet<String>,
+    /// The instance's own devices and their key/value properties (not the profiles'), from the same read.
+    pub own_device_configs: BTreeMap<String, BTreeMap<String, String>>,
     /// The status as Incus spells it: `Running`, `Stopped`, `Frozen`, `Error`.
     pub status: String,
 }
@@ -301,11 +303,30 @@ impl StateChanger {
                     .collect()
             })
             .unwrap_or_default();
-        let own_devices: BTreeSet<String> = metadata
+        let own_device_configs: BTreeMap<String, BTreeMap<String, String>> = metadata
             .get("devices")
             .and_then(Value::as_object)
-            .map(|devices| devices.keys().cloned().collect())
+            .map(|devices| {
+                devices
+                    .iter()
+                    .map(|(name, spec)| {
+                        let properties = spec
+                            .as_object()
+                            .map(|props| {
+                                props
+                                    .iter()
+                                    .filter_map(|(key, value)| {
+                                        value.as_str().map(|value| (key.clone(), value.to_string()))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (name.clone(), properties)
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
+        let own_devices: BTreeSet<String> = own_device_configs.keys().cloned().collect();
         let uuid = own_config
             .get("volatile.uuid")
             .filter(|uuid| !uuid.is_empty())
@@ -323,6 +344,7 @@ impl StateChanger {
             uuid,
             own_config,
             own_devices,
+            own_device_configs,
             status,
         };
         Ok((state, metadata))
@@ -1825,5 +1847,97 @@ mod tests {
         assert!(rebuilt.sent && rebuilt.registered, "{rebuilt:?}");
         server.join().expect("the server");
         std::fs::remove_dir_all(dir).expect("cleaned");
+    }
+
+    #[test]
+    fn read_preserves_own_device_properties_alongside_device_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "arca-incus-devices-read-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let fake = crate::FakeIncus::start(
+            &dir,
+            crate::FakeState {
+                server: json!({}),
+                projects: vec![json!({ "name": "arca-svc" })],
+                instances: vec![json!({
+                    "project": "arca-svc",
+                    "name": "app",
+                    "type": "container",
+                    "status": "Stopped",
+                    "config": {
+                        "volatile.uuid": "uuid-dev-1",
+                        "user.arca.runtmpfs": "true",
+                    },
+                    "devices": {
+                        "data": {
+                            "type": "disk",
+                            "path": "/data",
+                            "pool": "pool1",
+                            "source": "svc-app-data"
+                        },
+                        "root": {
+                            "type": "disk",
+                            "path": "/",
+                            "pool": "pool1",
+                            "size": "10GiB"
+                        },
+                        "eth0": {
+                            "type": "nic",
+                            "network": "arca-svc",
+                            "ipv4.address": "192.0.2.10"
+                        }
+                    }
+                })],
+                pools: vec![],
+                networks: vec![],
+            },
+        )
+        .unwrap();
+        let state = changer(fake.socket().into())
+            .read("arca-svc", "app")
+            .expect("instance reads");
+        assert!(state.own_devices.contains("data"));
+        assert!(state.own_devices.contains("root"));
+        assert!(state.own_devices.contains("eth0"));
+        assert_eq!(
+            state
+                .own_device_configs
+                .get("data")
+                .and_then(|props| props.get("path"))
+                .map(String::as_str),
+            Some("/data")
+        );
+        assert_eq!(
+            state
+                .own_device_configs
+                .get("data")
+                .and_then(|props| props.get("source"))
+                .map(String::as_str),
+            Some("svc-app-data")
+        );
+        assert_eq!(
+            state
+                .own_device_configs
+                .get("root")
+                .and_then(|props| props.get("size"))
+                .map(String::as_str),
+            Some("10GiB")
+        );
+        assert_eq!(
+            state
+                .own_device_configs
+                .get("eth0")
+                .and_then(|props| props.get("network"))
+                .map(String::as_str),
+            Some("arca-svc")
+        );
+        drop(fake);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -3289,9 +3289,9 @@ pub(crate) fn operation_may_run(failure: &ChangeFailure) -> bool {
             && !matches!(failure.error, IncusError::AppliedUnconfirmed(_)))
 }
 
-/// The keys of an instance's own config, Incus's `volatile.*` ones aside, whose value read `now` is not the one read
-/// `before`: by key, never by value. Arca's managed config (`environment.*`, `limits.*`, `raw.lxc`, the entrypoint and
-/// Arca's marks of them) is all there.
+/// The keys of an instance's own config (Incus's `volatile.*` ones aside) and own devices whose value read `now` is not
+/// the one read `before`: by key, never by value. Arca's managed config (`environment.*`, `limits.*`, `raw.lxc`, the
+/// entrypoint, `user.arca.*` marks) and managed devices are all there.
 pub(crate) fn config_differs(before: &InstanceState, now: &InstanceState) -> Vec<String> {
     let managed = |key: &&String| !key.starts_with("volatile.");
     let keys: BTreeSet<&String> = before
@@ -3300,10 +3300,36 @@ pub(crate) fn config_differs(before: &InstanceState, now: &InstanceState) -> Vec
         .filter(managed)
         .chain(now.own_config.keys().filter(managed))
         .collect();
-    keys.into_iter()
+    let mut differs: Vec<String> = keys
+        .into_iter()
         .filter(|key| before.own_config.get(*key) != now.own_config.get(*key))
         .cloned()
-        .collect()
+        .collect();
+    let devices: BTreeSet<&String> = before
+        .own_device_configs
+        .keys()
+        .chain(now.own_device_configs.keys())
+        .collect();
+    for device in devices {
+        match (
+            before.own_device_configs.get(device),
+            now.own_device_configs.get(device),
+        ) {
+            (Some(a), Some(b)) => {
+                let props: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+                for prop in props {
+                    if a.get(prop) != b.get(prop) {
+                        differs.push(format!("device.{device}.{prop}"));
+                    }
+                }
+            }
+            (None, None) => {}
+            _ => differs.push(format!("device.{device}")),
+        }
+    }
+    differs.sort();
+    differs.dedup();
+    differs
 }
 
 /// The managed keys a rollback reads back, against the instance as it was before the update: [`config_differs`]
@@ -3563,7 +3589,7 @@ impl Run<'_> {
                         let now = read.as_ref().ok().filter(|now| self.is_target(now));
                         let confirmed = now.is_some();
                         let running = now.map(InstanceState::is_live);
-                        let stopped = now.is_some_and(InstanceState::is_stopped);
+                        let stopped = now.map(InstanceState::is_stopped);
                         let image_settled = confirmed && self.image_settled();
                         let open = self
                             .handler
@@ -3580,7 +3606,12 @@ impl Run<'_> {
                             .unwrap_or_default();
                         let config_back = confirmed && differs.is_empty();
                         let run_back = self.run_emptied_ok.get();
-                        let settle = if confirmed && stopped && config_back && run_back && !open {
+                        let settle = if confirmed
+                            && stopped == Some(true)
+                            && config_back
+                            && run_back
+                            && !open
+                        {
                             Settle::Settled
                         } else {
                             Settle::Keep
@@ -3589,13 +3620,14 @@ impl Run<'_> {
                         self.settle.set(settle);
                         self.journal.step(
                             "end",
-                            confirmed && stopped,
+                            confirmed && stopped == Some(true),
                             json!({
                                 "digest": self.digest,
                                 "intentOpen": open,
                                 "settled": settled,
                                 "sameInstance": read.as_ref().ok().map(|now| self.is_target(now)),
                                 "running": running,
+                                "stopped": stopped,
                                 "imageConfirmed": confirmed,
                                 "imageSettled": image_settled,
                             }),
@@ -3608,7 +3640,7 @@ impl Run<'_> {
                             "restarted": false,
                             "running": running,
                             "imageConfirmed": confirmed,
-                            "message": if confirmed && stopped {
+                            "message": if confirmed && stopped == Some(true) {
                                 format!(
                                     "service {name} was rebuilt for {} and kept stopped; it will run this image at its next start",
                                     self.digest,
@@ -3673,7 +3705,7 @@ impl Run<'_> {
                 // template's.
                 let runs = confirmed && running == Some(true);
                 let power_ok = if self.keep_stopped {
-                    confirmed && stopped && self.run_emptied_ok.get()
+                    confirmed && stopped == Some(true) && self.run_emptied_ok.get()
                 } else {
                     runs
                 };
@@ -3716,7 +3748,7 @@ impl Run<'_> {
                     "service {name} was rebuilt for the new image and its template's settings, started once for both, and {}",
                     self.reach.success(self.seconds),
                 );
-                let runs_words = if self.keep_stopped && confirmed && stopped {
+                let runs_words = if self.keep_stopped && confirmed && stopped == Some(true) {
                     format!(
                         "service {name} was rebuilt for {} and its template's settings and kept stopped; it will run them at its next start",
                         self.digest,
@@ -5102,9 +5134,10 @@ impl Run<'_> {
 
     /// The final read after the rebuild/start: the whole managed config against the resulting desired record (the
     /// keys that differ, never a value), whether the instance under the name is the one the run was for, whether it
-    /// runs (`None` when it could not be read), and whether it is positively `Stopped` (`false` for indeterminate
-    /// states such as `Frozen`, `Starting`, `Stopping`, another instance, or read errors). Made even when the
-    /// template wrote nothing, so neither image nor boot settlement is claimed without it. Journalled.
+    /// runs (`None` when the bound target was not observed), and whether it is positively `Stopped` (`Some(true)` only
+    /// for literal `Stopped`, `Some(false)` for live or indeterminate states such as `Frozen`/`Starting`/`Stopping`,
+    /// `None` when another instance was observed or the read failed). Made even when the template wrote nothing, so
+    /// neither image nor boot settlement is claimed without it. Journalled.
     fn read_back(&self, template: &TemplateStep) -> ReadBack {
         let read = self
             .changer
@@ -5115,7 +5148,7 @@ impl Run<'_> {
         // is `Stopped` alone: `Frozen` and other indeterminate power states are neither live nor stopped. Another
         // instance under the name tells no power of the service's.
         let running = target.map(InstanceState::is_live);
-        let stopped = target.is_some_and(InstanceState::is_stopped);
+        let stopped = target.map(InstanceState::is_stopped);
         // Only the instance the run was for tells its config: another one under the name, or a read that failed, names
         // no key that differs (`same` says which it was). Compare the whole managed config against the resulting
         // desired record (including unchanged limits and ownership-marked residue) before settling.
@@ -5165,7 +5198,7 @@ struct ReadBack {
     differs: Vec<String>,
     same: Option<bool>,
     running: Option<bool>,
-    stopped: bool,
+    stopped: Option<bool>,
 }
 
 /// `words` with its first letter in upper case, to begin a sentence.

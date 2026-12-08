@@ -674,12 +674,14 @@ fn raw_lxc_differs(state: &arca_incus::InstanceState, cfg: &ServiceConfig) -> bo
     }
 }
 
-/// The keys of the managed config Arca writes from the record `config` (each `environment.*` value as its reference
-/// reads now, `raw.lxc`, the entrypoint, `limits.cpu` and `limits.memory`) whose value read back as `state` is not the
-/// record's: by key, never by value. A reference that cannot be read cannot be verified, and counts as one. What the
-/// writer would take off counts too, by its own ownership rules: an `environment.*` key the instance's mark
-/// ([`crate::service::ENVKEYS_KEY`]) lists as Arca's that the record no longer names, and an entrypoint the record
-/// does not name that is still the one the mark ([`crate::service::ENTRYPOINT_KEY`]) says Arca wrote.
+/// The keys of the managed config and managed devices Arca writes from the record `config` (each `environment.*` value
+/// as its reference reads now, `raw.lxc`, `user.arca.rawlxc`, the entrypoint, `limits.cpu`, `limits.memory`,
+/// `user.arca.runtmpfs`, Arca's service metadata keys, and every managed device `data`, `root`, `eth0`, `web`,
+/// `private`, `kernel` and its properties) whose value read back as `state` is not the record's: by key, never by
+/// value. A reference that cannot be read cannot be verified, and counts as one. What the writer would take off counts
+/// too, by its own ownership rules: an `environment.*` key the instance's mark ([`crate::service::ENVKEYS_KEY`]) lists
+/// as Arca's that the record no longer names, and an entrypoint the record does not name that is still the one the mark
+/// ([`crate::service::ENTRYPOINT_KEY`]) says Arca wrote.
 pub(super) fn boot_differs(
     node: &NodeConfig,
     state: &arca_incus::InstanceState,
@@ -716,6 +718,67 @@ pub(super) fn boot_differs(
         && state.own_config.get("oci.entrypoint") == Some(mark)
     {
         differs.push("oci.entrypoint".to_string());
+    }
+    if config.vm.is_none() && !config.adopted && config.backend.is_none() {
+        let desired = crate::service::create_body(config);
+        // Every writer-owned non-environment config key from `Service::apply` / `create_body`.
+        for key in [
+            crate::service::RUN_TMPFS_KEY,
+            crate::service::TEMPLATE_KEY,
+            crate::service::ADDRESS_KEY,
+            crate::service::PORTS_KEY,
+            crate::service::PUBLISHED_KEY,
+            crate::service::LINKS_KEY,
+            crate::service::ENVKEYS_KEY,
+            crate::service::RAW_LXC_KEY,
+            "boot.autostart",
+        ] {
+            let expected = desired["config"].get(key).and_then(Value::as_str);
+            let actual = state.own_config.get(key).map(String::as_str);
+            if actual != expected {
+                differs.push(key.to_string());
+            }
+        }
+        if config.function.is_some() {
+            for key in [crate::service::FUNCTION_KEY, "limits.memory.swap"] {
+                let expected = desired["config"].get(key).and_then(Value::as_str);
+                let actual = state.own_config.get(key).map(String::as_str);
+                if actual != expected {
+                    differs.push(key.to_string());
+                }
+            }
+        }
+        // Every managed device owned by the service writer (`data`, `root`, `eth0`, `web`, `private`, `kernel`).
+        // Unmanaged operator/hardware devices (such as an attached GPU) are left untouched.
+        for device in [
+            "data",
+            "root",
+            "eth0",
+            "web",
+            crate::service::PRIVATE_DEVICE,
+            crate::service::KERNEL_DEVICE,
+        ] {
+            let expected = desired["devices"].get(device).and_then(Value::as_object);
+            let actual = state.own_device_configs.get(device);
+            match (expected, actual) {
+                (None, None) => {}
+                (Some(_), None) | (None, Some(_)) => {
+                    differs.push(format!("device.{device}"));
+                }
+                (Some(expected), Some(actual)) => {
+                    for (prop, value) in expected {
+                        if actual.get(prop).map(String::as_str) != value.as_str() {
+                            differs.push(format!("device.{device}.{prop}"));
+                        }
+                    }
+                    for prop in actual.keys() {
+                        if !expected.contains_key(prop) {
+                            differs.push(format!("device.{device}.{prop}"));
+                        }
+                    }
+                }
+            }
+        }
     }
     differs.sort();
     differs.dedup();

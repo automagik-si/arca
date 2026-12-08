@@ -122,6 +122,16 @@ struct State<V> {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     op_uuids: BTreeMap<String, String>,
+    /// The pending-operation record's Firecracker workspace-stop ownership stamps: present ONLY when a workspace Stop
+    /// (or its recovery pass) itself created the current unbound `PendingOp::InFlight` entry from `PendingOp::None`,
+    /// storing the workspace's `workspace_id`. Never set over a pre-existing unrelated/UUID-bound/stronger marker, and
+    /// cleared whenever the entry leaves workspace-stop ownership.
+    #[serde(
+        default,
+        rename = "workspaceStop",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    workspace_stop: BTreeMap<String, String>,
 }
 
 /// A map only: every field named, each once, none other. An array, a missing field, a field twice or an unknown one is
@@ -174,7 +184,8 @@ impl<'de, V: Listed> Deserialize<'de> for State<V> {
                     mut resume,
                     mut carried_through,
                     mut op_uuids,
-                ) = (None, None, None, None, None, None);
+                    mut workspace_stop,
+                ) = (None, None, None, None, None, None, None);
                 while let Some(key) = map.next_key::<String>()? {
                     let twice = match key.as_str() {
                         "version" => version.replace(map.next_value::<u32>()?).is_some(),
@@ -185,6 +196,9 @@ impl<'de, V: Listed> Deserialize<'de> for State<V> {
                             .replace(map.next_value::<WatermarkMap>()?.0)
                             .is_some(),
                         "opUuids" => op_uuids.replace(map.next_value::<StringMap>()?.0).is_some(),
+                        "workspaceStop" => workspace_stop
+                            .replace(map.next_value::<StringMap>()?.0)
+                            .is_some(),
                         _ => {
                             return Err(A::Error::unknown_field(
                                 &key,
@@ -195,6 +209,7 @@ impl<'de, V: Listed> Deserialize<'de> for State<V> {
                                     "resume",
                                     "carriedThrough",
                                     "opUuids",
+                                    "workspaceStop",
                                 ],
                             ));
                         }
@@ -210,6 +225,7 @@ impl<'de, V: Listed> Deserialize<'de> for State<V> {
                     resume: resume.unwrap_or_default(),
                     carried_through: carried_through.unwrap_or_default(),
                     op_uuids: op_uuids.unwrap_or_default(),
+                    workspace_stop: workspace_stop.unwrap_or_default(),
                 })
             }
         }
@@ -255,6 +271,7 @@ impl<V: Listed> State<V> {
             resume: BTreeMap::new(),
             carried_through: BTreeMap::new(),
             op_uuids: BTreeMap::new(),
+            workspace_stop: BTreeMap::new(),
         }
     }
 
@@ -715,6 +732,7 @@ pub(crate) fn retire_pending(
     }
     state.set(&entry.0, PendingOp::Unacknowledged { since_ms: now_ms });
     state.op_uuids.remove(&entry.0);
+    state.workspace_stop.remove(&entry.0);
     write(&cfg.state_dir, OP_PENDING_FILE, &path, &state)
 }
 
@@ -753,6 +771,7 @@ pub(crate) fn retire_tenant_pending(
         if state.of(&key) == PendingOp::InFlight {
             state.set(&key, PendingOp::Unacknowledged { since_ms: now_ms });
             state.op_uuids.remove(&key);
+            state.workspace_stop.remove(&key);
             changed = true;
         }
     }
@@ -966,6 +985,7 @@ impl Listed for PendingOp {
             resume: BTreeMap::new(),
             carried_through: BTreeMap::new(),
             op_uuids: BTreeMap::new(),
+            workspace_stop: BTreeMap::new(),
         })
     }
 }
@@ -1065,6 +1085,7 @@ pub(crate) fn set_op_pending_for(
     };
     let before = state.of(&entry.0);
     state.set(&entry.0, pending);
+    state.workspace_stop.remove(&entry.0);
     if pending == PendingOp::None {
         state.op_uuids.remove(&entry.0);
     } else if let Some(uuid) = uuid {
@@ -1076,14 +1097,42 @@ pub(crate) fn set_op_pending_for(
     Ok(before)
 }
 
+/// Publishes `next` fail-closed under `gate()`. If `fs::rename` already made `next` visible on disk and the
+/// subsequent parent `dir_fd.sync_all()` fails before any request is sent, attempts one durable restoration of
+/// `prior` so a single transient directory-sync EIO does not wedge later calls:
+/// - `Ok(())` on restore: `prior` is durably restored.
+/// - `Err(WriteError::BeforeRename(_))` on restore: `next` is still visibly on disk (fail-closed).
+/// - `Err(WriteError::AfterRenameSync(_))` on restore: the restore rename just made `prior` visibly clear on disk
+///   without a confirmed sync, so `next` is immediately re-published while still holding `gate()` so subsequent
+///   readers observe fail-closed `next` rather than an unconfirmed clear `prior`.
+fn write_checked_fail_closed<V: Listed>(
+    dir: &Path,
+    file: &str,
+    path: &Path,
+    prior: &State<V>,
+    next: &State<V>,
+) -> std::io::Result<()> {
+    match write_checked(dir, file, path, next) {
+        Ok(()) => Ok(()),
+        Err(WriteError::BeforeRename(error)) => Err(error),
+        Err(WriteError::AfterRenameSync(error)) => {
+            if let Err(WriteError::AfterRenameSync(_)) = write_checked(dir, file, path, prior) {
+                let _ = write_checked(dir, file, path, next);
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Persists an incarnation-bound [`PendingOp::InFlight`] marker for `entry` BEFORE sending a lifecycle power request.
 /// Refuses (returning `Err`) if the file is untrusted or cannot be written, returning the previous `(PendingOp, uuid)`
 /// on success so a confirmed-unsent/failed request can restore prior state without weakening it.
 ///
+/// Never strips an existing `opUuids` binding when `uuid` is `None` and a prior pending state already exists on disk.
 /// If `fs::rename` already replaced the visible file and the subsequent parent `dir_fd.sync_all()` fails (before
 /// cancellation or any state request has begun), immediately attempts to durably restore the prior pending state under
-/// `gate()` so a single transient sync error does not wedge later stops; if restoration also fails, the fail-closed
-/// `InFlight` marker remains on disk.
+/// `gate()` via [`write_checked_fail_closed`] so a single transient sync error does not wedge later stops while any
+/// unconfirmed restoration leaves fail-closed `InFlight` visible on disk.
 pub(crate) fn begin_op_pending(
     cfg: &NodeConfig,
     entry: &EntryId,
@@ -1108,19 +1157,174 @@ pub(crate) fn begin_op_pending(
     };
     let mut next = prior.clone();
     next.set(&entry.0, PendingOp::InFlight);
+    next.workspace_stop.remove(&entry.0);
     if let Some(uuid) = uuid {
         next.op_uuids.insert(entry.0.clone(), uuid.to_string());
-    } else {
+    } else if before_op == PendingOp::None {
         next.op_uuids.remove(&entry.0);
     }
-    match write_checked(&cfg.state_dir, OP_PENDING_FILE, &path, &next) {
-        Ok(()) => Ok((before_op, before_uuid)),
-        Err(WriteError::BeforeRename(error)) => Err(error),
-        Err(WriteError::AfterRenameSync(error)) => {
-            let _ = write_checked(&cfg.state_dir, OP_PENDING_FILE, &path, &prior);
-            Err(error)
+    write_checked_fail_closed(&cfg.state_dir, OP_PENDING_FILE, &path, &prior, &next)?;
+    Ok((before_op, before_uuid))
+}
+
+/// Durable ownership snapshot recorded before a Firecracker workspace Stop (or its recovery pass).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkspaceStopPending {
+    pub(crate) before_op: PendingOp,
+    pub(crate) before_uuid: Option<String>,
+    /// True ONLY when this workspace Stop created the temporary unbound `InFlight` marker from `PendingOp::None` or
+    /// inherited a pre-existing unbound `InFlight` marker durably stamped with this exact `workspace_id` in
+    /// `workspaceStop`. False when any pre-existing unrelated/UUID-bound/stronger marker was already on disk — in
+    /// which case disk was never weakened and this workspace Stop MUST NEVER retire it.
+    pub(crate) owned_by_workspace_stop: bool,
+    workspace_id: String,
+    before_ws_owner: Option<String>,
+}
+
+/// Outcome of attempting to retire a workspace Stop's pending marker once cleanup and `Stopped` verification succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceStopRetire {
+    /// Either this workspace Stop retired its own temporary `InFlight` marker to `PendingOp::None`, or it did not own
+    /// the marker on disk (leaving any pre-existing unrelated/UUID-bound marker untouched).
+    Done,
+    /// This workspace Stop owns the temporary `InFlight` marker on disk, but cannot safely retire it right now
+    /// (for example because an Incus operation or unfinished start/restart is active). The caller MUST keep the Stop
+    /// journal entries open so a later recovery pass or owner Stop retries retirement once idle.
+    Deferred,
+}
+
+/// Whether `service-op-pending.json` durably proves that the current unbound `PendingOp::InFlight` entry for `entry`
+/// belongs to Firecracker workspace `workspace_id`.
+pub(crate) fn is_workspace_stop_owned(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    workspace_id: &str,
+) -> bool {
+    let _gate = gate();
+    let path = cfg.state_dir.join(OP_PENDING_FILE);
+    match read::<PendingOp>(&path, OP_PENDING_VERSION) {
+        Read::Trusted(state) => {
+            state.of(&entry.0) == PendingOp::InFlight
+                && !state.op_uuids.contains_key(&entry.0)
+                && state.workspace_stop.get(&entry.0).map(String::as_str) == Some(workspace_id)
+        }
+        Read::Absent | Read::Untrusted => false,
+    }
+}
+
+/// Monotonically publishes or preserves `service-op-pending.json` before a Firecracker workspace Stop (or recovery).
+///
+/// - When `entry` is currently `PendingOp::None`: publishes `(PendingOp::InFlight, opUuids: absent,
+///   workspaceStop: workspace_id)` via [`write_checked_fail_closed`] (`owned_by_workspace_stop = true`).
+/// - When `entry` is already an unbound `PendingOp::InFlight` stamped with this exact `workspace_id`: keeps it intact
+///   (`owned_by_workspace_stop = true`) and verifies `service-op-pending.json` is writable and syncable.
+/// - When `entry` holds ANY other pre-existing pending state (e.g., `(InFlight, Some(prior_uuid))`, an unstamped
+///   `InFlight`, `Registered`, or `Unacknowledged`): NEVER overwrites, weakens, or strips `opUuids`, and NEVER claims
+///   `workspaceStop` ownership (`owned_by_workspace_stop = false`); still verifies writability/syncability by
+///   re-writing `prior` unchanged.
+pub(crate) fn begin_workspace_stop_pending(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    workspace_id: &str,
+) -> std::io::Result<WorkspaceStopPending> {
+    let _gate = gate();
+    let path = cfg.state_dir.join(OP_PENDING_FILE);
+    let prior = match read::<PendingOp>(&path, OP_PENDING_VERSION) {
+        Read::Absent => State::empty(OP_PENDING_VERSION, false),
+        Read::Trusted(state) => state,
+        Read::Untrusted => {
+            return Err(std::io::Error::other(
+                "the pending-operation record cannot be trusted",
+            ));
+        }
+    };
+    let before_op = prior.of(&entry.0);
+    let before_uuid = if before_op == PendingOp::None {
+        None
+    } else {
+        prior.op_uuids.get(&entry.0).cloned()
+    };
+    let before_ws_owner = prior.workspace_stop.get(&entry.0).cloned();
+    let mut next = prior.clone();
+    let owned_by_workspace_stop = if before_op == PendingOp::None {
+        next.set(&entry.0, PendingOp::InFlight);
+        next.op_uuids.remove(&entry.0);
+        next.workspace_stop
+            .insert(entry.0.clone(), workspace_id.to_string());
+        true
+    } else {
+        before_op == PendingOp::InFlight
+            && before_uuid.is_none()
+            && before_ws_owner.as_deref() == Some(workspace_id)
+    };
+    write_checked_fail_closed(&cfg.state_dir, OP_PENDING_FILE, &path, &prior, &next)?;
+    Ok(WorkspaceStopPending {
+        before_op,
+        before_uuid,
+        owned_by_workspace_stop,
+        workspace_id: workspace_id.to_string(),
+        before_ws_owner,
+    })
+}
+
+/// Restores `service-op-pending.json` after a failed or unsent Firecracker workspace Stop without ever weakening a
+/// pre-existing unrelated/UUID-bound marker.
+pub(crate) fn restore_workspace_stop_pending(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    saved: &WorkspaceStopPending,
+) -> std::io::Result<()> {
+    let _gate = gate();
+    let path = cfg.state_dir.join(OP_PENDING_FILE);
+    let mut state = match read::<PendingOp>(&path, OP_PENDING_VERSION) {
+        Read::Absent => State::empty(OP_PENDING_VERSION, false),
+        Read::Trusted(state) => state,
+        Read::Untrusted => {
+            return Err(std::io::Error::other(
+                "the pending-operation record cannot be trusted",
+            ));
+        }
+    };
+    if saved.owned_by_workspace_stop {
+        state.set(&entry.0, saved.before_op);
+        if saved.before_op == PendingOp::None {
+            state.op_uuids.remove(&entry.0);
+            state.workspace_stop.remove(&entry.0);
+        } else {
+            state.op_uuids.remove(&entry.0);
+            if let Some(owner) = &saved.before_ws_owner {
+                state.workspace_stop.insert(entry.0.clone(), owner.clone());
+            } else {
+                state
+                    .workspace_stop
+                    .insert(entry.0.clone(), saved.workspace_id.clone());
+            }
         }
     }
+    write(&cfg.state_dir, OP_PENDING_FILE, &path, &state)
+}
+
+/// Retires a workspace Stop's temporary `InFlight` marker once cleanup and `Stopped` verification succeed.
+///
+/// - If `!saved.owned_by_workspace_stop`: never retires the pre-existing marker on disk (returns `Done`).
+/// - If `saved.owned_by_workspace_stop && !can_retire`: keeps the workspace-owned marker on disk and returns
+///   `Deferred` so the caller leaves the Stop journal entries open for retry once idle.
+/// - If `saved.owned_by_workspace_stop && can_retire`: clears the entry to `PendingOp::None` (removing its
+///   `workspaceStop` stamp) and returns `Done`.
+pub(crate) fn retire_workspace_stop_pending(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    saved: &WorkspaceStopPending,
+    can_retire: bool,
+) -> std::io::Result<WorkspaceStopRetire> {
+    if !saved.owned_by_workspace_stop {
+        return Ok(WorkspaceStopRetire::Done);
+    }
+    if !can_retire {
+        return Ok(WorkspaceStopRetire::Deferred);
+    }
+    set_op_pending_for(cfg, entry, PendingOp::None, None)?;
+    Ok(WorkspaceStopRetire::Done)
 }
 
 /// Records an unfinished lifecycle operation (`pending`) for `entry` without ever weakening a stricter pending state
@@ -1195,8 +1399,10 @@ pub(crate) fn note_op_pending_for(
     state.set(&entry.0, merged);
     if merged == PendingOp::None {
         state.op_uuids.remove(&entry.0);
+        state.workspace_stop.remove(&entry.0);
     } else if let Some(uuid) = uuid {
         state.op_uuids.insert(entry.0.clone(), uuid.to_string());
+        state.workspace_stop.remove(&entry.0);
     }
     write(&cfg.state_dir, OP_PENDING_FILE, &path, &state)?;
     Ok(before)

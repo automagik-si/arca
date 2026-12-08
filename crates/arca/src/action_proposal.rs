@@ -793,7 +793,7 @@ impl ActionKind {
                     rows.extend(template_rows("Template changes", &args["changes"]));
                     rows.push(row(
                         "Effect",
-                        "Arca stops the service if running, rebuilds it from the new image, writes these settings into it and starts it once (or keeps it stopped on same-digest recovery when already stopped by its owner): at most one interruption for both. If its port does not answer, Arca puts back the old image and the old settings by itself. No secret value is shown here.",
+                        "Arca stops the service if running, rebuilds it from the new image, writes these settings into it and starts it once (or keeps it stopped on same-digest recovery only when already stopped by its owner and no start is owed): at most one interruption for both. If its port does not answer, Arca puts back the old settings and, when the old image is known, the old image by itself. No secret value is shown here.",
                     ));
                 }
                 rows
@@ -1316,7 +1316,7 @@ impl ActionKind {
                 if args.get("withTemplate").and_then(Value::as_bool) == Some(true) =>
             {
                 format!(
-                    "Update the service {} to a new image and make it what its template says now: {} (one restart if running; kept stopped on same-digest recovery if already stopped)",
+                    "Update the service {} to a new image and make it what its template says now: {} (one restart if running; kept stopped on same-digest recovery only when stopped by its owner with no start owed)",
                     text("name"),
                     reconfigure_count(&args["changes"])
                 )
