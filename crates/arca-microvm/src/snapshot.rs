@@ -206,3 +206,55 @@ pub(crate) fn helper_response<T: serde::de::DeserializeOwned>(
     serde_json::from_str(answer)
         .map_err(|err| LaunchError(format!("workspace helper response: {err}")))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct KeyCapturingHelper {
+        boot_args: Mutex<Option<String>>,
+    }
+
+    impl Helper for KeyCapturingHelper {
+        fn run(&self, command: &Command) -> Result<String, LaunchError> {
+            match command {
+                Command::Workspace(WorkspaceCommand::SnapshotKey { boot_args, .. }) => {
+                    *self.boot_args.lock().unwrap() = Some(boot_args.clone());
+                    Ok(json!({ "key": "0123456789abcdef" }).to_string())
+                }
+                other => panic!("unexpected helper command: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn golden_snapshot_key_covers_bdev_allow_write_mounted_zero() {
+        let helper = KeyCapturingHelper::default();
+        let spec = GoldenSnapshotSpec {
+            kernel: "vmlinux",
+            rootfs: "workspace.ext4",
+            rootfs_digest: "fixture-rootfs",
+            vcpu: 2,
+            mem_mib: 4096,
+        };
+        let key = GoldenSnapshotKey::new(&helper, &spec).unwrap();
+        assert_eq!(key.as_str(), "0123456789abcdef");
+
+        let boot_args = helper
+            .boot_args
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("SnapshotKey received boot_args");
+        assert_eq!(boot_args, crate::boot::template_boot_args());
+        let words: Vec<&str> = boot_args.split_whitespace().collect();
+        assert!(
+            words.contains(&"bdev_allow_write_mounted=0"),
+            "snapshot key boot_args missing bdev_allow_write_mounted=0: {boot_args}"
+        );
+        assert!(words.contains(&"arca.snapshot=template"), "{boot_args}");
+    }
+}

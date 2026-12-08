@@ -8,8 +8,13 @@ use arca_runners::launcher::LaunchError;
 
 use crate::snapshot::{FirecrackerApi, UnixFirecracker, boot_vm};
 
-const BOOT_ARGS: &str =
-    "8250.nr_uarts=0 reboot=k panic=1 pci=off nomodule root=/dev/vda ro quiet arca.role=workspace";
+/// Common kernel command line for workspace cold boots and snapshot templates.
+///
+/// The shared Firecracker kernel enables `CONFIG_BLK_DEV_WRITE_MOUNTED=y` for disposable CI runners,
+/// so persistent workspaces explicitly pass `bdev_allow_write_mounted=0` to preserve strict write
+/// protection on mounted block devices such as the durable `/dev/vdb` data volume.
+const BOOT_ARGS: &str = "8250.nr_uarts=0 reboot=k panic=1 pci=off nomodule root=/dev/vda ro quiet \
+    bdev_allow_write_mounted=0 arca.role=workspace";
 const VCPU: u32 = 2;
 const MEM_MIB: u64 = 4096;
 
@@ -39,4 +44,101 @@ pub(crate) fn boot_template(
     tap: &str,
 ) -> Result<(), LaunchError> {
     boot_vm(vm, root, vcpu, mem_mib, &template_boot_args(), tap)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use arca_fc_agent::Identity;
+    use serde_json::Value;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingFirecracker {
+        calls: Mutex<Vec<(String, String, Value)>>,
+    }
+
+    impl RecordingFirecracker {
+        fn boot_args(&self) -> String {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(method, path, _)| method == "PUT" && path == "/boot-source")
+                .and_then(|(_, _, body)| body["boot_args"].as_str())
+                .expect("a /boot-source call with boot_args")
+                .to_owned()
+        }
+    }
+
+    impl FirecrackerApi for RecordingFirecracker {
+        fn wait(&self, _root: &Path) -> Result<(), LaunchError> {
+            Ok(())
+        }
+
+        fn call(
+            &self,
+            _root: &Path,
+            method: &str,
+            path: &str,
+            body: Value,
+        ) -> Result<(), LaunchError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.into(), path.into(), body));
+            Ok(())
+        }
+    }
+
+    fn test_identity() -> Identity {
+        Identity {
+            hostname: "workspace".into(),
+            machine_id: "1".repeat(32),
+            seed: "2".repeat(128),
+            unix_ms: 1,
+            address: "192.0.2.10/32".into(),
+            gateway: "192.0.2.1".into(),
+            dns: vec!["192.0.2.53".into()],
+        }
+    }
+
+    #[test]
+    fn cold_boot_passes_bdev_allow_write_mounted_zero() {
+        let vm = RecordingFirecracker::default();
+        let identity = test_identity();
+        boot_with(&vm, Path::new("/jail/root"), "ws-1", &identity).unwrap();
+
+        let args = vm.boot_args();
+        let words: Vec<&str> = args.split_whitespace().collect();
+        assert!(
+            words.contains(&"bdev_allow_write_mounted=0"),
+            "missing bdev_allow_write_mounted=0: {args}"
+        );
+        assert!(words.contains(&"arca.role=workspace"), "{args}");
+        assert!(
+            words.contains(&format!("systemd.machine_id={}", identity.machine_id).as_str()),
+            "{args}"
+        );
+        assert!(!words.contains(&"arca.snapshot=template"), "{args}");
+    }
+
+    #[test]
+    fn template_boot_passes_bdev_allow_write_mounted_zero() {
+        let vm = RecordingFirecracker::default();
+        boot_template(&vm, Path::new("/jail/root"), 2, 4096, "fcwgtemplate").unwrap();
+
+        let args = vm.boot_args();
+        assert_eq!(args, template_boot_args());
+        let words: Vec<&str> = args.split_whitespace().collect();
+        assert!(
+            words.contains(&"bdev_allow_write_mounted=0"),
+            "missing bdev_allow_write_mounted=0: {args}"
+        );
+        assert!(words.contains(&"arca.role=workspace"), "{args}");
+        assert!(words.contains(&"arca.snapshot=template"), "{args}");
+    }
 }
