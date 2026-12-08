@@ -39,6 +39,12 @@ RUSTUP_VERSION="1.29.3"
 RUSTUP_INIT_SHA256="b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
 RUSTUP_INIT_URL="https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
 
+# To move the pin, change the version and the SHA-256 together. The SHA-256 is the one nextest-rs publishes
+# beside the release tarball (the same address with `.tar.gz` replaced by `.sha256`).
+NEXTEST_VERSION="0.9.152"
+NEXTEST_SHA256="d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a"
+NEXTEST_URL="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+
 say() { printf 'ci-setup: %s\n' "$*"; }
 die() {
   printf 'ci-setup: %s\n' "$*" >&2
@@ -117,6 +123,18 @@ rustup_init() {
   rm -f "$file"
 }
 
+nextest_init() {
+  local file=$RUNNER_TEMP/cargo-nextest.tar.gz
+  say "installing cargo-nextest $NEXTEST_VERSION"
+  curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$file" "$NEXTEST_URL"
+  printf '%s  %s\n' "$NEXTEST_SHA256" "$file" | sha256sum -c - >/dev/null ||
+    die "cargo-nextest does not have the pinned SHA-256"
+  mkdir -p "$CARGO_HOME/bin"
+  tar -xzf "$file" -C "$CARGO_HOME/bin" cargo-nextest
+  chmod 755 "$CARGO_HOME/bin/cargo-nextest"
+  rm -f "$file"
+}
+
 # With no toolchain named, rustup installs the one rust-toolchain.toml names, with its components. It would also
 # replace itself with the newest rustup, which the pin above forbids.
 toolchain() {
@@ -141,16 +159,26 @@ setup_rust() {
     rustup_init
     toolchain || die "the toolchain of rust-toolchain.toml could not be installed"
   fi
+  if [ "$mode" = test ]; then
+    if [ "$(cargo-nextest --version 2>/dev/null | awk 'NR == 1 { print $2 }')" != "$NEXTEST_VERSION" ] ||
+      [ "$(type -P cargo-nextest)" != "$CARGO_HOME/bin/cargo-nextest" ]; then
+      nextest_init
+    fi
+    cargo-nextest --version >/dev/null || die "cargo-nextest $NEXTEST_VERSION does not run"
+  fi
   {
     echo "RUSTUP_HOME=$RUSTUP_HOME"
     echo "CARGO_HOME=$CARGO_HOME"
     echo "CARGO_TARGET_DIR=$cache/target"
     # A checkout is new every time, so incremental data is never reused; without it the target is about half the size.
     echo "CARGO_INCREMENTAL=0"
+    # Keep file:line backtraces while cutting DWARF size, link time, and dirty disk pages written before tests run.
+    echo "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}"
     echo "CI_CACHE_STATE=$state"
     if [ -n "$cpus" ]; then
       echo "CARGO_BUILD_JOBS=$cpus"
       echo "RUST_TEST_THREADS=$cpus"
+      echo "NEXTEST_TEST_THREADS=$cpus"
     fi
   } >>"$GITHUB_ENV"
   echo "$CARGO_HOME/bin" >>"$GITHUB_PATH"
