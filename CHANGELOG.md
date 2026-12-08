@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.101.0 (2026-12-08)
+
+- fix(runners): reset job runner umask to 022 and restart journald (#502)
+
 ## 0.100.0 (2026-12-07)
 
 - feat(firecracker): enable ext4 casefold and loop in guest kernel (#501)
