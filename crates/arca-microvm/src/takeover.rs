@@ -75,8 +75,14 @@ impl TakeoverRollback {
         command: &impl Fn(WorkspaceCommand) -> Result<String, LaunchError>,
         id: &str,
     ) -> Self {
+        let kill = command(WorkspaceCommand::Kill(id.into())).and_then(|answer| {
+            if answer.trim() == "true" {
+                command(WorkspaceCommand::Wait(id.into()))?;
+            }
+            Ok(())
+        });
         Self {
-            kill: command(WorkspaceCommand::Kill(id.into())).err(),
+            kill: kill.err(),
             clean: command(WorkspaceCommand::Clean(id.into())).err(),
             demote: None,
         }
@@ -327,5 +333,45 @@ pub fn execute_takeover_with(
             }
             Err(cause)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn rollback_waits_for_exit_after_kill_before_cleaning_jail() {
+        let running = Cell::new(true);
+        let calls = RefCell::new(Vec::new());
+        let rollback = TakeoverRollback::stop_jail(
+            &|command| {
+                calls.borrow_mut().push(command.clone());
+                match command {
+                    WorkspaceCommand::Kill(_) => Ok("true".into()),
+                    WorkspaceCommand::Wait(_) => {
+                        running.set(false);
+                        Ok(String::new())
+                    }
+                    WorkspaceCommand::Clean(id) if running.get() => {
+                        Err(LaunchError(format!("workspace {id} is still running")))
+                    }
+                    WorkspaceCommand::Clean(_) => Ok(String::new()),
+                    _ => panic!("unexpected helper command: {command:?}"),
+                }
+            },
+            "test-id",
+        );
+
+        assert!(!rollback.jail_cleanup_failed(), "{rollback:?}");
+        assert_eq!(
+            calls.into_inner(),
+            [
+                WorkspaceCommand::Kill("test-id".into()),
+                WorkspaceCommand::Wait("test-id".into()),
+                WorkspaceCommand::Clean("test-id".into()),
+            ]
+        );
     }
 }

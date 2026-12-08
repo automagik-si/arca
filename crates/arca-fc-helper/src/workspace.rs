@@ -843,8 +843,8 @@ fn clean_jail(
     let jail = settings.jail(&name);
     let lock = lock_jail(&jail)?;
     let group = cgroup(cgroups, &name);
-    if !wait_for_exit(cgroups, &group, Instant::now() + Duration::from_secs(30))? {
-        return Err(shutdown_timeout(id));
+    if !processes(cgroups, &group)?.is_empty() {
+        return Err(format!("workspace {id} is still running"));
     }
     // Removal of a populated cgroup fails. Cleanup must never signal the group.
     match remove_cgroup_until(Instant::now() + END_WAIT, || remove_group(&group)) {
@@ -946,6 +946,9 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
             let legacy_jail =
                 owner.is_none() && fs::symlink_metadata(settings.jail(&name(id))).is_ok();
             if legacy_jail {
+                if !processes(cgroups, &cgroup(cgroups, &name(id)))?.is_empty() {
+                    return Err(format!("workspace {id} is still running"));
+                }
                 // Older helpers created the jail before mapping and recorded no ownership.
                 ownership.set(DiskOwner::Helper)?;
             }
@@ -1153,6 +1156,7 @@ mod tests {
         let cgroups = dir.join("cgroups");
         let group = cgroup(&cgroups, &name(id));
         fs::create_dir_all(&group).unwrap();
+        fs::write(cgroups.join("cgroup.controllers"), []).unwrap();
         fs::write(group.join("cgroup.procs"), []).unwrap();
         assert!(!settings.jail(&name(id)).exists());
         let result = clean_jail(&settings, &cgroups, id, |path| {
@@ -1161,10 +1165,42 @@ mod tests {
             fs::remove_file(path.join("cgroup.procs"))?;
             fs::remove_dir(path)
         });
-        let group_remains = group.exists();
-        fs::remove_dir_all(&dir).unwrap();
         result.unwrap();
-        assert!(!group_remains, "clean must remove the empty cgroup");
+        assert!(!group.exists(), "clean must remove the empty cgroup");
+        clean_jail(&settings, &cgroups, id, |path| fs::remove_dir(path)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clean_refuses_a_live_cgroup_without_touching_the_jail() {
+        let dir = std::env::temp_dir().join(format!("ws-clean-live-{}", std::process::id()));
+        let settings = Settings {
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            jails: dir.join("jails"),
+            store: dir.join("store"),
+            images: dir.join("images"),
+            uid_base: 1000,
+            gid: 1000,
+        };
+        let id = "svc_0123456789abcdef0123456789abcdef";
+        let jail = settings.jail(&name(id));
+        let cgroups = dir.join("cgroups");
+        let group = cgroup(&cgroups, &name(id));
+        fs::create_dir_all(&jail).unwrap();
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.procs"), "42\n").unwrap();
+
+        let result = clean_jail(&settings, &cgroups, id, |_| {
+            panic!("cleanup must not try to remove a live cgroup")
+        });
+        assert_eq!(result, Err(format!("workspace {id} is still running")));
+        assert!(jail.is_dir());
+        assert_eq!(
+            fs::read_to_string(group.join("cgroup.procs")).unwrap(),
+            "42\n"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

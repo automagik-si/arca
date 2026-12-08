@@ -75,6 +75,11 @@ impl Workspace<'_> {
         boot: impl FnOnce(&Path, &Identity) -> Result<(), LaunchError>,
         mut agent: impl FnMut(&Path, &Request) -> Result<(), LaunchError>,
     ) -> Result<Starting, LaunchError> {
+        let live = self.inspect()?;
+        if live.running {
+            return Err(LaunchError("the workspace is already running".into()));
+        }
+        self.command(WorkspaceCommand::Clean(self.id.into()))?;
         let root = self
             .run(&WorkspaceCommand::Boot {
                 id: self.id.into(),

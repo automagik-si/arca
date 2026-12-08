@@ -8,7 +8,7 @@ use serde_json::json;
 const WORKSPACE_ID: &str = "svc_0123456789abcdef0123456789abcdef";
 const TIMEOUT: &str = "arca-fc-helper: workspace: workspace svc_0123456789abcdef0123456789abcdef did not shut down in 30 seconds; its disk is still mapped";
 
-// A VM with no responding guest or API socket. It stops only if the caller issues Kill.
+// A VM with no responding guest or API socket. It exits during the wait after Kill.
 const HELPER: &str = r#"
     set -eu
     root=$1
@@ -21,8 +21,15 @@ const HELPER: &str = r#"
     printf '%s\n' "$2" >> "$root/calls"
     case "$2" in
         inspect) printf '%s\n' "$inspection" ;;
-        wait) printf '%s\n' "$wait_error" >&2; exit "$wait_status" ;;
-        kill) touch "$root/stopped"; printf 'true\n' ;;
+        wait)
+            if test -f "$root/killed"; then
+                touch "$root/stopped"
+            else
+                printf '%s\n' "$wait_error" >&2
+                exit "$wait_status"
+            fi
+            ;;
+        kill) touch "$root/killed"; printf 'true\n' ;;
         clean) test -f "$root/stopped" || { printf 'VM still running\n' >&2; exit 1; } ;;
         *) exit 2 ;;
     esac
@@ -60,13 +67,13 @@ fn stop_with_helper(wait_status: i32, wait_error: &str) -> (Result<StopOutcome, 
 }
 
 #[test]
-fn helper_timeout_reaches_kill_and_clean() {
+fn helper_timeout_reaches_kill_then_wait_and_clean() {
     let (result, calls) = stop_with_helper(1, TIMEOUT);
     assert_eq!(
         (result, calls.as_str()),
         (
             Ok(StopOutcome::Killed),
-            "inspect\ninspect\nwait\nkill\nclean\n"
+            "inspect\ninspect\nwait\nkill\nwait\nclean\n"
         )
     );
 }
