@@ -1,13 +1,11 @@
 //! A reconciler resumed after a restart from the converged set it kept on disk. An entry that converged with the same config
 //! before the restart is not applied again, so a restart writes nothing the reconciler had already written.
 
-mod common;
-
+use crate::common::*;
 use arca_kernel::desired::{Applied, DesiredStateGate, EntryId};
 use arca_kernel::journal::{FileJournal, Journal};
 use arca_providers::incus::RetainedSet;
 use arca_reconcile::{Outcome, PluginSet, Reconciler};
-use common::*;
 
 const ENTRY: &str = "toy-scratch";
 

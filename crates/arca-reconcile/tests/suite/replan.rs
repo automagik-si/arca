@@ -1,12 +1,10 @@
 //! A delete plan older than its time limit is replaced by a plan made at the next reconcile, and only an approval given for that
 //! plan deletes. Runs on the fake Incus through the real provider and the real approval verifier.
 
-mod common;
-
+use crate::common::*;
 use arca_approval::ApprovalRefusal;
 use arca_providers::incus::RetainedSet;
 use arca_reconcile::{Outcome, PLAN_TTL_MS};
-use common::*;
 
 /// Sixteen minutes after the plan was made: past the time limit, and inside the window of a fresh approval.
 const LATER: u64 = NOW + PLAN_TTL_MS + 60_000;

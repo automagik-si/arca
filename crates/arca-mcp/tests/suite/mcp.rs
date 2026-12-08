@@ -1,18 +1,16 @@
 //! The MCP surface over the unix socket: the status of each refusal, the tool list per scope, the JSON-RPC framing, and the
 //! results checked against the verb schemas. Every server here listens on a temporary unix socket.
 
-mod common;
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use arca_api::refusals::{Limit, RATE_LIMITED, Room, TOO_MANY_PROPOSALS, Whose, retry_after};
-use arca_api::{Scope, Verb, VerbClass, conforms, verb, verbs};
-use arca_mcp::{CallError, Caller, Server, TokenStore, ToolHandler, mint_with_tools, serve_unix};
-use common::{
+use crate::common::{
     Reply, Scratch, bearer, connect_unix, exchange, mint_into, post, rpc, wait_for_socket,
     write_hash_file,
 };
+use arca_api::refusals::{Limit, RATE_LIMITED, Room, TOO_MANY_PROPOSALS, Whose, retry_after};
+use arca_api::{Scope, Verb, VerbClass, conforms, verb, verbs};
+use arca_mcp::{CallError, Caller, Server, TokenStore, ToolHandler, mint_with_tools, serve_unix};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 

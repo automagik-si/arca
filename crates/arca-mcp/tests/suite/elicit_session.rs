@@ -4,20 +4,18 @@
 //! is sent to the step-up page first (URL mode). The node's side is a fake: it says whether the session may be asked, and
 //! records every approval with the caller it was made for.
 
-mod common;
-
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::common::{Reply, Scratch, bearer, connect_unix, post, post_bytes, rpc, wait_for_socket};
 use arca_api::{Scope, conforms, verb, verbs};
 use arca_mcp::{
     Asking, CallError, Caller, IssuedTokens, PendingPlan, Server, TerminalApprover, TokenStore,
     ToolHandler, serve_unix,
 };
-use common::{Reply, Scratch, bearer, connect_unix, post, post_bytes, rpc, wait_for_socket};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 

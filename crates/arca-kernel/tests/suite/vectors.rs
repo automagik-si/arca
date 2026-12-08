@@ -4,7 +4,7 @@
 use arca_kernel::canon::{Digest, canonical_json, params_digest};
 use serde_json::Value;
 
-const FIXTURE: &str = include_str!("fixtures/droidd-vectors.json");
+const FIXTURE: &str = include_str!("../fixtures/droidd-vectors.json");
 
 fn fixture() -> Value {
     serde_json::from_str(FIXTURE).expect("the vectors fixture is JSON")

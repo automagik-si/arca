@@ -2,8 +2,6 @@
 //! exact peer, the loopback address and its `Host` rule, and the services socket. Only loopback and temporary unix sockets are used. The tailnet ranges are checked as addresses; no test binds
 //! a tailnet address.
 
-mod common;
-
 use std::fs::{self, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -13,15 +11,15 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use crate::common::{
+    Scratch, bearer, connect_tcp, connect_unix, exchange, mint_into, own_uid, post, post_bytes,
+    rpc, wait_for_socket, write_hash_file,
+};
 use arca_api::Scope;
 use arca_mcp::{
     Server, TokenStore, loopback_addr_ok, peer_allowed, proxy_addr_ok, serve_filtered,
     serve_loopback, serve_loopback_with, serve_proxy, serve_services, serve_tailnet, serve_unix,
     services_path_ok, tailnet_addr_ok,
-};
-use common::{
-    Scratch, bearer, connect_tcp, connect_unix, exchange, mint_into, own_uid, post, post_bytes,
-    rpc, wait_for_socket, write_hash_file,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -963,7 +961,7 @@ fn start_loopback(rt: &Runtime, router: axum::Router) -> SocketAddr {
 }
 
 /// One request, written as given, and the reply. `lines` are the request line and the headers; `body` follows them.
-fn raw(at: SocketAddr, lines: &[String], body: &[u8]) -> common::Reply {
+fn raw(at: SocketAddr, lines: &[String], body: &[u8]) -> crate::common::Reply {
     let mut bytes = lines.join("\r\n").into_bytes();
     bytes.extend_from_slice(
         format!(

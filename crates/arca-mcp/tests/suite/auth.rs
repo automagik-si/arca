@@ -1,16 +1,14 @@
 //! Token files and bearer lookup. Each refusal path has its own test: a mode other than 0400, a symlink, a file owned by
 //! another uid, a malformed body, a name that is not an id, and a bearer that is malformed or unknown.
 
-mod common;
-
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 
+use crate::common::{Scratch, mint_into, own_uid, write_hash_file, write_named};
 use arca_api::Scope;
 use arca_mcp::{Caller, TokenStore, TokenStoreError, mint, mint_with_tools};
-use common::{Scratch, mint_into, own_uid, write_hash_file, write_named};
 use sha2::{Digest, Sha256};
 
 /// A secret of the right shape that no store holds.
@@ -532,7 +530,7 @@ fn no_output_of_a_refused_load_carries_a_secret() {
     let out = Command::new(exe)
         .args([
             "--exact",
-            "child_prints_the_refusal",
+            "auth::child_prints_the_refusal",
             "--nocapture",
             "--test-threads=1",
         ])
@@ -542,6 +540,11 @@ fn no_output_of_a_refused_load_carries_a_secret() {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let both = format!("{stdout}\n{stderr}");
+    assert!(out.status.success(), "the child test succeeded: {both}");
+    assert!(
+        stdout.contains("1 passed"),
+        "the child test actually ran: {stdout}"
+    );
     assert!(
         both.contains("refused: "),
         "the child printed the refusal: {both}"

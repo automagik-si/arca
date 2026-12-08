@@ -3,17 +3,17 @@
 //! retry started one more handler next to the ones still running, so a slow read piled up handlers (and their Incus
 //! reads and parses) for as long as callers kept asking. These tests count handler runs, not time.
 
-mod common;
-
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::common::{
+    Scratch, bearer, connect_unix, mint_into, post, post_bytes, rpc, wait_for_socket,
+};
 use arca_api::{Scope, Verb, VerbClass, verbs};
 use arca_mcp::{CallError, Caller, Server, TokenStore, ToolHandler, serve_unix};
-use common::{Scratch, bearer, connect_unix, mint_into, post, post_bytes, rpc, wait_for_socket};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 

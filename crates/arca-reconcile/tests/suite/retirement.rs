@@ -1,10 +1,9 @@
 //! What a retirement settles and what a refused delete leaves behind. A plugin here creates an ACL (class A) and an instance (class B)
 //! and patches both. Runs on the fake Incus through the real provider and the real approval verifier.
 
-mod common;
-
 use std::collections::BTreeMap;
 
+use crate::common::*;
 use arca_incus::{FakeIncus, WriteRecord};
 use arca_kernel::desired::{DesiredStateGate, EntryId, PluginId};
 use arca_kernel::journal::{EffectClass, FileJournal, Journal};
@@ -12,7 +11,6 @@ use arca_kernel::ownership::IncusKind;
 use arca_kernel::plugin::{Ctx, EffectOp, Manifest, Plugin, PluginError};
 use arca_providers::incus::RetainedSet;
 use arca_reconcile::{Outcome, PlanRun, PluginSet, Reconciler};
-use common::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

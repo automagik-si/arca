@@ -5,8 +5,6 @@
 //! server may ask is given a session id at `initialize` and offered `2025-11-25` alone at `server/discover`. The node's
 //! side is a fake: a list of waiting plans another agent fills, and a record of every approval and decline.
 
-mod common;
-
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -14,13 +12,13 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::common::{
+    Reply, Scratch, bearer, connect_unix, exchange, mint_into, post, rpc, wait_for_socket,
+};
 use arca_api::{Scope, verbs};
 use arca_mcp::{
     Asking, CallError, Caller, IssuedTokens, PendingPlan, Server, TerminalApprover, TokenStore,
     ToolHandler, serve_unix,
-};
-use common::{
-    Reply, Scratch, bearer, connect_unix, exchange, mint_into, post, rpc, wait_for_socket,
 };
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;

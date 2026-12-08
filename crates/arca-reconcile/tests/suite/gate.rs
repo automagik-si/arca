@@ -1,10 +1,9 @@
 //! A plugin that swallows a refusal cannot write past an effect whose outcome is not known. The journal refuses the next intent while
 //! the first one has no outcome, so the provider is not called again and the apply is not applied.
 
-mod common;
-
 use std::sync::{Arc, Mutex};
 
+use crate::common::*;
 use arca_kernel::desired::{DesiredStateGate, EntryId, PluginId};
 use arca_kernel::journal::{EffectClass, Inverse, Journal, MemJournal};
 use arca_kernel::ownership::{IncusKind, ObjectRef};
@@ -14,7 +13,6 @@ use arca_kernel::plugin::{
 };
 use arca_providers::incus::RetainedSet;
 use arca_reconcile::{Outcome, PluginSet, Reconciler};
-use common::*;
 use serde_json::{Value, json};
 
 const PERSIST: &str = "unit.persist";

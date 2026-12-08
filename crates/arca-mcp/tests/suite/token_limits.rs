@@ -8,11 +8,12 @@
 //! a GET route, an expired token), every cut of a read (service_list, service_status, snapshot_list, watch_report), and a
 //! filtered verb with no cut, which answers nothing.
 
-mod common;
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::common::{
+    Scratch, bearer, connect_unix, exchange, post, rpc, wait_for_socket, write_hash_file,
+};
 use arca_api::limits::{OUTSIDE_SERVICES, ServiceLimit, Target};
 use arca_api::{Scope, Verb, VerbClass, verbs};
 use arca_mcp::auth::{
@@ -22,9 +23,6 @@ use arca_mcp::auth::{
 use arca_mcp::{
     CallError, Caller, GetHandler, GetReply, Limits, LinkedNodes, Server, TokenStore,
     TokenStoreError, ToolHandler, mint, mint_limited, serve_unix,
-};
-use common::{
-    Scratch, bearer, connect_unix, exchange, post, rpc, wait_for_socket, write_hash_file,
 };
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;

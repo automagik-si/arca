@@ -1,16 +1,15 @@
 //! Tenant-bound tokens resolve their tenant before a handler, approval or relay can run.
-mod common;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::common::{
+    Scratch, bearer, connect_unix, exchange, post, rpc, wait_for_socket, write_hash_file,
+};
 use arca_api::{Scope, verbs};
 use arca_mcp::{
     CallError, Caller, GetHandler, GetReply, Server, TokenStore, TokenStoreError, ToolHandler,
     mint, serve_unix,
-};
-use common::{
-    Scratch, bearer, connect_unix, exchange, post, rpc, wait_for_socket, write_hash_file,
 };
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;

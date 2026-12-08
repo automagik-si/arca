@@ -1,6 +1,6 @@
 //! Runtime resolution must distinguish a still-landing sync request and must not wait for operations.
-mod common;
 
+use crate::common::*;
 use arca_incus::{FakeIncus, OPERATIONS_PATH};
 use arca_kernel::canon::Digest;
 use arca_kernel::desired::{DesiredStateGate, EntryId, PluginId, SignedDocument};
@@ -13,7 +13,6 @@ use arca_kernel::plugin::{
 };
 use arca_providers::incus::{IncusProvider, RetainedSet};
 use arca_reconcile::{PluginSet, Reconciler};
-use common::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
