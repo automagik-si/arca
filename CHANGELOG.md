@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.109.0 (2026-12-08)
+
+- fix(workspace): recover Firecracker workspaces after host crashes (#513)
+
 ## 0.108.0 (2026-12-08)
 
 - fix(incus): send incus protocol on tenant image import copy (#511)
