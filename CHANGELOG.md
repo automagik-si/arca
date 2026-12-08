@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.103.0 (2026-12-08)
+
+- perf(ci): path-gate ci.yml, tune dev dep opt-level, adopt nextest, and cut slow test bottlenecks (#504)
+
 ## 0.102.0 (2026-12-08)
 
 - fix(firecracker): enable CONFIG_BLK_DEV_WRITE_MOUNTED for loop mounts (#503)
