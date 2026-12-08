@@ -589,7 +589,7 @@ mod tests {
     fn guest_script_resets_umask_for_runner_session() {
         use std::fs;
         use std::io::Write as _;
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
         use std::process::{Command, Stdio};
 
         // Top-level script stays restrictive (077) before creating $OUT so root logs and archives stay 0700/0600.
@@ -608,6 +608,13 @@ mod tests {
         let runuser_start = GUEST_SCRIPT
             .find("runuser -l \"$RUNNER_USER\"")
             .expect("runuser invocation");
+        let journald_restart = GUEST_SCRIPT
+            .find("\nsystemctl restart systemd-journald.service >/dev/null 2>&1 || true\n")
+            .expect("systemd-journald.service restart");
+        assert!(
+            journald_restart < runuser_start,
+            "systemd-journald.service restart must precede runuser invocation"
+        );
         let after_runuser = &GUEST_SCRIPT[runuser_start..];
         let cmd_start = after_runuser
             .find("-c '")
@@ -666,7 +673,7 @@ mod tests {
                         std::process::id(),
                         u64::from_le_bytes(rand_bytes)
                     ));
-                    match fs::create_dir(&path) {
+                    match fs::DirBuilder::new().mode(0o700).create(&path) {
                         Ok(()) => {
                             return Self {
                                 path,
@@ -702,7 +709,10 @@ mod tests {
         let temp_dir = TempDirGuard::new("arca-guest-umask");
         let dir = temp_dir.path();
         let bin_dir = dir.join("bin");
-        fs::create_dir(&bin_dir).expect("create stub runner bin dir");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&bin_dir)
+            .expect("create stub runner bin dir");
         let listener = bin_dir.join("Runner.Listener");
         fs::write(
             &listener,

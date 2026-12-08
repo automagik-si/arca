@@ -48,6 +48,8 @@ finish() {
 : >"$OUT/runner.log"
 # The image's own one-job service would wait for ever for a configuration that never comes its way.
 systemctl stop arca-runner.service >/dev/null 2>&1 || true
+# Restart journald so it picks up the fresh /etc/machine-id written after a snapshot restore.
+systemctl restart systemd-journald.service >/dev/null 2>&1 || true
 
 if [ ! -s "$JIT_FILE" ]; then
   say "no runner configuration at $JIT_FILE"

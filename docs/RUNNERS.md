@@ -414,8 +414,9 @@ A snapshot is restored once per job and never resumed twice into the same state 
 change is the same in every restore of a class, as it would be in clones of one machine:
 `/proc/sys/kernel/random/boot_id`; the kernel's secrets drawn at its boot (the TCP sequence and port offset keys, the
 hash keys); Docker's engine id (`/var/lib/docker/engine-id`, read when the daemon starts, which a restore does not
-redo) and the rest of the daemon's state; the root file system's ext4 UUID; the machine-id that services already
-running (journald, dbus) read at the class's boot; the guest's MAC. None of them is a secret a job is given: the runner
+redo) and the rest of the daemon's state; the root file system's ext4 UUID; the machine-id that already-running
+services such as `dbus` read at the class's boot (`arca-job` restarts `systemd-journald` before starting the runner so
+`journalctl` reads the job machine's fresh id); the guest's MAC. None of them is a secret a job is given: the runner
 configuration reaches a machine only after its restore, on `/run`, and is deleted by `arca-job`.
 
 **The network.** Each job machine has one tap device on the host, `fc` + seven hex digits of the pool's name hashed +
