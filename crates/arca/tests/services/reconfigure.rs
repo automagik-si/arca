@@ -1179,3 +1179,395 @@ fn an_older_record_is_reconfigured_to_record_its_marker_alone_and_never_off_the_
     approve_and_run(&rig, &key, &proposed).expect("the approved reconfigure runs");
     assert_eq!(rig.service_config("app").inference, Some(true));
 }
+
+fn data_template(size: Option<&str>, mode: &str) -> Value {
+    let mut template = first_template();
+    template["env"]["MODE"] = json!(mode);
+    let mut data = json!({ "path": "/data", "uid": 1000, "gid": 1000 });
+    if let Some(size) = size {
+        data["size"] = json!(size);
+    }
+    template["data"] = data;
+    template
+}
+
+fn node_with_data(key: &common::SkKey, size: Option<&str>) -> Rig {
+    let rig = Rig::with_key(
+        FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![],
+            networks: vec![],
+            pools: vec![("pool1".into(), json!({}))],
+        },
+        vec![PROJECT.to_string()],
+        Some("192.0.2.0/24"),
+        Some(key),
+    );
+    rig.template("app", data_template(size, "one"));
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("create");
+    rig.allow_low_level();
+    rig
+}
+
+fn data_volume_path(rig: &Rig, name: &str) -> String {
+    let locator = rig.service_config(name).data_locator();
+    format!(
+        "/1.0/storage-pools/{}/volumes/custom/{}?project={}",
+        locator.pool, locator.name, locator.project
+    )
+}
+
+fn data_volume(rig: &Rig, name: &str) -> Value {
+    rig.get(&data_volume_path(rig, name)).expect("data volume")
+}
+
+/// Simulates an out-of-band Incus volume resize (e.g. `incus storage volume set ... size=<size>`).
+fn resize_volume_out_of_band(rig: &Rig, name: &str, size: &str) {
+    let locator = rig.service_config(name).data_locator();
+    let family = arca_incus::ProjectFamily::new([locator.project.as_str()], []).expect("family");
+    let writer = arca_incus::UnixIncusWriter::new(
+        rig.fake.socket().to_path_buf(),
+        EntryId(format!("service-{name}")),
+        std::collections::BTreeMap::new(),
+        family,
+    );
+    let owned = writer
+        .read_owned(&locator.object())
+        .expect("owned data volume");
+    writer
+        .patch(
+            &owned,
+            &std::collections::BTreeMap::from([("size".to_string(), Some(size.to_string()))]),
+        )
+        .expect("out-of-band resize");
+}
+
+#[test]
+fn hot_only_data_volume_grow_skips_restart_and_verifies_readback() {
+    let key = common::SkKey::from_seed(71);
+    let rig = node_with_data(&key, Some("10GiB"));
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+    let vol_before = data_volume(&rig, "app");
+    assert_eq!(vol_before["config"]["size"], "10GiB");
+    assert_eq!(vol_before["config"][KERNEL_ENTRY_KEY], "service-app");
+
+    rig.template("app", data_template(Some("50GiB"), "one"));
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    assert_eq!(
+        proposed["args"]["changes"],
+        json!({ "dataSize": { "from": "10GiB", "to": "50GiB" } }),
+        "{proposed}"
+    );
+    conforms_to_the_door("service_reconfigure", &proposed);
+
+    let summary = proposed["summary"].as_str().expect("summary");
+    assert!(summary.contains("Data volume: 10GiB -> 50GiB"), "{summary}");
+    assert!(
+        summary.contains("online without restarting it"),
+        "{summary}"
+    );
+    assert!(!summary.contains("restarting it once"), "{summary}");
+
+    let details = &proposed["details"];
+    assert_eq!(row(details, "Data volume"), Some("10GiB -> 50GiB"));
+    assert_eq!(row(details, "Changes"), Some("Data volume: 10GiB -> 50GiB"));
+    let effect = row(details, "Effect").expect("Effect row");
+    assert!(effect.contains("online without restarting"), "{effect}");
+
+    let writes_before = rig.fake.writes().len();
+    let reqs_before = rig.fake.requests().len();
+    let state_before = rig.fake.state_actions(PROJECT, "app").len();
+
+    let done = approve_and_run(&rig, &key, &proposed).expect("hot grow succeeds");
+    assert_eq!(done["reconfigured"], true, "{done}");
+    assert_eq!(done["restarted"], false, "{done}");
+    assert_eq!(done["running"], true, "{done}");
+    assert_eq!(done["readBack"], json!({ "matches": true, "differs": [] }));
+    assert!(
+        done["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("online") && m.contains("no restart")),
+        "{done}"
+    );
+
+    let vol_path = data_volume_path(&rig, "app");
+    let all_writes = rig.fake.writes();
+    let new_writes = &all_writes[writes_before..];
+    let volume_patches: Vec<_> = new_writes
+        .iter()
+        .filter(|w| w.method == "PATCH" && w.path == vol_path)
+        .collect();
+    assert_eq!(volume_patches.len(), 1, "{new_writes:?}");
+    assert_eq!(volume_patches[0].config_keys, vec!["size"]);
+
+    // Zero /state restart/stop/start calls on hot-only volume growth.
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app").len(),
+        state_before,
+        "hot-only data volume grow must never touch container power state"
+    );
+    let all_reqs = rig.fake.requests();
+    let state_puts: Vec<_> = all_reqs[reqs_before..]
+        .iter()
+        .filter(|req| req.method == "PUT" && req.path.contains("/state"))
+        .collect();
+    assert!(state_puts.is_empty(), "{state_puts:?}");
+
+    let vol_after = data_volume(&rig, "app");
+    assert_eq!(vol_after["config"]["size"], "50GiB");
+    assert_eq!(vol_after["config"][KERNEL_ENTRY_KEY], "service-app");
+    assert_eq!(
+        rig.service_config("app")
+            .data
+            .as_ref()
+            .and_then(|d| d.size.as_deref()),
+        Some("50GiB")
+    );
+
+    let journal = fs::read_to_string(rig.dir.join("service-updates.jsonl")).expect("journal");
+    assert!(journal.contains("\"dataSize\":true"), "{journal}");
+    assert!(journal.contains("\"restarted\":false"), "{journal}");
+
+    // Upward sync: when the live volume was already grown out-of-band to 80GiB, a template at 80GiB
+    // syncs the desired record upward without restarting or issuing a redundant volume PATCH.
+    resize_volume_out_of_band(&rig, "app", "80GiB");
+    rig.template("app", data_template(Some("80GiB"), "one"));
+    let sync_proposed = propose(&rig, json!({ "name": "app" })).expect("sync proposed");
+    assert_eq!(
+        sync_proposed["args"]["changes"],
+        json!({ "dataSize": { "from": "50GiB", "to": "80GiB" } }),
+        "{sync_proposed}"
+    );
+    let writes_before_sync = rig.fake.writes().len();
+    let state_before_sync = rig.fake.state_actions(PROJECT, "app").len();
+    let synced = approve_and_run(&rig, &key, &sync_proposed).expect("upward sync succeeds");
+    assert_eq!(synced["reconfigured"], true, "{synced}");
+    assert_eq!(synced["restarted"], false, "{synced}");
+    assert_eq!(
+        synced["readBack"],
+        json!({ "matches": true, "differs": [] })
+    );
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app").len(),
+        state_before_sync
+    );
+    assert!(
+        rig.fake.writes()[writes_before_sync..]
+            .iter()
+            .all(|w| w.path != vol_path),
+        "live volume already at 80GiB needs no PATCH"
+    );
+    assert_eq!(
+        rig.service_config("app")
+            .data
+            .as_ref()
+            .and_then(|d| d.size.as_deref()),
+        Some("80GiB")
+    );
+}
+
+#[test]
+fn combined_data_volume_grow_and_env_change_restarts_once_and_reads_both_back() {
+    let key = common::SkKey::from_seed(72);
+    let rig = node_with_data(&key, Some("10GiB"));
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+
+    rig.template("app", data_template(Some("50GiB"), "two"));
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    assert_eq!(
+        proposed["args"]["changes"]["dataSize"],
+        json!({ "from": "10GiB", "to": "50GiB" }),
+        "{proposed}"
+    );
+    assert_eq!(
+        proposed["args"]["changes"]["environment"],
+        json!([{ "key": "MODE", "change": "changed", "value": "two", "was": "one" }]),
+        "{proposed}"
+    );
+    conforms_to_the_door("service_reconfigure", &proposed);
+
+    let summary = proposed["summary"].as_str().expect("summary");
+    assert!(summary.contains("Data volume: 10GiB -> 50GiB"), "{summary}");
+    assert!(
+        summary.contains("restarting it once if it runs"),
+        "{summary}"
+    );
+
+    let state_before = rig.fake.state_actions(PROJECT, "app").len();
+    let done = approve_and_run(&rig, &key, &proposed).expect("combined reconfigure succeeds");
+    assert_eq!(done["reconfigured"], true, "{done}");
+    assert_eq!(done["restarted"], true, "{done}");
+    assert_eq!(done["running"], true, "{done}");
+    assert_eq!(done["readBack"], json!({ "matches": true, "differs": [] }));
+    assert_eq!(
+        &rig.fake.state_actions(PROJECT, "app")[state_before..],
+        &["restart".to_string()]
+    );
+
+    assert_eq!(data_volume(&rig, "app")["config"]["size"], "50GiB");
+    assert_eq!(instance(&rig, "app")["config"]["environment.MODE"], "two");
+    let record = rig.service_config("app");
+    assert_eq!(
+        record.data.as_ref().and_then(|d| d.size.as_deref()),
+        Some("50GiB")
+    );
+    assert_eq!(
+        record.environment.get("MODE").map(String::as_str),
+        Some("two")
+    );
+}
+
+#[test]
+fn combined_data_volume_grow_with_failed_restart_restores_env_without_shrinking_volume() {
+    let key = common::SkKey::from_seed(73);
+    let rig = node_with_data(&key, Some("10GiB"));
+    assert_eq!(instance(&rig, "app")["status"], "Running");
+
+    rig.template("app", data_template(Some("50GiB"), "two"));
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    let vol_path = data_volume_path(&rig, "app");
+    let writes_before = rig.fake.writes().len();
+
+    // Fail the restart after the volume has already grown and container config was written.
+    rig.fake.refuse_start_once(PROJECT, "app");
+    let err = approve_and_run(&rig, &key, &proposed).expect_err("failed restart must refuse");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("restart failed"), "{msg}");
+    assert!(msg.contains("cannot be shrunk"), "{msg}");
+
+    // Old env is restored on both the live instance and desired record.
+    assert_eq!(instance(&rig, "app")["config"]["environment.MODE"], "one");
+    let record = rig.service_config("app");
+    assert_eq!(
+        record.environment.get("MODE").map(String::as_str),
+        Some("one")
+    );
+
+    // Desired record keeps the grown 50GiB size (truthful to disk reality) and live volume stays 50GiB.
+    assert_eq!(
+        record.data.as_ref().and_then(|d| d.size.as_deref()),
+        Some("50GiB")
+    );
+    assert_eq!(data_volume(&rig, "app")["config"]["size"], "50GiB");
+
+    // Only 1 PATCH to the custom volume occurred (the grow to 50GiB) — zero shrink PATCH during rollback.
+    let all_writes = rig.fake.writes();
+    let vol_patches: Vec<_> = all_writes[writes_before..]
+        .iter()
+        .filter(|w| w.method == "PATCH" && w.path == vol_path)
+        .collect();
+    assert_eq!(
+        vol_patches.len(),
+        1,
+        "rollback must never send a shrink PATCH to the volume: {vol_patches:?}"
+    );
+}
+
+#[test]
+fn data_volume_reconfigure_refuses_shrink_clear_structural_changes_and_live_larger_than_template() {
+    let key = common::SkKey::from_seed(74);
+    let rig = node_with_data(&key, Some("50GiB"));
+    let writes_before = rig.fake.writes().len();
+
+    // 1. Shrink (50GiB -> 10GiB) refused.
+    rig.template("app", data_template(Some("10GiB"), "one"));
+    let err = propose(&rig, json!({ "name": "app" })).expect_err("shrink refused");
+    assert!(
+        format!("{err:?}").contains("can only grow, never shrink"),
+        "{err:?}"
+    );
+
+    // 2. Clearing data.size (Some -> None) refused.
+    rig.template("app", data_template(None, "one"));
+    let err = propose(&rig, json!({ "name": "app" })).expect_err("clear size refused");
+    assert!(
+        format!("{err:?}").contains("cannot clear data volume size"),
+        "{err:?}"
+    );
+
+    // 3. Changing data.path, uid or gid refused.
+    for (field, value) in [
+        ("path", json!("/var/lib/other")),
+        ("uid", json!(2000)),
+        ("gid", json!(2000)),
+    ] {
+        let mut tpl = data_template(Some("50GiB"), "one");
+        tpl["data"][field] = value;
+        rig.template("app", tpl);
+        let err = propose(&rig, json!({ "name": "app" })).expect_err("structural change refused");
+        assert!(
+            format!("{err:?}").contains("cannot change a data volume's path, uid or gid"),
+            "{field}: {err:?}"
+        );
+    }
+
+    // 4. Removing data volume (Some -> None) refused.
+    rig.template("app", first_template());
+    let err = propose(&rig, json!({ "name": "app" })).expect_err("remove data refused");
+    assert!(
+        format!("{err:?}").contains("cannot remove a service's data volume"),
+        "{err:?}"
+    );
+
+    // 5. Adding data volume (None -> Some) to a service without one refused.
+    let plain = node(&key);
+    plain.template("app", data_template(Some("20GiB"), "one"));
+    let err = propose(&plain, json!({ "name": "app" })).expect_err("add data refused");
+    assert!(
+        format!("{err:?}").contains("cannot add a data volume"),
+        "{err:?}"
+    );
+
+    assert_eq!(
+        rig.fake.writes().len(),
+        writes_before,
+        "refusals write nothing"
+    );
+
+    // 6. Live volume already larger than template (record 10GiB, live 50GiB, template 30GiB) refused.
+    let rig2 = node_with_data(&key, Some("10GiB"));
+    resize_volume_out_of_band(&rig2, "app", "50GiB");
+    let writes2 = rig2.fake.writes().len();
+    rig2.template("app", data_template(Some("30GiB"), "one"));
+    let err = propose(&rig2, json!({ "name": "app" })).expect_err("live > template refused");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("can only grow, never shrink"), "{msg}");
+    assert!(msg.contains("50GiB") && msg.contains("30GiB"), "{msg}");
+    assert_eq!(rig2.fake.writes().len(), writes2);
+}
+
+#[test]
+fn changing_template_data_size_between_propose_and_approve_is_refused() {
+    let key = common::SkKey::from_seed(75);
+    let rig = node_with_data(&key, Some("10GiB"));
+
+    rig.template("app", data_template(Some("30GiB"), "one"));
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed 30GiB");
+    assert_eq!(
+        proposed["args"]["changes"],
+        json!({ "dataSize": { "from": "10GiB", "to": "30GiB" } })
+    );
+
+    // Template changes again before approval runs.
+    rig.template("app", data_template(Some("50GiB"), "one"));
+    let writes_before = rig.fake.writes().len();
+    let err = approve_and_run(&rig, &key, &proposed).expect_err("stale proposal refused");
+    assert!(
+        format!("{err:?}").contains("changed since the owner's card was made"),
+        "{err:?}"
+    );
+    assert_eq!(rig.fake.writes().len(), writes_before);
+    assert_eq!(data_volume(&rig, "app")["config"]["size"], "10GiB");
+    assert_eq!(
+        rig.service_config("app")
+            .data
+            .as_ref()
+            .and_then(|d| d.size.as_deref()),
+        Some("10GiB")
+    );
+}

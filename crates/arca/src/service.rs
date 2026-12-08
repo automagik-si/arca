@@ -1600,32 +1600,75 @@ impl Plugin for Service {
             let locator = cfg.data_locator();
             let name = locator.name;
             // `observed` refuses a volume that does not carry this entry's mark, so an existing volume is never adopted.
-            if observed(
+            match observed(
                 ctx,
                 format!(
                     "/1.0/storage-pools/{}/volumes/custom/{name}?project={}",
                     locator.pool, locator.project
                 ),
-            )?
-            .is_none()
-            {
-                let mut config = Map::new();
-                if let Some(uid) = data.uid {
-                    config.insert("initial.uid".into(), json!(uid.to_string()));
+            )? {
+                None => {
+                    let mut config = Map::new();
+                    if let Some(uid) = data.uid {
+                        config.insert("initial.uid".into(), json!(uid.to_string()));
+                    }
+                    if let Some(gid) = data.gid {
+                        config.insert("initial.gid".into(), json!(gid.to_string()));
+                    }
+                    if let Some(size) = &data.size {
+                        config.insert("size".into(), json!(size));
+                    }
+                    ctx.effect(EffectOp::IncusCreate {
+                        kind: IncusKind::Volume,
+                        project: locator.project.clone(),
+                        parent: Some(locator.pool.clone()),
+                        name: name.clone(),
+                        body: json!({"name":name, "config":config}),
+                    })?;
                 }
-                if let Some(gid) = data.gid {
-                    config.insert("initial.gid".into(), json!(gid.to_string()));
+                Some(existing) => {
+                    if let Some(wanted) = &data.size {
+                        let wanted_bytes = size_bytes(wanted)
+                            .filter(|bytes| *bytes > 0)
+                            .ok_or_else(|| {
+                                PluginError::Config(format!("invalid data volume size {wanted:?}"))
+                            })?;
+                        let existing_size = existing["config"]
+                            .get("size")
+                            .and_then(Value::as_str)
+                            .filter(|size| !size.is_empty());
+                        let should_grow = match existing_size {
+                            Some(current) => {
+                                let current_bytes = size_bytes(current)
+                                    .filter(|bytes| *bytes > 0)
+                                    .ok_or_else(|| {
+                                        PluginError::Config(format!(
+                                            "existing data volume size {current:?} is unreadable"
+                                        ))
+                                    })?;
+                                if wanted_bytes < current_bytes {
+                                    return Err(PluginError::Config(format!(
+                                        "data volume can only grow, never shrink (current {current}, wanted {wanted})"
+                                    )));
+                                }
+                                wanted_bytes > current_bytes
+                            }
+                            None => true,
+                        };
+                        if should_grow {
+                            ctx.effect(EffectOp::IncusPatchConfig {
+                                object: arca_kernel::ownership::ObjectRef {
+                                    kind: IncusKind::Volume,
+                                    project: locator.project.clone(),
+                                    parent: Some(locator.pool.clone()),
+                                    name: name.clone(),
+                                    uuid: None,
+                                },
+                                config: BTreeMap::from([("size".into(), Some(wanted.clone()))]),
+                            })?;
+                        }
+                    }
                 }
-                if let Some(size) = &data.size {
-                    config.insert("size".into(), json!(size));
-                }
-                ctx.effect(EffectOp::IncusCreate {
-                    kind: IncusKind::Volume,
-                    project: locator.project.clone(),
-                    parent: Some(locator.pool.clone()),
-                    name: name.clone(),
-                    body: json!({"name":name, "config":config}),
-                })?;
             }
         }
         let instance = observed(

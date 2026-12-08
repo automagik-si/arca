@@ -309,6 +309,12 @@ impl ActionKind {
         if self == Self::ServiceUpdate && args.get("noNewPrivileges").is_some() {
             return "If the service does not come back healthy, Arca puts the old setting back by itself. To go back after a good change, change the setting in the template and ask your assistant to update the service to the digest it already runs.";
         }
+        if self == Self::ServiceReconfigure && args["changes"].get("dataSize").is_some() {
+            if is_hot_data_size_only(&args["changes"]) {
+                return "Growing a data volume cannot be undone: volumes can only grow, never shrink.";
+            }
+            return "Growing a data volume cannot be undone (volumes can only grow, never shrink). Change the template's other settings back and ask your assistant to reconfigure the service again to undo those; if the restart fails, Arca puts the old container settings back by itself while keeping the grown volume size.";
+        }
         self.undo_words()
     }
 
@@ -1322,11 +1328,22 @@ impl ActionKind {
                 )
             }
             Self::ServiceUpdate => format!("Update the service {} to a new image", text("name")),
-            Self::ServiceReconfigure => format!(
-                "Reconfigure the service {} as its template says now: {} (restarting it once if it runs)",
-                text("name"),
-                reconfigure_count(&args["changes"])
-            ),
+            Self::ServiceReconfigure => {
+                let changes = &args["changes"];
+                if is_hot_data_size_only(changes) {
+                    format!(
+                        "Reconfigure the service {} as its template says now: {} (online without restarting it)",
+                        text("name"),
+                        reconfigure_count(changes)
+                    )
+                } else {
+                    format!(
+                        "Reconfigure the service {} as its template says now: {} (restarting it once if it runs)",
+                        text("name"),
+                        reconfigure_count(changes)
+                    )
+                }
+            }
             Self::ServiceRebind => format!(
                 "Re-bind service {} to its observed replacement and storage",
                 text("name")
@@ -1844,6 +1861,11 @@ fn reconfigure_count(changes: &Value) -> String {
     if !limits.is_empty() {
         parts.push(change_words(limits));
     }
+    if let Some(size) = changes.get("dataSize") {
+        let from = size["from"].as_str().unwrap_or("default");
+        let to = size["to"].as_str().unwrap_or_default();
+        parts.push(format!("Data volume: {from} -> {to}"));
+    }
     if changes.get("rawLxc").is_some() || changes.get("noNewPrivileges").is_some() {
         parts.push("its low-level container settings".to_string());
     }
@@ -1928,20 +1950,34 @@ fn list_words(list: &Value) -> String {
     }
 }
 
+/// Whether a `service_reconfigure` diff grows only the custom data volume (no container config changes, so no
+/// container restart is needed).
+pub fn is_hot_data_size_only(changes: &Value) -> bool {
+    changes
+        .as_object()
+        .is_some_and(|map| map.len() == 1 && map.contains_key("dataSize"))
+}
+
 /// The rows of a reconfigure's card: the service, how many changes, then one row for each environment key, each
-/// secret, the ports and the low-level container settings that change. A value that holds a secret, or that a link
-/// gives, is never shown: its row names the secrets or the link. A secret is named, never shown.
+/// secret, the ports, the limits, the data volume growth and the low-level container settings that change. A value
+/// that holds a secret, or that a link gives, is never shown: its row names the secrets or the link. A secret is
+/// named, never shown.
 fn reconfigure_rows(args: &Value) -> Vec<ActionDetail> {
     let row = |label: String, value: String| ActionDetail { label, value };
     let mut rows = vec![row(
         "Name".into(),
         args["name"].as_str().unwrap_or_default().to_string(),
     )];
-    rows.extend(template_rows("Changes", &args["changes"]));
-    rows.push(row(
-        "Effect".into(),
-        "Arca writes these into the service and restarts it once if it runs, which interrupts it; a stopped service takes them at its next start. Then it reads the service's settings back. Its image and its data are not touched, and no secret value is shown here.".to_string(),
-    ));
+    let changes = &args["changes"];
+    rows.extend(template_rows("Changes", changes));
+    let effect = if is_hot_data_size_only(changes) {
+        "Arca grows the service's data volume online without restarting the service, then reads the volume's size back. Growing a data volume is one-way (volumes cannot be shrunk). Its image and existing data are untouched."
+    } else if changes.get("dataSize").is_some() {
+        "Arca grows the service's data volume online, writes these settings into the service and restarts it once if it runs, which interrupts it; a stopped service takes them at its next start. Then it reads the service's settings and data volume size back. Growing a data volume is one-way (volumes cannot be shrunk). Its image and existing data are untouched, and no secret value is shown here."
+    } else {
+        "Arca writes these into the service and restarts it once if it runs, which interrupts it; a stopped service takes them at its next start. Then it reads the service's settings back. Its image and its data are not touched, and no secret value is shown here."
+    };
+    rows.push(row("Effect".into(), effect.to_string()));
     rows
 }
 
@@ -1994,6 +2030,11 @@ fn template_rows(label: &str, changes: &Value) -> Vec<ActionDetail> {
         rows.push(row(format!("Secret {name}"), words.to_string()));
     }
     rows.extend(cap_change_rows(&changes["limits"]));
+    if let Some(size) = changes.get("dataSize") {
+        let from = size["from"].as_str().unwrap_or("default");
+        let to = size["to"].as_str().unwrap_or_default();
+        rows.push(row("Data volume".into(), format!("{from} -> {to}")));
+    }
     if let Some(ports) = changes.get("ports") {
         rows.push(row(
             "Ports".into(),
@@ -4250,5 +4291,83 @@ mod tests {
             .propose(ActionKind::ServiceCreate, create_args("db"), 1_000, None)
             .expect("proposed");
         assert_eq!(other.uses, None);
+    }
+
+    #[test]
+    fn service_reconfigure_data_size_card_distinguishes_hot_only_and_combined() {
+        let hot_changes = json!({ "dataSize": { "from": "10GiB", "to": "50GiB" } });
+        let combined_changes = json!({
+            "dataSize": { "from": "10GiB", "to": "50GiB" },
+            "environment": [{ "key": "MODE", "change": "changed", "value": "two", "was": "one" }]
+        });
+        assert!(is_hot_data_size_only(&hot_changes));
+        assert!(!is_hot_data_size_only(&combined_changes));
+        assert!(!is_hot_data_size_only(&json!({})));
+
+        let hot_args = json!({ "name": "app", "changes": hot_changes });
+        let hot_summary = ActionKind::ServiceReconfigure.summary(&hot_args);
+        assert!(
+            hot_summary.contains("Data volume: 10GiB -> 50GiB"),
+            "{hot_summary}"
+        );
+        assert!(
+            hot_summary.contains("online without restarting it"),
+            "{hot_summary}"
+        );
+        assert!(!hot_summary.contains("restarting it once"), "{hot_summary}");
+        let hot_rows = ActionKind::ServiceReconfigure.details(&hot_args);
+        assert!(
+            hot_rows
+                .iter()
+                .any(|row| { row.label == "Data volume" && row.value == "10GiB -> 50GiB" })
+        );
+        let hot_effect = hot_rows
+            .iter()
+            .find(|row| row.label == "Effect")
+            .expect("Effect row");
+        assert!(
+            hot_effect.value.contains("online without restarting"),
+            "{}",
+            hot_effect.value
+        );
+        assert!(
+            hot_effect.value.contains("cannot be shrunk"),
+            "{}",
+            hot_effect.value
+        );
+        let hot_undo = ActionKind::ServiceReconfigure.undo_words_for(&hot_args);
+        assert!(hot_undo.contains("cannot be undone"), "{hot_undo}");
+        assert!(hot_undo.contains("never shrink"), "{hot_undo}");
+
+        let combined_args = json!({ "name": "app", "changes": combined_changes });
+        let combined_summary = ActionKind::ServiceReconfigure.summary(&combined_args);
+        assert!(
+            combined_summary.contains("Data volume: 10GiB -> 50GiB"),
+            "{combined_summary}"
+        );
+        assert!(
+            combined_summary.contains("restarting it once if it runs"),
+            "{combined_summary}"
+        );
+        let combined_rows = ActionKind::ServiceReconfigure.details(&combined_args);
+        let combined_effect = combined_rows
+            .iter()
+            .find(|row| row.label == "Effect")
+            .expect("Effect row");
+        assert!(
+            combined_effect
+                .value
+                .contains("grows the service's data volume online")
+                && combined_effect
+                    .value
+                    .contains("restarts it once if it runs"),
+            "{}",
+            combined_effect.value
+        );
+        let combined_undo = ActionKind::ServiceReconfigure.undo_words_for(&combined_args);
+        assert!(
+            combined_undo.contains("keeping the grown volume size"),
+            "{combined_undo}"
+        );
     }
 }

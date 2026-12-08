@@ -2324,7 +2324,8 @@ by hand.
 ### Reconfiguring a service from its template
 
 `service_reconfigure` takes `{name, tenant?}` through `action_propose` and makes a container service what its CURRENT
-template says, behind one owner card, without a rebuild: the image and the data volume are not touched. Install the
+template says, behind one owner card, without a rebuild: the image and existing data are not touched, and an existing
+managed data volume can be grown online via `data.size`. Install the
 changed template first (`arca templates install`), then propose `{"action": "service_reconfigure", "args": {"name":
 "web"}}`; any viewer may propose it, as every action, and only the owner's approval runs it. It is a destructive verb
 and takes the optional `confirm`. The node renders the service again from the installed template and works out the
@@ -2344,6 +2345,19 @@ difference from its record, which it writes into the proposal as `changes`:
   `CPUs: 2 -> 4` or `Memory: default -> 8GiB`. An omitted limit returns to the profile or Incus default. For a tenant
   service, an increase must fit the tenant's caps with the replacement counted once and stopped services still counted.
   The node checks capacity when the card is made and again under the write gate before applying the approved change.
+- `dataSize`: `{from, to}` when an existing managed data volume's `data.size` grows (for example `Data volume: 10GiB -> 50GiB`).
+  Data volume resize is strictly grow-only and one-way: shrinking below the effective current size (`max(live, record)`),
+  clearing `data.size`, adding or removing a data volume, or changing `data.path`, `data.uid` or `data.gid` is refused.
+  If the live Incus volume was already expanded out of band, a template matching that live size can sync the desired
+  record upward without shrinking. For a tenant service, growing `data.size` is checked against the tenant's disk cap
+  (`limits.disk`) at proposal time and again under the write gate before apply. When `dataSize` is the only change,
+  Arca patches the custom storage volume online (`PATCH /1.0/storage-pools/{pool}/volumes/custom/{name}?project={project}`)
+  with **zero container restart** (`restarted: false`), and reads the live volume's `config.size` back into `readBack`.
+  When combined with container config changes, Arca grows the volume and patches container config, restarts once if
+  running, and reads back both; if the container write or restart fails after the volume already grew, rollback restores
+  the old container settings while preserving the grown `data.size` on the desired record (block/ext4 volumes cannot be
+  shrunk). Like `limits`, `dataSize` is handled by `service_reconfigure` only (`service_update` with `withTemplate: true`
+  leaves `data.size` untouched).
 - `ports`, `rawLxc` and `noNewPrivileges`: `{from, to}` when the template says otherwise; `rawLxc` is the container's
   `raw.lxc` lines whole, `lxc.no_new_privs=1` among them when it is set. A tenant's service keeps its low-level
   container settings.
@@ -2365,11 +2379,13 @@ card ("the service or its template changed since the owner's card was made: prop
 exactly what the owner approved. A call without an approved card is refused the same way, naming `action_propose`.
 
 The run then, once each: makes the secrets the template generates, saves the record (the node writes the instance's
-environment, `limits.cpu`, `limits.memory`, `raw.lxc`, `user.arca.ports` and the ACL from it), restarts the service if
-it runs, and reads the instance's config back. The answer carries `reconfigured`, the `changes` it applied, `restarted`, `running`, and
-`readBack: {matches, differs}`, where `differs` names the keys (or `raw.lxc`) whose value Incus holds is not what was
-applied, never a value. A write the node refuses, or a restart that fails, puts the old record back and starts the
-service again, and the answer says so. Each step is a line in `service-updates.jsonl` with key and secret names only.
+environment, `limits.cpu`, `limits.memory`, `raw.lxc`, `user.arca.ports`, the ACL and any grown custom data volume
+`size` from it), restarts the service if it runs and container settings changed (a `dataSize`-only reconfigure runs
+online without restarting), and reads the instance's config and/or data volume size back. The answer carries
+`reconfigured`, the `changes` it applied, `restarted`, `running`, and `readBack: {matches, differs}`, where `differs`
+names the keys (or `raw.lxc`, `data.size`) whose value Incus holds is not what was applied, never a value. A write the
+node refuses, or a restart that fails, puts the old container settings back (preserving any already-grown `data.size`)
+and starts the service again, and the answer says so. Each step is a line in `service-updates.jsonl` with key and secret names only.
 An approved card with no changes returns a refusal without writing or restarting. A card whose only difference is a
 secret whose value is set separately writes
 nothing and restarts nothing. The card and the answer mark generated secrets as such. The first approval applies them. The

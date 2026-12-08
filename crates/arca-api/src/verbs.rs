@@ -628,7 +628,7 @@ static VERBS: [Verb; 117] = [
     },
     Verb {
         name: "service_reconfigure",
-        summary: "Make a container service what its CURRENT template says (environment, links' values, declared secrets, ports, CPU and memory limits, rawLxc, no-new-privileges, entrypoint, whether /run is memory), behind one owner card. Propose it with action_propose: the card shows the exact difference key by key, secrets by name only, never a value. The approved call applies exactly that difference, or changes nothing if the service or template changed since; then it restarts the service once if it runs and reads its config back. Image and data volume are untouched.",
+        summary: "Make a container service what its CURRENT template says (environment, links' values, declared secrets, ports, CPU and memory limits, grow-only online data volume size, rawLxc, no-new-privileges, entrypoint, whether /run is memory), behind one owner card. Propose it with action_propose: the card shows the exact difference key by key, secrets by name only, never a value. The approved call applies exactly that difference, or changes nothing if the service or template changed since; data-volume-only growth applies online with zero restart, while container config changes restart the service once if it runs, and then read back config and/or volume size. Image and existing data are untouched.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -7565,6 +7565,10 @@ fn template_changes_schema(who: &str) -> Value {
     json!({
         "additionalProperties": false,
         "properties": {
+            "dataSize": params(vec![
+                ("from", true, nullable(string())),
+                ("to", true, string())
+            ]),
             "entrypoint": { "type": "object" },
             "limits": {
                 "type": "object",
@@ -7585,7 +7589,7 @@ fn template_changes_schema(who: &str) -> Value {
             "runTmpfs": { "type": "object" },
             "secrets": { "items": { "type": "object" }, "type": "array" }
         },
-        "description": format!("The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {{from, to}} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({{from, to}} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). {who}"),
+        "description": format!("The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {{from, to}} for each changed limit; null means default), dataSize (grow-only custom data volume size {{from, to}}; null means previously uncapped), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({{from, to}} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). {who}"),
         "type": "object"
     })
 }
@@ -7626,7 +7630,7 @@ fn service_reconfigure_result() -> Value {
                 "type": "boolean"
             },
             "restarted": {
-                "description": "Whether the service was restarted (once) for the change: true when it was running.",
+                "description": "Whether the service was restarted (once) for the change: true when it was running and container settings changed, false for hot-only data volume growth or a stopped service.",
                 "type": "boolean"
             },
             "running": {

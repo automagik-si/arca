@@ -387,3 +387,53 @@ fn a_waiting_reconfigure_rechecks_capacity_and_a_rejected_write_restores_the_old
     assert!(web(&rig)["config"].get("limits.cpu").is_none());
     assert!(signed_record(&rig, &format!("t-{A}-service-web"))["limits"].is_null());
 }
+
+#[test]
+fn reconfigure_data_volume_grow_enforces_tenant_disk_cap() {
+    let rig = two_tenants(policy());
+    let mut tpl = app_template("app");
+    tpl["data"] = json!({ "path": "/data", "size": "10GiB" });
+    rig.template("app", tpl.clone());
+    // Default tenant disk cap is 100GiB; container root is 16GiB + 10GiB data = 26GiB.
+    create_stopped(&rig, "web", "app");
+
+    // Growing to 50GiB (16 + 50 = 66GiB <= 100GiB) fits and applies hot without restart.
+    tpl["data"]["size"] = json!("50GiB");
+    rig.template("app", tpl.clone());
+    let proposed = propose(&rig, "service_reconfigure", reconfigure()).unwrap();
+    assert_eq!(
+        proposed["args"]["changes"],
+        json!({ "dataSize": { "from": "10GiB", "to": "50GiB" } })
+    );
+    let done = rig
+        .approve_proposed("service_reconfigure", &proposed)
+        .unwrap();
+    assert_eq!(done["reconfigured"], true);
+    assert_eq!(done["restarted"], false);
+    assert_eq!(done["readBack"]["matches"], true);
+    assert_eq!(
+        signed_record(&rig, &format!("t-{A}-service-web"))["data"]["size"],
+        json!("50GiB")
+    );
+
+    // Growing to 90GiB (16 + 90 = 106GiB > 100GiB) is refused at proposal time with tenant disk cap.
+    tpl["data"]["size"] = json!("90GiB");
+    rig.template("app", tpl.clone());
+    let (code, _, fields) = listed(propose(&rig, "service_reconfigure", reconfigure()));
+    assert_eq!(code, "capacity");
+    assert_eq!(fields["scope"], "tenant");
+    assert_eq!(fields["limit"], "disk");
+
+    // Re-checked under the write gate when another service consumes disk after proposal.
+    tpl["data"]["size"] = json!("75GiB");
+    rig.template("app", tpl);
+    let waiting = propose(&rig, "service_reconfigure", reconfigure()).unwrap();
+    rig.template("peer", app_template("peer"));
+    create_stopped(&rig, "peer", "peer");
+    let writes = rig.fake().writes().len();
+    let (code, _, fields) = listed(rig.approve_proposed("service_reconfigure", &waiting));
+    assert_eq!(code, "capacity");
+    assert_eq!(fields["scope"], "tenant");
+    assert_eq!(fields["limit"], "disk");
+    assert_eq!(rig.fake().writes().len(), writes);
+}
