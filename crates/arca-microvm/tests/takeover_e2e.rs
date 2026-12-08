@@ -339,7 +339,7 @@ fn plan(lease: SignedLease, dead_node: Option<NodeId>) -> TakeoverPlan {
 type Call = (&'static str, &'static str, Value);
 
 fn boot_calls(tap: &str, tenant: bool) -> Vec<Call> {
-    let mut args = "8250.nr_uarts=0 reboot=k panic=1 pci=off nomodule root=/dev/vda ro quiet arca.role=workspace".to_owned();
+    let mut args = "8250.nr_uarts=0 reboot=k panic=1 pci=off nomodule root=/dev/vda ro quiet bdev_allow_write_mounted=0 arca.role=workspace".to_owned();
     if tenant {
         args.push_str(&format!(
             " systemd.machine_id={}",
