@@ -1,15 +1,12 @@
 //! Planned Firecracker migration and storage-independent volume moves.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod cluster_move;
 pub mod delta;
 pub mod live;
 pub mod lz4;
 pub mod transport;
-pub mod uffd;
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-mod uffd_sys;
+pub use arca_uffd as uffd;
 
 /// Final acknowledgment status for a target known to be serving.
 #[derive(Debug, PartialEq, Eq)]

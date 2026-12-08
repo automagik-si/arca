@@ -28,17 +28,7 @@ pub struct RunnerStart {
     pub work_folder: String,
 }
 
-/// Why a launcher call failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchError(pub String);
-
-impl std::fmt::Display for LaunchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for LaunchError {}
+pub use arca_mvm_engine::LaunchError;
 
 /// A maker of job machines.
 pub trait Launcher: Send + Sync + 'static {

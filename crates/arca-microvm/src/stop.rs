@@ -4,9 +4,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use arca_fc_agent::Request;
-use arca_runners::firecracker::api;
-use arca_runners::firecracker::helper::{API_SOCKET, Command, VSOCK_SOCKET, WorkspaceCommand};
-use arca_runners::launcher::LaunchError;
+use arca_mvm_engine::LaunchError;
+use arca_mvm_engine::api;
+use arca_mvm_engine::helper::{API_SOCKET, Command, VSOCK_SOCKET, WorkspaceCommand};
 use serde_json::json;
 
 use crate::Workspace;
@@ -95,7 +95,7 @@ mod tests {
     use crate::test_socket::{
         DEADLINE_MARGIN, TRICKLE_DEADLINE, accept, read_guest_request, socket_dir, trickle_reply,
     };
-    use arca_runners::firecracker::helper::Helper;
+    use arca_mvm_engine::helper::Helper;
     use serde_json::Value;
     use std::fs;
     use std::io::{BufRead as _, Read as _, Write as _};

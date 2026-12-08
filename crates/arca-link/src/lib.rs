@@ -1,14 +1,22 @@
 //! One node endpoint, one-time pairing and opaque streams to local unix sockets.
 
+#[cfg(feature = "transport")]
 mod guard;
+#[cfg(feature = "transport")]
 mod mesh;
+#[cfg(feature = "transport")]
 mod pairing;
+#[cfg(feature = "transport")]
 mod path;
+#[cfg(feature = "transport")]
 mod server;
 mod state;
 
+#[cfg(feature = "transport")]
 pub use pairing::{PairLink, PairOutput, qr};
+#[cfg(feature = "transport")]
 pub use path::PathNow;
+#[cfg(feature = "transport")]
 pub use server::{Link, Network, StreamHandler, join_running, remove_running};
 pub use state::{Peer, State, Status};
 

@@ -206,7 +206,25 @@ pub fn update_source_ok(source: &str) -> bool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RunnersConfig {
     /// The pools. Each signs in with the GitHub signer's connection its `binding` names.
+    #[serde(deserialize_with = "deserialize_runner_pools")]
     pub pools: Vec<arca_runners::PoolConfig>,
+}
+
+fn deserialize_runner_pools<'de, D>(
+    deserializer: D,
+) -> Result<Vec<arca_runners::PoolConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let pools =
+        Vec::<arca_runners::PoolConfig<arca_runners::config::UnresolvedLauncher>>::deserialize(
+            deserializer,
+        )?;
+    // NodeConfig currently requires Incus. Resolve here before pool validation.
+    Ok(pools
+        .into_iter()
+        .map(|pool| pool.resolve_launcher(true))
+        .collect())
 }
 
 /// The `console` key. `tokenFile` is an absolute path to a file in a directory only the node's user enters: at each start

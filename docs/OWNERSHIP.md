@@ -1815,6 +1815,18 @@ Source: `RunnerVms`, `RUNNER_KEY`, `RUNNER_ACL_PREFIX` and `RUNNER_BRIDGE_PREFIX
 `a_machine_made_from_an_image_is_sent_no_firmware_key` in `crates/arca-incus/tests/suite/runner_vm.rs`;
 `crates/arca-runners/Cargo.toml`.
 
+## Firecracker microVMs
+
+`arca-mvm-engine` owns the Firecracker host and guest clients and the lifecycle of snapshot classes, slots and jails.
+Privileged operations go through `arca-fc-helper`. The runner adapter supplies the job script and runner configuration.
+`arca-microvm` uses the same engine for persistent workspaces. Both crates are Incus-free and have no HTTP stack in
+their dependency trees. Workspace lease verification and the local witness store use iroh's identity types without
+the node link transport.
+
+`arca-uffd` owns the userfaultfd pager used by Firecracker migration. It denies unsafe code throughout the crate and
+allows it only in the private Linux module `uffd_sys`, which contains the syscall boundary. The pager module forbids
+unsafe code.
+
 ## Approved image imports
 
 **Rule 80.** `tenant_image_import` is an approved action into one existing tenant's own image store, from the node's

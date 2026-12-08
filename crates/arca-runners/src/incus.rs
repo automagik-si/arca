@@ -35,10 +35,7 @@ use serde_json::Value;
 use crate::launcher::{LaunchError, Launcher, MachineSpec, RunnerStart};
 use crate::secret::Secret;
 
-/// The guest script, written into each machine before its runner starts.
-pub const GUEST_SCRIPT: &str = include_str!("../guest/arca-job.sh");
-/// Where the guest script is written.
-pub const GUEST_SCRIPT_PATH: &str = "/usr/local/sbin/arca-job";
+pub use crate::guest_script::{GUEST_SCRIPT, GUEST_SCRIPT_PATH};
 /// Where the runner configuration is written: `/run` is memory.
 pub const GUEST_JIT_PATH: &str = "/run/arca-job-jit";
 /// Where the guest script leaves the packed logs and the exit code.

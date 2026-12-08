@@ -198,8 +198,9 @@ version = "0.109.0"
 dependencies = [
  "arca-link",
  "arca-microvm",
- "arca-runners",
+ "arca-mvm-engine",
  "arca-storage",
+ "arca-uffd",
  "iroh",
  "libc",
  "quick-xml",
@@ -254,6 +255,7 @@ dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
  "iroh",
+ "iroh-base",
  "iroh-tickets",
  "qrcodegen",
  "serde",
@@ -295,17 +297,27 @@ name = "arca-microvm"
 version = "0.109.0"
 dependencies = [
  "arca-fc-agent",
- "arca-incus",
  "arca-link",
- "arca-netproject",
- "arca-runners",
+ "arca-mvm-engine",
  "arca-storage",
  "arca-witness",
- "iroh",
+ "iroh-base",
  "rustix",
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "arca-mvm-engine"
+version = "0.109.0"
+dependencies = [
+ "arca-fc-agent",
+ "arca-fc-helper",
+ "getrandom 0.4.3",
+ "rustix",
+ "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -368,20 +380,18 @@ name = "arca-runners"
 version = "0.109.0"
 dependencies = [
  "arca-fc-agent",
- "arca-fc-helper",
  "arca-incus",
  "arca-metrics",
+ "arca-mvm-engine",
  "arca-netproject",
  "arca-providers",
  "axum",
  "base64 0.23.1",
  "getrandom 0.4.3",
  "reqwest",
- "rustix",
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "tokio",
  "webpki-roots",
 ]
@@ -404,6 +414,17 @@ version = "0.109.0"
 dependencies = [
  "rusqlite",
  "serde_json",
+]
+
+[[package]]
+name = "arca-uffd"
+version = "0.109.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -444,6 +465,7 @@ dependencies = [
  "base64 0.23.1",
  "ed25519-dalek 2.2.0",
  "iroh",
+ "iroh-base",
  "serde",
  "serde_json",
  "tokio",

@@ -16,12 +16,12 @@ use arca_microvm::{
     snapshot::{GoldenSnapshotSpec, UnixFirecracker, prepare_golden_snapshot},
     takeover::{TakeoverError, TakeoverPlan, execute_takeover, execute_takeover_with},
 };
-use arca_runners::{
-    firecracker::helper::{
+use arca_mvm_engine::{
+    LaunchError,
+    helper::{
         API_SOCKET, Command, FIRECRACKER_LOG, Helper, VSOCK_SOCKET, WorkspaceCommand,
         WorkspaceNetwork, workspace_tap,
     },
-    launcher::LaunchError,
 };
 use arca_storage::{
     EpochStore, FakeClock, LeaseAuthority, MemoryEpochStore, NodeId, ReplicationHealth,
@@ -30,7 +30,7 @@ use arca_storage::{
 use arca_witness::{
     LeaseStore, Request as WitnessRequest, Response as WitnessResponse, SignedLease,
 };
-use iroh::{EndpointId, SecretKey};
+use iroh_base::{EndpointId, SecretKey};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader},

@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use arca_fc_agent::Request;
-use arca_runners::firecracker::helper::{
+use arca_mvm_engine::LaunchError;
+use arca_mvm_engine::helper::{
     API_SOCKET, Command, DATA_DISK, Helper, SNAPSHOT_MEMORY, SNAPSHOT_STATE, WorkspaceCommand,
     key_ok, workspace_tap,
 };
-use arca_runners::firecracker::{api, cold_boot_with, with_log};
-use arca_runners::launcher::LaunchError;
+use arca_mvm_engine::{api, cold_boot_with, with_log};
 use serde::Deserialize;
 use serde_json::{Value, json};
 

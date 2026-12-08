@@ -20,8 +20,8 @@ arca-approval.workspace = true
 arca-hostnet.workspace = true
 arca-incus.workspace = true
 arca-kernel.workspace = true
-arca-link.workspace = true
-arca-witness.workspace = true
+arca-link = { workspace = true, features = ["transport"] }
+arca-witness = { workspace = true, features = ["transport"] }
 arca-mcp.workspace = true
 arca-metrics.workspace = true
 arca-fc-agent.workspace = true

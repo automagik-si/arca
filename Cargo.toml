@@ -23,10 +23,11 @@ arca-fc-migrate = { path = "crates/arca-fc-migrate" }
 arca-hostnet = { path = "crates/arca-hostnet" }
 arca-incus = { path = "crates/arca-incus" }
 arca-kernel = { path = "crates/arca-kernel" }
-arca-link = { path = "crates/arca-link" }
+arca-link = { path = "crates/arca-link", default-features = false }
 arca-mcp = { path = "crates/arca-mcp" }
 arca-metrics = { path = "crates/arca-metrics" }
 arca-microvm = { path = "crates/arca-microvm" }
+arca-mvm-engine = { path = "crates/arca-mvm-engine" }
 arca-netproject = { path = "crates/arca-netproject" }
 arca-postgres = { path = "crates/arca-postgres" }
 arca-providers = { path = "crates/arca-providers" }
@@ -34,11 +35,12 @@ arca-reconcile = { path = "crates/arca-reconcile" }
 arca-runners = { path = "crates/arca-runners" }
 arca-storage = { path = "crates/arca-storage" }
 arca-store = { path = "crates/arca-store" }
+arca-uffd = { path = "crates/arca-uffd" }
 arca-vm = { path = "crates/arca-vm" }
 arca-vmimport = { path = "crates/arca-vmimport" }
 arca-watch = { path = "crates/arca-watch" }
 arca-wit = { path = "crates/arca-wit" }
-arca-witness = { path = "crates/arca-witness" }
+arca-witness = { path = "crates/arca-witness", default-features = false }
 arca-ws-keeper = { path = "crates/arca-ws-keeper" }
 axum = "=0.8.9"
 hyper-util = { version = "=0.1.21", default-features = false, features = ["server-auto", "service", "tokio", "http1"] }
@@ -50,6 +52,7 @@ libc = "=0.2.191"
 # Link transport and ticket releases verified 2026-11-03; terminal QR encoder (MIT).
 # unstable-custom-transports is the only way 1.4.1 lets a path be preferred (the PathSelector trait); the pin is exact.
 iroh = { version = "=1.4.1", features = ["unstable-custom-transports"] }
+iroh-base = { version = "=1.4.1", features = ["key"] }
 iroh-tickets = "=1.0.0"
 qrcodegen = "=1.8.0"
 regex = "=1.13.1"

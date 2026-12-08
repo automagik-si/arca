@@ -21,6 +21,7 @@ pub mod access;
 pub mod config;
 pub mod fake;
 pub mod firecracker;
+mod guest_script;
 pub mod incus;
 pub mod launcher;
 pub mod listener;

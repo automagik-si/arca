@@ -2,7 +2,7 @@ use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arca_microvm::{Workspace, stop::StopOutcome};
-use arca_runners::firecracker::helper::ExecHelper;
+use arca_mvm_engine::helper::ExecHelper;
 use serde_json::json;
 
 const WORKSPACE_ID: &str = "svc_0123456789abcdef0123456789abcdef";

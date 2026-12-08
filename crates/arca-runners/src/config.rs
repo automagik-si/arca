@@ -26,7 +26,8 @@ pub fn runner_folder() -> &'static str {
 /// One pool.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PoolConfig {
+#[serde(bound(deserialize = "L: Default + Deserialize<'de>"))]
+pub struct PoolConfig<L = LauncherKind> {
     /// The pool's name: a plain name, unique on the node. Machines carry it in their mark.
     pub name: String,
     /// The signer's binding: the GitHub organisation (or installation) whose credential the pool uses.
@@ -46,7 +47,7 @@ pub struct PoolConfig {
     /// What makes the job machines: Incus virtual machines (the default) or Firecracker microVMs restored from a
     /// snapshot per class.
     #[serde(default)]
-    pub launcher: LauncherKind,
+    pub launcher: L,
     /// The Firecracker launcher's settings, needed with `launcher: "firecracker"`.
     #[serde(default)]
     pub firecracker: Option<FirecrackerConfig>,
@@ -83,12 +84,83 @@ pub struct PoolConfig {
 }
 
 /// Which launcher makes a pool's machines.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LauncherKind {
-    #[default]
     Incus,
     Firecracker,
+}
+
+impl LauncherKind {
+    /// Chooses the launcher for a pool whose config omits it.
+    pub fn default_for_node(has_incus: bool) -> Self {
+        if has_incus {
+            Self::Incus
+        } else {
+            Self::Firecracker
+        }
+    }
+}
+
+impl Default for LauncherKind {
+    fn default() -> Self {
+        Self::default_for_node(true)
+    }
+}
+
+/// A launcher choice before the node default has been applied.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(from = "LauncherKind")]
+pub struct UnresolvedLauncher(Option<LauncherKind>);
+
+impl From<LauncherKind> for UnresolvedLauncher {
+    fn from(launcher: LauncherKind) -> Self {
+        Self(Some(launcher))
+    }
+}
+
+impl PoolConfig<UnresolvedLauncher> {
+    /// Resolves an omitted launcher from the node while preserving an explicit choice.
+    pub fn resolve_launcher(self, has_incus: bool) -> PoolConfig {
+        let Self {
+            name,
+            binding,
+            url,
+            runner_group_id,
+            budget,
+            classes,
+            launcher,
+            firecracker,
+            project,
+            image,
+            profiles,
+            network,
+            storage_pool,
+            runner_dir,
+            work_folder,
+            log_days,
+        } = self;
+        PoolConfig {
+            name,
+            binding,
+            url,
+            runner_group_id,
+            budget,
+            classes,
+            launcher: launcher
+                .0
+                .unwrap_or_else(|| LauncherKind::default_for_node(has_incus)),
+            firecracker,
+            project,
+            image,
+            profiles,
+            network,
+            storage_pool,
+            runner_dir,
+            work_folder,
+            log_days,
+        }
+    }
 }
 
 /// The Firecracker launcher's settings (`docs/RUNNERS.md`, "The Firecracker launcher").
@@ -358,6 +430,24 @@ mod tests {
         value["network"] = json!("ci-br0");
         let pool: PoolConfig = serde_json::from_value(value).expect("a pool");
         assert_eq!(pool.network.as_deref(), Some("ci-br0"));
+    }
+
+    #[test]
+    fn an_omitted_launcher_defaults_for_the_node() {
+        let pool: PoolConfig<UnresolvedLauncher> = serde_json::from_value(example()).unwrap();
+        assert_eq!(
+            pool.clone().resolve_launcher(true).launcher,
+            LauncherKind::Incus
+        );
+        assert_eq!(
+            pool.resolve_launcher(false).launcher,
+            LauncherKind::Firecracker
+        );
+
+        let mut explicit = example();
+        explicit["launcher"] = json!("incus");
+        let pool: PoolConfig<UnresolvedLauncher> = serde_json::from_value(explicit).unwrap();
+        assert_eq!(pool.resolve_launcher(false).launcher, LauncherKind::Incus);
     }
 
     #[test]

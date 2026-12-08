@@ -6,19 +6,19 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-arca-link.workspace = true
+arca-link = { workspace = true, features = ["transport"] }
 arca-microvm.workspace = true
-arca-runners.workspace = true
+arca-mvm-engine.workspace = true
 arca-storage.workspace = true
+arca-uffd.workspace = true
 iroh.workspace = true
 libc.workspace = true
 quick-xml.workspace = true
-rustix = { workspace = true, features = ["net"] }
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
-rustix = { workspace = true, features = ["pipe"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

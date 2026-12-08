@@ -323,24 +323,36 @@ fn firecracker_launcher(pool: &PoolConfig) -> Result<FirecrackerLauncher, String
         .map_err(|error| error.to_string())
 }
 
-/// Deletes the network ACL and the own bridge of every pool that is gone from the node's config (a pool's are made at
-/// its start and reused at the next), and the own bridge of a pool that now names a network, logging each one. A node with no pool at all still runs it: its last pool may
-/// just have gone.
+/// Sweeps retired Firecracker pools and, on Incus hosts, removes retired Incus pool networks. The Incus sweep
+/// also removes the own bridge of a pool that now names an existing network.
 pub fn remove_gone_pools(cfg: &NodeConfig) -> Result<(), String> {
+    remove_gone_pools_with(cfg, arca_runners::incus::remove_gone_pools)
+}
+
+fn remove_gone_pools_with(
+    cfg: &NodeConfig,
+    sweep_incus: impl FnOnce(&Path, &[&str], &[&str]) -> Vec<String>,
+) -> Result<(), String> {
     let configured: Vec<&PoolConfig> = cfg
         .runners
         .iter()
         .flat_map(|runners| runners.pools.iter())
         .collect();
-    let pools: Vec<&str> = configured.iter().map(|pool| pool.name.as_str()).collect();
-    // A pool that names a network uses no bridge of its own: one left from before it named it is swept.
-    let own: Vec<&str> = configured
-        .iter()
-        .filter(|pool| pool.network.is_none() && pool.launcher == LauncherKind::Incus)
-        .map(|pool| pool.name.as_str())
-        .collect();
-    for line in arca_runners::incus::remove_gone_pools(&cfg.incus.socket, &pools, &own) {
-        eprintln!("arca: runners: {line}");
+    if cfg.incus.socket.exists()
+        || configured
+            .iter()
+            .any(|pool| pool.launcher == LauncherKind::Incus)
+    {
+        let pools: Vec<&str> = configured.iter().map(|pool| pool.name.as_str()).collect();
+        // A pool that names a network uses no bridge of its own: one left from before it named it is swept.
+        let own: Vec<&str> = configured
+            .iter()
+            .filter(|pool| pool.network.is_none() && pool.launcher == LauncherKind::Incus)
+            .map(|pool| pool.name.as_str())
+            .collect();
+        for line in sweep_incus(&cfg.incus.socket, &pools, &own) {
+            eprintln!("arca: runners: {line}");
+        }
     }
     let firecracker: Vec<_> = configured
         .iter()
@@ -449,6 +461,39 @@ mod tests {
 
     const TOKEN: &str = "fake-installation-token";
     const LABEL: &str = "acme-4vcpu-ubuntu-2404";
+
+    #[test]
+    fn cleanup_skips_incus_without_a_socket_or_incus_pools() {
+        let dir =
+            std::env::temp_dir().join(format!("arca-runners-no-incus-{}", std::process::id()));
+        fs::create_dir(&dir).expect("test directory");
+        let mut node = json!({
+            "stateDir": dir,
+            "incus": {"socket": dir.join("incus.sock")},
+            "listen": {"unix": dir.join("arca.sock")},
+            "tokens": {"hashDir": dir.join("tokens")},
+            "kernel": {"droiddProjects": ["droid"]},
+        });
+        let check = |node| {
+            let cfg: NodeConfig = serde_json::from_value(node).expect("node config");
+            assert!(!cfg.incus.socket.exists());
+            remove_gone_pools_with(&cfg, |_, _, _| panic!("Incus sweep attempted"))
+                .expect("runner cleanup");
+        };
+        check(node.clone());
+        node["runners"] = json!({"pools": [{
+            "name": "example", "binding": "example", "launcher": "firecracker",
+            "budget": {"cpu": 2, "memory": "2GiB"},
+            "classes": [{"labels": ["example"], "cpu": 2, "memory": "2GiB", "max": 1}],
+            "firecracker": {
+                "kernel": "vmlinux", "rootfs": "root.ext4",
+                "subnet": format!("{}/24", std::net::Ipv4Addr::new(10, 0, 0, 0)),
+                "helper": ["true"]
+            }
+        }]});
+        check(node);
+        fs::remove_dir_all(dir).expect("remove test directory");
+    }
 
     #[test]
     fn removing_the_last_firecracker_pool_keeps_its_helper_until_cleanup_succeeds() {

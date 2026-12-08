@@ -2,7 +2,7 @@
 
 use crate::{Error, Result, now_ms, runtime};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use iroh::{EndpointAddr, EndpointId, SecretKey};
+use iroh_base::{EndpointAddr, EndpointId, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
@@ -40,6 +40,7 @@ fn prune_removed(removed: &mut BTreeMap<String, u64>, now: u64) -> bool {
     changed
 }
 
+#[cfg(feature = "transport")]
 const PATHS_FRESH_MS: u64 = 10_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,6 +71,7 @@ impl Peer {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "transport")]
 pub(crate) struct Removed {
     pub id: String,
     pub at: u64,
@@ -77,6 +79,7 @@ pub(crate) struct Removed {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "transport")]
 pub(crate) struct Snapshot {
     pub peers: Vec<Peer>,
     pub removed: Vec<Removed>,
@@ -98,6 +101,7 @@ pub(crate) struct RunningEndpoint {
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg(feature = "transport")]
 pub(crate) struct Pending {
     pub code: String,
     pub expires: u64,
@@ -224,6 +228,7 @@ impl State {
     }
 
     /// Read optional address hints without changing the public peer record or its writer.
+    #[cfg(feature = "transport")]
     pub(crate) fn peer_addr(&self, name: &str) -> Result<EndpointAddr> {
         let peers = self.peers()?;
         let mut matches = peers.iter().filter(|peer| peer.name == name);
@@ -236,6 +241,7 @@ impl State {
 
     /// The path each peer was reached on when the running link last looked, by peer name. Empty when the link is
     /// not running or its record is older than `PATHS_FRESH_MS`.
+    #[cfg(feature = "transport")]
     pub fn paths(&self) -> Result<std::collections::BTreeMap<String, crate::PathNow>> {
         let mut paths: std::collections::BTreeMap<String, crate::PathNow> =
             self.read("paths.json")?.unwrap_or_default();
@@ -244,11 +250,13 @@ impl State {
         Ok(paths)
     }
 
+    #[cfg(feature = "transport")]
     pub(crate) fn add(&self, id: String, name: String, ticket: Option<String>) -> Result<Peer> {
         let _lock = self.lock()?;
         self.add_locked(id, name, ticket)
     }
 
+    #[cfg(feature = "transport")]
     pub(crate) fn add_locked(
         &self,
         id: String,
@@ -281,6 +289,7 @@ impl State {
         Ok(peer)
     }
 
+    #[cfg(feature = "transport")]
     pub(crate) fn admit(&self, id: &str) -> Result<bool> {
         let _lock = self.lock()?;
         let mut peers = self.peers()?;
@@ -318,6 +327,7 @@ impl State {
         Ok(self.read("removed.json")?.unwrap_or_default())
     }
 
+    #[cfg(feature = "transport")]
     pub(crate) fn snapshot(&self) -> Result<Snapshot> {
         let _lock = self.lock()?;
         let mut removed = self.removed()?;
@@ -334,12 +344,13 @@ impl State {
     }
 
     /// Any admitted member may introduce peers. Validate before mutating any state.
+    #[cfg(feature = "transport")]
     pub(crate) fn merge(&self, snapshot: Snapshot, own_id: &str) -> Result<bool> {
         for peer in &snapshot.peers {
             peer.addr()?;
         }
         for removed in &snapshot.removed {
-            runtime(removed.id.parse::<iroh::EndpointId>())?;
+            runtime(removed.id.parse::<EndpointId>())?;
         }
         let _lock = self.lock()?;
         let mut peers = self.peers()?;
@@ -392,6 +403,7 @@ impl State {
     }
 
     /// Takes the lock `serve` holds for as long as it runs, or says that another `serve` holds it.
+    #[cfg(feature = "transport")]
     pub(crate) fn hold_serve(&self) -> Result<File> {
         let _gate = self.serve_gate()?;
         let lock = self.open_lock(".link-serve.lock")?;
@@ -418,6 +430,7 @@ impl State {
             .ok_or(Error::Runtime("link serve status is absent"))
     }
 
+    #[cfg(feature = "transport")]
     pub(crate) fn delete(&self, name: &str) -> Result<()> {
         match fs::remove_file(self.dir.join(name)) {
             Ok(()) => Ok(()),
@@ -433,7 +446,7 @@ fn key_bytes(bytes: Vec<u8>) -> Result<[u8; 32]> {
         .map_err(|_| Error::Config("invalid link secret file"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "transport"))]
 mod tests {
     use super::*;
     use serde_json::json;

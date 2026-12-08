@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use arca_fc_agent::{Identity, Request, WorkspaceStart};
-use arca_runners::firecracker::api;
-use arca_runners::firecracker::helper::{VSOCK_SOCKET, WorkspaceCommand, WorkspaceNetwork};
-use arca_runners::launcher::LaunchError;
+use arca_mvm_engine::LaunchError;
+use arca_mvm_engine::api;
+use arca_mvm_engine::helper::{VSOCK_SOCKET, WorkspaceCommand, WorkspaceNetwork};
 
 use crate::Workspace;
 

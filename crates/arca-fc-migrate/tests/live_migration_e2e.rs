@@ -12,7 +12,7 @@ use arca_fc_migrate::{
     transport::{FramedStream, MigrateFrame},
     uffd::{FakeUffdBackend, GuestRegionUffdMapping, Page, PageFaultEvent, UffdBackend},
 };
-use arca_runners::firecracker::helper::API_SOCKET;
+use arca_mvm_engine::helper::API_SOCKET;
 use arca_storage::VolumeId;
 use serde_json::{Value, json};
 use std::{
