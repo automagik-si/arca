@@ -5,6 +5,7 @@
 //! The desired-state entry is the record. Its config names the template, address, ports, links and publication; the
 //! live state comes from Incus on every read. Secret values stay in files and enter the Incus config only as references.
 
+use arca_incus::size::decimal;
 use arca_kernel::{
     journal::EffectClass,
     ownership::IncusKind,
@@ -1600,32 +1601,70 @@ impl Plugin for Service {
             let locator = cfg.data_locator();
             let name = locator.name;
             // `observed` refuses a volume that does not carry this entry's mark, so an existing volume is never adopted.
-            if observed(
+            match observed(
                 ctx,
                 format!(
                     "/1.0/storage-pools/{}/volumes/custom/{name}?project={}",
                     locator.pool, locator.project
                 ),
-            )?
-            .is_none()
-            {
-                let mut config = Map::new();
-                if let Some(uid) = data.uid {
-                    config.insert("initial.uid".into(), json!(uid.to_string()));
+            )? {
+                None => {
+                    let mut config = Map::new();
+                    if let Some(uid) = data.uid {
+                        config.insert("initial.uid".into(), json!(uid.to_string()));
+                    }
+                    if let Some(gid) = data.gid {
+                        config.insert("initial.gid".into(), json!(gid.to_string()));
+                    }
+                    if let Some(size) = &data.size {
+                        config.insert("size".into(), json!(size));
+                    }
+                    ctx.effect(EffectOp::IncusCreate {
+                        kind: IncusKind::Volume,
+                        project: locator.project.clone(),
+                        parent: Some(locator.pool.clone()),
+                        name: name.clone(),
+                        body: json!({"name":name, "config":config}),
+                    })?;
                 }
-                if let Some(gid) = data.gid {
-                    config.insert("initial.gid".into(), json!(gid.to_string()));
+                Some(existing) => {
+                    if let Some(wanted) = &data.size {
+                        let wanted_bytes = incus_size_bytes(wanted)
+                            .filter(|bytes| *bytes > 0)
+                            .ok_or_else(|| {
+                                PluginError::Config(format!("invalid data volume size {wanted:?}"))
+                            })?;
+                        let existing_size = existing["config"]
+                            .get("size")
+                            .and_then(Value::as_str)
+                            .filter(|size| !size.is_empty());
+                        let should_grow = match existing_size {
+                            // Never shrink: when `wanted_bytes <= current_bytes` (including after an
+                            // out-of-band grow), reconcile is a safe no-op with zero volume PATCH. A live
+                            // size Arca cannot read (Incus also takes plain bytes, such as `53687091200`)
+                            // cannot be proven smaller than `wanted`, so it is a no-op too, never an error.
+                            Some(current) => incus_size_bytes(current)
+                                .filter(|bytes| *bytes > 0)
+                                .is_some_and(|current_bytes| wanted_bytes > current_bytes),
+                            // An existing volume without an explicit `config.size` inherits an implicit
+                            // pool/driver default on block pools (e.g. Ceph/LVM) that could exceed
+                            // `wanted`, so reconcile treats it as a no-op rather than risking a shrink.
+                            None => false,
+                        };
+                        if should_grow {
+                            ctx.effect(EffectOp::IncusPatchConfig {
+                                object: arca_kernel::ownership::ObjectRef {
+                                    kind: IncusKind::Volume,
+                                    project: locator.project.clone(),
+                                    parent: Some(locator.pool.clone()),
+                                    name: name.clone(),
+                                    uuid: None,
+                                },
+                                config: BTreeMap::from([("size".into(), Some(wanted.clone()))]),
+                            })?;
+                        }
+                    }
                 }
-                if let Some(size) = &data.size {
-                    config.insert("size".into(), json!(size));
-                }
-                ctx.effect(EffectOp::IncusCreate {
-                    kind: IncusKind::Volume,
-                    project: locator.project.clone(),
-                    parent: Some(locator.pool.clone()),
-                    name: name.clone(),
-                    body: json!({"name":name, "config":config}),
-                })?;
             }
         }
         let instance = observed(
@@ -3058,14 +3097,6 @@ fn path_is_root(path: &str) -> bool {
     path.split('/').all(|part| part.is_empty() || part == ".")
 }
 
-fn decimal(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    bytes
-        .next()
-        .is_some_and(|first| matches!(first, b'1'..=b'9'))
-        && bytes.all(|b| b.is_ascii_digit())
-}
-
 /// Incus parses rates as signed 64-bit integers with case-sensitive decimal or binary units.
 /// Zero disables throttling in Incus: a requested cap must instead be positive; omit it for no cap.
 fn rate_ok(value: &str, bits: bool) -> bool {
@@ -3128,31 +3159,14 @@ pub fn size_ok(value: &str) -> bool {
 }
 
 /// The bytes a size string names, as Incus reads its units: `kB` to `EB` are powers of 1000, `KiB` to `EiB` powers of
-/// 1024. `None` for a string [`size_ok`] refuses, or a number too large to hold.
-pub fn size_bytes(value: &str) -> Option<u128> {
-    const UNITS: [(&str, u128); 13] = [
-        ("KiB", 1 << 10),
-        ("MiB", 1 << 20),
-        ("GiB", 1 << 30),
-        ("TiB", 1 << 40),
-        ("PiB", 1 << 50),
-        ("EiB", 1 << 60),
-        ("kB", 1_000),
-        ("MB", 1_000_000),
-        ("GB", 1_000_000_000),
-        ("TB", 1_000_000_000_000),
-        ("PB", 1_000_000_000_000_000),
-        ("EB", 1_000_000_000_000_000_000),
-        ("B", 1),
-    ];
-    let (number, scale) = UNITS
-        .iter()
-        .find_map(|(unit, scale)| Some((value.strip_suffix(unit)?, *scale)))?;
-    if !decimal(number) {
-        return None;
-    }
-    number.parse::<u128>().ok()?.checked_mul(scale)
-}
+/// 1024. `None` for a string [`size_ok`] refuses, or a number too large to hold. A budget across many objects, such as
+/// `kernel.tenants.capacity`, is read with it, so it may name more than one Incus size holds.
+pub use arca_incus::size::size_bytes;
+
+/// The bytes of one size Incus takes, such as a data volume's `size`: [`size_bytes`], and `None` above `i64::MAX` bytes
+/// (`8EiB` and up), which Incus refuses. It is the parser the Incus provider guards a volume's grow with, so the node and
+/// the provider never read one size two ways.
+pub use arca_incus::size::incus_size_bytes;
 
 fn env_name_ok(name: &str) -> bool {
     !name.is_empty()

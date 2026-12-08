@@ -2617,6 +2617,73 @@ fn acl_patches_preserve_other_rules_description_and_config() {
 }
 
 #[test]
+fn a_volume_patch_keeps_the_description_that_incus_would_store_as_empty_when_omitted() {
+    // Incus 7.6.0 decodes a custom volume's PATCH into an empty `StorageVolumePut` and merges only config, so a body that
+    // omits the description stores it as empty. The fake answers the same way, and the writer sends the read's description.
+    let (_dir, fake) = start("volume-description");
+    let writer = writer(&fake, "toy");
+    let target = target(IncusKind::Volume, "svc", "kvoldesc", Some("default"));
+    let path = "/1.0/storage-pools/default/volumes/custom/kvoldesc?project=svc";
+    let note = "invoices archive, kept by the operator";
+    let created = writer
+        .create(
+            &target,
+            &json!({"config": {MARK: "toy", "size": "10GiB"}, "description": note}),
+        )
+        .expect("create");
+    assert_eq!(writer.get_etag(&target).unwrap().0["description"], note);
+
+    let grown = writer
+        .patch(&created, &changes(&[("size", Some("50GiB"))]))
+        .expect("grow");
+    let read = writer.get_etag(&target).unwrap().0;
+    assert_eq!(read["config"]["size"], "50GiB");
+    assert_eq!(read["config"][MARK], "toy");
+    assert_eq!(
+        read["description"], note,
+        "a size change keeps the description"
+    );
+
+    let retiring = writer.tombstone(&grown, &plan()).expect("tombstone");
+    assert_eq!(retiring.tombstone(), Some(plan().to_hex().as_str()));
+    assert_eq!(
+        writer.get_etag(&target).unwrap().0["description"],
+        note,
+        "a tombstone keeps the description"
+    );
+
+    // The fake is honest about Incus: a PATCH that names a description stores it, and one that omits it stores it empty.
+    let named = raw_patch(
+        fake.socket(),
+        path,
+        None,
+        &json!({"config": {}, "description": "renamed"}),
+    );
+    assert!(named.starts_with("HTTP/1.1 200"), "{named}");
+    assert_eq!(
+        writer.get_etag(&target).unwrap().0["description"],
+        "renamed"
+    );
+    let omitted = raw_patch(
+        fake.socket(),
+        path,
+        None,
+        &json!({"config": {"user.note": "set"}}),
+    );
+    assert!(omitted.starts_with("HTTP/1.1 200"), "{omitted}");
+    let read = writer.get_etag(&target).unwrap().0;
+    assert_eq!(
+        read["description"], "",
+        "an omitted description is stored as empty"
+    );
+    assert_eq!(read["config"]["user.note"], "set");
+    assert_eq!(
+        read["config"]["size"], "50GiB",
+        "config keys not named are kept"
+    );
+}
+
+#[test]
 fn acl_patch_sends_source_supported_body_and_accepts_canonical_read_back() {
     use arca_kernel::journal::AclField;
     let rules = vec![

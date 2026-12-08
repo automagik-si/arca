@@ -2194,6 +2194,236 @@ fn a_by_name_patch_of_an_instance_with_a_read_back_uuid_lands_and_its_inverse_na
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
+// A volume's size only grows, compared on the very read whose ETag the PATCH sends as If-Match
+// ---------------------------------------------------------------------------------------------------------------------------
+
+/// The data volume the grow tests make, as its PATCH and GET name it.
+const GROW_VOLUME: &str = "/1.0/storage-pools/fast/volumes/custom/v1?project=svc";
+
+/// Makes the volume `v1` for `toy` at 10GiB through the kernel, as a service's data volume is made, and names it by name.
+fn ten_gib_volume(
+    provider: &mut IncusProvider,
+    journal: &mut Journal<MemJournal>,
+    manifest: &Manifest,
+) -> ObjectRef {
+    Ctx::new(entry("toy"), manifest, provider, journal, 1)
+        .effect(create(
+            IncusKind::Volume,
+            "svc",
+            Some("fast"),
+            "v1",
+            json!({"config": {"size": "10GiB"}}),
+        ))
+        .expect("the volume is made");
+    object(IncusKind::Volume, "svc", Some("fast"), "v1")
+}
+
+/// A writer for `toy` that goes around the provider, as an operator's `incus storage volume set` does.
+fn by_hand(fake: &FakeIncus) -> arca_incus::UnixIncusWriter {
+    arca_incus::UnixIncusWriter::new(
+        fake.socket().to_path_buf(),
+        entry("toy"),
+        BTreeMap::new(),
+        arca_incus::ProjectFamily::new(["svc"], []).expect("family"),
+    )
+}
+
+/// Sets, or with `None` unsets, the volume's size by hand.
+fn resize_by_hand(fake: &FakeIncus, volume: &ObjectRef, size: Option<&str>) {
+    let writer = by_hand(fake);
+    let owned = writer.read_owned(volume).expect("the volume is toy's");
+    writer
+        .patch(&owned, &changes(&[("size", size)]))
+        .expect("the out-of-band resize lands");
+}
+
+/// The volume's size as Incus holds it now.
+fn live_size(fake: &FakeIncus) -> Option<String> {
+    read(fake, GROW_VOLUME)["config"]
+        .get("size")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// The PATCHes of the volume since `from` writes, each with the config keys it carried and its status.
+fn volume_patches(fake: &FakeIncus, from: usize) -> Vec<(Vec<String>, u16)> {
+    fake.writes()[from..]
+        .iter()
+        .filter(|write| write.method == "PATCH" && write.path == GROW_VOLUME)
+        .map(|write| (write.config_keys.clone(), write.status))
+        .collect()
+}
+
+#[test]
+fn a_volume_grown_out_of_band_before_the_provider_reads_it_is_never_sent_a_smaller_size() {
+    // The service plugin observed the volume at 10GiB and emitted a grow to 50GiB. Before the provider read the volume, an
+    // operator changed it by hand: grew it to 80GiB, unset its size (a pool default may be larger), or set it in plain bytes
+    // Arca cannot read. The provider compares on its own read, the one whose ETag the PATCH would send, so 50GiB is never sent
+    // over any of them: the effect is a clean no-op with zero PATCH, and the volume keeps what the operator set.
+    for out_of_band in [Some("80GiB"), None, Some("53687091200")] {
+        let (scratch, fake) = start("grow-race");
+        let mut provider = provider(&fake, &secrets_dir(&scratch));
+        let manifest = manifest();
+        let mut journal = Journal::open(MemJournal::new()).expect("opens");
+        let volume = ten_gib_volume(&mut provider, &mut journal, &manifest);
+        assert_eq!(live_size(&fake).as_deref(), Some("10GiB"));
+        // The op as reconcile emits it from the 10GiB it observed.
+        let op = patch(volume.clone(), &[("size", Some("50GiB"))]);
+        resize_by_hand(&fake, &volume, out_of_band);
+        let from = fake.writes().len();
+
+        let answered = Ctx::new(entry("toy"), &manifest, &mut provider, &mut journal, 2)
+            .effect(op)
+            .unwrap_or_else(|refusal| panic!("{out_of_band:?}: a clean no-op, not {refusal:?}"));
+
+        assert_eq!(answered, volume, "{out_of_band:?}");
+        assert_eq!(
+            volume_patches(&fake, from),
+            Vec::<(Vec<String>, u16)>::new(),
+            "{out_of_band:?}: no PATCH may reach Incus"
+        );
+        assert!(
+            fake.writes()[from..].is_empty(),
+            "{out_of_band:?}: nothing is written"
+        );
+        assert_eq!(
+            live_size(&fake).as_deref(),
+            out_of_band,
+            "the volume keeps the size the operator set"
+        );
+        assert!(journal.unresolved().is_empty(), "no intent stays open");
+        // The journal's restore names the size the volume holds, so it never claims 10GiB was replaced.
+        let restore = journal
+            .live(&entry("toy"))
+            .into_iter()
+            .find_map(|record| match record.inverse {
+                Some(Inverse::IncusRestoreConfig { config, .. }) => Some(config),
+                _ => None,
+            })
+            .expect("the no-op is journalled with its restore");
+        assert_eq!(
+            restore,
+            changes(&[("size", out_of_band)]),
+            "{out_of_band:?}"
+        );
+    }
+}
+
+#[test]
+fn a_volume_patch_sends_its_other_keys_but_never_a_size_that_does_not_grow_the_volume() {
+    // The same race with a second key: the size is left out of the write and the other key is sent alone.
+    let (scratch, fake) = start("grow-race-keys");
+    let mut provider = provider(&fake, &secrets_dir(&scratch));
+    let manifest = manifest();
+    let mut journal = Journal::open(MemJournal::new()).expect("opens");
+    let volume = ten_gib_volume(&mut provider, &mut journal, &manifest);
+    let op = patch(
+        volume.clone(),
+        &[("size", Some("50GiB")), ("user.note", Some("x"))],
+    );
+    resize_by_hand(&fake, &volume, Some("80GiB"));
+    let from = fake.writes().len();
+    Ctx::new(entry("toy"), &manifest, &mut provider, &mut journal, 2)
+        .effect(op)
+        .expect("the other key lands");
+    assert_eq!(
+        volume_patches(&fake, from),
+        vec![(vec!["user.note".to_string()], 200)]
+    );
+    let config = read(&fake, GROW_VOLUME)["config"].clone();
+    assert_eq!(config["size"], "80GiB", "{config}");
+    assert_eq!(config["user.note"], "x", "{config}");
+}
+
+#[test]
+fn a_volume_grow_is_sent_under_the_etag_of_the_read_its_size_was_compared_with() {
+    // A real grow (10GiB to 50GiB) is one PATCH, and its If-Match is the ETag of the read that showed 10GiB.
+    let (scratch, fake) = start("grow-etag");
+    let mut provider = provider(&fake, &secrets_dir(&scratch));
+    let manifest = manifest();
+    let mut journal = Journal::open(MemJournal::new()).expect("opens");
+    let volume = ten_gib_volume(&mut provider, &mut journal, &manifest);
+    let compared = by_hand(&fake)
+        .read_owned(&volume)
+        .expect("the volume is toy's");
+    assert_eq!(
+        compared.config().get("size").map(String::as_str),
+        Some("10GiB")
+    );
+    let from = fake.writes().len();
+    let calls_from = fake.service_requests().len();
+    Ctx::new(entry("toy"), &manifest, &mut provider, &mut journal, 2)
+        .effect(patch(volume.clone(), &[("size", Some("50GiB"))]))
+        .expect("the grow lands");
+    assert_eq!(
+        volume_patches(&fake, from),
+        vec![(vec!["size".to_string()], 200)]
+    );
+    let if_match: Vec<String> = fake.service_requests()[calls_from..]
+        .iter()
+        .filter(|call| call.method == "PATCH" && call.path == GROW_VOLUME)
+        .filter_map(|call| {
+            call.headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("if-match"))
+                .map(|(_, value)| value.clone())
+        })
+        .collect();
+    assert_eq!(if_match, vec![compared.etag().to_string()]);
+    assert_eq!(live_size(&fake).as_deref(), Some("50GiB"));
+
+    // A resize that lands after the provider's read but before its PATCH changes the ETag: Incus answers 412, the write
+    // changes nothing, and the 80GiB an operator set stays.
+    let mut journal = Journal::open(MemJournal::new()).expect("opens");
+    fake.race_patch_config("/1.0/storage-pools/fast/volumes/custom/v1", "size", "80GiB");
+    let from = fake.writes().len();
+    let raced = Ctx::new(entry("toy"), &manifest, &mut provider, &mut journal, 3)
+        .effect(patch(volume, &[("size", Some("60GiB"))]));
+    assert!(raced.is_err(), "{raced:?}");
+    assert_eq!(
+        volume_patches(&fake, from),
+        vec![(vec!["size".to_string()], 412)]
+    );
+    assert_eq!(live_size(&fake).as_deref(), Some("80GiB"));
+}
+
+#[test]
+fn a_volume_patch_that_clears_or_names_an_invalid_size_is_refused_before_any_read() {
+    let (scratch, fake) = start("grow-invalid");
+    let mut provider = provider(&fake, &secrets_dir(&scratch));
+    let manifest = manifest();
+    let mut journal = Journal::open(MemJournal::new()).expect("opens");
+    let volume = ten_gib_volume(&mut provider, &mut journal, &manifest);
+    for size in [
+        None,
+        Some("0GiB"),
+        Some("53687091200"),
+        Some("lots"),
+        Some(""),
+        // Above what Incus holds in signed 64-bit bytes, so Incus would refuse it.
+        Some("8EiB"),
+    ] {
+        let requests = fake.requests().len();
+        let op = patch(volume.clone(), &[("size", size)]);
+        assert!(
+            matches!(
+                provider.plan(&entry("toy"), &op),
+                Err(EffectRefusal::Provider(_))
+            ),
+            "{size:?}"
+        );
+        assert!(
+            fake.requests()[requests..]
+                .iter()
+                .all(|request| request.path != GROW_VOLUME),
+            "{size:?}: the volume is not even read"
+        );
+        assert_eq!(live_size(&fake).as_deref(), Some("10GiB"), "{size:?}");
+    }
+    assert!(journal.unresolved().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------
 // Failed creates: only a status error that a GET settles as absent is recorded as failed
 // ---------------------------------------------------------------------------------------------------------------------------
 

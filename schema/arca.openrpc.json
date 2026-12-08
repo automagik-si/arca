@@ -3329,7 +3329,7 @@
                 ],
                 "properties": {
                   "changes": {
-                    "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {from, to} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). With withTemplate or VM settings, action_propose supplies the changes for owner approval. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                    "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {from, to} for each changed limit; null means default), dataSize (grow-only custom data volume size {from, to, sync?}; sync is true when the live volume is already at that size and only the desired record is updated), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). With withTemplate or VM settings, action_propose supplies the changes for owner approval. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
                   },
                   "confirm": {
                     "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
@@ -3385,7 +3385,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of service_reconfigure: Make a container service what its CURRENT template says (environment, links' values, declared secrets, ports, CPU and memory limits, rawLxc, no-new-privileges, entrypoint, whether /run is memory), behind one owner card. Propose it with action_propose: the card shows the exact difference key by key, secrets by name only, never a value. The approved call applies exactly that difference, or changes nothing if the service or template changed since; then it restarts the service once if it runs and reads its config back. Image and data volume are untouched. Example: {\"name\":\"web\"}",
+                "description": "The args of service_reconfigure: Make a container service what its CURRENT template says (environment, links' values, declared secrets, ports, CPU and memory limits, grow-only online data volume size, rawLxc, no-new-privileges, entrypoint, whether /run is memory), behind one owner card. Propose it with action_propose: the card shows the exact difference key by key, secrets by name only, never a value. The approved call applies exactly that difference, or changes nothing if the service or template changed since; data-volume-only growth applies online with zero restart, while container config changes restart the service once if it runs, and then read back config and/or volume size. Image and existing data are untouched. Example: {\"name\":\"web\"}",
                 "examples": [
                   {
                     "name": "web"
@@ -3393,7 +3393,7 @@
                 ],
                 "properties": {
                   "changes": {
-                    "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {from, to} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). A proposal made with action_propose fills it in; the approved call applies it only while it is still the difference. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                    "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {from, to} for each changed limit; null means default), dataSize (grow-only custom data volume size {from, to, sync?}; sync is true when the live volume is already at that size and only the desired record is updated), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). A proposal made with action_propose fills it in; the approved call applies it only while it is still the difference. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
                   },
                   "confirm": {
                     "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
@@ -9813,8 +9813,30 @@
           "required": false,
           "schema": {
             "additionalProperties": false,
-            "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {from, to} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). With withTemplate or VM settings, action_propose supplies the changes for owner approval.",
+            "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {from, to} for each changed limit; null means default), dataSize (grow-only custom data volume size {from, to, sync?}; sync is true when the live volume is already at that size and only the desired record is updated), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). With withTemplate or VM settings, action_propose supplies the changes for owner approval.",
             "properties": {
+              "dataSize": {
+                "additionalProperties": false,
+                "properties": {
+                  "from": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "sync": {
+                    "type": "boolean"
+                  },
+                  "to": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "from",
+                  "to"
+                ],
+                "type": "object"
+              },
               "entrypoint": {
                 "type": "object"
               },
@@ -10126,8 +10148,30 @@
           "required": false,
           "schema": {
             "additionalProperties": false,
-            "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {from, to} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). A proposal made with action_propose fills it in; the approved call applies it only while it is still the difference.",
+            "description": "The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {from, to} for each changed limit; null means default), dataSize (grow-only custom data volume size {from, to, sync?}; sync is true when the live volume is already at that size and only the desired record is updated), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({from, to} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). A proposal made with action_propose fills it in; the approved call applies it only while it is still the difference.",
             "properties": {
+              "dataSize": {
+                "additionalProperties": false,
+                "properties": {
+                  "from": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "sync": {
+                    "type": "boolean"
+                  },
+                  "to": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "from",
+                  "to"
+                ],
+                "type": "object"
+              },
               "entrypoint": {
                 "type": "object"
               },
@@ -10281,7 +10325,7 @@
               "type": "boolean"
             },
             "restarted": {
-              "description": "Whether the service was restarted (once) for the change: true when it was running.",
+              "description": "Whether the service was restarted (once) for the change: true when it was running and container settings changed, false for hot-only data volume growth or a stopped service.",
               "type": "boolean"
             },
             "run": {
@@ -10316,7 +10360,7 @@
           "type": "object"
         }
       },
-      "summary": "Make a container service what its CURRENT template says (environment, links' values, declared secrets, ports, CPU and memory limits, rawLxc, no-new-privileges, entrypoint, whether /run is memory), behind one owner card. Propose it with action_propose: the card shows the exact difference key by key, secrets by name only, never a value. The approved call applies exactly that difference, or changes nothing if the service or template changed since; then it restarts the service once if it runs and reads its config back. Image and data volume are untouched.",
+      "summary": "Make a container service what its CURRENT template says (environment, links' values, declared secrets, ports, CPU and memory limits, grow-only online data volume size, rawLxc, no-new-privileges, entrypoint, whether /run is memory), behind one owner card. Propose it with action_propose: the card shows the exact difference key by key, secrets by name only, never a value. The approved call applies exactly that difference, or changes nothing if the service or template changed since; data-volume-only growth applies online with zero restart, while container config changes restart the service once if it runs, and then read back config and/or volume size. Image and existing data are untouched.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,

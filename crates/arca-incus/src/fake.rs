@@ -3300,7 +3300,9 @@ fn put(
 
 /// Changes an object from a PATCH. A stale `If-Match` is 412 and changes nothing. An empty string in `config` removes its key.
 /// A project's PATCH replaces its whole config (see [`write_project`]). An ACL's PATCH merges only config;
-/// description and both rule arrays are replaced, including empty defaults for omitted fields (Incus v7.5.1/v7.6.0).
+/// description and both rule arrays are replaced, including empty defaults for omitted fields (Incus v7.5.1/v7.6.0). A custom
+/// volume's PATCH merges only config too: its description is the one sent, and an omitted one is stored as empty, as Incus
+/// 7.6.0 decodes the body into an empty `StorageVolumePut` and stores the description it holds.
 fn patch(
     shared: &Shared,
     store: &mut Store,
@@ -3384,6 +3386,9 @@ fn patch(
         ] {
             changes.entry(field).or_insert(empty);
         }
+    }
+    if store.objects[index].kind == "volume" {
+        changes.entry("description").or_insert(json!(""));
     }
     let devices = (store.objects[index].kind == "instance")
         .then(|| changes.remove("devices"))
@@ -4282,19 +4287,13 @@ fn nic_mac(body: &Value, name: &str, device: &Map<String, Value>) -> Option<Stri
 }
 
 /// An instance's state: its status and, while it runs, each NIC's MAC and the IPv4 its device pins or its MAC leases.
-/// A size as Incus writes one: plain bytes, or a number with `B`, `KiB`, `MiB`, `GiB` or `TiB`.
+/// A size as Incus takes one: plain bytes, or a number with a unit Arca's own parser ([`crate::size::incus_size_bytes`])
+/// reads, never above `i64::MAX` bytes, as Incus 7.6.0 holds a size as signed 64-bit bytes.
 fn size_bytes(text: &str) -> Option<u64> {
-    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    let unit = &text[digits.len()..];
-    let shift = match unit {
-        "" | "B" => 0,
-        "KiB" => 10,
-        "MiB" => 20,
-        "GiB" => 30,
-        "TiB" => 40,
-        _ => return None,
-    };
-    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+    match text.parse::<i64>() {
+        Ok(bytes) => u64::try_from(bytes).ok(),
+        Err(_) => u64::try_from(crate::size::incus_size_bytes(text)?).ok(),
+    }
 }
 
 /// The EUI-64 address of `mac` in the /64 `prefix` (four groups), as Incus derives it on a bridge with SLAAC.

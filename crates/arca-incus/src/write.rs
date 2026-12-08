@@ -10,7 +10,8 @@
 //! project's DELETE is preceded by the DELETE of each image in its own store, which is the project's by containment.
 //!
 //! Writes are POST, PATCH, PUT and DELETE. A PATCH carries the config keys it changes. For an ACL it also sends the description
-//! and both arrays from the read, replacing only the requested field: Incus merges only config on PATCH. A project's config
+//! and both arrays from the read, replacing only the requested field: Incus merges only config on PATCH. A custom volume's
+//! PATCH sends the description from the read too, since Incus 7.6.0 stores an omitted one as empty. A project's config
 //! change and its tombstone are a PUT of the project's whole config, with the change applied, and of
 //! the description, both as the read showed them: Incus 7.3's project PATCH replaces the whole config with the keys it names
 //! (`projectPatch` in `cmd/incusd/api_project.go` copies the old keys into the raw request map, not into the request it applies),
@@ -86,7 +87,8 @@ pub struct Owned {
     uuid: Option<String>,
     config: BTreeMap<String, String>,
     tombstone: Option<String>,
-    /// The object's description, as read. A project's PUT sends it back unchanged, since a PUT replaces it too.
+    /// The object's description, as read. A project's PUT, and an ACL's or a custom volume's PATCH, send it back unchanged,
+    /// since each replaces it too.
     description: String,
 }
 
@@ -627,8 +629,11 @@ impl UnixIncusWriter {
     }
 
     /// Sends a config change under the ETag of `owned`, which the classifier checked. An ACL's PATCH also preserves its
-    /// description and both rule arrays, which Incus replaces even when omitted. A project takes a PUT of `after`, its whole
-    /// config with the change applied, and of the description
+    /// description and both rule arrays, which Incus replaces even when omitted. A custom volume's PATCH also sends the
+    /// description the read showed: Incus 7.6.0's volume PATCH (`cmd/incusd/storage_volumes.go`) decodes the body into an
+    /// empty `StorageVolumePut`, merges in only the config keys the body did not name, and stores the description it then
+    /// holds, so an omitted one is stored as empty. A project takes a PUT of `after`, its whole config with the change
+    /// applied, and of the description
     /// the read showed: Incus 7.3's project PATCH would replace the whole config with the keys it named. Incus checks a PUT's
     /// `If-Match` against the project's description and config, so a project changed since the read is 412 and changes nothing,
     /// as a stale PATCH is. Returns the whole config a PUT sent, which the read-back must hold.
@@ -643,6 +648,8 @@ impl UnixIncusWriter {
             let mut body = config_patch(changes);
             if owned.target.kind == IncusKind::Acl {
                 body = acl_patch(owned, body["config"].clone())?;
+            } else if owned.target.kind == IncusKind::Volume {
+                body["description"] = json!(owned.description);
             }
             self.mutate("PATCH", &urls.object, Some(&owned.etag), Some(&body))?;
             return Ok(None);

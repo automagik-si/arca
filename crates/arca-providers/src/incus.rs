@@ -1553,7 +1553,20 @@ impl Provider for IncusProvider {
                         "the plan's pre-image is not the one the object holds".to_string(),
                     ));
                 }
-                let sent = self.resolve_changes(entry, config)?;
+                // A volume's size is compared with `owned`, the read whose ETag the PATCH sends, never with an earlier
+                // observation: a size that would not grow the volume as it is now is left out of the write.
+                let effective = grow_only_changes(object, config, owned.config());
+                if effective.is_empty() {
+                    // Nothing is left to send, so no request is made. The object holds the pre-image, which the inverse names.
+                    return Ok((
+                        object.clone(),
+                        Inverse::IncusRestoreConfig {
+                            object: object.clone(),
+                            config: pre_image,
+                        },
+                    ));
+                }
+                let sent = self.resolve_changes(entry, &effective)?;
                 match writer.patch(&owned, &sent) {
                     Ok(_) => {}
                     Err(error) => {
@@ -1980,7 +1993,49 @@ fn check_patch_keys(
             ));
         }
     }
+    if object.kind == IncusKind::Volume
+        && let Some(size) = changes.get("size")
+        && positive_size(size.as_deref()).is_none()
+    {
+        return Err(EffectRefusal::Provider(
+            "a volume's size only grows: a change may not clear it or name a size that is not a positive size with a unit"
+                .to_string(),
+        ));
+    }
     Ok(())
+}
+
+/// The bytes of a positive size with a unit, read by the one parser the node reads a volume's size with
+/// ([`arca_incus::incus_size_bytes`]). `None` for no size, zero, plain bytes, a size above what Incus holds, or text it
+/// cannot read.
+fn positive_size(text: Option<&str>) -> Option<u128> {
+    arca_incus::incus_size_bytes(text?).filter(|bytes| *bytes > 0)
+}
+
+/// The changes a patch sends once a volume's `size` is held to grow only. `current` is the config of the read whose ETag the
+/// write sends, so the comparison and the conditional write see one state: a volume grown out of band after the plugin
+/// observed it is never sent a smaller size under the newer ETag. The size is sent only when it is strictly larger than the
+/// size `current` holds. When `current` holds none (a pool's implicit default may be larger), one this parser cannot read
+/// (plain bytes included) or one as large or larger, the size is left out and the other keys are sent as they are. Any other
+/// kind, and a patch without `size`, is sent whole. A cleared or invalid size never gets here: [`check_patch_keys`] refuses it.
+fn grow_only_changes(
+    object: &ObjectRef,
+    changes: &BTreeMap<String, Option<String>>,
+    current: &BTreeMap<String, String>,
+) -> BTreeMap<String, Option<String>> {
+    let mut sent = changes.clone();
+    if object.kind == IncusKind::Volume
+        && let Some(wanted) = changes.get("size")
+    {
+        let grows = positive_size(wanted.as_deref()).is_some_and(|wanted| {
+            positive_size(current.get("size").map(String::as_str))
+                .is_some_and(|current| wanted > current)
+        });
+        if !grows {
+            sent.remove("size");
+        }
+    }
+    sent
 }
 
 /// A config key is `[a-z0-9_.-]`, plus uppercase ASCII after a leading `environment.`.

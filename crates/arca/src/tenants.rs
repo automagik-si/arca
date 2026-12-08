@@ -704,7 +704,7 @@ pub(super) fn service_caps_refusal(
     )
 }
 
-/// A reconfigure replaces one container's usage. When either limit increases, count the other services and
+/// A reconfigure replaces one container's usage. When CPU, memory or disk increases, count the other services and
 /// the replacement against the current tenant caps, including services that are stopped.
 pub(super) fn reconfigure_caps_refusal(
     node: &NodeConfig,
@@ -725,7 +725,7 @@ pub(super) fn reconfigure_caps_refusal(
     };
     let before = usage(old);
     let after = usage(next);
-    if after.cpu > before.cpu || after.memory > before.memory {
+    if after.cpu > before.cpu || after.memory > before.memory || after.disk > before.disk {
         let held = used(&scope, entries, Some(&old.instance));
         if let Some(refusal) =
             caps_exceeded(&scope, held, after, &format!("reconfiguring {}", old.name))
