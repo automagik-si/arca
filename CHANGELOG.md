@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.108.0 (2026-12-08)
+
+- fix(incus): send incus protocol on tenant image import copy (#511)
+
 ## 0.107.0 (2026-12-08)
 
 - feat(service): support hot online data volume growth in service_reconfigure (#509)
