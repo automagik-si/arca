@@ -1853,6 +1853,9 @@ fn reconfigure_count(changes: &Value) -> String {
     if changes.get("runTmpfs").is_some() {
         parts.push("its /run".to_string());
     }
+    if changes.get("inference").is_some() {
+        parts.push("whether it is an inference engine".to_string());
+    }
     if parts.is_empty() {
         "no change".to_string()
     } else {
@@ -1866,6 +1869,27 @@ pub const RUN_TMPFS_LABEL: &str = "/run";
 pub const RUN_TO_MEMORY: &str = "/run becomes memory, restart once: a secret staged there never touches the disk. What the image keeps in /run is read first and removed from the container's disk (a running service is stopped and started for it, a stopped one has it from its next start), unless an entry there is not root's: a non-root image keeps its own directory there and needs it, so /run is then left on the disk as it is, and the answer says run: disk. Other images may need their files in /run too: the template says runTmpfs: false for one. It holds what the service writes there, counted in the service's memory limit when the template sets one";
 /// What a reconfigure's card says when a container's `/run` goes back to its disk.
 pub const RUN_TO_DISK: &str = "Arca no longer keeps /run in memory (the template says runTmpfs: false), restart once. The files the image kept in /run come back with the next service_update to a new digest, which gives the container a new root (an update with withTemplate gives it in the same restart); until then Incus still mounts a memory /run, since the disk holds nothing there";
+
+/// The label of the card row that says whether a service is an inference engine.
+pub const INFERENCE_LABEL: &str = "Inference engine";
+
+/// A change of the template's `inference` marker, `{from, to}`, in words: what the record will say, and what that does
+/// to the KV-cache protection a scaling supervisor relies on.
+fn inference_words(change: &Value) -> String {
+    let was = match change["from"].as_bool() {
+        Some(true) => "was: an inference engine",
+        Some(false) => "was: not an inference engine",
+        None => "was: not recorded, as for every service made before Arca kept it",
+    };
+    match change["to"].as_bool() {
+        Some(true) => format!(
+            "yes: its replica may hold a KV cache, so its KV-cache usage is reported missing and a scaling supervisor keeps it protected from shrinking ({was})"
+        ),
+        _ => format!(
+            "no: the template says it holds no KV cache, so once the host verifies the replica has no accelerator its KV-cache usage is reported not applicable and the KV-cache protection against shrinking is lifted ({was})"
+        ),
+    }
+}
 
 /// The label of the card row that shows a container's `raw.lxc` lines.
 pub const RAW_LXC_LABEL: &str = "Low-level container settings (raw.lxc)";
@@ -2010,6 +2034,9 @@ fn template_rows(label: &str, changes: &Value) -> Vec<ActionDetail> {
                 RUN_TO_DISK.to_string()
             },
         ));
+    }
+    if let Some(inference) = changes.get("inference") {
+        rows.push(row(INFERENCE_LABEL.into(), inference_words(inference)));
     }
     if let Some(entrypoint) = changes.get("entrypoint") {
         let scripts = match entrypoint.get("scripts") {

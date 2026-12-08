@@ -7848,6 +7848,8 @@ pub(crate) fn adopted_config(
         run_tmpfs: false,
         edge: None,
         connector: None,
+        // An instance does not say which template content was approved for it.
+        inference: None,
     })
 }
 
@@ -8212,6 +8214,7 @@ fn service_config(parts: ServiceParts<'_>) -> Result<crate::service::ServiceConf
         run_tmpfs: parts.template.memory_run(),
         edge: parts.template.edge.then(crate::route::EdgeRecord::default),
         connector: parts.template.connector.clone(),
+        inference: Some(parts.template.inference),
     })
 }
 
@@ -8307,6 +8310,7 @@ fn vm_service_config(
         port_isolation: false,
         edge: None,
         connector: None,
+        inference: Some(template.inference),
     })
 }
 

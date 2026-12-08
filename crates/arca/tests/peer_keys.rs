@@ -196,6 +196,7 @@ fn status_of(peer: Option<PeerPasskeys>) -> Value {
             mode: HostMode::Local,
             reason: "the test names the local mode".to_string(),
             provisional: false,
+            verified: true,
         })),
         approval: Some(ApprovalStatus {
             linked_hosts: Vec::new(),
@@ -788,6 +789,7 @@ impl Sources {
                 mode: HostMode::Local,
                 reason: "the test names the local mode".to_string(),
                 provisional: false,
+                verified: true,
             })),
             approval: Some(ApprovalStatus {
                 linked_hosts: Vec::new(),
@@ -1332,6 +1334,7 @@ impl Remote {
                     mode: HostMode::Remote,
                     reason: "gamma is another machine".to_string(),
                     provisional: false,
+                    verified: true,
                 })),
                 approval: Some(ApprovalStatus {
                     linked_hosts: Vec::new(),

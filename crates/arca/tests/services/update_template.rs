@@ -853,3 +853,58 @@ fn a_rollback_of_an_older_service_leaves_the_old_roots_run_on_its_disk() {
         assert!(emptied[0] < back, "{steps:?}");
     }
 }
+
+#[test]
+fn an_update_with_its_template_shows_and_records_the_inference_marker_each_way() {
+    // (the record's marker before, or `None` for a record made before it was kept; the template's marker after)
+    for (seed, held, to) in [
+        (91, Some(false), true),
+        (92, Some(true), false),
+        (93, None, false),
+    ] {
+        let key = common::SkKey::from_seed(seed);
+        let up = Arc::new(AtomicBool::new(true));
+        let rig = bare_node(&up, Some(&key));
+        let mut template = first();
+        template["inference"] = json!(held.unwrap_or(false));
+        rig.template("app", template);
+        rig.call(
+            "service_create",
+            json!({ "name": "app", "template": "app" }),
+        )
+        .expect("create");
+        if held.is_none() {
+            rig.forget_inference("app");
+        }
+        let mut template = second();
+        template["inference"] = json!(to);
+        rig.template("app", template);
+        let proposed = propose_update(&rig, with_template()).expect("proposed");
+        assert_eq!(
+            proposed["args"]["changes"]["inference"],
+            json!({ "from": held, "to": to }),
+            "{proposed}"
+        );
+        let mut args = proposed["args"].clone();
+        args["approval"] = json!("a one-shot grant");
+        let verb = arca_api::verb("service_update").expect("a published verb");
+        arca_api::conforms(&(verb.params)(), &args)
+            .unwrap_or_else(|why| panic!("service_update args do not conform: {why}: {args}"));
+        let details = &proposed["details"];
+        let words = row(details, "Inference engine").expect("an inference row");
+        assert!(words.contains("KV-cache"), "{words}");
+        assert!(
+            row(details, "Template changes")
+                .expect("a count")
+                .contains("whether it is an inference engine"),
+            "{details}"
+        );
+        let done = approve(&rig, &key, &proposed).expect("runs");
+        assert_eq!(done["updated"], true, "{done}");
+        assert_eq!(
+            done["changes"]["inference"],
+            json!({ "from": held, "to": to })
+        );
+        assert_eq!(rig.service_config("app").inference, Some(to), "{seed}");
+    }
+}

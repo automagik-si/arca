@@ -115,7 +115,7 @@ pub const LINKED_NODE: &str = "linkedNode";
 /// The verbs that take [`NODE`]: the MCP door's linked reads and `action_propose`. The `owner_approval_*` verbs address
 /// the kernel that owns the requests. The approval page calls that kernel directly with its relay token.
 /// Not the `support_*` verbs either: a report is filed, read and picked up on the node it is filed with.
-pub const NODE_VERBS: [&str; 33] = [
+pub const NODE_VERBS: [&str; 34] = [
     "arca_status",
     "node_metrics",
     "watch_report",
@@ -129,6 +129,7 @@ pub const NODE_VERBS: [&str; 33] = [
     "service_list",
     "service_status",
     "group_status",
+    "replica_signals",
     "service_logs",
     "omni_status",
     "storage_list",
@@ -174,7 +175,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 116] = [
+static VERBS: [Verb; 117] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -519,6 +520,21 @@ static VERBS: [Verb; 116] = [
         params: on_node!(group_status_params),
         result: group_status_result,
         target: Target::Node,
+    },
+    Verb {
+        name: "replica_signals",
+        summary: "Each local replica's host-measured signals (node_cross_checked): cgroup memory pressure, working set over its memory limit, CPU throttling and drain state, each with its source and measurement time. A signal Arca cannot check on the host (KV cache use, prefix cache hits) is reported missing with its reason, never filled in. Filter by service, group or tenant.",
+        class: VerbClass::L,
+        min_scope: Scope::Viewer,
+        writes: false,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_replica_signals,
+        cut: no_cut,
+        params: on_node!(replica_signals_params),
+        result: replica_signals_result,
+        target: Target::Filtered,
     },
     Verb {
         name: "group_update",
@@ -6914,6 +6930,144 @@ fn summary_group_update(value: &Value) -> String {
     )
 }
 
+/// The params of `replica_signals`: only filters. The object is closed, so no caller can hand in a figure of its own.
+fn replica_signals_params() -> Value {
+    with_tenant(params(vec![
+        (
+            "service",
+            false,
+            service_name_schema("Only this service's replica."),
+        ),
+        (
+            "group",
+            false,
+            service_name_schema("Only the local member of this redundancy group."),
+        ),
+    ]))
+}
+
+/// The source every `replica_signals` reading carries: measured by this kernel on the host.
+pub const REPLICA_SIGNAL_SOURCE: &str = "node_cross_checked";
+
+/// The reasons a measured `replica_signals` reading may be missing.
+pub const REPLICA_SIGNAL_REASONS: [&str; 6] = [
+    "unreadable",
+    "unbounded_memory_max",
+    "malformed",
+    "stale",
+    "no_trusted_source",
+    "not_running",
+];
+
+/// One reading, as exactly one of its shapes: `present` with a value and no reason, or a status without a value
+/// (`missing`, `not_applicable`) with its reason. The shapes differ in `status`, so a reading matches one only.
+fn replica_signal(present: Option<Value>, absent: &[(&str, &[&str])]) -> Value {
+    let reading = |status: &str, value: Value, reason: Option<&[&str]>| {
+        let mut fields = vec![
+            ("status", true, one_of(&[status])),
+            ("value", true, value),
+            ("source", true, one_of(&[REPLICA_SIGNAL_SOURCE])),
+            ("measuredAt", true, string()),
+        ];
+        if let Some(reasons) = reason {
+            fields.push(("reason", true, one_of(reasons)));
+        }
+        object_of(fields, true)
+    };
+    let mut shapes: Vec<Value> = present
+        .map(|value| reading("present", value, None))
+        .into_iter()
+        .collect();
+    shapes.extend(
+        absent
+            .iter()
+            .map(|(status, reasons)| reading(status, json!({"type": "null"}), Some(reasons))),
+    );
+    json!({ "anyOf": shapes })
+}
+
+fn replica_signals_result() -> Value {
+    let measured = || {
+        replica_signal(
+            Some(json!({"type": "number", "minimum": 0})),
+            &[("missing", &REPLICA_SIGNAL_REASONS[..])],
+        )
+    };
+    let signals = object_of(
+        vec![
+            ("cgroup_memory_psi_some_avg10", true, measured()),
+            ("replica_rss_watermark_ratio", true, measured()),
+            ("cgroup_cpu_throttled_ratio", true, measured()),
+            (
+                "kv_cache_usage_pct",
+                true,
+                replica_signal(
+                    None,
+                    &[
+                        (
+                            "missing",
+                            &["no_trusted_source", "stale", "not_running"][..],
+                        ),
+                        ("not_applicable", &["not_kv_capable"][..]),
+                    ],
+                ),
+            ),
+            (
+                "prefix_cache_hit_ratio",
+                true,
+                replica_signal(None, &[("missing", &["no_trusted_source"][..])]),
+            ),
+            (
+                "replica_drain_state",
+                true,
+                replica_signal(None, &[("missing", &["no_trusted_source", "stale"][..])]),
+            ),
+        ],
+        true,
+    );
+    let replica = object_of(
+        vec![
+            (
+                "replica",
+                true,
+                json!({"type": "string", "description": "The replica's host instance: its Incus instance or Firecracker jail."}),
+            ),
+            (
+                "service",
+                true,
+                service_name_schema("The service the replica serves."),
+            ),
+            ("tenant", false, tenant_schema()),
+            ("project", true, string()),
+            (
+                "backend",
+                true,
+                one_of(&["container", "virtual-machine", "firecracker"]),
+            ),
+            ("source", true, one_of(&[REPLICA_SIGNAL_SOURCE])),
+            ("measuredAt", true, string()),
+            ("signals", true, signals),
+        ],
+        true,
+    );
+    result(vec![
+        ("replicas", true, array(replica)),
+        (
+            "maxAgeSeconds",
+            true,
+            json!({"type": "integer", "minimum": 1, "description": "The staleness bound: a host reading older than this is reported missing as stale."}),
+        ),
+    ])
+}
+
+fn summary_replica_signals(value: &Value) -> String {
+    let count = value["replicas"].as_array().map_or(0, Vec::len);
+    format!(
+        "Signals of {count} local replica{}.",
+        if count == 1 { "" } else { "s" }
+    )
+}
+
 fn summary_group_status(value: &Value) -> String {
     format!(
         "Redundancy group {}.",
@@ -7421,13 +7575,17 @@ fn template_changes_schema(who: &str) -> Value {
                 }
             },
             "environment": { "items": { "type": "object" }, "type": "array" },
+            "inference": params(vec![
+                ("from", true, nullable(boolean())),
+                ("to", true, boolean())
+            ]),
             "noNewPrivileges": { "type": "object" },
             "ports": { "type": "object" },
             "rawLxc": { "type": "object" },
             "runTmpfs": { "type": "object" },
             "secrets": { "items": { "type": "object" }, "type": "array" }
         },
-        "description": format!("The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {{from, to}} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory) and entrypoint ({{from, to}} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). {who}"),
+        "description": format!("The difference between the service and its template now, as the owner's card shows it: environment (rows of key and change, added, changed or removed, with the value when it holds no secret, the secrets' names when it does, or the link that gives it), secrets (rows of name and change: declared, a secret whose value is set separately; generated, made by Arca now; removed), limits (CPU and memory, {{from, to}} for each changed limit; null means default), ports, rawLxc, noNewPrivileges, runTmpfs (whether /run is memory), inference (whether the template marks an inference engine whose replica may hold a KV cache; from is null on a record made before the marker was kept) and entrypoint ({{from, to}} each; an entrypoint is shown whole when short, else by its size and SHA-256 start, with the template's scripts named). {who}"),
         "type": "object"
     })
 }

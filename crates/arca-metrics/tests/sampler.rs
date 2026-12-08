@@ -2723,6 +2723,7 @@ mod host_totals {
             reason: "the Incus server could not be read; the socket path is not a standard local Incus socket"
                 .to_string(),
             provisional: true,
+            verified: false,
         }));
         let mut sampler = Sampler::new(
             SamplerConfig {
@@ -3025,6 +3026,59 @@ mod host_totals {
             sampler.history(1).len(),
             1,
             "the local samples were cleared"
+        );
+    }
+
+    #[test]
+    fn a_local_socket_path_guess_settled_by_the_window_is_never_verified_local() {
+        let scratch = Scratch::new("settled-guess");
+        write_first_tree(scratch.path());
+        write(scratch.path(), "proc/sys/kernel/hostname", "node1\n");
+        // A host socket mounted at the standard path in a container: the server never answers its name.
+        let incus = LateName {
+            up: Arc::new(AtomicBool::new(false)),
+            hostname: "node1".to_string(),
+            reads: Arc::new(Mutex::new(Vec::new())),
+        };
+        let shared = Arc::new(Mutex::new(HostModeChoice {
+            mode: HostMode::Local,
+            reason: "the Incus server could not be read; the socket path is a standard local Incus socket"
+                .to_string(),
+            provisional: true,
+            verified: false,
+        }));
+        let clock = FakeClock::new();
+        let mut sampler = Sampler::new(
+            SamplerConfig {
+                proc_root: scratch.path().join("proc"),
+                sys_root: scratch.path().join("sys"),
+                pools: Vec::new(),
+                interval_ms: 5_000,
+                history_minutes: 60,
+                incus_local: true,
+                mode_retry: Some(ModeRetry {
+                    explicit: None,
+                    path_is_local: true,
+                }),
+            },
+            incus.clone(),
+        )
+        .with_clock(Arc::new(clock.clone()))
+        .with_mode_choice(Arc::clone(&shared));
+        sampler.sample(1_000);
+        {
+            let choice = shared.lock().unwrap();
+            assert!(choice.is_local() && choice.provisional);
+            assert!(!choice.is_verified_local());
+        }
+        clock.advance(PROVISIONAL_WINDOW_MS);
+        sampler.sample(1_000 + PROVISIONAL_WINDOW_MS);
+        let choice = shared.lock().unwrap().clone();
+        assert!(!sampler.mode_provisional(), "the window ended");
+        assert!(choice.is_local() && !choice.provisional, "{choice:?}");
+        assert!(
+            !choice.is_verified_local(),
+            "a settled socket-path guess never proves this machine is the managed host: {choice:?}"
         );
     }
 

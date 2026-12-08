@@ -46,12 +46,23 @@ pub struct HostModeChoice {
     /// True when the choice is only the socket-path fallback. The sampler retries the server-name check on later samples
     /// until it gets a real answer, then keeps that answer.
     pub provisional: bool,
+    /// True only when the mode was decided affirmatively: by the config's explicit `incus.local`, or by the Incus
+    /// server's name compared with the local host name. Never from the socket-path fallback, not even once the sampler
+    /// has settled that fallback for alerts at the end of its provisional window.
+    pub verified: bool,
 }
 
 impl HostModeChoice {
     /// Whether the sampler may read the local `/proc` and `/sys` trees as the managed host's.
     pub fn is_local(&self) -> bool {
         self.mode == HostMode::Local
+    }
+
+    /// Whether this machine is affirmatively the managed host: local, and decided by explicit config or a server-name
+    /// match. A socket-path guess (a host socket mounted into a container looks the same) never counts, settled or not,
+    /// so a reader that hands out per-workload host data must use this rather than [`Self::is_local`].
+    pub fn is_verified_local(&self) -> bool {
+        self.is_local() && self.verified
     }
 }
 
@@ -162,6 +173,8 @@ fn choice(reason: &str, local: bool, provisional: bool) -> HostModeChoice {
         },
         reason: reason.to_string(),
         provisional,
+        // Every choice that is not the socket-path fallback was decided by explicit config or a name comparison.
+        verified: !provisional,
     }
 }
 
@@ -474,5 +487,34 @@ mod tests {
             choice.reason,
             "the Incus server name does not match the local host name"
         );
+    }
+
+    #[test]
+    fn only_explicit_config_or_a_name_match_is_verified_local() {
+        let scratch = Scratch::new("verified");
+        scratch.hostname("node1");
+        let proc_root = scratch.path();
+        let named = |name: &str| Ok(serde_json::json!({"environment": {"server_name": name}}));
+        let unread = || {
+            Err(IncusError::Status {
+                code: 503,
+                message: "unavailable".to_string(),
+            })
+        };
+        let explicit = resolve(unread(), Some(true), false, proc_root);
+        assert!(explicit.is_verified_local(), "{explicit:?}");
+        let matched = resolve(named("node1"), None, false, proc_root);
+        assert!(matched.is_verified_local(), "{matched:?}");
+        // The socket-path fallback is local but never verified.
+        let guessed = resolve(unread(), None, true, proc_root);
+        assert!(guessed.is_local() && guessed.provisional, "{guessed:?}");
+        assert!(!guessed.is_verified_local(), "{guessed:?}");
+        let unnamed = resolve(named("localhost"), None, true, proc_root);
+        assert!(
+            unnamed.is_local() && !unnamed.is_verified_local(),
+            "{unnamed:?}"
+        );
+        let remote = resolve(named("other"), None, true, proc_root);
+        assert!(!remote.is_verified_local(), "{remote:?}");
     }
 }
