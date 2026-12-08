@@ -81,6 +81,10 @@ impl Workspace<'_> {
         self.command(WorkspaceCommand::Network(self.id.into(), rules))
     }
 
+    pub fn clean(&self) -> Result<(), LaunchError> {
+        self.command(WorkspaceCommand::Clean(self.id.into()))
+    }
+
     pub fn remove(&self) -> Result<(), LaunchError> {
         self.stop()?;
         self.command(WorkspaceCommand::Remove(self.id.into()))

@@ -1079,6 +1079,11 @@ pub(crate) fn set_op_pending_for(
 /// Persists an incarnation-bound [`PendingOp::InFlight`] marker for `entry` BEFORE sending a lifecycle power request.
 /// Refuses (returning `Err`) if the file is untrusted or cannot be written, returning the previous `(PendingOp, uuid)`
 /// on success so a confirmed-unsent/failed request can restore prior state without weakening it.
+///
+/// If `fs::rename` already replaced the visible file and the subsequent parent `dir_fd.sync_all()` fails (before
+/// cancellation or any state request has begun), immediately attempts to durably restore the prior pending state under
+/// `gate()` so a single transient sync error does not wedge later stops; if restoration also fails, the fail-closed
+/// `InFlight` marker remains on disk.
 pub(crate) fn begin_op_pending(
     cfg: &NodeConfig,
     entry: &EntryId,
@@ -1086,7 +1091,7 @@ pub(crate) fn begin_op_pending(
 ) -> std::io::Result<(PendingOp, Option<String>)> {
     let _gate = gate();
     let path = cfg.state_dir.join(OP_PENDING_FILE);
-    let mut state = match read::<PendingOp>(&path, OP_PENDING_VERSION) {
+    let prior = match read::<PendingOp>(&path, OP_PENDING_VERSION) {
         Read::Absent => State::empty(OP_PENDING_VERSION, false),
         Read::Trusted(state) => state,
         Read::Untrusted => {
@@ -1095,20 +1100,27 @@ pub(crate) fn begin_op_pending(
             ));
         }
     };
-    let before_op = state.of(&entry.0);
+    let before_op = prior.of(&entry.0);
     let before_uuid = if before_op == PendingOp::None {
         None
     } else {
-        state.op_uuids.get(&entry.0).cloned()
+        prior.op_uuids.get(&entry.0).cloned()
     };
-    state.set(&entry.0, PendingOp::InFlight);
+    let mut next = prior.clone();
+    next.set(&entry.0, PendingOp::InFlight);
     if let Some(uuid) = uuid {
-        state.op_uuids.insert(entry.0.clone(), uuid.to_string());
+        next.op_uuids.insert(entry.0.clone(), uuid.to_string());
     } else {
-        state.op_uuids.remove(&entry.0);
+        next.op_uuids.remove(&entry.0);
     }
-    write(&cfg.state_dir, OP_PENDING_FILE, &path, &state)?;
-    Ok((before_op, before_uuid))
+    match write_checked(&cfg.state_dir, OP_PENDING_FILE, &path, &next) {
+        Ok(()) => Ok((before_op, before_uuid)),
+        Err(WriteError::BeforeRename(error)) => Err(error),
+        Err(WriteError::AfterRenameSync(error)) => {
+            let _ = write_checked(&cfg.state_dir, OP_PENDING_FILE, &path, &prior);
+            Err(error)
+        }
+    }
 }
 
 /// Records an unfinished lifecycle operation (`pending`) for `entry` without ever weakening a stricter pending state

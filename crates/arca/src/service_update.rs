@@ -3656,18 +3656,24 @@ impl Run<'_> {
                     }
                     return Ok(answer);
                 };
-                let (differs, same, running) = self.read_back(template);
+                let ReadBack {
+                    differs,
+                    same,
+                    running,
+                    stopped,
+                } = self.read_back(template);
                 // The root is the record's image only once the final read found the instance the run was for under
                 // the name: another one there (or a read that failed) keeps the root's mark and the boot's, and the
                 // answer never says the service runs the digest. The image is confirmed on disk whatever the power;
                 // the journal says whether the mark was taken off, not only whether it was due.
                 let confirmed = same == Some(true);
                 let image_settled = confirmed && self.image_settled();
-                // Running on the final read too (or still stopped when `keep_stopped` kept the owner's stop):
-                // only then is the boot told as the template's.
+                // Running on the final read too (or positively confirmed `Stopped` when `keep_stopped` kept the
+                // owner's stop; never an indeterminate state such as `Frozen`): only then is the boot told as the
+                // template's.
                 let runs = confirmed && running == Some(true);
                 let power_ok = if self.keep_stopped {
-                    confirmed && running == Some(false) && self.run_emptied_ok.get()
+                    confirmed && stopped && self.run_emptied_ok.get()
                 } else {
                     runs
                 };
@@ -3678,14 +3684,15 @@ impl Run<'_> {
                     .account_open(&self.entry.id.0, self.before.as_ref())
                     || self.open.get()
                     || template.open.get();
-                // Started from stopped with the template's settings, read back as applied and running (or kept
-                // stopped when honoring an owner stop), nothing open: settled. Nothing written (a secret alone
-                // differed) was not read back: as before, unless a write is still open. A read back that failed or
-                // differs, another instance, unexpected power on the final read, or a write still open: kept.
+                // Started from stopped with the template's settings, read back as applied and running (or positively
+                // confirmed `Stopped` when honoring an owner stop), nothing open: settled. Nothing written (a secret
+                // alone differed) was not written by this run: as before only when the whole managed config reads back
+                // clean and nothing is open. A read back that failed or differs, another instance, unexpected or
+                // indeterminate power on the final read, or a write still open: kept.
                 let settle = match (&template.ready, differs.is_empty()) {
                     _ if !power_ok => Settle::Keep,
                     (Some(_), true) if !open => Settle::Settled,
-                    (None, _) if !open => Settle::AsBefore,
+                    (None, true) if !open => Settle::AsBefore,
                     _ => Settle::Keep,
                 };
                 // The settlement is written here, so the journal says whether it was, not only whether it was due.
@@ -3700,6 +3707,7 @@ impl Run<'_> {
                         "settled": settled,
                         "sameInstance": same,
                         "running": running,
+                        "stopped": stopped,
                         "imageConfirmed": confirmed,
                         "imageSettled": image_settled,
                     }),
@@ -3708,7 +3716,7 @@ impl Run<'_> {
                     "service {name} was rebuilt for the new image and its template's settings, started once for both, and {}",
                     self.reach.success(self.seconds),
                 );
-                let runs_words = if self.keep_stopped && confirmed && running == Some(false) {
+                let runs_words = if self.keep_stopped && confirmed && stopped {
                     format!(
                         "service {name} was rebuilt for {} and its template's settings and kept stopped; it will run them at its next start",
                         self.digest,
@@ -5092,42 +5100,72 @@ impl Run<'_> {
         })
     }
 
-    /// The final read after the start: the config against the template's settings that were applied (the keys that
-    /// differ, never a value), whether the instance under the name is the one the run was for, and whether it runs
-    /// (`None` when it could not be read). Made even when the template wrote nothing, so the image is never claimed
-    /// without it. Journalled.
-    fn read_back(&self, template: &TemplateStep) -> (Vec<String>, Option<bool>, Option<bool>) {
+    /// The final read after the rebuild/start: the whole managed config against the resulting desired record (the
+    /// keys that differ, never a value), whether the instance under the name is the one the run was for, whether it
+    /// runs (`None` when it could not be read), and whether it is positively `Stopped` (`false` for indeterminate
+    /// states such as `Frozen`, `Starting`, `Stopping`, another instance, or read errors). Made even when the
+    /// template wrote nothing, so neither image nor boot settlement is claimed without it. Journalled.
+    fn read_back(&self, template: &TemplateStep) -> ReadBack {
         let read = self
             .changer
             .read(&self.config.project, &self.config.instance);
+        let target = read.as_ref().ok().filter(|state| self.is_target(state));
         let same = read.as_ref().ok().map(|state| self.is_target(state));
-        // Live is `Running` or `Ready`, as the start's confirmation and the health check take it. Another instance under
-        // the name tells no power of the service's: not known.
-        let running = read
-            .as_ref()
-            .ok()
-            .filter(|state| self.is_target(state))
-            .map(InstanceState::is_live);
+        // Live is `Running` or `Ready`, as the start's confirmation and the health check take it. Positively stopped
+        // is `Stopped` alone: `Frozen` and other indeterminate power states are neither live nor stopped. Another
+        // instance under the name tells no power of the service's.
+        let running = target.map(InstanceState::is_live);
+        let stopped = target.is_some_and(InstanceState::is_stopped);
         // Only the instance the run was for tells its config: another one under the name, or a read that failed, names
-        // no key that differs (`same` says which it was).
-        let differs = match (&read, &template.ready) {
-            (Ok(state), Some(ready)) if self.is_target(state) => {
-                service_reconfigure::read_back_differs(
+        // no key that differs (`same` says which it was). Compare the whole managed config against the resulting
+        // desired record (including unchanged limits and ownership-marked residue) before settling.
+        let differs = match (target, &template.ready) {
+            (Some(state), Some(ready)) => {
+                let mut differs = service_reconfigure::read_back_differs(
                     state,
                     &ready.applied,
                     self.config,
                     &ready.next,
-                )
+                );
+                differs.extend(service_reconfigure::boot_differs(
+                    &self.handler.cfg,
+                    state,
+                    &ready.next,
+                ));
+                differs.sort();
+                differs.dedup();
+                differs
             }
-            _ => Vec::new(),
+            (Some(state), None) => {
+                service_reconfigure::boot_differs(&self.handler.cfg, state, self.config)
+            }
+            (None, _) => Vec::new(),
         };
         self.journal.step(
             "read back",
             differs.is_empty() && same == Some(true),
-            json!({ "differs": differs, "sameInstance": same, "running": running }),
+            json!({
+                "differs": differs,
+                "sameInstance": same,
+                "running": running,
+                "stopped": stopped,
+            }),
         );
-        (differs, same, running)
+        ReadBack {
+            differs,
+            same,
+            running,
+            stopped,
+        }
     }
+}
+
+/// Result of [`Run::read_back`].
+struct ReadBack {
+    differs: Vec<String>,
+    same: Option<bool>,
+    running: Option<bool>,
+    stopped: bool,
 }
 
 /// `words` with its first letter in upper case, to begin a sentence.

@@ -430,6 +430,14 @@ pub(crate) fn stop_locked_tracked_before_send(
     })
 }
 
+pub(crate) fn clean_locked(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+    _lock: &File,
+) -> Result<(), CallError> {
+    with(node, config, |workspace| workspace.clean())
+}
+
 pub(crate) fn update_now(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
     import::check_lifecycle(node, config)?;
     with(node, config, |workspace| workspace.update_now())

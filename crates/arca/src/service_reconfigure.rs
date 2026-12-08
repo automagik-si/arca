@@ -646,19 +646,13 @@ pub(super) fn read_back_differs(
     {
         differs.push("oci.entrypoint".to_string());
     }
-    let limits = |cfg: &ServiceConfig| {
-        cfg.limits
-            .as_ref()
-            .map(|limits| (limits.cpu.clone(), limits.memory.clone()))
-            .unwrap_or_default()
-    };
-    let (old_cpu, old_memory) = limits(old);
-    let (next_cpu, next_memory) = limits(next);
-    for (key, before, after) in [
-        ("limits.cpu", old_cpu, next_cpu),
-        ("limits.memory", old_memory, next_memory),
-    ] {
-        if before != after && state.own_config.get(key) != after.as_ref() {
+    let (next_cpu, next_memory) = next
+        .limits
+        .as_ref()
+        .map(|limits| (limits.cpu.clone(), limits.memory.clone()))
+        .unwrap_or_default();
+    for (key, after) in [("limits.cpu", next_cpu), ("limits.memory", next_memory)] {
+        if state.own_config.get(key) != after.as_ref() {
             differs.push(key.to_string());
         }
     }
@@ -722,16 +716,6 @@ pub(super) fn boot_differs(
         && state.own_config.get("oci.entrypoint") == Some(mark)
     {
         differs.push("oci.entrypoint".to_string());
-    }
-    let (cpu, memory) = config
-        .limits
-        .as_ref()
-        .map(|limits| (limits.cpu.clone(), limits.memory.clone()))
-        .unwrap_or_default();
-    for (key, wanted) in [("limits.cpu", cpu), ("limits.memory", memory)] {
-        if state.own_config.get(key) != wanted.as_ref() {
-            differs.push(key.to_string());
-        }
     }
     differs.sort();
     differs.dedup();
@@ -1577,11 +1561,13 @@ impl ServiceHandler {
                 false,
                 vec!["(the instance under the name is another one)".to_string()],
             ),
-            Ok(state) => (
-                state.is_live(),
-                state.is_stopped(),
-                read_back_differs(state, &applied, &config, &next),
-            ),
+            Ok(state) => {
+                let mut differs = read_back_differs(state, &applied, &config, &next);
+                differs.extend(boot_differs(&self.cfg, state, &next));
+                differs.sort();
+                differs.dedup();
+                (state.is_live(), state.is_stopped(), differs)
+            }
             Err(_) => (
                 false,
                 false,

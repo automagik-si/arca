@@ -289,11 +289,11 @@ impl InstanceLifecycle {
                     .last()
                     .is_some_and(|id| id.starts_with(RECOVERY_ACTION_PREFIX)) =>
             {
-                // The workspace is already confirmed stopped (`ready == None`): no second guest
-                // shutdown or repair is needed, only durable Stop accounting before closing the
-                // open journal entries as `already_stopped`. Re-verify under the locks that the
-                // workspace is still stopped; if it is running again, preserve the `recovery_aborted`
-                // cap on repeated guest repairs.
+                // The workspace is already confirmed not running (`ready == None`): no second guest
+                // shutdown is needed, but host disk/jail cleanup (`workspace clean`) and durable Stop
+                // accounting MUST both succeed under the workspace lock before closing the open Stop
+                // journal entries as `already_stopped`. If the guest is running again, preserve the
+                // `recovery_aborted` cap on repeated guest repairs.
                 let state = Self::workspace_state(node, &record)?;
                 if state.status != "Stopped" {
                     eprintln!(
@@ -302,7 +302,7 @@ impl InstanceLifecycle {
                     );
                     ("recovery_aborted", None, None)
                 } else {
-                    if let Some(entry) = &stop_entry {
+                    let final_state = if let Some(entry) = &stop_entry {
                         let before = crate::boot_unsettled::begin_op_pending(node, entry, None)
                             .map_err(|_| {
                                 refused(
@@ -324,11 +324,44 @@ impl InstanceLifecycle {
                                 "Arca could not record that this service is stopped by its owner (its boot record, which may hold a start a recovery left to make, could not be read or written), so recovery did not close the stop",
                             ));
                         }
+                        if let Err(error) = crate::workspace::clean_locked(node, &record, &lock) {
+                            let _ = crate::boot_unsettled::set_op_pending_for(
+                                node,
+                                entry,
+                                before.0,
+                                before.1.as_deref(),
+                            );
+                            return Err(error);
+                        }
+                        let after = match Self::workspace_state(node, &record) {
+                            Ok(after) if after.status == "Stopped" => after,
+                            Ok(_) => {
+                                let _ = crate::boot_unsettled::set_op_pending_for(
+                                    node,
+                                    entry,
+                                    before.0,
+                                    before.1.as_deref(),
+                                );
+                                return Err(crate::workspace::refused(
+                                    "the workspace is still running",
+                                ));
+                            }
+                            Err(error) => {
+                                let _ = crate::boot_unsettled::set_op_pending_for(
+                                    node,
+                                    entry,
+                                    before.0,
+                                    before.1.as_deref(),
+                                );
+                                return Err(error);
+                            }
+                        };
+                        let target = self.workspace_stop_target_pending(&record, before);
                         if crate::boot_unsettled::set_op_pending_for(
                             node,
                             entry,
-                            before.0,
-                            before.1.as_deref(),
+                            target.0,
+                            target.1.as_deref(),
                         )
                         .is_err()
                         {
@@ -342,11 +375,21 @@ impl InstanceLifecycle {
                             entry,
                             crate::handlers::service_update::OwnerPower::Stop,
                         );
-                    }
+                        after
+                    } else {
+                        crate::workspace::clean_locked(node, &record, &lock)?;
+                        let after = Self::workspace_state(node, &record)?;
+                        if after.status != "Stopped" {
+                            return Err(crate::workspace::refused(
+                                "the workspace is still running",
+                            ));
+                        }
+                        after
+                    };
                     if let Some(after_stop) = &self.after_stop {
-                        after_stop(&state.name, None);
+                        after_stop(&final_state.name, None);
                     }
-                    ("already_stopped", Some(state.status), None)
+                    ("already_stopped", Some(final_state.status), None)
                 }
             }
             _ if pending
@@ -484,19 +527,21 @@ impl InstanceLifecycle {
                                 }
                                 replay_pre_pending = Some(before);
                             }
-                            if let Some(before) = replay_pre_pending.take()
-                                && crate::boot_unsettled::set_op_pending_for(
+                            if let Some(before) = replay_pre_pending.take() {
+                                let target = self.workspace_stop_target_pending(&record, before);
+                                if crate::boot_unsettled::set_op_pending_for(
                                     node,
                                     entry,
-                                    before.0,
-                                    before.1.as_deref(),
+                                    target.0,
+                                    target.1.as_deref(),
                                 )
                                 .is_err()
-                            {
-                                return Err(refused(
-                                    "InstanceStateUnavailable",
-                                    "Arca could not update service-op-pending.json while completing workspace stop recovery, so recovery did not close the stop",
-                                ));
+                                {
+                                    return Err(refused(
+                                        "InstanceStateUnavailable",
+                                        "Arca could not update service-op-pending.json while completing workspace stop recovery, so recovery did not close the stop",
+                                    ));
+                                }
                             }
                             crate::handlers::service_update::owner_acted(
                                 node,
@@ -539,13 +584,19 @@ impl InstanceLifecycle {
                                     }
                                     replay_pre_pending = Some(before);
                                 }
-                                if let Some(before) = replay_pre_pending.take() {
-                                    let _ = crate::boot_unsettled::set_op_pending_for(
+                                if let Some(before) = replay_pre_pending.take()
+                                    && crate::boot_unsettled::set_op_pending_for(
                                         node,
                                         entry,
                                         before.0,
                                         before.1.as_deref(),
-                                    );
+                                    )
+                                    .is_err()
+                                {
+                                    return Err(refused(
+                                        "InstanceStateUnavailable",
+                                        "Arca could not update service-op-pending.json after workspace stop recovery failed, so recovery did not close the stop",
+                                    ));
                                 }
                                 crate::handlers::service_update::owner_acted(
                                     node,
@@ -567,13 +618,19 @@ impl InstanceLifecycle {
                                         "the unsent replayed workspace stop could not restore its boot record, so recovery did not close the stop",
                                     ));
                                 }
-                                if let Some(before) = replay_pre_pending.take() {
-                                    let _ = crate::boot_unsettled::set_op_pending_for(
+                                if let Some(before) = replay_pre_pending.take()
+                                    && crate::boot_unsettled::set_op_pending_for(
                                         node,
                                         entry,
                                         before.0,
                                         before.1.as_deref(),
-                                    );
+                                    )
+                                    .is_err()
+                                {
+                                    return Err(refused(
+                                        "InstanceStateUnavailable",
+                                        "the unsent replayed workspace stop could not restore service-op-pending.json on disk, so recovery did not close the stop",
+                                    ));
                                 }
                             }
                         }
@@ -1045,21 +1102,44 @@ impl InstanceLifecycle {
                 crate::workspace::start_lock(node, record)
             })
             .transpose()?;
-        if workspace.is_some()
+        let mut retire_stranded_workspace_in_flight = false;
+        if let Some(record) = &workspace
             && action == StateAction::Stop
             && let Some(svc) = &service
         {
-            self.nothing_pending(
-                &svc.node,
-                &svc.entry,
-                project,
-                instance,
-                None,
-                svc.created,
-                None,
-                now_ms,
-                action,
-            )?;
+            let (pending, pending_uuid) =
+                crate::boot_unsettled::op_pending_entry(&svc.node, &svc.entry);
+            let has_open_workspace_stop = matches!(
+                self.workspace_intent(record),
+                Ok(WorkspaceIntent {
+                    pending: Some((StateAction::Stop, _)),
+                    ..
+                })
+            );
+            if pending == crate::boot_unsettled::PendingOp::InFlight
+                && pending_uuid.is_none()
+                && has_open_workspace_stop
+                && self.can_retire_workspace_stop_in_flight(record)
+            {
+                // A prior workspace Stop left its temporary `InFlight` marker stranded after
+                // failing to clear `service-op-pending.json` (its `begin` row is still open in
+                // `instance-actions.jsonl`, we hold the workspace lock, and Incus has no pending
+                // operations). Keep `InFlight` on disk until this Stop completes cleanly, then
+                // retire it to `PendingOp::None`.
+                retire_stranded_workspace_in_flight = true;
+            } else {
+                self.nothing_pending(
+                    &svc.node,
+                    &svc.entry,
+                    project,
+                    instance,
+                    None,
+                    svc.created,
+                    None,
+                    now_ms,
+                    action,
+                )?;
+            }
         }
         let take_lifecycle = || self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let mut last = take_lifecycle();
@@ -1108,6 +1188,7 @@ impl InstanceLifecycle {
                 "Arca could not record that this service is stopped by its owner (its boot record, which may hold a start a recovery left to make, could not be read or written), so nothing was sent",
             ));
         }
+        let mut leave_journal_open = false;
         let outcome = if let (Some(record), Some(lock)) = (&workspace, workspace_lock) {
             let (node, kernel) = self.workspace.as_ref().expect("workspace record");
             let mut taken_workspace_resume: Option<String> = None;
@@ -1146,13 +1227,16 @@ impl InstanceLifecycle {
                                 Ok(())
                             }
                             Err(err) => {
-                                if !err.ambiguous_publication {
-                                    let _ = crate::boot_unsettled::set_op_pending_for(
+                                if !err.ambiguous_publication
+                                    && crate::boot_unsettled::set_op_pending_for(
                                         &svc.node,
                                         &svc.entry,
                                         before.0,
                                         before.1.as_deref(),
-                                    );
+                                    )
+                                    .is_err()
+                                {
+                                    leave_journal_open = true;
                                 }
                                 workspace_state_unavailable = true;
                                 Err(arca_runners::launcher::LaunchError(format!(
@@ -1214,22 +1298,53 @@ impl InstanceLifecycle {
                             }
                         }
                         if boot_err {
+                            leave_journal_open = true;
                             Err((
                                 refused(
                                     "InstanceStateUnavailable",
                                     "Arca could not record that this service is stopped by its owner (its boot record, which may hold a start a recovery left to make, could not be read or written)",
                                 ),
-                                false,
+                                true,
                             ))
-                        } else {
-                            if let Some(before) = workspace_pre_pending.take() {
-                                let _ = crate::boot_unsettled::set_op_pending_for(
+                        } else if let Some(before) = workspace_pre_pending.take() {
+                            let target = if retire_stranded_workspace_in_flight
+                                && before.0 == crate::boot_unsettled::PendingOp::InFlight
+                                && before.1.is_none()
+                            {
+                                (crate::boot_unsettled::PendingOp::None, None)
+                            } else {
+                                before
+                            };
+                            if crate::boot_unsettled::set_op_pending_for(
+                                &svc.node,
+                                &svc.entry,
+                                target.0,
+                                target.1.as_deref(),
+                            )
+                            .is_err()
+                            {
+                                crate::handlers::service_update::owner_acted(
                                     &svc.node,
                                     &svc.entry,
-                                    before.0,
-                                    before.1.as_deref(),
+                                    crate::handlers::service_update::OwnerPower::Stop,
                                 );
+                                leave_journal_open = true;
+                                Err((
+                                    refused(
+                                        "InstanceStateUnavailable",
+                                        "the workspace stopped, but Arca could not update service-op-pending.json; retry stop or workspace recovery once storage recovers",
+                                    ),
+                                    true,
+                                ))
+                            } else {
+                                crate::handlers::service_update::owner_acted(
+                                    &svc.node,
+                                    &svc.entry,
+                                    crate::handlers::service_update::OwnerPower::Stop,
+                                );
+                                Ok(done)
                             }
+                        } else {
                             crate::handlers::service_update::owner_acted(
                                 &svc.node,
                                 &svc.entry,
@@ -1239,36 +1354,53 @@ impl InstanceLifecycle {
                         }
                     }
                     Err((error, true)) => {
-                        if !took_workspace_resume
-                            && let Ok(before) =
-                                crate::boot_unsettled::begin_op_pending(&svc.node, &svc.entry, None)
-                        {
-                            match crate::boot_unsettled::take_resume_live(&svc.node, &svc.entry) {
-                                Ok(_) => {
-                                    let _ = crate::boot_unsettled::set_op_pending_for(
-                                        &svc.node,
-                                        &svc.entry,
-                                        before.0,
-                                        before.1.as_deref(),
-                                    );
+                        if !took_workspace_resume {
+                            match crate::boot_unsettled::begin_op_pending(
+                                &svc.node, &svc.entry, None,
+                            ) {
+                                Ok(before) => {
+                                    match crate::boot_unsettled::take_resume_live(
+                                        &svc.node, &svc.entry,
+                                    ) {
+                                        Ok(_) => {
+                                            if crate::boot_unsettled::set_op_pending_for(
+                                                &svc.node,
+                                                &svc.entry,
+                                                before.0,
+                                                before.1.as_deref(),
+                                            )
+                                            .is_err()
+                                            {
+                                                leave_journal_open = true;
+                                            }
+                                        }
+                                        Err(err) if !err.ambiguous_publication => {
+                                            if crate::boot_unsettled::set_op_pending_for(
+                                                &svc.node,
+                                                &svc.entry,
+                                                before.0,
+                                                before.1.as_deref(),
+                                            )
+                                            .is_err()
+                                            {
+                                                leave_journal_open = true;
+                                            }
+                                        }
+                                        Err(_) => leave_journal_open = true,
+                                    }
                                 }
-                                Err(err) if !err.ambiguous_publication => {
-                                    let _ = crate::boot_unsettled::set_op_pending_for(
-                                        &svc.node,
-                                        &svc.entry,
-                                        before.0,
-                                        before.1.as_deref(),
-                                    );
-                                }
-                                Err(_) => {}
+                                Err(_) => leave_journal_open = true,
                             }
-                        } else if let Some(before) = workspace_pre_pending.take() {
-                            let _ = crate::boot_unsettled::set_op_pending_for(
+                        } else if let Some(before) = workspace_pre_pending.take()
+                            && crate::boot_unsettled::set_op_pending_for(
                                 &svc.node,
                                 &svc.entry,
                                 before.0,
                                 before.1.as_deref(),
-                            );
+                            )
+                            .is_err()
+                        {
+                            leave_journal_open = true;
                         }
                         crate::handlers::service_update::owner_acted(
                             &svc.node,
@@ -1288,6 +1420,7 @@ impl InstanceLifecycle {
                                 .is_err()
                             {
                                 // Keep `PendingOp::InFlight` on disk so settlement stays fail-closed.
+                                leave_journal_open = true;
                                 Err((
                                     refused(
                                         "InstanceStateUnavailable",
@@ -1304,6 +1437,7 @@ impl InstanceLifecycle {
                                 )
                                 .is_err()
                             {
+                                leave_journal_open = true;
                                 Err((
                                     refused(
                                         "InstanceStateUnavailable",
@@ -1384,7 +1518,7 @@ impl InstanceLifecycle {
                 "status": stopped.was,
             }),
         };
-        if self.append(&end).is_err() {
+        if !leave_journal_open && self.append(&end).is_err() {
             eprintln!("arca: the end of instance action {id} was not journalled");
         }
         // An owner's start or restart that ended well is the owner's latest word, counted under the power lock: a
@@ -1551,6 +1685,36 @@ impl InstanceLifecycle {
             .filter(|(row_id, _)| !ends.contains(row_id))
             .map(|(_, at_ms)| at_ms)
             .max())
+    }
+
+    fn can_retire_workspace_stop_in_flight(&self, record: &crate::service::ServiceConfig) -> bool {
+        self.changer()
+            .operations_on(&record.project, &record.instance)
+            .is_ok_and(|ops| ops.is_empty())
+            && matches!(
+                self.unfinished_start_begin(
+                    &record.project,
+                    &record.instance,
+                    record.created,
+                    None
+                ),
+                Ok(None)
+            )
+    }
+
+    fn workspace_stop_target_pending(
+        &self,
+        record: &crate::service::ServiceConfig,
+        before: (crate::boot_unsettled::PendingOp, Option<String>),
+    ) -> (crate::boot_unsettled::PendingOp, Option<String>) {
+        if before.0 == crate::boot_unsettled::PendingOp::InFlight
+            && before.1.is_none()
+            && self.can_retire_workspace_stop_in_flight(record)
+        {
+            (crate::boot_unsettled::PendingOp::None, None)
+        } else {
+            before
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4260,5 +4424,498 @@ mod tests {
             !failure.sent,
             "guest received {received} request bytes, deadline expired before first write: {failure:?}"
         );
+    }
+
+    /// Round 25 (Astra HIGH #3): when workspace Stop recovery fails before `workspace clean`
+    /// (leaving an `ia-recovery-` begin open), the next recovery pass MUST run `workspace clean`
+    /// under the workspace lock before closing the open Stop journal entries as `already_stopped`,
+    /// and MUST keep those journal entries open if `workspace clean` itself fails.
+    #[test]
+    fn workspace_stop_replay_runs_clean_before_closing_entries_and_retries_if_clean_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "arca-r25-replay-clean-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let helper = r#"case "$2 $3" in
+            'workspace inspect')
+                if [ -f "$1/arm" ] && grep -q ia-recovery- "$1/instance-actions.jsonl"; then
+                    mv "$1/arm" "$1/fired"
+                    chmod 0500 "$1"
+                fi
+                printf '%s' '{"root":"/jail/root","running":false}';;
+            'workspace clean')
+                if [ -f "$1/fail-clean" ]; then
+                    touch "$1/clean-attempted"
+                    exit 1
+                fi
+                touch "$1/disk-cleaned"
+                exit 0;;
+            *) exit 1;;
+        esac"#;
+        let (incus, node, kernel, record) = workspace_fixture(&dir, helper);
+        let node = Arc::new(node);
+        let entry = arca_kernel::desired::EntryId(record.entry_id());
+        crate::boot_unsettled::set_resume_live(&node, &entry, Some("uuid-1")).unwrap();
+        let before = crate::handlers::service_update::owner_seq(&node, &entry);
+        let lifecycle = InstanceLifecycle::new(
+            incus.socket().into(),
+            ProjectFamily::new(["arcak-svc"], []).unwrap(),
+            || Ok(Default::default()),
+            &dir,
+        )
+        .with_workspace(Arc::clone(&node), Arc::new(Mutex::new(kernel)));
+        lifecycle
+            .append(&json!({
+                "kind": "begin",
+                "id": "ia-replay-ro",
+                "at_ms": now_ms(),
+                "action": "stop",
+                "project": record.project,
+                "instance": record.instance,
+                "workspace_id": record.id,
+            }))
+            .unwrap();
+
+        // Pass 1: state dir turns read-only after recovery begin, before `workspace clean`.
+        fs::write(dir.join("arm"), "").unwrap();
+        lifecycle.recover_workspaces();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(dir.join("fired").exists());
+        assert!(!dir.join("disk-cleaned").exists());
+        let journal_pass1 = fs::read_to_string(dir.join(INSTANCE_ACTIONS_FILE)).unwrap();
+        assert!(
+            !journal_pass1
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|row| row["kind"] == "end" && row["id"] == "ia-replay-ro"),
+            "journal must stay open after read-only failure: {journal_pass1}"
+        );
+        assert!(crate::boot_unsettled::resume_live(&node, &entry, "uuid-1").unwrap());
+        assert_eq!(
+            crate::handlers::service_update::owner_seq(&node, &entry),
+            before
+        );
+
+        // Pass 2: storage is writable, but `workspace clean` fails -> entries MUST stay open.
+        fs::write(dir.join("fail-clean"), "").unwrap();
+        lifecycle.recover_workspaces();
+        assert!(
+            dir.join("clean-attempted").exists(),
+            "second pass must attempt workspace clean before closing entries"
+        );
+        assert!(!dir.join("disk-cleaned").exists());
+        let journal_pass2 = fs::read_to_string(dir.join(INSTANCE_ACTIONS_FILE)).unwrap();
+        assert!(
+            !journal_pass2
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|row| row["kind"] == "end" && row["id"] == "ia-replay-ro"),
+            "journal must stay open when workspace clean fails: {journal_pass2}"
+        );
+        assert_eq!(
+            crate::handlers::service_update::owner_seq(&node, &entry),
+            before
+        );
+
+        // Pass 3: `workspace clean` succeeds -> disk cleaned, accounting completed, entries closed.
+        fs::remove_file(dir.join("fail-clean")).unwrap();
+        lifecycle.recover_workspaces();
+        let journal_after = fs::read_to_string(dir.join(INSTANCE_ACTIONS_FILE)).unwrap();
+        let closed = journal_after
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|row| {
+                row["kind"] == "end"
+                    && row["id"] == "ia-replay-ro"
+                    && row["outcome"] == "already_stopped"
+            });
+        let resume = crate::boot_unsettled::resume_live(&node, &entry, "uuid-1").unwrap();
+        let after = crate::handlers::service_update::owner_seq(&node, &entry);
+        let disk_cleaned = dir.join("disk-cleaned").exists();
+        let pending = crate::boot_unsettled::op_pending(&node, &entry);
+        drop(incus);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(
+            closed && !resume && after == before + 1,
+            "recovery must finish Stop accounting: closed={closed}, resume={resume}, seq={before}->{after}, journal={journal_after}"
+        );
+        assert!(
+            disk_cleaned,
+            "journal closed without running workspace clean: {journal_after}"
+        );
+        assert_eq!(pending, crate::boot_unsettled::PendingOp::None);
+    }
+
+    /// Round 25 (Astra HIGH #4): when the state directory becomes read-only during a workspace
+    /// Stop's cleanup helper, Stop MUST NOT silently succeed while stranding `PendingOp::InFlight`.
+    /// It surfaces `InstanceStateUnavailable`, keeps the Stop journal entry open, and once write
+    /// access returns BOTH a subsequent owner Stop AND `recover_workspaces` retire the stranded
+    /// `InFlight` marker cleanly (while an unassociated `InFlight` marker still fails closed).
+    #[test]
+    fn workspace_stop_surfaces_pending_cleanup_failure_and_retires_marker_on_retry_and_recovery() {
+        for via_recovery in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "arca-r25-ws-pending-err-{}-{}-{via_recovery}",
+                std::process::id(),
+                now_ms()
+            ));
+            let helper = r#"case "$2 $3" in
+                'workspace inspect') printf '%s' '{"root":"/jail/root","running":false}';;
+                'workspace clean')
+                    if [ -f "$1/arm-ro" ]; then
+                        mv "$1/arm-ro" "$1/fired-ro"
+                        chmod 0500 "$1"
+                    else
+                        touch "$1/cleaned-after-recovery"
+                    fi
+                    exit 0;;
+                *) exit 1;;
+            esac"#;
+            let (incus, node, kernel, record) = workspace_fixture(&dir, helper);
+            let node = Arc::new(node);
+            let entry = arca_kernel::desired::EntryId(record.entry_id());
+            let other = arca_kernel::desired::EntryId("service-other".into());
+            crate::boot_unsettled::set_resume_live(&node, &entry, Some("uuid-1")).unwrap();
+            crate::boot_unsettled::set_resume_live(&node, &other, Some("uuid-2")).unwrap();
+            let lifecycle = InstanceLifecycle::new(
+                incus.socket().into(),
+                ProjectFamily::new(["arcak-svc"], []).unwrap(),
+                || Ok(Default::default()),
+                &dir,
+            )
+            .with_workspace(Arc::clone(&node), Arc::new(Mutex::new(kernel)));
+
+            fs::write(dir.join("arm-ro"), "").unwrap();
+            let first = lifecycle.run(
+                StateAction::Stop,
+                &record.project,
+                &record.instance,
+                "operator",
+                None,
+                now_ms(),
+            );
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(dir.join("fired-ro").exists());
+            assert!(
+                matches!(first, Err(CallError::Refused { ref code, .. }) if code == "InstanceStateUnavailable"),
+                "workspace Stop must surface pending-record write failure (via_recovery={via_recovery}): {first:?}"
+            );
+            assert_eq!(
+                crate::boot_unsettled::op_pending(&node, &entry),
+                crate::boot_unsettled::PendingOp::InFlight,
+                "temporary InFlight remains on disk until storage recovers"
+            );
+            let journal_mid = fs::read_to_string(dir.join(INSTANCE_ACTIONS_FILE)).unwrap();
+            assert!(
+                journal_mid
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .all(|row| row["kind"] == "begin"),
+                "Stop begin row must remain open for recovery: {journal_mid}"
+            );
+            assert!(
+                crate::boot_unsettled::resume_live(&node, &other, "uuid-2").unwrap(),
+                "other service's owed start must remain untouched"
+            );
+
+            if via_recovery {
+                lifecycle.recover_workspaces();
+                assert!(dir.join("cleaned-after-recovery").exists());
+                assert_eq!(
+                    crate::boot_unsettled::op_pending(&node, &entry),
+                    crate::boot_unsettled::PendingOp::None,
+                    "recover_workspaces must retire stranded workspace Stop InFlight marker"
+                );
+            }
+
+            let retry = lifecycle.run(
+                StateAction::Stop,
+                &record.project,
+                &record.instance,
+                "operator",
+                None,
+                now_ms() + 120_000,
+            );
+            assert!(
+                retry.is_ok(),
+                "subsequent owner Stop must succeed after storage recovers (via_recovery={via_recovery}): {retry:?}"
+            );
+            assert_eq!(
+                crate::boot_unsettled::op_pending(&node, &entry),
+                crate::boot_unsettled::PendingOp::None,
+                "pending marker must be retired to None"
+            );
+
+            // Negative control: an unassociated InFlight marker (with no open Stop begin) MUST still refuse fail-closed.
+            crate::boot_unsettled::set_op_pending(
+                &node,
+                &entry,
+                crate::boot_unsettled::PendingOp::InFlight,
+            )
+            .unwrap();
+            let blocked = lifecycle.run(
+                StateAction::Stop,
+                &record.project,
+                &record.instance,
+                "operator",
+                None,
+                now_ms() + 240_000,
+            );
+            assert!(
+                matches!(blocked, Err(CallError::Refused { ref code, .. }) if code == "InstanceStateUnavailable"),
+                "unassociated InFlight without open workspace Stop must still refuse fail-closed: {blocked:?}"
+            );
+            drop(incus);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Round 25 (Astra HIGH #5): a single transient post-rename `sync_all` `EIO` during
+    /// `begin_op_pending` (before cancellation or any state request has begun) MUST restore the
+    /// prior pending state under `gate()` so a later owner Stop succeeds. When restoration ALSO
+    /// fails (persistent unwritable storage), the fail-closed `InFlight` marker MUST stay on disk.
+    #[test]
+    fn stop_pending_publication_transient_sync_eio_restores_and_persistent_stays_fail_closed() {
+        const DIGEST: &str =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let dir = std::env::temp_dir().join(format!(
+            "arca-r25-pending-sync-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let incus = FakeIncus::start(
+            &dir,
+            FakeState {
+                server: json!({}),
+                projects: vec![],
+                instances: vec![],
+                pools: vec![],
+                networks: vec![],
+            },
+        )
+        .unwrap();
+        incus.add_profile(
+            "default",
+            json!({
+                "name": "default",
+                "config": {},
+                "devices": { "root": { "type": "disk", "pool": "pool1", "path": "/" } }
+            }),
+        );
+        let node: NodeConfig = serde_json::from_value(json!({
+            "stateDir": dir,
+            "incus": { "socket": incus.socket() },
+            "listen": { "unix": dir.join("arca.sock") },
+            "tokens": { "hashDir": dir.join("tokens") },
+            "kernel": {
+                "projects": ["arcak-svc"],
+                "droiddProjects": [],
+                "serviceCidr": "192.0.2.0/24"
+            },
+        }))
+        .unwrap();
+        let node = Arc::new(node);
+        let templates_dir = dir.join("templates");
+        fs::create_dir_all(&templates_dir).unwrap();
+        fs::write(
+            templates_dir.join("app.json"),
+            json!({
+                "name": "app",
+                "kind": "oci",
+                "image": "registry.example/app",
+                "digest": DIGEST,
+                "ports": [8080],
+                "env": { "MODE": "one" },
+                "publishable": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let entry_id = arca_kernel::desired::EntryId("service-app".into());
+        let mut plugins = PluginSet::new();
+        plugins.add::<arca_netproject::NetProject>().unwrap();
+        plugins.add::<Service>().unwrap();
+        let verifier = ApprovalVerifier::new(
+            "node".into(),
+            OwnerKeys::new(
+                SshSigVerifier::new(vec![]),
+                PasskeyVerifier::refusing(arca_approval::ApprovalRefusal::NoVerifier),
+            ),
+            FileNonces::open(&dir.join("nonces")).unwrap(),
+        );
+        let kernel = Arc::new(Mutex::new(
+            Kernel::open(
+                &dir,
+                NodeKey::load_or_create(&dir.join("node.key")).unwrap(),
+                plugins,
+                verifier,
+                "node".into(),
+                None,
+                |retained| {
+                    Ok(Box::new(
+                        IncusProvider::new(
+                            incus.socket().into(),
+                            Family {
+                                projects: vec!["arcak-svc".into()],
+                                scratch: false,
+                                droidd_projects: vec![],
+                                reserved_cidrs: vec![],
+                            },
+                            dir.join("secrets"),
+                            retained,
+                        )
+                        .unwrap(),
+                    ))
+                },
+                now_ms(),
+            )
+            .unwrap(),
+        ));
+        let lifecycle = InstanceLifecycle::new(
+            incus.socket().into(),
+            ProjectFamily::new(["arcak-svc"], []).unwrap(),
+            || Ok(Default::default()),
+            &dir,
+        )
+        .with_workspace(Arc::clone(&node), Arc::clone(&kernel));
+        let update_opts = crate::handlers::service_update::UpdateOptions {
+            pace: Duration::from_millis(1),
+            probe: Arc::new(|_, _, _, _, _| true),
+        };
+        let (handlers, _) = crate::handlers::service_handlers_with_reach(
+            Arc::clone(&kernel),
+            Arc::new(now_ms),
+            Arc::clone(&node),
+            None,
+            update_opts,
+        );
+        let handlers: std::collections::HashMap<_, _> = handlers.into_iter().collect();
+        let service_create = &handlers["service_create"];
+        let caller = arca_mcp::Caller {
+            token_id: "doctor".into(),
+            scope: arca_api::Scope::Doctor,
+            tools: None,
+            limits: Default::default(),
+        };
+        service_create
+            .call(json!({ "name": "app", "template": "app" }), &caller)
+            .expect("create service app");
+        let uuid = kernel
+            .lock()
+            .unwrap()
+            .service_uuid(&entry_id, "app")
+            .expect("kernel recorded service instance uuid");
+
+        let seed_boot = || {
+            let boot_path = dir.join(crate::boot_unsettled::BOOT_UNSETTLED_FILE);
+            fs::write(
+                &boot_path,
+                json!({
+                    "version": 1,
+                    "entries": { "service-app": true },
+                    "unlisted": false,
+                    "resume": { "service-app": uuid },
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::set_permissions(&boot_path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+
+        // Part A: single transient post-rename sync EIO on OP_PENDING_FILE restores prior state.
+        seed_boot();
+        incus.set_instance_status("arcak-svc", "app", "Stopped");
+        let actions_a = incus.state_actions("arcak-svc", "app").len();
+        crate::boot_unsettled::inject_sync_fault(
+            &dir,
+            crate::boot_unsettled::OP_PENDING_FILE,
+            crate::boot_unsettled::SyncFault::PostRenameEio { skip: 0, count: 1 },
+        );
+        let failure_a = lifecycle.run(
+            StateAction::Stop,
+            "arcak-svc",
+            "app",
+            "doctor",
+            None,
+            now_ms(),
+        );
+        assert!(
+            matches!(failure_a, Err(CallError::Refused { ref code, .. }) if code == "InstanceStateUnavailable"),
+            "{failure_a:?}"
+        );
+        assert_eq!(incus.state_actions("arcak-svc", "app").len(), actions_a);
+        assert!(
+            crate::boot_unsettled::resume_live(&node, &entry_id, &uuid).unwrap(),
+            "owed UUID must survive when begin_op_pending fails before cancellation"
+        );
+        assert_eq!(
+            crate::boot_unsettled::op_pending(&node, &entry_id),
+            crate::boot_unsettled::PendingOp::None,
+            "transient single sync EIO must restore prior PendingOp::None"
+        );
+        let retry_a = lifecycle.run(
+            StateAction::Stop,
+            "arcak-svc",
+            "app",
+            "doctor",
+            None,
+            now_ms() + 2 * crate::boot_unsettled::UNACKED_SETTLE_MS,
+        );
+        assert!(
+            retry_a.is_ok(),
+            "later owner Stop must succeed after transient sync EIO restored prior pending state: {retry_a:?}"
+        );
+
+        // Part B: persistent failure (restore also fails) keeps fail-closed InFlight on disk.
+        seed_boot();
+        incus.set_instance_status("arcak-svc", "app", "Stopped");
+        let actions_b = incus.state_actions("arcak-svc", "app").len();
+        crate::boot_unsettled::inject_sync_fault(
+            &dir,
+            crate::boot_unsettled::OP_PENDING_FILE,
+            crate::boot_unsettled::SyncFault::PostRenameThenUnwritable { skip: 0 },
+        );
+        let failure_b = lifecycle.run(
+            StateAction::Stop,
+            "arcak-svc",
+            "app",
+            "doctor",
+            None,
+            now_ms(),
+        );
+        crate::boot_unsettled::clear_sync_fault(&dir, crate::boot_unsettled::OP_PENDING_FILE);
+        assert!(
+            matches!(failure_b, Err(CallError::Refused { ref code, .. }) if code == "InstanceStateUnavailable"),
+            "{failure_b:?}"
+        );
+        assert_eq!(incus.state_actions("arcak-svc", "app").len(), actions_b);
+        assert!(
+            crate::boot_unsettled::resume_live(&node, &entry_id, &uuid).unwrap(),
+            "owed UUID must survive when begin_op_pending fails"
+        );
+        assert_eq!(
+            crate::boot_unsettled::op_pending_entry(&node, &entry_id),
+            (
+                crate::boot_unsettled::PendingOp::InFlight,
+                Some(uuid.clone())
+            ),
+            "persistent failure where restore also fails MUST keep fail-closed InFlight"
+        );
+        let retry_b = lifecycle.run(
+            StateAction::Stop,
+            "arcak-svc",
+            "app",
+            "doctor",
+            None,
+            now_ms() + 2 * crate::boot_unsettled::UNACKED_SETTLE_MS,
+        );
+        assert!(
+            matches!(retry_b, Err(CallError::Refused { ref code, .. }) if code == "InstanceStateUnavailable"),
+            "fail-closed InFlight must still block later Stop until reconciled: {retry_b:?}"
+        );
+        drop(incus);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

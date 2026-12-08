@@ -1649,3 +1649,221 @@ fn a_partial_edit_keeps_the_mark_of_a_removal_it_skipped_and_the_retry_still_see
         "{end}"
     );
 }
+
+fn stopped_template_recovery_case(
+    seed: u8,
+    read_override: Option<(u32, Value, &str)>,
+) -> (u32, Value, Value, Value, Value, bool) {
+    let key = common::SkKey::from_seed(seed);
+    let up = Arc::new(AtomicBool::new(true));
+    let rig = node(&up, &key, false);
+    let path = format!("/1.0/instances/app?project={PROJECT}");
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    rig.template("app", second());
+    root_in_doubt(&rig);
+    let proposed = propose_update(
+        &rig,
+        json!({
+            "name": "app",
+            "digest": DIGEST,
+            "withTemplate": true,
+            "timeoutSeconds": 1,
+        }),
+    )
+    .expect("proposed");
+    if let Some((pass, mut sample, change)) = read_override {
+        let current = instance(&rig);
+        sample["config"]["volatile.uuid"] = current["config"]["volatile.uuid"].clone();
+        match change {
+            "freeze" => {
+                sample["status"] = json!("Frozen");
+            }
+            "starting" => {
+                sample["status"] = json!("Starting");
+            }
+            "limit_cpu" => {
+                sample["config"]["limits.cpu"] = json!("7");
+            }
+            "limit_memory" => {
+                sample["config"]["limits.memory"] = json!("999MiB");
+            }
+            "sentinel" => {
+                sample["status"] = json!("Running");
+                sample["config"]["oci.entrypoint"] = json!("review-fixture-entrypoint");
+            }
+            other => panic!("unexpected override kind {other}"),
+        }
+        rig.fake.pass_reads(&path, pass);
+        rig.fake.answer_reads(&path, 1, sample);
+    }
+    let from = rig.fake.requests().len();
+    let actions = rig.fake.state_actions(PROJECT, "app").len();
+    let done = approve(&rig, &key, &proposed).expect("rebuilt");
+    let count = rig.fake.requests()[from..]
+        .iter()
+        .filter(|r| r.method == "GET" && r.path.starts_with(&path))
+        .count();
+    let prior = super::super::reconfigure::reads_before_read_back(count, &done);
+    assert!(
+        rig.fake.state_actions(PROJECT, "app")[actions..].is_empty(),
+        "stopped same-digest recovery must send zero power actions"
+    );
+    let end = last_end(&rig);
+    let boot = unsettled(&rig);
+    (prior, instance(&rig), proposed, done, end, boot)
+}
+
+/// Round 25 (Astra HIGH #1): stopped `withTemplate` recovery must only settle as stopped and report
+/// `"kept stopped"` when the final read positively confirms `Stopped`. Indeterminate states such as
+/// `Frozen` or `Starting` MUST keep the boot mark unsettled and NOT claim `"kept stopped"`.
+#[test]
+fn stopped_template_recovery_keeps_boot_unsettled_on_frozen_or_indeterminate_final_read() {
+    let (pass, state, _, clean_done, clean_end, clean_unsettled) =
+        stopped_template_recovery_case(161, None);
+    assert!(!clean_unsettled, "clean Stopped control must settle");
+    assert_eq!(state["status"], "Stopped");
+    assert_eq!(clean_end["detail"]["settled"], true, "{clean_end}");
+    assert_eq!(clean_end["detail"]["stopped"], true, "{clean_end}");
+    assert!(
+        clean_done["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("kept stopped"),
+        "{clean_done}"
+    );
+
+    for (seed, kind) in [(162, "freeze"), (163, "starting")] {
+        let (_, _, _, done, end, boot) =
+            stopped_template_recovery_case(seed, Some((pass, state.clone(), kind)));
+        assert!(
+            boot,
+            "{kind} final read must keep the boot mark unsettled: done={done}, end={end}"
+        );
+        assert_eq!(end["detail"]["settled"], false, "{kind}: {end}");
+        assert_eq!(end["detail"]["stopped"], false, "{kind}: {end}");
+        assert!(
+            !done["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("kept stopped"),
+            "{kind} final read must not claim kept stopped: {done}"
+        );
+    }
+
+    // Final-read injection control: confirm the scripted readback overrides power and config.
+    let (_, _, _, sentinel_done, _, sentinel_unsettled) =
+        stopped_template_recovery_case(164, Some((pass, state, "sentinel")));
+    assert_eq!(sentinel_done["running"], true, "{sentinel_done}");
+    assert_eq!(
+        sentinel_done["readBack"]["matches"], false,
+        "{sentinel_done}"
+    );
+    assert!(
+        sentinel_done["readBack"]["differs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "oci.entrypoint"),
+        "{sentinel_done}"
+    );
+    assert!(sentinel_unsettled);
+}
+
+/// Round 25 (Astra HIGH #2): `withTemplate` readback must compare the WHOLE managed config against
+/// the resulting desired record — including unchanged `limits.cpu` / `limits.memory` — and keep
+/// the boot marker unsettled whenever any managed key differs (on both stopped and running paths).
+#[test]
+fn stopped_template_recovery_keeps_boot_unsettled_on_unchanged_managed_config_drift() {
+    let (pass, state, _, clean_done, _, clean_unsettled) =
+        stopped_template_recovery_case(165, None);
+    assert!(!clean_unsettled, "clean control must settle");
+    assert_eq!(clean_done["readBack"]["matches"], true, "{clean_done}");
+    assert_eq!(clean_done["readBack"]["differs"], json!([]), "{clean_done}");
+
+    for (seed, kind, expected_key) in [
+        (166, "limit_cpu", "limits.cpu"),
+        (167, "limit_memory", "limits.memory"),
+    ] {
+        let (_, _, _, done, end, boot) =
+            stopped_template_recovery_case(seed, Some((pass, state.clone(), kind)));
+        assert!(
+            boot,
+            "drift in unchanged {expected_key} must keep the boot mark unsettled: done={done}"
+        );
+        assert_eq!(done["readBack"]["matches"], false, "{done}");
+        assert!(
+            done["readBack"]["differs"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|k| k == expected_key)),
+            "readBack.differs must list {expected_key}: {done}"
+        );
+        assert_eq!(end["detail"]["settled"], false, "{end}");
+    }
+
+    // Running-path control: unchanged `limits.cpu` drift on a normal running `withTemplate` update
+    // must ALSO report `readBack.matches: false`, list `limits.cpu`, and keep the boot mark.
+    let key_run = common::SkKey::from_seed(168);
+    let up_run = Arc::new(AtomicBool::new(true));
+    let rig_run = node(&up_run, &key_run, false);
+    let path_run = format!("/1.0/instances/app?project={PROJECT}");
+    rig_run.template("app", second());
+    let proposed_run = propose_update(&rig_run, with_template()).expect("proposed");
+    let from_clean = rig_run.fake.requests().len();
+    let done_clean = approve(&rig_run, &key_run, &proposed_run).expect("clean running");
+    assert!(!unsettled(&rig_run), "clean running update settles");
+    let count_run = rig_run.fake.requests()[from_clean..]
+        .iter()
+        .filter(|r| r.method == "GET" && r.path.starts_with(&path_run))
+        .count();
+    let prior_run = super::super::reconfigure::reads_before_read_back(count_run, &done_clean);
+    let running_state = instance(&rig_run);
+
+    let key_drift = common::SkKey::from_seed(169);
+    let up_drift = Arc::new(AtomicBool::new(true));
+    let rig_drift = node(&up_drift, &key_drift, false);
+    let path_drift = format!("/1.0/instances/app?project={PROJECT}");
+    rig_drift.template("app", second());
+    let proposed_drift = propose_update(&rig_drift, with_template()).expect("proposed");
+    let mut drifted = running_state;
+    drifted["config"]["volatile.uuid"] = instance(&rig_drift)["config"]["volatile.uuid"].clone();
+    drifted["config"]["limits.cpu"] = json!("7");
+    rig_drift.fake.pass_reads(&path_drift, prior_run);
+    rig_drift.fake.answer_reads(&path_drift, 1, drifted);
+    let done_drift = approve(&rig_drift, &key_drift, &proposed_drift).expect("running drifted");
+    assert_eq!(done_drift["readBack"]["matches"], false, "{done_drift}");
+    assert!(
+        done_drift["readBack"]["differs"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|k| k == "limits.cpu")),
+        "running path must report unchanged limits.cpu drift: {done_drift}"
+    );
+    assert!(
+        unsettled(&rig_drift),
+        "running path with unchanged limits.cpu drift must keep boot mark unsettled"
+    );
+}
+
+/// Round 25 (Astra MEDIUM #6): the `withTemplate` approval card must qualify its restart wording
+/// rather than unconditionally promising `"(one restart)"` when same-digest recovery keeps a
+/// stopped container stopped.
+#[test]
+fn stopped_template_recovery_card_qualifies_restart_wording() {
+    let (_, state, proposed, done, end, boot) = stopped_template_recovery_case(170, None);
+    let summary = proposed["summary"].as_str().expect("summary");
+    assert!(
+        !summary.ends_with("(one restart)"),
+        "card summary must qualify restart wording rather than unconditionally promising one restart: {summary}"
+    );
+    assert!(
+        summary.contains("if running") && summary.contains("kept stopped"),
+        "card summary must accurately describe running vs stopped same-digest recovery: {summary}"
+    );
+    let effect = row(&proposed["details"], "Effect").expect("Effect row");
+    assert!(
+        effect.contains("if running") && effect.contains("keeps it stopped"),
+        "card Effect detail must qualify stopped same-digest recovery: {effect}"
+    );
+    assert_eq!(state["status"], "Stopped");
+    assert_eq!(end["detail"]["settled"], true, "{end}");
+    assert!(!boot, "clean stopped recovery settles: {done}");
+}
