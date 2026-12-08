@@ -991,3 +991,307 @@ fn a_deploy_rollback_serializes_with_boot_recovery_under_power_lock() {
         "deleted instance has no lingering state"
     );
 }
+
+/// Round 20 (Astra #5c): partial tenant teardown where service `alpha` is deleted and service `beta` fails MUST still
+/// retire `alpha`'s `InFlight` pending state (and boot mark) BEFORE returning `Err(partial removal)`, so recreating
+/// `alpha` does not permanently wedge `Stop`!
+#[test]
+fn partial_tenant_teardown_retires_already_removed_service_pending_state() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rig = two_tenants(roomy());
+    by(
+        &rig,
+        "cloud",
+        "service_create",
+        json!({ "name": "alpha", "template": "app", "tenant": A, "start": false }),
+    )
+    .expect("created alpha");
+    by(
+        &rig,
+        "cloud",
+        "service_create",
+        json!({ "name": "beta", "template": "app", "tenant": A, "start": false }),
+    )
+    .expect("created beta");
+
+    let alpha_entry = format!("t-{A}-service-alpha");
+    let beta_entry = format!("t-{A}-service-beta");
+    let beta_inst = format!("beta-{A}");
+
+    // Seed InFlight pending entries (and boot marks) for BOTH alpha and beta.
+    let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    fs::write(
+        &pending_path,
+        json!({
+            "version": 2,
+            "entries": {
+                &alpha_entry: { "kind": "inFlight" },
+                &beta_entry: { "kind": "inFlight" }
+            },
+            "unlisted": false
+        })
+        .to_string(),
+    )
+    .expect("inFlight entries");
+    fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).expect("0600");
+    let boot_path = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot_path,
+        json!({
+            "version": 1,
+            "entries": { &alpha_entry: true, &beta_entry: true },
+            "unlisted": false
+        })
+        .to_string(),
+    )
+    .expect("boot marks");
+    fs::set_permissions(&boot_path, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    // Block deletion of beta ONLY so tenant_remove deletes alpha cleanly and fails on beta (partial removal).
+    rig.fake().set_reject_delete(&beta_inst);
+    let partial_err = rig
+        .approved("tenant_remove", json!({ "id": A }))
+        .expect_err("tenant_remove must report partial removal when beta fails");
+    assert!(
+        format!("{partial_err:?}").contains("partial removal"),
+        "{partial_err:?}"
+    );
+    assert!(
+        instance(&rig, A, "alpha").is_none(),
+        "alpha was deleted during partial teardown"
+    );
+    assert!(
+        instance(&rig, A, "beta").is_some(),
+        "beta remained during partial teardown"
+    );
+
+    // Alpha's InFlight entry MUST have been retired to Unacknowledged (and its boot mark cleared) despite beta's error!
+    let pending_json: Value =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("read pending"))
+            .expect("json");
+    assert_eq!(
+        pending_json["entries"][&alpha_entry]["kind"], "unacknowledged",
+        "partial teardown must retire already-removed alpha's InFlight entry: {pending_json}"
+    );
+    assert_eq!(
+        pending_json["entries"][&beta_entry]["kind"], "inFlight",
+        "unremoved beta keeps its InFlight entry: {pending_json}"
+    );
+    assert!(
+        !arca::boot_unsettled::unsettled(&rig.cfg, &arca_kernel::desired::EntryId(alpha_entry)),
+        "already-removed alpha's boot mark must be retired"
+    );
+
+    // Recreate alpha in tenant A and verify Stop (through workspace-wired InstanceLifecycle, as `arca serve` wires it)
+    // enforces the post-removal settle window and succeeds after it (NOT permanently wedged)!
+    by(
+        &rig,
+        "cloud",
+        "service_create",
+        json!({ "name": "alpha", "template": "app", "tenant": A, "start": false }),
+    )
+    .expect("recreated alpha");
+    let project = format!("arcak-t-{A}");
+    let alpha_inst = format!("alpha-{A}");
+    let owner = arca::lifecycle::InstanceLifecycle::new(
+        rig.cfg.incus.socket.clone(),
+        ProjectFamily::new(
+            rig.cfg
+                .kernel
+                .projects
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(project.as_str())),
+            rig.cfg.kernel.droidd_projects.iter().map(String::as_str),
+        )
+        .expect("family"),
+        {
+            let kernel = Arc::clone(&rig.kernel);
+            move || {
+                kernel
+                    .lock()
+                    .map_err(|_| "poisoned".to_string())?
+                    .retained_entries()
+                    .map_err(|error| error.to_string())
+            }
+        },
+        &rig.dir,
+    )
+    .with_workspace(Arc::clone(&rig.cfg), Arc::clone(&rig.kernel));
+    let stopped = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            &project,
+            &alpha_inst,
+            "cloud",
+            None,
+            NOW + arca::boot_unsettled::UNACKED_SETTLE_MS + 1_000,
+        )
+        .expect("recreated alpha must NOT be wedged by its removed predecessor's InFlight entry");
+    assert_eq!(stopped["changed"], false, "{stopped}");
+}
+
+/// Round 20 (Astra #2b): direct `service_remove` captures the logical incarnation and expected kernel UUID at
+/// selection, acquires `power_lock` -> `writes`, and re-verifies BOTH before spending approval or deleting. If the
+/// selected service A is removed and replaced by B under the same name before `service_remove` acquires `power_lock` +
+/// `writes`, `service_remove` refuses and leaves replacement B 100% alive and intact!
+#[test]
+fn queued_direct_service_remove_refuses_when_replaced_before_power_lock() {
+    let rig = Arc::new(two_tenants(roomy()));
+    by(
+        &rig,
+        "cloud",
+        "service_create",
+        json!({ "name": "web", "template": "app", "tenant": A, "deploy": "d1" }),
+    )
+    .expect("created A");
+    let project = format!("arcak-t-{A}");
+    let inst_name = format!("web-{A}");
+    let entry_id = arca_kernel::desired::EntryId(format!("t-{A}-service-web"));
+    let uuid_a = instance(&rig, A, "web").expect("A live")["config"]["volatile.uuid"]
+        .as_str()
+        .expect("uuid A")
+        .to_string();
+
+    // Prepare an approved `service_remove` grant for `web` in tenant A (as the approval page executes it).
+    let proposed = rig
+        .call(
+            "action_propose",
+            json!({ "action": "service_remove", "args": { "name": "web", "tenant": A } }),
+        )
+        .expect("proposed");
+    let prop_id = proposed["id"].as_str().expect("id");
+    let digest = proposed["argsDigest"].as_str().expect("digest");
+    let nonce = format!("{:064x}", rig.nonce.fetch_add(1, Ordering::SeqCst) + 1);
+    let statement = arca::handlers::action_statement(
+        "node1",
+        prop_id,
+        "service_remove",
+        digest,
+        rig.now(),
+        &nonce,
+    )
+    .expect("statement");
+    let approval = common::approve_statement(&rig.key, &statement);
+    let approved = arca::handlers::approve_action(
+        &mut rig.kernel.lock().expect("kernel"),
+        &json!({ "plan": prop_id, "approval": approval }),
+        rig.now(),
+    )
+    .expect("approved");
+
+    // Hold `power_lock` on `t-A-service-web` via a workspace-wired `InstanceLifecycle` Start on running service A.
+    let owner = arca::lifecycle::InstanceLifecycle::new(
+        rig.cfg.incus.socket.clone(),
+        ProjectFamily::new(
+            rig.cfg
+                .kernel
+                .projects
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(project.as_str())),
+            rig.cfg.kernel.droidd_projects.iter().map(String::as_str),
+        )
+        .expect("family"),
+        {
+            let kernel = Arc::clone(&rig.kernel);
+            move || {
+                kernel
+                    .lock()
+                    .map_err(|_| "poisoned".to_string())?
+                    .retained_entries()
+                    .map_err(|error| error.to_string())
+            }
+        },
+        &rig.dir,
+    )
+    .with_workspace(Arc::clone(&rig.cfg), Arc::clone(&rig.kernel));
+    rig.fake().slow_reads(
+        &format!("/1.0/instances/{inst_name}"),
+        1,
+        std::time::Duration::from_millis(1400),
+    );
+    let holder = {
+        let project = project.clone();
+        let inst_name = inst_name.clone();
+        std::thread::spawn(move || {
+            owner.run(
+                arca_incus::StateAction::Start,
+                &project,
+                &inst_name,
+                "cloud",
+                None,
+                NOW,
+            )
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    // Launch direct `service_remove`: it reads the service list, selects incarnation A (canonical_id_A, uuid_a), and
+    // blocks waiting for `power_lock`.
+    let remover = {
+        let rig = Arc::clone(&rig);
+        let action = approved.action.clone();
+        let args = approved.args.clone();
+        let grant = approved.grant.clone();
+        std::thread::spawn(move || {
+            ActionExecutor::new(
+                rig.handlers
+                    .iter()
+                    .map(|(verb, handler)| (*verb, Arc::clone(handler))),
+            )
+            .run(&action, &args, &grant)
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    // While `service_remove` is queued on `power_lock`, remove incarnation A and create replacement B under the same
+    // name `web` (simulating deploy_rollback + service_create).
+    {
+        let mut kernel = rig.kernel.lock().expect("kernel");
+        let spent = kernel.spend_service_removal_authorized(&entry_id);
+        let removed = kernel.remove_service_spent(spent, NOW).expect("removed A");
+        assert!(removed.run.is_ok());
+    }
+    rig.clock.store(NOW + 5_000, Ordering::SeqCst);
+    by(
+        &rig,
+        "cloud",
+        "service_create",
+        json!({ "name": "web", "template": "app", "tenant": A, "deploy": "d2" }),
+    )
+    .expect("created replacement B");
+    let uuid_b = instance(&rig, A, "web").expect("B live")["config"]["volatile.uuid"]
+        .as_str()
+        .expect("uuid B")
+        .to_string();
+    assert_ne!(uuid_a, uuid_b, "replacement B has a distinct UUID");
+
+    // Release `power_lock` and let queued `service_remove` proceed.
+    holder.join().expect("holder").expect("already running");
+    let remove_err = remover.join().expect("remover").expect_err(
+        "queued service_remove MUST refuse when selected incarnation A was replaced by B",
+    );
+    assert!(
+        format!("{remove_err:?}").contains("replaced"),
+        "expected replaced refusal, got: {remove_err:?}"
+    );
+
+    // Replacement B MUST remain 100% alive and intact in both Incus AND the kernel!
+    let live_b = instance(&rig, A, "web").expect("replacement B must still exist in Incus");
+    assert_eq!(
+        live_b["config"]["volatile.uuid"].as_str(),
+        Some(uuid_b.as_str()),
+        "replacement B's Incus instance must be untouched"
+    );
+    assert_eq!(
+        rig.kernel
+            .lock()
+            .expect("kernel")
+            .service_uuid(&entry_id, &inst_name)
+            .as_deref(),
+        Some(uuid_b.as_str()),
+        "replacement B's kernel binding must be untouched"
+    );
+}

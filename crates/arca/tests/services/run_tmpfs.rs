@@ -955,7 +955,9 @@ fn a_retry_never_empties_the_run_of_a_service_made_again_before_it_took_the_powe
 fn a_boot_recovery_uses_the_health_probe_from_the_locked_reread_config() {
     let mut rig = Rig::new();
     let probed = Arc::new(Mutex::new(Vec::<(u16, Option<String>)>::new()));
+    let v2_healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen_probes = Arc::clone(&probed);
+    let v2_flag = Arc::clone(&v2_healthy);
     rig.handlers = arca::handlers::service_handlers_updating(
         rig.kernel.clone(),
         Arc::new(|| NOW),
@@ -967,7 +969,12 @@ fn a_boot_recovery_uses_the_health_probe_from_the_locked_reread_config() {
                     .lock()
                     .expect("probed")
                     .push((port, path.map(str::to_string)));
-                true
+                // /v1-stale (installed template) ALWAYS answers 200; /v2-reread answers only when enabled.
+                match path {
+                    Some("/v1-stale") => true,
+                    Some("/v2-reread") => v2_flag.load(Ordering::SeqCst),
+                    _ => false,
+                }
             }),
             pace: std::time::Duration::from_millis(10),
         },
@@ -976,7 +983,7 @@ fn a_boot_recovery_uses_the_health_probe_from_the_locked_reread_config() {
     .collect();
     let mut tmpl = template("app");
     tmpl["health"] = json!({ "port": 8080, "httpPath": "/v1-stale" });
-    rig.template("app", tmpl.clone());
+    rig.template("app", tmpl);
     rig.call(
         "service_create",
         json!({ "name": "app", "template": "app" }),
@@ -1013,9 +1020,8 @@ fn a_boot_recovery_uses_the_health_probe_from_the_locked_reread_config() {
         })
     };
     std::thread::sleep(std::time::Duration::from_millis(500));
-    // While the retry waits on power_lock, update the same incarnation's health path in both record & installed template.
-    tmpl["health"] = json!({ "port": 8080, "httpPath": "/v2-reread" });
-    rig.template("app", tmpl);
+    // While the retry waits on power_lock, update ONLY the persisted service record to /v2-reread; keep the
+    // installed template STILL on /v1-stale!
     {
         let mut kernel = rig.kernel.lock().expect("kernel");
         let mut entry = kernel
@@ -1038,16 +1044,50 @@ fn a_boot_recovery_uses_the_health_probe_from_the_locked_reread_config() {
         .join()
         .expect("start thread")
         .expect("already running");
-    let done = retry.join().expect("retry thread").expect("retry settled");
-    assert_eq!(done["restarted"], true, "{done}");
+    // Part 1: /v1-stale (template) returns 200 while /v2-reread (persisted record) fails -> recovery MUST NOT settle!
+    let failed = retry.join().expect("retry thread").expect_err(
+        "must not settle while persisted /v2-reread fails even if template /v1-stale is 200",
+    );
+    assert!(
+        format!("{failed:?}").contains("did not come back healthy"),
+        "{failed:?}"
+    );
+    assert!(
+        arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-app".into())),
+        "boot mark must stay unsettled when /v2-reread fails"
+    );
     let probes = probed.lock().expect("probed").clone();
     assert!(
         probes.contains(&(8080, Some("/v2-reread".to_string()))),
-        "must probe post-lock reread health config, got: {probes:?}"
+        "must probe persisted /v2-reread health config, got: {probes:?}"
     );
     assert!(
         !probes.contains(&(8080, Some("/v1-stale".to_string()))),
-        "must not use stale pre-lock health probe, got: {probes:?}"
+        "must NOT probe stale installed template /v1-stale, got: {probes:?}"
+    );
+
+    // Part 2: once /v2-reread answers 200 (with installed template STILL on /v1-stale), recovery settles cleanly.
+    probed.lock().expect("probed").clear();
+    v2_healthy.store(true, Ordering::SeqCst);
+    let done = rig
+        .call(
+            "service_update",
+            json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+        )
+        .expect("retry settles once /v2-reread answers");
+    assert_eq!(done["restarted"], true, "{done}");
+    assert!(
+        !arca::boot_unsettled::unsettled(&rig.cfg, &EntryId("service-app".into())),
+        "boot mark settles once /v2-reread is healthy"
+    );
+    let probes = probed.lock().expect("probed").clone();
+    assert!(
+        probes.contains(&(8080, Some("/v2-reread".to_string()))),
+        "must probe /v2-reread, got: {probes:?}"
+    );
+    assert!(
+        !probes.contains(&(8080, Some("/v1-stale".to_string()))),
+        "must never probe /v1-stale, got: {probes:?}"
     );
 }
 
@@ -1289,5 +1329,382 @@ fn an_owners_stop_whose_begin_journal_fails_leaves_resume_and_owner_power_untouc
             .any(|action| action == "start"),
         "boot-only retry must still honour the intact owed start: {:?}",
         &rig.fake.state_actions(PROJECT, "app")[before..]
+    );
+}
+
+/// Round 20 (Astra #6): when a stopped service owes a UUID-bound `resume` start and owner `Stop` hits HTTP 503 on its
+/// Incus target read (`InstanceUnknown`), BOTH the UUID in `resume` AND `owner_power_seq` remain completely untouched.
+#[test]
+fn an_owners_stop_refused_by_target_read_503_leaves_resume_and_owner_power_untouched() {
+    let (rig, uuid) = owing_a_start();
+    assert_eq!(
+        boot_record(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "resume owed before refused Stop"
+    );
+    // Inject HTTP 503 on target read so Stop fails with InstanceUnknown before sending any state change.
+    rig.fake.fail_reads("/1.0/instances/app", 1, 503);
+    let owner = rig.owner();
+    let refused = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("503 target read must refuse Stop");
+    assert!(
+        matches!(&refused, CallError::Refused { code, .. } if code == "InstanceUnknown"),
+        "{refused:?}"
+    );
+    // Resume UUID MUST remain intact!
+    assert_eq!(
+        boot_record(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "refused Stop (503) must NOT clear owed resume"
+    );
+    // Unsupported state (Frozen) must ALSO leave resume & owner_power untouched!
+    rig.fake.set_instance_status(PROJECT, "app", "Frozen");
+    let unsupported = owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("Frozen state must refuse Stop");
+    assert!(
+        matches!(&unsupported, CallError::Refused { code, .. } if code == "InstanceStateUnsupported"),
+        "{unsupported:?}"
+    );
+    assert_eq!(
+        boot_record(&rig)["resume"],
+        json!({ "service-app": uuid }),
+        "refused Stop (unsupported state) must NOT clear owed resume"
+    );
+    // Restore Stopped and verify a boot-only retry still honours the intact owed start (and owner_power was untouched).
+    rig.fake.set_instance_status(PROJECT, "app", "Stopped");
+    let before = rig.fake.state_actions(PROJECT, "app").len();
+    let _ = rig.call("service_update", json!({ "name": "app", "digest": DIGEST }));
+    assert!(
+        rig.fake.state_actions(PROJECT, "app")[before..]
+            .iter()
+            .any(|action| action == "start"),
+        "boot-only retry must still start the service after refused Stops: {:?}",
+        &rig.fake.state_actions(PROJECT, "app")[before..]
+    );
+}
+
+/// Round 20 (Astra #5a): lifecycle `Start` and `Restart` persist incarnation-bound `InFlight` BEFORE sending to Incus;
+/// if pre-send persistence fails, ZERO power requests are sent; if the reply is lost AND the post-send pending-file
+/// write fails, the pre-send `InFlight` remains on disk so a subsequent `Stop` on a transiently-stopped read is REFUSED
+/// (never returns `already_stopped`).
+#[test]
+fn lifecycle_start_and_restart_persist_in_flight_before_send_and_refuse_stop_when_post_send_write_fails()
+ {
+    let rig = Rig::new();
+    rig.template("app", template("app"));
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("created");
+    let owner = rig.owner();
+    let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+
+    // Part A: if service-op-pending.json is untrusted BEFORE send, Restart refuses with ZERO sends!
+    fs::write(&pending_path, "{").expect("corrupt pending file");
+    fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).expect("0600");
+    let before_actions = rig.fake.state_actions(PROJECT, "app").len();
+    let refused = owner
+        .run(
+            arca_incus::StateAction::Restart,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW,
+        )
+        .expect_err("untrusted pending file must refuse Restart before send");
+    assert!(
+        matches!(&refused, CallError::Refused { code, .. } if code == "InstanceStateUnavailable"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        rig.fake.state_actions(PROJECT, "app").len(),
+        before_actions,
+        "ZERO power requests may be sent when pre-send InFlight persistence fails"
+    );
+    fs::remove_file(&pending_path).expect("clean pending file");
+
+    // Part B: Restart persists InFlight BEFORE send, then post-send pending write fails while the reply is lost and
+    // Incus transiently reads Stopped -> pre-send InFlight stays durable on disk, refusing Stop!
+    let rig = Arc::new(rig);
+    rig.fake.drop_state_answer(PROJECT, "app", "Stopped");
+    // Pass target() GET (1st), then slow the post-drop GET (2nd) so we deterministically observe pre-send InFlight
+    // on disk and make state_dir read-only before post-send pending update runs.
+    rig.fake.pass_reads("/1.0/instances/app", 1);
+    rig.fake.slow_reads(
+        "/1.0/instances/app",
+        1,
+        std::time::Duration::from_millis(800),
+    );
+    let restart_thread = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            rig.owner().run(
+                arca_incus::StateAction::Restart,
+                PROJECT,
+                "app",
+                "doctor",
+                None,
+                NOW,
+            )
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut saw_in_flight = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(&pending_path)
+            && let Ok(val) = serde_json::from_str::<Value>(&text)
+            && val["entries"]["service-app"]["kind"] == "inFlight"
+        {
+            saw_in_flight = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(
+        saw_in_flight,
+        "pre-send InFlight must be persisted on disk while Restart is in progress"
+    );
+    // Block post-send pending file writes while keeping the existing InFlight file intact.
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o500)).expect("ro dir");
+    let restart_err = restart_thread
+        .join()
+        .expect("restart thread")
+        .expect_err("lost-reply restart fails");
+    fs::set_permissions(&rig.dir, fs::Permissions::from_mode(0o700)).expect("rw dir");
+    assert!(
+        matches!(&restart_err, CallError::Refused { code, .. } if code == "InstanceRestartUnknown"),
+        "{restart_err:?}"
+    );
+    let pending_json: Value =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("read pending"))
+            .expect("json");
+    assert_eq!(
+        pending_json["entries"]["service-app"]["kind"], "inFlight",
+        "pre-send InFlight must remain on disk when post-send update fails: {pending_json}"
+    );
+    assert_eq!(instance(&rig, "app")["status"], "Stopped");
+    // Even past UNACKED_SETTLE_MS, Stop on the transiently-stopped instance MUST be REFUSED (never already_stopped)!
+    let stop_refused = rig
+        .owner()
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            NOW + arca::boot_unsettled::UNACKED_SETTLE_MS + 5_000,
+        )
+        .expect_err("Stop must be refused while pre-send InFlight remains");
+    assert!(
+        matches!(&stop_refused, CallError::Refused { code, .. } if code == "InstanceStateUnavailable"),
+        "{stop_refused:?}"
+    );
+}
+
+/// Round 20 (Astra #5c): `service_remove` samples the retirement timestamp AT verified removal completion (after
+/// waiting for `power_lock` / pre-removal work, NOT at the start of the call), and incarnation-bound `InFlight`
+/// pending entries do not permanently wedge a replacement with a different UUID while still protecting the original.
+#[test]
+fn service_remove_uses_completion_timestamp_for_retire_pending_and_incarnation_bound_pending_does_not_wedge_replacement()
+ {
+    let key = common::SkKey::from_seed(207);
+    let clock_ms = Arc::new(AtomicU64::new(NOW));
+    let mut rig = Rig::with_key(
+        FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![],
+            networks: vec![],
+            pools: vec![("pool1".into(), json!({}))],
+        },
+        vec![PROJECT.to_string()],
+        Some("192.0.2.0/24"),
+        Some(&key),
+    );
+    let clock_clone = Arc::clone(&clock_ms);
+    rig.handlers = arca::handlers::service_handlers_updating(
+        rig.kernel.clone(),
+        Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+        rig.cfg.clone(),
+        None,
+        arca::handlers::UpdateOptions::default(),
+    )
+    .into_iter()
+    .collect();
+    rig.template("app", template("app"));
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("created A");
+    let uuid_a = instance(&rig, "app")["config"]["volatile.uuid"]
+        .as_str()
+        .expect("uuid A")
+        .to_string();
+
+    // Write an unbound InFlight entry to verify the 30s post-removal window is measured from completion time.
+    let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+    fs::write(
+        &pending_path,
+        json!({
+            "version": 2,
+            "entries": { "service-app": { "kind": "inFlight" } },
+            "unlisted": false
+        })
+        .to_string(),
+    )
+    .expect("inFlight record");
+    fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).expect("0600");
+
+    // Hold power_lock via a slow owner Start so service_remove samples start-of-call `now = NOW`, blocks on
+    // power_lock, and meanwhile the clock advances by 60s (> UNACKED_SETTLE_MS = 30s) before removal completes!
+    let rig = Arc::new(rig);
+    rig.fake.slow_reads(
+        "/1.0/instances/app",
+        1,
+        std::time::Duration::from_millis(800),
+    );
+    let holder = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            rig.owner().run(
+                arca_incus::StateAction::Start,
+                PROJECT,
+                "app",
+                "doctor",
+                None,
+                NOW,
+            )
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let approval = owner_approval(&key, "app");
+    let remover = {
+        let rig = Arc::clone(&rig);
+        std::thread::spawn(move || {
+            rig.call(
+                "service_remove",
+                json!({ "name": "app", "approval": approval }),
+            )
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let completion_ms = NOW + 60_000;
+    clock_ms.store(completion_ms, Ordering::SeqCst);
+    holder.join().expect("holder").expect("already running");
+    remover.join().expect("remover").expect("removed A");
+
+    // Verify retire_pending stamped the COMPLETION timestamp (NOW + 60_000), NOT the stale start timestamp (NOW)!
+    let pending_json: Value =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("read pending"))
+            .expect("json");
+    assert_eq!(
+        pending_json["entries"]["service-app"],
+        json!({ "kind": "unacknowledged", "sinceMs": completion_ms }),
+        "retire_pending must use verified completion timestamp, not pre-lock start timestamp: {pending_json}"
+    );
+
+    // Create idle replacement B (uuid_b != uuid_a) and verify completion-based 30s window + incarnation binding.
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app", "start": false }),
+    )
+    .expect("created B");
+    let uuid_b = instance(&rig, "app")["config"]["volatile.uuid"]
+        .as_str()
+        .expect("uuid B")
+        .to_string();
+    assert_ne!(uuid_a, uuid_b);
+    let owner = rig.owner();
+    assert!(
+        owner
+            .run(
+                arca_incus::StateAction::Stop,
+                PROJECT,
+                "app",
+                "doctor",
+                None,
+                completion_ms + 10_000,
+            )
+            .is_err(),
+        "30s window from completion_ms must still be active at +10s"
+    );
+    owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            completion_ms + arca::boot_unsettled::UNACKED_SETTLE_MS + 1_000,
+        )
+        .expect("Stop succeeds once completion window elapses");
+
+    // Incarnation-bound InFlight: old uuid_a does NOT wedge replacement uuid_b; matching uuid_b STILL refuses Stop!
+    fs::write(
+        &pending_path,
+        json!({
+            "version": 2,
+            "entries": { "service-app": { "kind": "inFlight" } },
+            "unlisted": false,
+            "opUuids": { "service-app": uuid_a }
+        })
+        .to_string(),
+    )
+    .expect("old incarnation inFlight");
+    fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).expect("0600");
+    owner
+        .run(
+            arca_incus::StateAction::Stop,
+            PROJECT,
+            "app",
+            "doctor",
+            None,
+            completion_ms + 100_000,
+        )
+        .expect("InFlight bound to removed uuid_a must NOT wedge replacement uuid_b");
+
+    fs::write(
+        &pending_path,
+        json!({
+            "version": 2,
+            "entries": { "service-app": { "kind": "inFlight" } },
+            "unlisted": false,
+            "opUuids": { "service-app": uuid_b }
+        })
+        .to_string(),
+    )
+    .expect("current incarnation inFlight");
+    fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).expect("0600");
+    assert!(
+        owner
+            .run(
+                arca_incus::StateAction::Stop,
+                PROJECT,
+                "app",
+                "doctor",
+                None,
+                completion_ms + 200_000,
+            )
+            .is_err(),
+        "InFlight bound to matching uuid_b must STILL refuse Stop fail-closed"
     );
 }

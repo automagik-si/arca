@@ -1054,13 +1054,18 @@ impl ServiceHandler {
         };
         let targets = kernel.open_targets(&entry, None);
         let through = kernel.carried_through(&entry);
-        self.carry_open(entry_id, &targets)?;
-        if let Some(through) = through
-            && let Err(error) = kernel.account_carried(&entry, through)
-        {
-            eprintln!(
-                "arca: {entry_id}'s open writes were saved, but its watermark could not be ({error:?}): a later call may list them again"
-            );
+        let persisted = crate::boot_unsettled::carried_watermark(&self.cfg.state_dir, &entry);
+        let reconcile = through
+            .into_iter()
+            .chain((persisted > 0).then_some(persisted))
+            .max();
+        self.carry_open_through(entry_id, &targets, through)?;
+        if let Some(through) = reconcile {
+            kernel.account_carried(&entry, through).map_err(|error| {
+                std::io::Error::other(format!(
+                    "{entry_id}'s open writes were saved, but its watermark could not be persisted to desired.json ({error:?})"
+                ))
+            })?;
         }
         Ok(())
     }
@@ -1573,7 +1578,6 @@ impl ServiceHandler {
                 Some(Verify {
                     seconds,
                     digest: &digest,
-                    from_template: true,
                 }),
             )?;
             return Ok(json!({
@@ -1837,17 +1841,40 @@ impl ServiceHandler {
         entry: &EntryId,
         said: &dyn Fn(&str) -> CallError,
     ) -> Result<(), CallError> {
+        let live_uuid = lock(&self.kernel)
+            .ok()
+            .and_then(|kernel| kernel.service_uuid(entry, &config.instance));
+        self.pending_gate_for(changer, config, entry, live_uuid.as_deref(), said)
+    }
+
+    pub(super) fn pending_gate_for<E>(
+        &self,
+        changer: &StateChanger,
+        config: &ServiceConfig,
+        entry: &EntryId,
+        live_uuid: Option<&str>,
+        said: &dyn Fn(&str) -> E,
+    ) -> Result<(), E> {
         use crate::boot_unsettled::PendingOp;
-        let pending = crate::boot_unsettled::op_pending(&self.cfg, entry);
+        let (pending, pending_uuid) = crate::boot_unsettled::op_pending_entry(&self.cfg, entry);
+        let stale_in_flight = crate::boot_unsettled::is_stale_incarnation_in_flight(
+            pending,
+            pending_uuid.as_deref(),
+            live_uuid,
+        );
         match changer.operations_on(&config.project, &config.instance) {
             Ok(running) if !running.is_empty() => Err(said(
                 "Incus is still running an operation on its instance (a start, stop or rebuild sent earlier may not have ended), so nothing was sent over it: ask again once it has ended",
             )),
             // An entry that cannot be taken off stays as it was: the call is refused, never let past it.
-            Ok(_) if pending.settled_by_empty_listing((self.clock)()) => {
+            Ok(_) if stale_in_flight || pending.settled_by_empty_listing((self.clock)()) => {
                 if pending != PendingOp::None
-                    && let Err(error) =
-                        crate::boot_unsettled::set_op_pending(&self.cfg, entry, PendingOp::None)
+                    && let Err(error) = crate::boot_unsettled::set_op_pending_for(
+                        &self.cfg,
+                        entry,
+                        PendingOp::None,
+                        None,
+                    )
                 {
                     return Err(said(&format!(
                         "an earlier start, stop, restart or rebuild of it has ended, but Arca could not take it off service-op-pending.json ({error}), so nothing was sent: ask again once the state directory takes writes"
@@ -1871,20 +1898,24 @@ impl ServiceHandler {
     }
 
     /// Lists the service's operation as in flight before it is sent ([`crate::boot_unsettled::PendingOp::InFlight`]),
-    /// so neither a lost answer nor a crash loses it. An error means nothing may be sent.
-    pub(super) fn pending_before(&self, entry: &EntryId) -> std::io::Result<()> {
-        crate::boot_unsettled::set_op_pending(
-            &self.cfg,
-            entry,
-            crate::boot_unsettled::PendingOp::InFlight,
-        )
-        .map(|_| ())
+    /// bound to `uuid` when known, so neither a lost answer nor a crash loses it. An error means nothing may be sent.
+    pub(super) fn pending_before_for(
+        &self,
+        entry: &EntryId,
+        uuid: Option<&str>,
+    ) -> std::io::Result<()> {
+        crate::boot_unsettled::begin_op_pending(&self.cfg, entry, uuid).map(|_| ())
     }
 
     /// The listing once the operation's answer is in. A listing that cannot be changed keeps what was saved before the
     /// send, [`crate::boot_unsettled::PendingOp::InFlight`], which no empty listing ends.
-    pub(super) fn pending_after(&self, entry: &EntryId, pending: crate::boot_unsettled::PendingOp) {
-        let _ = crate::boot_unsettled::set_op_pending(&self.cfg, entry, pending);
+    pub(super) fn pending_after_for(
+        &self,
+        entry: &EntryId,
+        pending: crate::boot_unsettled::PendingOp,
+        uuid: Option<&str>,
+    ) {
+        let _ = crate::boot_unsettled::set_op_pending_for(&self.cfg, entry, pending, uuid);
     }
 
     /// What a failed state change leaves pending: one Incus registered and the wait stopped on is registered; one sent
@@ -1907,7 +1938,7 @@ impl ServiceHandler {
     }
 
     /// Sends one state change of the service `entry`'s instance, listed as in flight before it is sent and as its answer
-    /// says after ([`ServiceHandler::pending_before`], [`ServiceHandler::pending_after`]). A listing that cannot be
+    /// says after ([`ServiceHandler::pending_before_for`], [`ServiceHandler::pending_after_for`]). A listing that cannot be
     /// saved sends nothing: the change fails as one refused before it was sent.
     pub(super) fn change_listed(
         &self,
@@ -1916,7 +1947,10 @@ impl ServiceHandler {
         seen: &InstanceState,
         action: StateAction,
     ) -> Result<InstanceState, ChangeFailure> {
-        if self.pending_before(entry).is_err() {
+        if self
+            .pending_before_for(entry, seen.uuid.as_deref())
+            .is_err()
+        {
             return Err(ChangeFailure {
                 error: IncusError::Refused(NOT_LISTED.to_string()),
                 unfinished: None,
@@ -1924,12 +1958,13 @@ impl ServiceHandler {
             });
         }
         let changed = changer.change_tracked(seen, action);
-        self.pending_after(
+        self.pending_after_for(
             entry,
             match &changed {
                 Ok(_) => crate::boot_unsettled::PendingOp::None,
                 Err(failure) => self.change_pending(failure),
             },
+            seen.uuid.as_deref(),
         );
         changed
     }
@@ -2318,6 +2353,37 @@ impl ServiceHandler {
                 // The rollback's decision, its put-back and its start are made under the power lock again: an owner's
                 // stop or start lands wholly before or after them, and one that landed during the health check is seen.
                 let again = power.lock().unwrap_or_else(PoisonError::into_inner);
+                // Before the first compensating write or power send, verify incarnation and run the pending gate: an
+                // owner restart that became pending during the health check must NOT be overwritten or cleared.
+                if self.bound_now(&entry.id, config, seen.uuid.as_deref(), &changer)
+                    && let Err(why) = self.pending_gate_for(
+                        &changer,
+                        config,
+                        &entry.id,
+                        seen.uuid.as_deref(),
+                        &|why| why.to_string(),
+                    )
+                {
+                    drop(again);
+                    journal.step(
+                        "end",
+                        false,
+                        json!({
+                            "rolledBack": false,
+                            "unsettled": true,
+                            "opPending": true,
+                            "why": why,
+                        }),
+                    );
+                    return Err(CallError::Refused {
+                        code: "update_unsettled".into(),
+                        message: format!(
+                            "update service {name}: it did not come back healthy with no-new-privileges {}: {}. Nothing was rolled back over it: {why}",
+                            if wanted { "on" } else { "off" },
+                            failure.why,
+                        ),
+                    });
+                }
                 let owner_stopped =
                     owner_since(&self.cfg, &entry.id, stops) == Some(OwnerPower::Stop);
                 // The record is put back only on the service the update was made on: one removed and made again under
@@ -2578,19 +2644,11 @@ impl ServiceHandler {
             return Err(said(REPLACED_SINCE));
         }
         let config = &current;
-        // The health check is the one the record read under the lock names (or its installed template, for an
-        // update's retry): a reconfigure that changed it before the lock was taken is checked as it is now.
-        let installed = verify.filter(|verify| verify.from_template).and_then(|_| {
-            crate::service::load_template(&self.cfg.state_dir.join("templates"), &config.template)
-                .ok()
-        });
-        let health_now = match (&installed, verify) {
-            (Some(template), _) => template.health.as_ref(),
-            _ => config.health.as_ref(),
-        };
+        // The health check is the one the record read under the lock names: a boot-only retry verifies
+        // the persisted service configuration, never an unapplied installed template.
         let health = verify.map(|verify| {
             (
-                KeyUpdate::checking(health_now, verify.seconds),
+                KeyUpdate::checking(config.health.as_ref(), verify.seconds),
                 verify.digest,
             )
         });
@@ -3179,14 +3237,12 @@ pub(super) struct KeyUpdate<'a> {
 }
 
 /// How a boot-only retry ([`ServiceHandler::restart_to_settle`]) checks a service it starts or restarts: within
-/// `seconds`, by the health check its record names, or the one its installed template names now when `from_template`
-/// (an update's retry, as the update would check it). Either is read from the record as the retry reads it again under
-/// the power lock, never from one read before it.
+/// `seconds`, by the health check its persisted record names as read again under the power lock, never from one read
+/// before it or from an unapplied installed template.
 #[derive(Clone, Copy)]
 pub(super) struct Verify<'a> {
     pub(super) seconds: u64,
     pub(super) digest: &'a str,
-    pub(super) from_template: bool,
 }
 
 impl<'a> KeyUpdate<'a> {
@@ -3844,17 +3900,18 @@ impl Run<'_> {
         }
     }
 
-    /// Lists the service's operation as in flight before it is sent ([`ServiceHandler::pending_before`]). Nothing is
+    /// Lists the service's operation as in flight before it is sent ([`ServiceHandler::pending_before_for`]). Nothing is
     /// sent when the listing cannot be saved.
     fn pending_before(&self, step: &'static str) -> Result<(), Failure> {
         self.handler
-            .pending_before(&self.entry.id)
+            .pending_before_for(&self.entry.id, self.target.uuid.as_deref())
             .map_err(|_| Failure::said(step, NOT_LISTED.to_string()))
     }
 
-    /// The listing once the operation's answer is in ([`ServiceHandler::pending_after`]).
+    /// The listing once the operation's answer is in ([`ServiceHandler::pending_after_for`]).
     fn pending_after(&self, pending: crate::boot_unsettled::PendingOp) {
-        self.handler.pending_after(&self.entry.id, pending);
+        self.handler
+            .pending_after_for(&self.entry.id, pending, self.target.uuid.as_deref());
     }
 
     /// Whether an operation of the service is listed as pending now.
@@ -4231,17 +4288,34 @@ impl Run<'_> {
     /// failed, and nothing is started as the old version.
     fn roll_back(&self, instance: &mut InstanceState) -> Result<Rolled, (Failure, Option<bool>)> {
         // Only the incarnation the run was made on is rolled back: a service removed and made again under its name
-        // (another record, another instance) gets no write, no stop, no rebuild and no start. Each put-back checks it
-        // again under the write gate.
+        // (another record, another instance) gets no write, no stop, no rebuild and no start. Reacquire the service's
+        // power lock FIRST (Claim -> power_lock -> writes -> kernel) and run the pending gate before the first
+        // compensating write or power send so an owner operation that became pending during health is never overwritten.
         let made_again = || {
             (
                 Failure::said("rebuild back", RECREATED.to_string()),
                 None::<bool>,
             )
         };
+        let power = power_lock(&self.handler.cfg, &self.entry.id);
+        let held = power.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.same_now() {
             return Err(made_again());
         }
+        let pending_err = |why: &str| Failure {
+            step: "rollback",
+            why: why.to_string(),
+            unsettled: true,
+        };
+        self.handler
+            .pending_gate_for(
+                self.changer,
+                self.config,
+                &self.entry.id,
+                self.target.uuid.as_deref(),
+                &pending_err,
+            )
+            .map_err(|failure| (failure, None))?;
         // The template's settings go back first, whatever happens to the root after: the node writes the old config
         // while the instance is still stopped (or running, which takes it at its next start).
         let template = self.put_template_back();
@@ -4263,7 +4337,7 @@ impl Run<'_> {
                 record,
             ));
         }
-        match self.root_back(instance, record) {
+        match self.root_back(instance, record, held) {
             // The record names the old image again only once the old root is confirmed back on the instance the run
             // was for: a record step whose save failed after the node saved the document leaves the new digest
             // recorded, and a later update to it would be told it runs already. A rollback that did not confirm the
@@ -4315,13 +4389,10 @@ impl Run<'_> {
         &self,
         instance: &mut InstanceState,
         record: Option<bool>,
+        held: MutexGuard<'_, ()>,
     ) -> Result<Rolled, Failure> {
-        // The stop, the rebuild, the `/run` emptying and the start are made under the service's power lock, so an
-        // owner's start or stop lands wholly before or after them; it is let go before the old version's health is
-        // watched. The instance is read again under it: an owner's stop or start during the health check is seen, and
-        // a replacement (or a record of another incarnation) gets nothing.
-        let power = power_lock(&self.handler.cfg, &self.entry.id);
-        let held = power.lock().unwrap_or_else(PoisonError::into_inner);
+        // `held` is the service's power lock, held continuously from `roll_back`'s incarnation & pending checks through
+        // the stop, rebuild, `/run` emptying and start; it is let go before the old version's health is watched.
         let now = self
             .changer
             .read(&instance.project, &instance.name)

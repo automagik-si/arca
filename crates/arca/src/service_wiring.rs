@@ -974,6 +974,13 @@ impl ServiceHandler {
         }
         Ok(())
     }
+    pub(super) fn needs_logout_before_remove(&self, cfg: &ServiceConfig) -> bool {
+        if cfg.backend.is_some() || cfg.adopted || cfg.source["protocol"] == "oci" {
+            return false;
+        }
+        cfg.published.is_some() || self.template(cfg).is_ok_and(|t| t.publishable)
+    }
+
     pub(super) fn logout_before_remove(&self, entry: &Entry, cfg: &ServiceConfig, caller: &Caller) {
         if cfg.adopted || cfg.source["protocol"] == "oci" {
             return;

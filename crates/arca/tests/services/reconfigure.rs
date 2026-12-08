@@ -2887,3 +2887,95 @@ fn a_second_unrelated_reconfigure_keeps_the_boot_mark_until_run_emptying_succeed
     assert_eq!(read_back["detail"]["runEmptied"], true, "{read_back}");
     assert!(!boot_unsettled(&rig), "boot mark cleared once emptied");
 }
+
+/// Round 20 (Astra #4): on a live service that ALREADY has a proven memory-backed `/run`, an existing boot mark
+/// (`doubted_before == true`), and NO owed `resume` start, an unrelated environment edit MUST pass a health check
+/// before discharging the boot mark (`mark.settle()`); if health fails, the boot mark MUST remain intact, and only
+/// clears once health succeeds!
+#[test]
+fn a_changed_reconfigure_on_doubted_live_service_with_proven_memory_run_requires_health_before_settling()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let key = common::SkKey::from_seed(204);
+    let mut rig = Rig::with_key(
+        FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![],
+            networks: vec![],
+            pools: vec![("pool1".into(), json!({}))],
+        },
+        vec![PROJECT.to_string()],
+        Some("192.0.2.0/24"),
+        Some(&key),
+    );
+    rig.handlers = arca::handlers::service_handlers_updating(
+        rig.kernel.clone(),
+        Arc::new(|| NOW),
+        rig.cfg.clone(),
+        None,
+        arca::handlers::UpdateOptions {
+            probe: Arc::new(|_, _, _, _, _| true),
+            pace: std::time::Duration::from_millis(10),
+        },
+    )
+    .into_iter()
+    .collect();
+    let mut tmpl = first_template();
+    rig.template("app", tmpl.clone());
+    rig.call(
+        "service_create",
+        json!({ "name": "app", "template": "app" }),
+    )
+    .expect("create");
+    rig.allow_low_level();
+    // Prove memory-backed `/run` is already active on the live service, and mark its boot in doubt with NO resume!
+    assert!(rig.service_config("app").run_tmpfs);
+    assert!(rig.fake.run_in_memory(PROJECT, "app"));
+    let boot_path = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot_path,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("boot mark");
+    fs::set_permissions(&boot_path, fs::Permissions::from_mode(0o600)).expect("0600");
+    assert!(boot_unsettled(&rig));
+
+    // Unrelated environment edit while health check FAILS: `exit_after_next_start(..., 3, "")` keeps the instance
+    // Running through restart confirm (read #1) and the would-be final read (read #2 if health check is skipped!),
+    // then exits on read #3 inside `stays_running` so skipping health check erroneously settles while checking health
+    // fails promptly (~20ms) and preserves the boot mark!
+    tmpl["env"]["MODE"] = json!("two");
+    rig.template("app", tmpl.clone());
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    rig.fake.exit_after_next_start(PROJECT, "app", 3, "");
+    let err = approve_and_run(&rig, &key, &proposed)
+        .expect_err("reconfigure on doubted live service must fail when health check fails");
+    assert!(
+        format!("{err:?}").contains("did not come back healthy"),
+        "{err:?}"
+    );
+    assert_eq!(journal_step(&rig, "health")["ok"], false);
+    assert!(
+        boot_unsettled(&rig),
+        "boot mark must NOT be cleared when health check fails"
+    );
+
+    // Bring service back up; once health check SUCCEEDS, a subsequent edit settles the boot mark honestly!
+    rig.fake.set_instance_status(PROJECT, "app", "Running");
+    tmpl["env"]["MODE"] = json!("three");
+    tmpl["health"] = json!({ "port": 8080, "httpPath": "/healthz" });
+    rig.template("app", tmpl);
+    let proposed = propose(&rig, json!({ "name": "app" })).expect("proposed");
+    let done =
+        approve_and_run(&rig, &key, &proposed).expect("reconfigure settles once health succeeds");
+    assert_eq!(done["reconfigured"], true, "{done}");
+    assert_eq!(journal_step(&rig, "health")["ok"], true);
+    let read_back = journal_step(&rig, "read back");
+    assert_eq!(read_back["detail"]["settled"], true, "{read_back}");
+    assert!(
+        !boot_unsettled(&rig),
+        "boot mark must clear once health succeeds"
+    );
+}

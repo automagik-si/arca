@@ -106,6 +106,22 @@ struct State<V> {
     /// ([`resume_live`]). Optional, and written only when there is one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     resume: BTreeMap<String, String>,
+    /// The open-write record's carried effect watermarks, persisted atomically alongside `entries` so a failed
+    /// `desired.json` save never lets a later retry or restart resurrect an operator-cleared target.
+    #[serde(
+        default,
+        rename = "carriedThrough",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    carried_through: BTreeMap<String, u64>,
+    /// The pending-operation record's instance UUID bindings, so an `InFlight` entry belonging to a different,
+    /// already-removed incarnation never wedges its replacement while preserving uncertainty for matching/unknown UUIDs.
+    #[serde(
+        default,
+        rename = "opUuids",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    op_uuids: BTreeMap<String, String>,
 }
 
 /// A map only: every field named, each once, none other. An array, a missing field, a field twice or an unknown one is
@@ -119,12 +135,22 @@ impl<'de, V: Listed> Deserialize<'de> for State<V> {
             }
         }
 
-        /// The `resume` map, refusing an entry named twice as `entries` does: two bindings of one entry would read as
-        /// whichever came last.
-        struct Resume(BTreeMap<String, String>);
-        impl<'de> Deserialize<'de> for Resume {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Resume, D::Error> {
-                entries_once(deserializer).map(Resume)
+        /// The `resume` / `opUuids` map, refusing an entry named twice as `entries` does: two bindings of one entry
+        /// would read as whichever came last.
+        struct StringMap(BTreeMap<String, String>);
+        impl<'de> Deserialize<'de> for StringMap {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<StringMap, D::Error> {
+                entries_once(deserializer).map(StringMap)
+            }
+        }
+
+        /// The `carriedThrough` watermark map, refusing an entry named twice.
+        struct WatermarkMap(BTreeMap<String, u64>);
+        impl<'de> Deserialize<'de> for WatermarkMap {
+            fn deserialize<D: Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<WatermarkMap, D::Error> {
+                entries_once(deserializer).map(WatermarkMap)
             }
         }
 
@@ -141,17 +167,35 @@ impl<'de, V: Listed> Deserialize<'de> for State<V> {
                 mut map: A,
             ) -> Result<State<V>, A::Error> {
                 use serde::de::Error as _;
-                let (mut version, mut entries, mut unlisted, mut resume) = (None, None, None, None);
+                let (
+                    mut version,
+                    mut entries,
+                    mut unlisted,
+                    mut resume,
+                    mut carried_through,
+                    mut op_uuids,
+                ) = (None, None, None, None, None, None);
                 while let Some(key) = map.next_key::<String>()? {
                     let twice = match key.as_str() {
                         "version" => version.replace(map.next_value::<u32>()?).is_some(),
                         "entries" => entries.replace(map.next_value::<Entries<V>>()?.0).is_some(),
                         "unlisted" => unlisted.replace(map.next_value::<bool>()?).is_some(),
-                        "resume" => resume.replace(map.next_value::<Resume>()?.0).is_some(),
+                        "resume" => resume.replace(map.next_value::<StringMap>()?.0).is_some(),
+                        "carriedThrough" => carried_through
+                            .replace(map.next_value::<WatermarkMap>()?.0)
+                            .is_some(),
+                        "opUuids" => op_uuids.replace(map.next_value::<StringMap>()?.0).is_some(),
                         _ => {
                             return Err(A::Error::unknown_field(
                                 &key,
-                                &["version", "entries", "unlisted", "resume"],
+                                &[
+                                    "version",
+                                    "entries",
+                                    "unlisted",
+                                    "resume",
+                                    "carriedThrough",
+                                    "opUuids",
+                                ],
                             ));
                         }
                     };
@@ -164,6 +208,8 @@ impl<'de, V: Listed> Deserialize<'de> for State<V> {
                     entries: entries.ok_or_else(|| A::Error::missing_field("entries"))?,
                     unlisted: unlisted.ok_or_else(|| A::Error::missing_field("unlisted"))?,
                     resume: resume.unwrap_or_default(),
+                    carried_through: carried_through.unwrap_or_default(),
+                    op_uuids: op_uuids.unwrap_or_default(),
                 })
             }
         }
@@ -207,6 +253,8 @@ impl<V: Listed> State<V> {
             entries: BTreeMap::new(),
             unlisted,
             resume: BTreeMap::new(),
+            carried_through: BTreeMap::new(),
+            op_uuids: BTreeMap::new(),
         }
     }
 
@@ -322,6 +370,26 @@ pub(crate) fn carried_open(cfg: &NodeConfig, entry: &EntryId) -> bool {
     !open_targets(cfg, entry).is_empty()
 }
 
+/// The carried effect watermark recorded in [`WRITE_OPEN_FILE`] for `entry`, or `0` if absent/untrusted.
+pub(crate) fn carried_watermark(state_dir: &Path, entry: &EntryId) -> u64 {
+    match read::<BTreeSet<String>>(&state_dir.join(WRITE_OPEN_FILE), WRITE_OPEN_VERSION) {
+        Read::Trusted(state) => state.carried_through.get(&entry.0).copied().unwrap_or(0),
+        Read::Absent | Read::Untrusted => 0,
+    }
+}
+
+/// Every carried effect watermark recorded in [`WRITE_OPEN_FILE`], for reconciling into `desired.json`.
+pub(crate) fn all_carried_watermarks(state_dir: &Path) -> BTreeMap<EntryId, u64> {
+    match read::<BTreeSet<String>>(&state_dir.join(WRITE_OPEN_FILE), WRITE_OPEN_VERSION) {
+        Read::Trusted(state) => state
+            .carried_through
+            .into_iter()
+            .map(|(entry, through)| (EntryId(entry), through))
+            .collect(),
+        Read::Absent | Read::Untrusted => BTreeMap::new(),
+    }
+}
+
 /// Changes the objects `entry` holds open by `change`, under the one writer gate: a call adds the objects its own
 /// write may still land on, and takes off those a later write of its own superseded (an Incus config PATCH is sent
 /// under the `If-Match` of the read it was checked against, so one that has not landed can no longer land once a later
@@ -332,13 +400,34 @@ pub(crate) fn change_open(
     entry: &EntryId,
     change: impl FnOnce(&BTreeSet<String>) -> BTreeSet<String>,
 ) -> std::io::Result<BTreeSet<String>> {
-    change_open_in(&cfg.state_dir, entry, change)
+    change_open_in_with_watermark(&cfg.state_dir, entry, None, change)
+}
+
+/// [`change_open`], atomically advancing `carriedThrough[entry]` to at least `through` in the same file replacement.
+pub(crate) fn change_open_with_watermark(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    through: Option<u64>,
+    change: impl FnOnce(&BTreeSet<String>) -> BTreeSet<String>,
+) -> std::io::Result<BTreeSet<String>> {
+    change_open_in_with_watermark(&cfg.state_dir, entry, through, change)
 }
 
 /// [`change_open`] in the state directory `state_dir`: what the kernel uses, which holds no node config.
+#[allow(dead_code)]
 pub(crate) fn change_open_in(
     state_dir: &Path,
     entry: &EntryId,
+    change: impl FnOnce(&BTreeSet<String>) -> BTreeSet<String>,
+) -> std::io::Result<BTreeSet<String>> {
+    change_open_in_with_watermark(state_dir, entry, None, change)
+}
+
+/// [`change_open_in`], atomically advancing `carriedThrough[entry]` to at least `through` in the same file replacement.
+pub(crate) fn change_open_in_with_watermark(
+    state_dir: &Path,
+    entry: &EntryId,
+    through: Option<u64>,
     change: impl FnOnce(&BTreeSet<String>) -> BTreeSet<String>,
 ) -> std::io::Result<BTreeSet<String>> {
     let _gate = gate();
@@ -350,8 +439,14 @@ pub(crate) fn change_open_in(
     };
     let before = state.of(&entry.0);
     let after = change(&before);
-    if after != before || !path.exists() && !after.is_empty() {
+    let prev_mark = state.carried_through.get(&entry.0).copied().unwrap_or(0);
+    let next_mark = through.map_or(prev_mark, |through| prev_mark.max(through));
+    let mark_changed = next_mark > prev_mark;
+    if after != before || mark_changed || (!path.exists() && (!after.is_empty() || next_mark > 0)) {
         state.set(&entry.0, after.clone());
+        if next_mark > 0 {
+            state.carried_through.insert(entry.0.clone(), next_mark);
+        }
         write(state_dir, WRITE_OPEN_FILE, &path, &state)?;
     }
     Ok(after)
@@ -600,6 +695,8 @@ impl Listed for PendingOp {
                 .collect(),
             unlisted: old.unlisted,
             resume: BTreeMap::new(),
+            carried_through: BTreeMap::new(),
+            op_uuids: BTreeMap::new(),
         })
     }
 }
@@ -636,31 +733,157 @@ pub(crate) fn set_image_unsettled(
 /// be read or trusted is [`PendingOp::InFlight`] for every entry, and a version-1 record [`PendingOp::InFlight`] for
 /// each entry it flags.
 pub(crate) fn op_pending(cfg: &NodeConfig, entry: &EntryId) -> PendingOp {
-    read::<PendingOp>(&cfg.state_dir.join(OP_PENDING_FILE), OP_PENDING_VERSION).of(&entry.0)
+    op_pending_entry(cfg, entry).0
+}
+
+/// Both the pending operation and any bound instance UUID recorded for `entry` in [`OP_PENDING_FILE`].
+/// A file that cannot be read or trusted reads `(PendingOp::InFlight, None)` (fail-closed).
+pub(crate) fn op_pending_entry(cfg: &NodeConfig, entry: &EntryId) -> (PendingOp, Option<String>) {
+    match read::<PendingOp>(&cfg.state_dir.join(OP_PENDING_FILE), OP_PENDING_VERSION) {
+        Read::Absent => (PendingOp::None, None),
+        Read::Trusted(state) => {
+            let op = state.of(&entry.0);
+            let uuid = if op == PendingOp::None {
+                None
+            } else {
+                state.op_uuids.get(&entry.0).cloned()
+            };
+            (op, uuid)
+        }
+        Read::Untrusted => (PendingOp::InFlight, None),
+    }
+}
+
+/// Whether `op` is an [`PendingOp::InFlight`] entry explicitly bound to a different, already-replaced incarnation
+/// than `live_uuid`: such an entry does not permanently wedge the new occupant once Incus lists no live operations,
+/// while matching or unknown UUIDs remain fail-closed.
+pub(crate) fn is_stale_incarnation_in_flight(
+    op: PendingOp,
+    pending_uuid: Option<&str>,
+    live_uuid: Option<&str>,
+) -> bool {
+    op == PendingOp::InFlight && matches!((pending_uuid, live_uuid), (Some(p), Some(l)) if p != l)
 }
 
 /// Lists `entry` as holding `pending`, or takes it off ([`PendingOp::None`]). Returns what it read before.
+#[cfg(test)]
 pub(crate) fn set_op_pending(
     cfg: &NodeConfig,
     entry: &EntryId,
     pending: PendingOp,
 ) -> std::io::Result<PendingOp> {
-    set_in(
-        &cfg.state_dir,
-        OP_PENDING_FILE,
-        OP_PENDING_VERSION,
-        &entry.0,
-        pending,
-    )
+    set_op_pending_for(cfg, entry, pending, None)
+}
+
+/// Lists `entry` as holding `pending` bound to `uuid` (or clears both on [`PendingOp::None`]).
+/// Refuses to overwrite an untrusted record (fail-closed).
+pub(crate) fn set_op_pending_for(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    pending: PendingOp,
+    uuid: Option<&str>,
+) -> std::io::Result<PendingOp> {
+    let _gate = gate();
+    let path = cfg.state_dir.join(OP_PENDING_FILE);
+    let mut state = match read::<PendingOp>(&path, OP_PENDING_VERSION) {
+        Read::Absent => State::empty(OP_PENDING_VERSION, false),
+        Read::Trusted(state) => state,
+        Read::Untrusted => {
+            return Err(std::io::Error::other(
+                "the pending-operation record cannot be trusted",
+            ));
+        }
+    };
+    let before = state.of(&entry.0);
+    state.set(&entry.0, pending);
+    if pending == PendingOp::None {
+        state.op_uuids.remove(&entry.0);
+    } else if let Some(uuid) = uuid {
+        state.op_uuids.insert(entry.0.clone(), uuid.to_string());
+    } else {
+        state.op_uuids.remove(&entry.0);
+    }
+    write(&cfg.state_dir, OP_PENDING_FILE, &path, &state)?;
+    Ok(before)
+}
+
+/// Persists an incarnation-bound [`PendingOp::InFlight`] marker for `entry` BEFORE sending a lifecycle power request.
+/// Refuses (returning `Err`) if the file is untrusted or cannot be written, returning the previous `(PendingOp, uuid)`
+/// on success so a confirmed-unsent/failed request can restore prior state without weakening it.
+pub(crate) fn begin_op_pending(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    uuid: Option<&str>,
+) -> std::io::Result<(PendingOp, Option<String>)> {
+    let _gate = gate();
+    let path = cfg.state_dir.join(OP_PENDING_FILE);
+    let mut state = match read::<PendingOp>(&path, OP_PENDING_VERSION) {
+        Read::Absent => State::empty(OP_PENDING_VERSION, false),
+        Read::Trusted(state) => state,
+        Read::Untrusted => {
+            return Err(std::io::Error::other(
+                "the pending-operation record cannot be trusted",
+            ));
+        }
+    };
+    let before_op = state.of(&entry.0);
+    let before_uuid = if before_op == PendingOp::None {
+        None
+    } else {
+        state.op_uuids.get(&entry.0).cloned()
+    };
+    state.set(&entry.0, PendingOp::InFlight);
+    if let Some(uuid) = uuid {
+        state.op_uuids.insert(entry.0.clone(), uuid.to_string());
+    } else {
+        state.op_uuids.remove(&entry.0);
+    }
+    write(&cfg.state_dir, OP_PENDING_FILE, &path, &state)?;
+    Ok((before_op, before_uuid))
 }
 
 /// Records an unfinished lifecycle operation (`pending`) for `entry` without ever weakening a stricter pending state
 /// already on disk (`InFlight` stays `InFlight`, an `Unacknowledged` keeps the later `since_ms`, and an untrusted
 /// record is never overwritten).
+#[allow(dead_code)]
 pub(crate) fn note_op_pending(
     cfg: &NodeConfig,
     entry: &EntryId,
     pending: PendingOp,
+) -> std::io::Result<PendingOp> {
+    note_op_pending_for(cfg, entry, pending, None)
+}
+
+/// Transitions a pre-send [`PendingOp::InFlight`] entry to `pending` (for a lost/registered reply), preserving any
+/// prior stricter `before` state (for the same/unknown incarnation) and binding `uuid`.
+pub(crate) fn finish_open_op_pending(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    before: &(PendingOp, Option<String>),
+    pending: PendingOp,
+    uuid: Option<&str>,
+) -> std::io::Result<()> {
+    let same_or_unknown = !is_stale_incarnation_in_flight(before.0, before.1.as_deref(), uuid);
+    let merged = match (before.0, pending) {
+        (PendingOp::InFlight, _) if same_or_unknown => PendingOp::InFlight,
+        (_, PendingOp::InFlight) => PendingOp::InFlight,
+        (PendingOp::Unacknowledged { since_ms: a }, PendingOp::Unacknowledged { since_ms: b }) => {
+            PendingOp::Unacknowledged { since_ms: a.max(b) }
+        }
+        (PendingOp::Unacknowledged { since_ms }, _)
+        | (_, PendingOp::Unacknowledged { since_ms }) => PendingOp::Unacknowledged { since_ms },
+        (PendingOp::Registered, _) | (_, PendingOp::Registered) => PendingOp::Registered,
+        (_, PendingOp::None) => PendingOp::None,
+    };
+    set_op_pending_for(cfg, entry, merged, uuid).map(|_| ())
+}
+
+#[allow(dead_code)]
+pub(crate) fn note_op_pending_for(
+    cfg: &NodeConfig,
+    entry: &EntryId,
+    pending: PendingOp,
+    uuid: Option<&str>,
 ) -> std::io::Result<PendingOp> {
     let _gate = gate();
     let path = cfg.state_dir.join(OP_PENDING_FILE);
@@ -684,10 +907,16 @@ pub(crate) fn note_op_pending(
         (PendingOp::Registered, _) | (_, PendingOp::Registered) => PendingOp::Registered,
         (PendingOp::None, PendingOp::None) => PendingOp::None,
     };
-    if merged == before {
+    let uuid_changed = uuid.is_some() && state.op_uuids.get(&entry.0).map(String::as_str) != uuid;
+    if merged == before && !uuid_changed {
         return Ok(before);
     }
     state.set(&entry.0, merged);
+    if merged == PendingOp::None {
+        state.op_uuids.remove(&entry.0);
+    } else if let Some(uuid) = uuid {
+        state.op_uuids.insert(entry.0.clone(), uuid.to_string());
+    }
     write(&cfg.state_dir, OP_PENDING_FILE, &path, &state)?;
     Ok(before)
 }
@@ -1392,6 +1621,64 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 1, "no temporary file is left: {names:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Round 20 (Astra #5c, #8): `carriedThrough` and `opUuids` reject duplicate keys fail-closed, preserve backward
+    /// compatibility when absent, and bind `InFlight` pending state to the service incarnation.
+    #[test]
+    fn carried_through_and_op_uuids_validate_duplicates_and_bind_incarnation() {
+        let (dir, cfg) = node("r20-maps");
+        let a = id("service-a");
+        // Atomic watermark carry in service-write-open.json.
+        let targets = BTreeSet::from(["acl/default//p-svc-a".to_string()]);
+        change_open_with_watermark(&cfg, &a, Some(42), |held| {
+            held.union(&targets).cloned().collect()
+        })
+        .unwrap();
+        assert_eq!(carried_watermark(&dir, &a), 42);
+        // Duplicate key in carriedThrough makes the open-write file untrusted (entry-wide `*`, watermark 0).
+        let open_path = dir.join(WRITE_OPEN_FILE);
+        fs::write(
+            &open_path,
+            r#"{"version":2,"entries":{},"unlisted":false,"carriedThrough":{"service-a":42,"service-a":1}}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&open_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            open_targets(&cfg, &a),
+            BTreeSet::from([ENTRY_WIDE.to_string()])
+        );
+        assert_eq!(carried_watermark(&dir, &a), 0);
+
+        // Incarnation-bound pending op: `begin_op_pending` binds uuid and refuses untrusted files.
+        let before = begin_op_pending(&cfg, &a, Some("uuid-a")).unwrap();
+        assert_eq!(before, (PendingOp::None, None));
+        let (op, uuid) = op_pending_entry(&cfg, &a);
+        assert_eq!(op, PendingOp::InFlight);
+        assert_eq!(uuid.as_deref(), Some("uuid-a"));
+        assert!(!is_stale_incarnation_in_flight(
+            op,
+            uuid.as_deref(),
+            Some("uuid-a")
+        ));
+        assert!(!is_stale_incarnation_in_flight(op, uuid.as_deref(), None));
+        assert!(is_stale_incarnation_in_flight(
+            op,
+            uuid.as_deref(),
+            Some("uuid-b")
+        ));
+
+        // Duplicate key in opUuids makes service-op-pending.json untrusted (fail-closed, begin refuses).
+        let pending_path = dir.join(OP_PENDING_FILE);
+        fs::write(
+            &pending_path,
+            r#"{"version":2,"entries":{"service-a":{"kind":"inFlight"}},"unlisted":false,"opUuids":{"service-a":"uuid-a","service-a":"uuid-b"}}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(op_pending_entry(&cfg, &a), (PendingOp::InFlight, None));
+        assert!(begin_op_pending(&cfg, &a, Some("uuid-a")).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

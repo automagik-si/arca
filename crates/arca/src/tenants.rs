@@ -1901,8 +1901,9 @@ impl TenantHandler {
                 // A removed service's boot record and pending operation go as `service_remove`'s do: a service made
                 // again under its name is never held to the removed instance's, nor wedged by a send listed on it.
                 if entry.plugin.0 == "arca.service" {
+                    let retired_at = (self.clock)();
                     let _ = crate::boot_unsettled::retire(&self.cfg, &entry.id);
-                    let _ = crate::boot_unsettled::retire_pending(&self.cfg, &entry.id, now);
+                    let _ = crate::boot_unsettled::retire_pending(&self.cfg, &entry.id, retired_at);
                 }
                 removed.push(name);
             } else {
@@ -2091,6 +2092,11 @@ impl TenantHandler {
             .filter(|entry| record_project(entry) == Some(scope.project.as_str()))
             .map(|entry| entry.id.clone())
             .collect();
+        let instance_names: BTreeMap<EntryId, String> = service_entries(entries)
+            .into_iter()
+            .filter(|(_, config)| config.project == scope.project)
+            .map(|(entry, config)| (entry.id, config.instance))
+            .collect();
         let partial = |what: String| {
             service_refused(format!(
                 "remove tenant {}: partial removal ({what}); the owner's approval is spent, so another try needs a new one",
@@ -2102,6 +2108,12 @@ impl TenantHandler {
                 .iter()
                 .filter_map(|row| row["name"].as_str().map(str::to_string))
                 .collect())
+        };
+        let retire_one = |id: &EntryId| {
+            let retired_at = (self.clock)();
+            let _ = std::fs::remove_dir_all(self.cfg.state_dir.join("secrets").join(&id.0));
+            let _ = crate::boot_unsettled::retire(&self.cfg, id);
+            let _ = crate::boot_unsettled::retire_pending(&self.cfg, id, retired_at);
         };
         let entry = EntryId(tenant_entry(&scope.id));
         for (_, config) in service_entries(entries) {
@@ -2118,6 +2130,8 @@ impl TenantHandler {
         }
         let mut kernel = lock(&self.kernel)?;
         let mut failed = false;
+        let mut failed_entries: BTreeSet<EntryId> = BTreeSet::new();
+        let mut retired: BTreeSet<EntryId> = BTreeSet::new();
         if !inside.is_empty() {
             let outcomes = kernel
                 .propose(
@@ -2129,11 +2143,16 @@ impl TenantHandler {
                     now,
                 )
                 .map_err(|_| internal())?;
-            let ids: Vec<&str> = inside.iter().map(|id| id.0.as_str()).collect();
-            failed = service_wiring::failed_for(&outcomes, &ids);
+            for id in &inside {
+                if service_wiring::failed_for(&outcomes, &[id.0.as_str()]) {
+                    failed = true;
+                    failed_entries.insert(id.clone());
+                }
+            }
         }
         // Every plan that deletes something in the tenant's project runs under this one approval: the plans of the
-        // entries removed just now, and those an earlier removal left waiting when it was cut short.
+        // entries removed just now, and those an earlier removal left waiting when it was cut short. Retire each
+        // confirmed-removed service immediately at completion so partial teardown never strands an InFlight entry.
         for plan in kernel.pending_plans() {
             let ours = inside.contains(&plan.entry)
                 || (plan.entry != entry
@@ -2145,24 +2164,45 @@ impl TenantHandler {
                 continue;
             }
             match kernel.run_plan_authorized(&plan.digest, now) {
-                Ok(run) if !run.partial => {}
-                _ => failed = true,
+                Ok(run) if !run.partial => {
+                    if !failed_entries.contains(&plan.entry) {
+                        retire_one(&plan.entry);
+                        retired.insert(plan.entry.clone());
+                    }
+                }
+                _ => {
+                    failed = true;
+                    failed_entries.insert(plan.entry.clone());
+                }
             }
         }
         // What is said is what was read: the instances the project still holds, by name.
         let names = left(read)?;
+        // Also retire any `inside` service whose instance was already absent (no pending plan) and is confirmed gone,
+        // even if another service in the tenant failed teardown.
+        let still_pending: BTreeSet<EntryId> = kernel
+            .pending_plans()
+            .into_iter()
+            .map(|plan| plan.entry)
+            .collect();
+        for id in &inside {
+            if retired.contains(id) || failed_entries.contains(id) || still_pending.contains(id) {
+                continue;
+            }
+            let still_live = instance_names
+                .get(id)
+                .is_some_and(|instance| names.iter().any(|name| name == instance));
+            if !still_live {
+                retire_one(id);
+                retired.insert(id.clone());
+            }
+        }
         if failed || !names.is_empty() {
             return Err(partial(if names.is_empty() {
                 "every instance is removed; a firewall rule set of the tenant remains, and its project stands".to_string()
             } else {
                 format!("instances remain: {}; its project stands", names.join(", "))
             }));
-        }
-        for id in &inside {
-            let _ = std::fs::remove_dir_all(self.cfg.state_dir.join("secrets").join(&id.0));
-            // Its services' boot records and pending operations go as `service_remove`'s do.
-            let _ = crate::boot_unsettled::retire(&self.cfg, id);
-            let _ = crate::boot_unsettled::retire_pending(&self.cfg, id, now);
         }
         let outcomes = kernel
             .propose(

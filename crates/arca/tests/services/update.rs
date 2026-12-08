@@ -6096,3 +6096,294 @@ fn a_boot_only_retry_advances_the_watermark_when_it_carries_an_uncertain_write()
         "subsequent proposal must not resurrect cleared target"
     );
 }
+
+/// Round 20 (Astra #8): obstructing `desired.json` (via `desired.json.tmp`) while `service-write-open.json` IS
+/// writable surfaces the incomplete carry from `save_open_before_proposal` AND atomically records `carriedThrough`
+/// inside `service-write-open.json`; once the operator clears the ACL target and `desired.json` recovers, neither a
+/// live retry/proposal NOR a restart resurrects the cleared target!
+#[test]
+fn a_failed_desired_json_watermark_save_surfaces_and_never_resurrects_a_cleared_open_write() {
+    let rig = app_gaining_a_health_port();
+    let record = rig.dir.join(arca::boot_unsettled::WRITE_OPEN_FILE);
+    fs::create_dir(&record).expect("a directory blocking writes during initial failure");
+    rig.fake.drop_patch_answer("/1.0/network-acls/", false);
+    let _ = update(
+        &rig,
+        json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+    );
+    let effect = uncertain_acl_effect(&rig.dir);
+    let app = EntryId("service-app".into());
+    let converged = store_at(&rig, &saved_copy(&rig, "r20-before-retry"))
+        .converged()
+        .iter()
+        .find(|entry| entry.id == app)
+        .cloned()
+        .expect("app converged before the update");
+    let put_back = || {
+        rig.kernel
+            .lock()
+            .expect("the kernel")
+            .propose(
+                vec![arca::desired_store::EntryChange::Put(converged.clone())],
+                NOW,
+            )
+            .expect("saved; app is left as it is")
+    };
+    put_back();
+    // Ensure boot mark is on, image mark is off, and service-write-open.json is WRITABLE.
+    fs::remove_dir(&record).expect("make service-write-open.json writable");
+    let boot = rig.dir.join(arca::boot_unsettled::BOOT_UNSETTLED_FILE);
+    fs::write(
+        &boot,
+        json!({ "version": 1, "entries": { "service-app": true }, "unlisted": false }).to_string(),
+    )
+    .expect("boot mark");
+    fs::set_permissions(&boot, fs::Permissions::from_mode(0o600)).expect("0600");
+    let _ = fs::remove_file(rig.dir.join(arca::boot_unsettled::IMAGE_UNSETTLED_FILE));
+
+    // 1. Obstruct ONLY `desired.json` (by blocking `desired.json.tmp` with a directory), NOT `service-write-open.json`!
+    let desired_tmp = rig.dir.join("desired.json.tmp");
+    fs::create_dir(&desired_tmp).expect("block desired.json saves");
+    let err = update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    )
+    .expect_err("failed desired.json watermark save MUST be surfaced, not swallowed");
+    assert!(
+        format!("{err:?}").contains("watermark") || format!("{err:?}").contains("open write"),
+        "{err:?}"
+    );
+    // Verify service-write-open.json durably recorded BOTH the ACL target AND carriedThrough[service-app] >= effect!
+    let acl = json!(format!("acl/default//{PROJECT}-svc-app"));
+    let open_doc: Value =
+        serde_json::from_str(&fs::read_to_string(&record).expect("open record")).expect("json");
+    assert!(
+        open_doc["entries"]["service-app"]
+            .as_array()
+            .is_some_and(|targets| targets.contains(&acl)),
+        "ACL target carried durably: {open_doc}"
+    );
+    assert!(
+        open_doc["carriedThrough"]["service-app"]
+            .as_u64()
+            .is_some_and(|mark| mark >= effect),
+        "carriedThrough watermark must be durably stored alongside open target: {open_doc}"
+    );
+
+    // 2. Operator clears ONLY the ACL target from `entries` (preserving `carriedThrough`), and storage recovers.
+    let mut cleared = open_doc.clone();
+    cleared["entries"] = json!({});
+    fs::write(&record, cleared.to_string()).expect("operator cleared ACL target");
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).expect("0600");
+    fs::remove_dir(&desired_tmp).expect("storage recovered");
+
+    // 3. Snapshot BEFORE live retry (including `service-write-open.json` as a real restart finds on disk!) to prove
+    //    restart (`Kernel::open`) ALSO preserves the clear and reconciles `carriedThrough` into `desired.json`!
+    let restart_dir = saved_copy(&rig, "r20-restart-check");
+    fs::copy(
+        &record,
+        restart_dir.join(arca::boot_unsettled::WRITE_OPEN_FILE),
+    )
+    .expect("copy service-write-open.json into restart snapshot");
+    fs::set_permissions(
+        restart_dir.join(arca::boot_unsettled::WRITE_OPEN_FILE),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("0600");
+    {
+        let _reopened = super::rebind::reopen(&rig, &restart_dir).expect("reopened kernel");
+    }
+    let after_restart_open: Value = serde_json::from_str(
+        &fs::read_to_string(restart_dir.join(arca::boot_unsettled::WRITE_OPEN_FILE))
+            .expect("open file after restart"),
+    )
+    .expect("json");
+    assert!(
+        !after_restart_open["entries"]["service-app"]
+            .as_array()
+            .is_some_and(|targets| targets.contains(&acl)),
+        "restart must NOT resurrect operator-cleared ACL target: {after_restart_open}"
+    );
+    let restarted_store = store_at(&rig, &restart_dir);
+    assert!(
+        restarted_store.accounted().get(&app).copied().unwrap_or(0) >= effect,
+        "restart must reconcile carriedThrough watermark into desired.json: {:?}",
+        restarted_store.accounted()
+    );
+    drop(restarted_store);
+
+    // 4. Live boot-only retry AND subsequent proposal must NOT resurrect the cleared ACL target, AND must reconcile
+    //    `desired.json`'s watermark!
+    let held = || -> bool {
+        fs::read_to_string(&record).is_ok_and(|text| {
+            serde_json::from_str::<Value>(&text).expect("the record")["entries"]["service-app"]
+                .as_array()
+                .is_some_and(|targets| targets.contains(&acl))
+        })
+    };
+    let _ = update(
+        &rig,
+        json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+    );
+    assert!(
+        !held(),
+        "live boot-only retry must NOT resurrect operator-cleared ACL target"
+    );
+    let after_live = store_at(&rig, &saved_copy(&rig, "r20-after-live"));
+    assert!(
+        after_live.accounted().get(&app).copied().unwrap_or(0) >= effect,
+        "live retry must reconcile watermark into desired.json: {:?}",
+        after_live.accounted()
+    );
+    drop(after_live);
+    put_back();
+    assert!(
+        !held(),
+        "subsequent proposal must NOT resurrect operator-cleared ACL target"
+    );
+}
+
+/// Round 20 (Astra #5b): while a digest update (Part A) or a key update (Part B) has released `power_lock` during its
+/// health check, an owner `Restart` loses its reply and leaves an `Unacknowledged` pending marker in
+/// `service-op-pending.json`. When health fails, rollback reacquires `power_lock`, runs the pending gate, and aborts
+/// fail-closed WITHOUT overwriting/clearing the pending marker and with ZERO compensating writes or power sends!
+#[test]
+fn digest_and_key_rollbacks_gate_on_pending_ops_before_compensating_writes_or_sends() {
+    // Part A: Digest rollback (with health port added so template/health compensating write would occur without gate).
+    {
+        let mut rig = bare_node(&Arc::new(AtomicBool::new(false)), None);
+        let mut tmpl = app_template();
+        tmpl.as_object_mut().unwrap().remove("lan");
+        rig.template("app", tmpl.clone());
+        rig.call(
+            "service_create",
+            json!({ "name": "app", "template": "app" }),
+        )
+        .expect("create");
+        tmpl["health"] = json!({ "port": 9090 });
+        rig.template("app", tmpl);
+        let owner = rig.owner();
+        let fake = Arc::clone(&rig.fake);
+        let injected = Arc::new(AtomicBool::new(false));
+        let injected_clone = Arc::clone(&injected);
+        let actions_after_inject = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let actions_clone = Arc::clone(&actions_after_inject);
+        handlers_with(
+            &mut rig,
+            Arc::new(|| NOW),
+            Arc::new(move |_, _, _, _, _| {
+                if !injected_clone.swap(true, Ordering::SeqCst) {
+                    // During the health check (power_lock released!), owner Restart loses its reply -> pending!
+                    fake.drop_state_answer(PROJECT, "app", "Running");
+                    let _ = owner.run(
+                        arca_incus::StateAction::Restart,
+                        PROJECT,
+                        "app",
+                        "doctor",
+                        None,
+                        NOW,
+                    );
+                    actions_clone.store(fake.state_actions(PROJECT, "app").len(), Ordering::SeqCst);
+                }
+                false
+            }),
+        );
+        let before_rebuilds = rig.fake.rebuilds(PROJECT, "app").len();
+        let (code, message) = refusal_words(update(
+            &rig,
+            json!({ "name": "app", "digest": NEW, "timeoutSeconds": 1 }),
+        ));
+        assert_eq!(code, "rollback_failed", "{message}");
+        assert!(injected.load(Ordering::SeqCst), "health probe ran");
+        // ZERO rollback power actions and ZERO rollback rebuilds after owner Restart became pending!
+        assert_eq!(
+            rig.fake.state_actions(PROJECT, "app").len(),
+            actions_after_inject.load(Ordering::SeqCst),
+            "digest rollback must send ZERO power actions while owner op is pending"
+        );
+        assert_eq!(
+            rig.fake.rebuilds(PROJECT, "app").len(),
+            before_rebuilds + 1,
+            "only the forward rebuild may have run; ZERO rollback rebuilds"
+        );
+        // Compensating health write must NOT have run: persisted record still holds the forward health port!
+        assert_eq!(
+            rig.service_config("app").health.as_ref().map(|h| h.port),
+            Some(9090),
+            "digest rollback must NOT perform compensating writes while owner op is pending"
+        );
+        // Pending marker MUST still be intact (never overwritten or cleared by rollback)!
+        let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+        let pending_json: Value =
+            serde_json::from_str(&fs::read_to_string(&pending_path).expect("pending file"))
+                .expect("json");
+        assert_eq!(
+            pending_json["entries"]["service-app"]["kind"], "unacknowledged",
+            "digest rollback must preserve owner's pending marker: {pending_json}"
+        );
+    }
+
+    // Part B: Key rollback (`change_no_new_privileges`).
+    {
+        let mut rig = bare_node(&Arc::new(AtomicBool::new(false)), None);
+        rig.template("app", app_template());
+        rig.call(
+            "service_create",
+            json!({ "name": "app", "template": "app" }),
+        )
+        .expect("create");
+        rig.template("app", strict_app());
+        rig.allow_low_level();
+        let owner = rig.owner();
+        let fake = Arc::clone(&rig.fake);
+        let injected = Arc::new(AtomicBool::new(false));
+        let injected_clone = Arc::clone(&injected);
+        let actions_after_inject = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let actions_clone = Arc::clone(&actions_after_inject);
+        handlers_with(
+            &mut rig,
+            Arc::new(|| NOW),
+            Arc::new(move |_, _, _, _, _| {
+                if !injected_clone.swap(true, Ordering::SeqCst) {
+                    fake.drop_state_answer(PROJECT, "app", "Running");
+                    let _ = owner.run(
+                        arca_incus::StateAction::Restart,
+                        PROJECT,
+                        "app",
+                        "doctor",
+                        None,
+                        NOW,
+                    );
+                    actions_clone.store(fake.state_actions(PROJECT, "app").len(), Ordering::SeqCst);
+                }
+                false
+            }),
+        );
+        let (code, message) = refusal_words(update(
+            &rig,
+            json!({ "name": "app", "digest": DIGEST, "timeoutSeconds": 1 }),
+        ));
+        assert_eq!(code, "update_unsettled", "{message}");
+        assert!(injected.load(Ordering::SeqCst), "health probe ran");
+        // ZERO rollback power actions after owner Restart became pending!
+        assert_eq!(
+            rig.fake.state_actions(PROJECT, "app").len(),
+            actions_after_inject.load(Ordering::SeqCst),
+            "key rollback must send ZERO power actions while owner op is pending"
+        );
+        // Compensating key write must NOT have run: record still holds no_new_privileges = true!
+        assert!(
+            rig.service_config("app").no_new_privileges,
+            "key rollback must NOT revert record while owner op is pending"
+        );
+        // Pending marker MUST still be intact!
+        let pending_path = rig.dir.join(arca::boot_unsettled::OP_PENDING_FILE);
+        let pending_json: Value =
+            serde_json::from_str(&fs::read_to_string(&pending_path).expect("pending file"))
+                .expect("json");
+        assert_eq!(
+            pending_json["entries"]["service-app"]["kind"], "unacknowledged",
+            "key rollback must preserve owner's pending marker: {pending_json}"
+        );
+    }
+}

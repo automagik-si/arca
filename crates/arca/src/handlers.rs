@@ -9534,14 +9534,37 @@ impl ServiceHandler {
                 let approval = args["approval"]
                     .as_str()
                     .ok_or_else(|| CallError::Invalid("approval: expected a string".into()))?;
-                let record = service_entries(&entries)
-                    .into_iter()
-                    .find(|(_, config)| config.name == name);
-                let Some((entry, config)) = record else {
-                    return Err(service_not_found(format!("service {name}: not found")));
+                // Atomically select the service record AND capture its logical incarnation (canonical ID, creation
+                // time, project, instance) + expected kernel UUID before waiting on `power_lock` + `writes`.
+                let (entry, config, binding) = {
+                    let kernel = lock(&self.kernel)?;
+                    let scoped = if has_tenants || tenant.is_some() {
+                        tenants::scoped_entries(kernel.entries(), tenant.as_ref())
+                    } else {
+                        kernel.entries().to_vec()
+                    };
+                    let Some((entry, config)) = service_entries(&scoped)
+                        .into_iter()
+                        .find(|(_, config)| config.name == name)
+                    else {
+                        return Err(service_not_found(format!("service {name}: not found")));
+                    };
+                    let binding = crate::kernel::ServiceRemovalBinding {
+                        canonical_id: kernel.service_id(&entry.id, &config),
+                        created: config.created,
+                        project: config.project.clone(),
+                        instance: config.instance.clone(),
+                        expected_uuid: kernel.service_uuid(&entry.id, &config.instance),
+                    };
+                    (entry, config, binding)
                 };
                 if config.adopted {
                     return Err(service_wiring::adopted(&name));
+                }
+                if self.verb == "reach_disconnect"
+                    && crate::reach::kind(&self.cfg, &config).is_none()
+                {
+                    return Err(service_refused(format!("service {name}: not a connector")));
                 }
                 // A service a function links to stays until the function is gone: said here, on the entries this call
                 // read, before the write gate is waited for. The kernel checks again under its own lock.
@@ -9552,13 +9575,29 @@ impl ServiceHandler {
                 {
                     return Err(refusal);
                 }
-                let reach_edge = if self.verb == "reach_disconnect" {
-                    Some(self.disconnect_reach(&name, caller, &entries, now)?)
-                } else {
-                    None
-                };
                 let id = entry.id.clone();
-                let rebound = lock(&self.kernel)?.service_has_binding(&id);
+                let replaced_refusal = || {
+                    service_refused(format!(
+                        "remove service {name}: the service was removed or replaced since it was selected; nothing was changed"
+                    ))
+                };
+                // Acquire `power_lock` -> `writes` (strict lock order) BEFORE spending approval or executing any
+                // removal side effect, and re-verify both the logical incarnation and expected kernel UUID under them.
+                let power = service_update::power_lock(&self.cfg, &id);
+                let _power = power.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut write = Some(self.writes.lock().map_err(|_| internal())?);
+                let (fresh_entries, rebound) = {
+                    let kernel = lock(&self.kernel)?;
+                    if !kernel.removal_binding_matches(&id, &binding) {
+                        return Err(replaced_refusal());
+                    }
+                    let scoped = if has_tenants || tenant.is_some() {
+                        tenants::scoped_entries(kernel.entries(), tenant.as_ref())
+                    } else {
+                        kernel.entries().to_vec()
+                    };
+                    (scoped, kernel.service_has_binding(&id))
+                };
                 let removal_refused = |record_removed| {
                     if rebound {
                         rebound_service_removal_refused(&read, &config, record_removed)
@@ -9567,7 +9606,12 @@ impl ServiceHandler {
                     }
                 };
                 let spent = if preapproved {
-                    lock(&self.kernel)?.spend_service_removal_authorized(&id)
+                    lock(&self.kernel)?
+                        .spend_service_removal_authorized_bound(&id, binding.clone())
+                        .map_err(|error| match error {
+                            crate::kernel::ServiceRemovalError::Replaced => replaced_refusal(),
+                            _ => internal(),
+                        })?
                 } else {
                     // A removal in a tenant names the tenant in what the owner signs.
                     let (target, signed) = match tenant_id {
@@ -9578,7 +9622,14 @@ impl ServiceHandler {
                         None => (name.clone(), json!({"name": name})),
                     };
                     lock(&self.kernel)?
-                        .spend_service_removal(&id, &target, &signed, approval, now)
+                        .spend_service_removal_bound(
+                            &id,
+                            binding.clone(),
+                            &target,
+                            &signed,
+                            approval,
+                            now,
+                        )
                         .map_err(|error| match error {
                             crate::kernel::ServiceRemovalError::Approval(refusal) => {
                                 CallError::Refused {
@@ -9586,15 +9637,30 @@ impl ServiceHandler {
                                     message: refusal.to_string(),
                                 }
                             }
+                            crate::kernel::ServiceRemovalError::Replaced => replaced_refusal(),
                             _ => internal(),
                         })?
                 };
-                if config.backend.is_none() {
+                let reach_edge = if self.verb == "reach_disconnect" {
+                    // `disconnect_reach` acquires `self.writes` internally; release and reacquire under `_power`.
+                    drop(write.take());
+                    let edge = Some(self.disconnect_reach(&name, caller, &fresh_entries, now)?);
+                    write = Some(self.writes.lock().map_err(|_| internal())?);
+                    edge
+                } else {
+                    None
+                };
+                if self.needs_logout_before_remove(&config) {
+                    // Pre-removal tailnet logout can wait up to 60s; release `writes` while keeping `_power`, then
+                    // reacquire `writes` in the same `power_lock -> writes` order.
+                    drop(write.take());
                     self.logout_before_remove(&entry, &config, caller);
+                    write = Some(self.writes.lock().map_err(|_| internal())?);
                 }
+                let _write = write;
                 // The edges this service is linked to, with the addresses they allow the PROXY header from now: the
                 // removal takes its grant off each, and its Caddyfile is written again once the removal ran.
-                let edges = service_entries(&entries)
+                let edges = service_entries(&fresh_entries)
                     .into_iter()
                     .filter(|(_, other)| {
                         reach_edge.as_ref().and_then(|edge| edge["name"].as_str())
@@ -9604,12 +9670,6 @@ impl ServiceHandler {
                     })
                     .map(|(edge, cfg)| (edge.id, cfg.incoming))
                     .collect::<Vec<_>>();
-                // The removal is made under the service's power lock, taken before the write gate (the one order,
-                // [`service_update::power_lock`]): it lands wholly before or after an owner's power change, a retry's
-                // stop and start, and a rollback's decision, put-back and start.
-                let power = service_update::power_lock(&self.cfg, &id);
-                let _power = power.lock().unwrap_or_else(PoisonError::into_inner);
-                let _write = self.writes.lock().map_err(|_| internal())?;
                 if crate::workspace::import::eligible(&config) {
                     crate::workspace::import::check_lifecycle(&self.cfg, &config)?;
                     let current = crate::workspace::record(
@@ -9653,6 +9713,7 @@ impl ServiceHandler {
                         crate::kernel::ServiceRemovalError::LinkedFunctions(functions) => {
                             function_handlers::linked_functions_refusal(&name, &functions, true)
                         }
+                        crate::kernel::ServiceRemovalError::Replaced => replaced_refusal(),
                     })?;
                 let changed = removal
                     .changed
@@ -9669,6 +9730,10 @@ impl ServiceHandler {
                 }
                 let secrets = self.cfg.state_dir.join("secrets").join(&id.0);
                 let _ = std::fs::remove_dir_all(secrets);
+                // Sample the clock AT verified removal completion (after waiting for `power_lock`, pre-removal logout
+                // and Incus deletion), never using the pre-lock start timestamp whose 30s window may already have
+                // expired.
+                let retired_at = (self.clock)();
                 // Its boot record goes with it: an unsettled mark and a start a retry left to make were the removed
                 // instance's, never a service made again under its name (each obligation is bound to its instance too).
                 if let Err(error) = crate::boot_unsettled::retire(&self.cfg, &id) {
@@ -9679,7 +9744,9 @@ impl ServiceHandler {
                 }
                 // An operation listed in flight on the removed instance is bound to the removal from now: a service made
                 // again under its name waits only until Incus is seen idle after it, never for good.
-                if let Err(error) = crate::boot_unsettled::retire_pending(&self.cfg, &id, now) {
+                if let Err(error) =
+                    crate::boot_unsettled::retire_pending(&self.cfg, &id, retired_at)
+                {
                     eprintln!(
                         "arca: the pending operation of removed service {} was not retired ({error}); it stays as it reads",
                         id.0

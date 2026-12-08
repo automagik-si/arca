@@ -126,9 +126,20 @@ pub struct ServiceRemoval {
     pub run: Result<Option<PlanRun>, ApprovalRefusal>,
 }
 
+/// Logical incarnation and journalled instance UUID bound when `service_remove` selects its target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceRemovalBinding {
+    pub canonical_id: String,
+    pub created: u64,
+    pub project: String,
+    pub instance: String,
+    pub expected_uuid: Option<String>,
+}
+
 /// A removal authorized by an approval or by rollback of a guarded fresh create.
 pub struct SpentServiceRemoval {
     entry: EntryId,
+    binding: Option<ServiceRemovalBinding>,
 }
 
 /// One fresh capped create, captured before effects and consumed only if its initial start fails.
@@ -146,6 +157,8 @@ pub enum ServiceRemovalError {
     /// A function of the same project links to the service: its names. Nothing was proposed and nothing changed. A
     /// function's links are part of the definition its owner approved, so the function is removed first.
     LinkedFunctions(Vec<String>),
+    /// The selected service was removed or replaced by another incarnation under the same entry ID before deletion.
+    Replaced,
 }
 
 impl Kernel {
@@ -215,6 +228,7 @@ impl Kernel {
         // settlement that finds the old value records the intent as failed. An entry whose record cannot be written keeps
         // its intent open and untouched, and is not applied.
         // At a start nothing is held unaccounted yet: an entry carried now needs no letting go.
+        let effective_accounted = merged_accounted(state_dir, store.accounted());
         let (skip, _) = keep_uncertain_open(
             state_dir,
             &journal,
@@ -222,7 +236,7 @@ impl Kernel {
             store
                 .current()
                 .map_or(&[][..], |signed| &signed.document.entries),
-            store.accounted(),
+            &effective_accounted,
         );
         let mut unaccounted = BTreeSet::new();
         let mut reconciler = Reconciler::open_resuming_skipping(
@@ -248,7 +262,13 @@ impl Kernel {
         unaccounted.extend(skip.iter().cloned());
         let converged = reconciler.converged();
         let retained_entries = retained.entries().map_err(retained_failure)?;
-        let accounted = accounted(&store, reconciler.journal(), &converged, &unaccounted);
+        let accounted = accounted(
+            &store,
+            state_dir,
+            reconciler.journal(),
+            &converged,
+            &unaccounted,
+        );
         store.save_accounted(converged, retained_entries, accounted)?;
         let applied_seq = AppliedSeq::default();
         applied_seq.publish(store.applied().map(|applied| applied.seq));
@@ -329,9 +349,10 @@ impl Kernel {
             .iter()
             .find(|held| &held.id == entry)
             .is_some_and(|held| self.reconciler.converged().contains(held));
-        // An effect at or below the entry's watermark was accounted for when it converged ([`accounted`]): never open
-        // again, so an object an operator cleared from the open-write record is not written back.
-        let through = self.store.accounted().get(entry).copied().unwrap_or(0);
+        // An effect at or below the entry's watermark was accounted for when it converged ([`accounted`]) or was
+        // durably carried into `service-write-open.json`: never open again, so an object an operator cleared is not
+        // written back even if an earlier `desired.json` save failed.
+        let through = self.effective_accounted_for(entry);
         open.extend(
             journal
                 .live(entry)
@@ -342,6 +363,12 @@ impl Kernel {
                 .map(|record| crate::boot_unsettled::target_key(&record.target)),
         );
         open
+    }
+
+    fn effective_accounted_for(&self, entry: &EntryId) -> u64 {
+        let stored = self.store.accounted().get(entry).copied().unwrap_or(0);
+        let carried = crate::boot_unsettled::carried_watermark(&self.state_dir, entry);
+        stored.max(carried)
     }
 
     /// How far `entry`'s watermark ([`DesiredStore::accounted`]) may move once every object [`Kernel::open_targets`]
@@ -360,7 +387,7 @@ impl Kernel {
             .iter()
             .find(|held| &held.id == entry)
             .is_some_and(|held| self.reconciler.converged().contains(held));
-        let through = self.store.accounted().get(entry).copied().unwrap_or(0);
+        let through = self.effective_accounted_for(entry);
         journal
             .live(entry)
             .iter()
@@ -369,21 +396,21 @@ impl Kernel {
             .max()
     }
 
-    /// Moves `entry`'s watermark ([`DesiredStore::accounted`]) forward to `through`, durably, after a call carried every
-    /// effect up to it to the open-write record outside a proposal (a boot-only retry's, before it sends anything): the
-    /// record holds them from then on, so an object an operator clears from it once Incus is idle is never written back
-    /// by a later retry or proposal. It never moves back, and a watermark that cannot be saved stays where it was.
+    /// Moves `entry`'s watermark ([`DesiredStore::accounted`]) forward to at least `through` (and reconciles any
+    /// durable `carriedThrough` watermarks from `service-write-open.json`), durably in `desired.json`.
     pub(crate) fn account_carried(
         &mut self,
         entry: &EntryId,
         through: u64,
     ) -> Result<(), KernelError> {
-        let mut next = self.store.accounted().clone();
+        let mut next = merged_accounted(&self.state_dir, self.store.accounted());
         let mark = next.entry(entry.clone()).or_insert(0);
-        if *mark >= through {
+        if *mark < through {
+            *mark = through;
+        }
+        if next == *self.store.accounted() {
             return Ok(());
         }
-        *mark = through;
         let retained = self.retained.entries().map_err(retained_failure)?;
         let converged = self.reconciler.converged();
         self.store.save_accounted(converged, retained, next)
@@ -1249,12 +1276,13 @@ impl Kernel {
         // A write of an entry that may still land is carried to the open-write record before that entry can be applied
         // again and converge over it; an entry whose record cannot be written is left as it is. The entries are read as
         // they stand before this proposal, so one that converged is never listed again by a change of its own.
+        let effective_accounted = merged_accounted(&self.state_dir, self.store.accounted());
         let (skip, carried) = keep_uncertain_open(
             &self.state_dir,
             self.reconciler.journal(),
             &self.reconciler.converged(),
             self.entries(),
-            self.store.accounted(),
+            &effective_accounted,
         );
         // A removal of such an entry would send its inverse over that write: it is refused before it is saved.
         if let Some(id) = changes.iter().find_map(|change| match change {
@@ -1428,9 +1456,33 @@ impl Kernel {
         self.remove_service_spent(
             SpentServiceRemoval {
                 entry: attempt.entry,
+                binding: None,
             },
             now_ms,
         )
+    }
+
+    /// Whether `entry` still holds the exact logical incarnation and journalled instance UUID captured in `binding`.
+    pub fn removal_binding_matches(
+        &self,
+        entry: &EntryId,
+        binding: &ServiceRemovalBinding,
+    ) -> bool {
+        let Some(current) = self
+            .entries()
+            .iter()
+            .find(|found| &found.id == entry && found.plugin.0 == "arca.service")
+            .and_then(|found| {
+                serde_json::from_value::<crate::service::ServiceConfig>(found.config.clone()).ok()
+            })
+        else {
+            return false;
+        };
+        self.service_id(entry, &current) == binding.canonical_id
+            && current.created == binding.created
+            && current.project == binding.project
+            && current.instance == binding.instance
+            && self.service_uuid(entry, &current.instance) == binding.expected_uuid
     }
 
     /// Spends one service-action approval, removes its entry and runs its pending plan under the caller's one kernel lock.
@@ -1461,6 +1513,29 @@ impl Kernel {
             .map_err(ServiceRemovalError::Approval)?;
         Ok(SpentServiceRemoval {
             entry: entry.clone(),
+            binding: None,
+        })
+    }
+
+    /// Checks that `binding` still matches `entry`, then checks and spends the owner's approval of a removal bound to
+    /// that logical incarnation and journalled UUID.
+    pub fn spend_service_removal_bound(
+        &mut self,
+        entry: &EntryId,
+        binding: ServiceRemovalBinding,
+        target: &str,
+        args: &Value,
+        approval: &str,
+        now_ms: u64,
+    ) -> Result<SpentServiceRemoval, ServiceRemovalError> {
+        if !self.removal_binding_matches(entry, &binding) {
+            return Err(ServiceRemovalError::Replaced);
+        }
+        self.check_approval(ArcaAction::Delete, target, args, approval, now_ms)
+            .map_err(ServiceRemovalError::Approval)?;
+        Ok(SpentServiceRemoval {
+            entry: entry.clone(),
+            binding: Some(binding),
         })
     }
 
@@ -1469,7 +1544,24 @@ impl Kernel {
     pub fn spend_service_removal_authorized(&mut self, entry: &EntryId) -> SpentServiceRemoval {
         SpentServiceRemoval {
             entry: entry.clone(),
+            binding: None,
         }
+    }
+
+    /// The same pre-approved removal as [`Kernel::spend_service_removal_authorized`], bound to a specific incarnation
+    /// and journalled UUID enforced at deletion.
+    pub fn spend_service_removal_authorized_bound(
+        &mut self,
+        entry: &EntryId,
+        binding: ServiceRemovalBinding,
+    ) -> Result<SpentServiceRemoval, ServiceRemovalError> {
+        if !self.removal_binding_matches(entry, &binding) {
+            return Err(ServiceRemovalError::Replaced);
+        }
+        Ok(SpentServiceRemoval {
+            entry: entry.clone(),
+            binding: Some(binding),
+        })
     }
 
     pub fn remove_service_spent(
@@ -1478,6 +1570,11 @@ impl Kernel {
         now_ms: u64,
     ) -> Result<ServiceRemoval, ServiceRemovalError> {
         let entry = &spent.entry;
+        if let Some(binding) = &spent.binding
+            && !self.removal_binding_matches(entry, binding)
+        {
+            return Err(ServiceRemovalError::Replaced);
+        }
         // The removed service's name and project, from its record: a link is revoked only among the services of one
         // project, so a removal in one tenant never touches a service of the same name elsewhere.
         let removed = self
@@ -1657,6 +1754,7 @@ impl Kernel {
         let converged = self.reconciler.converged();
         let accounted = accounted(
             &self.store,
+            &self.state_dir,
             self.reconciler.journal(),
             &converged,
             &self.unaccounted,
@@ -1700,6 +1798,18 @@ fn carried_durably(
     }
 }
 
+/// Effective per-entry watermarks: the maximum of `desired.json`'s `accounted` and any watermark durably carried
+/// inside `service-write-open.json` (`carriedThrough`), so a failed `desired.json` save never loses a carried
+/// watermark across retries or restarts.
+fn merged_accounted(state_dir: &Path, stored: &BTreeMap<EntryId, u64>) -> BTreeMap<EntryId, u64> {
+    let mut merged = stored.clone();
+    for (entry, through) in crate::boot_unsettled::all_carried_watermarks(state_dir) {
+        let mark = merged.entry(entry).or_insert(0);
+        *mark = (*mark).max(through);
+    }
+    merged
+}
+
 /// The store's watermark of each entry's journal effects ([`DesiredStore::accounted`]), moved forward for every entry
 /// that converged on the record the current document holds and has no intent left unresolved: every effect it has now
 /// was accounted for by that convergence. An entry converged on an older record, or with an open intent, keeps its mark,
@@ -1707,11 +1817,12 @@ fn carried_durably(
 /// does not account for an effect the pass did not carry or resolve).
 fn accounted(
     store: &DesiredStore,
+    state_dir: &Path,
     journal: &Journal<FileJournal>,
     converged: &[arca_kernel::desired::Entry],
     unaccounted: &BTreeSet<EntryId>,
 ) -> BTreeMap<EntryId, u64> {
-    let mut next = store.accounted().clone();
+    let mut next = merged_accounted(state_dir, store.accounted());
     let desired = store
         .current()
         .map_or(&[][..], |signed| &signed.document.entries);
@@ -1784,13 +1895,21 @@ fn keep_uncertain_open(
     let mut skip = BTreeSet::new();
     let mut carried = BTreeSet::new();
     for id in ids {
-        let targets: BTreeSet<String> = if poisoned {
-            BTreeSet::from([crate::boot_unsettled::ENTRY_WIDE.to_string()])
+        let (targets, carried_mark): (BTreeSet<String>, Option<u64>) = if poisoned {
+            (
+                BTreeSet::from([crate::boot_unsettled::ENTRY_WIDE.to_string()]),
+                None,
+            )
         } else {
             // An effect at or below the entry's watermark was accounted for when it converged: never listed again.
             let through = accounted.get(&id).copied().unwrap_or(0);
             let live = journal.live(&id);
-            unresolved
+            let uncertain_max = live
+                .iter()
+                .filter(|record| record.uncertain && record.id > through)
+                .map(|record| record.id)
+                .max();
+            let targets = unresolved
                 .iter()
                 .filter(|record| record.entry == id)
                 .chain(
@@ -1798,14 +1917,18 @@ fn keep_uncertain_open(
                         .filter(|record| record.uncertain && record.id > through),
                 )
                 .map(|record| crate::boot_unsettled::target_key(&record.target))
-                .collect()
+                .collect();
+            (targets, uncertain_max)
         };
         if targets.is_empty() {
             continue;
         }
-        if let Err(error) = crate::boot_unsettled::change_open_in(state_dir, &id, |held| {
-            held.union(&targets).cloned().collect()
-        }) {
+        if let Err(error) = crate::boot_unsettled::change_open_in_with_watermark(
+            state_dir,
+            &id,
+            carried_mark,
+            |held| held.union(&targets).cloned().collect(),
+        ) {
             eprintln!(
                 "arca: {} holds a write that may still land, and the record of it could not be written ({error}): it is not applied now",
                 id.0

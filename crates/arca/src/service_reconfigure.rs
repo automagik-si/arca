@@ -934,12 +934,26 @@ impl ServiceHandler {
         entry_id: &str,
         targets: &BTreeSet<String>,
     ) -> std::io::Result<()> {
-        if targets.is_empty() {
+        self.carry_open_through(entry_id, targets, None)
+    }
+
+    /// Carries `targets` into `service-write-open.json` and atomically advances `carriedThrough[entry_id]` to at least
+    /// `through` in the same file replacement, so a subsequent `desired.json` save failure cannot resurrect them.
+    pub(super) fn carry_open_through(
+        &self,
+        entry_id: &str,
+        targets: &BTreeSet<String>,
+        through: Option<u64>,
+    ) -> std::io::Result<()> {
+        if targets.is_empty() && through.is_none() {
             return Ok(());
         }
-        crate::boot_unsettled::change_open(&self.cfg, &EntryId(entry_id.to_string()), |held| {
-            held.union(targets).cloned().collect()
-        })
+        crate::boot_unsettled::change_open_with_watermark(
+            &self.cfg,
+            &EntryId(entry_id.to_string()),
+            through,
+            |held| held.union(targets).cloned().collect(),
+        )
         .map(|_| ())
     }
 
@@ -1107,7 +1121,6 @@ impl ServiceHandler {
                     Some(service_update::Verify {
                         seconds,
                         digest: &digest,
-                        from_template: false,
                     }),
                 )?;
                 return Ok(json!({
@@ -1515,12 +1528,13 @@ impl ServiceHandler {
             self.exec
                 .clear_hung_seen_stopped(&seen.name, seen.uuid.as_deref());
         }
-        // A start owed (this change stopped the live service for its `/run`, or an earlier one left one to make) is
-        // discharged only by a service that comes back healthy, as a boot-only retry's is: one that does not keeps its
-        // mark and the obligation, and a reconfigure proposed again restarts it and checks it.
+        // A start owed (this change stopped the live service for its `/run`, or an earlier one left one to make) or a
+        // live boot already in doubt before this reconfigure (`doubted_before`, even when memory `/run` is already
+        // proven) is discharged only after a successful health check: one that fails keeps its boot mark intact.
         let start_owed = was_running && (to_memory || owed);
+        let check_health = start_owed || (was_running && doubted_before);
         let mut healthy = String::new();
-        if start_owed {
+        if check_health {
             let key = service_update::KeyUpdate::checking(next.health.as_ref(), seconds);
             match self.check_started(&changer, &entry, &next, &seen, &journal, key) {
                 Ok(words) => healthy = format!(" and {words}"),
@@ -1530,8 +1544,13 @@ impl ServiceHandler {
                         false,
                         json!({ "unsettled": true, "runEmptied": tried.get() && emptied.get() }),
                     );
+                    let obligation = if start_owed {
+                        " and still owes a start checked for its health"
+                    } else {
+                        ""
+                    };
                     return Err(service_refused(format!(
-                        "reconfigure service {name}: its change was applied and it was restarted for it, but it did not come back healthy: {why}. It stays marked unsettled and still owes a start checked for its health: a reconfigure proposed again (nothing left to write) restarts it and checks it, and service_status and service_logs show how it is.{kept}"
+                        "reconfigure service {name}: its change was applied and it was restarted for it, but it did not come back healthy: {why}. It stays marked unsettled{obligation}: a reconfigure proposed again (nothing left to write) restarts it and checks it, and service_status and service_logs show how it is.{kept}"
                     )));
                 }
             }
