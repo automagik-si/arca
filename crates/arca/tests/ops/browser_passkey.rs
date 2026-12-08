@@ -1,0 +1,2166 @@
+//! A real browser passkey ceremony on the approval page: `arca serve` in its own process on a scratch state directory, over a
+//! fake Incus, its page served at `https://localhost:<port>` through a TLS front with a throwaway certificate, and a headless
+//! Chromium whose WebAuthn virtual authenticators (CDP `WebAuthn.addVirtualAuthenticator`) play the owner's devices.
+//!
+//! The page's own JavaScript runs every ceremony: the first passkey is registered with the setup code (a stub
+//! `notify-send` on the server's `PATH` stands in for the desktop), a second is added on the `passkey_add` path and
+//! confirmed by the first, the first approves a delete plan, and the second approves an owner approval request, whose
+//! requester then spends the approval through the real `service_remove`. The test reads back the spend's audit outcome
+//! (`via=passkey`, the key's fingerprint, its sign count and its synced flag), the kept sign counts and the spent nonces.
+//!
+//! Synthetic-key tests sign their own assertions; this one checks what a browser really sends: the credential the page
+//! registers, the one it selects, the origin and rp it reports, and the flags and counters of a real authenticator.
+//!
+//! It needs Chromium and `openssl`, so it is ignored by default. Run it with:
+//!
+//! ```text
+//! cargo test -p arca --test ops browser_passkey:: -- --ignored --nocapture
+//! ```
+//!
+//! `ARCA_TEST_CHROME` names another Chromium binary (default `/usr/bin/google-chrome`). Every secret stays in the scratch
+//! directory, which is removed when the test ends; nothing is printed but the outcome. Chromium runs with `HOME` and its
+//! profile in that directory and with its background networking and component updates off.
+//!
+//! The replay: once the requester has spent the approval, `nats` is created again under the same name and the approval is
+//! sent again, so the call reaches the approval check rather than a not_found. Both devices are device-bound passkeys that
+//! count, and Arca checks the count before the nonce, so the replay is refused by the sign count (`owner_approval`,
+//! `SignCountRegressed`), with no nonce spent and the kept count unchanged. The nonce refusal (`Replayed`) belongs to a
+//! synced passkey that reports count 0. Chromium's virtual authenticator cannot be one: with backup eligibility and state
+//! set it still counts (Chrome 155: 2, then 3). That path is proved in process, with a synced software passkey at count 0,
+//! by `g7_a_spent_approval_re_encoded_as_its_high_s_twin_verifies_and_is_refused_as_a_replay_by_its_nonce`.
+//!
+//! The server is not a scratch run (`kernel.scratch` stays false): a scratch run takes only `arcak-scratch-*` projects, and
+//! the service and postgres verbs this test drives work only in the `arcak-svc` project, so serve would refuse the config.
+//! The state directory, the token directory, the fake Incus and the trust are all the test's own.
+
+use crate::chrome_pipe;
+
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use arca_approval::load_state_passkeys;
+use arca_incus::{FakeIncus, FakeState, IncusRead as _};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use chrome_pipe::{Pipe, WAIT};
+
+const CHROME_ENV: &str = "ARCA_TEST_CHROME";
+const DEFAULT_CHROME: &str = "/usr/bin/google-chrome";
+const APPROVED: &str = "Approved. Return to your MCP client.";
+
+/// A fresh directory under the default temporary directory, removed when the test ends. The default keeps the unix socket
+/// path short.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .subsec_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("arca-pk-{}-{nanos}-{tag}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create the scratch directory");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        Scratch(dir)
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    /// Removes the directory, retrying while a browser helper that outlived the browser still writes its profile.
+    fn drop(&mut self) {
+        for _ in 0..50 {
+            if fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn private_dir(path: &Path) {
+    fs::create_dir_all(path).expect("create a directory");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+}
+
+/// The binary, with no home directory and no variable to take a config or a token from: a call that names neither must
+/// never read the files of the user who runs the tests.
+fn arca() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_arca"));
+    command
+        .env("HOME", "/nonexistent/arca-test-home")
+        .env_remove("ARCA_CONFIG")
+        .env_remove("ARCA_TOKEN_FILE")
+        // No screen, unless a test says there is one: what `init` and `status` say next depends on it, and must not
+        // depend on where the tests run.
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY");
+    command
+}
+
+fn run(command: &mut Command, what: &str) {
+    let out = command.output().unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert!(
+        out.status.success(),
+        "{what}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A throwaway P-256 certificate for `localhost`, made by `openssl`: the DER certificate, the PKCS#8 key, and the base64
+/// SHA-256 of its public key, which Chromium is told to accept (`--ignore-certificate-errors-spki-list`). With that flag the
+/// page is a valid secure context, so WebAuthn runs as it does behind the owner's real proxy.
+fn certificate(dir: &Path) -> (Vec<u8>, Vec<u8>, String) {
+    private_dir(dir);
+    run(
+        Command::new("openssl")
+            .current_dir(dir)
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                "key.pem",
+                "-out",
+                "cert.pem",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=DNS:localhost",
+            ])
+            .stderr(Stdio::piped()),
+        "openssl makes the certificate",
+    );
+    run(
+        Command::new("openssl").current_dir(dir).args([
+            "x509", "-in", "cert.pem", "-outform", "DER", "-out", "cert.der",
+        ]),
+        "openssl writes the DER certificate",
+    );
+    run(
+        Command::new("openssl").current_dir(dir).args([
+            "pkcs8", "-topk8", "-nocrypt", "-in", "key.pem", "-outform", "DER", "-out", "key.der",
+        ]),
+        "openssl writes the PKCS#8 key",
+    );
+    run(
+        Command::new("sh").current_dir(dir).arg("-c").arg(
+            "openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform DER -out spki.der",
+        ),
+        "openssl writes the public key",
+    );
+    let spki = fs::read(dir.join("spki.der")).expect("the public key");
+    (
+        fs::read(dir.join("cert.der")).expect("the certificate"),
+        fs::read(dir.join("key.der")).expect("the key"),
+        STANDARD.encode(Sha256::digest(&spki)),
+    )
+}
+
+/// The TLS front, as the owner's reverse proxy is: TLS from the browser, plain HTTP to the server's unix socket, byte for byte.
+fn tls_front(listener: std::net::TcpListener, cert: Vec<u8>, key: Vec<u8>, upstream: PathBuf) {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+        )
+        .expect("the certificate loads");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    listener.set_nonblocking(true).expect("nonblocking");
+    thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("the listener");
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    continue;
+                };
+                let (acceptor, upstream) = (acceptor.clone(), upstream.clone());
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let Ok(mut unix) = tokio::net::UnixStream::connect(&upstream).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut tls, &mut unix).await;
+                });
+            }
+        });
+    });
+}
+
+/// What a test's node is started through: a shell that closes every file it was handed but its three standard ones,
+/// then becomes the program. A test process may hold files that are not its own to pass on, such as the descriptor of a
+/// lock its runner took; a node that inherited one would keep it for as long as it lived.
+const CLOSE_THEN_EXEC: &str = r#"for fd in /proc/$$/fd/*; do fd=${fd##*/}; case $fd in 0|1|2) ;; *) eval "exec $fd>&-" 2>/dev/null ;; esac; done; exec "$0" "$@""#;
+
+/// `arca serve --config <config>` as a command to spawn, with no file of the test's process but its standard three.
+fn serve_command(config: &Path) -> Command {
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(CLOSE_THEN_EXEC)
+        .arg(env!("CARGO_BIN_EXE_arca"))
+        .env("HOME", "/nonexistent/arca-test-home")
+        .env_remove("ARCA_CONFIG")
+        .env_remove("ARCA_TOKEN_FILE")
+        .args(["serve", "--config"])
+        .arg(config);
+    command
+}
+
+/// A server process with its stderr in a file, killed if the test ends first.
+struct Serve {
+    child: Option<Child>,
+    log: PathBuf,
+}
+
+impl Serve {
+    fn start(config: &Path, bin: &Path, log: PathBuf) -> Serve {
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let child = serve_command(config)
+            .env("PATH", path)
+            .stdout(Stdio::null())
+            .stderr(File::create(&log).expect("the server log"))
+            .spawn()
+            .expect("start arca serve");
+        Serve {
+            child: Some(child),
+            log,
+        }
+    }
+
+    fn wait_for(&mut self, socket: &Path) {
+        let deadline = Instant::now() + WAIT;
+        while UnixStream::connect(socket).is_err() {
+            if let Some(status) = self
+                .child
+                .as_mut()
+                .expect("running")
+                .try_wait()
+                .expect("poll")
+            {
+                panic!(
+                    "the server exited before listening ({status}): {}",
+                    self.log_text()
+                );
+            }
+            assert!(Instant::now() < deadline, "the server listens in time");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn terminate(&mut self) -> Option<i32> {
+        let mut child = self.child.take()?;
+        let _ = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = child.try_wait().expect("poll") {
+                return status.code();
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// One `tools/call` over the unix socket. Returns the JSON-RPC reply.
+fn mcp(socket: &Path, secret: &str, id: u64, name: &str, arguments: Value) -> Value {
+    let body = json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": { "name": name, "arguments": arguments }
+    })
+    .to_string();
+    let mut stream = UnixStream::connect(socket).expect("connect");
+    stream.set_read_timeout(Some(WAIT)).expect("a deadline");
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: arca\r\nContent-Type: application/json\r\nAuthorization: Bearer {secret}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).expect("send");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).expect("read");
+    let text = reply
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or_default();
+    serde_json::from_str(text).unwrap_or_else(|_| panic!("{name} answers JSON-RPC"))
+}
+
+/// The structured result of a call that must succeed.
+fn result(reply: &Value, what: &str) -> Value {
+    assert!(reply.get("error").is_none(), "{what} succeeds: {reply}");
+    assert_ne!(reply["result"]["isError"], true, "{what} succeeds: {reply}");
+    reply["result"]["structuredContent"].clone()
+}
+
+/// A Chromium driven over `--remote-debugging-pipe`: CDP messages are JSON, each ended by a NUL byte, read from fd 3 and
+/// written to fd 4. `sh` puts the child's stdin and stdout there, so no WebSocket client and no unsafe code is needed.
+struct Chrome {
+    pipe: Pipe,
+    events: VecDeque<Value>,
+    session: String,
+}
+
+impl Chrome {
+    /// Launches `binary` with its profile and `HOME` in the scratch directory, and with no background traffic of its own.
+    fn launch(binary: &str, home: &Path, spki: &str, log: &Path) -> Chrome {
+        let certificate = format!("--ignore-certificate-errors-spki-list={spki}");
+        let mut chrome = Chrome {
+            pipe: Pipe::launch(Path::new(binary), home, log, &[&certificate]),
+            events: VecDeque::new(),
+            session: String::new(),
+        };
+        let target = chrome.send(None, "Target.createTarget", json!({ "url": "about:blank" }));
+        let attached = chrome.send(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": target["targetId"], "flatten": true }),
+        );
+        chrome.session = attached["sessionId"]
+            .as_str()
+            .expect("a session")
+            .to_string();
+        chrome
+    }
+
+    /// Sends one command, to the page's session or the browser, and waits for its answer. Events read meanwhile are kept.
+    fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Value {
+        self.pipe
+            .send(session, method, params, |event| {
+                self.events.push_back(event)
+            })
+            .unwrap_or_else(|error| panic!("{method}: {error}"))
+    }
+
+    fn page(&mut self, method: &str, params: Value) -> Value {
+        let session = self.session.clone();
+        self.send(Some(&session), method, params)
+    }
+
+    /// Waits for the next event named `method`.
+    fn event(&mut self, method: &str) -> Value {
+        if let Some(at) = self.events.iter().position(|e| e["method"] == method) {
+            return self.events.remove(at).expect("the event")["params"].clone();
+        }
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match self.pipe.receive(deadline) {
+                Ok(event) if event["method"] == method => return event["params"].clone(),
+                Ok(other) => self.events.push_back(other),
+                Err(_) => panic!("no {method} event in time"),
+            }
+        }
+    }
+
+    /// Evaluates `js` in the page as a user gesture, awaiting a promise, and returns its value.
+    fn eval(&mut self, js: &str) -> Value {
+        let answer = self.page(
+            "Runtime.evaluate",
+            json!({ "expression": js, "awaitPromise": true, "returnByValue": true, "userGesture": true }),
+        );
+        if let Some(thrown) = answer.get("exceptionDetails") {
+            panic!("the page threw on {js}: {thrown}");
+        }
+        answer["result"]["value"].clone()
+    }
+
+    fn open(&mut self, origin: &str, path: &str, selector: &str) {
+        self.page("Page.navigate", json!({ "url": format!("{origin}{path}") }));
+        let url = format!("{origin}{path}");
+        let deadline = Instant::now() + WAIT;
+        while self.eval(&format!(
+            "location.href === {url:?} && document.readyState === 'complete' && !!document.querySelector({selector:?})"
+        )) != json!(true) {
+            assert!(Instant::now() < deadline, "{path} loaded with {selector}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn open_approval_ui(&mut self, origin: &str, path: &str, expected_badge: &str) {
+        self.page("Network.enable", json!({}));
+        self.page("Log.enable", json!({}));
+        self.page("Runtime.enable", json!({}));
+        self.page("Audits.enable", json!({}));
+        self.open(origin, path, ".approval-card");
+        assert_eq!(
+            self.eval("document.querySelector('.arca-pill').textContent"),
+            json!(expected_badge),
+            "{path} shows its context"
+        );
+
+        let assets = self.eval(
+            r#"Promise.all([
+              ...Array.from(document.querySelectorAll('link[href^="/shared/"]'), link => link.href),
+              '/shared/arca-ark/arca-ark-horizontal.svg',
+              '/shared/fonts/fredoka-latin.woff2',
+              '/shared/fonts/dm-sans-latin.woff2',
+            ].map(async url => [new URL(url, location.href).pathname, (await fetch(url)).status]))"#,
+        );
+        assert_eq!(
+            assets,
+            json!([
+                ["/shared/arca-ark/favicon.svg", 200],
+                ["/shared/arca-ark/apple-touch-icon-180.png", 200],
+                ["/shared/tokens.css", 200],
+                ["/shared/arca-ds.css", 200],
+                ["/shared/arca-ark/arca-ark-horizontal.svg", 200],
+                ["/shared/fonts/fredoka-latin.woff2", 200],
+                ["/shared/fonts/dm-sans-latin.woff2", 200],
+            ]),
+            "{path} can fetch every shared asset from the node"
+        );
+
+        let read_styles = r#"document.fonts.ready.then(async () => {
+                  // The page's theme follows a system change in its media listener, which runs before the next frame.
+                  await new Promise(resolve => requestAnimationFrame(() => resolve()));
+                  const shell = document.querySelector('.arca-card');
+                  const card = getComputedStyle(shell);
+                  const primary = document.querySelector('.arca-button-primary');
+                  const logo = document.querySelector('.ark-logo');
+                  const box = logo.getBoundingClientRect();
+                  const bounds = shell.getBoundingClientRect();
+                  const gutter = parseFloat(getComputedStyle(shell.parentElement).paddingLeft);
+                  const maxWidth = (shell.classList.contains('passkey-card') ? 34 : 29) * 16;
+                  // Wait for the shared button's background transition after changing the theme.
+                  await Promise.all(primary.getAnimations().map(animation => animation.finished));
+                  const button = getComputedStyle(primary);
+                  const luminance = color => color.match(/\d+/g).slice(0, 3).map(value => {
+                    const channel = Number(value) / 255;
+                    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+                  }).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+                  const contrast = (text, paper) => {
+                    const values = [luminance(text), luminance(paper)];
+                    return (Math.max(...values) + 0.05) / (Math.min(...values) + 0.05);
+                  };
+                  return {
+                    scheme: getComputedStyle(document.documentElement).colorScheme,
+                    radius: card.borderTopLeftRadius,
+                    padded: parseFloat(card.paddingTop) >= 16,
+                    fits: document.documentElement.scrollWidth === innerWidth &&
+                      Math.abs(bounds.width - Math.min(maxWidth, innerWidth - 2 * gutter)) < 1 &&
+                      Math.abs(bounds.left + bounds.right - innerWidth) < 1,
+                    logo: box.width > 0 && box.height > 0 && getComputedStyle(logo).maskImage.includes('/shared/arca-ark/arca-ark-horizontal.svg'),
+                    fonts: Array.from(document.fonts).filter(font => font.status === 'loaded').map(font => font.family).sort(),
+                    background: card.backgroundColor,
+                    contrast: Math.min(contrast(card.color, card.backgroundColor), contrast(button.color, button.backgroundColor)),
+                  };
+                })"#;
+        for (width, height, mobile) in [(390, 844, true), (1100, 900, false)] {
+            self.page(
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile }),
+            );
+            let mut backgrounds = Vec::new();
+            for scheme in ["light", "dark"] {
+                self.page(
+                    "Emulation.setEmulatedMedia",
+                    json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] }),
+                );
+                let styles = self.eval(read_styles);
+                assert_eq!(styles["scheme"], json!(scheme), "{path}");
+                assert_eq!(styles["radius"], json!("24px"), "{path}");
+                assert_eq!(styles["padded"], json!(true), "{path}");
+                assert_eq!(styles["fits"], json!(true), "{path} at {width}px");
+                assert_eq!(styles["logo"], json!(true), "{path}");
+                assert_eq!(styles["fonts"], json!(["DM Sans", "Fredoka"]), "{path}");
+                assert!(
+                    styles["contrast"].as_f64().unwrap() >= 4.5,
+                    "{path}: {styles}"
+                );
+                backgrounds.push(styles["background"].clone());
+            }
+            assert_ne!(backgrounds[0], backgrounds[1], "{path} changes theme");
+        }
+        self.page("Emulation.clearDeviceMetricsOverride", json!({}));
+        self.page("Emulation.setEmulatedMedia", json!({ "features": [] }));
+
+        for domain in ["Audits", "Runtime", "Log", "Network"] {
+            self.page(&format!("{domain}.disable"), json!({}));
+        }
+        for event in self.events.drain(..) {
+            let params = &event["params"];
+            let error = match event["method"].as_str() {
+                Some("Audits.issueAdded") => {
+                    params["issue"]["code"] == "ContentSecurityPolicyIssue"
+                }
+                Some("Runtime.exceptionThrown" | "Network.loadingFailed") => true,
+                Some("Runtime.consoleAPICalled") => params["type"] == "error",
+                Some("Log.entryAdded") => params["entry"]["level"] == "error",
+                Some("Network.responseReceived") => params["response"]["status"]
+                    .as_f64()
+                    .is_some_and(|status| status >= 400.0),
+                _ => false,
+            };
+            assert!(
+                !error,
+                "{path} reported a console, CSP or network error: {event}"
+            );
+        }
+    }
+
+    /// Clicks the button `selector` once it is on the page, enabled, and not held off: the page holds taps for a moment
+    /// after its cards moved (`inert`), and a person's tap does nothing there.
+    fn click(&mut self, selector: &str) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let found = self.eval(&format!(
+                "(() => {{ const b = document.querySelector({selector:?}); if (!b || b.disabled || b.closest('[inert]')) return false; b.click(); return true; }})()"
+            ));
+            if found == json!(true) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{selector} is on the page and enabled"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// A person's tap at `(x, y)` in the page's viewport: a real mouse press and release, which an `inert` part of the page
+    /// does not take.
+    fn tap_at(&mut self, x: f64, y: f64) {
+        for kind in ["mousePressed", "mouseReleased"] {
+            self.page(
+                "Input.dispatchMouseEvent",
+                json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }),
+            );
+        }
+    }
+
+    /// Waits until the page's status line reads `want` (its start) in the ok tone. A bad or warning tone fails at once.
+    fn status_ok(&mut self, want: &str, serve: &Serve) -> String {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let seen = self.eval(
+                "(() => { const s = document.getElementById('status'); return [s.textContent, s.dataset.tone || ''] })()",
+            );
+            let (text, tone) = (
+                seen[0].as_str().unwrap_or_default().to_string(),
+                seen[1].as_str().unwrap_or_default().to_string(),
+            );
+            if tone == "ok" && text.starts_with(want) {
+                return text;
+            }
+            if tone == "bad" || tone == "warn" {
+                panic!(
+                    "the page says {text:?} ({tone}) while waiting for {want:?}; server log:\n{}",
+                    serve.log_text()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the page reads {want:?} in time, it reads {text:?}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// A virtual device holding passkeys: `internal` is the laptop's own, `cable` a phone's over the hybrid transport. Chrome
+    /// keeps at most one `internal` device per browser.
+    fn authenticator(&mut self, transport: &str) -> String {
+        let added = self.page(
+            "WebAuthn.addVirtualAuthenticator",
+            json!({ "options": {
+                "protocol": "ctap2", "transport": transport, "hasResidentKey": true,
+                "hasUserVerification": true, "isUserVerified": true, "automaticPresenceSimulation": true
+            }}),
+        );
+        added["authenticatorId"]
+            .as_str()
+            .expect("an id")
+            .to_string()
+    }
+
+    /// Whether `authenticator` answers a request at once (`true`) or never confirms presence (`false`), so only the others
+    /// answer it.
+    fn presence(&mut self, authenticator: &str, on: bool) {
+        self.page(
+            "WebAuthn.setAutomaticPresenceSimulation",
+            json!({ "authenticatorId": authenticator, "enabled": on }),
+        );
+    }
+}
+
+/// The passkeys the server keeps in its state directory, by fingerprint, in file order.
+fn passkeys(state: &Path) -> Vec<arca_approval::PasskeyLine> {
+    load_state_passkeys(&state.join(arca_approval::STATE_PASSKEYS_FILE)).expect("the passkeys file")
+}
+
+/// The last sign count the server kept for `fingerprint`.
+fn kept_count(state: &Path, fingerprint: &str) -> Option<u64> {
+    let text =
+        fs::read_to_string(state.join(arca_approval::PASSKEY_COUNTS_FILE)).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record["fingerprint"] == fingerprint)
+        .filter_map(|record| record["count"].as_u64())
+        .next_back()
+}
+
+fn lines(path: &Path) -> usize {
+    fs::read_to_string(path).unwrap_or_default().lines().count()
+}
+
+fn instance_exists(fake: &FakeIncus, name: &str) -> bool {
+    arca_incus::UnixIncus::new(fake.socket().to_path_buf())
+        .get(&format!(
+            "/1.0/instances/{name}?project={}",
+            arca_netproject::PROJECT
+        ))
+        .is_ok()
+}
+
+#[test]
+#[ignore = "drives a real Chromium; run with: cargo test -p arca --test ops browser_passkey:: -- --ignored"]
+fn g8_a_real_browser_registers_two_passkeys_and_approves_a_request_and_a_delete_plan_on_the_page() {
+    let chrome_binary = std::env::var(CHROME_ENV).unwrap_or_else(|_| DEFAULT_CHROME.to_string());
+    let scratch = Scratch::new("browser");
+    let state = scratch.at("state");
+    private_dir(&state);
+    let hash_dir = scratch.at("tokens");
+    private_dir(&hash_dir);
+
+    // The Doctor's token, minted by the binary.
+    let secret_file = scratch.at("doctor.secret");
+    run(
+        arca()
+            .args([
+                "token",
+                "mint",
+                "--scope",
+                "doctor",
+                "--id",
+                "doctor-1",
+                "--hash-dir",
+            ])
+            .arg(&hash_dir)
+            .arg("--out")
+            .arg(&secret_file),
+        "token mint",
+    );
+    let doctor = fs::read_to_string(&secret_file)
+        .expect("the secret")
+        .trim_end()
+        .to_string();
+
+    // The fake Incus, a service template, and a stub desktop that keeps the setup code in a private file.
+    let fake = FakeIncus::start(
+        &scratch.0,
+        FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![],
+            networks: vec![],
+            pools: vec![],
+        },
+    )
+    .expect("the fake Incus");
+    fake.add_profile(
+        "default",
+        json!({ "name": "default", "config": {},
+                "devices": { "root": { "type": "disk", "pool": "default", "path": "/" } } }),
+    );
+    let templates = state.join("templates");
+    private_dir(&templates);
+    fs::write(
+        templates.join("nats.json"),
+        json!({
+            "name": "nats", "kind": "oci", "image": "docker.io/library/nats",
+            "digest": format!("sha256:{}", "a".repeat(64)),
+            "ports": [4222], "env": {}, "publishable": false
+        })
+        .to_string(),
+    )
+    .expect("the template");
+    let bin = scratch.at("bin");
+    private_dir(&bin);
+    let code_file = scratch.at("setup-code");
+    let notify = bin.join("notify-send");
+    fs::write(
+        &notify,
+        format!(
+            "#!/bin/sh\numask 077\nprintf '%s' \"$3\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n",
+            code_file.display()
+        ),
+    )
+    .expect("the stub desktop");
+    fs::set_permissions(&notify, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+    // The page origin is https://localhost:<port>; the port is bound before the config names it.
+    let (cert, key, spki) = certificate(&scratch.at("tls"));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let origin = format!(
+        "https://localhost:{}",
+        listener.local_addr().expect("addr").port()
+    );
+    let socket = scratch.at("arca.sock");
+    tls_front(listener, cert, key, socket.clone());
+    let config = scratch.at("node.json");
+    fs::write(
+        &config,
+        json!({
+            "stateDir": state.display().to_string(),
+            "incus": { "socket": fake.socket().display().to_string(), "pools": [] },
+            "listen": { "unix": socket.display().to_string(), "tailnet": null },
+            "tokens": { "hashDir": hash_dir.display().to_string() },
+            "approvalOrigin": origin,
+            "approvalHost": "node1",
+            "kernel": {
+                "projects": [arca_netproject::PROJECT], "scratch": false, "droiddProjects": ["droid"],
+                "reservedCidrs": [], "serviceCidr": "192.0.2.0/24",
+                // A database of the old kind, whose delete waits as a plan: its image is the config's to name.
+                "postgresImage": format!("example/db@sha256:{}", "b".repeat(64))
+            }
+        })
+        .to_string(),
+    )
+    .expect("the config");
+    let mut serve = Serve::start(&config, &bin, scratch.at("serve.log"));
+    serve.wait_for(&socket);
+
+    // What waits for the owner: a delete plan (postgres_delete) and a request to remove the service `nats`.
+    result(
+        &mcp(
+            &socket,
+            &doctor,
+            1,
+            "service_create",
+            json!({ "name": "nats", "template": "nats" }),
+        ),
+        "service_create",
+    );
+    assert!(instance_exists(&fake, "nats"), "nats runs");
+    result(
+        &mcp(
+            &socket,
+            &doctor,
+            2,
+            "postgres_create",
+            json!({ "name": "db1", "image": format!("example/db@sha256:{}", "b".repeat(64)) }),
+        ),
+        "postgres_create",
+    );
+    let deleted = result(
+        &mcp(
+            &socket,
+            &doctor,
+            3,
+            "postgres_delete",
+            json!({ "name": "db1" }),
+        ),
+        "postgres_delete",
+    );
+    assert!(
+        deleted["plan"]["statement"].is_string(),
+        "a delete plan waits: {deleted}"
+    );
+    let asked = result(
+        &mcp(
+            &socket,
+            &doctor,
+            4,
+            "owner_approval_request",
+            json!({ "kind": "arca", "action": "delete", "target": "nats", "args": { "name": "nats" } }),
+        ),
+        "owner_approval_request",
+    );
+    let request = asked["id"].as_str().expect("a request id").to_string();
+
+    // The browser, with the owner's first device, opens the page.
+    let mut chrome = Chrome::launch(
+        &chrome_binary,
+        &scratch.at("chrome"),
+        &spki,
+        &scratch.at("chrome.log"),
+    );
+    chrome.page("WebAuthn.enable", json!({ "enableUI": false }));
+    chrome.page(
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": true }),
+    );
+    let first = chrome.authenticator("internal");
+    chrome.page(
+        "Page.navigate",
+        json!({ "url": format!("{origin}/auth/passkeys") }),
+    );
+    let deadline = Instant::now() + WAIT;
+    while chrome.eval(
+        "document.readyState === 'complete' && document.getElementById('trusted').textContent === '0'",
+    ) != json!(true)
+    {
+        assert!(Instant::now() < deadline, "the passkey page loads with no trusted key");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        chrome.eval("location.origin"),
+        json!(origin),
+        "the page runs at the configured origin"
+    );
+
+    // 1. The first passkey: a setup code from the machine's screen, then the page's registration.
+    chrome.click("#get-code");
+    let deadline = Instant::now() + WAIT;
+    while !code_file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the setup code reaches the screen"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let code = fs::read_to_string(&code_file).expect("the code");
+    assert!(
+        code.len() == 8 && code.bytes().all(|b| b.is_ascii_digit()),
+        "an 8-digit code"
+    );
+    chrome.eval(&format!(
+        "document.getElementById('setup-code').value = {code:?}; document.getElementById('passkey-label').value = 'Laptop'; true"
+    ));
+    chrome.click("#register");
+    chrome.status_ok("Passkey trusted.", &serve);
+    let kept = passkeys(&state);
+    assert_eq!(kept.len(), 1, "one passkey is trusted");
+    assert_eq!(kept[0].rp_id, "localhost");
+    assert_eq!(kept[0].origin, origin);
+    let laptop = kept[0].fingerprint.clone();
+
+    // 2. A second device (a phone), added on the passkey_add path: the new device alone answers the registration (the first holds an
+    //    excluded credential), and the first alone confirms the change. The registration POST is held while the devices
+    //    swap, so which one answers is decided, not raced.
+    let second = chrome.authenticator("cable");
+    chrome.presence(&first, false);
+    chrome.page(
+        "Fetch.enable",
+        json!({ "patterns": [{ "urlPattern": "*/approve/register*", "requestStage": "Request" }] }),
+    );
+    chrome.eval("document.getElementById('passkey-label').value = 'Phone'; true");
+    chrome.click("#register");
+    let paused = chrome.event("Fetch.requestPaused");
+    chrome.presence(&first, true);
+    chrome.presence(&second, false);
+    chrome.page(
+        "Fetch.continueRequest",
+        json!({ "requestId": paused["requestId"] }),
+    );
+    chrome.status_ok("Passkey trusted.", &serve);
+    chrome.page("Fetch.disable", json!({}));
+    let kept = passkeys(&state);
+    assert_eq!(
+        kept.len(),
+        2,
+        "the passkey_add change trusts the second passkey"
+    );
+    let phone = kept
+        .iter()
+        .map(|line| line.fingerprint.clone())
+        .find(|fingerprint| fingerprint != &laptop)
+        .expect("a second fingerprint");
+    assert!(
+        kept_count(&state, &laptop).is_some(),
+        "the change was signed by the first passkey, which kept its count"
+    );
+
+    // 3. The delete plan, approved by the first device on its card.
+    let nonces = state.join("approval-nonces.jsonl");
+    let spent_before = lines(&nonces);
+    let deletes = |fake: &FakeIncus| {
+        fake.requests()
+            .iter()
+            .filter(|r| r.method == "DELETE")
+            .count()
+    };
+    let deletes_before = deletes(&fake);
+    let laptop_before = kept_count(&state, &laptop).expect("a count");
+    let digest = deleted["plan"]["plan"].as_str().expect("delete digest");
+    chrome.open(&origin, &format!("/ap/{digest}"), "#approve");
+    chrome.click("#approve");
+    chrome.status_ok(APPROVED, &serve);
+    assert!(
+        deletes(&fake) > deletes_before,
+        "the plan's delete reached Incus"
+    );
+    assert_eq!(
+        lines(&nonces),
+        spent_before + 1,
+        "the plan's approval spent one nonce"
+    );
+    assert!(
+        kept_count(&state, &laptop).expect("a count") > laptop_before,
+        "the first passkey's count rose"
+    );
+    assert_eq!(
+        chrome.eval("fetch('/approve/plans').then(r => r.json()).then(b => b.plans.length)"),
+        json!(0),
+        "no plan waits"
+    );
+
+    // 4. The owner approval request, approved by the second device with one tap.
+    chrome.presence(&first, false);
+    chrome.presence(&second, true);
+    chrome.open(&origin, &format!("/ap/{request}"), "#approve");
+    chrome.click("#approve");
+    chrome.status_ok(APPROVED, &serve);
+    let audit =
+        fs::read_to_string(state.join(arca::approval_requests::AUDIT_FILE)).expect("the audit");
+    let approved = audit
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|row| row["outcome"].as_str().map(str::to_string))
+        .find(|outcome| outcome.starts_with(&format!("approved:{request}:")))
+        .expect("the approval is audited");
+    assert!(
+        approved.starts_with(&format!("approved:{request}:arca:delete:nats:params=")),
+        "{approved}"
+    );
+    assert!(approved.contains(":requester=doctor-1:"), "{approved}");
+    let via = format!(":key=passkey:{phone}:via=passkey:count=");
+    let count: u64 = approved
+        .split_once(&via)
+        .and_then(|(_, rest)| rest.split(':').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| {
+            panic!("the outcome names the second passkey, via passkey, and a count: {approved}")
+        });
+    assert!(count > 0, "a device-bound passkey counts: {approved}");
+    assert!(
+        approved.ends_with(":synced=0"),
+        "a device-bound passkey is not synced: {approved}"
+    );
+
+    // 5. The requester reads the approval and spends it through the real service_remove, once.
+    let status = result(
+        &mcp(
+            &socket,
+            &doctor,
+            5,
+            "owner_approval_status",
+            json!({ "id": request }),
+        ),
+        "owner_approval_status",
+    );
+    assert_eq!(status["state"], "approved", "{status}");
+    let approval = status["approval"]
+        .as_str()
+        .expect("the requester gets the approval")
+        .to_string();
+    let spent_before = lines(&nonces);
+    result(
+        &mcp(
+            &socket,
+            &doctor,
+            6,
+            "service_remove",
+            json!({ "name": "nats", "approval": approval }),
+        ),
+        "service_remove with the page's approval",
+    );
+    assert!(!instance_exists(&fake, "nats"), "nats is removed");
+    assert_eq!(lines(&nonces), spent_before + 1, "one nonce spent");
+    assert_eq!(
+        kept_count(&state, &phone),
+        Some(count),
+        "the spend kept the count the audit names"
+    );
+    // The replay: `nats` is made again under the same name, so the call reaches the approval check (a missing service would
+    // answer not_found before it). The approval names `delete nats {name: nats}`, which this call matches exactly.
+    result(
+        &mcp(
+            &socket,
+            &doctor,
+            7,
+            "service_create",
+            json!({ "name": "nats", "template": "nats" }),
+        ),
+        "service_create again",
+    );
+    assert!(instance_exists(&fake, "nats"), "nats runs again");
+    let replay = mcp(
+        &socket,
+        &doctor,
+        8,
+        "service_remove",
+        json!({ "name": "nats", "approval": approval }),
+    );
+    assert_eq!(
+        replay["error"]["data"]["refusal"], "owner_approval",
+        "the replay is refused as an owner approval, not as a missing service: {replay}"
+    );
+    // A device-bound passkey counts, and the count is checked before the nonce: its replay is refused by the sign count.
+    assert!(
+        replay["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("sign count is not above the last one kept")),
+        "a counting passkey's replay is refused by its sign count: {replay}"
+    );
+    assert_eq!(
+        lines(&nonces),
+        spent_before + 1,
+        "the replay spends no nonce"
+    );
+    assert_eq!(
+        kept_count(&state, &phone),
+        Some(count),
+        "the replay leaves the kept count as it was"
+    );
+    assert!(instance_exists(&fake, "nats"), "the replay removes nothing");
+
+    // No approval string, code or credential reaches the server's log.
+    let log = serve.log_text();
+    assert!(!log.contains(&approval), "the approval is not logged");
+    assert!(!log.contains(&code), "the setup code is not logged");
+    drop(chrome);
+    assert_eq!(serve.terminate(), Some(0), "the server stops cleanly");
+    println!(
+        "browser passkey ceremony: 2 passkeys registered (setup code, passkey_add), 1 delete plan and 1 request approved, \
+         request spend audited with via=passkey count={count} synced=0, service_remove spent it once, \
+         the replay on a re-created nats refused by the sign count with no nonce spent"
+    );
+}
+
+/// The page of a node on its own machine: `http://localhost:<port>` on the loopback listener, with no certificate and no
+/// TLS front. A real Chromium saves the first passkey there with the setup code `arca setup-code` prints on a machine
+/// with no screen, approves a change an assistant proposed, and is refused both at the same page under the IP address.
+#[test]
+#[ignore = "drives a real Chromium; run with: cargo test -p arca --test ops browser_passkey:: -- --ignored"]
+fn g9_a_real_browser_at_http_localhost_saves_the_first_passkey_with_the_terminals_code_and_approves_a_change()
+ {
+    first_passkey_and_first_approved_change("browser-local", false, false);
+}
+
+/// The same walk with a device that makes only RSA keys (RS256, COSE -257), as some Windows Hello and TPM authenticators
+/// do: the page offers ES256 and RS256, the device takes RS256, and the page's own script saves that passkey and approves
+/// the change with it.
+#[test]
+#[ignore = "drives a real Chromium; run with: cargo test -p arca --test ops browser_passkey:: -- --ignored"]
+fn a_real_browser_with_an_rs256_only_device_saves_its_passkey_and_approves_a_change() {
+    first_passkey_and_first_approved_change("browser-rs256", false, true);
+}
+
+/// The whole way from the installer's node to the first approved change: the config is the installer's, which only
+/// looks, and `arca init --enable-changes` is what lets it change things and names its approval page. Then the same
+/// walk as above: the terminal's code, the first passkey, one proposal approved.
+#[test]
+#[ignore = "drives a real Chromium; run with: cargo test -p arca --test ops browser_passkey:: -- --ignored"]
+fn g10_from_the_installers_node_arca_init_then_the_first_passkey_and_the_first_approved_change() {
+    first_passkey_and_first_approved_change("browser-init", true, false);
+}
+
+/// The 2026-11-15 sitting, in a real browser: two cards approved one after the other in one page load both reach the server
+/// and both run, each tap reaches `navigator.credentials.get` before the click handler returns (nothing is awaited first,
+/// so Safari keeps the tap's gesture), and a card proposed after the page loaded shows up within one refresh, without a
+/// reload.
+#[test]
+#[ignore = "drives a real Chromium; run with: cargo test -p arca --test ops browser_passkey:: -- --ignored"]
+fn separate_approval_links_each_use_the_passkey_on_the_click_and_run_their_own_action() {
+    let chrome_binary = std::env::var(CHROME_ENV).unwrap_or_else(|_| DEFAULT_CHROME.to_string());
+    let scratch = Scratch::new("browser-two");
+    let state = scratch.at("state");
+    private_dir(&state);
+    let hash_dir = scratch.at("tokens");
+    private_dir(&hash_dir);
+    let secret_file = scratch.at("viewer.secret");
+    run(
+        arca()
+            .args([
+                "token",
+                "mint",
+                "--scope",
+                "viewer",
+                "--id",
+                "assistant-1",
+                "--hash-dir",
+            ])
+            .arg(&hash_dir)
+            .arg("--out")
+            .arg(&secret_file),
+        "token mint",
+    );
+    let viewer = fs::read_to_string(&secret_file)
+        .expect("the secret")
+        .trim_end()
+        .to_string();
+    let fake = FakeIncus::start(
+        &scratch.0,
+        FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![],
+            networks: vec![],
+            pools: vec![],
+        },
+    )
+    .expect("the fake Incus");
+    fake.add_profile(
+        "default",
+        json!({ "name": "default", "config": {},
+                "devices": { "root": { "type": "disk", "pool": "default", "path": "/" } } }),
+    );
+    let templates = state.join("templates");
+    private_dir(&templates);
+    fs::write(
+        templates.join("nats.json"),
+        json!({
+            "name": "nats", "kind": "oci", "image": "docker.io/library/nats",
+            "digest": format!("sha256:{}", "a".repeat(64)),
+            "ports": [4222], "env": {}, "publishable": false
+        })
+        .to_string(),
+    )
+    .expect("the template");
+    let bin = scratch.at("bin");
+    private_dir(&bin);
+    let notify = bin.join("notify-send");
+    fs::write(&notify, "#!/bin/sh\nexit 1\n").expect("the stub desktop");
+    fs::set_permissions(&notify, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port();
+    let origin = format!("http://localhost:{port}");
+    let socket = scratch.at("arca.sock");
+    let config = scratch.at("node.json");
+    fs::write(
+        &config,
+        json!({
+            "stateDir": state.display().to_string(),
+            "incus": { "socket": fake.socket().display().to_string(), "pools": [] },
+            "listen": { "unix": socket.display().to_string(), "loopback": format!("127.0.0.1:{port}") },
+            "tokens": { "hashDir": hash_dir.display().to_string() },
+            "approvalOrigin": origin,
+            "approvalHost": "node1",
+            "kernel": {
+                "projects": [arca_netproject::PROJECT], "scratch": false, "droiddProjects": ["droid"],
+                "reservedCidrs": [], "serviceCidr": "192.0.2.0/24"
+            }
+        })
+        .to_string(),
+    )
+    .expect("the config");
+    let mut serve = Serve::start(&config, &bin, scratch.at("serve.log"));
+    serve.wait_for(&socket);
+    let propose = |id: u64, name: &str| {
+        let proposed = result(
+            &mcp(
+                &socket,
+                &viewer,
+                id,
+                "action_propose",
+                json!({ "action": "service_create", "args": { "name": name, "template": "nats" } }),
+            ),
+            "action_propose",
+        );
+        proposed["id"].as_str().expect("an id").to_string()
+    };
+    let first = propose(1, "nats");
+    let second = propose(2, "natsb");
+
+    let mut chrome = Chrome::launch(
+        &chrome_binary,
+        &scratch.at("chrome"),
+        "AAAA",
+        &scratch.at("chrome.log"),
+    );
+    chrome.page("WebAuthn.enable", json!({ "enableUI": false }));
+    chrome.page(
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": true }),
+    );
+    chrome.authenticator("internal");
+    chrome.open(&origin, "/auth/passkeys", "#register");
+
+    // The first passkey, with the terminal's setup code.
+    let out = arca()
+        .args(["setup-code", "--config"])
+        .arg(&config)
+        .output()
+        .expect("run arca setup-code");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let printed: Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
+    let code = printed["code"].as_str().expect("a code").to_string();
+    chrome.eval(&format!(
+        "document.getElementById('setup-code').value = {code:?}; document.getElementById('passkey-label').value = 'This computer'; true"
+    ));
+    chrome.click("#register");
+    chrome.status_ok("Passkey trusted.", &serve);
+    for (name, id) in [
+        ("nats", first),
+        ("natsb", second),
+        ("natsc", propose(3, "natsc")),
+    ] {
+        chrome.open(&origin, &format!("/ap/{id}"), "#approve");
+        assert_eq!(
+            chrome.eval(&format!(
+                "document.getElementById('summary').textContent.includes('service {name} from')"
+            )),
+            json!(true)
+        );
+        chrome.eval(
+            "(() => { window.__inTap = false; window.__getsInTap = []; \
+             const get = navigator.credentials.get.bind(navigator.credentials); \
+             navigator.credentials.get = (options) => { window.__getsInTap.push(window.__inTap); return get(options); }; \
+             return true; })()",
+        );
+        let deadline = Instant::now() + WAIT;
+        while chrome.eval(
+            "(() => { const button = document.getElementById('approve'); if (button.disabled) return false; \
+             window.__inTap = true; button.click(); window.__inTap = false; return true; })()",
+        ) != json!(true) {
+            assert!(Instant::now() < deadline, "the passkey challenge was prepared");
+            thread::sleep(Duration::from_millis(50));
+        }
+        chrome.status_ok(APPROVED, &serve);
+        assert!(instance_exists(&fake, name));
+        assert_eq!(
+            chrome.eval("window.__getsInTap"),
+            json!([true]),
+            "the passkey call starts in the click handler"
+        );
+    }
+    drop(chrome);
+    assert_eq!(serve.terminate(), Some(0), "serve exits 0 on SIGTERM");
+}
+
+/// A focused browser approval stays bound to its own proposal even as another node adds a card.
+#[test]
+#[ignore = "drives a real Chromium; run with: cargo test -p arca --test ops browser_passkey:: -- --ignored"]
+fn the_linked_approval_uses_its_own_host_and_refuses_an_expired_statement_before_a_fresh_tap() {
+    let chrome_binary = std::env::var(CHROME_ENV).unwrap_or_else(|_| DEFAULT_CHROME.to_string());
+    let scratch = Scratch::new("browser-keep");
+    let bin = scratch.at("bin");
+    private_dir(&bin);
+    let notify = bin.join("notify-send");
+    fs::write(&notify, "#!/bin/sh\nexit 1\n").expect("the stub desktop");
+    fs::set_permissions(&notify, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let kernel_config = json!({
+        "projects": [arca_netproject::PROJECT], "scratch": false, "droiddProjects": ["droid"],
+        "reservedCidrs": [], "serviceCidr": "192.0.2.0/24"
+    });
+    // One machine: its state, its tokens and an assistant's viewer token, a fake Incus and the nats template.
+    let machine = |name: &str| {
+        let state = scratch.at(&format!("{name}-state"));
+        private_dir(&state);
+        let hash_dir = scratch.at(&format!("{name}-tokens"));
+        private_dir(&hash_dir);
+        let secret_file = scratch.at(&format!("{name}-viewer.secret"));
+        run(
+            arca()
+                .args([
+                    "token",
+                    "mint",
+                    "--scope",
+                    "viewer",
+                    "--id",
+                    "assistant-1",
+                    "--hash-dir",
+                ])
+                .arg(&hash_dir)
+                .arg("--out")
+                .arg(&secret_file),
+            "token mint",
+        );
+        let viewer = fs::read_to_string(&secret_file)
+            .expect("the secret")
+            .trim_end()
+            .to_string();
+        let incus_dir = scratch.at(&format!("{name}-incus"));
+        private_dir(&incus_dir);
+        let fake = FakeIncus::start(
+            &incus_dir,
+            FakeState {
+                server: json!({}),
+                projects: vec![],
+                instances: vec![],
+                networks: vec![],
+                pools: vec![],
+            },
+        )
+        .expect("the fake Incus");
+        fake.add_profile(
+            "default",
+            json!({ "name": "default", "config": {},
+                    "devices": { "root": { "type": "disk", "pool": "default", "path": "/" } } }),
+        );
+        let templates = state.join("templates");
+        private_dir(&templates);
+        fs::write(
+            templates.join("nats.json"),
+            json!({
+                "name": "nats", "kind": "oci", "image": "docker.io/library/nats",
+                "digest": format!("sha256:{}", "a".repeat(64)),
+                "ports": [4222], "env": {}, "publishable": false
+            })
+            .to_string(),
+        )
+        .expect("the template");
+        (state, hash_dir, viewer, fake)
+    };
+    let (state1, tokens1, viewer1, fake1) = machine("node1");
+    // The assistant's doctor token on node1, for an owner approval request.
+    let doctor_file = scratch.at("node1-doctor.secret");
+    run(
+        arca()
+            .args([
+                "token",
+                "mint",
+                "--scope",
+                "doctor",
+                "--id",
+                "doctor-1",
+                "--hash-dir",
+            ])
+            .arg(&tokens1)
+            .arg("--out")
+            .arg(&doctor_file),
+        "token mint",
+    );
+    let doctor1 = fs::read_to_string(&doctor_file)
+        .expect("the doctor secret")
+        .trim_end()
+        .to_string();
+    let (state2, tokens2, viewer2, fake2) = machine("node2");
+    let relay_file = scratch.at("node2-relay.secret");
+    run(
+        arca()
+            .args([
+                "token",
+                "mint",
+                "--scope",
+                "doctor",
+                "--id",
+                "relay",
+                "--tools",
+                "plan_list,action_approve,plan_decline,approval_submit",
+                "--hash-dir",
+            ])
+            .arg(&tokens2)
+            .arg("--out")
+            .arg(&relay_file),
+        "token mint",
+    );
+    // node1's page is at https://localhost:<port>, the origin node2 trusts node1's passkeys for.
+    let (cert, key, spki) = certificate(&scratch.at("tls"));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let origin = format!(
+        "https://localhost:{}",
+        listener.local_addr().expect("addr").port()
+    );
+    let socket1 = scratch.at("node1.sock");
+    let socket2 = scratch.at("node2.sock");
+    tls_front(listener, cert, key, socket1.clone());
+    let config2 = scratch.at("node2.json");
+    fs::write(
+        &config2,
+        json!({
+            "stateDir": state2.display().to_string(),
+            "incus": { "socket": fake2.socket().display().to_string(), "pools": [] },
+            "listen": { "unix": socket2.display().to_string(), "tailnet": null },
+            "tokens": { "hashDir": tokens2.display().to_string() },
+            "approvalHost": "node2",
+            "kernel": kernel_config,
+            "approval": {
+                "trustOwnerKeysFrom": [state1.join(arca_approval::STATE_PASSKEYS_FILE).display().to_string()],
+                "origins": [origin]
+            }
+        })
+        .to_string(),
+    )
+    .expect("node2's config");
+    let config1 = scratch.at("node1.json");
+    fs::write(
+        &config1,
+        json!({
+            "stateDir": state1.display().to_string(),
+            "incus": { "socket": fake1.socket().display().to_string(), "pools": [] },
+            "listen": { "unix": socket1.display().to_string(), "tailnet": null },
+            "tokens": { "hashDir": tokens1.display().to_string() },
+            "approvalOrigin": origin,
+            "approvalHost": "node1",
+            "kernel": kernel_config,
+            "approval": {
+                "linkedHosts": [{
+                    "name": "node2",
+                    "socket": socket2.display().to_string(),
+                    "tokenFile": relay_file.display().to_string()
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .expect("node1's config");
+    let mut serve2 = Serve::start(&config2, &bin, scratch.at("node2.log"));
+    serve2.wait_for(&socket2);
+    let mut serve = Serve::start(&config1, &bin, scratch.at("node1.log"));
+    serve.wait_for(&socket1);
+    let propose = |socket: &Path, viewer: &str, id: u64, name: &str| -> String {
+        let proposed = result(
+            &mcp(
+                socket,
+                viewer,
+                id,
+                "action_propose",
+                json!({ "action": "service_create", "args": { "name": name, "template": "nats" } }),
+            ),
+            "action_propose",
+        );
+        proposed["id"].as_str().expect("an id").to_string()
+    };
+    let local = propose(&socket1, &viewer1, 1, "nats");
+    let linked = propose(&socket2, &viewer2, 1, "natsb");
+    let decline = propose(&socket2, &viewer2, 2, "natsc");
+
+    let mut chrome = Chrome::launch(
+        &chrome_binary,
+        &scratch.at("chrome"),
+        &spki,
+        &scratch.at("chrome.log"),
+    );
+    chrome.page("WebAuthn.enable", json!({ "enableUI": false }));
+    chrome.page(
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": true }),
+    );
+    chrome.authenticator("internal");
+    chrome.open(&origin, "/auth/passkeys", "#register");
+
+    // The first passkey, with the terminal's setup code.
+    let out = arca()
+        .args(["setup-code", "--config"])
+        .arg(&config1)
+        .output()
+        .expect("run arca setup-code");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let printed: Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
+    let code = printed["code"].as_str().expect("a code").to_string();
+    chrome.eval(&format!(
+        "document.getElementById('setup-code').value = {code:?}; document.getElementById('passkey-label').value = 'This computer'; true"
+    ));
+    chrome.click("#register");
+    chrome.status_ok("Passkey trusted.", &serve);
+    // A card on a different node may appear while the owner is looking at this one.
+    let path = format!("/ap/{linked}?host=node2");
+    chrome.open(&origin, &path, "#approve");
+    let point = chrome.eval(
+        "(() => { const r = document.getElementById('approve').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()",
+    );
+    let later = propose(&socket1, &viewer1, 2, "natsd");
+    let deadline = Instant::now() + WAIT;
+    while chrome.eval("!document.getElementById('approve').disabled") != json!(true) {
+        assert!(Instant::now() < deadline, "the passkey challenge is ready");
+        thread::sleep(Duration::from_millis(50));
+    }
+    chrome.tap_at(point[0].as_f64().unwrap(), point[1].as_f64().unwrap());
+    chrome.status_ok(APPROVED, &serve);
+    assert!(instance_exists(&fake2, "natsb"));
+    assert!(!instance_exists(&fake1, "nats"));
+    assert!(!instance_exists(&fake1, "natsd"));
+
+    chrome.open(&origin, &format!("/ap/{decline}?host=node2"), "#decline");
+    chrome.click("#decline");
+    chrome.status_ok("Declined.", &serve);
+    assert!(!instance_exists(&fake2, "natsc"));
+    let declined = result(
+        &mcp(&socket2, &viewer2, 3, "plan_list", json!({})),
+        "plan_list",
+    );
+    assert!(
+        !declined["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == decline)
+    );
+
+    let listed = result(
+        &mcp(&socket1, &viewer1, 3, "plan_list", json!({})),
+        "plan_list",
+    );
+    let row = listed["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == local)
+        .unwrap();
+    let stale = arca::handlers::action_statement(
+        "node1",
+        &local,
+        row["action"].as_str().unwrap(),
+        row["argsDigest"].as_str().unwrap(),
+        arca::handlers::now_ms() - 12 * 60 * 1000,
+        &"a".repeat(64),
+    )
+    .expect("an expired statement");
+    chrome.open(&origin, &format!("/ap/{local}"), "#approve");
+    assert_eq!(
+        chrome.eval(&format!(
+            "(async () => {{ card.statement = {stale:?}; challenge = await challengeOf(card.statement); return card.statement; }})()"
+        )),
+        json!(stale),
+        "the browser signs the expired statement"
+    );
+    chrome.click("#approve");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let result = chrome.eval(
+            "[document.getElementById('status').dataset.tone, document.getElementById('status').textContent]"
+        );
+        if result[0].is_string() {
+            assert_eq!(result[0], "bad", "{result}");
+            assert!(
+                result[1]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains("expired"),
+                "{result}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the expired proof is refused; server log:\n{}",
+            serve.log_text()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!instance_exists(&fake1, "nats"));
+    chrome.page("Page.reload", json!({}));
+    let deadline = Instant::now() + WAIT;
+    while chrome.eval(&format!(
+        "typeof card !== 'undefined' && card.statement !== {stale:?} && document.getElementById('status')?.textContent === ''"
+    )) != json!(true) {
+        assert!(Instant::now() < deadline, "the fresh card loads");
+        thread::sleep(Duration::from_millis(50));
+    }
+    chrome.click("#approve");
+    chrome.status_ok(APPROVED, &serve);
+    assert!(instance_exists(&fake1, "nats"));
+    assert!(!instance_exists(&fake1, "natsd"));
+    assert_eq!(
+        chrome.eval(&format!("fetch('/ap/{later}').then(r => r.status)")),
+        json!(200)
+    );
+
+    let request = result(
+        &mcp(
+            &socket1,
+            &doctor1,
+            4,
+            "owner_approval_request",
+            json!({ "kind": "arca", "action": "delete", "target": "nats", "args": { "name": "nats" } }),
+        ),
+        "owner_approval_request",
+    );
+    let request = request["id"].as_str().unwrap();
+    chrome.open(&origin, &format!("/ap/{request}"), "#approve");
+    chrome.click("#approve");
+    chrome.status_ok(APPROVED, &serve);
+    let audit =
+        fs::read_to_string(state1.join(arca::approval_requests::AUDIT_FILE)).expect("the audit");
+    assert!(audit.contains(&format!("approved:{request}:")));
+    assert!(!instance_exists(&fake1, "natsd"));
+
+    let log = serve.log_text();
+    for line in [
+        "on node2: approved",
+        "on node1: refused Expired",
+        "on node1: approved",
+        "on node2: declined",
+    ] {
+        assert!(log.contains(line), "{line}: {log}");
+    }
+    drop(chrome);
+    assert_eq!(serve.terminate(), Some(0), "node1 exits 0 on SIGTERM");
+    assert_eq!(serve2.terminate(), Some(0), "node2 exits 0 on SIGTERM");
+}
+
+/// What a device that makes only RSA keys leaves of a page's `pubKeyCredParams`: RS256 (-257). It runs in the loaded page
+/// before the passkey is saved, and records the algorithms the page offered in `window.__arcaOfferedAlgs`.
+const RS256_ONLY_DEVICE: &str = r#"(() => {
+  const create = navigator.credentials.create.bind(navigator.credentials);
+  navigator.credentials.create = (options) => {
+    const offered = options.publicKey.pubKeyCredParams;
+    window.__arcaOfferedAlgs = offered.map((param) => param.alg);
+    const publicKey = { ...options.publicKey, pubKeyCredParams: offered.filter((param) => param.alg === -257) };
+    return create({ ...options, publicKey });
+  };
+  return true;
+})();"#;
+
+/// The walk the tests above make. With `by_init`, the node's config starts as the installer writes it and `arca init
+/// --enable-changes --yes` makes it one that may change things; without, the config is written whole by the test. With
+/// `rs256_only`, the device makes only RSA keys: a script run in the loaded page keeps only RS256 (-257) of the
+/// algorithms the page offers when it saves the passkey, and records what the page offered.
+fn first_passkey_and_first_approved_change(tag: &str, by_init: bool, rs256_only: bool) {
+    let chrome_binary = std::env::var(CHROME_ENV).unwrap_or_else(|_| DEFAULT_CHROME.to_string());
+    let scratch = Scratch::new(tag);
+    let state = scratch.at("state");
+    private_dir(&state);
+    let hash_dir = scratch.at("tokens");
+    private_dir(&hash_dir);
+
+    // The assistant's token: a viewer, which may look and propose and nothing more.
+    let secret_file = scratch.at("viewer.secret");
+    run(
+        arca()
+            .args([
+                "token",
+                "mint",
+                "--scope",
+                "viewer",
+                "--id",
+                "assistant-1",
+                "--hash-dir",
+            ])
+            .arg(&hash_dir)
+            .arg("--out")
+            .arg(&secret_file),
+        "token mint",
+    );
+    let viewer = fs::read_to_string(&secret_file)
+        .expect("the secret")
+        .trim_end()
+        .to_string();
+
+    let fake = FakeIncus::start(
+        &scratch.0,
+        FakeState {
+            server: json!({}),
+            projects: vec![],
+            instances: vec![],
+            networks: vec![],
+            pools: vec![],
+        },
+    )
+    .expect("the fake Incus");
+    fake.add_profile(
+        "default",
+        json!({ "name": "default", "config": {},
+                "devices": { "root": { "type": "disk", "pool": "default", "path": "/" } } }),
+    );
+    let templates = state.join("templates");
+    private_dir(&templates);
+    fs::write(
+        templates.join("nats.json"),
+        json!({
+            "name": "nats", "kind": "oci", "image": "docker.io/library/nats",
+            "digest": format!("sha256:{}", "a".repeat(64)),
+            "ports": [4222], "env": {}, "publishable": false
+        })
+        .to_string(),
+    )
+    .expect("the template");
+    // A machine with no screen: its `notify-send` fails, so the page's own request for a code cannot be shown.
+    let bin = scratch.at("bin");
+    private_dir(&bin);
+    let notify = bin.join("notify-send");
+    fs::write(&notify, "#!/bin/sh\nexit 1\n").expect("the stub desktop");
+    fs::set_permissions(&notify, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+    // The door's port is free when it is read; the node binds it a moment later.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port();
+    let origin = format!("http://localhost:{port}");
+    let socket = scratch.at("arca.sock");
+    let config = scratch.at("node.json");
+    if by_init {
+        // The installer's config, which names no kernel project, no service network and no approval page.
+        fs::write(
+            &config,
+            json!({
+                "stateDir": state.display().to_string(),
+                "incus": { "socket": fake.socket().display().to_string() },
+                "listen": { "unix": socket.display().to_string(), "loopback": format!("127.0.0.1:{port}") },
+                "tokens": { "hashDir": hash_dir.display().to_string() },
+                "kernel": { "droiddProjects": [] }
+            })
+            .to_string(),
+        )
+        .expect("the installer's config");
+        let out = arca()
+            .args(["init", "--enable-changes", "--yes", "--config"])
+            .arg(&config)
+            .output()
+            .expect("run arca init");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let said = String::from_utf8_lossy(&out.stdout).to_string();
+        // Init's report is short: the page it wrote is named before the question, and the report ends in the one
+        // pointer to the rest.
+        assert!(
+            said.contains(&format!("approvalOrigin: {origin}, the approval page"))
+                && said.contains("A database: ask your assistant for the postgres-autopg service.")
+                && said.contains("More: `arca status --config "),
+            "{said}"
+        );
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(&config).expect("the config")).expect("JSON");
+        assert_eq!(written["approvalOrigin"], json!(origin));
+        assert_eq!(
+            written["kernel"]["projects"],
+            json!([arca_netproject::PROJECT])
+        );
+    } else {
+        fs::write(
+            &config,
+            json!({
+                "stateDir": state.display().to_string(),
+                "incus": { "socket": fake.socket().display().to_string(), "pools": [] },
+                "listen": { "unix": socket.display().to_string(), "loopback": format!("127.0.0.1:{port}") },
+                "tokens": { "hashDir": hash_dir.display().to_string() },
+                "approvalOrigin": origin,
+                "approvalHost": "node1",
+                "kernel": {
+                    "projects": [arca_netproject::PROJECT], "scratch": false, "droiddProjects": ["droid"],
+                    "reservedCidrs": [], "serviceCidr": "192.0.2.0/24"
+                }
+            })
+            .to_string(),
+        )
+        .expect("the config");
+    }
+    let mut serve = Serve::start(&config, &bin, scratch.at("serve.log"));
+    serve.wait_for(&socket);
+
+    // The assistant proposes a change. Nothing runs until the owner approves it.
+    let proposal = result(
+        &mcp(
+            &socket,
+            &viewer,
+            1,
+            "action_propose",
+            json!({ "action": "service_create", "args": { "name": "nats", "template": "nats" } }),
+        ),
+        "action_propose",
+    );
+    let id = proposal["id"].as_str().expect("an approval id");
+    let approval_path = format!("/ap/{id}");
+    assert!(!instance_exists(&fake, "nats"), "a proposal runs nothing");
+
+    // The browser, with a device that checks its user, opens the page by the name localhost, over plain http.
+    let mut chrome = Chrome::launch(
+        &chrome_binary,
+        &scratch.at("chrome"),
+        "AAAA",
+        &scratch.at("chrome.log"),
+    );
+    chrome.page("WebAuthn.enable", json!({ "enableUI": false }));
+    chrome.page(
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": true }),
+    );
+    chrome.authenticator("internal");
+    chrome.open_approval_ui(&origin, "/ap", "Self-hosted node");
+    // The entry page lists the waiting proposal and links to its focused page.
+    let deadline = Instant::now() + WAIT;
+    while chrome.eval(&format!(
+        "Array.from(document.querySelectorAll('#queue a'), a => new URL(a.href).pathname).includes({approval_path:?})"
+    )) != json!(true)
+    {
+        assert!(Instant::now() < deadline, "/ap lists {approval_path}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // The theme toggle overrides the system theme and saves the choice; the choice is removed again for the checks below.
+    let toggled = chrome.eval(
+        "(() => { const t = document.getElementById('theme-toggle'); const before = document.documentElement.dataset.theme; t.click(); \
+         const after = document.documentElement.dataset.theme; const saved = localStorage.getItem('arca-theme'); \
+         localStorage.removeItem('arca-theme'); return [before, after, t.getAttribute('aria-pressed'), saved]; })()",
+    );
+    assert_ne!(toggled[0], toggled[1], "{toggled}");
+    assert_eq!(toggled[1], toggled[3], "{toggled}");
+    assert_eq!(
+        toggled[2],
+        json!((toggled[1] == json!("dark")).to_string()),
+        "{toggled}"
+    );
+    chrome.open_approval_ui(&origin, &approval_path, "service create");
+    assert_eq!(chrome.eval("window.isSecureContext"), json!(true));
+    assert_eq!(
+        chrome.eval("document.getElementById('approve').disabled"),
+        json!(true)
+    );
+    assert_eq!(
+        chrome.eval("document.getElementById('status').textContent"),
+        json!("Set up your passkey first.")
+    );
+    assert!(!instance_exists(&fake, "nats"), "nothing ran");
+    chrome.open_approval_ui(&origin, "/auth/passkeys", "Trusted passkeys 0");
+
+    // 1. The machine has no screen: the page says so, and names the command for the terminal.
+    chrome.click("#get-code");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let said = chrome.eval("document.getElementById('status').textContent");
+        if said
+            .as_str()
+            .is_some_and(|text| text.contains("no screen") && text.contains("arca setup-code"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the page names the terminal's command; it says {said}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    let out = arca()
+        .args(["setup-code", "--config"])
+        .arg(&config)
+        .output()
+        .expect("run arca setup-code");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let printed: Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
+    let code = printed["code"].as_str().expect("a code").to_string();
+    assert_eq!(printed["page"], json!(format!("{origin}/auth/passkeys")));
+
+    chrome.eval(
+        "(() => { window.__created = 0; const create = navigator.credentials.create.bind(navigator.credentials); \
+         navigator.credentials.create = (options) => { window.__created++; return create(options); }; return true; })()",
+    );
+    for invalid in [
+        "",
+        if code == "00000000" {
+            "11111111"
+        } else {
+            "00000000"
+        },
+    ] {
+        chrome.eval(&format!(
+            "document.getElementById('setup-code').value = {invalid:?}; true"
+        ));
+        chrome.click("#register");
+        let deadline = Instant::now() + WAIT;
+        while chrome.eval("!document.getElementById('register').disabled") != json!(true) {
+            assert!(
+                Instant::now() < deadline,
+                "the registration attempt completes"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            chrome.eval("window.__created"),
+            json!(0),
+            "the browser never started credential creation"
+        );
+    }
+
+    // 2. The first passkey, saved by the page's own script at http://localhost.
+    if rs256_only {
+        chrome.eval(RS256_ONLY_DEVICE);
+    }
+    chrome.eval(&format!(
+        "document.getElementById('setup-code').value = {code:?}; document.getElementById('passkey-label').value = 'This computer'; true"
+    ));
+    chrome.click("#register");
+    chrome.status_ok("Passkey trusted.", &serve);
+    let kept = passkeys(&state);
+    assert_eq!(kept.len(), 1, "one passkey is trusted");
+    assert_eq!(kept[0].rp_id, "localhost");
+    assert_eq!(kept[0].origin, origin);
+    if rs256_only {
+        assert_eq!(
+            chrome.eval("JSON.stringify(window.__arcaOfferedAlgs)"),
+            json!("[-7,-257]"),
+            "the page offers ES256, then RS256"
+        );
+        assert_eq!(
+            kept[0].alg(),
+            arca_approval::PasskeyAlg::Rs256,
+            "the device's RSA key is trusted as RS256"
+        );
+    } else {
+        assert_eq!(kept[0].alg(), arca_approval::PasskeyAlg::Es256);
+    }
+
+    chrome.open(&origin, &approval_path, "#approve");
+    assert_eq!(
+        chrome.eval("document.querySelector('details').open"),
+        json!(false)
+    );
+    let card = chrome.eval("document.querySelector('details').textContent");
+    for word in [
+        "service_create",
+        "sha256:",
+        "Template content",
+        "Fingerprint",
+    ] {
+        assert!(
+            card.as_str().unwrap().contains(word),
+            "Details holds {word}: {card}"
+        );
+    }
+    chrome.click("#approve");
+    chrome.status_ok(APPROVED, &serve);
+    assert!(instance_exists(&fake, "nats"), "the approved change ran");
+
+    // 3b. An MCP client given only the URL: it registers, the owner approves it on the consent page with the same
+    //     passkey, the browser is sent back to the client with a code, and the code's token calls the MCP door.
+    connect_an_mcp_client(&mut chrome, &socket, &origin, &serve);
+
+    // 4. The same page under the IP address is another origin: its POSTs are refused, and the browser itself refuses a
+    //    passkey there, because an IP address is no relying party.
+    chrome.page(
+        "Page.navigate",
+        json!({ "url": format!("http://127.0.0.1:{port}/auth/passkeys") }),
+    );
+    let deadline = Instant::now() + WAIT;
+    while chrome.eval("document.readyState === 'complete' && location.hostname === '127.0.0.1'")
+        != json!(true)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the page loads at the IP address"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        chrome.eval(
+            "fetch('/approve/setup-code/verify', { method: 'POST', body: '{}' }).then(r => r.status)"
+        ),
+        json!(403),
+        "a POST from the IP origin is not the page's origin"
+    );
+    assert_eq!(
+        chrome.eval(
+            "navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), rpId: location.hostname, userVerification: 'required' } }).then(() => 'a passkey answered', e => e.name)"
+        ),
+        json!("SecurityError"),
+        "the browser takes no IP address as a relying party"
+    );
+
+    drop(chrome);
+    assert_eq!(serve.terminate(), Some(0), "serve exits 0 on SIGTERM");
+}
+
+/// One request on the node's unix socket: its status and body.
+fn http(
+    socket: &Path,
+    path: &str,
+    content_type: &str,
+    body: &str,
+    bearer: Option<&str>,
+) -> (u16, String) {
+    let mut stream = UnixStream::connect(socket).expect("connect");
+    stream.set_read_timeout(Some(WAIT)).expect("a deadline");
+    let auth = bearer
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: arca\r\nContent-Type: {content_type}\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).expect("send");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).expect("read");
+    let status = reply
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .expect("a status");
+    let text = reply
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or_default();
+    (status, text.to_string())
+}
+
+fn percent(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// The MCP authorization flow with a real browser and a real authenticator: registration, the consent page, the
+/// passkey, the redirect to the client's loopback port, the code exchange and one MCP call with the issued token.
+fn connect_an_mcp_client(chrome: &mut Chrome, socket: &Path, origin: &str, serve: &Serve) {
+    let callback = std::net::TcpListener::bind("127.0.0.1:0").expect("the client's callback port");
+    let redirect = format!(
+        "http://127.0.0.1:{}/callback",
+        callback.local_addr().expect("addr").port()
+    );
+    let (status, body) = http(
+        socket,
+        "/oauth/register",
+        "application/json",
+        &json!({ "client_name": "Claude Code", "redirect_uris": [redirect] }).to_string(),
+        None,
+    );
+    assert_eq!(status, 201, "the client registers: {body}");
+    let client = serde_json::from_str::<Value>(&body).expect("JSON")["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let verifier = "a-browser-pkce-verifier-of-fifty-one-characters-012";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let (sent, back) = mpsc::channel();
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = callback.accept() {
+            let mut buf = [0u8; 8192];
+            let read = stream.read(&mut buf).unwrap_or(0);
+            let line = String::from_utf8_lossy(&buf[..read])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = sent.send(line);
+        }
+    });
+    let url = format!(
+        "{origin}/oauth/authorize?response_type=code&client_id={client}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&state=browser-state&scope=viewer&resource={}",
+        percent(&redirect),
+        percent(&format!("{origin}/mcp"))
+    );
+    chrome.page("Page.navigate", json!({ "url": url }));
+    let deadline = Instant::now() + WAIT;
+    while chrome.eval("document.readyState === 'complete' && !!document.getElementById('approve')")
+        != json!(true)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the consent page loads; server log:\n{}",
+            serve.log_text()
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        chrome.eval(
+            "[document.getElementById('client-name').textContent, document.getElementById('redirect-host').textContent, document.getElementById('scope').textContent, !!document.getElementById('name-shared')]"
+        ),
+        json!(["Claude Code", "127.0.0.1", "viewer", false]),
+        "the consent page names the app, where its answer goes and what it asks"
+    );
+    chrome.click("#approve");
+    let line = back.recv_timeout(WAIT).unwrap_or_else(|_| {
+        panic!(
+            "the browser is sent back to the app; the page says {}; server log:\n{}",
+            chrome.eval(
+                "document.getElementById('status') && document.getElementById('status').textContent"
+            ),
+            serve.log_text()
+        )
+    });
+    let query = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|target| target.split_once('?'))
+        .map(|(_, query)| query.to_string())
+        .expect("the callback has a query");
+    let field = |key: &str| {
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(&format!("{key}=")))
+            .map(str::to_string)
+    };
+    assert_eq!(field("state").as_deref(), Some("browser-state"));
+    let code = field("code").expect("a code");
+    let form = format!(
+        "grant_type=authorization_code&code={code}&client_id={client}&redirect_uri={}&code_verifier={verifier}&resource={}",
+        percent(&redirect),
+        percent(&format!("{origin}/mcp"))
+    );
+    let (status, body) = http(
+        socket,
+        "/oauth/token",
+        "application/x-www-form-urlencoded",
+        &form,
+        None,
+    );
+    assert_eq!(status, 200, "the code becomes a token: {body}");
+    let access = serde_json::from_str::<Value>(&body).expect("JSON")["access_token"]
+        .as_str()
+        .expect("an access token")
+        .to_string();
+    let (status, body) = http(
+        socket,
+        "/mcp",
+        "application/json",
+        &json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list" }).to_string(),
+        Some(&access),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("\"arca_status\""),
+        "the issued viewer token lists the viewer's tools"
+    );
+}

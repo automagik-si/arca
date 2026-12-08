@@ -194,7 +194,7 @@ case $mode in
     need cc gcc libc6-dev
     if [ "$mode" = test ]; then
       # What the tests start: ssh-keygen, openssl, setfattr and getfattr, kill, tar and mkfifo, for the runner
-      # pool's own tests (crates/arca/tests/runner_pool.rs) curl, jq and flock, and for the test of the Automagik
+      # pool's own tests (crates/arca/tests/pools/runner_pool.rs) curl, jq and flock, and for the test of the Automagik
       # image's build script (crates/arca/tests/services.rs) python3, which that script reads its pins with, and for the
       # nats entrypoint (crates/arca/tests/services/nats.rs) busybox, whose `ash` is the shell of the nats image: that
       # test fails in CI where it is missing, so it is never skipped.

@@ -26,7 +26,7 @@ change and refuses any result that is not its entry's own. The service import ha
 metadata keys through `classify_object`, including `user.arca.labels` (the named service-label exception below).
 Source: `arca_kernel::ownership::DROIDD_MARK_PREFIXES`; `UnixIncusWriter::patch` in `crates/arca-incus/src/write.rs`; tests
 `droidd_namespace_matching_ignores_ascii_case_so_a_near_miss_only_refuses` (kernel) and
-`a_patch_that_would_leave_the_object_owned_by_another_owner_is_refused` (`crates/arca-incus/tests/write.rs`).
+`a_patch_that_would_leave_the_object_owned_by_another_owner_is_refused` (`crates/arca-incus/tests/suite/write.rs`).
 
 ## Classes
 
@@ -40,7 +40,7 @@ contested and retained objects are written by nobody in this kernel, with one ex
 its one key on an instance the configuration allowlists (Rule 52), and nothing else.
 Source: `arca_kernel::ownership::kernel_may_write` is true only for `Kernel { entry }` with the same entry;
 `UnixIncusWriter::read_owned` and `refusal_reason` in `crates/arca-incus/src/write.rs`; test
-`a_read_is_owned_only_for_this_entrys_own_kernel_object` in `crates/arca-incus/tests/write.rs`.
+`a_read_is_owned_only_for_this_entrys_own_kernel_object` in `crates/arca-incus/tests/suite/write.rs`.
 
 **Rule 6.** Ownership is checked at each write. A config change and a tombstone check the `Owned` value's config against the
 writer's entry, and they send that value's ETag as `If-Match` (a PATCH, or for a project a PUT of its whole config, Rule 43), so
@@ -66,7 +66,7 @@ Source: `write::ProjectFamily::{new, allows}` and `UnixIncusWriter::{allow_targe
 `crates/arca-incus/src/write.rs`; tests `a_target_outside_the_kernel_family_is_refused_before_any_request`,
 `the_family_is_refused_at_construction_when_it_names_a_reserved_or_droidd_project`,
 `networks_forwards_and_acls_are_addressed_in_default_and_no_other_kind_is` and
-`a_non_network_create_in_default_is_refused_before_any_request_at_the_writer` in `crates/arca-incus/tests/write.rs`.
+`a_non_network_create_in_default_is_refused_before_any_request_at_the_writer` in `crates/arca-incus/tests/suite/write.rs`.
 `arca_kernel::plugin::Ctx::effect` refuses a project the manifest does not name (`ProjectNotAllowed`), a second check. The
 provider's test `an_effect_rechecks_the_family_for_a_plan_the_caller_made_by_hand` is in
 `crates/arca-providers/tests/incus_provider.rs`, and `a_non_network_create_in_default_is_still_refused_before_any_request` is
@@ -105,7 +105,7 @@ Source: `UnixIncusWriter::create`, `write::check_source` and `write::{IMAGE_SERV
 `a_create_takes_only_an_image_source_and_sends_nothing_else`, `a_create_may_name_the_one_image_server_and_no_other`,
 `a_create_whose_name_is_taken_is_refused_and_nothing_is_written`,
 `instance_create_starts_by_default_and_respects_explicit_false` and
-`a_delete_stops_a_running_instance_before_the_deleting_request` in `crates/arca-incus/tests/write.rs`.
+`a_delete_stops_a_running_instance_before_the_deleting_request` in `crates/arca-incus/tests/suite/write.rs`.
 
 **Rule 12.** A write that Incus accepted is confirmed by a read-back. After a create, a config change or a tombstone, the writer
 reads the object again. The read must class as the writer's entry's own, and it must show the write: the change, or the tombstone
@@ -218,7 +218,7 @@ Source: `UnixIncusWriter::{tombstone, delete}` in `crates/arca-incus/src/write.r
 `a_delete_is_refused_when_the_tombstone_was_removed_after_it_was_set`,
 `a_tombstone_with_a_stale_etag_is_412_and_sets_nothing`,
 `a_delete_stops_a_running_instance_before_the_deleting_request` and
-`a_delete_of_a_stopped_instance_sends_no_stop_request` in `crates/arca-incus/tests/write.rs`.
+`a_delete_of_a_stopped_instance_sends_no_stop_request` in `crates/arca-incus/tests/suite/write.rs`.
 
 **Rule 19.** A false precondition is refused before any write, and nothing more is sent for that object. A read-back after a
 write that shows the wrong uuid, no tombstone, another owner, or not the change is `AppliedUnconfirmed` (Rule 12). The caller
@@ -238,7 +238,7 @@ Source: `arca_kernel::ownership::IncusKind::has_uuid`, `write::uuid_of`, `UnixIn
 `a_volume_answered_without_a_uuid_takes_a_delete_by_name_inverse` (`crates/arca-kernel/tests/inverse_by_name.rs`),
 `a_tombstone_needs_a_uuid_where_incus_gives_one_and_a_delete_needs_its_tombstone`,
 `a_target_that_names_a_uuid_reads_only_the_object_with_that_uuid` and `each_kind_round_trips_through_create_patch_tombstone_and_delete`
-(`crates/arca-incus/tests/write.rs`), `a_volume_without_a_uuid_is_made_and_retired_by_its_pool_and_name`
+(`crates/arca-incus/tests/suite/write.rs`), `a_volume_without_a_uuid_is_made_and_retired_by_its_pool_and_name`
 (`crates/arca-providers/tests/incus_provider.rs`), and `the_journal_an_earlier_probe_left_opens_with_its_volume_adopted_by_name`
 (`crates/arca-reconcile/tests/probe.rs`, over the journal fixture `crates/arca-reconcile/tests/fixtures/journal-volume-without-uuid.jsonl`).
 
@@ -307,7 +307,7 @@ named without its pool and an instance that names a pool.
 **Rule 28.** The writer is compiled only with the `write` feature of `arca-incus`, which is off by default. Only `arca-providers`
 may enable it, so no other crate, the metrics sampler included, can send a write.
 Source: `crates/arca-incus/Cargo.toml`, the `write` feature; `#[cfg(feature = "write")]` on the writer module in
-`crates/arca-incus/src/lib.rs`; test `only_arca_providers_enables_the_write_feature` in `crates/arca-incus/tests/boundary.rs`.
+`crates/arca-incus/src/lib.rs`; test `only_arca_providers_enables_the_write_feature` in `crates/arca-incus/tests/suite/boundary.rs`.
 
 ## Provider
 
@@ -340,7 +340,7 @@ Source: `IncusProvider::prepared_create` (`PROJECT_KEYS`, `RESTRICTED_KEY`, `NET
 its unit tests `a_patch_to_a_project_path_is_refused_by_exchange_before_any_byte_is_sent` (the encoded, trailing-slash, query,
 dot-segment and letter-case variants), `a_request_whose_line_cannot_be_read_is_refused_before_any_byte_is_sent` and
 `the_guard_passes_every_other_method_and_every_patch_outside_the_projects_path`, and
-`no_public_writer_method_sends_a_patch_to_a_project` in `crates/arca-incus/tests/write.rs`; tests
+`no_public_writer_method_sends_a_patch_to_a_project` in `crates/arca-incus/tests/suite/write.rs`; tests
 `a_project_create_carries_the_mark_the_features_restricted_and_the_op_config`,
 `a_project_create_refuses_a_restricted_or_features_key_that_loosens_the_pinned_project`,
 `a_project_patch_refuses_every_restricted_or_features_key_before_any_request`,
@@ -417,7 +417,7 @@ Source: `IncusProvider::{settle_create, settle_patch}` in `crates/arca-providers
 `a_create_whose_read_back_finds_an_object_is_unresolved_not_failed`,
 `a_patch_whose_answer_is_an_io_error_is_unresolved_and_is_not_read_back` and `a_patch_answered_412_is_stale_and_not_unresolved`
 in `crates/arca-providers/tests/incus_provider.rs`, and
-`a_wait_whose_own_answer_is_an_http_error_is_not_the_operations_status` in `crates/arca-incus/tests/write.rs`.
+`a_wait_whose_own_answer_is_an_http_error_is_not_the_operations_status` in `crates/arca-incus/tests/suite/write.rs`.
 
 **Rule 34.** A retirement runs only through `IncusProvider::retire`, under a plan digest: an approved class-B plan (Rule 37), or
 the create's op digest for a class-A revert (Rule 18). An instance is named by its
@@ -517,7 +517,7 @@ tests `a_marked_bridge_in_default_is_created_patched_and_removed`,
 `an_acl_an_earlier_kernel_named_in_its_kernel_project_is_read_and_retired_in_default` in `crates/arca-providers/tests/incus_provider.rs`
 (`IncusProvider::served_at`), and `a_forward_is_refused_before_any_write_when_its_network_is_not_the_entrys`,
 `an_acl_is_created_marked_in_default_and_refused_in_a_kernel_project_before_any_request` and
-`an_acl_sent_to_a_project_without_the_networks_key_lands_in_default` in `crates/arca-incus/tests/write.rs`.
+`an_acl_sent_to_a_project_without_the_networks_key_lands_in_default` in `crates/arca-incus/tests/suite/write.rs`.
 
 **Rule 41.** A project grants its instances the bridges it may use through `restricted.networks.access`, a comma-separated list of
 plain names. The grant is set at the project's create only, since a project patch may not change it (Rule 30); the service
@@ -529,10 +529,10 @@ bridge alone: an unmarked bridge `kernel.attachNetworks` lists, or one the owner
 writes it. Every other path still refuses an unmarked bridge.
 Source: `IncusProvider::check_network_access` in `crates/arca-providers/src/incus.rs`; tests
 `a_project_create_may_grant_only_bridges_the_entry_holds_in_default` in `crates/arca-providers/tests/incus_provider.rs`, and
-`a_nic_on_a_network_the_restricted_project_does_not_list_is_refused_by_incus` in `crates/arca-incus/tests/write.rs`, which runs
+`a_nic_on_a_network_the_restricted_project_does_not_list_is_refused_by_incus` in `crates/arca-incus/tests/suite/write.rs`, which runs
 against the fake's restriction (`FakeIncus` answers 403 to such a NIC). The adoption grant is `adoption_project_body` in
 `crates/arca-incus/src/adopt.rs`, tested by `the_adoption_project_grants_only_eth0s_network_and_allows_snapshots_and_backups`
-in `crates/arca-incus/tests/adopt.rs`.
+in `crates/arca-incus/tests/suite/adopt.rs`.
 
 ## Images in a kernel project
 
@@ -548,7 +548,7 @@ continues it.
 Source: `UnixIncusWriter::{delete, clear_images}` in `crates/arca-incus/src/write.rs`, and `PROJECT_KEYS` in
 `crates/arca-providers/src/incus.rs`; tests `a_retiring_project_deletes_the_images_in_its_own_store_and_then_itself`,
 `a_project_that_reads_the_default_image_store_deletes_no_image` and
-`an_instance_from_the_image_server_pulls_its_image_into_the_store_its_project_reads` in `crates/arca-incus/tests/write.rs`, which run
+`an_instance_from_the_image_server_pulls_its_image_into_the_store_its_project_reads` in `crates/arca-incus/tests/suite/write.rs`, which run
 against the fake's image stores, and `an_uninterrupted_probe_creates_and_removes_every_object` and
 `the_journal_an_earlier_probe_left_is_removed_to_nothing_and_a_fresh_probe_then_runs` in `crates/arca-reconcile/tests/probe.rs`.
 
@@ -580,7 +580,7 @@ Source: `UnixIncusWriter::{patch, tombstone, send_config}` and `write::holds_sen
 `a_project_patch_and_tombstone_are_each_a_put_of_the_whole_config_under_the_reads_etag`,
 `a_project_put_under_a_stale_etag_is_412_and_changes_nothing`,
 `a_project_put_that_reads_back_without_a_key_it_sent_is_applied_unconfirmed` and
-`each_kind_round_trips_through_create_patch_tombstone_and_delete` in `crates/arca-incus/tests/write.rs`;
+`each_kind_round_trips_through_create_patch_tombstone_and_delete` in `crates/arca-incus/tests/suite/write.rs`;
 `a_project_patch_and_its_restore_are_puts_that_keep_every_other_key` and
 `retire_of_a_project_in_use_tombstones_it_with_a_put_then_deletes_its_image_and_itself` in
 `crates/arca-providers/tests/incus_provider.rs`; and in `crates/arca-reconcile/tests/probe.rs`, where the full probe runs and the
@@ -622,7 +622,7 @@ settle_operations}` in `crates/arca-providers/src/incus.rs`; `Reconciler::settle
 fake's held operations (`FakeIncus::{hold_operation, hold_operation_as, hold_create, release_operation, fail_operation,
 answer_wait_ended, set_operations_unreadable}`,
 with a create whose object shows only when its operation is released, `Appears::OnCompletion`, or while it runs,
-`Appears::WhileRunning`) in `crates/arca-incus/src/fake.rs`; tests in `crates/arca-incus/tests/operations.rs`, among them
+`Appears::WhileRunning`) in `crates/arca-incus/src/fake.rs`; tests in `crates/arca-incus/tests/suite/operations.rs`, among them
 `only_an_operation_that_can_still_create_change_or_delete_its_object_may_write_it` and
 `writing_on_leaves_out_the_sessions_running_on_an_object`;
 `a_read_back_while_a_create_still_runs_on_its_target_is_unresolved_and_reads_no_object`,
@@ -724,7 +724,7 @@ Source: `adopt::{AdoptWriter, Allowances, needed_allowances, adoption_project_bo
 `cmd_adopt::{preflight, verify, verify_with, verify_stopped, http_probe}` in `crates/arca/src/cmd_adopt.rs`; `cmd_serve::watch_handler` in
 `crates/arca/src/cmd_serve.rs`; the fake's stop and start, snapshots, backups, moves (copies under a new uuid), restricted
 project checks on a moved-in instance, ACL lookup, lease table and `deviceVolatileReset` in
-`crates/arca-incus/src/fake.rs`. Tests: in `crates/arca-incus/tests/adopt.rs`,
+`crates/arca-incus/src/fake.rs`. Tests: in `crates/arca-incus/tests/suite/adopt.rs`,
 `each_allowance_the_table_derives_is_one_the_fakes_incus_model_needs_and_none_is_extra`,
 `what_no_allowance_admits_is_refused_with_its_reason`,
 `a_writer_is_refused_for_allowances_that_are_not_exactly_the_pre_images_or_a_nic_the_pin_cannot_carry`,
@@ -745,7 +745,7 @@ project checks on a moved-in instance, ACL lookup, lease table and `deviceVolati
 `a_copy_whose_new_uuid_is_not_plain_is_refused_and_not_followed`,
 `a_copy_under_a_new_uuid_is_refused_while_the_adoption_project_is_not_this_adoptions`,
 `every_step_out_of_its_expected_project_class_or_status_is_refused_with_no_write` and
-`a_running_operation_on_the_instance_holds_every_step_with_no_write`; in `crates/arca/tests/adopt_apply.rs`, the preflight
+`a_running_operation_on_the_instance_holds_every_step_with_no_write`; in `crates/arca/tests/instances/adopt_apply.rs`, the preflight
 refusals, `each_thing_the_instance_already_uses_is_planned_as_exactly_its_allowance_and_the_adoption_runs`,
 `a_nic_on_a_network_attach_networks_does_not_list_is_planned_as_its_grant`,
 `an_instance_whose_nic_sets_its_ip_and_acls_and_whose_root_a_profile_gives_is_adopted_verified_and_released`,
@@ -756,7 +756,7 @@ refusals, `each_thing_the_instance_already_uses_is_planned_as_exactly_its_allowa
 `a_stopped_adoption_verify_fails_on_a_lost_pin_or_a_running_instance`,
 `a_stopped_adoption_killed_before_its_move_and_started_by_hand_is_not_released_until_stopped` and
 `apply_takes_an_expect_ip_for_a_running_instance_only_as_its_running_ipv4_and_the_digest_is_the_same`; in
-`crates/arca/tests/adopt_release.rs`,
+`crates/arca/tests/instances/adopt_release.rs`,
 `every_kill_point_of_an_apply_resumes_to_a_complete_adoption_with_no_step_sent_twice`,
 `every_kill_point_of_an_apply_releases_to_the_pre_image_location_class_mac_and_ipv4`,
 `the_move_mark_window_stopped_unmarked_in_to_is_resumed_and_released`,
@@ -773,7 +773,7 @@ refusals, `each_thing_the_instance_already_uses_is_planned_as_exactly_its_allowa
 `the_steps_left_of_a_stopped_plan_follow_the_recorded_last_step`,
 `every_kill_point_of_a_stopped_apply_resumes_to_a_stopped_adoption_with_no_step_sent_twice`,
 `every_kill_point_of_a_stopped_apply_releases_to_default_still_stopped` and
-`after_adoption_the_watch_shows_the_instance_kernel_owned_with_no_drift`; in `crates/arca-incus/tests/adopt.rs`,
+`after_adoption_the_watch_shows_the_instance_kernel_owned_with_no_drift`; in `crates/arca-incus/tests/suite/adopt.rs`,
 `a_stopped_instance_is_adopted_and_released_with_no_stop_or_start_and_stays_stopped`,
 `a_stopped_plan_has_no_stop_or_start_request_and_expects_the_instance_stopped_at_every_step`,
 `a_stopped_plan_refuses_an_instance_started_since_and_a_running_plan_refuses_a_stopped_one` and
@@ -788,7 +788,7 @@ Every other key keeps the lowercase ASCII, digit and `_ . -` rule. Both the prov
 Source: orchestrator ruling / Group 22a; `plain_config_key` in `crates/arca-providers/src/incus.rs` and `plain_key` in
 `crates/arca-incus/src/write.rs`; tests `environment_uppercase_suffix_is_accepted_and_other_uppercase_keys_are_refused`
 in `crates/arca-providers/tests/incus_provider.rs` and `writer_accepts_uppercase_only_after_lowercase_environment_prefix`
-in `crates/arca-incus/tests/write.rs`.
+in `crates/arca-incus/tests/suite/write.rs`.
 
 **Rule 47.** `IncusPatchAclField { object, field, rules }` replaces exactly one top-level ACL array, `ingress` or `egress`,
 with an array of rule objects. It is class A, addresses only an ACL in `default`, and requires the object's own config to
@@ -802,7 +802,7 @@ Source: orchestrator ruling / Group 22a; `EffectOp::IncusPatchAclField`, `IncusP
 `UnixIncusWriter::patch_acl_field`; tests `acl_array_patch_journals_typed_pre_image_and_inverse_restores_both_fields`,
 `acl_array_patch_refuses_foreign_droidd_non_acl_and_non_object_rules` and `acl_array_patch_answered_412_is_stale` in
 `crates/arca-providers/tests/incus_provider.rs`, `acl_array_patch_under_a_stale_etag_is_412_and_changes_nothing` in
-`crates/arca-incus/tests/write.rs` and `ctx_accepts_only_acl_arrays_with_the_planned_inverse_and_class_a` in
+`crates/arca-incus/tests/suite/write.rs` and `ctx_accepts_only_acl_arrays_with_the_planned_inverse_and_class_a` in
 `crates/arca-kernel/tests/plugin.rs`.
 
 **Rule 48.** An ACL array patch follows Rule 23's four steps. Its intent durably records `acl_patch` with `field`, `previous`
@@ -818,7 +818,7 @@ Source: orchestrator ruling / Group 22a; `AclPatch`, `Inverse::IncusRestoreAclFi
 in `crates/arca-kernel/tests/journal.rs`, `acl_array_patch_journals_typed_pre_image_and_inverse_restores_both_fields`
 and `acl_array_patch_read_back_requires_the_sent_array_and_the_entrys_ownership` in
 `crates/arca-providers/tests/incus_provider.rs` and `writer_accepts_uppercase_only_after_lowercase_environment_prefix`
-in `crates/arca-incus/tests/write.rs`.
+in `crates/arca-incus/tests/suite/write.rs`.
 
 **Rule 49.** `Observe::IncusGet` admits only an instance object or its `state` path in a kernel-family project named by the
 requesting manifest, or an ACL in `default` whose own config classifies as the requesting entry's own. The path must name
@@ -943,7 +943,7 @@ history. And the widened project is no looser than the two projects taken togeth
 Source: `project_changes` and `project_owner` in `crates/arca/src/handlers.rs`; tests
 `a_bridged_node_that_gains_the_service_network_becomes_mixed_in_place_and_its_vm_is_untouched` and
 `a_managed_node_that_gains_virtual_machines_widens_its_own_project` in `crates/arca/tests/services/mixed.rs`, which
-`crates/arca/tests/services_bridged.rs` includes. The first is the in-place upgrade of a bridged node that already runs a
+`crates/arca/tests/instances/services_bridged.rs` includes. The first is the in-place upgrade of a bridged node that already runs a
 virtual machine: serve's own start check passes on the new config, the machine's record and instance read back unchanged,
 and the project is written once more, by a PUT.
 
@@ -1047,7 +1047,7 @@ refused while one is held. A bridged node still may not: it has no service netwo
 A bridged node with no `kernel.serviceCidr` behaves exactly as before: it refuses a container template, and a virtual machine
 with no `bridge` joins its only bridge.
 Source: `mode_refusal` in `crates/arca/src/handlers.rs` and `check_bridged_start` in `crates/arca/src/cmd_serve.rs`; tests
-`the_mode_refusals_protect_against_a_half_state_and_allow_both_kinds` and, in `crates/arca/tests/services_bridged.rs`,
+`the_mode_refusals_protect_against_a_half_state_and_allow_both_kinds` and, in `crates/arca/tests/instances/services_bridged.rs`,
 `a_managed_node_switched_to_bridged_is_refused_at_start_and_at_create_and_nothing_is_left_behind` and
 `a_bridged_node_switched_to_managed_is_refused_at_start`, which pass unchanged.
 
@@ -1381,7 +1381,7 @@ Tests `each_side_sees_and_changes_only_its_own_services`, `a_link_joins_two_serv
 and `the_database_verbs_refuse_a_tenant_and_name_the_service_route` in
 `crates/arca/tests/tenants/isolation.rs`, `usage_reports_what_each_instance_is_allowed_and_the_instance_verbs_act_in_one_tenant`
 there (`LifecycleHandler::call` in `crates/arca/src/lifecycle.rs`), and `snapshot_verbs_with_a_tenant_stay_inside_that_tenant`
-in `crates/arca/tests/snapshots.rs`. `crates/arca/tests/services/golden.rs` holds the request log of the services
+in `crates/arca/tests/instances/snapshots.rs`. `crates/arca/tests/services/golden.rs` holds the request log of the services
 suite on a node without the key: no rig of it sends another request than before.
 
 **Rule 66.** A removal deletes an instance, reads it back absent, and only then deletes the ACL its NIC names. A plugin
@@ -1480,10 +1480,10 @@ in `crates/arca/src/config.rs`; `kernel_access_for`, `kernel_access_refusal`, `e
 `the_plugin_refuses_a_record_that_gives_kernel_access_to_anything_else`,
 `a_record_made_again_from_an_instance_reads_the_kernel_access_its_device_shows`), in `crates/arca-mcp/tests/listen.rs`
 (`the_services_socket_gives_its_peer_only_what_the_token_gives_and_serves_no_approval_page`,
-`serve_services_refuses_a_path_or_a_directory_another_user_could_take`) and in `crates/arca/tests/e2e_mcp.rs`
+`serve_services_refuses_a_path_or_a_directory_another_user_could_take`) and in `crates/arca/tests/ops/e2e_mcp.rs`
 (`the_services_socket_of_a_node_that_serves_its_approval_page_serves_mcp_alone`,
 `a_proxy_listener_without_an_approval_origin_serves_no_page_route`), and
-`metrics_and_alerts_are_held_to_the_tokens_tool_list` in `crates/arca/tests/export_contract.rs`. The device's behaviour on a live Incus is under
+`metrics_and_alerts_are_held_to_the_tokens_tool_list` in `crates/arca/tests/core/export_contract.rs`. The device's behaviour on a live Incus is under
 "Assumptions to confirm".
 
 ## A service that may reach one private address
@@ -1562,7 +1562,7 @@ no kernel access, and exactly one opened address for each of its links.
 
 Source: `Function`, `record_ok` and `template` in `crates/arca/src/function.rs`; `Service::apply` and `instance_body`
 in `crates/arca/src/service.rs`; `classify_object` in `crates/arca-kernel/src/ownership.rs`. Tests in
-`crates/arca/tests/functions.rs`
+`crates/arca/tests/instances/functions.rs`
 (`a_function_is_created_only_from_an_approved_proposal_whose_card_names_what_it_reaches`,
 `functions_and_services_share_one_name_space_and_each_verb_keeps_to_its_kind`).
 
@@ -1584,7 +1584,7 @@ Source: `function_egress_rules` in `crates/arca-netproject/src/tenant.rs`, with 
 `a_functions_rules_are_a_services_without_the_way_out_and_with_one_allow_for_each_link` and
 `a_function_on_the_internet_reaches_what_a_service_does_less_its_subnet`; `egress` in
 `crates/arca/src/service.rs`; `create_function` in `crates/arca/src/function_handlers.rs`. Tests in
-`crates/arca/tests/functions.rs` (`a_private_destination_comes_from_the_nodes_config_and_is_on_the_card`,
+`crates/arca/tests/instances/functions.rs` (`a_private_destination_comes_from_the_nodes_config_and_is_on_the_card`,
 `a_function_whose_definition_names_the_internet_is_let_out_to_public_addresses_only`).
 
 **Rule 73.** A run is not an effect. `arca_incus::function_run` is a path beside the effect journal, as the state
@@ -1607,11 +1607,11 @@ journal holds for the function's entry. A run writes one line to the run log and
 state directory, and nothing to the desired state or the effect journal.
 
 Source: `FunctionRun` and `is_function` in `crates/arca-incus/src/function_run.rs`, with the tests in
-`crates/arca-incus/tests/function_run.rs` (`a_service_is_never_read_started_or_force_stopped_from_here`,
+`crates/arca-incus/tests/suite/function_run.rs` (`a_service_is_never_read_started_or_force_stopped_from_here`,
 `a_function_outside_the_family_or_recreated_is_refused`,
 `a_root_is_rebuilt_from_the_recorded_copy_and_from_the_registry_only_when_that_is_gone`,
 `a_container_that_never_started_is_not_rebuilt_and_one_that_has_run_is`); `FunctionRunner` in `crates/arca/src/function_run.rs`;
-`InstanceLifecycle::target` in `crates/arca/src/lifecycle.rs`. Tests in `crates/arca/tests/functions.rs`
+`InstanceLifecycle::target` in `crates/arca/src/lifecycle.rs`. Tests in `crates/arca/tests/instances/functions.rs`
 (`ten_runs_write_ten_lines_and_nothing_to_the_journal_or_the_desired_state`,
 `a_run_starts_only_the_instance_arca_created_for_its_function`,
 `every_run_starts_from_its_images_own_root_or_does_not_start`).
@@ -1758,7 +1758,7 @@ Source: `RegistryCredential` and `create_with_registry` in `crates/arca-incus/sr
 `crates/arca/src/registry.rs`; `fetched_with_credential` in `crates/arca-incus/src/lifecycle.rs`; `registry_credential`
 and `registry_owner` in `crates/arca-providers/src/incus.rs`; `crates/arca/src/registry.rs`; `with_registry` and
 `drop_fetched_images` in `crates/arca/src/function_handlers.rs`; `FunctionRun::fresh_root` and `drop_unused_image`
-in `crates/arca-incus/src/function_run.rs`. Tests in `crates/arca/tests/functions.rs`
+in `crates/arca-incus/src/function_run.rs`. Tests in `crates/arca/tests/instances/functions.rs`
 (`an_image_on_a_registry_that_asks_is_fetched_with_the_nodes_credential_which_rests_in_incus_alone`,
 `a_registrys_credential_never_reaches_another_host_or_a_functions_environment`,
 `the_sweep_settles_only_images_fetched_with_a_credential_and_deletes_only_an_old_orphan`,
@@ -1766,7 +1766,7 @@ in `crates/arca-incus/src/function_run.rs`. Tests in `crates/arca/tests/function
 `crates/arca/tests/tenants/isolation.rs` (`a_tenants_image_is_fetched_without_the_nodes_registry_credential`),
 `crates/arca-providers/tests/incus_provider.rs`
 (`a_registrys_credential_has_a_name_of_its_own_goes_to_its_own_host_and_is_no_entrys_to_name`) and
-`crates/arca-incus/tests/function_run.rs`
+`crates/arca-incus/tests/suite/function_run.rs`
 (`a_registry_rebuild_carries_the_credential_and_only_an_unused_cached_image_is_deleted`,
 `the_turn_off_after_a_rebuild_goes_on_past_an_image_that_incus_will_not_change`).
 
@@ -1802,11 +1802,11 @@ Source: `RunnerVms`, `RUNNER_KEY`, `RUNNER_ACL_PREFIX` and `RUNNER_BRIDGE_PREFIX
 `a_machine_with_any_device_but_its_root_disk_and_arcas_card_is_deleted_before_it_starts`,
 `an_acl_of_the_pools_name_without_its_mark_is_left_alone`,
 `a_taken_subnet_moves_the_pools_bridge_and_a_hand_made_bridge_of_its_name_is_left_alone` and
-`a_gone_pools_acl_and_bridge_are_deleted_and_no_other` in `crates/arca-runners/tests/incus_launcher.rs`;
+`a_gone_pools_acl_and_bridge_are_deleted_and_no_other` in `crates/arca-runners/tests/suite/incus_launcher.rs`;
 `a_job_machine_carries_the_agent_drive_whether_made_from_an_image_or_a_kept_machine` and
 `a_job_machine_whose_agent_drive_reads_back_changed_is_deleted_before_it_starts`,
 `a_job_machine_whose_card_reads_back_changed_is_deleted_before_it_starts` and
-`a_machine_made_from_an_image_is_sent_no_firmware_key` in `crates/arca-incus/tests/runner_vm.rs`;
+`a_machine_made_from_an_image_is_sent_no_firmware_key` in `crates/arca-incus/tests/suite/runner_vm.rs`;
 `crates/arca-runners/Cargo.toml`.
 
 ## Approved image imports
@@ -1831,7 +1831,7 @@ Incus objects. Each node's passkey card creates or removes only that node's grou
 its instance and storage as before. A group read contacts peers through `approval.linkedHosts` for their own
 status. No peer call writes a group entry.
 Source: `crates/arca/src/group/mod.rs` and `two_kernels_form_only_with_matching_records_and_keep_membership_local`
-in `crates/arca/tests/group_status.rs`.
+in `crates/arca/tests/ops/group_status.rs`.
 
 ## A service's snapshots
 
@@ -1861,8 +1861,8 @@ anything. An existing instance snapshot or an unreadable list blocks the update.
 Source: `StateChanger::{snapshot_volume, restore_volume, remove_instance_snapshot, remove_volume_snapshot,
 snapshot_with_volumes, restore_with_volumes}` and `service_target` in
 `crates/arca-incus/src/lifecycle.rs`; the fake's `volume_snapshot` and `restore_volume` in `crates/arca-incus/src/fake.rs`;
-tests in `crates/arca-incus/tests/service_snapshots.rs`; by hand on a test node, the ignored tests of
-`crates/arca-incus/tests/service_snapshot_real_incus.rs`.
+tests in `crates/arca-incus/tests/suite/service_snapshots.rs`; by hand on a test node, the ignored tests of
+`crates/arca-incus/tests/suite/service_snapshot_real_incus.rs`.
 
 ## A formula's command
 

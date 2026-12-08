@@ -72,11 +72,25 @@ jobs:
             github.event.pull_request.user.type != 'Bot' &&
             !endsWith(github.actor, '[bot]'))
             }}
+          CI_LINUX_RUNNER: ${{ vars.CI_LINUX_RUNNER }}
         run: |
+          set -euo pipefail
           if [ "$TRUSTED" = true ]; then
-            # The labels of the pool's two classes, as templates/github-runner-pool.json ships them.
-            standard='["self-hosted", "linux", "x64", "arca"]'
-            large='["self-hosted", "linux", "x64", "arca-large"]'
+            if [ -n "${CI_LINUX_RUNNER:-}" ]; then
+              case "$CI_LINUX_RUNNER" in
+                *[!A-Za-z0-9._-]* | -*)
+                  echo "::error::vars.CI_LINUX_RUNNER must be a single runner label (A-Za-z0-9._-): '$CI_LINUX_RUNNER'"
+                  exit 1
+                  ;;
+              esac
+              runner_json=$(jq -cn --arg r "$CI_LINUX_RUNNER" '[$r]')
+              standard=$runner_json
+              large=$runner_json
+            else
+              # The labels of the pool's two classes, as templates/github-runner-pool.json ships them.
+              standard='["self-hosted", "linux", "x64", "arca"]'
+              large='["self-hosted", "linux", "x64", "arca-large"]'
+            fi
           else
             standard='["ubuntu-latest"]'
             large='["ubuntu-latest"]'
@@ -242,11 +256,15 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
-    name: cargo test
+    name: cargo test (${{ matrix.shard }}/2)
     needs: runners
     if: needs.runners.outputs.rust == 'true'
     runs-on: ${{ fromJSON(needs.runners.outputs.large) }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       CI_SLOT_CPUS: 6
     steps:
@@ -287,8 +305,9 @@ jobs:
           echo "sync took $(( $(date +%s) - start )) s"
           probe "after sync"
       - name: cargo nextest
-        run: cargo nextest run --workspace --no-fail-fast
+        run: cargo nextest run --workspace --no-fail-fast --partition hash:${{ matrix.shard }}/2
       - name: cargo test --doc
+        if: matrix.shard == 1
         run: cargo test --workspace --doc
       # Printed on every run, also a red one: where the tests wrote, and what the job's memory held at the end. A
       # write that fails for want of memory or room shows here; so does a job that sits at its slot's limit.

@@ -554,7 +554,7 @@ A pool taken out of the configuration leaves its things on the host: its nftable
 (`nft delete table inet arca_fc_<tag>`), its snapshots (`<store>/<pool>/`, a root file and a memory file per class) and
 IPv4 forwarding, which `net-up` turned on for the whole host. Delete them by hand while the launcher does not.
 
-**Measured** (`crates/arca-runners/tests/real_firecracker.rs`, ignored, run by hand as root with
+**Measured** (`crates/arca-runners/tests/suite/real_firecracker.rs`, ignored, run by hand as root with
 `ARCA_REAL_FC_PROOF=1`): in a lab virtual machine of its own (nested KVM, 6 vCPUs, 16 GiB, its disks capped at 150 MB/s
 read and 80 MB/s write, XFS with reflinks), Firecracker v1.18.0, kernel 6.18.65, the runner image's toolset as a 72 GiB
 root file (55 GiB used), a class of 2 vCPUs and 4 GiB, on 2026-11-29, at the review's second round of fixes. The class's snapshot took 68 s once (boot to
@@ -646,7 +646,7 @@ time.
   checked against a model of Incus's weighing (`crates/arca-netproject/src/tenant.rs`): no address of the job's subnet
   or the service subnet on any protocol, no private, tailnet, link-local, loopback, multicast or host address, the
   internet, and no /24 assumed for a smaller bridge.
-- **Real Incus** (`crates/arca-runners/tests/real_incus_runner.rs`, ignored, run by hand with
+- **Real Incus** (`crates/arca-runners/tests/suite/real_incus_runner.rs`, ignored, run by hand with
   `ARCA_REAL_RUNNER_PROOF=1`): on a real Incus with the runner image, one machine at a time, with a JIT configuration
   of GitHub's shape that no runner can use (no GitHub credential and no call to GitHub). One test drives the launcher
   step by step: clone, agent ready, hand-over, the runner's refusal, the configuration gone from the machine, the logs
